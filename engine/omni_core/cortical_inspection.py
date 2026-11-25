@@ -232,6 +232,21 @@ def _count(value, name, default=0):
 
 
 def query_committed_cortex(engine: Path, brain_id: str, query: Mapping[str, Any]):
+    # Store2 is a distinct native26 source; never reinterpret it as a legacy
+    # safetensors role or unpack its 5-bit strengths with the native16 codec.
+    from .inspection_resources import current_inspection_resources
+    admit, cancelled = current_inspection_resources()
+    if admit is not None:
+        from .whole_brain_catalog import read_owned_json
+        metadata, _ = read_owned_json(engine, "brain.json", admit=admit, cancelled=cancelled)
+    else:
+        metadata = _json(Path(engine) / "brain.json")
+    if "basicNativeDomain" in metadata:
+        from .basic_cortical_inspection import query_basic_cortex
+        return query_basic_cortex(engine, brain_id, query, metadata=metadata)
+    if (metadata.get("mutable_state") or {}).get("format") == "omni-ultra-native-neural-component":
+        from .ultra_cortical_inspection import query_ultra_cortex
+        return query_ultra_cortex(engine, brain_id, query, metadata=metadata)
     metadata, revision, readers, shapes = _sources(Path(engine), brain_id)
     modules = _inventory(readers, shapes)
     entity = str(query.get("entity", "modules"))

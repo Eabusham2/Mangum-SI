@@ -33,7 +33,7 @@ native("production host parks one native turn, ports the paused identity and res
     availableMemoryBytes: 12 * GIB, diskTotalBytes: 512 * GIB, diskFreeBytes: 80 * GIB }),
     benchmark: async () => ({ measuredAt: "2026-10-11T00:00:00.000Z", sampleBytes: 1024 * 1024,
       memoryBytesPerSecond: 12 * GIB, storageBytesPerSecond: GIB, cacheHit: true }) });
-  const engine = new EngineSupervisor({ appPath: process.cwd(), workerPath: join(process.cwd(), "engine/tests/native_lifecycle_host_worker.py"),
+  const engine = new EngineSupervisor({ appPath: process.cwd(), workerPath: join(process.cwd(), "tests/engine/native_lifecycle_host_worker.py"),
     pythonCommand: process.env.OMNI_PYTHON ?? join(process.cwd(), ".venv/bin/python"), sharedResourceLedgerPath: registry.ledgerPath });
   const service = new BrainService(repository, engine, planner, undefined, registry);
   let success = false;

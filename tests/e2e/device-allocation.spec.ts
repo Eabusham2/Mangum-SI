@@ -12,6 +12,13 @@ test("device allocations retain safe RAM sync and native-picker-only drive autho
     await expect(page.getByRole("heading", { name: "System RAM", exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("device-allocation-memory-dark.png"), fullPage: true });
     await expect(page.getByLabel("Enable Unavailable NPU", { exact: true })).toBeDisabled();
+    for (const label of ["Shared APU", "Torch NPU", "TPU", "LPU"]) {
+      await expect(page.getByLabel(`Enable ${label}`, { exact: true })).toBeEnabled();
+      await expect(page.getByLabel(`Enable ${label}`, { exact: true })).toBeChecked();
+    }
+    await page.getByRole("article", { name: "Shared APU allocation", exact: true }).screenshot({ path: test.info().outputPath("shared-apu-card.png") });
+    await page.getByLabel("Enable Shared APU", { exact: true }).uncheck();
+    await page.getByLabel("Enable Shared APU", { exact: true }).check();
     await page.getByLabel("Discrete GPU allocation policy", { exact: true }).selectOption("manual");
     const gpu = page.getByLabel("Discrete GPU allocation percent", { exact: true });
     await gpu.focus(); await gpu.press("Home"); await gpu.press("ArrowRight");

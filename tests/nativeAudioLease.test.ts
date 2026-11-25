@@ -6,7 +6,8 @@ function fixture() {
   const record = { session: { id: "mic-lease", brainId: "audio-brain", state: "active", modalities: ["audio"], maxPacketBytes: 1000,
     permission: { granted: true, scope: "session", source: "microphone" } }, workerPid: 101 };
   const requireInstanceLoaded = vi.fn();
-  const owner = { observationSessions: new Map([["mic-lease", record]]), service: { requireInstanceLoaded }, engine: { pid: 101 } } as unknown as RuntimeJobManager;
+  const owner = { observationSessions: new Map([["mic-lease", record]]), service: { requireInstanceLoaded },
+    engine: { pidForBrain: (id: string) => id === "audio-brain" ? 101 : undefined } } as unknown as RuntimeJobManager;
   const request: NativeAudioCaptureLeaseRequest = { brainId: "audio-brain", turnId: "audio-turn", sessionId: "mic-lease", utteranceId: "clip-one",
     sequence: 0, capturedAt: "2026-10-11T14:00:00Z", bytes: 100, contentSha256: "a".repeat(64) };
   const check = (value = request) => RuntimeJobManager.prototype.requireNativeAudioCaptureLease.call(owner, value);

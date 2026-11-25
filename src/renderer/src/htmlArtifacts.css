@@ -24,3 +24,4 @@
   border-radius: 8px;
   background: var(--surface);
 }
+.html-artifact-view__draft pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8rem; overflow-y: auto; }

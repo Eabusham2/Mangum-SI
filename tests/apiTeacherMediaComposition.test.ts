@@ -68,7 +68,7 @@ it("threads selected metadata admission through actual full-merge snapshot/adopt
   for (const id of ["a", "b"]) {
     const directory = join(root, id); await mkdir(join(directory, "engine"), { recursive: true });
     await writeFile(join(directory, "brain.json"), JSON.stringify({ id })); await writeFile(join(directory, "origin.json"), JSON.stringify({ id }));
-    await writeFile(join(directory, "engine", "brain.json"), JSON.stringify({ brain_id: id }));
+    await writeFile(join(directory, "engine", "brain.json"), JSON.stringify({ brain_id: id, config: { ...DEFAULT_CONFIG, name: id } }));
     const f = await pausedTeacherMediaFixture(directory, id === "a" ? "original-a" : id, id);
     if (id === "a") await rekeyApiTeacherWorkspace(directory, "original-a", "a");
     originals.push({ root: directory, owner: id, imagePath: f.imagePath, image: f.image });

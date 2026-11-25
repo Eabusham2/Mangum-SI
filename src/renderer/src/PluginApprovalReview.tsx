@@ -22,9 +22,12 @@ export function toolExecutionPluginApprovalReview(
     !record.outer || record.outer.toolId !== identity.toolId || record.outer.action !== identity.action ||
     !record.resolved || typeof record.resolved.toolId !== "string" || record.resolved.toolId.startsWith("plugin.") ||
     typeof record.resolved.action !== "string" || !plainRecord(record.resolved.arguments) ||
-    !Array.isArray(record.permissionSources) || record.permissionSources.length !== 2 ||
+    !Array.isArray(record.permissionSources) || record.permissionSources.length < 2 || record.permissionSources.length > 64 ||
     !record.permissionSources.every((source) => plainRecord(source) && typeof source.toolId === "string" &&
+      /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/.test(source.toolId) &&
       ["off", "ask", "auto", "full"].includes(String(source.level)) && typeof source.inherited === "boolean") ||
+    new Set(record.permissionSources.map(source => source.toolId)).size !== record.permissionSources.length ||
+    record.permissionSources.some(source => source.toolId !== identity.toolId && source.inherited !== true) ||
     !record.permissionSources.some((source) => source.toolId === identity.toolId && source.inherited === false) ||
     !record.permissionSources.some((source) => source.toolId === record.resolved!.toolId && source.inherited === true)) return null;
   return record as PluginApprovalReview;
@@ -43,6 +46,9 @@ function ResolvedPluginApproval({ review }: { review: PluginApprovalReview }) {
     <strong>{review.pluginName} resolves to {review.resolved.toolId}.{review.resolved.action}</strong>
     <pre tabIndex={0}>{JSON.stringify(review.resolved.arguments, null, 2)}</pre>
     <small>Package {review.contentSha256.slice(0, 12)}… · both plugin and nested permissions are checked again before execution.</small>
+    {review.permissionSources.length > 2 && <small>Additional access: {review.permissionSources
+      .filter(source => source.toolId !== review.outer.toolId && source.toolId !== review.resolved.toolId)
+      .map(source => `${source.toolId === "system.elevation" ? "Administrator access" : source.toolId}: ${source.level === "full" ? "Always" : source.level}`).join(" · ")}. OS consent still applies.</small>}
   </section>;
 }
 

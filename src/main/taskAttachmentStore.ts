@@ -37,6 +37,8 @@ export interface TaskAttachmentPrivateSource {
   selectedAt: string;
   inheritedFrom?: { brainId: string; attachmentId: string };
   webImage?: WebImageDownload;
+  /** Immutable historical output provenance, not a current file permission. */
+  outputBinding?: { brainId: string; turnId: string; requestId: string; bindingTurnId: string };
 }
 
 export interface PersistedTaskAttachmentRow {
@@ -142,6 +144,12 @@ export function validatedTaskAttachmentSource(value: TaskAttachmentPrivateSource
     checkedWebImageDownload(value.webImage);
     if (value.selectedAt !== value.webImage!.fetchedAt || value.originalPath !== undefined || value.captureSessionId !== undefined || value.utteranceId !== undefined) throw new Error("Web image source cannot impersonate a local file or device capture.");
   } else if (value.webImage !== undefined) throw new Error("Non-web attachment cannot carry web image download authority.");
+  if (value.outputBinding) {
+    const output = value.outputBinding;
+    if (value.kind !== "local-file" || ![output.brainId, output.turnId, output.requestId, output.bindingTurnId].every(id => typeof id === "string" && SAFE_ID.test(id)) ||
+        output.bindingTurnId !== `output-${sha256(JSON.stringify([output.brainId, output.turnId, output.requestId]))}`)
+      throw new Error("Output attachment provenance is invalid.");
+  }
   return structuredClone(value);
 }
 
@@ -278,6 +286,7 @@ export class TaskAttachmentStore {
         ) STRICT;
         CREATE INDEX IF NOT EXISTS attachments_turn ON attachments(turn_id,state,request_id,request_index);
         CREATE INDEX IF NOT EXISTS attachments_staged ON attachments(state,created_at,id);
+        CREATE INDEX IF NOT EXISTS attachments_content ON attachments(content_sha256);
       `);
       database.prepare("INSERT OR IGNORE INTO meta VALUES('format','omni-chat-task-attachments-1')").run();
       database.prepare("INSERT OR IGNORE INTO meta VALUES('brainId',?)").run(this.brainId);
@@ -494,6 +503,32 @@ export class TaskAttachmentStore {
     });
   }
 
+  /** Trusted-user metadata lookup; never a model read, scope activation, or original-path grant. */
+  async outputHandleForUser(bindingTurnId: string, expectedSha256: string): Promise<ChatTaskAttachmentHandle> {
+    await this.initialize(); requireId(bindingTurnId, "output binding");
+    const id = this.database(database => database.prepare("SELECT id FROM attachments WHERE content_sha256=? AND json_extract(source_json,'$.outputBinding.bindingTurnId')=? AND state IN ('bound','retired') ORDER BY id LIMIT 1").get(expectedSha256, bindingTurnId)?.id);
+    if (typeof id !== "string") throw new Error("The exact retained output copy is unavailable.");
+    return (await this.userRetainedAuthority(id, expectedSha256)).attachment;
+  }
+
+  private async userRetainedAuthority(attachmentId: string, expectedSha256: string) {
+    await this.initialize(); requireId(attachmentId, "retained attachment id");
+    const owner = await this.readOwnerIdentity();
+    const row = this.database(database => database.prepare("SELECT * FROM attachments WHERE id=?").get(attachmentId)) as unknown as PersistedTaskAttachmentRow | undefined;
+    if (!row || row.brain_id !== this.brainId || !["bound", "retired"].includes(row.state) || row.content_sha256 !== expectedSha256 ||
+        !/^[a-f0-9]{64}$/.test(expectedSha256) || sha256(row.source_json) !== row.source_sha256)
+      throw new Error("Only this exact retained message attachment can be saved.");
+    validatedTaskAttachmentSource(JSON.parse(row.source_json));
+    const attachment = handle(row);
+    if (owner !== await this.readOwnerIdentity()) throw new Error("Retained file ownership changed.");
+    return { attachment, binding: { authorityKey: sha256(canonicalTaskAttachmentValue({ owner, manifest: row.manifest_sha256, source: row.source_sha256 })),
+      path: join(this.blobs, `${expectedSha256}.data`), contentSha256: expectedSha256, bytes: row.bytes } };
+  }
+
+  async retainedHandleForUser(attachmentId: string, expectedSha256: string): Promise<ChatTaskAttachmentHandle> {
+    return (await this.userRetainedAuthority(attachmentId, expectedSha256)).attachment;
+  }
+
   async removeStaged(attachmentId: string): Promise<boolean> {
     await this.initialize(); requireId(attachmentId, "attachment id");
     const removed = this.database((database) => {
@@ -590,7 +625,7 @@ export class TaskAttachmentStore {
     const row = this.database((database) => database.prepare("SELECT * FROM attachments WHERE id=?").get(attachmentId) as unknown as PersistedTaskAttachmentRow | undefined);
     if (!row || row.brain_id !== this.brainId || row.turn_id !== turnId || row.state !== "bound") throw new Error("Attachment is unavailable outside its exact chat task.");
     if (!/^[a-f0-9]{64}$/.test(row.content_sha256) || !/^[a-f0-9]{64}$/.test(row.source_sha256) ||
-        !Number.isSafeInteger(row.bytes) || row.bytes < 1 || sha256(row.source_json) !== row.source_sha256) {
+        !Number.isSafeInteger(row.bytes) || row.bytes < 0 || sha256(row.source_json) !== row.source_sha256) {
       throw new Error("Attachment source identity or provenance checksum failed.");
     }
     const source = validatedTaskAttachmentSource(JSON.parse(row.source_json) as TaskAttachmentPrivateSource);
@@ -623,6 +658,38 @@ export class TaskAttachmentStore {
     signal?.throwIfAborted(); await this.initialize(); requireId(turnId, "attachment turn id"); requireId(attachmentId, "attachment id");
     const authority = await this.readAuthority(turnId, attachmentId);
     return this.withVerifiedRead(turnId, attachmentId, authority, async () => authority.descriptor, signal);
+  }
+
+  /** Destination comes only from the native user save picker; never overwrite an existing file. */
+  async saveRetainedCopy(attachmentId: string, expectedSha256: string, destination: string): Promise<void> {
+    const authority = await this.userRetainedAuthority(attachmentId, expectedSha256), attachment = authority.attachment;
+    let created = false;
+    try {
+      await ensureDiskReserve(dirname(destination), attachment.bytes);
+      await this.readVerifier.withVerifiedFile(authority.binding, async () => {
+        if ((await this.userRetainedAuthority(attachmentId, expectedSha256)).binding.authorityKey !== authority.binding.authorityKey)
+          throw new Error("Retained output changed during its explicit save.");
+      }, async source => {
+        const output = await open(destination, "wx", 0o600); created = true;
+        try {
+          const hash = createHash("sha256");
+          this.readVerifier.reserveMemory(64 * 1024, "Saving one retained file copy");
+          const buffer = Buffer.alloc(64 * 1024); let offset = 0;
+          while (offset < attachment.bytes) {
+            const read = await source.read(buffer, 0, Math.min(buffer.length, attachment.bytes - offset), offset);
+            if (!read.bytesRead) throw new Error("Retained attachment ended before its exact byte coverage.");
+            const bytes = buffer.subarray(0, read.bytesRead); hash.update(bytes); await output.writeFile(bytes); offset += read.bytesRead;
+          }
+          if (hash.digest("hex") !== expectedSha256 || (await output.stat()).size !== attachment.bytes)
+            throw new Error("Saved attachment bytes differ from their immutable receipt.");
+          await output.sync();
+        } finally { await output.close(); }
+      });
+    } catch (error) {
+      if (created) await rm(destination, { force: true }).catch(() => undefined);
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("Choose a new file name; the existing file was not overwritten.");
+      throw error;
+    }
   }
 
   async readForTurn(turnId: string, attachmentId: string, offset = 0, maximumBytes = 64 * 1024, signal?: AbortSignal, entryPath?: string): Promise<ChatTaskAttachmentReadResult> {

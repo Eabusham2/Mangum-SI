@@ -1,4 +1,5 @@
 import type { BrainStorageOperationEvent } from "../../src/shared/types";
+import type { CognitionProgress } from "../../src/shared/cognition";
 
 /** Test-only inert transport; never a production preload capability. */
 export interface WholeAppCompositionControl {
@@ -7,6 +8,8 @@ export interface WholeAppCompositionControl {
     receipts: Array<{ operation: string; turnId?: string; detail?: string }>;
     denied: string[]; models: 0; hostEffects: 0 };
   start(): void;
+  cognition(progress: CognitionProgress): void;
+  completeGeneration(): void;
   openingText(): void;
   ponder(): Promise<void>;
   toolDuringPonder(): Promise<void>;

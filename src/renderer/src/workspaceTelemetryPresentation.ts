@@ -1,4 +1,5 @@
 import type { WorkspaceSnapshot } from "../../shared/types";
+import { contextObservation } from "../../shared/liveContextTelemetry";
 
 export type CurrentExperienceState = "idle" | "responding" | "saving";
 
@@ -84,19 +85,29 @@ export function workspaceTelemetryPresentation(input: {
   workspace: WorkspaceSnapshot;
   delta?: WorkspaceTelemetryDelta;
   currentExperience: CurrentExperienceState;
+  activeTurnId?: string | null;
+  nowMs?: number;
 }): WorkspaceTelemetryPresentation {
   const { workspace, delta, currentExperience } = input;
   const context = workspace.contextWindow;
+  const observation = workspace.contextObservation;
+  const live = currentExperience === "responding" && observation?.state === "live" &&
+    observation.measurement.brainId === workspace.brainId &&
+    (input.activeTurnId === undefined || observation.measurement.turnId === input.activeTurnId) &&
+    contextObservation(observation.measurement, input.nowMs).state === "live" ? observation.measurement : undefined;
   const recent = integer(context.recentTokenCount);
   const evictions = integer(context.evictions);
-  const capacity = Math.max(1, context.capacityTokens);
-  const occupancy = Math.min(100, (context.tokenCount / capacity) * 100);
+  const displayedCount = live?.tokenCount ?? context.tokenCount;
+  const displayedCapacity = live?.capacityTokens ?? context.capacityTokens;
+  const capacity = Math.max(1, displayedCapacity);
+  const occupancy = Math.min(100, (displayedCount / capacity) * 100);
   const measuredAt = workspace.learning?.measuredAt ?? context.updatedAt;
   const fast = workspace.learning?.fastNeuralMemory;
   const background = workspace.learning?.backgroundParameters;
-  const contextText =
-    `${context.tokenCount.toLocaleString()} / ${context.capacityTokens.toLocaleString()} temporary tokens` +
-    ` · ${recent.toLocaleString()} recent · ${evictions.toLocaleString()} evicted`;
+  const contextText = live
+    ? `${displayedCount.toLocaleString()} / ${displayedCapacity.toLocaleString()} context tokens · Live`
+    : `${context.tokenCount.toLocaleString()} / ${context.capacityTokens.toLocaleString()} temporary tokens · Saved` +
+      (currentExperience === "responding" ? " · live reading unavailable" : ` · ${recent.toLocaleString()} recent · ${evictions.toLocaleString()} evicted`);
   const deltaText = delta
     ? ` Since the prior committed measurement: ${signed(delta.temporaryTokens)} temporary, ` +
       `${signed(delta.recentTokens)} recent, ${signed(delta.evictions)} evictions, ` +
@@ -109,12 +120,15 @@ export function workspaceTelemetryPresentation(input: {
       `${signed(delta.connectionUpdates)} connection updates · ` +
       `${signed(delta.parameterSteps)} optimizer steps (all training)`
     : "Waiting for the next committed measurement";
-  const contextAriaLabel =
-    `Temporary context uses ${context.tokenCount.toLocaleString()} of ` +
+  const contextAriaLabel = live
+    ? `Live current context uses ${displayedCount.toLocaleString()} of ${displayedCapacity.toLocaleString()} tokens, ${occupancy.toFixed(1)} percent. ` +
+      `Observed ${measuredTime(live.observedAt)} from the active native input window, including exact memory-data tokens when admitted. ` +
+      "Recent-memory and learning counters remain separate saved measurements."
+    : `Last saved temporary context uses ${context.tokenCount.toLocaleString()} of ` +
     `${context.capacityTokens.toLocaleString()} tokens, ${occupancy.toFixed(1)} percent. ` +
     `${recent.toLocaleString()} tokens are recent and ${evictions.toLocaleString()} ` +
     `capacity or decay evictions have been measured. Updated ${measuredTime(context.updatedAt)}.` +
-    deltaText;
+    deltaText + (currentExperience === "responding" ? " A current in-flight context reading is unavailable." : "");
 
   const experienceText = currentExperience === "responding"
     ? "Response in progress · fast synapse receipt pending"
@@ -173,7 +187,7 @@ export function workspaceTelemetryPresentation(input: {
 
   const boundary = workspace.freshAttentionBoundary;
   const freshAttentionText =
-    boundary && context.tokenCount === 0 && recent === 0
+    boundary && currentExperience === "idle" && !live && context.tokenCount === 0 && recent === 0
       ? `Fresh attention reached 0 temporary tokens · ` +
         `${boundary.messagesPreserved.toLocaleString()} messages and learned neural state preserved`
       : undefined;

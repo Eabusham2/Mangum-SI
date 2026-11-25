@@ -1,0 +1,10 @@
+{
+  "format": "omni-standard-architecture-readiness",
+  "version": 1,
+  "runtimeProfile": "native-standard16-overlapping-regional-v2",
+  "publicAvailability": "available",
+  "requiredSharedMechanisms": 6,
+  "acceptedSharedMechanisms": 0,
+  "wholeLifecycleAccepted": false,
+  "acceptedSourceSha256": null
+}

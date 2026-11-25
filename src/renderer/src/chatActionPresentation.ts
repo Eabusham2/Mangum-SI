@@ -110,7 +110,7 @@ export function chatActionSearchActivity(
   action: StructuredAction,
   state: ActionEvent["state"]
 ): string | null {
-  if (action.kind !== "tool" || !action.toolId?.startsWith("web.")) return null;
+  if (action.kind !== "tool" || action.toolId !== "web.search") return null;
   const candidate = [
     action.arguments.query,
     action.arguments.q,
@@ -120,7 +120,7 @@ export function chatActionSearchActivity(
   if (typeof candidate !== "string") return null;
   const value = candidate.replace(/\s+/g, " ").trim();
   const bounded = value.length > 120 ? `${value.slice(0, 119).trimEnd()}…` : value;
-  const verb = state === "running" || state === "proposed" || state === "approval-required"
+  const verb = state === "running"
     ? "Searching"
     : state === "complete"
       ? "Searched"

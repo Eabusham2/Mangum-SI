@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import { requireCatalogMemoryHeadroom } from "../src/main/catalogMemoryAdmission";
 
 describe("catalog allocation admission", () => {
+  it("retires prior-session runtime caps before the first saved-catalog read", () => {
+    const source = readFileSync(new URL("../src/main/index.ts", import.meta.url), "utf8");
+    const bootstrap = source.slice(source.indexOf("async function bootstrap()"));
+    const retire = bootstrap.indexOf("registry.beginRuntimeSession()");
+    expect(retire).toBeGreaterThan(bootstrap.indexOf("const registry = sharedResources"));
+    expect(retire).toBeLessThan(bootstrap.indexOf("await repository.initialize()"));
+    expect(bootstrap.match(/registry\.beginRuntimeSession\(\)/g)).toHaveLength(1);
+  });
   const reading = { residentBytes: 300, selectedCeilingBytes: 500, freeBytes: 2000, heapAvailableBytes: 2000 };
   it("honors the current selected app-family ceiling without rounding it upwards", () => {
     expect(() => requireCatalogMemoryHeadroom(200, reading)).not.toThrow();

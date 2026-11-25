@@ -75,6 +75,13 @@ type PluginBrainAuthority = Pick<BrainService,
   "setToolPermission"
 > & Partial<Pick<BrainService, "learnLoadedStructuredExperience" | "requireInstanceLoaded">>;
 
+/** Main's reviewed settings bridge, not renderer-supplied authorization. */
+export interface PluginInstanceAccessExpectation {
+  catalogRevision: number;
+  instanceRevision: number | null;
+  policyRevision: number;
+}
+
 /**
  * Installation catalog plus the declarative custom-tool resolver.
  *
@@ -243,6 +250,12 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     const schemas: ExternalToolSchema[] = [...next].map(([id, value]) => ({
       id,
       actions: value.tool.actions.map((action) => action.id),
+      actionTitles: Object.fromEntries(value.tool.actions.filter(action => action.title).map(action => [action.id, action.title!])),
+      ...(value.tool.icon ? { icon: structuredClone(value.tool.icon) } : {}),
+      ...(value.tool.actions.some(action => action.icon) ? { actionIcons: Object.fromEntries(value.tool.actions.filter(action => action.icon)
+        .map(action => [action.id, structuredClone(action.icon!)])) } : {}),
+      actionInputSchemas: Object.fromEntries(value.tool.actions.filter(action => action.inputSchema)
+        .map(action => [action.id, structuredClone(action.inputSchema!)])),
       ...(value.tool.actions.length === 1 && value.tool.actions[0]?.inputSchema
         ? { inputSchema: structuredClone(value.tool.actions[0].inputSchema) }
         : {})
@@ -269,6 +282,14 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     return installed;
   }
 
+  /** Main-only, after an exact one-use model-tool addition approval. */
+  async installModelTool(brainId: string, value: unknown, sourceLabel?: string): Promise<PluginInstallResult> {
+    const installed = await this.catalog.installModelTool(brainId, value, sourceLabel);
+    await this.syncSchemas();
+    if (installed.installed) this.publishCatalog(installed.entry);
+    return installed;
+  }
+
   async installFile(path: string): Promise<PluginInstallResult> {
     const installed = await this.catalog.importFile(path);
     await this.syncSchemas();
@@ -283,30 +304,34 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     return installed;
   }
 
-  async activate(pluginId: string, contentSha256: string): Promise<PluginCatalogEntry> {
-    const release = this.beginPluginMutation(pluginId);
+  async activate(pluginId: string, contentSha256: string, expectedRevision?: number): Promise<PluginCatalogEntry> {
+    let release = expectedRevision === undefined ? this.beginPluginMutation(pluginId) : undefined;
     try {
-      const entry = await this.catalog.activate(pluginId, contentSha256);
+      const entry = await this.catalog.activate(pluginId, contentSha256, expectedRevision,
+        expectedRevision === undefined ? undefined : () => { release = this.beginPluginMutation(pluginId); });
       await this.syncSchemas();
       this.publishCatalog(entry);
       return entry;
-    } finally { release(); }
+    } finally { release?.(); }
   }
 
   async setEnabled(
     pluginId: string,
     enabled: boolean,
     expectedContentSha256: string,
-    expectedRevision: number
+    expectedRevision: number,
+    /** Main's reviewed-model bridge only; never read from model arguments. */
+    deferCancellationUntilCommit?: true
   ): Promise<PluginCatalogEntry> {
-    const release = this.beginPluginMutation(pluginId);
+    let release = deferCancellationUntilCommit ? undefined : this.beginPluginMutation(pluginId);
     let entry: PluginCatalogEntry | undefined;
     try {
       const packageValue = await this.catalog.package(pluginId, expectedContentSha256);
       const semantic = pluginSemanticLearningExperience(packageValue, expectedContentSha256);
       const committed = await this.catalog.setEnabled(
         pluginId, enabled, expectedContentSha256, expectedRevision,
-        enabled ? semantic.sha256 : undefined
+        enabled ? semantic.sha256 : undefined,
+        deferCancellationUntilCommit ? () => { release = this.beginPluginMutation(pluginId); } : undefined
       );
       entry = committed;
       if (enabled) {
@@ -330,7 +355,7 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
       await this.syncSchemas().catch(() => undefined);
       if (rolledBack) this.publishCatalog(rolledBack);
       throw error;
-    } finally { release(); }
+    } finally { release?.(); }
   }
 
   exportFile(
@@ -481,6 +506,7 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
         toolPermissions: structuredClone(selection.reviewedAccess.toolPermissions),
         requestId: `plugin-fork-${digest(`${sourceBrainId}\0${targetBrainId}\0${selection.pluginId}`).slice(0, 64)}`
       });
+      await this.catalog.inheritModelTool(sourceBrainId, targetBrainId, selection.pluginId, selection.contentSha256);
       const copiedSemantic = await this.catalog.semanticLearning(
         targetBrainId, selection.pluginId, selection.contentSha256
       );
@@ -835,13 +861,21 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     }
   }
 
-  async setInstanceAccess(request: PluginInstanceAccessRequest): Promise<PluginInstanceAccess> {
+  async setInstanceAccess(request: PluginInstanceAccessRequest, expected?: PluginInstanceAccessExpectation): Promise<PluginInstanceAccess> {
+    if (expected) {
+      expected = { ...expected };
+      if (!Number.isSafeInteger(expected.catalogRevision) || expected.catalogRevision < 1
+          || expected.instanceRevision !== null && (!Number.isSafeInteger(expected.instanceRevision) || expected.instanceRevision < 1)
+          || !Number.isSafeInteger(expected.policyRevision) || expected.policyRevision < 1)
+        throw new Error("Plugin settings require exact current catalog, instance and host-policy revisions.");
+    }
     const key = `${request.brainId}:${request.pluginId}`;
     const prior = this.accessQueues.get(key) ?? Promise.resolve();
     const operation = prior.catch(() => undefined).then(async () => {
-      const release = this.beginPluginMutation(request.pluginId, request.brainId);
-      try { return await this.setInstanceAccessLocked(request); }
-      finally { release(); }
+      let release = expected ? undefined : this.beginPluginMutation(request.pluginId, request.brainId);
+      try { return await this.setInstanceAccessLocked(request, expected,
+        expected ? () => { release = this.beginPluginMutation(request.pluginId, request.brainId); } : undefined); }
+      finally { release?.(); }
     });
     const tail = operation.then(() => undefined, () => undefined);
     this.accessQueues.set(key, tail);
@@ -857,6 +891,33 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     finally { if (this.accessQueues.get(key) === tail) this.accessQueues.delete(key); }
   }
 
+  /** Main's approved tool-maker publication does not edit existing grants.
+   * New Ask rows are ensured separately; a concurrent human Off always wins. */
+  async setModelToolInstanceAccess(request: PluginInstanceAccessRequest,
+    expected?: { catalogRevision: number; instanceRevision: number | null }): Promise<PluginInstanceAccess> {
+    const key = `${request.brainId}:${request.pluginId}`;
+    const prior = this.accessQueues.get(key) ?? Promise.resolve();
+    const operation = prior.catch(() => undefined).then(async () => {
+      const release = this.beginPluginMutation(request.pluginId, request.brainId);
+      try {
+        if (!await this.catalog.ownsModelTool(request.brainId, request.pluginId, request.contentSha256))
+          throw new Error("This brain does not own the approved model tool package.");
+        const packageValue = await this.catalog.package(request.pluginId, request.contentSha256);
+        const current = new Map((await this.brain.listToolPermissions(request.brainId)).map(row => [row.toolId, row.level]));
+        const exact: PluginInstanceAccessRequest = { ...request, toolPermissions: packageValue.manifest.tools.map(tool => ({
+          toolId: pluginToolId(request.pluginId, tool.id), level: current.get(pluginToolId(request.pluginId, tool.id)) ?? "off"
+        })) };
+        await this.catalog.setInstanceAccess(exact, request.enabled ? pluginSemanticLearningExperience(packageValue, request.contentSha256).sha256 : undefined, expected);
+        if (request.enabled) await this.queueSemanticLearning(request.brainId, request.pluginId, request.contentSha256);
+        return (await this.instance(request.brainId, request.pluginId))!;
+      } finally { release(); }
+    });
+    const tail = operation.then(() => undefined, () => undefined);
+    this.accessQueues.set(key, tail);
+    try { const access = await operation; this.publishInstance(access); return access; }
+    finally { if (this.accessQueues.get(key) === tail) this.accessQueues.delete(key); }
+  }
+
   private policyRevision(records: readonly ToolPermissionRecord[]): number {
     const revisions = records.map((record) => record.revision)
       .filter((revision): revision is number => Number.isSafeInteger(revision) && Number(revision) >= 1);
@@ -864,12 +925,15 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     return Math.max(...revisions);
   }
 
-  private async setInstanceAccessLocked(request: PluginInstanceAccessRequest): Promise<PluginInstanceAccess> {
+  private async setInstanceAccessLocked(request: PluginInstanceAccessRequest, expected?: PluginInstanceAccessExpectation,
+    onAuthorizedCommit?: () => void): Promise<PluginInstanceAccess> {
     const packageValue = await this.catalog.package(request.pluginId, request.contentSha256);
     const semantic = pluginSemanticLearningExperience(packageValue, request.contentSha256);
     const expectedToolIds = packageValue.manifest.tools.map((tool) => pluginToolId(request.pluginId, tool.id));
     const current = await this.brain.listToolPermissions(request.brainId);
     let expectedPolicyRevision = this.policyRevision(current);
+    if (expected && expectedPolicyRevision !== expected.policyRevision)
+      throw new Error("Plugin host permissions changed before access publication; retain the newer policy.");
     const prior = new Map<string, ToolPermissionRecord>();
     for (const id of expectedToolIds) {
       const record = current.find((permission) => permission.toolId === id);
@@ -878,7 +942,14 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     const selections = new Map(request.toolPermissions.map((permission) => [permission.toolId, permission.level]));
     // Suspend resolver authority before the first host-policy write. This is a
     // visible staged state, not a false cross-database atomicity claim.
-    await this.catalog.setInstanceAccess({ ...request, enabled: false });
+    let publication = await this.catalog.setInstanceAccess({ ...request, enabled: false }, undefined,
+      expected ? { catalogRevision: expected.catalogRevision, instanceRevision: expected.instanceRevision } : undefined,
+      onAuthorizedCommit);
+    const disableOwnPublication = async (): Promise<void> => {
+      if (expected && publication.enabled === false) return;
+      publication = await this.catalog.setInstanceAccess({ ...request, enabled: false }, undefined,
+        expected ? { catalogRevision: expected.catalogRevision, instanceRevision: publication.revision } : undefined);
+    };
     const applied: Array<{
       toolId: string;
       beforeLevel: ToolPermissionRecord["level"];
@@ -905,19 +976,20 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
         expectedPolicyRevision = this.policyRevision(permissions);
       }
       if (!request.enabled) return (await this.instance(request.brainId, request.pluginId))!;
-      await this.catalog.setInstanceAccess(request, semantic.sha256);
+      publication = await this.catalog.setInstanceAccess(request, semantic.sha256,
+        expected ? { catalogRevision: expected.catalogRevision, instanceRevision: publication.revision } : undefined);
       const confirmed = await this.brain.listToolPermissions(request.brainId);
       for (const mutation of applied) {
         const currentRecord = confirmed.find((permission) => permission.toolId === mutation.toolId);
         if (currentRecord?.level !== mutation.afterLevel || currentRecord.revision !== mutation.appliedRevision) {
-          await this.catalog.setInstanceAccess({ ...request, enabled: false });
+          await disableOwnPublication();
           throw new Error("Plugin policy changed before access publication; the plugin remains disabled for review.");
         }
       }
       await this.queueSemanticLearning(request.brainId, request.pluginId, request.contentSha256);
       return (await this.instance(request.brainId, request.pluginId))!;
     } catch (error) {
-      await this.catalog.setInstanceAccess({ ...request, enabled: false }).catch(() => undefined);
+      await disableOwnPublication().catch(() => undefined);
       if (request.enabled) for (const mutation of applied.reverse()) {
         // Roll back only the exact revision this operation still owns. A newer
         // human Off or another reviewed edit always wins.
@@ -977,7 +1049,9 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
       pluginId: entry.pluginId,
       pluginName: entry.name,
       contentSha256: entry.activeContentSha256,
-      catalogRevision: this.catalog.revision(),
+      // Authority belongs to this immutable package and this brain's access,
+      // not unrelated packages installed while an approved call is running.
+      catalogRevision: entry.revision,
       instanceRevision: access.revision,
       outerToolId: invocation.toolId,
       outerAction: invocation.action,

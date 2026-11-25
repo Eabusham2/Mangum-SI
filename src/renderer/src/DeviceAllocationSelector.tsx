@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { OmniApi, SystemRamMode } from "../../shared/types";
-import { DEFAULT_DEVICE_RESOURCE_SETTINGS, retainedDeviceStorageSupported, type DeviceResourceAllocation, type DeviceResourcePlan,
+import type { RemoteHostingApi, RemoteHostingContext } from "../../shared/remoteHosting";
+import { DEFAULT_DEVICE_RESOURCE_SETTINGS, defaultDeviceAllocationEnabled, retainedDeviceStorageSupported, deviceTensorTransportSupported, type DeviceResourceAllocation, type DeviceResourcePlan,
   type DeviceResourceSettings, type DeviceResourceTopology, type ResourceDevice } from "../../shared/deviceResources";
 import "./deviceAllocation.css";
 
-type Catalog = Pick<OmniApi["catalog"], "deviceTopology" | "selectSpillPools">;
+type Catalog = Pick<OmniApi["catalog"], "deviceTopology" | "selectSpillPools"> & Pick<OmniApi["catalog"], "configureSpillPools">;
 export type DeviceAllocationChange = (settings: DeviceResourceSettings, selectionId?: string) => void;
+const currentHostingApi = (): Pick<RemoteHostingApi, "context"> | undefined => typeof window === "undefined" ? undefined : window.omni?.remoteHosting;
 
 /** Legacy and per-device RAM controls describe one ceiling, never two budgets. */
 export function synchronizeDeviceRam(settings: DeviceResourceSettings | undefined, mode: SystemRamMode, percent: number): DeviceResourceSettings | undefined {
@@ -18,12 +20,12 @@ export function deviceAllocationChoice(device: ResourceDevice, settings: DeviceR
   ramMode: SystemRamMode, ramPercent: number): DeviceResourceAllocation {
   const stored = settings?.allocations.find((entry) => entry.deviceId === device.id);
   if (stored) return { ...stored };
-  return { deviceId: device.id, enabled: device.kind === "ram" || device.kind === "storage" || device.nativeComputeSupported,
+  return { deviceId: device.id, enabled: defaultDeviceAllocationEnabled(device),
     mode: device.kind === "ram" ? ramMode : "auto", percent: device.kind === "ram" ? Math.max(30, ramPercent) : 90, autoIncrease: false };
 }
 
 export function deviceAvailability(device: ResourceDevice): string | undefined {
-  if (device.kind !== "storage" && !device.nativeComputeSupported && !retainedDeviceStorageSupported(device)) return device.unavailableReason || "Native computation and verified tensor storage are unavailable on this device.";
+  if (device.kind !== "storage" && !device.nativeComputeSupported && !retainedDeviceStorageSupported(device) && !deviceTensorTransportSupported(device)) return device.storageUnavailableReason || device.unavailableReason || "Native computation and verified tensor storage are unavailable on this device.";
   if (device.kind === "storage") {
     if (device.readOnly) return "This filesystem is read-only.";
     if (!device.poolDirectory || !device.filesystemDeviceId || device.memoryGroupId === "darwin:storage-unverified") return "Physical storage identity is not verified.";
@@ -62,7 +64,7 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
         ? plan?.appliedStorage?.groups.find((group) => group.memoryGroupId === device.memoryGroupId) : undefined;
       const controlsDisabled = Boolean(disabled || !choice.enabled || unavailable && !reviewedCpuFallback || !configurable);
       return <article key={device.id} className="device-allocation-card" aria-label={`${device.label} allocation`}>
-        <div className="device-allocation-card__heading"><h3>{device.label}</h3><span>{device.kind === "gpu" ? device.unifiedMemory ? "Unified GPU" : "GPU / VRAM" : device.kind === "ram" ? "System RAM" : device.kind === "storage" ? "Drive" : "NPU"}</span></div>
+        <div className="device-allocation-card__heading"><h3>{device.label}</h3><span>{device.kind === "gpu" ? device.unifiedMemory ? "Unified GPU" : "GPU / VRAM" : device.kind === "ram" ? "System RAM" : device.kind === "storage" ? "Drive" : device.kind.toUpperCase()}</span></div>
         {configurable ? <label className="device-allocation-check"><input type="checkbox" aria-label={`Enable ${device.label}`} checked={choice.enabled}
           disabled={disabled || Boolean(unavailable && !choice.enabled && !reviewedCpuFallback)} onChange={(event) => update(device, { enabled: event.target.checked })} /> Enabled for this instance</label>
           : <p className="device-allocation-note">Default checkpoint/spill volume; select this folder to customize its spill budget.</p>}
@@ -70,7 +72,9 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
         {!device.nativeComputeSupported && retainedDeviceStorageSupported(device) ? <p className="device-allocation-note">Retained working-memory storage is supported. {device.unavailableReason || "Native packed computation is unavailable."} Enabling storage does not authorize a compute fallback route.</p> : null}
         {reviewedCpuFallback ? <p className="device-allocation-note">A selected manual route explicitly permits packed CPU-tile fallback. This does not provide a native CUDA kernel or a measured speedup.</p> : null}
         {device.kind === "storage" && settings?.allowStorageSpill === false ? <p className="device-allocation-note">Storage overflow is off; this drive preference is inactive.</p> : null}
-        {shared.length ? <p className="device-allocation-shared">Same physical pool as {shared.map((entry) => entry.label).join(", ")}. These bytes are not added together.</p> : null}
+        {shared.length ? <p className="device-allocation-shared">{device.memoryGroupId.endsWith("unverified")
+          ? <>Physical sharing with {shared.map((entry) => entry.label).join(", ")} could not be verified. Capacity is counted conservatively, not added together.</>
+          : <>Same physical pool as {shared.map((entry) => entry.label).join(", ")}. These bytes are not added together.</>}</p> : null}
         <dl className="device-allocation-readings"><div><dt>{device.kind === "storage" ? "Volume capacity" : "Physical capacity"}</dt><dd>{capacity(device.totalBytes)}</dd></div>
           <div><dt>Available (snapshot)</dt><dd>{capacity(device.availableBytes)}</dd></div>
           {device.kind !== "storage" ? <div><dt>Allocated / reserved</dt><dd>{capacity(device.allocatedBytes)} / {capacity(device.reservedBytes)}</dd></div> : null}
@@ -93,6 +97,10 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
         <details><summary>Identity and measured speed</summary><dl className="device-allocation-readings">
           <div><dt>Stable device ID</dt><dd>{device.id}</dd></div><div><dt>Physical memory group</dt><dd>{device.memoryGroupId}</dd></div>
           <div><dt>Backend</dt><dd>{device.backend}{device.executionDevice ? ` · ${device.executionDevice}` : ""}</dd></div>
+          {device.allocatorLimitSupported !== undefined ? <div><dt>Allocation control</dt><dd>{device.allocatorLimitSupported ? "Runtime allocator limit" : "Cooperative allocation monitoring"}</dd></div> : null}
+          {budget?.demandAutoIncrease?.raised ? <><div><dt>Starting ceiling</dt><dd>{capacity(budget.baselineCeilingBytes)}</dd></div>
+            <div><dt>Effective allocation after demand increase</dt><dd>{capacity(budget.ceilingBytes)}{budget.effectivePercent == null ? "" : ` · ${budget.effectivePercent}% of safe capacity`}</dd></div></> : null}
+          {budget?.authorizedMaximumBytes !== undefined ? <div><dt>Automatic increase maximum</dt><dd>{capacity(budget.authorizedMaximumBytes)}</dd></div> : null}
           <div><dt>{device.measurement?.scope === "durable-file-write" ? "Durable write" : device.measurement?.scope === "device-transfer" ? "Device transfer" : "Memory copy"}</dt><dd>{rate(device.measurement?.bytesPerSecond)}</dd></div>
           {device.measurement ? <div><dt>Measurement</dt><dd>{device.measurement.runs} runs · {capacity(device.measurement.sampleBytes)} per run · {new Date(device.measurement.measuredAt).toLocaleString()}</dd></div> : null}
           {device.poolDirectory ? <div><dt>Pool directory</dt><dd>{device.poolDirectory}</dd></div> : null}
@@ -115,39 +123,89 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
   </>;
 }
 
-export function DeviceAllocationSelector({ settings, ramMode, ramPercent, onChange, catalog, brainId, disabled, plan, planPending }: {
+export function DeviceAllocationSelector({ settings, ramMode, ramPercent, onChange, onTopology, catalog, brainId, disabled, plan, planPending,
+  hostingContext, hostingApi = currentHostingApi() }: {
   settings?: DeviceResourceSettings; ramMode: SystemRamMode; ramPercent: number; onChange: DeviceAllocationChange;
   catalog?: Catalog; brainId?: string; disabled?: boolean; plan?: DeviceResourcePlan; planPending?: boolean;
+  /** Observed labels only; the consumer must keep plan budgets authoritative. */
+  onTopology?: (topology: DeviceResourceTopology) => void;
+  hostingContext?: RemoteHostingContext; hostingApi?: Pick<RemoteHostingApi, "context">;
 }) {
   const headingId = useId();
   const [topology, setTopology] = useState<DeviceResourceTopology>();
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const generation = useRef(0), alive = useRef(true), value = useRef(settings), change = useRef(onChange);
+  const topologyListener = useRef(onTopology); topologyListener.current = onTopology;
+  const selectionFlight = useRef<object | undefined>(undefined);
   value.current = settings; change.current = onChange;
   const pathsKey = JSON.stringify(settings?.storageDirectories ?? []);
+  const scopeKey = JSON.stringify([brainId ?? null, pathsKey, hostingContext?.mode ?? null, hostingContext?.host?.id ?? null]);
+  const owner = useRef({ catalog, hostingApi, scopeKey }); owner.current = { catalog, hostingApi, scopeKey };
+  const [hostMode, setHostMode] = useState<{ scopeKey: string; api?: Pick<RemoteHostingApi, "context">; mode: "local" | "remote" | "unavailable" }>();
+  const [hostError, setHostError] = useState("");
+  const [serverFoldersOpen, setServerFoldersOpen] = useState(false), [serverFolders, setServerFolders] = useState("");
+  const contextGeneration = useRef(0);
+  const mode = hostingContext?.mode ?? (!hostingApi ? "local" : hostMode?.scopeKey === scopeKey && hostMode.api === hostingApi ? hostMode.mode : "pending");
+  const current = (): boolean => alive.current && owner.current.scopeKey === scopeKey && owner.current.catalog === catalog && owner.current.hostingApi === hostingApi;
+  useEffect(() => {
+    const request = ++contextGeneration.current; setServerFoldersOpen(false); setHostError("");
+    if (hostingContext || !hostingApi) return;
+    void hostingApi.context().then(context => {
+      if (!current() || contextGeneration.current !== request) return;
+      if (context.mode !== "local" && context.mode !== "remote") throw new Error("Unknown host");
+      setHostMode({ scopeKey, api: hostingApi, mode: context.mode });
+    }).catch(() => {
+      if (current() && contextGeneration.current === request) { setHostMode({ scopeKey, api: hostingApi, mode: "unavailable" }); setHostError("Hosting location is unavailable. Refresh the workspace before selecting spill folders."); }
+    });
+    return () => { contextGeneration.current++; };
+  }, [hostingApi, scopeKey]);
   const discover = useCallback(async (measure = false) => {
     if (!catalog?.deviceTopology) return;
     const request = ++generation.current; setBusy(true); setError("");
     try {
       const result = await catalog.deviceTopology({ measure, storageDirectories: JSON.parse(pathsKey) as string[] });
-      if (alive.current && request === generation.current) setTopology(result);
-    } catch (reason) { if (alive.current && request === generation.current) setError(reason instanceof Error ? reason.message : "Device discovery is unavailable."); }
-    finally { if (alive.current && request === generation.current) setBusy(false); }
-  }, [catalog, pathsKey]);
-  useEffect(() => { alive.current = true; void discover(false); return () => { alive.current = false; generation.current += 1; }; }, [discover]);
+      if (alive.current && owner.current.scopeKey === scopeKey && owner.current.catalog === catalog && request === generation.current) {
+        setTopology(result);
+        topologyListener.current?.(result);
+      }
+    } catch (reason) { if (alive.current && owner.current.scopeKey === scopeKey && owner.current.catalog === catalog && request === generation.current) setError(reason instanceof Error ? reason.message : "Device discovery is unavailable."); }
+    finally { if (alive.current && owner.current.scopeKey === scopeKey && owner.current.catalog === catalog && request === generation.current) setBusy(false); }
+  }, [catalog, pathsKey, scopeKey]);
+  useEffect(() => { alive.current = true; selectionFlight.current = undefined; void discover(false); return () => { alive.current = false; generation.current += 1; selectionFlight.current = undefined; }; }, [discover]);
+  const applySelection = (selection: { selectionId: string; directories: string[] }) => {
+    const previous = baseSettings(value.current);
+    const removed = new Set((topology?.devices ?? []).filter((device) => device.kind === "storage" && device.poolDirectory &&
+      previous.storageDirectories.includes(device.poolDirectory) && !selection.directories.includes(device.poolDirectory)).map((device) => device.id));
+    change.current({ ...previous, storageDirectories: selection.directories, allocations: previous.allocations.filter((entry) => !removed.has(entry.deviceId)) }, brainId ? undefined : selection.selectionId);
+  };
   const choose = async () => {
-    if (!catalog || busy || disabled) return;
+    if (!catalog || busy || selectionFlight.current || disabled || !current() || mode === "pending" || mode === "unavailable") return;
+    if (mode === "remote") {
+      if (!catalog.configureSpillPools) return;
+      setServerFolders((value.current?.storageDirectories ?? []).join("\n")); setServerFoldersOpen(true); return;
+    }
+    const request = ++generation.current, flight = {}; selectionFlight.current = flight;
     setBusy(true); setError("");
     try {
       const selection = await catalog.selectSpillPools(brainId);
-      if (!selection || !alive.current) return;
-      const previous = baseSettings(value.current);
-      const removed = new Set((topology?.devices ?? []).filter((device) => device.kind === "storage" && device.poolDirectory &&
-        previous.storageDirectories.includes(device.poolDirectory) && !selection.directories.includes(device.poolDirectory)).map((device) => device.id));
-      change.current({ ...previous, storageDirectories: selection.directories, allocations: previous.allocations.filter((entry) => !removed.has(entry.deviceId)) }, brainId ? undefined : selection.selectionId);
-    } catch (reason) { if (alive.current) setError(reason instanceof Error ? reason.message : "Drive selection failed."); }
-    finally { if (alive.current) setBusy(false); }
+      if (!selection || !current() || request !== generation.current) return;
+      applySelection(selection);
+    } catch (reason) { if (current() && request === generation.current) setError(reason instanceof Error ? reason.message : "Drive selection failed."); }
+    finally { if (current() && request === generation.current && selectionFlight.current === flight) { selectionFlight.current = undefined; setBusy(false); } }
   };
+  const applyServerFolders = async () => {
+    if (!catalog?.configureSpillPools || busy || selectionFlight.current || disabled || mode !== "remote" || !current()) return;
+    const request = ++generation.current, flight = {}; selectionFlight.current = flight;
+    const directories = [...new Set(serverFolders.split(/\r?\n/).map(path => path.trim()).filter(Boolean))];
+    setBusy(true); setError("");
+    try {
+      const selection = await catalog.configureSpillPools({ ...(brainId ? { brainId } : {}), directories });
+      if (!current() || request !== generation.current) return;
+      applySelection(selection); setServerFoldersOpen(false);
+    } catch { if (current() && request === generation.current) setError("The server could not authorize those spill folders. Use existing absolute folders on that server and try again."); }
+    finally { if (current() && request === generation.current && selectionFlight.current === flight) { selectionFlight.current = undefined; setBusy(false); } }
+  };
+  const canSelectFolders = mode === "remote" ? Boolean(catalog?.configureSpillPools) : mode === "local" && Boolean(catalog?.selectSpillPools);
   return <section className="device-allocation-selector" aria-labelledby={headingId} aria-busy={busy}>
     <div className="device-allocation-heading"><div><h3 id={headingId}>Per-device allocation</h3><p>Choose eligible RAM, accelerator and drive pools. Actual saved-state fit is checked by the runtime; GPU capacities are not treated as one interchangeable pool.</p></div>
       <div className="device-allocation-actions">
@@ -155,17 +213,27 @@ export function DeviceAllocationSelector({ settings, ramMode, ramPercent, onChan
         <button type="button" className="button" disabled={disabled || busy || !catalog?.deviceTopology} onClick={() => void discover(true)}>{busy ? "Reading devices…" : "Measure transfer rates"}</button>
       </div></div>
     {!catalog?.deviceTopology ? <p>Device discovery requires the desktop runtime.</p> : null}
+    {hostError ? <p className="device-allocation-warning" role="alert">{hostError}</p> : null}
+    {mode === "pending" ? <p role="status">Checking which host owns these resources…</p> : null}
+    {mode === "remote" && !catalog?.configureSpillPools ? <p className="device-allocation-warning">Server spill-folder configuration is unavailable in this runtime. No local folders will be selected instead.</p> : null}
     {error ? <p className="device-allocation-warning" role="alert">{error}</p> : null}
     {topology ? <><DeviceAllocationCards topology={topology} settings={settings} ramMode={ramMode} ramPercent={ramPercent}
       disabled={disabled || busy} plan={planPending ? undefined : plan} onChange={onChange} />
       <p className="device-allocation-note">Observed {new Date(topology.measuredAt).toLocaleString()} · {topology.platform} / {topology.architecture}. Unknown measurements are not speed estimates. System/driver reserves remain excluded.</p>
       {topology.warnings.length ? <ul className="device-allocation-warning">{topology.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul> : null}</> : busy ? <p role="status">Reading the actual device topology; no neural model is constructed.</p> : null}
-    <fieldset disabled={disabled || busy || !catalog?.deviceTopology || !catalog?.selectSpillPools}><legend>Temporary storage policy</legend>
+    <fieldset disabled={disabled || busy || !catalog?.deviceTopology || !canSelectFolders}><legend>Temporary storage policy</legend>
       <label className="device-allocation-check"><input type="checkbox" checked={settings?.allowStorageSpill ?? true} onChange={(event) => onChange({ ...baseSettings(settings), allowStorageSpill: event.target.checked })} /> Allow storage-backed overflow</label>
       <label className="device-allocation-check"><input type="checkbox" checked={settings?.autoIncreaseStorage ?? false} onChange={(event) => onChange({ ...baseSettings(settings), autoIncreaseStorage: event.target.checked })} /> Allow automatic storage budget increases</label>
-      <button type="button" className="button" onClick={() => void choose()}>Select spill drives or folders…</button>
+      <button type="button" className="button" onClick={() => void choose()}>{mode === "remote" ? "Edit server spill folders…" : "Select spill drives or folders…"}</button>
+      {mode === "remote" && serverFoldersOpen ? <div className="device-allocation-server-folders">
+        <label>Absolute folders on the server<textarea aria-label="Server spill folders" rows={4} value={serverFolders} spellCheck={false}
+          placeholder={"/mnt/omni-data\n/scratch/omni"} onChange={event => { if (current() && !busy && !disabled) setServerFolders(event.currentTarget.value); }} /></label>
+        <p className="device-allocation-note">One existing server folder per line. The server checks its own paths, capacity and permissions; this does not open or upload folders from this device.</p>
+        <div className="device-allocation-actions"><button type="button" className="button" onClick={() => void applyServerFolders()}>Apply server folders</button>
+          <button type="button" className="button" onClick={() => { if (current() && !busy) setServerFoldersOpen(false); }}>Keep current folders</button></div>
+      </div> : null}
       {settings?.storageDirectories.length ? <ul className="device-allocation-paths">{settings.storageDirectories.map((path) => <li key={path}>{path}</li>)}</ul> : <p className="device-allocation-note">No extra drive folders selected.</p>}
-      <p className="device-allocation-note">Drive access is local to this installation and is checked at preflight. Imported path strings never grant access. The picker replaces the complete extra-drive selection.</p>
+      <p className="device-allocation-note">{mode === "remote" ? "Drive access is checked on this server at preflight. Imported path strings never grant access. Applying folders replaces the complete extra-drive selection." : "Drive access is local to this installation and is checked at preflight. Imported path strings never grant access. The picker replaces the complete extra-drive selection."}</p>
     </fieldset>
     {planPending ? <p role="status">Updating the resource preflight…</p> : plan?.admittedContextMaximumTokens !== undefined ? <p className="device-allocation-note">Current runtime-admitted context maximum: {plan.admittedContextMaximumTokens.toLocaleString()} tokens. This is distinct from a diagnostic sum of device capacities.</p> : null}
     {plan?.executionBlockers?.length ? <ul className="device-allocation-warning">{plan.executionBlockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul> : null}

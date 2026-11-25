@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { McpClientService } from "../src/main/mcpClient";
+import { ConnectionSettingsBridge } from "../src/main/connectionSettingsBridge";
 import { SecureSecretStore } from "../src/main/secureSecretStore";
 import { readMcpRpcResponse } from "../src/main/mcpStream";
 import { ChatActionController } from "../src/main/chatActionController";
@@ -63,6 +64,175 @@ describe("shared MCP registration and instance access", () => {
   }
 
   const registration = { brainId: "first", id: "coding", label: "Coding", transport: "http" as const, url: "http://127.0.0.1:8197/mcp" };
+
+  it("refreshes only the reviewed MCP server from the model settings path without granting or teaching tools", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    const added = await service.add({ ...registration, scope: "instance" });
+    const toolId = added.tools[0]!.id;
+    await f.brain.setToolPermission("first", toolId, "off");
+    const bridge = new ConnectionSettingsBridge({ mcp: service });
+    const operation = "mcp.refresh", signal = new AbortController().signal, current = vi.fn(async () => undefined);
+    const prior = { serverId: "coding", expectedSettingsSha256: (await service.settingsSnapshot("first")).expectedSettingsSha256 };
+    await service.rename("first", "coding", "Renamed code service");
+    const beforeRequests = f.fetcher.mock.calls.length, beforeWrites = f.brain.setToolPermission.mock.calls.length;
+    const beforeLearning = f.brain.learnStructuredExperience.mock.calls.length;
+    await expect(bridge.prepare("first", operation, prior, signal, current)).rejects.toThrow(/changed/);
+    expect(f.fetcher).toHaveBeenCalledTimes(beforeRequests);
+    const next = { ...prior, expectedSettingsSha256: (await service.settingsSnapshot("first")).expectedSettingsSha256 };
+    expect(bridge.operations().find(row => row.id === operation)).toMatchObject({ scope: "brain", requiresHumanReview: true });
+    await bridge.prepare("first", operation, next, signal, current);
+    expect(f.fetcher).toHaveBeenCalledTimes(beforeRequests);
+    await expect(bridge.execute("first", operation, next, "reviewed-refresh", signal, current)).resolves.toMatchObject({
+      serverId: "coding", connected: true, toolCount: expect.any(Number), rawCredentialsReturned: false
+    });
+    expect(f.remoteCalls.slice(beforeRequests).some(row => row.method === "tools/list")).toBe(true);
+    expect(f.brain.setToolPermission).toHaveBeenCalledTimes(beforeWrites);
+    expect(f.brain.learnStructuredExperience).toHaveBeenCalledTimes(beforeLearning);
+    expect(f.permissions.get("first")).toContainEqual(expect.objectContaining({ toolId, level: "off" }));
+  });
+
+  it("prepares a trusted fork's parent-only MCP tools with rebound IDs and the parent's actual permission levels without connecting", async () => {
+    const f = fixture(); const service = f.create(); await service.initialize();
+    const parent = await service.add({ ...registration, scope: "instance", bearerToken: "private-token" });
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "auto");
+    const requests = f.fetcher.mock.calls.length, current = vi.fn(async () => undefined);
+    await service.prepareForkTools("first", "child", new AbortController().signal, current);
+    const child = (await service.list("child"))[0]!;
+    expect(child).toMatchObject({ effectiveEnabled: true, registryId: "coding", scope: "instance", ownerBrainId: "first" });
+    expect(child.tools[0]!.id).not.toBe(parent.tools[0]!.id);
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: child.tools[0]!.id, level: "auto" }));
+    expect(f.schemas.has(child.tools[0]!.id)).toBe(true); expect(f.fetcher).toHaveBeenCalledTimes(requests);
+    expect(await service.list("unrelated")).toEqual([]);
+    const stored = await readFile(join(root, "mcp.json"), "utf8");
+    expect(stored).toContain('"forkParentBrainId": "first"'); expect(stored).not.toContain("private-token");
+    service.dispose();
+    const restored = f.create(); await restored.initialize();
+    expect((await restored.list("child"))[0]?.effectiveEnabled).toBe(true);
+    await restored.configure({ brainId: "first", enabled: false });
+    expect((await restored.list("child"))[0]?.effectiveEnabled).toBe(false);
+    expect(restored.hasTool(child.tools[0]!.id)).toBe(false);
+    expect(current).toHaveBeenCalled();
+  });
+
+  it("keeps a fork below live parent MCP permission changes, including Ask and Off, without policy writes inside dispatch", async () => {
+    const f = fixture(); const service = f.create(); await service.initialize();
+    const parent = await service.add(registration);
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "full");
+    const current = vi.fn(async () => undefined), signal = new AbortController().signal;
+    await service.prepareForkTools("first", "child", signal, current);
+    const childTool = (await service.list("child"))[0]!.tools[0]!.id;
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: childTool, level: "full" }));
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "ask");
+    const writes = f.brain.setToolPermission.mock.calls.length;
+    await expect(service.execute(childTool, "call", { path: "/one" }, signal, "child", { actionEventId: "fork-fixture-ask", requireCurrentPermission: current }))
+      .rejects.toThrow(/source MCP permission changed/);
+    expect(f.brain.setToolPermission).toHaveBeenCalledTimes(writes);
+    expect(f.remoteCalls.filter(call => call.method === "tools/call")).toHaveLength(0);
+    await service.prepareForkTools("first", "child", signal, current);
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: childTool, level: "ask" }));
+    await expect(service.execute(childTool, "call", { path: "/one" }, signal, "child")).rejects.toThrow(/current action\/permission lease/);
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "off");
+    await service.prepareForkTools("first", "child", signal, current);
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: childTool, level: "off" }));
+    await expect(service.execute(childTool, "call", { path: "/one" }, signal, "child", { actionEventId: "fork-fixture-off", requireCurrentPermission: current }))
+      .rejects.toThrow(/source MCP permission changed/);
+  });
+
+  it("accepts a Main dispatcher-validated Ask retry without treating a copied Full selection as an approval bypass", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    const parent = await service.add(registration), signal = new AbortController().signal;
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "full");
+    const current = vi.fn(async () => undefined);
+    await service.prepareForkTools("first", "child", signal, current);
+    const childTool = (await service.list("child"))[0]!.tools[0]!.id;
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "ask");
+    await expect(service.execute(childTool, "call", { path: "/approved" }, signal, "child", { actionEventId: "fork-fixture-direct", requireCurrentPermission: current }))
+      .rejects.toThrow(/source MCP permission changed/);
+    // This flag and current policy lease are emitted only by ToolExecutor after
+    // its real approval check. The component double never claims user approval.
+    await expect(service.execute(childTool, "call", { path: "/approved" }, signal, "child",
+      { actionEventId: "fork-fixture-approved", requestId: "host-validated-fixture", permissionCeilingValidated: true, requireCurrentPermission: current }))
+      .resolves.toMatchObject({ content: [{ text: "actual evidence" }] });
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "off");
+    const calls = f.remoteCalls.filter(call => call.method === "tools/call").length;
+    await expect(service.execute(childTool, "call", { path: "/not-approved" }, signal, "child",
+      { actionEventId: "fork-fixture-revoked", permissionCeilingValidated: true, requireCurrentPermission: current })).rejects.toThrow(/source MCP permission changed/);
+    expect(f.remoteCalls.filter(call => call.method === "tools/call")).toHaveLength(calls);
+  });
+
+  it("keeps nested forks within ancestor server switches and does not overwrite a stricter child choice", async () => {
+    const f = fixture(); const service = f.create(); await service.initialize();
+    const parent = await service.add({ ...registration, scope: "instance" });
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "auto");
+    const signal = new AbortController().signal, current = async () => undefined;
+    await service.prepareForkTools("first", "child", signal, current);
+    const childTool = (await service.list("child"))[0]!.tools[0]!.id;
+    await f.brain.setToolPermission("child", childTool, "ask");
+    await service.prepareForkTools("first", "child", signal, current);
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: childTool, level: "ask" }));
+    await service.prepareForkTools("child", "grandchild", signal, current);
+    const grandchild = (await service.list("grandchild"))[0]!;
+    expect(grandchild.effectiveEnabled).toBe(true);
+    expect(f.permissions.get("grandchild")).toContainEqual(expect.objectContaining({ toolId: grandchild.tools[0]!.id, level: "ask" }));
+    expect(service.affectedForkTools("first", parent.tools[0]!.id)).toEqual(expect.arrayContaining([
+      { brainId: "child", toolId: childTool }, { brainId: "grandchild", toolId: grandchild.tools[0]!.id }
+    ]));
+    const ceiling = await service.forkToolPermission("grandchild", grandchild.tools[0]!.id);
+    expect(ceiling?.level).toBe("ask");
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "off");
+    const revoked = await service.forkToolPermission("grandchild", grandchild.tools[0]!.id);
+    expect(revoked?.level).toBe("off"); expect(revoked?.revision).not.toBe(ceiling?.revision);
+    expect(await service.forkToolPermission("first", parent.tools[0]!.id)).toBeUndefined();
+    await expect(service.prepareForkTools("grandchild", "first", signal, current)).rejects.toThrow(/cycle/);
+    await service.configure({ brainId: "first", registryId: "coding", accessOverride: "off" });
+    expect((await service.list("child"))[0]?.effectiveEnabled).toBe(false);
+    expect((await service.list("grandchild"))[0]?.effectiveEnabled).toBe(false);
+  });
+
+  it("rejects cyclic or missing trusted fork parents while loading stored MCP metadata", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    await service.add(registration);
+    await service.prepareForkTools("first", "child", new AbortController().signal, async () => undefined);
+    const path = join(root, "mcp.json"), original = JSON.parse(await readFile(path, "utf8"));
+    for (const parent of ["missing", "child"]) {
+      const invalid = structuredClone(original);
+      invalid.instances.find((row: { brainId: string }) => row.brainId === "first").forkParentBrainId = parent;
+      await writeFile(path, JSON.stringify(invalid));
+      await expect(f.create().initialize()).rejects.toThrow(/parent is missing|cycle/);
+    }
+  });
+
+  it("keeps a newly approved fork-owned server usable without inventing Full authority or granting it to ancestors", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    await service.add(registration);
+    const signal = new AbortController().signal, current = async () => undefined;
+    await service.prepareForkTools("first", "child", signal, current);
+    const own = await service.add({ ...registration, brainId: "child", id: "child-only", scope: "instance" });
+    expect(own.effectiveEnabled).toBe(true);
+    expect(f.permissions.get("child")).toContainEqual(expect.objectContaining({ toolId: own.tools[0]!.id, level: "ask" }));
+    expect(await service.forkToolPermission("child", own.tools[0]!.id)).toBeUndefined();
+    expect((await service.list("first")).some(server => server.registryId === "child-only")).toBe(false);
+    await service.prepareForkTools("child", "grandchild", signal, current);
+    const inherited = (await service.list("grandchild")).find(server => server.registryId === "child-only")!;
+    expect(inherited.effectiveEnabled).toBe(true);
+    expect(f.permissions.get("grandchild")).toContainEqual(expect.objectContaining({ toolId: inherited.tools[0]!.id, level: "ask" }));
+  });
+
+  it("fences inherited approvals by the authoritative source revision even when the selected level returns to its prior value", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    const parent = await service.add(registration);
+    await f.brain.setToolPermission("first", parent.tools[0]!.id, "auto");
+    await service.prepareForkTools("first", "child", new AbortController().signal, async () => undefined);
+    let revision = 11;
+    const snapshot = vi.fn(async (brainId: string) => ({ revision, records: structuredClone(f.permissions.get(brainId) ?? []) }));
+    Object.assign(f.brain, { repository: { toolPermissionSnapshot: snapshot } });
+    const toolId = (await service.list("child"))[0]!.tools[0]!.id;
+    const before = await service.forkToolPermission("child", toolId);
+    revision += 2; // E.g. Auto → Ask → Auto, with the same current level.
+    const after = await service.forkToolPermission("child", toolId);
+    expect(before?.level).toBe("auto"); expect(after?.level).toBe("auto");
+    expect(after?.revision).not.toBe(before?.revision); expect(snapshot).toHaveBeenCalledWith("first");
+  });
 
   it("isolates a merged identity from parent defaults and credentials even after its master is enabled", async () => {
     const f = fixture(); const service = f.create(); await service.initialize();

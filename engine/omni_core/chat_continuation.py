@@ -16,4 +16,8 @@ FINAL_FIELDS = (
 
 
 def final_context(values):
-    return {name: values.get(name) for name in FINAL_FIELDS}
+    result = {name: values.get(name) for name in FINAL_FIELDS}
+    # No new None field or changed wire bytes for the original four tiers.
+    if values.get("ultra_working_source") is not None:
+        result["ultra_working_source"] = values["ultra_working_source"]
+    return result

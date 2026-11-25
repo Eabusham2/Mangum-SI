@@ -22,6 +22,19 @@ describe("instance-owned native speech output selection", () => {
     expect(selected.output.route).toBe("native"); expect(selected.input.route).toBe("platform");
     expect(selected.controllerPreferences?.neuralVoice).toBe(true); expect(selected.controllerPreferences?.neuralListening).toBe(false);
   });
+  it("switches automatic microphone input only for a fast, over-200B brain with direct audio", () => {
+    const options = { ...DEFAULT_INSTANCE_VOICE_SETTINGS };
+    const big = evidence(NATIVE_SPEECH_OUTPUT_THRESHOLD + 1);
+    expect(resolveInstanceVoice(options, big, caps, 200).input.route).toBe("native");
+    expect(resolveInstanceVoice(options, big, caps, 235).controllerPreferences?.neuralListening).toBe(true);
+    expect(resolveInstanceVoice(options, big, caps, 199.99).input.route).toBe("platform");
+    expect(resolveInstanceVoice(options, big, caps, 20).input.route).toBe("platform");
+    expect(resolveInstanceVoice(options, big, caps, null).input.route).toBe("platform");
+    expect(resolveInstanceVoice(options, evidence(NATIVE_SPEECH_OUTPUT_THRESHOLD), caps, 300).input.route).toBe("platform");
+    expect(resolveInstanceVoice(options, big, { ...caps, nativeAudioChatInput: false }, 300).input.route).toBe("platform");
+    expect(resolveInstanceVoice({ ...options, input: "native" }, big, caps, 1).input.route).toBe("native");
+    expect(resolveInstanceVoice({ ...options, input: "platform" }, big, caps, 300).input.route).toBe("platform");
+  });
   it("does not replace either independent manual choice when size or the other choice changes", () => {
     const selected = resolveInstanceVoice({ ...DEFAULT_INSTANCE_VOICE_SETTINGS, input: "native", output: "platform", pace: "slow", deliveryMode: "buffered" },
       evidence(NATIVE_SPEECH_OUTPUT_THRESHOLD * 2), caps);

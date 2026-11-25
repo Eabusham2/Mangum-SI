@@ -1,4 +1,5 @@
 import type { ExperienceUploadKind } from "./uploadSupport";
+import type { InheritedTaskFileReadResult } from "./inheritedTaskFiles";
 
 export const TASK_ATTACHMENT_FORMAT = "omni-chat-task-attachment" as const;
 export const TASK_ATTACHMENT_VERSION = 1 as const;
@@ -94,6 +95,24 @@ export interface ChatTaskAttachmentResolved {
   relativePath: string;
 }
 
+/** Exact whole-media selection for a native observation, not a perception receipt.
+ * Main/native only: renderer APIs continue to expose path-free handles. */
+export interface ChatTaskMediaSelection {
+  format: "omni-task-media-selection";
+  version: 1;
+  brainId: string;
+  turnId: string;
+  actionEventId: string;
+  attachment: ChatTaskAttachmentResolved;
+  selectionSha256: string;
+  observation: {
+    state: "pending-native-perception";
+    rawSourceTextInjected: false;
+    parametersChanged: false;
+  };
+  inheritedTask?: InheritedTaskFileReadResult["inheritedTask"];
+}
+
 export interface ChatTaskAttachmentsApi {
   stage(request: ChatTaskAttachmentStageRequest): Promise<ChatTaskAttachmentHandle[] | null>;
   stageDropped(request: ChatTaskAttachmentDroppedRequest, files: unknown[]): Promise<ChatTaskAttachmentHandle[]>;
@@ -103,4 +122,20 @@ export interface ChatTaskAttachmentsApi {
   forTurn(brainId: string, turnId: string): Promise<ChatTaskAttachmentHandle[]>;
   byIds(brainId: string, attachmentIds: string[]): Promise<ChatTaskAttachmentHandle[]>;
   remove(brainId: string, attachmentId: string): Promise<boolean>;
+  /** Explicit user action: save the immutable retained copy, never its original path. */
+  saveCopy?(brainId: string, attachmentId: string, contentSha256: string): Promise<{ saved: boolean }>;
+  outputForUser?(brainId: string, receipt: ChatOutputAttachmentReceipt): Promise<ChatTaskAttachmentHandle>;
+}
+
+export interface ChatOutputAttachmentReceipt {
+  format: "omni-chat-output-attachment";
+  version: 1;
+  brainId: string;
+  turnId: string;
+  requestId: string;
+  /** Separate immutable file binding; it never changes the human input's attachment set. */
+  bindingTurnId: string;
+  attachment: ChatTaskAttachmentHandle;
+  ingestionStarted: false;
+  parametersChanged: false;
 }

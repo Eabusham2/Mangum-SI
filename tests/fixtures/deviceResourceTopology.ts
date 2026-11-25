@@ -4,7 +4,7 @@ const measuredAt = "2026-10-07T12:00:00.000Z";
 const device = (value: Partial<ResourceDevice> & Pick<ResourceDevice, "id" | "label" | "kind" | "backend" | "memoryGroupId">): ResourceDevice => ({
   totalBytes: null, availableBytes: null, allocatedBytes: null, reservedBytes: null, unifiedMemory: false, nativeComputeSupported: false, ...value
 });
-export function deviceTopologyFixture(extra = false): DeviceResourceTopology {
+export function deviceTopologyFixture(extra = false, transportExtras = false): DeviceResourceTopology {
   return { format: "omni-device-resource-topology", version: 1, measuredAt, platform: "fixture", architecture: "test",
     measurementRequested: false, neuralModelConstructed: false, warnings: [], devices: [
       device({ id: "ram:system", label: "System RAM", kind: "ram", backend: "cpu", memoryGroupId: "ram:system",
@@ -18,7 +18,18 @@ export function deviceTopologyFixture(extra = false): DeviceResourceTopology {
       device({ id: "storage:primary", label: "Primary drive", kind: "storage", backend: "filesystem", memoryGroupId: "disk:primary",
         totalBytes: 128 * GIB, availableBytes: 64 * GIB, allocatedBytes: 0, reservedBytes: 0, poolDirectory: "/fixture/primary", filesystemDeviceId: "1", readOnly: false }),
       ...(extra ? [device({ id: "storage:chosen", label: "Chosen drive", kind: "storage", backend: "filesystem", memoryGroupId: "disk:chosen",
-        totalBytes: 256 * GIB, availableBytes: 144 * GIB, allocatedBytes: 0, reservedBytes: 0, poolDirectory: "/fixture/chosen", filesystemDeviceId: "2", readOnly: false })] : [])
+        totalBytes: 256 * GIB, availableBytes: 144 * GIB, allocatedBytes: 0, reservedBytes: 0, poolDirectory: "/fixture/chosen", filesystemDeviceId: "2", readOnly: false })] : []),
+      ...(transportExtras ? [
+        device({ id: "cuda:apu", label: "Shared APU", kind: "gpu", backend: "cuda", executionDevice: "cuda:1",
+          memoryGroupId: "ram:system", unifiedMemory: true, totalBytes: 16 * GIB, availableBytes: 10 * GIB,
+          allocatedBytes: 0, reservedBytes: 0, tensorStorageSupported: true }),
+        device({ id: "npu:verified", label: "Torch NPU", kind: "npu", backend: "npu", executionDevice: "npu:0",
+          memoryGroupId: "ram:system", unifiedMemory: true, totalBytes: 16 * GIB, availableBytes: 10 * GIB,
+          allocatedBytes: 0, reservedBytes: 0, tensorStorageSupported: true }),
+        ...(["tpu", "lpu"] as const).map(backend => device({ id: `${backend}:verified`, label: backend.toUpperCase(), kind: backend,
+          backend, executionDevice: `${backend}:0`, memoryGroupId: `${backend}:hbm`, totalBytes: 8 * GIB,
+          availableBytes: 6 * GIB, allocatedBytes: 0, reservedBytes: 0, tensorStorageSupported: true }))
+      ] : [])
     ], links: [{ from: "ram:system", to: "gpu:cuda:0", peerAccess: false, measurement: {
       bytesPerSecond: 8 * GIB, sampleBytes: 16 * 1024 ** 2, runs: 3, medianNanoseconds: 1953125, measuredAt, scope: "device-transfer"
     } }] };

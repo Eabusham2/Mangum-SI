@@ -131,7 +131,8 @@ describe("new native Ponder episode provenance (inert host transport)", () => {
     const actual = await new ChatActionController(service, tools, { start: vi.fn() }).send("brain", "input", undefined, "turn", undefined,
       { brainId: "brain", frontier: { turnId: "turn", lastStreamSequence: 4 }, input: "input", publishedText: "Opening. ",
         hostAttached: false, priorActions: prior } as unknown as import("../src/shared/instanceLifecycleApi").InstanceResumeAttachment);
-    expect(actual.actionEvents).toEqual([]); expect(tools.execute).not.toHaveBeenCalled(); expect(service.idleCycle).not.toHaveBeenCalled();
+    // An empty optional presentation list is omitted; neither form can hide a redispatched action.
+    expect(actual.actionEvents ?? []).toEqual([]); expect(tools.execute).not.toHaveBeenCalled(); expect(service.idleCycle).not.toHaveBeenCalled();
     const old = { ...parent("e".repeat(32)), arguments: finished().arguments };
     const unstreamed = { chat: vi.fn(async () => result("unstreamed", [old])) };
     const returned = await new ChatActionController(unstreamed, tools, { start: vi.fn() }).send("brain", "input", undefined, "turn");

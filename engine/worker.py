@@ -9,6 +9,7 @@ import base64
 import binascii
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -37,17 +38,46 @@ if __name__ == "__main__" and sys.argv[1:] == ["--process-memory-helper"]:
     from process_memory_helper import main as process_memory_main
     raise SystemExit(process_memory_main())
 
+if __name__ == "__main__" and sys.argv[1:] == ["--managed-memory-inventory"]:
+    from managed_memory_inventory import main as managed_inventory_main
+    raise SystemExit(managed_inventory_main())
+
+_PERSISTENT_CACHE_BOOTSTRAP = None
+if __name__ == "__main__":
+    from cache_auth_bootstrap import capture_owned_cache_auth_bootstrap
+    _PERSISTENT_CACHE_BOOTSTRAP = capture_owned_cache_auth_bootstrap()
+
+from accelerator_bootstrap import configure_accelerator_backend
+_ACCELERATOR_BOOTSTRAP = configure_accelerator_backend()
+
 import torch
+# Install before importing omni_core (whose package initializer imports the
+# neural classes). This records only the first actual public shader compile;
+# it performs no shader/device work and changes no math/environment setting.
+if __name__ == "__main__" and str(os.environ.get("OMNI_WORKER_ROLE", "neural")).strip().lower() == "neural":
+    _metal_mode_path = WORKER_DIR / "omni_core" / "metal_compile_mode.py"
+    if _metal_mode_path.is_file():
+        _metal_mode_spec = importlib.util.spec_from_file_location("_omni_owned_metal_compile_bootstrap", _metal_mode_path)
+        _metal_mode_module = importlib.util.module_from_spec(_metal_mode_spec)
+        sys.modules[_metal_mode_spec.name] = _metal_mode_module
+        _metal_mode_spec.loader.exec_module(_metal_mode_module)
+        _metal_mode_module.install_owned_metal_compile_recorder(torch, worker_role="neural")
+from omni_core.ultra_app_activity import native_activity_call, native_activity_scope
 from worker_transport import ProtocolLineReader, serve_worker_stdio
 from worker_lifecycle import WorkerLifecycle
 from worker_mcp_sampling import WorkerMcpSampling, MCP_SAMPLING_CONTROLS
 from worker_app_observation import WorkerAppObservation
 from worker_live_sensory import WorkerLiveSensory, LiveSensoryIntegrationFailed
+from worker_exact_memory_context import WorkerExactMemoryContext
+from live_context_telemetry import LiveContextTelemetry
+from exact_memory_context_queue import EXACT_MEMORY_CONTROLS
 from live_sensory_queue import LIVE_SENSORY_CONTROL, capture_permission_hash
 from worker_sparse_transfer import WorkerSparseTransfer, SPARSE_READ_METHODS
+from worker_device_reporting import start_worker_device_reporting
 from spontaneous_output import SpontaneousOutputLeases
 
 from omni_core import AdaptiveBrain, OmniConfig, __version__
+from omni_core.acceleration import acceleration_enabled, acceleration_scope
 from omni_core.brain import ChatGenerationCancelled, is_allocator_oom_error
 from omni_core.brain_lease import BrainLeaseBusy, BrainOwnerLease
 from omni_core.modalities import ModalityGenerationCancelled, ModalityHub
@@ -70,6 +100,10 @@ from omni_core.isolated_module_snapshot import IsolatedModuleSnapshot
 from omni_core.slow_state_snapshot import admit_snapshot_metadata
 from omni_core.whole_path_scheduler import owned_request_path
 from omni_core.outer_learning_pipeline import learning_pipeline, learning_phase
+from omni_core.trusted_backend_extensions import (
+    bind_trusted_backend_brain,
+    run_trusted_backend_request,
+)
 from video_runtime import (
     VideoRuntimeConfigurationCancelled,
 )
@@ -293,6 +327,11 @@ class ChatSteeringState:
     suspension_requested: threading.Event = field(default_factory=threading.Event)
     suspension_freezing: bool = False
     minimum_context_tokens: int = 0
+    self_wait_requested: threading.Event = field(default_factory=threading.Event)
+    self_wait_id: str = ""
+    published_action_ids: set = field(default_factory=set)
+    best_work_episode: Optional[Any] = None
+    best_work_effect_handoff: Optional[str] = None
 
 
 @dataclass
@@ -343,14 +382,17 @@ class LiveObservationSessionState:
     last_timestamp_ms: float = -1.0
 
 
-class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSparseTransfer, WorkerLiveSensory):
+class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSparseTransfer, WorkerLiveSensory, WorkerExactMemoryContext):
     def __init__(self):
         self.worker_role = str(
             os.environ.get("OMNI_WORKER_ROLE", "neural")
         ).strip().lower()
         if self.worker_role not in {"neural", "inspection"}:
             raise RuntimeError("OMNI_WORKER_ROLE must be neural or inspection")
+        self._mps_unaccountable_native_submitters = False
         self.brains: Dict[str, AdaptiveBrain] = {}
+        from omni_core.persistent_cache_auth import register_cache_auth_worker
+        register_cache_auth_worker(self, _PERSISTENT_CACHE_BOOTSTRAP)
         self._brain_leases: Dict[str, BrainOwnerLease] = {}
         self._brain_lease_guard = threading.RLock()
         self._ever_loaded_brains: set[str] = set()
@@ -366,6 +408,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self.running = True
         self._inline_lock = threading.RLock()
         self._inline_generations: Dict[Tuple[str, str], InlineGeneration] = {}
+        self._native_imagination_jobs = {}
+        self._native_imagination_retired = {}
+        self._native_imagination_discard_targets = {}
+        self._native_imagination_ack_reads = {}
         self._inline_executor = ThreadPoolExecutor(
             max_workers=2,
             thread_name_prefix="omni-inline-imagination",
@@ -374,6 +420,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self._observation_lock = threading.RLock()
         self._observation_sessions: Dict[str, LiveObservationSessionState] = {}
         self.initialize_live_sensory()
+        self.initialize_exact_memory_context()
         self._spontaneous_output_leases = SpontaneousOutputLeases()
         self.methods: Dict[str, Callable[[Dict[str, Any], Optional[str]], Any]] = {
             "health": self.health,
@@ -416,10 +463,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "update_config": self.update_config,
             "preview_overlay": self.preview_overlay,
             "merge_overlay": self.merge_overlay,
+            "side_chat_turn": self.side_chat_turn,
+            "side_chat_seal": self.side_chat_seal,
             "full_merge_assemble": self.full_merge_assemble,
             "full_merge_verify": self.full_merge_verify,
             "full_merge_activate_ingestion": self.full_merge_activate_ingestion,
-            "install_modality_pack": self.install_modality_pack,
+            "stage_ultra_complete_rebind": self.stage_ultra_complete_rebind,
             "list": self.list_brains,
             "state": self.state,
             "export_state": self.state,
@@ -435,6 +484,18 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "fresh_attention": self.fresh_attention,
             "feedback": self.feedback,
             "idle_cycle": self.idle_cycle,
+            "steer_idle_speech": self.steer_idle_speech,
+            "idle_speech_handoff_status": self.idle_speech_handoff_status,
+            "idle_speech_saved_presentation": self.idle_speech_saved_presentation,
+            "idle_speech_result_delivery": self.idle_speech_result_delivery,
+            "idle_speech_result_receipt": self.idle_speech_result_receipt,
+            "chat_result_delivery": self.chat_result_delivery,
+            "chat_result_delivery_receipt": self.chat_result_delivery_receipt,
+            "chat_output_resume": self.chat_output_resume,
+            "chat_output_ram_source": self.chat_output_ram_source,
+            "chat_output_review_ram": self.chat_output_review_ram,
+            "best_work_checkpoint_ram_source": self.best_work_checkpoint_ram_source,
+            "best_work_checkpoint_review_ram": self.best_work_checkpoint_review_ram,
             "chat": self.chat,
             "mcp_sample": self.mcp_sample,
             "app_observation_frontier": self.app_observation_frontier,
@@ -442,6 +503,15 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "consolidate_chat_learning": self.consolidate_chat_learning,
             "learn_tool_route_outcome": self.learn_tool_route_outcome,
             "learn_capability_pack": self.learn_capability_pack,
+            "teach_fact": self.teach_fact,
+            "weight_inspect": self.weight_inspect,
+            "weight_program": self.weight_program,
+            "weight_clear_context": self.weight_clear_context,
+            "weight_unlearning_count_tokens": self.weight_unlearning_count_tokens,
+            "weight_unlearning_sources": self.weight_unlearning_sources,
+            "weight_unlearning_prepare_sources": self.weight_unlearning_prepare_sources,
+            "weight_unlearning_apply": self.weight_unlearning_apply,
+            "weight_unlearning_begin": self.weight_unlearning_begin,
             "rebind_learning_source": self.rebind_learning_source,
             "learn_action_result": self.learn_action_result,
             "chat_receipt": self.chat_receipt,
@@ -450,6 +520,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "ingest": self.ingest,
             "modality_capabilities": self.modality_capabilities,
             "generate_modality": self.generate_modality,
+            "continue_inherited_imagination": self.continue_inherited_imagination,
+            "prepare_inherited_imagination_discard": self.prepare_inherited_imagination_discard,
+            "discard_inherited_imagination_data": self.discard_inherited_imagination_data,
+            "acknowledge_inherited_imagination": self.acknowledge_inherited_imagination,
             "authorize_spontaneous_output": self.authorize_spontaneous_output,
             "discard_spontaneous_output": self.discard_spontaneous_output,
             "generate_neural_speech": self.generate_neural_speech,
@@ -490,6 +564,14 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 "cancel": self.cancel,
                 "shutdown": self.shutdown,
             }
+        # Starts before any Load, including read-only inspection workers.
+        # Reporting never creates a device grant or treats this role as zero.
+        self._device_reporter = start_worker_device_reporting(torch_module=torch)
+
+    def _stop_device_reporting(self):
+        reporter = getattr(self, "_device_reporter", None)
+        if reporter is not None:
+            reporter.close()
 
     @staticmethod
     def _default_root() -> Path:
@@ -503,6 +585,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     @staticmethod
     def _send(message: Dict[str, Any]) -> None:
+        # A notification has no result object that could own a chat/idle
+        # body. Leave every result-bearing message on the custody paths,
+        # including a malformed notification containing a result marker.
+        if type(message) is not dict or "method" not in message or "result" in message:
+            from omni_core.chat_output_wire import chat_output_wire, is_chat_output_pending
+            try:
+                with chat_output_wire(message) as wire:
+                    if wire is not None:
+                        wire.write(sys.stdout, _STDOUT_LOCK)
+                        return
+            except BaseException as error:
+                if not is_chat_output_pending(error):
+                    raise
+                raise RpcFault(-32021, str(error), error.data) from error
+            from omni_core.idle_output_custody import idle_output_wire, IdleOutputDeliveryPending
+            try:
+                with idle_output_wire(message) as wire:
+                    if wire is not None:
+                        wire.write(sys.stdout, _STDOUT_LOCK)
+                        return
+            except IdleOutputDeliveryPending as error:
+                raise RpcFault(-32021, str(error), error.data) from error
         serialized = json.dumps(
             message,
             ensure_ascii=False,
@@ -574,10 +678,21 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "admit_app_observation",
             "learn_tool_route_outcome",
             "learn_capability_pack",
+            "teach_fact",
+            "weight_inspect",
+            "weight_program",
+            "weight_clear_context",
+            "weight_unlearning_count_tokens",
+            "weight_unlearning_sources",
+            "weight_unlearning_prepare_sources",
+            "weight_unlearning_apply",
+            "weight_unlearning_begin",
             "rebind_learning_source",
             "configure_video_runtime",
             "generate_neural_speech",
             "generate_modality",
+            "idle_cycle",
+            "steer_idle_speech",
             "full_merge_assemble",
             "full_merge_verify",
             "full_merge_activate_ingestion",
@@ -624,10 +739,45 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def dispatch_control(self, request: Any) -> Dict[str, Any]:
         if self.worker_role != "neural" or not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or \
-                request.get("method") not in {"cancel_inline_generation", "steer_chat", "suspend_chat", "instance_status", "inherited_execution_presentation", "resolve_codec_runtime", "cancel_artifact_request", "observe_chat_action", "authorize_inline_imagination", "inline_generation_status", "router_activity_control", "decoder_execution_status", "decoder_execution_stop", "cached_decoder_execution_status", "cached_decoder_execution_stop", "native_operation_auto_status", "native_operation_auto_plans", "native_operation_auto_stop", LIVE_SENSORY_CONTROL, *MCP_SAMPLING_CONTROLS} or \
+                request.get("method") not in {"cancel_inline_generation", "steer_chat", "steer_best_work", "steer_agent_best_work", "chat_self_wait", "idle_speech_steer", "idle_speech_presentation", "idle_speech_handoff_status", "idle_output_receive_control", "chat_output_receive_control", "suspend_chat", "instance_status", "inherited_execution_presentation", "resolve_codec_runtime", "cancel_artifact_request", "observe_chat_action", "authorize_inline_imagination", "inline_generation_status", "claim_inherited_imagination", "read_inherited_imagination_result", "copy_inherited_imagination_artifact", "router_activity_control", "decoder_execution_status", "decoder_execution_stop", "cached_decoder_execution_status", "cached_decoder_execution_stop", "native_operation_auto_status", "native_operation_auto_plans", "native_operation_auto_stop", "cancel_weight_inspection", LIVE_SENSORY_CONTROL, *MCP_SAMPLING_CONTROLS, *EXACT_MEMORY_CONTROLS} or \
                 not isinstance(request.get("id"), (str, int)) or not isinstance(request.get("params"), dict):
             raise RpcFault(-32600, "invalid flags-only worker control request")
         params = request["params"]
+        if request["method"] == "cancel_weight_inspection":
+            try: result = self.cancel_weight_inspection_control(params)
+            except ValueError as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "chat_output_receive_control":
+            from omni_core.chat_output_wire import offer_chat_output_receive
+            try: result = offer_chat_output_receive(self, params)
+            except ValueError as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "idle_output_receive_control":
+            from omni_core.idle_output_custody import offer_idle_output_receive
+            try: result = offer_idle_output_receive(self, params)
+            except ValueError as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "idle_speech_presentation":
+            from omni_core.idle_steering import request_idle_presentation, IdleSpeechOwnerUnavailable
+            try: result = request_idle_presentation(self, params)
+            except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+            except ValueError as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "idle_speech_handoff_status":
+            result = self.idle_speech_handoff_status(params, request["id"])
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "idle_speech_steer":
+            from omni_core.idle_steering import offer_idle_steer, IdleSpeechOwnerUnavailable
+            try: result = offer_idle_steer(self, params)
+            except IdleSpeechOwnerUnavailable as error:
+                raise RpcFault(-32021, str(error), error.data) from error
+            except ValueError as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] in EXACT_MEMORY_CONTROLS:
+            try:
+                return self.exact_memory_context_control(request)
+            except (ValueError, UnicodeError) as error:
+                raise RpcFault(-32602, str(error)) from error
         if request["method"] == LIVE_SENSORY_CONTROL:
             try:
                 return self.live_sensory_control(request)
@@ -656,6 +806,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             brain_id = self._brain_id(params)
             action_id = self._valid_inline_action_id(params.get("neuralActionId"))
             if not action_id: raise RpcFault(-32602, "invalid inline status ownership")
+            from omni_core.ultra_inherited_imagination_job import native_imagination_status
+            native = native_imagination_status(self, brain_id, action_id)
+            if native is not None:
+                return {"jsonrpc": "2.0", "id": request["id"], "result": native}
             with self._inline_lock:
                 record = self._inline_generations.get((brain_id, action_id))
                 if record is None: result = {"exists": False}
@@ -666,16 +820,72 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                         "streamId": record.stream_id, "started": record.snapshot_started,
                         "ready": bool(record.future is not None and record.future.done()), "cancelled": record.cancelled}
             return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] in {"claim_inherited_imagination", "read_inherited_imagination_result", "copy_inherited_imagination_artifact"}:
+            from omni_core.ultra_inherited_imagination_job import claim_native_imagination, read_native_imagination_result, copy_native_imagination_artifact
+            try: result = (claim_native_imagination(self, params) if request["method"] == "claim_inherited_imagination"
+                else copy_native_imagination_artifact(self, params) if request["method"] == "copy_inherited_imagination_artifact"
+                else read_native_imagination_result(self, params))
+            except NeuralStateResourcePause as error:
+                raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+            except (ValueError, TypeError) as error: raise RpcFault(-32602, str(error)) from error
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
         if request["method"] == "authorize_inline_imagination":
             result = self._authorize_inline_imagination(params)
             return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if request["method"] == "chat_self_wait":
+            brain_id = self._brain_id(params)
+            turn_id, wait_id = params.get("turnId"), params.get("waitId")
+            if (set(params) != {"brainId", "turnId", "waitId"}
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)
+                        for value in (turn_id, wait_id))):
+                raise RpcFault(-32602, "invalid quiet self-wait ownership")
+            requested, settling = False, False
+            with self._steering_lock:
+                session = self._chat_steering.get((brain_id, turn_id))
+                if (session is not None and session.claimed
+                        and not session.requested.is_set() and not self._cooperative_cancel.is_set()
+                        and not session.suspension_requested.is_set() and not session.suspension_freezing):
+                    if not session.generation_open:
+                        # The same live writer already ended generation and
+                        # is committing normally. A late wait does not invent
+                        # a native self-wait proof or turn successful EOS into
+                        # an error, but is not a newly accepted quiet request.
+                        settling = True
+                    elif not session.self_wait_id or session.self_wait_id == wait_id:
+                        session.self_wait_id = wait_id
+                        session.self_wait_requested.set()
+                        if session.observation_inbox is not None:
+                            session.observation_inbox.wake()
+                        requested = True
+            return {"jsonrpc": "2.0", "id": request["id"], "result": {
+                "requested": requested, "brainId": brain_id, "turnId": turn_id, "waitId": wait_id,
+                **({"settling": True} if settling else {})}}
         if request["method"] == "observe_chat_action":
             brain_id = self._brain_id(params)
             stream_id = params.get("streamId")
+            from omni_core.unlearning_fence import read_source_fence
+            source_fence = read_source_fence(brain_id)
+            if source_fence is not None and (source_fence["state"] != "complete" or any(
+                    row.get("turnId") == stream_id for row in source_fence["selected"] if "turnId" in row)):
+                raise RpcFault(-32602, "the original tool-observation turn is excluded by source cleanup")
             with self._steering_lock:
                 session = self._chat_steering.get((brain_id, stream_id))
-                if session is not None and session.suspension_freezing:
-                    observation = params.get("observation")
+                if "settledWithoutResult" in params:
+                    if set(params) != {"brainId", "streamId", "settledWithoutResult"}:
+                        raise RpcFault(-32602, "terminal action control cannot carry observation data")
+                    action_id = params["settledWithoutResult"]
+                    try:
+                        settled = bool(session is not None and session.observation_inbox is not None
+                            and not session.requested.is_set() and not self._cooperative_cancel.is_set()
+                            and getattr(session, "best_work_effect_handoff", None) != action_id
+                            and not session.suspension_freezing and session.observation_inbox.settle_without_result(action_id))
+                    except ValueError as error:
+                        raise RpcFault(-32602, str(error)) from error
+                    return {"jsonrpc": "2.0", "id": request["id"], "result": {"settled": settled}}
+                observation = params.get("observation")
+                handoff = getattr(session, "best_work_effect_handoff", None)
+                if session is not None and (session.suspension_freezing or handoff is not None
+                        and isinstance(observation, dict) and observation.get("neuralActionId") == handoff):
                     return {"jsonrpc": "2.0", "id": request["id"], "result": {"brainId": brain_id, "turnId": stream_id,
                         "observationId": observation.get("observationId") if isinstance(observation, dict) else "",
                         "accepted": False, "reason": "supported-turn-suspending"}}
@@ -684,7 +894,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 from stdio_request_admission import retain_request_allocation
                 allocation = retain_request_allocation(request)
                 try:
-                    result = session.observation_inbox.offer(params.get("observation"), allocation)
+                    result = session.observation_inbox.offer(observation, allocation)
                     if not result.get("accepted") or result.get("duplicate"):
                         if allocation is not None: allocation.release()
                 except (ValueError, UnicodeError) as error:
@@ -710,6 +920,26 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             return {"jsonrpc": "2.0", "id": request["id"], "result": result}
         brain_id = self._brain_id(params)
         stream_id = params.get("streamId")
+        if request["method"] in {"steer_best_work", "steer_agent_best_work"}:
+            from omni_core.chat_branch_steering import checked_branch_steer
+            from stdio_request_admission import retain_request_allocation
+            agent_broadcast = request["method"] == "steer_agent_best_work"
+            try:
+                if agent_broadcast and set(params) != {"brainId", "streamId", "text"}:
+                    raise ValueError("An agent message can only address all branches of the live owner.")
+                episode_id, branch, text = checked_branch_steer({**params, "episodeId": "active"} if agent_broadcast else params)
+            except (ValueError, UnicodeError) as error:
+                raise RpcFault(-32602, str(error)) from error
+            with self._steering_lock:
+                owner = self._chat_steering.get((brain_id, stream_id))
+                episode = owner.best_work_episode if owner is not None else None
+                accepted = bool(episode is not None and (agent_broadcast or episode.episode_id == episode_id) and owner.claimed
+                    and owner.generation_open and not owner.requested.is_set() and not self._cooperative_cancel.is_set()
+                    and not owner.self_wait_requested.is_set() and not owner.suspension_requested.is_set()
+                    and not owner.suspension_freezing and episode.offer(branch, text, lambda: retain_request_allocation(request)))
+            return {"jsonrpc": "2.0", "id": request["id"], "result": {"accepted": accepted,
+                "brainId": brain_id, "turnId": stream_id, **({} if agent_broadcast else {"episodeId": episode_id}),
+                **({"branchIndex": branch} if branch is not None else {})}}
         if request["method"] == "steer_chat":
             successor_id = params.get("successorTurnId")
             if not isinstance(stream_id, str) or not isinstance(successor_id, str) or \
@@ -727,6 +957,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         action_id = self._valid_inline_action_id(params.get("neuralActionId"))
         if not action_id or not isinstance(stream_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", stream_id):
             raise RpcFault(-32602, "invalid inline artifact ownership")
+        from omni_core.ultra_inherited_imagination_job import cancel_native_imagination
+        try: native = cancel_native_imagination(self, params)
+        except NeuralStateResourcePause as error:
+            raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+        except (ValueError, TypeError) as error: raise RpcFault(-32602, str(error)) from error
+        if native is not None:
+            return {"jsonrpc": "2.0", "id": request["id"], "result": native}
         with self._inline_lock:
             record = self._inline_generations.get((brain_id, action_id))
             if record is None or record.stream_id != stream_id:
@@ -744,6 +981,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "requested": True, "acknowledged": record.cancellation_notified}}
 
     def _authorize_inline_imagination(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        from omni_core.ultra_inherited_imagination_job import authorize_native_imagination
+        try: native = authorize_native_imagination(self, params)
+        except NeuralStateResourcePause as error:
+            raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+        except (ValueError, RuntimeError) as error: raise RpcFault(-32602, str(error)) from error
+        if native is not None: return native
         brain_id = self._brain_id(params); stream_id = params.get("streamId")
         action_id = self._valid_inline_action_id(params.get("neuralActionId"))
         execution_id, raw = params.get("executionId"), params.get("argumentsJson")
@@ -953,6 +1196,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             self._inline_generations.clear()
 
     def _discard_inline_generations(self, brain_id: str) -> None:
+        if any(owner == brain_id for owner, _action in self._native_imagination_jobs):
+            raise NeuralStateResourcePause("native imagination retains its exact source/artifact delivery owner",
+                {"paused": True, "recoverable": True, "nativeImaginationPending": True})
+        for key, retired in tuple(self._native_imagination_retired.items()):
+            if key[0] == brain_id:
+                retired.close(); self._native_imagination_retired.pop(key)
         records: List[InlineGeneration] = []
         with self._inline_lock:
             for key, record in list(self._inline_generations.items()):
@@ -1054,10 +1303,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     from omni_core.concept_id_views import IdView
                     concept_ids = IdView(brain.engine_path, request["conceptIdView"], brain_id=brain.brain_id,
                                          turn_id=request["sourceTurnId"])
-                idea = brain._modality_idea(
+                idea = native_activity_call(brain, brain._modality_idea,
                     request["prompt"], concept_ids
                 ).detach().to(inline_device).clone()
-                idea_evidence = brain._modality_idea_evidence(
+                idea_evidence = native_activity_call(brain, brain._modality_idea_evidence,
                     request["prompt"], concept_ids
                 )
 
@@ -1154,9 +1403,11 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 emit_preview(record, preview_value)
                 record.first_preview.set()
 
+        use_acceleration = acceleration_enabled()
+
         def generate() -> Dict[str, Any]:
             try:
-                with gateway.scope(codec_owner, lambda: record.cancelled) if codec_owner else nullcontext():
+                with acceleration_scope(use_acceleration), (gateway.scope(codec_owner, lambda: record.cancelled) if codec_owner else nullcontext()):
                     result = snapshot.generate_modality(
                         modality=request["modality"],
                         prompt=request["prompt"],
@@ -1310,6 +1561,49 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             return Path(str(raw)).expanduser().resolve()
         return self._default_root() / brain_id
 
+    def stage_ultra_complete_rebind(self, params: Dict[str, Any], job_id: Optional[str] = None):
+        """Bounded immutable native staging; never get/create/load a brain."""
+        if (not {"source_engine", "destination_engine", "new_brain_id"} <= set(params)
+                or set(params) - {"source_engine", "destination_engine", "new_brain_id", "new_brain_name",
+                    "omit_agent_checkpoint_id", "omit_agent_turn_id", "omit_agent_action_id", "omit_agent_inherited_execution_id"}
+                or any(type(params[key]) is not str or not params[key] or "\0" in params[key] for key in params)
+                or sum(key in params for key in ("omit_agent_checkpoint_id", "omit_agent_turn_id", "omit_agent_action_id")) not in {0, 3}
+                or "omit_agent_inherited_execution_id" in params and "omit_agent_checkpoint_id" not in params):
+            raise RpcFault(-32602, "native identity staging needs exact source/destination/runtime identity")
+        from omni_core.ultra_parent_rebind import stage_rebound_complete_parent
+        from omni_core.ultra_complete_state import validate_parent
+        from omni_core.ultra_state_store import _safe_ancestors, _regular, _json
+        from omni_core.offload import ResourcePolicy
+        source = _safe_ancestors(Path(params["source_engine"]).absolute())
+        destination = Path(params["destination_engine"]).absolute()
+        _safe_ancestors(destination.parent)
+        path = source / "brain.json"
+        info = path.lstat(); _regular(info)
+        with self.reserve_stdio_memory(info.st_size * 40 + 65536, "native identity source metadata"):
+            metadata = _json(path.read_bytes(), 128)
+            validate_parent(metadata)
+            config = metadata["config"]
+            policy = ResourcePolicy(destination.parent,
+                ram_reserve_bytes=config.get("ram_reserve_bytes", 0), disk_reserve_bytes=config.get("disk_reserve_bytes", 0),
+                system_ram_share_percent=config.get("system_ram_share_percent", 0),
+                storage_bytes_per_second=config.get("storage_bytes_per_second", 0), hardware_tier="ultra-workstation",
+                include_accelerator_memory=False, shared_resource_owner_id=params["new_brain_id"],
+                shared_storage_pool_bytes=config.get("storage_pool_bytes", 0),
+                device_resource_settings=config.get("device_resource_settings"))
+        try:
+            return stage_rebound_complete_parent(source, destination, params["new_brain_id"], policy=policy,
+                new_brain_name=params.get("new_brain_name"), stream_receipt=True,
+                agent_fork=(params["omit_agent_checkpoint_id"], params["omit_agent_turn_id"], params["omit_agent_action_id"],
+                            *((params["omit_agent_inherited_execution_id"],) if "omit_agent_inherited_execution_id" in params else ()))
+                    if "omit_agent_checkpoint_id" in params else None)
+        except BaseException as error:
+            if getattr(error, "retirement_owner", None) is not None:
+                raise RpcFault(-32020, "native identity stage retains retryable resource ownership",
+                    {"nativeStageRetirementPending": True,
+                     "stagePath": getattr(error, "ultra_failed_stage_path", str(destination)),
+                     "sourceUnaffected": True}) from error
+            raise
+
     def _owner_lease(
         self, brain_id: str, storage: Path
     ) -> Tuple[BrainOwnerLease, bool]:
@@ -1425,6 +1719,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         storage = self._storage(params, brain_id)
         existing = self.brains.get(brain_id)
         if existing is not None:
+            from omni_core.ultra_inherited_imagination_deferred import require_no_unsettled_deferred_operation
+            require_no_unsettled_deferred_operation(existing)
             if existing.storage_path != storage:
                 raise RpcFault(
                     -32602,
@@ -1441,7 +1737,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 existing.close()
             else:
                 self._owner_lease(brain_id, storage)
-                return existing
+                return bind_trusted_backend_brain(self, existing)
         if not allow_load:
             raise RpcFault(-32004, "Explicit Load is required before neural work; no brain was implicitly loaded")
         # A hard process interruption can leave only disposable inline media
@@ -1483,7 +1779,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise
         self.brains[brain_id] = brain
         self._ever_loaded_brains.add(brain_id)
-        return brain
+        return bind_trusted_backend_brain(self, brain)
 
     def _builder_config(
         self, params: Dict[str, Any], raw_config: Dict[str, Any]
@@ -1674,7 +1970,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         del request_id
         if self.worker_role != "neural":
             raise RpcFault(-32601, "Device topology uses the neural runtime's actual backends")
-        if set(params) - {"measure", "probeBudgetBytes", "storageDirectories"}:
+        if set(params) - {"measure", "probeBudgetBytes", "storageDirectories", "probeDeviceIds"}:
             raise RpcFault(-32602, "Device topology accepts hardware fields only")
         measure = params.get("measure", False)
         budget = params.get("probeBudgetBytes", 0)
@@ -1688,7 +1984,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         policy = ResourcePolicy(self._default_root(), include_accelerator_memory=False)
         try:
             return collect_device_topology(policy=policy, storage_paths=paths, measure=measure,
-                probe_budget_bytes=budget, cancelled=self._cooperative_cancel.is_set)
+                probe_budget_bytes=budget, cancelled=self._cooperative_cancel.is_set,
+                probe_device_ids=params.get("probeDeviceIds"))
         except InterruptedError as error:
             raise RpcFault(-32800, str(error), {"hardwareMeasurementCancelled": True}) from error
         except (ValueError, OSError) as error:
@@ -1926,6 +2223,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         status = self._stdio_resource_policy().status()
         if not status.get("ramAdmissionVerified"):
             return 0
+        if status.get("separateOwnerMemoryAccounting"):
+            return max(0, min(
+                int(status.get("ownerRamHeadroomBytes") or 0),
+                int(status.get("globalRamHeadroomBytes") or 0),
+                int(status.get("availableMemoryBytes") or 0) - int(status.get("ramReserveBytes") or 0),
+            ))
         return max(0, min(
             int(status["systemRamBudgetBytes"]) - int(status.get("admissionResidentMemoryBytes") or 0)
             - int((status.get("sharedQuota") or {}).get("ramEscrowBytes", 0)),
@@ -1956,8 +2259,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             try:
                 if trusted is None:
                     raise ValueError("embedded native architecture needs the trusted top-level descriptor")
-                top = validate_native_architecture(trusted)
-                embedded = validate_native_architecture(raw_config["nativeArchitecture"])
+                if isinstance(trusted, dict) and trusted.get("formatVersion") == 3:
+                    from omni_core.ultra_native_architecture import validate_ultra_native_architecture
+                    validate = validate_ultra_native_architecture
+                else: validate = validate_native_architecture
+                top = validate(trusted)
+                embedded = validate(raw_config["nativeArchitecture"])
                 if top != embedded:
                     raise ValueError("embedded and trusted native architecture descriptors differ")
             except (ValueError, TypeError, KeyError) as error:
@@ -2009,7 +2316,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             if value is not None
         ]
         if any(
-            value not in {"micro", "personal", "gpu", "workstation"}
+            value not in {"micro", "personal", "gpu", "workstation", "ultra-workstation"}
             for value in declared_tiers
         ):
             raise RpcFault(-32602, "new brain hardwareTier is invalid")
@@ -2131,6 +2438,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
         self.brains[brain_id] = brain
         self._ever_loaded_brains.add(brain_id)
+        bind_trusted_backend_brain(self, brain)
         self.notify(
             "brain-created",
             brain_id=brain_id,
@@ -2139,8 +2447,40 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         )
         return brain.summary()
 
+    def _require_pending_idle_output_settled(self, params: Dict[str, Any]) -> None:
+        """Refuse before source/lease/policy effects, preserving the target."""
+        from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
+        from omni_core.chat_output_custody import (require_no_pending_chat_output,
+            ChatOutputMaterializationPending, ChatOutputSourcePending, ChatOutputDeliveryPending, ChatOutputCheckpointPending)
+        from omni_core.chat_saved_origin_refusal import require_no_pending_saved_origin_refusal
+        from omni_core.best_work_cleanup import BestWorkCleanupPending, retry_best_work_retirements
+        loaded = self.brains.get(self._brain_id(params))
+        if loaded is not None:
+            from omni_core.ultra_inherited_imagination_observation import (
+                InheritedArtifactLearningPending, require_inherited_artifact_learning_entry)
+            try:
+                require_inherited_artifact_learning_entry(self, loaded, params)
+                require_no_pending_idle_output(loaded)
+                require_no_pending_chat_output(loaded)
+                require_no_pending_saved_origin_refusal(loaded)
+                from omni_core.standard_action_selection import retry_standard_action_cleanup
+                from omni_core.standard_action_outcome import retry_standard_observed_outcome_cleanup
+                retry_standard_action_cleanup(loaded)
+                # Settle only the actual earlier observed-association owner.
+                # UNKNOWN keeps this same brain held; no learner is replayed.
+                retry_standard_observed_outcome_cleanup(loaded)
+                retry_best_work_retirements(loaded)
+            except (IdleOutputDeliveryPending, ChatOutputMaterializationPending, ChatOutputSourcePending, ChatOutputDeliveryPending, ChatOutputCheckpointPending,
+                    InheritedArtifactLearningPending, BestWorkCleanupPending) as error:
+                raise RpcFault(-32021, str(error), error.data) from error
+
     def load(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del request_id
+        self._require_pending_idle_output_settled(params)
+        from omni_core.basic_failure_recovery import retry_basic_failed_operation
+        previous = self.brains.get(self._brain_id(params))
+        if previous is not None:
+            retry_basic_failed_operation(previous)
         brain = self._get(params, allow_load=True, runtime_config=params.get("config"))
         store = self._execution_store(params, brain=brain)
         saved = store.current()
@@ -2168,14 +2508,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def reload(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del request_id
+        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
+        from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
+        previous = self.brains.get(brain_id)
+        try:
+            if previous is not None:
+                require_no_pending_idle_output(previous)
+        except IdleOutputDeliveryPending as error:
+            raise RpcFault(-32021, str(error), error.data) from error
         _lease, _newly_acquired = self._owner_lease(brain_id, storage)
         try:
+            if previous is not None:
+                from omni_core.basic_failure_recovery import retry_basic_failed_operation
+                retry_basic_failed_operation(previous)
             self._discard_inline_generations(brain_id)
-            previous = self.brains.pop(brain_id, None)
+            previous = self.brains.get(brain_id)
             if previous is not None:
                 previous.close()
+                if self.brains.get(brain_id) is not previous:
+                    raise RuntimeError("brain identity changed during reload retirement")
+                del self.brains[brain_id]
             self._clear_inline_staging(storage / "engine")
             brain = AdaptiveBrain.load(storage, expected_brain_id=brain_id)
         except BaseException:
@@ -2184,21 +2538,37 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise
         self.brains[brain_id] = brain
         self._ever_loaded_brains.add(brain_id)
+        bind_trusted_backend_brain(self, brain)
         return brain.summary()
 
     def unload(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del request_id
+        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
+        from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
+        previous = self.brains.get(brain_id)
+        try:
+            if previous is not None:
+                require_no_pending_idle_output(previous)
+        except IdleOutputDeliveryPending as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+        if previous is not None:
+            from omni_core.basic_failure_recovery import retry_basic_failed_operation
+            retry_basic_failed_operation(previous)
         self._discard_inline_generations(brain_id)
-        previous = self.brains.pop(brain_id, None)
+        previous = self.brains.get(brain_id)
         if previous is not None:
             previous.close()
+            if self.brains.get(brain_id) is not previous:
+                raise RuntimeError("brain identity changed during unload retirement")
+            del self.brains[brain_id]
         self._release_owner_lease(brain_id)
         return {"brainId": brain_id, "unloaded": previous is not None}
 
     def restore_snapshot(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
+        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
         raw_snapshot = params.get("snapshotPath")
@@ -2211,16 +2581,30 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 raise RpcFault(
                     -32602, "snapshotPath must be inside engine/snapshots"
                 ) from error
-            for filename in (
-                "brain.json",
-                "core.safetensors",
-                "plasticity.safetensors",
-            ):
+            saved = read_json(snapshot / "brain.json")
+            declaration = saved.get("config", {}).get("native_architecture")
+            basic = isinstance(declaration, dict) and declaration.get("formatVersion") in (6, 7)
+            if basic and saved.get("brain_id") != brain_id:
+                raise RpcFault(-32602, "Basic recovery point belongs to another brain")
+            for filename in (("brain.json",) if basic else ("brain.json", "core.safetensors", "plasticity.safetensors")):
                 source = snapshot / filename
                 if not source.is_file():
                     raise RpcFault(-32602, "snapshot is missing %s" % filename)
             self._owner_lease(brain_id, storage)
             engine = storage / "engine"
+            if basic:
+                previous = self.brains.get(brain_id)
+                if previous is not None:
+                    # Main already unloads before recovery-point installation.
+                    # Direct Worker callers must settle/retire the original
+                    # actors BEFORE replacing the Root they reconcile against.
+                    from omni_core.basic_failure_recovery import retry_basic_failed_operation
+                    retry_basic_failed_operation(previous)
+                    self._discard_inline_generations(brain_id)
+                    previous.close()
+                    if self.brains.get(brain_id) is not previous:
+                        raise RuntimeError("brain identity changed during snapshot retirement")
+                    del self.brains[brain_id]
             try:
                 # Validate and materialize every blob referenced by the
                 # immutable shard graph before brain.json can commit it.
@@ -2231,7 +2615,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     -32602,
                     "snapshot neural state failed validation: %s" % error,
                 ) from error
-            for filename in ("core.safetensors", "plasticity.safetensors"):
+            for filename in (() if basic else ("core.safetensors", "plasticity.safetensors")):
                 source = snapshot / filename
                 temporary = engine / (filename + ".restore.tmp")
                 shutil.copy2(str(source), str(temporary))
@@ -2242,6 +2626,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             os.replace(str(temporary), str(engine / "brain.json"))
         restored = self.reload(params, request_id)
         brain = self.brains[brain_id]
+        from omni_core.basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(brain) is not None:
+            from omni_core.basic_native_state import basic_domain_state_record
+            return {**restored, "basicNativeDomain": basic_domain_state_record(basic_domain_for_brain(brain))}
         brain.export_packed_ternary()
         return {**restored, "packedTernary": brain.packed_ternary_manifest}
 
@@ -2249,6 +2637,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         del request_id
+        self._require_pending_idle_output_settled(params)
         brain = self._get(params)
         raw = params.get("config")
         if not isinstance(raw, dict):
@@ -2258,10 +2647,36 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
 
+    def side_chat_turn(self, params, request_id):
+        from omni_core.side_chat import require_side_owner, infer_side_turn
+        try:
+            require_side_owner(self._brain_id(params))
+            brain = self._get(params, allow_load=True)
+            return infer_side_turn(brain, params.get("retained", []), params.get("turnId"),
+                params.get("text"), self._request_cancel_check(request_id),
+                allowed_reads=params.get("allowedReads", ()), observation=params.get("observation"),
+                inherited_remaining=params.get("inheritedRemaining"))
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def side_chat_seal(self, params, request_id):
+        from omni_core.side_chat import require_side_owner, seal_side_chat
+        try:
+            require_side_owner(self._brain_id(params))
+            brain = self._get(params, allow_load=True)
+            with self._outer_learning_scope(brain, params, request_id, "side_chat_seal"):
+                return seal_side_chat(brain, params.get("turns"), params.get("retained"),
+                    self._request_cancel_check(request_id))
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True}) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
     def merge_overlay(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        del request_id
         target_id = str(params.get("targetBrainId", ""))
         source_id = str(params.get("sourceBrainId", ""))
         if not target_id or not source_id:
@@ -2276,8 +2691,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "brainId": source_id,
             "storagePath": params.get("sourceStoragePath"),
         }
+        include_context = params.get("includeRetainedContext", False)
+        if type(include_context) is not bool:
+            raise RpcFault(-32602, "includeRetainedContext must be a boolean")
         target = self._get(target_params)
-        source = self._get(source_params)
         from omni_core.connected_execution import require_joint_mutation_allowed
         require_joint_mutation_allowed(target, operation="merge_overlay")
         expected_digest = str(params.get("expectedPreviewDigest", ""))
@@ -2285,14 +2702,37 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(
                 -32602, "params.expectedPreviewDigest is required"
             )
+        from omni_core.side_chat import SIDE_OWNER
+        private_source = SIDE_OWNER.fullmatch(source_id) is not None
+        close_source = (private_source or include_context) and source_id not in getattr(self, "brains", {source_id: None})
+        source = self._get(source_params, allow_load=True) if close_source else self._get(source_params)
+        def merge():
+            if private_source and (not include_context or not getattr(source, "side_chat_merge_sha256", None)):
+                raise ValueError("Side chat merge requires its exact sealed temporary native state.")
+            if not include_context:
+                return target.merge_overlay(source, expected_digest)
+            from omni_core.retained_context_merge import bind_overlay_review, review_context_overlay
+            with review_context_overlay(target, source) as context:
+                original = target.preview_overlay(source)
+                if bind_overlay_review(original, context)["digest"] != expected_digest:
+                    raise ValueError("retained context or neural overlay changed after review; request a new preview")
+                merged = target.merge_overlay(source, original["digest"], context_overlay=context)
+                return {**merged, "reviewedDigest": expected_digest, "retainedContext": context.public}
         try:
-            return target.merge_overlay(source, expected_digest)
+            from omni_core.basic_learning import basic_domain_for_brain
+            if basic_domain_for_brain(target) is not None:
+                with self._outer_learning_scope(target, target_params, request_id, "merge_overlay"):
+                    return merge()
+            return merge()
         except ValueError as error:
             raise RpcFault(-32009, str(error)) from error
+        finally:
+            if close_source:
+                self.unload(source_params, None)
 
     def full_merge_assemble(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         """Assemble private snapshots; never load or train the live parents."""
-        from omni_core.full_merge import assemble_full_merge
+        from omni_core.full_merge import assemble_full_merge, require_full_merge_architecture
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
         if brain_id in self.brains:
@@ -2302,7 +2742,21 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "full merge requires reviewed config and parent snapshots")
         if any(name in raw for name in ("foundationModelId", "foundation_model_id")):
             raise RpcFault(-32602, "full merge cannot import a foreign foundation")
-        settings = OmniConfig.from_external(raw)
+        try:
+            architecture = require_full_merge_architecture(storage, params["parents"], raw,
+                brain_id=brain_id, cancelled=self._request_cancel_check(request_id), metadata_scope=self.reserve_stdio_memory)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        if architecture == "ultra":
+            from omni_core.ultra_connected_merge import settings_from_external
+            try:
+                settings = settings_from_external(raw, root=storage, brain_id=brain_id,
+                    declarations=params["parents"], cancelled=self._request_cancel_check(request_id),
+                    metadata_scope=self.reserve_stdio_memory)
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        else:
+            settings = OmniConfig.from_external(raw)
         _lease, newly_acquired = self._owner_lease(brain_id, storage)
         stream_id = str(params.get("streamId", ""))
         def progress(phase, data):
@@ -2310,7 +2764,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                         data={"phase": phase, **data})
         try:
             return assemble_full_merge(storage, brain_id, params["parents"], settings,
-                cancelled=self._request_cancel_check(request_id), progress=progress)
+                destination_config=raw, cancelled=self._request_cancel_check(request_id), progress=progress,
+                metadata_scope=self.reserve_stdio_memory)
         except InterruptedError as error:
             raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
         finally:
@@ -2318,14 +2773,20 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 self._release_owner_lease(brain_id)
 
     def full_merge_verify(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
-        from omni_core.full_merge import verify_full_merge
+        from omni_core.full_merge import verify_full_merge, require_saved_full_merge_architecture
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
         if brain_id in self.brains:
             raise RpcFault(-32009, "unload the unpublished merge before verifying its restart")
+        try:
+            require_saved_full_merge_architecture(storage, brain_id,
+                cancelled=self._request_cancel_check(request_id), metadata_scope=self.reserve_stdio_memory)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
         _lease, newly_acquired = self._owner_lease(brain_id, storage)
         try:
-            return verify_full_merge(storage, brain_id, cancelled=self._request_cancel_check(request_id))
+            return verify_full_merge(storage, brain_id, cancelled=self._request_cancel_check(request_id),
+                metadata_scope=self.reserve_stdio_memory)
         except InterruptedError as error:
             raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
         finally:
@@ -2362,36 +2823,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 "storagePath": params.get("targetStoragePath"),
             }
         )
-        source = self._get(
-            {
-                "brainId": source_id,
-                "storagePath": params.get("sourceStoragePath"),
-            }
-        )
-        return target.preview_overlay(source)
-
-    def install_modality_pack(
-        self, params: Dict[str, Any], request_id: Optional[str]
-    ) -> Dict[str, Any]:
-        del request_id
-        brain_id = self._brain_id(params)
-        storage = self._storage(params, brain_id)
-        raw_path = params.get("packPath")
-        manifest = params.get("manifest")
-        if not raw_path or not isinstance(manifest, dict):
-            raise RpcFault(-32602, "packPath and manifest are required")
-        pack_path = Path(str(raw_path)).expanduser().resolve()
-        pack_root = (storage / "packs").resolve()
+        source_params = {"brainId": source_id, "storagePath": params.get("sourceStoragePath")}
+        from omni_core.side_chat import SIDE_OWNER
+        private_source = SIDE_OWNER.fullmatch(source_id) is not None
+        include_context = params.get("includeRetainedContext", False)
+        if type(include_context) is not bool:
+            raise RpcFault(-32602, "includeRetainedContext must be a boolean")
+        close_source = (private_source or include_context) and source_id not in getattr(self, "brains", {source_id: None})
+        source = self._get(source_params, allow_load=True) if close_source else self._get(source_params)
         try:
-            pack_path.relative_to(pack_root)
+            if private_source and (not include_context or not getattr(source, "side_chat_merge_sha256", None)):
+                raise ValueError("Side chat merge requires its exact sealed temporary native state.")
+            if include_context:
+                from omni_core.retained_context_merge import bind_overlay_review, review_context_overlay
+                with review_context_overlay(target, source) as context:
+                    return bind_overlay_review(target.preview_overlay(source), context)
+            return target.preview_overlay(source)
         except ValueError as error:
-            raise RpcFault(
-                -32602, "packPath must be inside the brain packs directory"
-            ) from error
-        if not pack_path.is_file() or pack_path.name != "modality.safetensors":
-            raise RpcFault(-32602, "packPath is not a staged modality safetensors file")
-        brain = self._get(params)
-        return brain.install_modality_pack(pack_path, manifest)
+            raise RpcFault(-32009, str(error)) from error
+        finally:
+            if close_source:
+                self.unload(source_params, None)
+
 
     def list_brains(
         self, params: Dict[str, Any], request_id: Optional[str]
@@ -2406,18 +2859,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     @staticmethod
     def _trained_modality_capabilities(brain: AdaptiveBrain) -> Dict[str, bool]:
-        installed = {
-            str(modality)
-            for pack in brain.installed_modality_packs
-            if isinstance(pack, dict)
-            for modality in pack.get("modalities", [])
-        }
-
         def trained(modality: str) -> bool:
-            return bool(
-                int(brain.modality_training.get(modality, 0)) > 0
-                or modality in installed
-            )
+            return int(brain.modality_training.get(modality, 0)) > 0
 
         visual_input = bool(
             (brain.config.vision_enabled and trained("vision"))
@@ -2497,14 +2940,18 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, str(error)) from error
 
     def query_cortex(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
-        del request_id
         from omni_core.cortical_inspection import query_committed_cortex
+        from omni_core.whole_brain_catalog import InspectionScratch
+        from omni_core.inspection_resources import inspection_resources
         query = params.get("query", {})
         if not isinstance(query, dict):
             raise RpcFault(-32602, "params.query must be an object")
         brain_id = self._brain_id(params)
         try:
-            return query_committed_cortex(self._storage(params, brain_id) / "engine", brain_id, query)
+            with InspectionScratch(self.reserve_stdio_memory) as scratch, inspection_resources(scratch.admit, self._request_cancel_check(request_id)):
+                return query_committed_cortex(self._storage(params, brain_id) / "engine", brain_id, query)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error)) from error
         except (ValueError, OSError, TypeError) as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -2584,7 +3031,6 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def query_substrate(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        del request_id
         brain_id = self._brain_id(params)
         query = params.get("query", {})
         if not isinstance(query, dict):
@@ -2613,16 +3059,19 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     },
                     "attentionOverlay": loaded.memory.attention_overlay_metadata(),
                 }
+                if (loaded.memory.persistence_manifest or {}).get("format") == "omni-ultra-native-memory-component":
+                    expected_live["persistence"] = loaded.memory.persistence_manifest
             # Inspection is a generation-bound read path. Never call `_get`
             # here: materializing millions of synapses would inflate immutable
             # shards into gigabytes of Python objects and serialize chat behind
             # a read-only map request.
-            return query_persisted_substrate(
-                self._storage(params, brain_id) / "engine",
-                brain_id,
-                query,
-                expected_live=expected_live,
-            )
+            from omni_core.whole_brain_catalog import InspectionScratch
+            from omni_core.inspection_resources import inspection_resources
+            with InspectionScratch(self.reserve_stdio_memory) as scratch, inspection_resources(scratch.admit, self._request_cancel_check(request_id)):
+                return query_persisted_substrate(
+                    self._storage(params, brain_id) / "engine", brain_id, query, expected_live=expected_live)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error)) from error
         except (OSError, TypeError, ValueError) as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -2704,7 +3153,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "params.direction must be up or down")
         brain = self._get(params)
         try:
-            return brain.feedback(
+            return native_activity_call(brain, brain.feedback,
                 text,
                 str(direction),
                 trace_id=str(params.get("traceId", "")),
@@ -2728,6 +3177,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 except Exception:
                     # Fail closed: never reinsert the unacknowledged object.
                     pass
+                restored = self.brains.get(brain_id)
+                if restored is not None:
+                    bind_trusted_backend_brain(self, restored)
             if isinstance(error, ValueError):
                 raise RpcFault(-32602, str(error)) from error
             raise
@@ -2735,8 +3187,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def idle_cycle(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        del request_id
+        from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
         try:
+            loaded = self.brains.get(str(params.get("brainId", "")))
+            if loaded is not None: require_no_pending_idle_output(loaded)
             schemas = AdaptiveBrain._normalize_tool_schemas(
                 params.get("toolSchemas", [])
             )
@@ -2748,11 +3202,151 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             deferred = self._background_idle_admission(params)
             if deferred is not None:
                 return deferred
-            return self._get(params).idle_cycle(
-                tool_schemas=schemas,
-                minimum_idle_seconds=minimum_idle,
-            )
+            brain = self._get(params)
+            from omni_core.idle_steering import idle_request
+            with idle_request(self, brain, str(request_id)) as direction:
+                return native_activity_call(brain, brain.idle_cycle,
+                    tool_schemas=schemas,
+                    minimum_idle_seconds=minimum_idle,
+                    cancel_check=self._cooperative_cancel.is_set,
+                    _idle_handoff=direction,
+                )
+        except IdleOutputDeliveryPending as error:
+            raise RpcFault(-32021, str(error), error.data) from error
         except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def steer_idle_speech(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.idle_steering import idle_request, validate_idle_steer, IdleSpeechOwnerUnavailable
+        from omni_core.idle_speech import resume_idle_speech
+        control = {key: value for key, value in params.items() if key != "storagePath"}
+        try:
+            validate_idle_steer(control)
+            brain = self.brains.get(control["brainId"])
+            if (brain is None or self.worker_role != "neural" or control["target"]["kind"] != "paused-job"
+                    or Path(params.get("storagePath", "")).resolve() != Path(brain.engine_path).parent.resolve()):
+                raise IdleSpeechOwnerUnavailable()
+            with idle_request(self, brain, str(request_id), method="steer_idle_speech") as direction:
+                direction.offer(control)
+                result = native_activity_call(brain, resume_idle_speech, brain, preempted=lambda: False, handoff=direction)
+                if not isinstance(result, dict) or "idleHandoff" not in result:
+                    raise ValueError("idle source did not reach its exact committed handoff boundary")
+                return result["idleHandoff"]
+        except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def idle_speech_handoff_status(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.idle_steering import idle_handoff_status, IdleSpeechOwnerUnavailable
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise IdleSpeechOwnerUnavailable()
+            return idle_handoff_status(brain, params)
+        except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def idle_speech_saved_presentation(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.idle_steering import IdleSpeechOwnerUnavailable
+        from omni_core.idle_saved_presentation import present_saved_idle_speech
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise IdleSpeechOwnerUnavailable()
+            return present_saved_idle_speech(brain, params, self.notify)
+        except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def idle_speech_result_delivery(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.idle_steering import IdleSpeechOwnerUnavailable
+        from omni_core.idle_output_custody import retry_idle_output, IdleOutputDeliveryPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise IdleSpeechOwnerUnavailable()
+            return retry_idle_output(brain, params, request_id)
+        except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+        except IdleOutputDeliveryPending as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def idle_speech_result_receipt(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.idle_steering import IdleSpeechOwnerUnavailable
+        from omni_core.idle_output_custody import acknowledge_idle_output
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise IdleSpeechOwnerUnavailable()
+            return acknowledge_idle_output(brain, params)
+        except IdleSpeechOwnerUnavailable as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def chat_result_delivery(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.chat_output_custody import retry_chat_output, ChatOutputDeliveryPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise ValueError("chat result requires its existing loaded neural owner")
+            return retry_chat_output(brain, params, request_id)
+        except ChatOutputDeliveryPending as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def chat_result_delivery_receipt(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.chat_output_custody import acknowledge_chat_output, ChatOutputDeliveryPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise ValueError("chat receipt requires its existing loaded neural owner")
+            return acknowledge_chat_output(brain, params)
+        except ChatOutputDeliveryPending as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def chat_output_resume(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.chat_output_custody import (resume_chat_output, ChatOutputMaterializationPending,
+            ChatOutputSourcePending, ChatOutputDeliveryPending, ChatOutputCheckpointPending)
+        from omni_core.root_result_handoff import RootResultHandoffPending
+        from omni_core.execution_checkpoint import OrdinaryFinalizationCompletionPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", "")))
+            if brain is None or self.worker_role != "neural": raise ValueError("chat output resume requires its existing loaded neural owner")
+            return resume_chat_output(self, brain, params, request_id)
+        except (ChatOutputMaterializationPending, ChatOutputSourcePending, ChatOutputDeliveryPending, ChatOutputCheckpointPending,
+                RootResultHandoffPending, OrdinaryFinalizationCompletionPending) as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def chat_output_ram_source(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.chat_output_ram import chat_output_ram_source
+        from omni_core.chat_output_custody import ChatOutputCheckpointPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", ""))) if type(params) is dict else None
+            if brain is None or self.worker_role != "neural":
+                raise ValueError("chat RAM source requires its existing loaded neural owner")
+            return chat_output_ram_source(self, brain, params)
+        except ChatOutputCheckpointPending as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def chat_output_review_ram(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.chat_output_ram import apply_chat_output_ram_review
+        from omni_core.chat_output_custody import ChatOutputCheckpointPending
+        try:
+            brain = self.brains.get(str(params.get("brainId", ""))) if type(params) is dict else None
+            if brain is None or self.worker_role != "neural":
+                raise ValueError("chat RAM review requires its existing loaded neural owner")
+            return apply_chat_output_ram_review(self, brain, params)
+        except ChatOutputCheckpointPending as error: raise RpcFault(-32021, str(error), error.data) from error
+        except ValueError as error: raise RpcFault(-32602, str(error)) from error
+
+    def best_work_checkpoint_ram_source(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.best_work_checkpoint_ram import best_work_checkpoint_ram_source
+        try: return best_work_checkpoint_ram_source(self, params)
+        except (ValueError, OSError) as error: raise RpcFault(-32602, str(error)) from error
+
+    def best_work_checkpoint_review_ram(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        del request_id
+        from omni_core.best_work_checkpoint_ram import apply_best_work_checkpoint_ram_review
+        try: return apply_best_work_checkpoint_ram_review(self, params)
+        except (ValueError, OSError) as error:
+            if getattr(error, "best_work_checkpoint_ram_applied", False): raise
             raise RpcFault(-32602, str(error)) from error
 
     def _background_idle_admission(
@@ -2950,15 +3544,36 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         turn_id: str,
         input_sha256: str,
     ) -> bool:
-        """Never retain a failed turn's uncommitted fast state in RAM.
+        """Recover failed work without discarding an unresolved native owner.
 
         The authoritative brain.json may represent either the prior turn or a
         just-committed turn whose post-save acknowledgement failed. Reloading
         that checkpoint preserves whichever state was actually committed,
-        while dropping every in-memory mutation that never reached it.
+        while dropping every in-memory mutation that never reached it. Basic's
+        original operation instead owns its exact rollback/commit and cleanup
+        fate; generic unload/reload cannot replace that retained owner.
         """
 
         brain_id = str(brain.brain_id)
+        from omni_core.standard_action_selection import pending_standard_action_selection
+        from omni_core.standard_action_outcome import pending_standard_observed_outcome
+        from omni_core.best_work_cleanup import pending_best_work_retirements
+        if (pending_standard_action_selection(brain) is not None
+                or pending_standard_observed_outcome(brain) is not None
+                or pending_best_work_retirements(brain)):
+            # Its original file/journal owner must settle against the Root
+            # it actually observed, not a newly loaded replacement brain.
+            return False
+        from omni_core.basic_native_factory import basic_brain_cleanup_domain
+        if basic_brain_cleanup_domain(brain) is not None:
+            from omni_core.basic_failure_recovery import retain_basic_failed_operation
+            retain_basic_failed_operation(brain)
+            # This is the actual private constructor/retirement association,
+            # available even when a pending Basic host blocks normal reads.
+            # Its phase has either restored/accepted its state or still owns
+            # the exact unresolved cleanup. Never pop it or load a second
+            # brain over it; returning False does NOT claim recovery/readiness.
+            return False
         self._discard_inline_generations(brain_id)
         if self.brains.get(brain_id) is not brain:
             return False
@@ -3026,6 +3641,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             # permission to continue from an unacknowledged mutable object.
             return False
         self.brains[brain_id] = restored
+        bind_trusted_backend_brain(self, restored)
         return True
 
     def chat(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
@@ -3058,6 +3674,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def _chat(self, params: Dict[str, Any], request_id: Optional[str],
               steer_check: Optional[Callable[[], bool]] = None, *, resume_payload=None, resume_manifest=None,
               execution_session=None) -> Dict[str, Any]:
+        if resume_payload is not None:
+            from omni_core.chat_finalization import NativeChatFinalizationCursor
+            if type(resume_payload.get("cursor")) is NativeChatFinalizationCursor and execution_session is None:
+                # Before _get, config switches, input handling or the sampling
+                # inbox/sensory preamble. Only actual private Store authority
+                # can enter this Single already-completed frontier.
+                return self._chat_restored_finalization(params, request_id, resume_payload, resume_manifest)
         if params.get("nativeAudioInput") is not None and self._brain_id(params) not in self.brains:
             raise RpcFault(-32602, "Native audio chat requires the explicitly loaded brain; no implicit Load was performed")
         brain = execution_session.brain if execution_session is not None else self._get(params)
@@ -3084,7 +3707,26 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             or any(character in "\r\n" for character in stream_id)
         ):
             raise RpcFault(-32602, "params.streamId is invalid")
+        from omni_core.best_work_boundary import (best_work_deferred_action_enabled, best_work_deferred_handoff_scope,
+            best_work_deferred_request_flags, pending_best_work_deferred_action)
+        try:
+            deferred_spawn_requested, deferred_start_requested = best_work_deferred_request_flags(params)
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        deferred_spawn_enabled = deferred_spawn_requested and bool(stream_id)
+        deferred_start_enabled = deferred_start_requested and bool(stream_id)
+
+        def accepts_deferred_action(action):
+            return best_work_deferred_action_enabled(action, spawn=deferred_spawn_enabled, start=deferred_start_enabled)
+
+        deferred_effect_id = deferred_visible_effect_id = None
         sequence = int(resume_manifest["worker"]["lastStreamSequence"]) + 1 if resume_manifest is not None else 0
+        native_inherited = execution_session is not None and getattr(brain.config, "hardware_tier", None) == "ultra-workstation"
+        if native_inherited:
+            from omni_core.ultra_inherited_imagination_job import restore_committed_inherited_artifacts
+            restore_committed_inherited_artifacts(self, execution_session)
+        native_published_sequence = max(0, sequence - 1)
+        if native_inherited: sequence = execution_session.next_stream_sequence(sequence)
         sequence_lock = threading.Lock()
         inline_records: List[InlineGeneration] = []
         control_turn_id = stream_id or str(request_id or uuid.uuid4().hex)
@@ -3100,16 +3742,32 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "tool observation wait must be a nonnegative safe integer")
         admit_observation = lambda size: not brain.resource_policy.status(estimated_ram_bytes=size).get("memoryPressure")
         observation_cancelled = lambda: self._cooperative_cancel.is_set() or bool(steer_check is not None and steer_check())
+        inherited_observation_options = {}
+        if execution_session is not None and getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
+            from omni_core.ultra_connected_execution import UltraInheritedExecutionSession
+            if type(execution_session) is not UltraInheritedExecutionSession:
+                raise ValueError("native inherited inbox requires its exact current source session")
+            inherited_observation_options["observation_authority"] = execution_session.observation_authority
         observation_inbox = ChatToolObservationInbox.from_suspension_state(resume_manifest["worker"]["inbox"], brain.brain_id,
-            turn_id, admit_observation, cancelled=observation_cancelled, reserve_parse=brain.resource_policy.reserve_ram) if resume_manifest is not None else \
+            turn_id, admit_observation, cancelled=observation_cancelled, reserve_parse=brain.resource_policy.reserve_ram,
+            **inherited_observation_options) if resume_manifest is not None else \
             ChatToolObservationInbox(brain.brain_id, turn_id, admit_observation, cancelled=observation_cancelled,
-                wait_seconds=wait_ms / 1000.0, reserve_parse=brain.resource_policy.reserve_ram)
+                wait_seconds=wait_ms / 1000.0, reserve_parse=brain.resource_policy.reserve_ram, **inherited_observation_options)
+        for saved_action in published_actions:
+            if saved_action.get("kind") == "imagine":
+                observation_inbox.register(saved_action.get("actionId"), saved_action)
+        from worker_lifecycle import RootOwnedObservationInbox
+        owned_observation_inbox = RootOwnedObservationInbox(observation_inbox, execution_session) if execution_session is not None else observation_inbox
         with self._steering_lock:
             session = self._chat_steering.get(control_key)
             if session is not None:
-                from worker_lifecycle import RootOwnedObservationInbox
-                session.observation_inbox = RootOwnedObservationInbox(observation_inbox, execution_session) if execution_session is not None else observation_inbox
+                session.observation_inbox = owned_observation_inbox
+                observation_inbox.self_wait_requested = session.self_wait_requested.is_set
+                session.published_action_ids.update(action.get("actionId") for action in published_actions if action.get("actionId"))
                 session.minimum_context_tokens = int(resume_manifest["minimumContextTokens"]) if resume_manifest is not None else int(brain.current_context.get("tokenCount", 0))
+        if native_inherited:
+            from omni_core.ultra_inherited_imagination_job import publish_native_imagination_files
+            publish_native_imagination_files(self, execution_session)
         if execution_session is not None:
             pending = params.get("pendingObservations", [])
             if not isinstance(pending, list): raise RpcFault(-32602, "pendingObservations must be a list")
@@ -3117,6 +3775,37 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 inward = execution_session.inward_observation(observation)
                 if not observation_inbox.offer(inward).get("accepted"):
                     raise RpcFault(-32602, "The inherited result could not enter its retained native inbox")
+        settlements = params.get("pendingNoResultActions", [])
+        if (not isinstance(settlements, list) or (settlements and resume_manifest is None)
+                or any(type(identifier) is not str or not re.fullmatch(r"[a-f0-9]{32}", identifier) for identifier in settlements)):
+            raise RpcFault(-32602, "pending action completions require exact ids on a saved chat")
+        for identifier in settlements:
+            owned_observation_inbox.settle_without_result(identifier)
+        if (execution_session is not None and resume_manifest is not None
+                and any(action.get("bestWorkDeferredResult") is True for action in published_actions)):
+            held = pending_best_work_deferred_action({"actions": published_actions, "inbox": observation_inbox.suspension_state()})
+            if held is not None:
+                visible_held = execution_session.action_id(held)
+                original = execution_session.source_actions.get(visible_held)
+                alias = execution_session.aliases.get(held) if native_inherited else None
+                current_author = (not native_inherited or alias is not None and (
+                    alias["rootBrainId"], alias["rootTurnId"], alias["rootExecutionId"]) == (
+                    authority_brain.brain_id, control_turn_id, execution_session.entry["id"]))
+                if (original is None or original.get("actionId") != held
+                        or not current_author or original.get("bestWorkDeferredResult") is not True
+                        or not accepts_deferred_action(original)):
+                    raise RpcFault(-32602, "This saved Best Work handoff still awaits its original selected action outcome")
+                # An unresolved inherited outbox can be reconstructed from
+                # its sealed capsule without reissuing its marked proposal.
+                # Only the root Main request that saw the original action
+                # owns dispatch; no token or new tool may run on a retry.
+                frontier = resume_manifest["frontier"]
+                return {"brainId": authority_brain.brain_id, "turnId": control_turn_id,
+                    "executionId": execution_session.entry["id"], "inputSha256": frontier["inputSha256"],
+                    "suspended": True, "turnCommitted": False, "inheritedNative": True,
+                    "publishedText": published_text, "resume": {**frontier, "turnId": control_turn_id},
+                    "bestWorkEffectActionId": visible_held}
+        if native_inherited: execution_session.retire_observed_effects(observation_inbox)
         from omni_core.native_audio_chat import validate_native_audio_input, observed_input_sha256
         audio_input = params.get("nativeAudioInput")
         if resume_payload is not None:
@@ -3149,18 +3838,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             session = self._chat_steering.get(control_key)
             if session is not None: session.imagination_grant = imagination_grant
 
-        def stream(kind: str, payload: Dict[str, Any]) -> None:
-            nonlocal sequence, published_text
+        output_scope = None
+
+        def stream(kind: str, payload: Dict[str, Any], *, _native_effect_release=None) -> None:
+            nonlocal sequence, published_text, native_published_sequence, deferred_effect_id, deferred_visible_effect_id
             if self._cooperative_cancel.is_set() and not (kind == "ponder-episode" and payload.get("state") == "finished"):
                 raise ChatGenerationCancelled("chat generation was cancelled")
             if not stream_id:
                 return
-            visible = execution_session.outward_event(kind, payload) if execution_session is not None else payload
+            visible = (execution_session.release_effect_event(_native_effect_release, kind, payload)
+                if _native_effect_release is not None else execution_session.outward_event(kind, payload)) if execution_session is not None else payload
             if visible is None:
                 return
             action: Optional[Dict[str, Any]] = None
             action_id = ""
-            with sequence_lock:
+            with self._steering_lock, sequence_lock:
+                current_session = self._chat_steering.get(control_key)
+                if (kind in {"token", "action", "ponder-self-report", "preview", "inline-started"}
+                        and current_session is not None and current_session.self_wait_requested.is_set()):
+                    return
+                if (kind == "ponder-episode" and current_session is not None and current_session.self_wait_requested.is_set()
+                        and (payload.get("state") != "finished" or payload.get("actionId") not in current_session.published_action_ids)):
+                    return
                 if kind == "token":
                     published_text += str(payload.get("delta", ""))
                     self.notify(
@@ -3184,6 +3883,21 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     action = raw_action if isinstance(raw_action, dict) else None
                     action_id = str(payload.get("actionId", ""))
                     visible_action, visible_action_id = visible.get("action"), str(visible.get("actionId", ""))
+                    if action is not None and action.get("bestWorkDeferredResult") is True:
+                        mapped_id = execution_session.action_id(action_id) if execution_session is not None else action_id
+                        releasing = _native_effect_release is not None and native_inherited
+                        if (not accepts_deferred_action(action) or current_session is None or not current_session.claimed
+                                or current_session.request_id != str(request_id or "")
+                                or current_session.requested.is_set()
+                                or (deferred_effect_id != action_id if releasing else deferred_effect_id is not None)
+                                or not re.fullmatch(r"[a-f0-9]{32}", action_id)
+                                or visible_action_id != mapped_id):
+                            raise RuntimeError("Best Work action handoff has no exact live checkpoint owner")
+                        # Main sees this proposal, not dispatch authority. The
+                        # next speech frontier must leave the parent writer.
+                        deferred_effect_id = action_id
+                        deferred_visible_effect_id = visible_action_id
+                        current_session.best_work_effect_handoff = visible_action_id
                     if action is not None:
                         prior = next((index for index, value in enumerate(published_actions) if value.get("actionId") == action_id), None)
                         if prior is None: published_actions.append(copy.deepcopy(action))
@@ -3194,19 +3908,33 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                             if session is not None: session.imagination_actions[visible_action_id] = copy.deepcopy(visible_action)
                         with self._inline_lock:
                             key = (authority_brain.brain_id, visible_action_id)
-                            if imagination_grant == "ask" and key not in self._inline_generations:
+                            if not native_inherited and imagination_grant == "ask" and key not in self._inline_generations:
                                 self._inline_generations[key] = InlineGeneration(brain_id=authority_brain.brain_id, action_id=visible_action_id,
                                     stream_id=control_turn_id, signature=self._inline_signature(visible_action["arguments"]),
                                     staging_root=(authority_brain.engine_path / ".inline-imagination" / visible_action_id).resolve(), events=DeferredEventLog())
-                    if action is not None: observation_inbox.register(action_id, action)
+                    if action is not None:
+                        observation_inbox.register(action_id, action)
+                        if (getattr(brain.config, "hardware_tier", None) == "ultra-workstation" and execution_session is not None
+                                and execution_session.effect_is_deferred(kind, payload)):
+                            # Raw action+inbox enter the real capsule first.
+                            # No host tool/permission event escapes before the
+                            # selected cursor and root queue commit together.
+                            return
+                        if native_inherited and action.get("kind") == "imagine":
+                            from omni_core.ultra_inherited_imagination_job import reserve_inherited_imagination
+                            reserve_inherited_imagination(self, execution_session, action, visible_action)
+                        self.register_exact_memory_action(control_key, visible_action_id, visible_action)
                     self.notify(
                         "chat-action",
                         brain_id=authority_brain.brain_id,
                         stream_id=stream_id,
-                        sequence=sequence,
+                        sequence=(execution_session.effect_stream_sequence(_native_effect_release, kind, payload)
+                            if _native_effect_release is not None else sequence),
                         action_id=visible_action_id,
                         data={"action": visible_action},
                     )
+                    if current_session is not None:
+                        current_session.published_action_ids.add(action_id)
                 elif kind == "ponder-episode":
                     from omni_core.ponder_episode import validate_ponder_episode_frame
                     validate_ponder_episode_frame(payload)
@@ -3217,6 +3945,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     else: published_actions[prior] = raw_action
                     self.notify("chat-ponder-episode", brain_id=authority_brain.brain_id, stream_id=stream_id,
                         sequence=sequence, action_id=visible["actionId"], data=visible)
+                    if current_session is not None:
+                        current_session.published_action_ids.add(payload["actionId"])
                 elif kind == "preview":
                     preview_value = visible.get("preview")
                     if not isinstance(preview_value, dict):
@@ -3236,7 +3966,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     if payload.get("phase") not in {"ponder", "best-work"}:
                         raise RuntimeError("neural cognition phase is invalid")
                     allowed = {"phase", "passes", "step", "branch", "ordinary", "admittedBranches", "completedBranches",
-                               "elapsedMs", "delta", "entropy", "selectedAction", "schedulerYield", "concurrency", "active", "stopReason"}
+                               "elapsedMs", "delta", "entropy", "selectedAction", "schedulerYield", "concurrency", "active", "stopReason",
+                               "episodeId", "totalCandidateTokens", "tokensPerSecond", "branches", "selectedBranch"}
                     if set(payload) - allowed:
                         raise RuntimeError("neural cognition progress contains unsupported fields")
                     self.notify("chat-cognition", brain_id=authority_brain.brain_id, stream_id=stream_id,
@@ -3252,6 +3983,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                         session = self._chat_steering.get(control_key)
                         if session is not None: session.generation_open = False
                     observation_inbox.close()
+                    self.close_exact_memory_context(control_key, exact_memory)
                     if payload != {
                         "phase": "reply-complete-learning",
                         "replyComplete": True,
@@ -3275,7 +4007,17 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                                 action_id=str(visible.get("actionId", "")), data={"requestId": str(request_id or "")})
                 else:
                     raise RuntimeError("unsupported neural chat stream event")
-                sequence += 1
+                if output_scope is not None:
+                    prior = output_scope.stream_frontier()
+                    output_scope.note_publication(max(prior["lastStreamSequence"],
+                        execution_session.effect_stream_sequence(_native_effect_release, kind, payload)
+                            if _native_effect_release is not None else sequence), published_text,
+                        payload.get("outputTokens", prior["outputTokens"]) if kind == "token" else prior["outputTokens"])
+                if native_inherited:
+                    native_published_sequence = max(native_published_sequence,
+                        execution_session.effect_stream_sequence(_native_effect_release, kind, payload)
+                            if _native_effect_release is not None else sequence)
+                if _native_effect_release is None: sequence += 1
 
             # The permission-bearing capability schema is authoritative. Ask
             # and Off actions must not begin work before the trusted Electron
@@ -3284,6 +4026,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 kind == "action"
                 and action is not None
                 and imagination_grant in {"auto", "full"}
+                and not native_inherited
             ):
                 record = self._start_inline_generation(
                     brain,
@@ -3305,7 +4048,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     inline_records.append(record)
 
         def chat_control_tick() -> None:
+            from omni_core.chat_self_wait import self_wait_requested
+            if self_wait_requested():
+                return
             self.service_native_mcp_sampling(authority_brain.brain_id, control_turn_id)
+            self.service_native_weight_inspection(authority_brain.brain_id, control_turn_id)
+            if native_inherited:
+                from omni_core.ultra_inherited_imagination_job import UltraInheritedImaginationJob
+                for owned in tuple(self._native_imagination_jobs.values()):
+                    if type(owned) is UltraInheritedImaginationJob and owned.session is execution_session and owned.phase == "authorized":
+                        execution_session.request_imagination_checkpoint(owned)
             with self._steering_lock:
                 session = self._chat_steering.get(control_key)
                 pending = list(session.approved_imagination) if session is not None else []
@@ -3329,6 +4081,25 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         observation_inbox.service_pending = chat_control_tick
 
         def suspension_boundary() -> bool:
+            if deferred_effect_id is not None:
+                return True
+            from omni_core.developmental_growth_allocation import uses_developmental_allocation_lock
+            allocation = getattr(brain, "_check_developmental_allocation", None)
+            if callable(allocation) and uses_developmental_allocation_lock(brain.config):
+                try:
+                    # Reuse the active watchdog sample rather than probing
+                    # process families for every token. Return through the
+                    # existing suspension hook so the decoder captures its
+                    # exact prefix/cache/RNG, not a cancellation traceback.
+                    sample = brain.resource_policy.check_active_pressure("chat allocation")
+                    allocation(operation="chat", resource_status=sample)
+                except NeuralStateResourcePause as error:
+                    if error.status.get("rccAllocationLocked") is not True:
+                        brain.resource_pause = {"reason": str(error), "readings": dict(error.status)}
+                    return True
+            if (execution_session is not None and getattr(brain.config, "hardware_tier", None) == "ultra-workstation"
+                    and execution_session.effect_suspension_requested):
+                return True
             with self._steering_lock:
                 session = self._chat_steering.get(control_key)
                 if session is None or not session.suspension_requested.is_set():
@@ -3339,23 +4110,51 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 return not any(record.brain_id == authority_brain.brain_id for record in self._inline_generations.values())
 
         def persist_suspension(context, cursor, continuation):
+            nonlocal sequence
             store = self._execution_store(params, brain=brain) if execution_session is None else None
             with self._steering_lock, sequence_lock:
                 session = self._chat_steering.get(control_key)
                 if session is None:
                     raise RuntimeError("native checkpoint lost its active worker owner")
                 session.suspension_freezing = True
-                worker_state = {"brainId": brain.brain_id, "turnId": turn_id,
-                    "lastStreamSequence": max(0, sequence - 1), "publishedText": published_text,
-                    "actions": published_actions, "inbox": observation_inbox.suspension_state(),
-                    "priorLedgerHead": prior_ledger_head, "imaginationGrant": imagination_grant}
+                try:
+                    worker_state = {"brainId": brain.brain_id, "turnId": turn_id,
+                        "lastStreamSequence": native_published_sequence if native_inherited else max(0, sequence - 1), "publishedText": published_text,
+                        "actions": published_actions, "inbox": observation_inbox.suspension_state(),
+                        "priorLedgerHead": prior_ledger_head, "imaginationGrant": imagination_grant}
+                except BaseException:
+                    # A failed snapshot has not reached Store. Restore the
+                    # same live owner while its control locks are still held.
+                    session.suspension_freezing = False
+                    raise
             try:
+                if deferred_effect_id is not None:
+                    activity = continuation.get("activity", {})
+                    selected = activity.get("bestWorkEffect") or {}
+                    if (continuation.get("phase") not in {"selected-replay", "single-pass"}
+                            or pending_best_work_deferred_action(worker_state) != deferred_effect_id
+                            or deferred_effect_id not in (selected.get("awaiting"), activity.get("ponderBestWorkWait"))
+                            or native_inherited and set(execution_session._effect_events) != {deferred_effect_id}):
+                        raise RuntimeError("Best Work handoff lost its selected decoder/inbox frontier")
                 if execution_session is not None:
-                    return {**execution_session.resuspend(context, cursor, continuation, worker_state), "inputSha256": input_sha256}
-                checkpoint = store.save(brain, context, cursor, phase=continuation["phase"], worker_state=worker_state,
-                    journal=context["before_parameters"], continuation=continuation)
+                    receipt = execution_session.resuspend(context, cursor, continuation, worker_state)
+                    if native_inherited: sequence = execution_session.next_stream_sequence(sequence)
+                    if deferred_effect_id is not None and not native_inherited:
+                        from omni_core.best_work_checkpoint_ram import pin_best_work_checkpoint_ram
+                        pin_best_work_checkpoint_ram(output_scope, worker_state, receipt["resume"]["checkpointId"],
+                            deferred_effect_id, deferred_visible_effect_id)
+                    return {**receipt, "inputSha256": input_sha256,
+                        **({"bestWorkEffectActionId": deferred_visible_effect_id} if deferred_effect_id is not None else {})}
+                with native_activity_scope(brain):
+                    checkpoint = store.save(brain, context, cursor, phase=continuation["phase"], worker_state=worker_state,
+                        journal=context["before_parameters"], continuation=continuation)
+                if deferred_effect_id is not None:
+                    from omni_core.best_work_checkpoint_ram import pin_best_work_checkpoint_ram
+                    pin_best_work_checkpoint_ram(output_scope, worker_state, checkpoint["frontier"]["checkpointId"],
+                        deferred_effect_id, deferred_visible_effect_id)
                 return {"brainId": brain.brain_id, "turnId": turn_id, "inputSha256": input_sha256,
-                    "suspended": True, "turnCommitted": False, "resume": checkpoint["frontier"]}
+                    "suspended": True, "turnCommitted": False, "resume": checkpoint["frontier"],
+                    **({"bestWorkEffectActionId": deferred_effect_id} if deferred_effect_id is not None else {})}
             except BaseException:
                 session.suspension_freezing = False
                 raise
@@ -3365,40 +4164,150 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             reply_controls = bind_reply_controls(brain, request_id, control_turn_id,
                 sessions=self._chat_steering, key=control_key, session=self._chat_steering.get(control_key),
                 cancellation=self._cooperative_cancel) if execution_session is None and resume_payload is None else None
-        live_sensory = self.open_live_sensory(control_key, request_id)
+        live_sensory = None
+        try:
+            live_sensory = self.open_live_sensory(control_key, request_id)
+            exact_memory = self.open_exact_memory_context(control_key, request_id)
+        except BaseException:
+            try:
+                if live_sensory is not None:
+                    self.close_live_sensory(control_key, live_sensory)
+            finally:
+                retire_reply_controls(brain, reply_controls)
+            raise
+        observation_inbox.supports_exact_memory_context = True
+        observation_inbox.take_exact_memory_context = lambda **capacity: self.take_exact_memory_context(exact_memory, brain, **capacity)
+        observation_inbox.exact_memory_pending = exact_memory.has_pending
+        context_telemetry = LiveContextTelemetry()
+
+        def note_live_context(count):
+            nonlocal sequence
+            maximum = int(brain.config.max_seq_len)
+            if not self.note_context_occupancy(control_key, request_id, count, maximum) or not stream_id:
+                return
+            # The decoder supplied the actual retained input length, including
+            # exact DMA values. No text/tensors or inferred counters are read.
+            observed = context_telemetry.observe(count, maximum, authority_brain._attention_epoch())
+            if observed is None:
+                return
+            with sequence_lock:
+                if self._cooperative_cancel.is_set():
+                    return
+                self.notify("chat-context", brain_id=authority_brain.brain_id,
+                            stream_id=stream_id, sequence=sequence, data=observed)
+                if output_scope is not None:
+                    prior = output_scope.stream_frontier()
+                    output_scope.note_publication(sequence, published_text, prior["outputTokens"])
+                sequence += 1
+
+        observation_inbox.note_context_occupancy = note_live_context
         observation_inbox.live_sensory_conditioning = lambda current, step, episode: self.drain_live_sensory(
             live_sensory, brain, authority_brain, current, step, episode)
         observation_inbox.live_sensory_pending = live_sensory.has_pending
+        from omni_core.best_work_controls import bind_best_work_controls, retire_best_work_controls
+        with self._steering_lock:
+            search_controls = bind_best_work_controls(brain, request_id, control_turn_id,
+                sessions=self._chat_steering, key=control_key, session=self._chat_steering.get(control_key),
+                cancellation=self._cooperative_cancel, worker=self) if execution_session is None else None
+            quiet_session = self._chat_steering.get(control_key)
+
+        def native_chat_call(*args, **kwargs):
+            from omni_core.chat_self_wait import bind_chat_self_wait
+            from omni_core.chat_branch_steering import bind_branch_steering
+            def owns_branch_steering():
+                return (quiet_session is not None and self._chat_steering.get(control_key) is quiet_session
+                    and quiet_session.claimed and quiet_session.request_id == str(request_id or "") and quiet_session.generation_open
+                    and not quiet_session.requested.is_set() and not self._cooperative_cancel.is_set())
+            owns_deferred_scope = owns_branch_steering() if deferred_spawn_enabled or deferred_start_enabled else False
+            with bind_chat_self_wait(quiet_session, self._steering_lock, cancelled=self._cooperative_cancel.is_set), \
+                    bind_branch_steering(quiet_session, self._steering_lock, owner_check=owns_branch_steering), \
+                    best_work_deferred_handoff_scope(deferred_spawn_enabled and owns_deferred_scope,
+                        start_enabled=deferred_start_enabled and owns_deferred_scope):
+                return native_activity_call(*args, **kwargs)
+
         try:
-            result = brain.resume_chat(resume_payload, stream_callback=stream if stream_id else None,
-                cancel_check=self._cooperative_cancel.is_set, steer_check=steer_check,
-                tool_observation_provider=observation_inbox, chat_control_callback=chat_control_tick,
-                suspension_check=suspension_boundary, suspend_callback=persist_suspension) if resume_payload is not None else brain.chat(
-                value,
-                max_new_tokens=(
-                    int(params["maxNewTokens"])
-                    if params.get("maxNewTokens") is not None
-                    else None
-                ),
-                seed=(
-                    int(params["seed"])
-                    if params.get("seed") is not None
-                    else None
-                ),
-                tool_schemas=tool_schemas,
-                stream_callback=stream if stream_id else None,
-                turn_id=turn_id,
-                defer_slow_learning=True,
-                cancel_check=self._cooperative_cancel.is_set,
-                steer_check=steer_check,
-                temporary_steering_context=params.get("temporarySteeringContext"),
-                tool_observation_provider=observation_inbox,
-                chat_control_callback=chat_control_tick,
-                suspension_check=suspension_boundary,
-                suspend_callback=persist_suspension,
-                app_input=params.get("appInput"),
-                native_audio_input=audio_input,
-            )
+            from omni_core.chat_output_custody import issue_chat_output_request
+            output_scope = issue_chat_output_request(self, brain, str(request_id or ""), turn_id=control_turn_id,
+                input_sha256=input_sha256, execution_session=execution_session)
+            output_scope.note_publication(max(0, sequence - 1), published_text,
+                int(resume_manifest.get("frontier", {}).get("publishedTokens", 0)) if resume_manifest is not None else 0)
+            # Actual same-policy reader/window exists before generation, so a
+            # completed frontier can be checked without a new quota callback.
+            output_scope.prepare_source_reader()
+            if (native_inherited and execution_session.effect_checkpoint_pending and not self._cooperative_cancel.is_set()
+                    and not (steer_check is not None and steer_check())):
+                # An authenticated existing v3 outbox may have lost only its
+                # transport ACK. Main reconciles the SAME issued effect/intent;
+                # this never fabricates a fresh action or old parent grant.
+                execution_session.release_checkpointed_effects(lambda kind, payload, key: stream(kind, payload, _native_effect_release=key))
+            while True:
+                result = native_chat_call(brain, brain.resume_chat, resume_payload, stream_callback=stream if stream_id else None,
+                    cancel_check=self._cooperative_cancel.is_set, steer_check=steer_check,
+                    tool_observation_provider=observation_inbox, chat_control_callback=chat_control_tick,
+                    suspension_check=suspension_boundary, suspend_callback=persist_suspension) if resume_payload is not None else native_chat_call(brain, brain.chat,
+                    value,
+                    max_new_tokens=(
+                        int(params["maxNewTokens"])
+                        if params.get("maxNewTokens") is not None
+                        else None
+                    ),
+                    seed=(
+                        int(params["seed"])
+                        if params.get("seed") is not None
+                        else None
+                    ),
+                    tool_schemas=tool_schemas,
+                    stream_callback=stream if stream_id else None,
+                    turn_id=turn_id,
+                    defer_slow_learning=True,
+                    cancel_check=self._cooperative_cancel.is_set,
+                    steer_check=steer_check,
+                    temporary_steering_context=params.get("temporarySteeringContext"),
+                    tool_observation_provider=observation_inbox,
+                    chat_control_callback=chat_control_tick,
+                    suspension_check=suspension_boundary,
+                    suspend_callback=persist_suspension,
+                    app_input=params.get("appInput"),
+                    native_audio_input=audio_input,
+                )
+                if native_inherited and result.get("suspended") is True and deferred_effect_id is not None:
+                    # Release just the proved fork action at the actual committed
+                    # Root/source cursor cut, then leave this worker request.
+                    # The host needs its writer back, not another local decode.
+                    if not (self._cooperative_cancel.is_set() or steer_check is not None and steer_check()):
+                        execution_session.rebind_checkpointed_effects()
+                        execution_session.release_checkpointed_effects(
+                            lambda kind, payload, key: stream(kind, payload, _native_effect_release=key),
+                            best_work_action_id=deferred_effect_id)
+                        from omni_core.best_work_checkpoint_ram import pin_best_work_checkpoint_ram
+                        pin_best_work_checkpoint_ram(output_scope, execution_session.manifest["worker"], result["resume"]["checkpointId"],
+                            deferred_effect_id, deferred_visible_effect_id)
+                    break
+                if not (execution_session is not None and getattr(brain.config, "hardware_tier", None) == "ultra-workstation"
+                        and result.get("suspended") is True and execution_session.effect_checkpoint_pending):
+                    break
+                with self._steering_lock:
+                    active_session = self._chat_steering.get(control_key)
+                    if active_session is None: raise RuntimeError("native pre-effect checkpoint lost its actual worker invocation")
+                    if (active_session.suspension_requested.is_set() or self._cooperative_cancel.is_set()
+                            or steer_check is not None and steer_check()): break
+                # CAS and all prior-source cleanup have settled. Rebind the
+                # exact new cursor to the same native owner, prepay the next
+                # source beforeimage, then release the real selected effect.
+                # This is still the same worker request/turn, not a new chat.
+                execution_session.rebind_checkpointed_effects()
+                if execution_session._imagination_checkpoint_jobs:
+                    execution_session.service_imagination_checkpoints()
+                resume_payload, resume_manifest = execution_session.payload, execution_session.manifest
+                if native_inherited:
+                    from omni_core.ultra_inherited_imagination_observation import rebind_artifact_observation_frontier
+                    rebind_artifact_observation_frontier(execution_session, observation_inbox)
+                with self._steering_lock: active_session.suspension_freezing = False
+                if native_inherited:
+                    publish_native_imagination_files(self, execution_session)
+                if self._cooperative_cancel.is_set() or steer_check is not None and steer_check(): break
+                if execution_session._effect_events:
+                    execution_session.release_checkpointed_effects(lambda kind, payload, key: stream(kind, payload, _native_effect_release=key))
         except ChatGenerationCancelled as error:
             # The model raises this only at a pre-commit boundary. Preserve
             # the warm brain for Steer; restarting a large loaded model here
@@ -3414,11 +4323,43 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 {"cancelled": True, "safeBoundary": True},
             ) from error
         except Exception as error:
+            from omni_core.chat_output_custody import (ChatOutputMaterializationPending, ChatOutputSourcePending,
+                chat_output_checkpoint_pending, chat_output_retained_finalization_pending)
+            from omni_core.root_result_handoff import root_result_handoff_pending
+            root_pending = root_result_handoff_pending(output_scope, error)
+            if root_pending is not None:
+                raise RpcFault(-32021, str(root_pending), root_pending.data) from error
+            checkpoint_error = chat_output_checkpoint_pending(output_scope, error) if output_scope is not None else None
+            if checkpoint_error is not None:
+                # The genuine saved source already owns this fate. Neither a
+                # generic rollback nor another live finisher may replay it.
+                raise RpcFault(-32021, str(checkpoint_error), checkpoint_error.data) from error
+            if isinstance(error, ChatOutputMaterializationPending):
+                # The generated Tensor/context/cursor are the original owned
+                # frontier. A generic rollback would discard/rerun that work.
+                raise RpcFault(-32021, str(error), error.data) from error
+            retained_finalizer = chat_output_retained_finalization_pending(output_scope, error)
+            if retained_finalizer is not None:
+                # A known failed preparation can leave the SAME live cursor
+                # without an output lease. That is still not rollback/new
+                # generation authority. Changed sources remain retained but
+                # explicitly unqualified, never a sourcePreserved grant.
+                raise RpcFault(-32021, str(retained_finalizer), retained_finalizer.data) from error
+            if output_scope is not None and output_scope.permit is not None and output_scope.permit.lease is not None:
+                output_scope.retirement_required = True
+                retained = ChatOutputSourcePending(output_scope, error)
+                raise RpcFault(-32021, str(retained), retained.data) from error
+            if output_scope is not None:
+                try: output_scope.leave()
+                except BaseException as cleanup:
+                    retained = ChatOutputSourcePending(output_scope, cleanup)
+                    raise RpcFault(-32021, str(retained), retained.data) from error
             if execution_session is not None and isinstance(error, LiveSensoryIntegrationFailed):
                 # An inherited view borrows actual regional memory/packed
                 # owners. Closing the view only restores scratch/RNG: it is
                 # NOT rollback. Fence the root until explicit verified Load.
-                authority_brain._connected_recovery_required = True
+                if getattr(brain.config, "hardware_tier", None) != "ultra-workstation":
+                    authority_brain._connected_recovery_required = True
             elif execution_session is None:
                 self._restore_committed_brain_after_failed_chat(
                     brain,
@@ -3429,10 +4370,83 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise
         finally:
             try:
-                self.close_live_sensory(control_key, live_sensory)
+                self.close_exact_memory_context(control_key, exact_memory)
             finally:
-                retire_reply_controls(brain, reply_controls)
+                try:
+                    self.close_live_sensory(control_key, live_sensory)
+                finally:
+                    retire_reply_controls(brain, reply_controls)
+                    retire_best_work_controls(brain, search_controls)
+                    if output_scope is not None and output_scope.active:
+                        output_scope.leave()
 
+        return self._complete_chat_output_result(result, output_scope, authority_brain, control_turn_id, input_sha256)
+
+    def _chat_restored_finalization(self, params, request_id, payload, manifest):
+        """Single finish-only source; Main cold-route activation stays separate."""
+        from omni_core.chat_output_custody import (prepare_single_restored_chat_output,
+            chat_output_checkpoint_pending, chat_output_retained_finalization_pending,
+            ChatOutputMaterializationPending, ChatOutputSourcePending, _REQUEST_SLOT)
+        cursor, scope = payload["cursor"], None
+        brain = self.brains.get(params.get("brainId"))
+        if brain is None or brain is not cursor.brain:
+            raise RpcFault(-32004, "The original Single finalizer requires its same explicitly loaded brain")
+        try:
+            scope = prepare_single_restored_chat_output(self, brain, params, request_id, payload, manifest)
+            # This method has its OWN exact admission guard for the RAM-origin
+            # pin. Do not hold another guard through borrow or this callback.
+            scope.prepare_source_reader()
+            original = cursor.restore_origin_record()
+            with cursor.admission_guard():
+                scope.require()
+                if scope.publication_frontier() != original:
+                    raise ValueError("restored output scope changed its original saved publication")
+                key = (brain.brain_id, original["turnId"])
+                with self._steering_lock:
+                    steering = self._chat_steering.get(key)
+                    if (type(steering) is not ChatSteeringState or not steering.claimed
+                            or steering.request_id != request_id or steering.brain_id != brain.brain_id
+                            or steering.stream_id != original["turnId"]):
+                        raise ValueError("restored finalizer lost its actual new-RPC steering owner")
+            # The saved nine-field publication above remains historical.
+            # A NEW real phase notification may advance the live stream, but
+            # never fabricates another token or rewrites the saved record.
+            next_sequence = original["lastStreamSequence"] + 1
+            def stream(kind, value):
+                nonlocal next_sequence
+                if kind != "phase" or value != {"phase": "reply-complete-learning", "replyComplete": True,
+                        "turnCommitted": False, "learning": True, "saving": True}:
+                    raise ValueError("completed finalization cannot replay a token/action or introduce a new effect")
+                with self._steering_lock:
+                    if self._chat_steering.get(key) is not steering:
+                        raise ValueError("restored finalization changed its actual phase receiver")
+                    steering.generation_open = False
+                self.notify("chat-phase", brain_id=brain.brain_id, stream_id=original["turnId"],
+                    sequence=next_sequence, data=dict(value))
+                scope.note_publication(next_sequence, original["publishedText"], original["outputTokens"])
+                next_sequence += 1
+            # NO admission guard spans the finisher: its real root mutation,
+            # learning and commit use their existing actual source ownership.
+            result = native_activity_call(brain, brain.resume_chat, payload,
+                stream_callback=stream, cancel_check=self._cooperative_cancel.is_set)
+        except Exception as error:
+            scope = scope or brain.__dict__.get(_REQUEST_SLOT)
+            retained = chat_output_checkpoint_pending(scope, error) if scope is not None else None
+            if retained is None: retained = chat_output_retained_finalization_pending(scope, error)
+            if retained is not None: raise RpcFault(-32021, str(retained), retained.data) from error
+            if scope is not None and scope.permit is not None and scope.permit.lease is not None:
+                scope.retirement_required = True
+                retained = ChatOutputSourcePending(scope, error)
+                raise RpcFault(-32021, str(retained), retained.data) from error
+            # Pre-borrow validation leaves the genuine Store cursor/window
+            # under its original owner. Never use generic chat rollback here.
+            raise
+        finally:
+            if scope is not None and scope.active: scope.leave()
+        return self._complete_chat_output_result(result, scope, brain, original["turnId"], original["inputSha256"])
+
+    def _complete_chat_output_result(self, result, output_scope, authority_brain, control_turn_id, input_sha256):
+        """Unchanged actual result validation/seal for sampling and finalizers."""
         if result.get("suspended") is True:
             return result
         if result.get("zeroTokenYield") is True and (result.get("steered") is True or result.get("nativeStopped") is True):
@@ -3446,26 +4460,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             if result.get("text") != "" or result.get("turnCommitted") is not True:
                 raise RuntimeError("no-reply must be an exact committed zero-text completion")
 
+        # The actual root finisher supplied this exact result. Seal its whole
+        # immutable body BEFORE post-commit callbacks or stdout serialization;
+        # quota refusal retains the original result, never rolls chat back.
+        from omni_core.chat_output_custody import (issue_chat_output_result,
+            ChatOutputMaterializationPending, ChatOutputSourcePending, ChatOutputDeliveryPending)
+        try:
+            output_owner = issue_chat_output_result(output_scope, result)
+        except (ChatOutputMaterializationPending, ChatOutputSourcePending, ChatOutputDeliveryPending) as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+
         # The owned text/fast-state receipt is already committed. Artifact
         # preview/codec work has an independent lifetime and must not hold the
         # neural RPC/write boundary after that receipt is ready.
-        self.notify(
-            "brain-mutated",
-            brain_id=authority_brain.brain_id,
-            progress=1.0,
-            message=(
-                "Turn committed to fast episodic neural state; slow replay "
-                "is queued in the background."
-                if result.get("trace", {}).get("slow_learning_job")
-                else "Turn committed to fast episodic neural state."
-            ),
-            data={
-                "traceId": result["trace"]["id"],
-                "slowLearningJob": result.get("trace", {}).get(
-                    "slow_learning_job"
-                ),
-            },
-        )
+        try:
+            self.notify(
+                "brain-mutated", brain_id=authority_brain.brain_id, progress=1.0,
+                message=("Turn committed to fast episodic neural state; slow replay is queued in the background."
+                    if result.get("trace", {}).get("slow_learning_job") else "Turn committed to fast episodic neural state."),
+                data={"traceId": result["trace"]["id"], "slowLearningJob": result.get("trace", {}).get("slow_learning_job")})
+        except BaseException as error:
+            retained = output_owner.pending(error)
+            raise RpcFault(-32021, str(retained), retained.data) from error
         return result
 
     def consolidate_chat_learning(
@@ -3486,7 +4502,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         )
         try:
             with self._outer_learning_scope(brain, params, request_id, "queued-chat-replay"):
-                result = brain.consolidate_pending_chat_learning(
+                result = native_activity_call(brain, brain.consolidate_pending_chat_learning,
                     job_id,
                     cancel_check=brain._learning_cancel_check,
                 )
@@ -3524,12 +4540,24 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 progress=float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None,
                 message=message, data=metrics if metrics is not None else value)
         try:
-            with self._outer_learning_scope(brain, params, request_id, "action-result-learning"):
-                return brain.learn_action_result(evidence_id=params["evidenceId"], execution_id=params["executionId"],
-                    evidence_path=params.get("evidencePath"), evidence_sha256=params["evidenceSha256"],
-                    provenance=params.get("provenance"), progress=progress,
-                    merge_continuation=params.get("mergeContinuation"))
+            from omni_core.ultra_inherited_imagination_observation import inherited_artifact_learning_scope
+            with self._outer_learning_scope(brain, params, request_id, "action-result-learning"), \
+                    inherited_artifact_learning_scope(self, brain, params, request_id) as original:
+                if original is not None and original.result is not None:
+                    result = original.require_result()  # Original returned result: cleanup ACK only, never learner reentry.
+                else:
+                    result = native_activity_call(brain, brain.learn_action_result, evidence_id=params["evidenceId"], execution_id=params["executionId"],
+                        evidence_path=params.get("evidencePath"), evidence_sha256=params["evidenceSha256"],
+                        provenance=params.get("provenance"), progress=progress,
+                        merge_continuation=params.get("mergeContinuation"))
+                if original is not None: original.bind_result(result)
+                return result
         except Exception:
+            from omni_core.ultra_inherited_imagination_observation import retained_inherited_artifact_learning
+            if retained_inherited_artifact_learning(self, brain, params) is not None:
+                # SAME actual Source beforeimage/Complete state/result. Generic
+                # unload would destroy its original-child/unknown Root fate.
+                raise
             # Evidence learning is a real dataset transaction. Preserve its
             # last committed record cursor, but never keep a partially applied
             # uncommitted suffix warm for a retry. No external tool is called.
@@ -3537,11 +4565,24 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 prior_ledger_head=None, turn_id="", input_sha256="")
             raise
 
+    def teach_fact(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        if self.worker_role != "neural" or set(params) - {"brainId", "storagePath", "text", "requestId"}:
+            raise RpcFault(-32602, "Teach accepts an explicitly loaded brain, fact text and stable requestId only")
+        self._require_pending_idle_output_settled(params)
+        brain = self._get(params)
+        from omni_core.teach_fact import TeachFactRefused
+        try:
+            with self._outer_learning_scope(brain, params, request_id, "teach-fact"):
+                receipt = native_activity_call(brain, brain.teach_fact, params.get("text"), params.get("requestId"))
+            return {"brainId": brain.brain_id, "teachFactReceipt": receipt, "metrics": brain.metrics(), "committed": True}
+        except TeachFactRefused as error:
+            raise RpcFault(-32602, str(error), error.data) from error
+
     def learn_capability_pack(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         brain = self._get(params)  # Explicit Load is required; never _get(...allow_load=True).
         try:
             with self._outer_learning_scope(brain, params, request_id, "capability-learning"):
-                receipt = brain.learn_supplementary_capabilities(params.get("pack"),
+                receipt = native_activity_call(brain, brain.learn_supplementary_capabilities, params.get("pack"),
                     steps=params.get("steps", 2), cancel_check=brain._learning_cancel_check)
         except Exception:
             self._restore_committed_brain_after_failed_chat(brain,
@@ -3579,7 +4620,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         brain = self._get(params)
         try:
             with self._outer_learning_scope(brain, params, request_id, "tool-route-learning"):
-                result = brain.learn_tool_route_experience(
+                result = native_activity_call(brain, brain.learn_tool_route_experience,
                     utterance=str(params.get("utterance", "")),
                     tool_id=str(params.get("toolId", "")),
                     action=str(params.get("action", "")),
@@ -3594,18 +4635,24 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     cancel_check=brain._learning_cancel_check,
                 )
                 if bool(result.get("applied")):
-                    brain.save()
+                    native_activity_call(brain, brain.save)
         except Exception:
-            # A failed checkpoint must not leave a trained-but-unsaved route
-            # head resident. Reload the last atomic state before a retry.
-            brain_id = brain.brain_id
-            storage = brain.storage_path
-            previous = self.brains.pop(brain_id, None)
-            if previous is not None:
-                previous.close()
-            self.brains[brain_id] = AdaptiveBrain.load(
-                storage, expected_brain_id=brain_id
-            )
+            # Basic's original transaction keeps its own exact known/unknown
+            # fate. Other brains keep this method's existing recovery path.
+            from omni_core.basic_native_factory import basic_brain_cleanup_domain
+            if basic_brain_cleanup_domain(brain) is not None:
+                self._restore_committed_brain_after_failed_chat(brain,
+                    prior_ledger_head=None, turn_id="", input_sha256="")
+            else:
+                brain_id = brain.brain_id
+                storage = brain.storage_path
+                previous = self.brains.pop(brain_id, None)
+                if previous is not None:
+                    previous.close()
+                self.brains[brain_id] = AdaptiveBrain.load(
+                    storage, expected_brain_id=brain_id
+                )
+                bind_trusted_backend_brain(self, self.brains[brain_id])
             raise
         if bool(result.get("applied")):
             self.notify(
@@ -3826,6 +4873,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         from omni_core.chat_steering import validate_no_reply_turn
         try:
             no_reply = validate_no_reply_turn(human_message, brain_message, trace, receipt or {})
+            from omni_core.chat_self_wait import validate_self_wait_turn
+            validate_self_wait_turn(brain_message, trace, receipt or {})
         except ValueError as error:
             raise RpcFault(-32004, "committed no-reply evidence is invalid") from error
 
@@ -3851,6 +4900,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 result["attentionEpoch"] = epoch
             if value.get("generation_end") is not None:
                 result["generation_end"] = value["generation_end"]
+            if value.get("self_wait_id") is not None:
+                result["self_wait_id"] = value["self_wait_id"]
             return result
 
         substrate = metadata.get("substrate", {})
@@ -3889,6 +4940,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             ),
             "idempotentCompletion": True,
             "noReply": no_reply,
+            **({"selfWaitId": receipt["selfWaitId"]} if receipt is not None and "selfWaitId" in receipt else {}),
             **({"generationEnd": receipt["generationEnd"]}
                if receipt is not None and "generationEnd" in receipt else {}),
         }
@@ -3939,7 +4991,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
         brain, job_id, progress = self._job(params, request_id, "training")
         with self._outer_learning_scope(brain, params, request_id, "slow-training"):
-            result = brain.train(
+            result = native_activity_call(brain, brain.train,
                 texts=texts,
                 epochs=int(params.get("epochs", params.get("steps", 1))),
                 learning_rate=(
@@ -4008,7 +5060,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             # resume/restart, and an unarmed job remains ordinary by default.
             with self._outer_learning_scope(brain, params, request_id, "dataset-ingestion"), \
                     training_job(brain, job_id, params):
-                result = brain.ingest(
+                result = native_activity_call(brain, brain.ingest,
                     path=str(params["path"]) if params.get("path") else None,
                     text=(
                         str(params["text"])
@@ -4060,6 +5112,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 storage, expected_brain_id=brain_id
             )
             self.brains[brain_id] = restored
+            bind_trusted_backend_brain(self, restored)
             resource_status: Optional[Dict[str, Any]] = None
             if isinstance(
                 recovered_error,
@@ -4067,6 +5120,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             ):
                 resource_status = dict(recovered_error.status)
                 resource_status.setdefault("recoverable", True)
+                if resource_status.get("rccAllocationLocked") is True:
+                    # The atomic dataset suffix is restored above, but the
+                    # operational allocation lock belongs to that SAME held
+                    # request and must survive replacement of its RAM host.
+                    allocation = getattr(restored, "_check_developmental_allocation", None)
+                    if callable(allocation):
+                        allocation(operation="ingestion-recovery", resource_status=resource_status, raise_pause=False)
             runtime_downgrade: Optional[Dict[str, int]] = None
             if resource_status is not None and bool(
                 resource_status.get("allocatorOutOfMemory", False)
@@ -4367,7 +5427,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "live capture byte checksum changed")
         brain = self._get({"brainId": session.brain_id, "storagePath": params.get("storagePath")})
         try:
-            observation = brain.observe_live_packet(
+            observation = native_activity_call(brain, brain.observe_live_packet,
                 modality=modality,
                 mime_type=mime_type,
                 payload=payload,
@@ -4382,7 +5442,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
             if session.retention == "neural":
                 session.episode_assembly_id = str(observation.get("assemblyId") or "")
-                brain.save()
+                from omni_core.basic_learning import basic_domain_for_brain
+                if basic_domain_for_brain(brain) is None:
+                    native_activity_call(brain, brain.save)
             organic = {"ran": False, "actions": []}
         except Exception as error:
             if getattr(brain, "_native_execution_restore_required", False):
@@ -4405,6 +5467,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             self.brains[brain_id] = AdaptiveBrain.load(
                 storage, expected_brain_id=brain_id
             )
+            bind_trusted_backend_brain(self, self.brains[brain_id])
             if is_allocator_oom_error(error):
                 status = self.brains[brain_id].resource_policy.status()
                 status.update(
@@ -4449,6 +5512,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         payload = self._observation_session_payload(session)
         payload["state"] = "cancelled" if cancelled else "stopped"
         payload["rawPacketsStored"] = False
+        brain = self.brains.get(session.brain_id)
+        if brain is not None:
+            session.retired.set()
+            for slot in ("_ultra_live_video_windows", "_live_video_windows"):
+                live_video = getattr(brain, slot, None)
+                if live_video is not None: live_video.close_session(session_id)
         return payload
 
     def stop_observation(
@@ -4497,7 +5566,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             if control.get("state") in {"applied", "reverted"} and isinstance(actual, dict):
                 with self._observation_lock:
                     session.capture_revision = revision
-            if persist: brain.save()
+            if persist: native_activity_call(brain, brain.save)
             return result
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
@@ -4543,9 +5612,67 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         except (ValueError, OSError) as error:
             raise RpcFault(-32602, str(error)) from error
 
+    def continue_inherited_imagination(self, params, request_id=None):
+        # This method is intentionally absent from BOTH control whitelists and
+        # the generic _get/prepare dispatch set. Only the SAME loaded owner's
+        # real original cue/current rollback may execute; no Load is possible.
+        from omni_core.ultra_inherited_imagination_deferred import continue_deferred_imagination
+        from omni_core.ultra_inherited_imagination_files import validate_continuation_request
+        from omni_core.ultra_complete_commit import UltraCompletePublicationPending
+        from omni_core.idle_speech import IdleSpeechConflictError
+        try:
+            validate_continuation_request(params)
+            return continue_deferred_imagination(self, params, request_id)
+        except IdleSpeechConflictError as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+        except (ValueError, TypeError) as error:
+            raise RpcFault(-32602, str(error)) from error
+        except NeuralStateResourcePause as error:
+            raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+        except UltraCompletePublicationPending as error:
+            raise RpcFault(-32020, str(error), {"resourcePause": {"paused": True, "recoverable": True,
+                "nativeImaginationPending": True, "completeAcknowledgementUnresolved": True}}) from error
+
+    def acknowledge_inherited_imagination(self, params, request_id=None):
+        del request_id
+        from omni_core.ultra_inherited_imagination_job import acknowledge_native_imagination, prune_native_imagination_receipts
+        try:
+            result = acknowledge_native_imagination(self, params)
+            root = self.brains.get(params["brainId"])
+            if root is not None:
+                target = params["delivery"]
+                prune_native_imagination_receipts(self, root,
+                    excluding=(target["brainId"], target["jobId"], target["resultSha256"]))
+            return result
+        except (ValueError, TypeError) as error: raise RpcFault(-32602, str(error)) from error
+
+    def prepare_inherited_imagination_discard(self, params, request_id=None):
+        # Normal SAME-loaded serial DATA only; never whitelisted for control,
+        # generic _get/Load, model construction or backend extension injection.
+        from omni_core.ultra_inherited_imagination_job import prepare_native_imagination_discard
+        try: return prepare_native_imagination_discard(self, params, request_id)
+        except (ValueError, TypeError) as error: raise RpcFault(-32602, str(error)) from error
+        except NeuralStateResourcePause as error: raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+
+    def discard_inherited_imagination_data(self, params, request_id=None):
+        from omni_core.ultra_inherited_imagination_job import discard_native_imagination_data
+        try: return discard_native_imagination_data(self, params, request_id)
+        except (ValueError, TypeError) as error: raise RpcFault(-32602, str(error)) from error
+        except NeuralStateResourcePause as error: raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+
     def generate_modality(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
+        # Resolve a known inherited action BEFORE _job/_get can load or run
+        # the ordinary decoder path. Routing data selects only this refusal;
+        # genuine native output is exclusively claimed from its issued file
+        # holder through the separate bounded data controls.
+        from omni_core.ultra_inherited_imagination_job import native_imagination_route
+        native_key = (self._brain_id(params), self._valid_inline_action_id(params.get("neuralActionId")))
+        if (native_key in self._native_imagination_jobs
+                or native_imagination_route(self, *native_key) is not None):
+            raise RpcFault(-32020, "native inherited imagination requires its original retained file-only owner",
+                {"resourcePause": {"paused": True, "recoverable": True, "nativeImaginationOwnerRequired": True}})
         brain, job_id, progress = self._job(
             params, request_id, "modality-generation"
         )
@@ -4662,7 +5789,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
         modality = str(params.get("modality", ""))
         try:
-            result = brain.generate_modality(
+            result = native_activity_call(brain, brain.generate_modality,
                 modality=modality,
                 prompt=str(params.get("prompt", "")),
                 concept_ids=params.get("conceptIds"),
@@ -4733,9 +5860,135 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self._job_complete(brain, job_id, "modality-generation", result)
         return result
 
+    def weight_inspect(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.weight_space import inspect_weights
+        brain = self._get(params, allow_load=False)
+        try:
+            return inspect_weights(brain, target=params.get("target"), component=params.get("component", "weight"),
+                offset=params.get("offset", 0), count=params.get("count", 128),
+                base_parameter_checksum=params.get("baseParameterChecksum"),
+                cancelled=self._request_cancel_check(request_id))
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def weight_program(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.weight_programming import native_weight_program_step
+        brain = self._get(params, allow_load=False)
+        try:
+            return native_weight_program_step(brain, {key: value for key, value in params.items() if key != "storagePath"},
+                cancelled=self._request_cancel_check(request_id))
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error)) from error
+
+    def weight_unlearning_count_tokens(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_sources import count_removed_tokens
+        brain = self._get(params, allow_load=False)
+        try:
+            return count_removed_tokens(brain, {key: value for key, value in params.items() if key != "storagePath"},
+                cancelled=self._request_cancel_check(request_id))
+        except (ValueError, InterruptedError) as error:
+            raise RpcFault(-32800 if isinstance(error, InterruptedError) else -32602, str(error)) from error
+
+    def weight_unlearning_sources(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_sources import native_source_page
+        brain = self._get(params, allow_load=False)
+        try:
+            return native_source_page(brain, {key: value for key, value in params.items() if key != "storagePath"},
+                cancelled=self._request_cancel_check(request_id))
+        except (ValueError, InterruptedError) as error:
+            raise RpcFault(-32800 if isinstance(error, InterruptedError) else -32602, str(error)) from error
+
+    def weight_unlearning_prepare_sources(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_sources import prepare_native_source_cleanup
+        brain = self._get(params, allow_load=False)
+        try:
+            return prepare_native_source_cleanup(brain, {key: value for key, value in params.items() if key != "storagePath"},
+                cancelled=self._request_cancel_check(request_id))
+        except (ValueError, InterruptedError) as error:
+            raise RpcFault(-32800 if isinstance(error, InterruptedError) else -32602, str(error)) from error
+
+    def weight_unlearning_apply(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_sources import apply_native_source_cleanup
+        brain = self._get(params, allow_load=False)
+        try:
+            return apply_native_source_cleanup(brain, {key: value for key, value in params.items() if key != "storagePath"},
+                cancelled=self._request_cancel_check(request_id))
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error)) from error
+        except Exception:
+            previous = self.brains.pop(brain.brain_id, None)
+            if previous is not None: previous.close()
+            raise
+
+    def weight_unlearning_begin(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_private import begin_private_operation
+        del request_id
+        if set(params) - {"brainId", "storagePath", "requestId", "operationId", "fenceSha256"}:
+            raise RpcFault(-32602, "private unlearning begin contains unsupported fields")
+        brain = self._get(params, allow_load=False)
+        return begin_private_operation(self, brain, params.get("operationId"), params.get("fenceSha256"))
+
+    def weight_clear_context(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.weight_programming import clear_weight_program_context, validate_context_clear_request
+        brain = self._get(params, allow_load=False)
+        brain_id = brain.brain_id
+        clean = {key: value for key, value in params.items() if key != "storagePath"}
+        try:
+            validate_context_clear_request(brain, clean)
+        except (ValueError, InterruptedError) as error:
+            raise RpcFault(-32800 if isinstance(error, InterruptedError) else -32602, str(error)) from error
+        cancelled = self._request_cancel_check(request_id)
+        if cancelled():
+            raise RpcFault(-32800, "Private native context clear stopped before its boundary")
+        # Retained output is user data, not disposable context. Require its
+        # existing delivery/discard workflow instead of deleting its files.
+        with self._inline_lock:
+            if any(record.brain_id == brain_id for record in self._inline_generations.values()) or any(
+                    owner == brain_id for owner, _action in self._native_imagination_jobs):
+                raise NeuralStateResourcePause("Private context clearing waits for the retained native output owner",
+                    {"paused": True, "recoverable": True, "nativeImaginationPending": True})
+        self.cancel_native_mcp_for_brain(brain_id, "private-context-cleared")
+        with self._observation_lock:
+            for session_id, session in list(self._observation_sessions.items()):
+                if session.brain_id == brain_id:
+                    self._observation_sessions.pop(session_id, None)
+        try:
+            result = clear_weight_program_context(brain, clean, cancelled=cancelled)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error)) from error
+        except Exception:
+            # Just as Fresh Attention, an ambiguous RAM clear cannot remain
+            # current. No implicit reload/retry or data deletion is allowed.
+            previous = self.brains.pop(brain_id, None)
+            if previous is not None:
+                previous.close()
+            raise
+        self.notify("brain-mutated", brain_id=brain_id, progress=1.0,
+            message="Private unlearning attention boundary committed.",
+            data={"operationId": result["requestId"], "attentionEpoch": result["freshAttentionEpoch"]})
+        return result
+
     def evolution_propose(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
+        nap = params.get("nap", False)
+        if type(nap) is not bool:
+            raise RpcFault(-32602, "params.nap must be boolean")
+        practice = params.get("practice", False)
+        if type(practice) is not bool:
+            raise RpcFault(-32602, "params.practice must be boolean")
+        if practice and (nap or params.get("weightPatch") is not None
+                or params.get("architectureChange") is not None or params.get("latentReplay", False)
+                or params.get("texts") or params.get("text") or params.get("sourceIds")
+                or params.get("geometryHoldouts") is not None or params.get("napDevelopment") is not None):
+            raise RpcFault(-32602, "Autonomous practice uses isolated task contracts, not source edits, user material, Nap or latent replay")
+        if params.get("napDevelopment") is not None and not nap:
+            raise RpcFault(-32602, "Nap practice checks require an explicit Nap operation")
+        if nap and (params.get("weightPatch") is not None or params.get("architectureChange") is not None
+                    or params.get("latentReplay", False)):
+            raise RpcFault(-32602, "Nap cannot combine a weight patch, architecture mutation or legacy replay")
         brain, job_id, progress = self._job(
             params, request_id, "neural-evolution-proposal"
         )
@@ -4786,10 +6039,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     objectives=objectives,
                     provenance=provenance,
                     architecture_change=architecture,
+                    weight_patch=params.get("weightPatch"),
                     geometry_holdouts=geometry_holdouts,
                     recursive_parent_candidate_id=params.get("recursiveParentCandidateId"),
                     progress=progress,
                     cancel_check=brain._learning_cancel_check,
+                    **({"nap": True, "nap_development": params.get("napDevelopment")} if nap else {}),
+                    **({"practice": True} if practice else {}),
                 )
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
@@ -4806,7 +6062,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         try:
             with self._outer_learning_scope(brain, params, request_id, "evolution-evaluation"), \
                     learning_phase(brain, "evolution-evaluation"):
-                return NeuralEvolutionManager(brain).evaluate(candidate_id)
+                return NeuralEvolutionManager(brain).evaluate(candidate_id, cancel_check=brain._learning_cancel_check)
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -4823,6 +6079,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if not candidate_id:
             raise RpcFault(-32602, "params.candidateId is required")
         brain = self._get(params)
+        if brain.__dict__.get("_ultra_native_host") is not None and params.get("prepareNativeInstallation") is True:
+            from omni_core.ultra_native_evolution import prepare_runtime_selection
+            with self._outer_learning_scope(brain, params, request_id, "evolution-install-prepare"):
+                return prepare_runtime_selection(NeuralEvolutionManager(brain), candidate_id, "promote", params.get("operationId"))
         try:
             with self._outer_learning_scope(brain, params, request_id, "evolution-promotion"), \
                     learning_phase(brain, "evolution-promotion"):
@@ -4837,6 +6097,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             brain.storage_path, expected_brain_id=brain.brain_id
         )
         self.brains[brain.brain_id] = reloaded
+        bind_trusted_backend_brain(self, reloaded)
         result["runtimeCard"] = reloaded.runtime_card()
         return result
 
@@ -4861,6 +6122,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if not candidate_id:
             raise RpcFault(-32602, "params.candidateId is required")
         brain = self._get(params)
+        if brain.__dict__.get("_ultra_native_host") is not None and params.get("prepareNativeInstallation") is True:
+            from omni_core.ultra_native_evolution import prepare_runtime_selection
+            with self._outer_learning_scope(brain, params, request_id, "evolution-rollback-prepare"):
+                return prepare_runtime_selection(NeuralEvolutionManager(brain), candidate_id, "rollback", params.get("operationId"))
         try:
             with self._outer_learning_scope(brain, params, request_id, "evolution-rollback"), \
                     learning_phase(brain, "evolution-rollback"):
@@ -4876,6 +6141,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             brain.storage_path, expected_brain_id=brain.brain_id
         )
         self.brains[brain.brain_id] = reloaded
+        bind_trusted_backend_brain(self, reloaded)
         result["runtimeCard"] = reloaded.runtime_card()
         return result
 
@@ -5076,6 +6342,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     ) -> Dict[str, Any]:
         del params, request_id
         self.running = False
+        self._stop_device_reporting()
         self.shutdown_native_mcp_sampling()
         self._shutdown_inline_generations()
         with self._observation_lock:
@@ -5087,7 +6354,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         return {"stopping": True}
 
     def dispatch(self, request: Any) -> Optional[Dict[str, Any]]:
-        self._cleanup_expired_inline_generations()
+        checkpoint_ram = isinstance(request, dict) and request.get("method") in (
+            "best_work_checkpoint_ram_source", "best_work_checkpoint_review_ram")
+        if not checkpoint_ram:
+            self._cleanup_expired_inline_generations()
         if not isinstance(request, dict):
             raise RpcFault(-32600, "request must be a JSON object")
         if request.get("jsonrpc") != "2.0":
@@ -5101,6 +6371,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         params = request.get("params", {})
         if not isinstance(params, dict):
             raise RpcFault(-32602, "params must be an object")
+        acceleration = request.get("accelerationEnabled", True)
+        if type(acceleration) is not bool:
+            raise RpcFault(-32600, "accelerationEnabled must be a boolean")
+        if not acceleration and method in {
+            "decoder_execution_capture_next", "decoder_execution_calibrate", "decoder_execution_apply",
+            "cached_decoder_execution_arm", "native_operation_auto_arm",
+        }:
+            raise RpcFault(-32021, "Acceleration is off in Appearance → Performance.")
+        params = dict(params)
+        private_unlearning_token = params.pop("__unlearningOperationToken", None)
         handler = self.methods.get(method)
         if handler is None:
             raise RpcFault(-32601, "method not found: %s" % method)
@@ -5124,10 +6404,25 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "learn_action_result",
             "learn_tool_route_outcome",
             "learn_capability_pack",
+            "teach_fact",
+            "weight_inspect",
+            "weight_program",
+            "weight_clear_context",
+            "weight_unlearning_count_tokens",
+            "weight_unlearning_sources",
+            "weight_unlearning_prepare_sources",
+            "weight_unlearning_apply",
+            "weight_unlearning_begin",
             "rebind_learning_source",
             "configure_video_runtime",
             "generate_neural_speech",
             "generate_modality",
+            "continue_inherited_imagination",
+            "prepare_inherited_imagination_discard",
+            "discard_inherited_imagination_data",
+            "idle_cycle",
+            "steer_idle_speech",
+            "side_chat_turn", "side_chat_seal",
             "train", "ingest", "checkpoint", "snapshot",
             "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate",
             "evolution.promote", "evolution_promote", "evolution.rollback", "evolution_rollback",
@@ -5136,18 +6431,34 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             self._cooperative_cancel.clear()
             with self._active_request_lock:
                 self._active_request = (method, correlated_id)
-                self._artifact_request_owner = owner if method in {"generate_modality", "generate_neural_speech"} else None
-        try:
+                self._artifact_request_owner = owner if method in {"generate_modality", "generate_neural_speech", "continue_inherited_imagination"} else None
+        def execute_request():
             # Serialized neural dispatch is a quiescent migration boundary.
             # State/inspection/export requests do not move execution devices.
             if self.worker_role == "neural" and method in {
-                "chat", "consolidate_chat_learning", "learn_tool_route_outcome", "learn_capability_pack", "rebind_learning_source", "learn_action_result",
+                "resume_chat", "resume_inherited_chat", "continue_inherited_imagination",
+            }:
+                # Retained cursors are not quiescent placement migrations,
+                # but they still honor the SAME selected-allocation lock.
+                allocation = getattr(self._get(params), "_check_developmental_allocation", None)
+                if callable(allocation):
+                    allocation(operation=method)
+            if self.worker_role == "neural" and method in {
+                "chat", "consolidate_chat_learning", "learn_tool_route_outcome", "learn_capability_pack", "rebind_learning_source", "learn_action_result", "teach_fact",
                 "train", "ingest", "generate_modality", "generate_neural_speech", "idle_cycle", "feedback",
-                "observe_packet", "fresh_attention", "install_modality_pack", "full_merge_activate_ingestion",
+                "observe_packet", "fresh_attention", "full_merge_activate_ingestion",
                 "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate",
                 "evolution.promote", "evolution_promote", "evolution.rollback", "evolution_rollback",
             }:
+                self._require_pending_idle_output_settled(params)
                 brain = self._get(params)
+                if method != "idle_cycle":
+                    from omni_core.idle_speech import require_idle_mutation_allowed, IdleSpeechConflictError
+                    from omni_core.idle_output_custody import IdleOutputDeliveryPending
+                    try:
+                        require_idle_mutation_allowed(brain, operation=method)
+                    except (IdleSpeechConflictError, IdleOutputDeliveryPending) as error:
+                        raise RpcFault(-32021, str(error), error.data) from error
                 from omni_core.connected_execution import require_joint_mutation_allowed
                 require_joint_mutation_allowed(brain, operation=method)
                 prepare = getattr(brain, "prepare_native_execution", None)
@@ -5156,14 +6467,50 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             gateway = getattr(self, "_codec_gateway", None)
             loaded = getattr(self, "brains", {}).get(str(params.get("brainId", "")))
             policy = getattr(loaded, "resource_policy", None)
-            active = getattr(policy, "active_operation", None)
+            # Both selected-Start RPCs are metadata-only. A new watchdog
+            # would itself sample/reconcile the original RAM lease cohort.
+            active = None if checkpoint_ram else getattr(policy, "active_operation", None)
             with (active(method) if callable(active) else nullcontext()), owned_request_path(loaded, method, correlated_id), \
                     (gateway.scope(owner, lambda: self._cooperative_cancel.is_set() or bool(owner.job_id and owner.job_id in self.cancelled_jobs)) if gateway else nullcontext()):
-                result = handler(params, correlated_id or None)
+                # Fetch after extension activation, so a scoped patch to the
+                # actual method table controls this request too.
+                return self.methods[method](params, correlated_id or None)
+        from omni_core.ultra_complete_abort import CompleteEnclosingAbortAcknowledged
+        from omni_core.unlearning_fence import SourceCleanupRequired
+        try:
+            from omni_core.unlearning_private import private_operation_request
+            with acceleration_scope(acceleration), private_operation_request(self, private_unlearning_token, method, params):
+                loaded = self.brains.get(str(params.get("brainId", "")))
+                if loaded is not None and method not in {"health", "shutdown", "cancel", "weight_program", "weight_inspect",
+                        "weight_clear_context", "weight_unlearning_begin", "weight_unlearning_sources", "weight_unlearning_count_tokens",
+                        "weight_unlearning_prepare_sources", "weight_unlearning_apply", "evolution.list", "evolution_list"}:
+                    from omni_core.unlearning_fence import require_brain_source_fence
+                    require_brain_source_fence(loaded)
+                    from omni_core.unlearning_fence import reject_source
+                    reject_source(loaded, turn_ids=tuple(value for value in (params.get("turnId"), params.get("streamId")) if isinstance(value, str) and value))
+                result = run_trusted_backend_request(
+                    self, method, params, correlated_id or None, execute_request,
+                )
+        except SourceCleanupRequired as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+        except CompleteEnclosingAbortAcknowledged as error:
+            # Historical child selections are preserved. This is an acknowledged
+            # original-root abort, never a successful learning/Save response.
+            raise RpcFault(-32021, str(error), error.data) from error
         except CodecRuntimeCancelled as error:
             raise RpcFault(-32800, str(error), {"codecRuntimeCancelled": True, "safeBoundary": True}) from error
         except ChatGenerationCancelled as error:
             raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except NeuralStateResourcePause as error:
+            # Includes admission before the method body. Preserve the exact
+            # recoverable status for Main/UI; never downgrade this to a generic
+            # exception or silently continue without the requested growth.
+            if error.status.get("rccAllocationLocked") is True:
+                loaded = getattr(self, "brains", {}).get(str(params.get("brainId", "")))
+                allocation = getattr(loaded, "_check_developmental_allocation", None)
+                if callable(allocation):
+                    allocation(operation=method, resource_status=error.status, raise_pause=False)
+            raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
         finally:
             if cooperatively_cancellable:
                 with self._active_request_lock:
@@ -5180,6 +6527,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if request_id is None:
             return None
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+from omni_core.mps_prefix_feature_bank import register_worker_provenance as _register_mps_worker_provenance
+_register_mps_worker_provenance(globals())
 
 
 def _number(value: Any) -> float:
@@ -5229,6 +6580,15 @@ def _available_memory_bytes() -> Optional[int]:
 
 
 def main() -> int:
+    from omni_core.jsonl_span_runtime import initialize_at_worker_startup
+    if initialize_at_worker_startup() and getattr(sys, "frozen", False) is True and sys.version_info[:3] == (3, 11, 9):
+        # Capture the optional receipt definitions on the stock worker, not
+        # on the first image request after user code has had a chance to run.
+        from omni_core import standard_image_source_read as _image_source_read  # noqa: F401
+        from omni_core.basic_activity import initialize_basic_stride_reader
+        from omni_core.cpu_prefix_finite import initialize_at_worker_startup as initialize_prefix_finite
+        initialize_basic_stride_reader()
+        initialize_prefix_finite()
     torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
     worker = Worker()
     cooperative_signal = (
@@ -5241,15 +6601,18 @@ def main() -> int:
             cooperative_signal,
             lambda _signum, _frame: worker.request_cooperative_cancel(),
         )
-    serve_worker_stdio(worker, ProtocolLineReader(sys.stdin.buffer.fileno()), Worker._send,
-                       _available_memory_bytes, RpcFault)
-    for brain in worker.brains.values():
-        try:
-            brain.close()
-        except Exception:
-            pass
-    worker._shutdown_inline_generations()
-    worker._release_all_owner_leases()
+    try:
+        serve_worker_stdio(worker, ProtocolLineReader(sys.stdin.buffer.fileno()), Worker._send,
+                           _available_memory_bytes, RpcFault)
+    finally:
+        worker._stop_device_reporting()
+        for brain in worker.brains.values():
+            try:
+                brain.close()
+            except Exception:
+                pass
+        worker._shutdown_inline_generations()
+        worker._release_all_owner_leases()
     return 0
 
 

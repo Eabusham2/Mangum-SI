@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type {
   ApiTeacherCredentialRequest,
+  ApiTeacherConnectionRequest,
   ApiTeacherDurableJobDetails,
   ApiTeacherModelDiscoveryCancellation,
   ApiTeacherModelDiscoveryRequest,
@@ -13,9 +14,14 @@ import type {
   RuntimeJobEvent
 } from "../shared/types";
 import type { BrainService } from "./brainService";
+import { assertSafeRemoteUrl } from "./brainService";
+import { modelProvider, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
+import { modelProviderCredentialSlot } from "./modelProviderCredentials";
 import type { SecureSecretStore } from "./secureSecretStore";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import { ApiTeacherModelDiscoveryService } from "./apiTeacherModelDiscovery";
+import { BrainActivityLedger } from "./brainActivityLedger";
+import { TrainingEventRecorder } from "./trainingEventRecorder";
 import { apiTeacherLessonModalities, type ApiTeacherMediaLesson, type ApiTeacherMediaCoverage } from "../shared/apiTeacherMedia";
 import { ApiTeacherMediaResourcePause, checkedApiTeacherMediaCoverage, readApiTeacherResponseEnvelope,
   storeApiTeacherMediaLesson, storeApiTeacherResponseEnvelope, type ApiTeacherMediaIo } from "./apiTeacherMedia";
@@ -23,8 +29,10 @@ import { apiTeacherMediaEndpoint, apiTeacherMediaParts, apiTeacherMediaRequest }
 import { ApiTeacherStore, apiTeacherCanonical, apiTeacherId, apiTeacherSha256,
   type ApiTeacherStoredItem, type ApiTeacherStoredJob } from "./apiTeacherStore";
 import {
-  API_TEACHER_ENDPOINTS,
   API_TEACHER_PROVIDERS,
+  apiTeacherAcceptsCredential,
+  apiTeacherBaseEndpoint,
+  apiTeacherEndpoint,
   apiTeacherCredentialRequired,
   apiTeacherHttpRequest,
   apiTeacherProvider,
@@ -43,18 +51,13 @@ function requireProvider(value: unknown): ApiTeacherProvider {
   return apiTeacherProvider(value);
 }
 
-function requireModel(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(value)
-  ) {
-    throw new Error("Invalid API teacher model name.");
-  }
-  return value;
-}
+function requireModel(provider: ApiTeacherProvider, value: unknown): string { return modelProviderModelId(provider, value); }
 
-function credentialId(provider: ApiTeacherProvider): string {
-  return `teacher:${provider}`;
+function credentialId(provider: ApiTeacherProvider, endpoint?: string): string {
+  // The advice system retains a historical generic-local slot; teachers have
+  // never supported that provider, so their optional key is always URL-bound.
+  if (provider === "openai-compatible-local") return `teacher:${provider}:${sha256(apiTeacherBaseEndpoint(provider, endpoint))}`;
+  return `teacher:${modelProviderCredentialSlot(provider, endpoint)}`;
 }
 
 function cleanRemoteError(value: string): string {
@@ -98,6 +101,7 @@ export interface ApiTeacherTrainingOptions {
 interface ActiveTeacherJob {
   brainId: string;
   provider: ApiTeacherProvider;
+  endpoint?: string;
   controller: AbortController;
   requested?: "paused" | "stopped";
   settled?: Promise<void>;
@@ -159,10 +163,13 @@ async function responseJson(response: Response): Promise<Record<string, unknown>
 }
 
 export class ApiTeacherTrainingService extends EventEmitter {
+  private readonly trainingLog: TrainingEventRecorder;
+  private readonly publishedJobs = new Map<string, RuntimeJob>();
   private readonly active = new Map<string, ActiveTeacherJob>();
   private readonly knownOwners = new Map<string, string>();
   private readonly recovered = new Set<string>();
   private readonly modelDiscovery: ApiTeacherModelDiscoveryService;
+  private readonly knownCredentialIds = new Set<string>();
 
   constructor(
     private readonly brain: Pick<BrainService, "learnStructuredExperience" | "learnTeacherMediaExperience" | "preflightStart">,
@@ -171,10 +178,27 @@ export class ApiTeacherTrainingService extends EventEmitter {
     private readonly fetcher: FetchLike = fetch
   ) {
     super();
-    this.modelDiscovery = new ApiTeacherModelDiscoveryService(this.secrets, this.fetcher);
+    this.modelDiscovery = new ApiTeacherModelDiscoveryService(this.secrets, this.fetcher,
+      (provider, endpoint) => provider === "groq" ? `teacher:${provider}` : credentialId(provider, endpoint));
+    this.trainingLog = new TrainingEventRecorder(async (brainId, entries) => {
+      const bytes = Buffer.byteLength(JSON.stringify(entries)) * 4 + 64 * 1024;
+      await this.options.admitMetadata?.(brainId, bytes, "training event log");
+      await this.options.admitWrite(brainId, bytes);
+      const root = await this.options.brainRoot(brainId);
+      const ledger = await BrainActivityLedger.open(root, brainId);
+      try { ledger.appendJournals(entries); } finally { ledger.close(); }
+    }, (brainId, warning) => {
+      const latest = this.publishedJobs.get(brainId);
+      if (latest) this.emit("event", { job: { ...latest, trainingLogWarning: warning } } satisfies RuntimeJobEvent);
+    });
   }
 
-  private publish(job: RuntimeJob): void { this.emit("event", { job: { ...job } } satisfies RuntimeJobEvent); }
+  private publish(job: RuntimeJob): void {
+    this.publishedJobs.set(job.brainId, { ...job });
+    this.trainingLog.observe(job);
+    this.emit("event", { job: { ...job,
+      ...(this.trainingLog.warning(job.brainId) ? { trainingLogWarning: this.trainingLog.warning(job.brainId) } : {}) } } satisfies RuntimeJobEvent);
+  }
   private mediaIo(brainId: string, signal?: AbortSignal): ApiTeacherMediaIo {
     return { signal, admitMetadata: (bytes, purpose, checkedSignal) => this.options.admitMetadata?.(brainId, bytes, purpose, checkedSignal),
       checkDisk: (bytes, checkedSignal) => this.options.admitWrite(brainId, bytes, checkedSignal) };
@@ -188,19 +212,27 @@ export class ApiTeacherTrainingService extends EventEmitter {
     return store;
   }
 
-  private async knownSecrets(): Promise<string[]> {
-    return (await Promise.all(API_TEACHER_PROVIDERS.filter(apiTeacherCredentialRequired)
-      .map(provider => this.secrets.get(credentialId(provider))))).filter((value): value is string => Boolean(value));
+  private async knownSecrets(additional: readonly string[] = []): Promise<string[]> {
+    const ids = new Set([...API_TEACHER_PROVIDERS.filter(apiTeacherCredentialRequired).map(provider => credentialId(provider)),
+      ...this.knownCredentialIds, ...additional]);
+    return (await Promise.all([...ids].map(id => this.secrets.get(id)))).filter((value): value is string => Boolean(value));
   }
 
-  async status(): Promise<ApiTeacherProviderStatus[]> {
-    return Promise.all(API_TEACHER_PROVIDERS.map(async (provider) => {
-      const required = apiTeacherCredentialRequired(provider), key = required ? await this.secrets.get(credentialId(provider)) : undefined;
+  async status(connection?: ApiTeacherConnectionRequest): Promise<ApiTeacherProviderStatus[]> {
+    const providers = connection === undefined ? API_TEACHER_PROVIDERS : [requireProvider(connection?.provider)];
+    return Promise.all(providers.map(async (provider) => {
+      const definition = modelProvider(provider), configurable = providerEndpointConfigurable(provider);
+      const selected = connection?.provider === provider ? connection.endpoint : undefined;
+      const endpoint = configurable && (selected || definition.defaultEndpoint) ? apiTeacherBaseEndpoint(provider, selected) : undefined;
+      if (!configurable && selected !== undefined) apiTeacherBaseEndpoint(provider, selected);
+      const required = apiTeacherCredentialRequired(provider), usable = !configurable || Boolean(endpoint);
+      const key = usable && apiTeacherAcceptsCredential(provider) ? await this.secrets.get(credentialId(provider, endpoint)) : undefined;
       return {
         provider,
-        configured: required ? Boolean(key) : true,
+        configured: usable && (required ? Boolean(key) : true),
         persistence: key ? this.secrets.persistence() : "none",
         required,
+        ...(endpoint ? { endpoint } : {}),
         ...(key ? { keyHint: `••••${key.slice(-4)}` } : {})
       } satisfies ApiTeacherProviderStatus;
     }));
@@ -208,24 +240,34 @@ export class ApiTeacherTrainingService extends EventEmitter {
 
   async saveCredential(request: ApiTeacherCredentialRequest): Promise<ApiTeacherProviderStatus[]> {
     const provider = requireProvider(request?.provider);
-    if (!apiTeacherCredentialRequired(provider)) throw new Error("Local Ollama uses no API key. Start or discover it explicitly on this device.");
+    if (!apiTeacherAcceptsCredential(provider)) throw new Error("Local Ollama uses no API key. Start or discover it explicitly on this device.");
     if (typeof request.apiKey !== "string") throw new Error("API credential is required.");
-    await this.retireProvider(provider, "API teacher credential changed while this job was active.");
-    await this.secrets.set(credentialId(provider), request.apiKey);
+    const endpoint = providerEndpointConfigurable(provider) ? apiTeacherBaseEndpoint(provider, request.endpoint) : undefined;
+    if (endpoint === undefined && request.endpoint !== undefined) apiTeacherBaseEndpoint(provider, request.endpoint);
+    const id = credentialId(provider, endpoint);
+    await this.retireProvider(provider, "API teacher credential changed while this job was active.", endpoint);
+    await this.secrets.set(id, request.apiKey); this.knownCredentialIds.add(id);
     this.modelDiscovery.credentialChanged(provider);
-    return this.status();
+    return this.status({ provider, ...(endpoint ? { endpoint } : {}) });
   }
 
-  async removeCredential(provider: ApiTeacherProvider): Promise<ApiTeacherProviderStatus[]> {
+  async removeCredential(provider: ApiTeacherProvider, selectedEndpoint?: string): Promise<ApiTeacherProviderStatus[]> {
     const selected = requireProvider(provider);
-    await this.retireProvider(selected, "API teacher credential was removed while this job was active.");
-    await this.secrets.remove(credentialId(selected));
+    const endpoint = providerEndpointConfigurable(selected) ? apiTeacherBaseEndpoint(selected, selectedEndpoint) : undefined;
+    if (endpoint === undefined && selectedEndpoint !== undefined) apiTeacherBaseEndpoint(selected, selectedEndpoint);
+    const id = credentialId(selected, endpoint);
+    await this.retireProvider(selected, "API teacher credential was removed while this job was active.", endpoint);
+    await this.secrets.remove(id); this.knownCredentialIds.delete(id);
     this.modelDiscovery.credentialChanged(selected);
-    return this.status();
+    return this.status({ provider: selected, ...(endpoint ? { endpoint } : {}) });
   }
 
   discoverModels(request: ApiTeacherModelDiscoveryRequest): Promise<ApiTeacherModelDiscoveryResult> {
     return this.modelDiscovery.discover(request);
+  }
+
+  setModelCatalogRecorder(recorder: (result: ApiTeacherModelDiscoveryResult, requireCurrent: () => Promise<void>) => Promise<void>): void {
+    this.modelDiscovery.setModelCatalogRecorder(recorder);
   }
 
   cancelModelDiscovery(request: ApiTeacherModelDiscoveryRequest): ApiTeacherModelDiscoveryCancellation {
@@ -234,8 +276,9 @@ export class ApiTeacherTrainingService extends EventEmitter {
 
   closeModelDiscovery(): void { this.modelDiscovery.close(); }
 
-  private async retireProvider(provider: ApiTeacherProvider, reason: string): Promise<void> {
-    const work = [...this.active.values()].filter(value => value.provider === provider);
+  private async retireProvider(provider: ApiTeacherProvider, reason: string, endpoint?: string): Promise<void> {
+    const id = credentialId(provider, endpoint);
+    const work = [...this.active.values()].filter(value => value.provider === provider && credentialId(provider, value.endpoint) === id);
     for (const value of work) {
       value.requested = "paused";
       value.controller.abort(new Error(reason));
@@ -251,13 +294,15 @@ export class ApiTeacherTrainingService extends EventEmitter {
       value.controller.abort(new Error("API teacher service is closing."));
     }
     await Promise.all(work.flatMap(value => value.settled ? [value.settled] : []));
+    await this.trainingLog.flush();
   }
 
   async list(brainId?: string): Promise<RuntimeJob[]> {
     if (!brainId) return Promise.all([...new Set(this.knownOwners.values())].map(async owner => this.list(owner))).then(rows => rows.flat()
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt)));
     const store = await this.store(brainId);
-    try { const jobs = store.jobs(); jobs.forEach(job => this.knownOwners.set(job.id, brainId)); return jobs.map(job => store.toRuntimeJob(job)); }
+    try { const jobs = store.jobs(); jobs.forEach(job => this.knownOwners.set(job.id, brainId)); return jobs.map(job => ({ ...store.toRuntimeJob(job),
+      ...(this.trainingLog.warning(brainId) ? { trainingLogWarning: this.trainingLog.warning(brainId) } : {}) })); }
     finally { store.close(); }
   }
 
@@ -328,8 +373,8 @@ export class ApiTeacherTrainingService extends EventEmitter {
     }
   }
 
-  private launch(jobId: string, brainId: string, provider: ApiTeacherProvider, authority?: HostActionOriginAuthority): void {
-    const controller = new AbortController(), active: ActiveTeacherJob = { brainId, provider, controller, ...(authority ? { authority } : {}) };
+  private launch(jobId: string, brainId: string, provider: ApiTeacherProvider, authority?: HostActionOriginAuthority, endpoint?: string): void {
+    const controller = new AbortController(), active: ActiveTeacherJob = { brainId, provider, endpoint, controller, ...(authority ? { authority } : {}) };
     if (authority) {
       const abort = (): void => { active.requested ??= "paused"; controller.abort(authority.signal.reason); };
       authority.signal.addEventListener("abort", abort, { once: true });
@@ -345,7 +390,7 @@ export class ApiTeacherTrainingService extends EventEmitter {
     authority?.signal.throwIfAborted(); await authority?.assertCurrent();
     if (this.active.has(jobId)) throw new Error("This API teacher job is already active.");
     const store = await this.store(brainId);
-    let projected: RuntimeJob, provider!: ApiTeacherProvider;
+    let projected: RuntimeJob, provider!: ApiTeacherProvider, endpoint: string | undefined;
     try {
       const job = store.job(jobId); if (job.state === "dormant") throw new Error("Copied API teacher history needs a new explicit job and current device credential consent.");
       if (store.items(job.id).some(item => ["uncertain-review", "response-review", "learning-uncertain-review", "dispatching", "learning"].includes(item.state)))
@@ -353,9 +398,9 @@ export class ApiTeacherTrainingService extends EventEmitter {
       if (["complete", "stopped"].includes(job.state)) throw new Error("This API teacher job is terminal.");
       authority?.signal.throwIfAborted(); await authority?.assertCurrent();
       const updated = await store.updateJob(job.id, { state: "queued", error: undefined }, "explicit-resume");
-      provider = job.provider; projected = store.toRuntimeJob(updated); this.publish(projected);
+      provider = job.provider; endpoint = job.endpoint; projected = store.toRuntimeJob(updated); this.publish(projected);
     } finally { store.close(); }
-    this.launch(jobId, brainId, provider, authority); return projected;
+    this.launch(jobId, brainId, provider, authority, endpoint); return projected;
   }
 
   async resolveUncertain(brainId: string, jobId: string, index: number, decision: "retry" | "skip"): Promise<RuntimeJob> {
@@ -384,14 +429,16 @@ export class ApiTeacherTrainingService extends EventEmitter {
   async start(request: ApiTeacherTrainingRequest, authority?: HostActionOriginAuthority): Promise<RuntimeJob> {
     authority?.signal.throwIfAborted(); await authority?.assertCurrent();
     const provider = requireProvider(request?.provider);
-    const model = provider === "ollama" ? ollamaLocalModelId(request?.model) : requireModel(request?.model);
+    const target = apiTeacherBaseEndpoint(provider, request.endpoint);
+    const endpoint = providerEndpointConfigurable(provider) && (provider !== "ollama" || request.endpoint !== undefined) ? target : undefined;
+    const model = provider === "ollama" ? ollamaLocalModelId(request?.model) : requireModel(provider, request?.model);
     if (typeof request.brainId !== "string" || !request.brainId) {
       throw new Error("A brain is required for API teacher training.");
     }
     if (!Array.isArray(request.prompts) || request.prompts.length === 0) {
       throw new Error("Add at least one explicit learning question.");
     }
-    const secrets = await this.knownSecrets();
+    const secrets = await this.knownSecrets(apiTeacherAcceptsCredential(provider) ? [credentialId(provider, endpoint)] : []);
     const prompts = request.prompts.map((prompt) => {
       if (typeof prompt !== "string") throw new Error("Teacher prompts must be text.");
       const clean = redactTeacherContent(prompt.replace(/\0/g, "").trim(), secrets);
@@ -402,17 +449,18 @@ export class ApiTeacherTrainingService extends EventEmitter {
     });
     const maxOutputTokens = request.maxOutputTokens ?? 2_048;
     const responseModalities = request.responseModalities === undefined ? undefined : apiTeacherLessonModalities(request.responseModalities);
+    if (responseModalities) apiTeacherMediaEndpoint(provider, responseModalities, endpoint);
     if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 65_536) {
       throw new Error("API teacher output tokens must be between 1 and 65,536.");
     }
     const requestId = request.requestId === undefined ? randomUUID() : apiTeacherId(request.requestId, "API teacher request ID");
     const requestSha256 = apiTeacherSha256(apiTeacherCanonical({ brainId: request.brainId, provider, model, prompts, maxOutputTokens,
-      ...(responseModalities ? { responseModalities } : {}) }));
+      ...(responseModalities ? { responseModalities } : {}), ...(endpoint ? { endpoint } : {}) }));
     const now = new Date().toISOString(), id = randomUUID();
     const job: ApiTeacherStoredJob = { format: "omni-api-teacher-job", version: 1, id, brainId: request.brainId,
       originalBrainId: request.brainId, originalJobId: id, requestId, requestSha256, provider, model, maxOutputTokens,
       promptCount: prompts.length, learned: 0, failed: 0, skipped: 0, nextIndex: 0, state: "queued", revision: 1,
-      createdAt: now, updatedAt: now, ...(responseModalities ? { responseModalities } : {}) };
+      createdAt: now, updatedAt: now, ...(responseModalities ? { responseModalities } : {}), ...(endpoint ? { endpoint } : {}) };
     const items: ApiTeacherStoredItem[] = prompts.map((prompt, index) => ({ format: "omni-api-teacher-item", version: 1,
       jobId: id, index, prompt, promptSha256: apiTeacherSha256(prompt), deliveryId: apiTeacherSha256(`${id}\0${index}`), state: "pending" }));
     const store = await this.store(request.brainId);
@@ -427,7 +475,7 @@ export class ApiTeacherTrainingService extends EventEmitter {
       const projected = store.toRuntimeJob(result.job); this.publish(projected);
       if (!result.created) return projected;
     } finally { store.close(); }
-    this.launch(result.job.id, request.brainId, provider, authority);
+    this.launch(result.job.id, request.brainId, provider, authority, endpoint);
     return { id: result.job.id, brainId: result.job.brainId, kind: "teacher", state: "queued", progress: 0,
       label: `Preparing ${provider} teacher training`, createdAt: result.job.createdAt, updatedAt: result.job.updatedAt };
   }
@@ -483,8 +531,8 @@ export class ApiTeacherTrainingService extends EventEmitter {
       if (job.state === "dormant") throw new Error("Copied API teacher history cannot execute without an explicit new job.");
       if (active?.authority) await this.requireToolAuthority(active, controller);
       else await this.brain.preflightStart(brainId);
-      secrets = await this.knownSecrets(); controller.signal.throwIfAborted();
-      apiKey = apiTeacherCredentialRequired(job.provider) ? await this.secrets.get(credentialId(job.provider)) ?? "" : "";
+      secrets = await this.knownSecrets(apiTeacherAcceptsCredential(job.provider) ? [credentialId(job.provider, job.endpoint)] : []); controller.signal.throwIfAborted();
+      apiKey = apiTeacherAcceptsCredential(job.provider) ? await this.secrets.get(credentialId(job.provider, job.endpoint)) ?? "" : "";
       if (!job.responseModalities?.some(kind => kind !== "text") && apiTeacherCredentialRequired(job.provider) && !apiKey)
         throw new Error(`No ${job.provider} API credential is configured on this device.`);
       job = await store.updateJob(job.id, { state: "running", error: undefined }, "running", controller.signal);
@@ -503,8 +551,9 @@ export class ApiTeacherTrainingService extends EventEmitter {
         if (item.state === "pending") {
           if (apiTeacherCredentialRequired(job.provider) && !apiKey) throw new Error(`No ${job.provider} API credential is configured on this device.`);
           const attemptId = randomUUID(), input = { model: job.model, prompt: item.prompt,
-            maxOutputTokens: job.maxOutputTokens, ...(apiTeacherCredentialRequired(job.provider) ? { credential: apiKey } : {}) },
+            maxOutputTokens: job.maxOutputTokens, ...(apiKey ? { credential: apiKey } : {}), ...(job.endpoint ? { endpoint: job.endpoint } : {}) },
             request = media ? apiTeacherMediaRequest(job.provider, input, job.responseModalities!) : apiTeacherHttpRequest(job.provider, input);
+          if (modelProvider(job.provider).endpointMode === "public-https") await assertSafeRemoteUrl(new URL(request.url));
           const requestSha256 = credentialFreeRequestHash(request, attemptId, item.deliveryId);
           await this.requireToolAuthority(active, controller);
           item = await store.updateItem(job.id, index, { state: "dispatching", attemptId, requestSha256, error: undefined },
@@ -555,7 +604,7 @@ export class ApiTeacherTrainingService extends EventEmitter {
             const body = await readApiTeacherResponseEnvelope(root, item.responseEnvelope!, io);
             const parts = apiTeacherMediaParts(job.provider, body, job.responseModalities!).map(part => part.type === "text"
               ? { ...part, text: redactTeacherContent(part.text, secrets) } : part);
-            const mediaLesson = await storeApiTeacherMediaLesson(root, { provider: job.provider, sourceEndpoint: apiTeacherMediaEndpoint(job.provider, job.responseModalities!),
+            const mediaLesson = await storeApiTeacherMediaLesson(root, { provider: job.provider, sourceEndpoint: apiTeacherMediaEndpoint(job.provider, job.responseModalities!, job.endpoint),
               model: job.model, deliveryId: item.deliveryId, prompt: item.prompt, responseModalities: job.responseModalities!, parts }, io);
             item = await store.updateItem(job.id, index, { state: "response-committed", mediaLesson,
               learnedResponseSha256: apiTeacherSha256(apiTeacherCanonical(mediaLesson.parts)),
@@ -571,7 +620,7 @@ export class ApiTeacherTrainingService extends EventEmitter {
         if (item.state !== "response-committed" && item.state !== "learning")
           throw new Error("API teacher item lost its committed response boundary.");
         const trajectory = JSON.stringify({ format: "omni-api-teacher-trajectory", version: 1,
-          deliveryId: item.deliveryId, teacher: { provider: job.provider, model: job.model },
+          deliveryId: item.deliveryId, teacher: { provider: job.provider, model: job.model, ...(job.endpoint ? { endpoint: job.endpoint } : {}) },
           objective: "corpus response imitation without preference optimization", input: item.prompt, output: item.response,
           hiddenBehavioralPrompt: false, rewardModel: false, rlhf: false });
         const experienceSha256 = media ? item.mediaLesson!.manifestSha256 : sha256(trajectory);
@@ -587,8 +636,8 @@ export class ApiTeacherTrainingService extends EventEmitter {
             mediaCoverage = checkedApiTeacherMediaCoverage(result.mediaCoverage, item.mediaLesson!); learned = result;
           } else learned = await this.brain.learnStructuredExperience(brainId, {
             content: trajectory, name: `${job.provider}:${job.model}:${item.promptSha256.slice(0, 12)}`,
-            sourceLabel: `${job.provider} API teacher trajectory`, provenanceUrl: API_TEACHER_ENDPOINTS[job.provider],
-            license: "User-authorized API response training", licenseUrl: API_TEACHER_ENDPOINTS[job.provider]
+            sourceLabel: `${job.provider} API teacher trajectory`, provenanceUrl: apiTeacherEndpoint(job.provider, job.endpoint),
+            license: "User-authorized API response training", licenseUrl: apiTeacherEndpoint(job.provider, job.endpoint)
           }, controller.signal);
           if (learned.brain.id !== brainId || learned.source.contentHash !== experienceSha256 || !item.learnedResponseSha256)
             throw new Error("API teacher neural learning receipt differs from its exact owner/content.");

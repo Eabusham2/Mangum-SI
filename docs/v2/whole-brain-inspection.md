@@ -125,7 +125,7 @@ the primary graph can claim matching all-region live activity.
 
 ## Exact focused evidence
 
-`engine/tests/test_whole_brain_inspection.py`: **11 distinct constructor-free
+`tests/engine/test_whole_brain_inspection.py`: **11 distinct constructor-free
 cases passed across scoped runs**. Initial run: 7 passed, one test expectation
 failed because tampered index size/identity was rejected before its expected
 JSON checksum error. That affected expectation plus two new lineage/actual

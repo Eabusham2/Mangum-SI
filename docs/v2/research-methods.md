@@ -2,19 +2,16 @@
 
 ## Decision and authority
 
-The approved [plan](PLAN.md) treats the names in the [original request](REQUEST_VERBATIM.md)
-as research suggestions, not a mandate to stack every algorithm. Native packed
-signs, individual integer strengths, plasticity, ordinary experience, replay,
-and one connected multimodal brain remain authoritative. No foreign foundation,
-floating learned weight master, preference/reward model, RLVR, or RLCD loop is
-introduced here. No runtime default changed.
+Retention methods must be compatible with native packed signs, individual
+integer strengths, plasticity, ordinary experience, replay, and one connected
+multimodal brain. A research method name is not a requirement to stack every
+algorithm. No foreign foundation, floating learned weight master, preference
+or reward model, RLVR, or RLCD loop is introduced by this reference.
 
-The new [comparison harness](../../engine/omni_core/retention_comparison.py)
-measures the existing packed projection's resistance/rehearsal tradeoff. One
-candidate passed the tiny component screen; it is eligible for a larger native
-comparison, **not adopted**. The two failed candidates remain failed even though
-one improved average retention. Neither paper results nor this constructed
-classification fixture establish whole-brain knowledge retention or intelligence.
+The [comparison harness](../../engine/omni_core/retention_comparison.py)
+evaluates the packed projection's resistance and rehearsal tradeoffs. A
+component result does not authorize changing runtime defaults or establish
+whole-brain knowledge retention.
 
 ## Primary-source method survey and native mapping
 
@@ -121,23 +118,6 @@ must still pass the actual loaded-root audit; frozen learned floating Parameters
 and unexpected packed-owner fields remain blockers. An eligible-layer count
 alone is insufficient.
 
-### Retained measurement is pinned to its measured sources
-
-The old verified report remains valid evidence of its own source-stable capture,
-not of every later edit. The October 13 read-only reconciliation found these
-source hashes differ:
-
-| Source | Verified capture SHA-256 | Reconciliation snapshot SHA-256 |
-| --- | --- | --- |
-| `model.py` | `d7c78726abe4ed03af8daef6ccbcba1c38799a47997afcd3655af46f5363db29` | `6ff7469fa4c6b920018f8ea889066dcc07d189e684451a224ec32a5f5f18c725` |
-| `packed_native_kernel.py` | `1158b897518926fbefc82b17dfa1812392f80ca46b8f426b0231609aca605ac4` | `28a4fe45124c354b953ecf9308f910d0b5fdc0b6e9e8e75413bafdfa48efd36f` |
-
-The harness and `packed_connections.py` hashes still matched the retained
-report. This does not erase the differing owner/kernel hashes, retroseal the
-report, or establish current-tree acquisition, retention or speed. No old trial
-was repeated. The proposed larger own-native sequential quality comparison
-remains the adoption gate below; the full user-corpus run is still separate.
-
 ## Existing native mechanism under test
 
 The harness imports the production `PackedAdaptiveBitLinear` and calls its real
@@ -160,100 +140,6 @@ The four fixed arms are default resistance, flag-off resistance, default plus
 25% rehearsal, and flag-off plus 25% rehearsal. “Default” describes the resistance
 setting only: the standalone fixture uses its own declared learning rate and
 scale and is not the whole application's default training recipe.
-
-## Fixed protocol and integrity
-
-- Two conditions, three tasks each, four classes, 12 inputs, and seeds **17, 29,
-  43**. Each task has 64 training and 96 independent held-out noise realizations.
-  Shortcut-shift has a stable class cue plus a stronger nuisance cue whose class
-  permutation changes per task; all tasks have a compatible shared solution.
-  The control uses disjoint feature blocks and requires no old-task forgetting.
-- 64 updates per task, batches of 16, learning rate 0.30, fixed scale 0.25.
-  Initial packed state, data, order, and per-step random seeds are paired across
-  arms. There are **24 trials and 4,608 actual packed update calls**. No tasks,
-  steps, seeds, or parameters were tuned after seeing the results.
-- Rehearsal keeps the first 16 balanced **training** records per completed task.
-  Four old examples replace four current examples per batch after task one.
-  Thus each later task sees **768 current + 256 replayed examples**, versus
-  **1,024 current** in non-rehearsal arms. This is an equal-step/equal-batch
-  comparison, not equal exposure to new data; the tradeoff is part of the report.
-- Acquisition is held-out accuracy immediately after each task. Retention is
-  final accuracy on tasks one/two. Forgetting is each old task's best measured
-  post-training accuracy minus its final accuracy. The full evaluation matrix,
-  initial accuracy, cross-entropy, changed-contact counts, and data/state hashes
-  are retained. Held-out examples never enter updates or the replay reservoir.
-- One subprocess and one native thread per trial, sequential execution, at most
-  60 seconds per worker. `perf_counter_ns` measures update loops after initial
-  kernel warmup, excluding evaluation and subprocess startup. Exact tensor bytes
-  are separate from whole-worker high-water RSS, which includes Python, Torch,
-  data, libraries, allocator and temporary overhead. Batch-byte accounting is
-  **not** a claim to include every temporary allocation.
-- The verified run checks source hashes before/after each worker and across all
-  paired workers. Native CPU kernel loading separately authenticates its binary
-  and source manifest. A changed source aborts the comparison rather than mixing
-  implementations. The report pins the measured source hashes; later edits need
-  a new run before claiming the same result for changed code.
-
-Protocol SHA-256:
-`c4c32be559173769ce466cd47c57f0ae7457bb0387f7ffc7992cbc984c7bd198`.
-
-## Measured result: fixed native component only
-
-Decision evidence: [source-stable raw report](research-retention-comparison-verified.json).
-The capture completed in **27.863 seconds** on macOS 26.3 arm64, Python 3.10.0,
-Torch 2.13.0. Percentages below are means across the three declared seeds; timing
-is mean update-loop milliseconds for all three tasks within a trial.
-
-| Condition | Existing resistance policy | Replay | Acquisition | Old-task retention | Update time |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Shortcut shift | Default | 0% | 100.00% | 37.15% | 86.87 ms |
-| Shortcut shift | Flag off; contact floor retained | 0% | 100.00% | 25.87% | 117.37 ms |
-| Shortcut shift | Default | 25% | 97.69% | 74.83% | 79.87 ms |
-| Shortcut shift | Flag off; contact floor retained | 25% | 100.00% | 77.78% | 83.05 ms |
-| Disjoint control | Default | 0% | 100.00% | 100.00% | 77.48 ms |
-| Disjoint control | Flag off; contact floor retained | 0% | 100.00% | 100.00% | 109.14 ms |
-| Disjoint control | Default | 25% | 98.84% | 100.00% | 142.54 ms |
-| Disjoint control | Flag off; contact floor retained | 25% | 100.00% | 100.00% | 82.41 ms |
-
-All trials had **80 bytes** of checkpoint tensors, **84 bytes** of resident model
-tensor storage, **zero floating learned-parameter bytes**, and 1,408 accounted
-batch-tensor bytes. Rehearsal added a measured maximum **2,688 bytes** of retained
-example tensors; no-rehearsal arms retained zero. Maximum whole-worker RSS was
-**204.28 MiB** across the run. These tiny model bytes do not describe a complete
-brain's RAM, graph, history, attention, or replay footprint. No parallel contacts
-were allocated in this small fixture, so their growth cost is not qualified here.
-
-The screen rejects **any** paired seed/task accuracy decrease (zero tolerance),
-less than 10 percentage points of task acquisition over initial accuracy, state
-plus replay above 64 KiB, worker RSS above 768 MiB or unavailable, training time
-above 2× its paired baseline, a missing pair, changed inputs/source/initial state,
-evaluation leakage, or floating-master violation. All branches always return
-`defaultChangeAuthorized: false`.
-
-- **Flag off alone: rejected.** Retention fell in all three shortcut seeds;
-  worst paired decrease was 22.92 percentage points. Two timing pairs also
-  crossed the declared bound in the verified capture.
-- **Default plus rehearsal: rejected despite its higher mean retention.** The
-  shortcut seed-43 third task fell to 79.17% acquisition, and disjoint seed-17
-  third task to 89.58%. One retained task fell by 6.25 points. One timing pair
-  also crossed the bound. Averaging these regressions away would be misleading.
-- **Flag off plus rehearsal: passed this component screen only.** No paired
-  acquisition/retention decrease was observed on these six condition/seed pairs;
-  mean old-task retention improved by 20.31 points when both conditions are
-  pooled. Maximum paired training-time ratio was 1.180. It remains an
-  experimental candidate, not a new default or a guarantee of non-regression.
-
-Timing loops are subsecond and affected by scheduling, warm state, and concurrent
-machine activity. The timings are measurements, **not speedup evidence**. Three
-seeds, easy finite tasks, known task boundaries, and a single projection provide
-neither statistical assurance nor open-world retention. Rehearsal's reduced new
-data exposure confounds any claim that its benefit is free.
-
-An [earlier exploratory capture](research-retention-comparison.json) is retained
-for audit, not used for the decision. It predates the per-worker source-freeze
-guard. Its `model.py` hash differs from the verified capture during concurrent
-repository work, although all 24 data/final-state hashes match. This is why the
-source-stable capture, not agreement of aggregate scores, is the evidence above.
 
 ## Reproduction and promotion boundary
 
@@ -316,7 +202,7 @@ not overwritten):
 
 ```sh
 PYTHONPATH=engine .venv/bin/python -m omni_core.retention_comparison --output work/retention-comparison.json
-PYTHONPATH=engine .venv/bin/python -m unittest engine.tests.test_retention_comparison -v
+PYTHONPATH=engine .venv/bin/python -m unittest tests.engine.test_retention_comparison -v
 ```
 
 The four harness tests passed in 0.048 seconds, covering deterministic disjoint

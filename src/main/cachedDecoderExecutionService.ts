@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EngineRequestContext } from "./engineSupervisor";
+import { guardedExecutionDispatch, guardedExecutionControl, guardedExecutionMetadata } from "./executionSettingsAuthority";
 import { validateDeviceResourceTopology } from "./deviceResourcePlan";
 import { CACHED_DECODER_EXECUTION_WORK_KIND, type CachedDecoderExecutionApi,
   type CachedDecoderExecutionBinding, type CachedDecoderExecutionPrepared,
@@ -202,6 +203,12 @@ export class CachedDecoderExecutionService implements CachedDecoderExecutionApi 
   private readonly active = new Map<string, ActiveArm>();
   private readonly armed = new Map<string, ArmedOperation>();
   constructor(private readonly dependencies: CachedDecoderExecutionDependencies) {}
+  private dispatch<T>(method: SerialMethod, params: Record<string, unknown>, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    return guardedExecutionDispatch((checked, origin) => this.dependencies.dispatch<T>(method, params, checked, origin), signal, context);
+  }
+  private control<T>(method: ControlMethod, params: Record<string, unknown>): Promise<T> {
+    return guardedExecutionControl(() => this.dependencies.control<T>(method, params));
+  }
 
   forget(brainId?: string): void {
     if (brainId === undefined) {
@@ -263,9 +270,9 @@ export class CachedDecoderExecutionService implements CachedDecoderExecutionApi 
       controller.signal.throwIfAborted();
       if (this.preparing.get(brainId) !== active) throw new Error("Cached decoder review preparation was retired.");
       active.generation = generation;
-      const topology = validateDeviceResourceTopology(await this.dependencies.topology(owner, controller.signal, context));
+      const topology = validateDeviceResourceTopology(await guardedExecutionMetadata((checked, origin) => this.dependencies.topology(owner, checked, origin), controller.signal, context));
       controller.signal.throwIfAborted(); await context.beforeDispatch?.();
-      const review = checkedReview(await this.dependencies.dispatch<CachedDecoderExecutionReview>("cached_decoder_execution_prepare",
+      const review = checkedReview(await this.dispatch<CachedDecoderExecutionReview>("cached_decoder_execution_prepare",
         { brainId, storagePath: owner.storagePath, topology,
           ...(row.acknowledgeCudaCpuTileFallback === true ? { acknowledgeCudaCpuTileFallback: true } : {}) },
         controller.signal, context), brainId, sha(topologyIdentity(topology)), row.acknowledgeCudaCpuTileFallback === true);
@@ -295,7 +302,7 @@ export class CachedDecoderExecutionService implements CachedDecoderExecutionApi 
     const active = { operationId, controller, generation }; this.active.set(brainId, active);
     const armedContext = { ...context, requestId: operationId, jobId: operationId };
     try {
-      const value = await this.dependencies.dispatch<CachedDecoderExecutionStatus>("cached_decoder_execution_arm",
+      const value = await this.dispatch<CachedDecoderExecutionStatus>("cached_decoder_execution_arm",
         { brainId, storagePath: owner.storagePath, operationId, reviewed: structuredClone(lease.review.binding),
           ...(samples === undefined ? {} : { samplesPerCandidate: samples }) }, controller.signal, armedContext);
       controller.signal.throwIfAborted(); await this.recheck(owner, generation);
@@ -305,7 +312,7 @@ export class CachedDecoderExecutionService implements CachedDecoderExecutionApi 
 
   async status(brainId: string): Promise<CachedDecoderExecutionStatus> {
     identifier(brainId, "brain id"); const { owner, generation } = await this.capture(brainId, "Reading cached decoder execution status");
-    const value = await this.dependencies.control<CachedDecoderExecutionStatus>("cached_decoder_execution_status",
+    const value = await this.control<CachedDecoderExecutionStatus>("cached_decoder_execution_status",
       { brainId, storagePath: owner.storagePath });
     await this.recheck(owner, generation); const status = checkedStatus(value, brainId);
     this.rememberStatus(status, owner, generation); return status;
@@ -327,7 +334,7 @@ export class CachedDecoderExecutionService implements CachedDecoderExecutionApi 
     const operationId = requested ?? (this.armed.get(brainId)?.operationId ?? active?.operationId);
     if (active && (!operationId || operationId === active.operationId) && !active.controller.signal.aborted)
       active.controller.abort(new Error("This exact cached decoder comparison was stopped."));
-    const value = await this.dependencies.control<CachedDecoderExecutionStatus>("cached_decoder_execution_stop",
+    const value = await this.control<CachedDecoderExecutionStatus>("cached_decoder_execution_stop",
       { brainId, storagePath: owner.storagePath, ...(operationId ? { operationId } : {}) });
     await this.recheck(owner, generation); const status = checkedStatus(value, brainId);
     this.rememberStatus(status, owner, generation); return status;

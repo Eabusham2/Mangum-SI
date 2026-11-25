@@ -1,26 +1,31 @@
 import { useMemo, useState } from "react";
 import type { OmniPluginManifest, OmniPluginPackage } from "../../shared/plugins";
-import type { PluginRuntimeModuleDefinition } from "../../shared/pluginRuntime";
+import { PLUGIN_RUNTIME_STUDIO_SLOTS, type PluginRuntimeModuleDefinition } from "../../shared/pluginRuntime";
 import {
   PLUGIN_MODULE_STARTERS, addPluginModuleStarter, pluginStyleModuleCss, readPluginAuthoringPackage,
-  removePluginRuntimeModule, replacePluginRuntimeModule, replacePluginStyleModuleCss
+  removePluginRuntimeModule, replacePluginRuntimeModule, replacePluginStyleModuleCss, replaceInteractiveFeature
 } from "./pluginModuleDraft";
+import { PluginBackendAuthoring } from "./PluginBackendAuthoring";
+import { PluginApplicationAuthoring } from "./PluginApplicationAuthoring";
 import "./pluginModuleAuthoring.css";
 
 const splitNames = (value: string) => [...new Set(value.split(",").map(name => name.trim()).filter(Boolean))];
-const CONTRIBUTION_KINDS = ["style", "menu", "button", "panel"] as const;
+const CONTRIBUTION_KINDS = ["style", "menu", "button", "panel", "interactive-panel"] as const;
 
-/** Edits package text only. Saving/review/activation stay with the existing host workflow. */
-export function PluginModuleAuthoring({ value, onChange, disabled = false }: {
-  value: string; onChange(value: string): void; disabled?: boolean;
+/** Edits package text only. Saving and activation stay with the existing host workflow. */
+export function PluginModuleAuthoring({ value, onChange, disabled = false, showPackageJson = false }: {
+  value: string; onChange(value: string): void; disabled?: boolean; showPackageJson?: boolean;
 }) {
   const [selectedId, setSelectedId] = useState("");
+  const [selectedPanelId, setSelectedPanelId] = useState("");
   const parsed = useMemo(() => {
     try { return { packageValue: readPluginAuthoringPackage(value), error: "" }; }
     catch (failure) { return { packageValue: undefined, error: failure instanceof Error ? failure.message : "Check the package JSON." }; }
   }, [value]);
   const packageValue = parsed.packageValue, modules = packageValue?.manifest.runtimeModules ?? [];
   const selected = modules.find(module => module.id === selectedId) ?? modules[0];
+  const panels = packageValue?.manifest.interactivePanels ?? [];
+  const selectedPanel = panels.find(panel => panel.id === selectedPanelId) ?? panels[0];
   const css = selected ? pluginStyleModuleCss(selected.script) : undefined;
   const publish = (next: OmniPluginPackage) => onChange(JSON.stringify(next, null, 2));
   const metadata = (key: "name" | "id" | "version" | "description" | "documentation", next: string) => {
@@ -59,7 +64,7 @@ export function PluginModuleAuthoring({ value, onChange, disabled = false }: {
           <label>Description<input value={selected.description} disabled={disabled} onChange={event => edit({ description: event.currentTarget.value })} /></label>
           <label>Host events<input value={selected.events.join(", ")} placeholder="brain.lifecycle, chat.action" disabled={disabled}
             onChange={event => edit({ events: splitNames(event.currentTarget.value) })} /></label>
-          <label>UI placements<input value={selected.ui.slots.join(", ")} placeholder="chat.toolbar, chat.before, chat.after, tools" disabled={disabled}
+          <label>UI placements<input value={selected.ui.slots.join(", ")} placeholder={PLUGIN_RUNTIME_STUDIO_SLOTS.join(", ")} disabled={disabled}
             onChange={event => edit({ ui: { ...selected.ui, slots: splitNames(event.currentTarget.value) } })} /></label>
           <div className="plugin-module-authoring__kinds" role="group" aria-label="Allowed UI additions">{CONTRIBUTION_KINDS.map(kind =>
             <label key={kind}><input type="checkbox" checked={selected.ui.kinds.includes(kind)} disabled={disabled} onChange={event =>
@@ -68,19 +73,31 @@ export function PluginModuleAuthoring({ value, onChange, disabled = false }: {
             onChange={event => edit({ dynamicTools: event.currentTarget.checked })} />Register custom tools</label>
         </details>
       </section> : <p>Add a feature, stylesheet, tool or training format above.</p>}
+      {selectedPanel ? <details className="plugin-module-authoring__interactive"><summary>Interactive feature editor</summary>
+        {panels.length > 1 ? <div role="group" aria-label="Edit interactive feature">{panels.map(panel => <button type="button" className="button"
+          aria-pressed={panel.id === selectedPanel.id} disabled={disabled} key={panel.id} onClick={() => setSelectedPanelId(panel.id)}>{panel.title}</button>)}</div> : null}
+        <label>Feature title<input value={selectedPanel.title} disabled={disabled} onChange={event => publish(replaceInteractiveFeature(packageValue, selectedPanel.id,
+          { ...selectedPanel, title: event.currentTarget.value }))} /></label>
+        {(["html", "css", "script"] as const).map(field => <label key={field}>{field === "script" ? "Feature interaction JavaScript" : field.toUpperCase()}
+          <textarea aria-label={`Interactive feature ${field}`} spellCheck={false} disabled={disabled} value={selectedPanel[field]}
+            onChange={event => publish(replaceInteractiveFeature(packageValue, selectedPanel.id, { ...selectedPanel, [field]: event.currentTarget.value }))} /></label>)}
+        <p>Host tool calls use the package's declared tools and your existing permissions. Edit that allowlist in Complete package JSON.</p>
+      </details> : null}
       <PluginAuthoringFormats formats={packageValue.manifest.trainingFormats} />
+      <PluginBackendAuthoring packageValue={packageValue} onChange={publish} disabled={disabled} />
+      <PluginApplicationAuthoring packageValue={packageValue} onChange={publish} disabled={disabled} />
       <details><summary>Package description & documentation</summary>
         <label>Description<input value={packageValue.manifest.description} disabled={disabled} onChange={event => metadata("description", event.currentTarget.value)} /></label>
         <label>Documentation<textarea value={packageValue.manifest.documentation} disabled={disabled} onChange={event => metadata("documentation", event.currentTarget.value)} /></label>
       </details>
     </> : <p role="alert">{parsed.error}</p>}
-    <details open={packageValue ? undefined : true}><summary>Complete package JSON</summary>
+    <details open={showPackageJson || !packageValue ? true : undefined}><summary>Complete package JSON · paste or edit</summary>
       <textarea aria-label="Plugin package JSON" value={value} onChange={event => onChange(event.currentTarget.value)} spellCheck={false} disabled={disabled} />
     </details>
-    <details><summary>Module API & permission review</summary>
-      <p>Saving creates a package; code runs only after you explicitly activate its reviewed version. Imported code and tools do not grant themselves access.</p>
+    <details><summary>Module API & tool permissions</summary>
+      <p>Saving creates a package; code runs only after you explicitly activate it. Plugin tools use your existing tool permissions.</p>
       <dl><dt>Lifecycle & events</dt><dd><code>globalThis.omniRuntime.onActivate(fn)</code>, <code>onDeactivate(fn)</code> and <code>on(topic, fn)</code>. Host topics are <code>brain.lifecycle</code> and <code>chat.action</code>; UI callbacks use <code>ui:event</code>.</dd>
-        <dt>UI & tools</dt><dd><code>ui.put</code>, <code>ui.remove</code>, <code>registerTool</code>. Styles affect the app; panels are isolated HTML. Supported placements: <code>chat.toolbar</code>, <code>chat.before</code>, <code>chat.after</code>, <code>tools</code>.</dd>
+        <dt>UI & tools</dt><dd><code>ui.put</code>, <code>ui.remove</code>, <code>registerTool</code>. Styles affect the app; scripted features use isolated interactive panels. Supported placements: <code>{PLUGIN_RUNTIME_STUDIO_SLOTS.join(", ")}</code>.</dd>
         <dt>Host actions</dt><dd><code>call(toolId, action, arguments)</code> requires a declared, enabled package capability and the tool's current permission. OS restrictions still apply.</dd>
         <dt>State & training</dt><dd><code>state.get/read/put</code>, <code>receipts.read</code> and <code>registerParser</code>. Parser declarations and capabilities are preserved in the complete package JSON.</dd></dl>
     </details>
@@ -91,5 +108,5 @@ function PluginAuthoringFormats({ formats }: { formats: OmniPluginManifest["trai
   if (!formats.length) return null;
   return <details><summary>Training formats · {formats.length}</summary><ul>{formats.map(format => <li key={format.id}>
     {format.title} · {format.extensions.map(extension => `.${extension}`).join(", ") || format.mediaTypes.join(", ")}
-  </li>)}</ul><p>Edit extensions, native-media output or parser bindings in Complete package JSON. Learning uses the exact reviewed parser and its existing approval flow.</p></details>;
+  </li>)}</ul><p>Edit extensions, native-media output or parser bindings in Complete package JSON. Parser host actions use your existing tool permissions.</p></details>;
 }

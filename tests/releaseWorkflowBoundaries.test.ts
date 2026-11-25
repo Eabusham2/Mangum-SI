@@ -11,18 +11,18 @@ it("keeps package CI on fixed source contracts and health-only worker paths", as
   const manifest = JSON.parse(listed.stdout) as { files: Array<{ path: string; sha256: string }> };
   expect(manifest).toMatchObject({ fullTestDiscovery: false, neuralRuntimeImportsAllowed: false, brainCreated: false, trainingPerformed: false });
   expect(manifest.files.map(value => value.path)).toEqual([
-    "engine/tests/test_native_compute_tensor_bytes.py",
-    "engine/tests/test_manual_regional_execution.py",
-    "engine/tests/test_manual_regional_boundaries.py",
-    "engine/tests/test_whole_path_memory_scheduler.py",
-    "engine/tests/test_reply_execution_planner.py",
-    "engine/tests/test_mixed_region_schedule.py",
-    "engine/tests/test_outer_learning_pipeline.py",
-    "engine/tests/test_native_kernel_packaging_integrity.py",
-    "engine/tests/test_retained_context_capacity.py",
-    "engine/tests/test_ponder_episode_provenance.py",
-    "engine/tests/test_stdio_shutdown_reserve.py",
-    "engine/tests/test_live_sensory_handoff.py"
+    "tests/engine/test_native_compute_tensor_bytes.py",
+    "tests/engine/test_manual_regional_execution.py",
+    "tests/engine/test_manual_regional_boundaries.py",
+    "tests/engine/test_whole_path_memory_scheduler.py",
+    "tests/engine/test_reply_execution_planner.py",
+    "tests/engine/test_mixed_region_schedule.py",
+    "tests/engine/test_outer_learning_pipeline.py",
+    "tests/engine/test_native_kernel_packaging_integrity.py",
+    "tests/engine/test_retained_context_capacity.py",
+    "tests/engine/test_ponder_episode_provenance.py",
+    "tests/engine/test_stdio_shutdown_reserve.py",
+    "tests/engine/test_live_sensory_handoff.py"
   ]);
   expect(manifest.files.every(value => /^[a-f0-9]{64}$/.test(value.sha256))).toBe(true);
   for (const name of ["windows", "macos", "linux", "release"]) {
@@ -35,7 +35,7 @@ it("keeps package CI on fixed source contracts and health-only worker paths", as
   expect(posix).toContain('"--health-only"');
   const windows = await readFile(join(root, "scripts/smoke-windows-package.ps1"), "utf8");
   expect(windows.match(/-HealthOnly\b/g)).toHaveLength(2);
-  const rejected = spawnSync(process.execPath, [script, "engine/tests/test_chat_single_pass.py"], { cwd: root, encoding: "utf8", shell: false, timeout: 15_000 });
+  const rejected = spawnSync(process.execPath, [script, "tests/engine/test_chat_single_pass.py"], { cwd: root, encoding: "utf8", shell: false, timeout: 15_000 });
   expect(rejected.status).not.toBe(0);
   expect(rejected.stderr).toContain("fixed selection");
 });

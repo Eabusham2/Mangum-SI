@@ -1,4 +1,5 @@
 import type { RuntimeJob } from "../../shared/types";
+import { measuredProgressPercent } from "../../shared/measuredProgress";
 
 export interface RuntimeJobStopPresentation {
   active: boolean;
@@ -48,15 +49,16 @@ export function runtimeJobProgressPresentation(
       statusText
     };
   }
-  const fraction = Math.max(0, Math.min(1, job?.progress ?? 0));
+  const fraction = Number.isFinite(job?.progress) ? Math.max(0, Math.min(1, job!.progress)) : 0;
+  const percent = measuredProgressPercent(fraction, job?.state === "complete");
   return {
     determinate: true,
     fraction,
-    percent: Math.round(fraction * 100),
+    percent,
     label: job?.label ?? "Waiting",
     showCoverage: true,
     showTelemetry: true,
-    statusText: `${Math.round(fraction * 100)}% complete`
+    statusText: `${percent}% complete`
   };
 }
 

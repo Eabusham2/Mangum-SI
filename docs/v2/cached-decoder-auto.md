@@ -18,10 +18,20 @@ step; there is no automatic context clear or prefix replay to force eligibility.
 The comparison uses the same already-loaded decoder and packed learned owners,
 not a second model. Actual registered decoder blocks may route to admitted CPU,
 Metal, or explicitly acknowledged CUDA **packed CPU-tile fallback**. Workspace,
-readout, sampling, and returned cache stay on the original home device. Direct
-CUDA/XPU/NPU kernels are not added. Connected decoders, Best Work/private branch
-generation, resume-specific paths, arbitrary queued operations and full media
-execution do not acquire this new authority.
+readout, sampling, and returned cache stay on the original home device.
+Connected decoders, Best Work/private branch generation, resume-specific paths,
+arbitrary queued operations and full media execution do not acquire this new authority.
+
+## Resident Standard CUDA/HIP layer
+
+The standalone Standard cached decoder can also compare a same-device layer
+whose packed integer projections stay on an already-selected CUDA or ROCm GPU.
+Its existing floating-point operators and hot K/V pages stay on that device.
+The candidate does not migrate a CPU decoder, change RCC, or displace an active
+cooperative projection route. Two complete layer comparisons must agree on
+output and logical K/V bytes and show a timing win; otherwise the stock path
+remains in use. This is per-layer source support, not a whole-brain or hardware
+throughput result. It does not add XPU/NPU/TPU/LPU layer execution.
 
 No model was created, loaded, trained, calibrated or invoked to verify this
 slice. The CPU fixtures below use tiny raw tensors and fake forward callbacks.

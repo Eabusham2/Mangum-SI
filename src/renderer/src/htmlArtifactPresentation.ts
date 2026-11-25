@@ -92,6 +92,20 @@ export function htmlArtifactRequestFromMessage(
     action: row.action, arguments: structuredClone(row.arguments as Record<string, unknown>) }, operandsJson };
 }
 
+/** This message has no execution path or renderer-authority operands. */
+export function htmlArtifactDraftFromMessage(event: Pick<MessageEvent, "source" | "origin" | "data">,
+  expectedSource: MessageEventSource | null, launch: HtmlArtifactLaunch): string | null {
+  const row = object(event.data);
+  if (!launch.chatDraftEnabled || !launch.scriptEnabled || launch.artifact.operationalState !== "enabled" ||
+      !expectedSource || event.source !== expectedSource || event.origin !== "null" || !row ||
+      Object.keys(row).sort().join(",") !== "channelNonce,format,kind,text,version,viewId" ||
+      row.format !== HTML_ARTIFACT_MESSAGE_FORMAT || row.version !== 1 || row.kind !== "chat-draft" || row.viewId !== launch.viewId ||
+      row.channelNonce !== launch.channelNonce || typeof row.text !== "string" || row.text.length > 16384 ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(row.text)) return null;
+  const text = row.text.trim(), bytes = new TextEncoder().encode(text);
+  return text && bytes.length <= 16384 && new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes) === text ? text : null;
+}
+
 export function htmlArtifactHostReady(launch: HtmlArtifactLaunch): Record<string, unknown> {
   return { format: "omni-html-artifact-host", version: 1, viewId: launch.viewId,
     channelNonce: launch.channelNonce, kind: "ready" };

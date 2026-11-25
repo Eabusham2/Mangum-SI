@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   allowTrustedAudioMedia,
   allowTrustedDisplayMedia,
+  allowTrustedStudioLocation,
   allowTrustedStudioMedia
 } from "../src/main/mediaPermissionPolicy";
 
@@ -16,6 +17,13 @@ const valid = {
 } as const;
 
 describe("trusted studio audio permission", () => {
+  it("allows geolocation only in a trusted main document while an approved request is pending", () => {
+    const request = { ...valid, permission: "geolocation", approvedRequestPending: true };
+    expect(allowTrustedStudioLocation(request)).toBe(true);
+    for (const patch of [{ approvedRequestPending: false }, { isMainFrame: false }, { requestingWebContentsId: 2 },
+      { requestingUrl: "https://attacker.invalid" }, { permission: "notifications" }, { trustedWebContentsId: undefined }])
+      expect(allowTrustedStudioLocation({ ...request, ...patch })).toBe(false);
+  });
   it("allows only the top-level studio renderer's audio-only request", () => {
     expect(allowTrustedAudioMedia(valid)).toBe(true);
     expect(

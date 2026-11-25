@@ -8,6 +8,7 @@ import { McpAppArtifactStore, type McpAppFollowup } from "./mcpAppArtifacts";
 import { nativeAppObservationRawSha256 } from "./nativeAppObservation";
 import { BackgroundRequestDeferredError, EngineRequestError } from "./engineSupervisor";
 import { mcpAppTaskData } from "./mcpAppTaskData";
+import { chatOutputCustodyFor } from "./chatOutputCustody";
 
 export function appFollowupInput(value: McpAppFollowup): { input: string; turnId: string; appInput: NativeAppChatInput } {
   const { claim, capture, native } = value, data = JSON.parse(claim.dataJson), checked = mcpAppTaskData(data.method, data.params);
@@ -36,6 +37,7 @@ export interface McpAppObservationDeliveryOptions {
   frontier(brainId: string, storagePath: string, signal: AbortSignal, beforeDispatch: () => void): Promise<NativeAppObservationFrontier>;
   admit(input: NativeAppObservationInput, storagePath: string, signal: AbortSignal, beforeDispatch: () => void): Promise<NativeAppObservationResult>;
   followup(brainId: string, input: string, turnId: string, proof: NativeAppChatInput, signal: AbortSignal): Promise<ChatResult>;
+  consumeFollowup?(result: ChatResult, consume: (actual: ChatResult) => Promise<void>): Promise<void>;
   ownerReleased?(brainId: string): Promise<void>;
   publish(event: McpAppObservationEvent): void;
 }
@@ -81,9 +83,16 @@ export class McpAppObservationDelivery {
           await store.reserveFollowup(followup.claim.recordSha256, task.turnId, task.appInput.provenance.inputSha256);
           try {
             const result = await this.options.followup(brainId, task.input, task.turnId, task.appInput, signal);
-            if (result.humanMessage.content !== task.input || result.humanMessage.turnId !== task.turnId ||
-              JSON.stringify(checkedChatInputProvenance(result.humanMessage.inputProvenance)) !== JSON.stringify(task.appInput.provenance)) throw new Error("App follow-up has no exact source-bound native task receipt.");
-            await store.settleFollowup(followup.claim.recordSha256, "complete");
+            const consume = async (actual: ChatResult) => {
+              if (actual.humanMessage.content !== task.input || actual.humanMessage.turnId !== task.turnId ||
+                JSON.stringify(checkedChatInputProvenance(actual.humanMessage.inputProvenance)) !== JSON.stringify(task.appInput.provenance)) throw new Error("App follow-up has no exact source-bound native task receipt.");
+              await store.settleFollowup(followup.claim.recordSha256, "complete");
+            };
+            if (this.options.consumeFollowup) await this.options.consumeFollowup(result, consume);
+            else {
+              if (chatOutputCustodyFor(result)) throw new Error("App follow-up requires its actual Main output-consumer boundary.");
+              await consume(result);
+            }
           } catch (error) { await store.settleFollowup(followup.claim.recordSha256, "failed", error instanceof Error ? error.message : String(error)); throw error; }
           continue;
         }

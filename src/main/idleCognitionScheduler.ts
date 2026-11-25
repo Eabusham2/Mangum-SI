@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type {
   BrainDocument,
   BrainSummary,
@@ -10,7 +11,7 @@ export interface IdleBrainRepository {
 }
 
 export interface IdleActionController {
-  idle(brainId: string, minimumIdleSeconds?: number): Promise<IdleCycleResult>;
+  idle(brainId: string, minimumIdleSeconds?: number, signal?: AbortSignal): Promise<IdleCycleResult>;
   isBusy?(brainId: string): boolean;
 }
 
@@ -19,9 +20,7 @@ export interface IdleCognitionSchedulerOptions {
   /**
    * Delay before the first prompt-free cycle after desktop startup.
    *
-   * Starting immediately can make a cold, multi-gigabyte checkpoint load win
-   * the shared serial worker before initialization recovery or a user-started
-   * Build has had a chance to claim it.
+   * Startup recovery and explicit user work get the first admission opportunity.
    */
   startupDelayMs?: number;
   minimumIdleSeconds?: number;
@@ -36,14 +35,16 @@ export interface IdleCognitionSchedulerOptions {
   now?: () => number;
   /** True while neural/data/modality learning owns this instance. */
   isLearning?: (brainId: string) => boolean;
-  /** True while foreground initialization owns the shared neural worker. */
-  isInitializationBusy?: () => boolean;
+  /** True while initialization owns this brain's worker. */
+  isInitializationBusy?: (brainId: string) => boolean;
+  /** A model-authored saved wake suppresses optional work, not chat admission. */
+  isSelfWaiting?: (brainId: string) => boolean;
   /**
    * Interrupt the optional neural request without cancelling foreground chat,
-   * tools, or durable learning. EngineSupervisor.claimForeground() supplies
+   * tools, or durable learning. EngineSupervisorPool.claimForeground(id) supplies
    * this in the desktop host.
    */
-  preemptBackground?: () => Promise<void> | void;
+  preemptBackground?: (brainId: string) => Promise<void> | void;
   onError?: (error: Error) => void;
 }
 
@@ -57,14 +58,17 @@ export type IdleCognitionSchedulerPhase =
   | "paused-foreground"
   | "paused-initialization"
   | "paused-inactive"
+  | "paused-self-wait"
   | "backoff";
 
 export interface IdleCognitionSchedulerStatus {
   phase: IdleCognitionSchedulerPhase;
   detail: string;
   activeBrainId?: string;
+  activeBrainIds?: string[];
   /** Persisted identity allowed to acquire optional prompt-free work. */
   activeModeBrainId?: string;
+  activeModeBrainIds?: string[];
   activeSince?: number;
   lastCycleAt?: number;
   nextEligibleAt?: number;
@@ -79,25 +83,26 @@ export type IdleCognitionStatusListener = (
 ) => void;
 
 /**
- * Single-lease desktop scheduler for prompt-free cognition.
+ * One brain's prompt-free lane. The desktop coordinator supplies an owner-only
+ * repository, so cooldown, failure and foreground state never leak to a peer.
  *
- * It processes only the persisted Active Mode owner, never overlaps ticks, and delegates
+ * It never overlaps its own ticks and delegates
  * every proposed external action to ChatActionController's normal permission
  * and audit path.
  */
-export class IdleCognitionScheduler {
-  private timer?: NodeJS.Timeout;
-  private startupTimer?: NodeJS.Timeout;
+class OwnedIdleCognitionScheduler {
   private ticking = false;
+  private admissionOpen = true;
+  private admissionEpoch = 0;
   private readonly intervalMs: number;
-  private readonly startupDelayMs: number;
   private readonly minimumIdleSeconds: number;
   private readonly maxDutyCycle: number;
   private readonly postCancelCooldownMs: number;
   private readonly now: () => number;
   private readonly isLearning?: (brainId: string) => boolean;
-  private readonly isInitializationBusy?: () => boolean;
-  private readonly preemptBackground?: () => Promise<void> | void;
+  private readonly isInitializationBusy?: (brainId: string) => boolean;
+  private readonly isSelfWaiting?: (brainId: string) => boolean;
+  private readonly preemptBackground?: (brainId: string) => Promise<void> | void;
   private readonly nextEligibleAt = new Map<string, number>();
   private readonly statusListeners = new Set<IdleCognitionStatusListener>();
   private consecutiveFailures = 0;
@@ -105,19 +110,17 @@ export class IdleCognitionScheduler {
   private activeBrainId?: string;
   private activeModeBrainId?: string;
   private activeSince?: number;
+  private activeController?: AbortController;
   private lastCycleAt?: number;
   private currentStatus: IdleCognitionSchedulerStatus;
 
   constructor(
     private readonly repository: IdleBrainRepository,
     private readonly actions: IdleActionController,
-    options: IdleCognitionSchedulerOptions = {}
+    options: IdleCognitionSchedulerOptions,
+    private readonly ownerId: string
   ) {
     this.intervalMs = Math.max(1_000, Math.round(options.intervalMs ?? 12_000));
-    this.startupDelayMs = Math.max(
-      0,
-      Math.round(options.startupDelayMs ?? Math.max(30_000, this.intervalMs))
-    );
     this.minimumIdleSeconds = Math.max(
       0,
       Math.min(86_400, options.minimumIdleSeconds ?? 6)
@@ -135,6 +138,7 @@ export class IdleCognitionScheduler {
     this.now = options.now ?? Date.now;
     this.isLearning = options.isLearning;
     this.isInitializationBusy = options.isInitializationBusy;
+    this.isSelfWaiting = options.isSelfWaiting;
     this.preemptBackground = options.preemptBackground;
     this.onError = options.onError;
     this.currentStatus = {
@@ -148,32 +152,9 @@ export class IdleCognitionScheduler {
 
   private readonly onError?: (error: Error) => void;
 
-  start(): void {
-    if (this.timer || this.startupTimer) return;
-    // Startup/recovery and a user-started Build have priority over optional
-    // prompt-free work. Once the grace period has elapsed, the normal
-    // interval/resource-driven cadence retains foreground and learning priority.
-    this.updateStatus("startup-delay", "Waiting for startup and recovery work.");
-    this.startupTimer = setTimeout(() => {
-      this.startupTimer = undefined;
-      this.updateStatus("waiting", "Ready for an organic idle cycle.");
-      void this.tick();
-      this.timer = setInterval(() => void this.tick(), this.intervalMs);
-      this.timer.unref();
-    }, this.startupDelayMs);
-    this.startupTimer.unref();
-  }
-
-  stop(): void {
-    if (this.startupTimer) {
-      clearTimeout(this.startupTimer);
-      this.startupTimer = undefined;
-    }
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
-    this.updateStatus("stopped", "Background cognition is stopped.");
+  setAdmissionOpen(open: boolean): void {
+    this.admissionOpen = open;
+    if (!open) this.admissionEpoch += 1;
   }
 
   status(): IdleCognitionSchedulerStatus {
@@ -193,6 +174,7 @@ export class IdleCognitionScheduler {
   async cancelActive(): Promise<boolean> {
     const brainId = this.activeBrainId;
     if (!brainId || !this.ticking) return false;
+    this.activeController?.abort(new Error("Optional Active work was stopped."));
     this.reserveForegroundAfterCancel(brainId);
     this.updateStatus(
       "cancelling",
@@ -201,7 +183,7 @@ export class IdleCognitionScheduler {
       true
     );
     if (!this.preemptBackground) return false;
-    await this.preemptBackground();
+    await this.preemptBackground(brainId);
     return true;
   }
 
@@ -246,7 +228,8 @@ export class IdleCognitionScheduler {
   }
 
   async tick(): Promise<IdleCycleResult | undefined> {
-    if (this.ticking) return undefined;
+    if (this.ticking || !this.admissionOpen) return undefined;
+    const admissionEpoch = this.admissionEpoch;
     if (this.failureBackoffUntil > this.now()) {
       this.updateStatus(
         "backoff",
@@ -257,7 +240,7 @@ export class IdleCognitionScheduler {
       );
       return undefined;
     }
-    if (this.isInitializationBusy?.() === true) {
+    if (this.isInitializationBusy?.(this.ownerId) === true) {
       this.updateStatus(
         "paused-initialization",
         "Initial learning has priority over optional cognition."
@@ -275,10 +258,9 @@ export class IdleCognitionScheduler {
       const documents = await Promise.all(
         brains.map((summary) => this.repository.get(summary.id))
       );
-      // The persisted API normally leaves exactly one enabled identity. This
-      // selection is a defensive process-level lease: even a legacy/corrupt
-      // set containing several true flags can never round-robin and mutate
-      // more than the newest listed owner.
+      if (!this.admissionOpen || admissionEpoch !== this.admissionEpoch) return undefined;
+      // This adapter contains only ownerId. A disabled owner cannot borrow
+      // another brain's eligibility or background worker.
       const leasedIndex = documents.findIndex(
         (brain) => brain.config.idleCognition === true
       );
@@ -327,6 +309,11 @@ export class IdleCognitionScheduler {
           deferredDetail = "Training and media learning have priority.";
           continue;
         }
+        if (this.isSelfWaiting?.(brain.id) === true) {
+          deferredPhase = "paused-self-wait";
+          deferredDetail = "Waiting for the brain's saved timer or trigger.";
+          continue;
+        }
         if (this.actions.isBusy?.(brain.id) === true) {
           deferredPhase = "paused-foreground";
           deferredDetail = "Chat, tools, or approvals have priority.";
@@ -340,6 +327,7 @@ export class IdleCognitionScheduler {
         const startedAt = this.now();
         this.activeBrainId = brain.id;
         this.activeSince = startedAt;
+        this.activeController = new AbortController();
         this.updateStatus(
           "running",
           "An organic prompt-free neural cycle is running.",
@@ -348,7 +336,8 @@ export class IdleCognitionScheduler {
         );
         const result = await this.actions.idle(
           brain.id,
-          this.minimumIdleSeconds
+          this.minimumIdleSeconds,
+          this.activeController.signal
         );
         this.consecutiveFailures = 0;
         this.failureBackoffUntil = 0;
@@ -420,6 +409,179 @@ export class IdleCognitionScheduler {
       this.activeBrainId = undefined;
       this.activeSince = undefined;
       this.ticking = false;
+      this.activeController = undefined;
     }
+  }
+}
+
+interface IdleOwnerLane {
+  scheduler: OwnedIdleCognitionScheduler;
+  summary: BrainSummary;
+  run?: Promise<IdleCycleResult | undefined>;
+  unsubscribe: () => void;
+}
+
+/** Independent optional lanes; neural/host admission remains in actions.idle. */
+export class IdleCognitionScheduler {
+  private readonly lanes = new Map<string, IdleOwnerLane>();
+  private readonly listeners = new Set<IdleCognitionStatusListener>();
+  private readonly cycleOwner = new AsyncLocalStorage<string>();
+  private timer?: NodeJS.Timeout;
+  private startupTimer?: NodeJS.Timeout;
+  private scanning = false;
+  private epoch = 0;
+  private stopped = false;
+  private readonly now: () => number;
+  private readonly intervalMs: number;
+  private readonly maxDutyCycle: number;
+  private currentStatus: IdleCognitionSchedulerStatus;
+
+  constructor(private readonly repository: IdleBrainRepository,
+    private readonly actions: IdleActionController,
+    private readonly options: IdleCognitionSchedulerOptions = {}) {
+    this.now = options.now ?? Date.now;
+    this.intervalMs = Math.max(1_000, Math.round(options.intervalMs ?? 12_000));
+    this.maxDutyCycle = Math.max(.01, Math.min(1, options.maxDutyCycle ?? 1));
+    this.currentStatus = { phase: "stopped", detail: "Background cognition is stopped.",
+      cancellable: false, maxDutyCycle: this.maxDutyCycle, updatedAt: this.now() };
+  }
+
+  start(): void {
+    if (this.timer || this.startupTimer) return;
+    this.stopped = false;
+    for (const lane of this.lanes.values()) lane.scheduler.setAdmissionOpen(true);
+    this.publish({ phase: "startup-delay", detail: "Waiting for startup and recovery work." });
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = undefined;
+      void this.tick();
+      this.timer = setInterval(() => void this.tick(), this.intervalMs);
+      this.timer.unref();
+    }, Math.max(0, Math.round(this.options.startupDelayMs ?? Math.max(30_000, this.intervalMs))));
+    this.startupTimer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.timer = this.startupTimer = undefined;
+    this.stopped = true;
+    this.epoch += 1; // A pending catalog read cannot launch work after stop.
+    for (const lane of this.lanes.values()) lane.scheduler.setAdmissionOpen(false);
+    this.publish({ phase: "stopped", detail: "Background cognition is stopped." });
+  }
+
+  status(): IdleCognitionSchedulerStatus {
+    return { ...this.currentStatus,
+      activeBrainIds: [...(this.currentStatus.activeBrainIds ?? [])],
+      activeModeBrainIds: [...(this.currentStatus.activeModeBrainIds ?? [])] };
+  }
+
+  onStatus(listener: IdleCognitionStatusListener): () => void {
+    this.listeners.add(listener); listener(this.status());
+    return () => this.listeners.delete(listener);
+  }
+
+  private publish(override?: Pick<IdleCognitionSchedulerStatus, "phase" | "detail">): void {
+    const states = [...this.lanes.values()].map(lane => lane.scheduler.status());
+    const running = states.filter(state => state.activeBrainId);
+    const enabled = states.flatMap(state => state.activeModeBrainId ? [state.activeModeBrainId] : []);
+    const priorities: IdleCognitionSchedulerPhase[] = ["cancelling", "running", "paused-initialization",
+      "paused-training", "paused-self-wait", "paused-foreground", "backoff", "waiting", "paused-inactive", "stopped"];
+    const representative = priorities.map(phase => states.find(state => state.phase === phase)).find(Boolean);
+    const lastCycles = states.flatMap(state => state.lastCycleAt === undefined ? [] : [state.lastCycleAt]);
+    const eligible = states.flatMap(state => state.nextEligibleAt === undefined ? [] : [state.nextEligibleAt]);
+    const fallback = { phase: "waiting" as const, detail: "No ready minds are available." };
+    const display = override ?? (this.stopped
+      ? { phase: "stopped" as const, detail: "Background cognition is stopped." }
+      : representative ?? fallback);
+    this.currentStatus = {
+      phase: display.phase,
+      detail: running.length > 1 && !override && !this.stopped
+        ? `${running.length} minds have independent background cycles. ${display.detail}` : display.detail,
+      ...(running[0]?.activeBrainId ? { activeBrainId: running[0].activeBrainId } : {}),
+      activeBrainIds: running.map(state => state.activeBrainId!),
+      ...(enabled[0] ? { activeModeBrainId: enabled[0] } : {}), activeModeBrainIds: enabled,
+      ...(running[0]?.activeSince === undefined ? {} : { activeSince: running[0].activeSince }),
+      ...(lastCycles.length ? { lastCycleAt: Math.max(...lastCycles) } : {}),
+      ...(eligible.length ? { nextEligibleAt: Math.min(...eligible) } : {}),
+      cancellable: running.some(state => state.cancellable), maxDutyCycle: this.maxDutyCycle, updatedAt: this.now()
+    };
+    for (const listener of this.listeners) listener(this.status());
+  }
+
+  private lane(summary: BrainSummary): IdleOwnerLane {
+    const existing = this.lanes.get(summary.id);
+    if (existing) { existing.summary = summary; return existing; }
+    // Do not give a lane a full catalog: even stale or malformed eligibility
+    // can never redirect it to another saved identity.
+    const lane = { summary, unsubscribe: () => undefined } as IdleOwnerLane;
+    lane.scheduler = new OwnedIdleCognitionScheduler({
+      list: async () => [lane.summary],
+      get: async id => {
+        if (id !== summary.id) throw new Error("Background cognition owner changed.");
+        return this.repository.get(id);
+      }
+    }, this.actions, this.options, summary.id);
+    this.lanes.set(summary.id, lane);
+    lane.unsubscribe = lane.scheduler.onStatus(() => this.publish());
+    return lane;
+  }
+
+  reserveForegroundAfterCancel(brainId: string, cooldownMs?: number): void {
+    const id = brainId.trim();
+    if (!id) return;
+    this.lane({ id } as BrainSummary).scheduler.reserveForegroundAfterCancel(id, cooldownMs);
+  }
+
+  /** Scoped switches interrupt only that owner; tray/quit without an id waits for all. */
+  async cancelActive(brainId?: string): Promise<boolean> {
+    if (!brainId) this.epoch += 1;
+    const targets = brainId ? [this.lane({ id: brainId } as BrainSummary)]
+      : [...this.lanes.values()];
+    const results = await Promise.all(targets.map(async lane => {
+      lane.scheduler.reserveForegroundAfterCancel(lane.summary.id);
+      const run = lane.run;
+      const interrupted = await lane.scheduler.cancelActive();
+      // The supervisor's preemption acknowledgement is not completion of
+      // permissioned action/commit cleanup. Retain ownership until it settles.
+      // A permissioned activity-off action can be part of this very cycle.
+      // Let its receipt finish instead of awaiting itself. Other callers wait.
+      if (this.cycleOwner.getStore() !== lane.summary.id) await run;
+      return interrupted;
+    }));
+    return results.some(Boolean);
+  }
+
+  async tick(): Promise<IdleCycleResult | undefined> {
+    if (this.stopped || this.scanning) return undefined;
+    this.scanning = true;
+    const epoch = this.epoch;
+    const launched: Promise<IdleCycleResult | undefined>[] = [];
+    try {
+      const brains = await this.repository.list();
+      if (epoch !== this.epoch || this.stopped) return undefined;
+      const present = new Set(brains.map(brain => brain.id));
+      for (const [id, lane] of this.lanes) {
+        if (present.has(id) || lane.run) continue;
+        lane.unsubscribe(); this.lanes.delete(id);
+      }
+      for (const summary of brains) {
+        const lane = this.lane(summary);
+        if (lane.run) continue;
+        const run = this.cycleOwner.run(summary.id, () => lane.scheduler.tick());
+        lane.run = run;
+        launched.push(run);
+        void run.finally(() => { if (lane.run === run) lane.run = undefined; this.publish(); });
+      }
+      this.publish();
+    } catch (error) {
+      this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      this.publish({ phase: "backoff", detail: "Saved minds could not be inspected; background work waits." });
+    } finally {
+      // Only enumeration is serialized. A slow/paused/failing A must not
+      // prevent later ticks from admitting ready B through the shared ledger.
+      this.scanning = false;
+    }
+    return (await Promise.all(launched)).find(result => result !== undefined);
   }
 }

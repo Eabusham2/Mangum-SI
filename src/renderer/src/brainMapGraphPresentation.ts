@@ -10,6 +10,7 @@ export interface BrainMapGraphNode {
 export interface BrainMapGraphEdge {
   id: string; sourceId: string; targetId: string; effectiveWeight: -1 | 0 | 1;
   connectionStrength?: number; effectiveContribution?: number; signedStrength: number;
+  sharedScale?: number;
   isRepeatedContact?: boolean; parallelOrdinal?: number; parallelRootId?: string;
   stability: number; plasticity?: number; eligibility?: number; uses?: number; pathways: number;
   /** False/absent for ordinary stored synapses; do not infer firing from sign. */
@@ -160,13 +161,14 @@ export function graphEdgeTitle(edge: BrainMapGraphEdge): string {
   const sign = edge.effectiveWeight === 1 ? "+1" : String(edge.effectiveWeight);
   const native = edge.nativeEndpoints ?? edge;
   const alias = native.sourceId !== edge.sourceId || native.targetId !== edge.targetId;
+  const plainTernary = edge.sharedScale !== undefined && edge.connectionStrength === undefined;
   return `${native.sourceId} → ${native.targetId}\n${edge.aggregate ? "Aggregate pathway" : "Contact"}: ${edge.id}` +
     (alias ? `\nLayout endpoints: ${edge.sourceId} → ${edge.targetId}; these aliases are not new neural connections.` : "") +
     (edge.aggregate ? `\nNet display classification: ${sign}; not a learned ternary sign.` : `\nTernary sign: ${sign}`) +
     (edge.aggregateSignCounts ? `\nSource sign counts: -1=${edge.aggregateSignCounts.negative}, 0=${edge.aggregateSignCounts.zero}, +1=${edge.aggregateSignCounts.positive}` : "") +
-    `\nStrength: ${numeric(edge.connectionStrength)}` +
+    (edge.sharedScale === undefined ? `\nStrength: ${numeric(edge.connectionStrength)}` : `\nShared FP16 scale: ${numeric(edge.sharedScale)}`) +
     `\nEffective contribution: ${numeric(edge.effectiveContribution)}` +
-    `\nPlasticity: ${numeric(edge.plasticity)}\nStability: ${numeric(edge.stability)}\nEligibility: ${numeric(edge.eligibility)}` +
+    (plainTernary ? "" : `\nPlasticity: ${numeric(edge.plasticity)}\nStability: ${numeric(edge.stability)}\nEligibility: ${numeric(edge.eligibility)}`) +
     (edge.isRepeatedContact ? `\nRepeated contact ordinal: ${numeric(edge.parallelOrdinal)}${edge.parallelRootId ? `\nRoot: ${edge.parallelRootId}` : ""}` : "") +
     (edge.aggregate ? `\n${edge.pathways} source pathways; aggregate values are not an individual learned weight.` : "") +
     (recordedTransmission(edge.transmissionEvent) ? `\nRecorded contact transmissions: ${edge.transmissionEvent!.count}; last contribution ${edge.transmissionEvent!.contribution} (${edge.transmissionEvent!.classification}) at ${edge.transmissionEvent!.observedAt}` : "\nContact transmission: unobserved") +

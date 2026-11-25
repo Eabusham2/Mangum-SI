@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  BrainStorageOperationSession
+  BrainStorageOperationSession,
+  BrainStorageOperationManager
 } from "../src/main/brainStorageOperations";
 import { DiskReservePauseError } from "../src/main/diskSpace";
 import type { DiskSpaceTelemetry } from "../src/shared/types";
@@ -25,6 +26,44 @@ function disk(paused: boolean): DiskSpaceTelemetry {
 }
 
 describe("brain storage operation control", () => {
+  it("closes admission and awaits handler cleanup rather than just its abort signal", async () => {
+    const manager = new BrainStorageOperationManager();
+    const session = manager.create("owned-copy", "duplicate", "source");
+    let ended = false;
+    const shutdown = manager.cancelAllAndWait().then(() => { ended = true; });
+    expect(session.hooks.signal.aborted).toBe(true);
+    expect(() => manager.create("late-copy", "duplicate", "source")).toThrow("closing");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(ended).toBe(false);
+    session.fail(new Error("copy cancelled after awaited cleanup"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(ended).toBe(false); // IPC finally, not merely terminal presentation, owns settlement.
+    manager.finish("owned-copy");
+    await shutdown; expect(ended).toBe(true);
+    manager.resumeAdmissions();
+    expect(manager.create("later-copy", "duplicate", "source").current().state).toBe("running");
+  });
+
+  it("does not cancel a completed copy and still waits for its final handler boundary", async () => {
+    const manager = new BrainStorageOperationManager(), session = manager.create("committed-copy", "duplicate");
+    session.complete({ targetBrainId: "completed" });
+    const first = manager.cancelAllAndWait();
+    expect(manager.cancelAllAndWait()).toBe(first);
+    expect(session.current().state).toBe("complete");
+    expect(session.hooks.signal.aborted).toBe(false);
+    manager.finish("committed-copy"); await first;
+  });
+
+  it("never evicts unfinished cleanup ownership when trimming old progress records", async () => {
+    const manager = new BrainStorageOperationManager();
+    const pending = Array.from({ length: 257 }, (_, index) => manager.create(`pending-${index}`, "duplicate"));
+    const done = manager.create("finished-copy", "duplicate"); done.complete(); manager.finish("finished-copy");
+    const closing = manager.cancelAllAndWait();
+    expect(pending.every(session => session.hooks.signal.aborted)).toBe(true);
+    for (const [index, session] of pending.entries()) { session.fail(new Error("cancelled")); manager.finish(`pending-${index}`); }
+    await closing;
+  });
+
   it("pauses at a durable file boundary and resumes the same progress cursor", async () => {
     const session = new BrainStorageOperationSession(
       "pause-resume-clone",

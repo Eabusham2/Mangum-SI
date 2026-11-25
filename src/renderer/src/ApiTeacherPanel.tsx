@@ -4,12 +4,21 @@ import { ApiTeacherModelPicker } from "./ApiTeacherModelPicker";
 import { Icon } from "./icons";
 import { conciseUiMessage } from "./uiPresentation";
 import type { ApiTeacherMediaKind } from "../../shared/apiTeacherMedia";
+import { measuredProgressPercent } from "../../shared/measuredProgress";
+import { MODEL_PROVIDERS, modelProvider, modelProviderEndpoint, providerEndpointConfigurable } from "../../shared/modelProviders";
 
 type TeacherApi = OmniApi["teacher"];
-export const teacherProviderLabels: Record<ApiTeacherProvider, string> = {
-  openai: "OpenAI", anthropic: "Claude", gemini: "Gemini", openrouter: "OpenRouter", ollama: "Ollama · local"
-};
-export function teacherNeedsKey(provider: ApiTeacherProvider): boolean { return provider !== "ollama"; }
+export const teacherProviderLabels = Object.fromEntries(MODEL_PROVIDERS.filter(value => value.teacher)
+  .map(value => [value.id, value.kind === "local" ? `${value.label} · local` : value.label])) as Record<ApiTeacherProvider, string>;
+export function teacherNeedsKey(provider: ApiTeacherProvider): boolean { return modelProvider(provider).key === "required"; }
+export function teacherConnectionEndpoint(provider: ApiTeacherProvider, value?: string): { endpoint?: string; error?: string } {
+  if (!providerEndpointConfigurable(provider)) return {};
+  try { return { endpoint: modelProviderEndpoint(provider, value) }; }
+  catch (reason) { return { error: conciseUiMessage(reason, "Enter a valid API base URL.") }; }
+}
+export function teacherConnectionStatus(statuses: ApiTeacherProviderStatus[], provider: ApiTeacherProvider, endpoint?: string): ApiTeacherProviderStatus | undefined {
+  return statuses.find(value => value.provider === provider && value.endpoint === endpoint);
+}
 export function teacherMediaOutputChoices(provider: ApiTeacherProvider): ApiTeacherMediaKind[] {
   return provider === "gemini" ? ["image", "audio", "video"] : provider === "openai" || provider === "openrouter" ? ["image"] : [];
 }
@@ -38,10 +47,11 @@ export function teacherCurrentJob(previous: RuntimeJob | null, incoming: Runtime
   return incoming;
 }
 
-interface Props { brainId: string; api?: TeacherApi; onNotice(message: string): void; initialProvider?: ApiTeacherProvider }
+interface Props { brainId: string; api?: TeacherApi; onNotice(message: string): void; initialProvider?: ApiTeacherProvider; initialEndpoint?: string }
 export function ApiTeacherPanel(props: Props) { return <TeacherOwner key={props.brainId} {...props} />; }
-function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Props) {
+function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai", initialEndpoint }: Props) {
   const [provider, setProvider] = useState<ApiTeacherProvider>(initialProvider);
+  const [endpointValue, setEndpointValue] = useState(initialEndpoint ?? modelProvider(initialProvider).defaultEndpoint ?? "");
   const [statuses, setStatuses] = useState<ApiTeacherProviderStatus[]>([]), [credentialEpoch, setCredentialEpoch] = useState(0);
   const [key, setKey] = useState(""), [model, setModel] = useState(""), [prompts, setPrompts] = useState("");
   const [mediaOutputs, setMediaOutputs] = useState<ApiTeacherMediaKind[]>([]);
@@ -50,12 +60,12 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
   const [receivedReview, setReceivedReview] = useState<{ jobId: string; indexes: number[] }>();
   const owner = useRef<object | null>(null), submit = useRef<TeacherSubmit | undefined>(undefined), notice = useRef(onNotice), busyRef = useRef(false);
   notice.current = onNotice;
+  const configurable = providerEndpointConfigurable(provider), connection = teacherConnectionEndpoint(provider, endpointValue), endpoint = connection.endpoint;
   useLayoutEffect(() => { const scope = {}; owner.current = scope; return () => { if (owner.current === scope) owner.current = null; }; }, [api, brainId]);
   useEffect(() => {
     const scope = owner.current; if (!api || !scope) return;
-    void Promise.all([api.status(), api.list(brainId)]).then(([next, jobs]) => {
+    void api.list(brainId).then(jobs => {
       if (owner.current !== scope) return;
-      setStatuses(next);
       const latest = jobs.find(value => value.state === "queued" || value.state === "running") ?? jobs[0];
       if (latest) setJob(previous => teacherCurrentJob(previous, latest, brainId));
     }).catch(reason => { if (owner.current === scope) setError(conciseUiMessage(reason, "Teacher settings could not load.")); });
@@ -63,8 +73,17 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
       if (owner.current === scope) setJob(previous => teacherCurrentJob(previous, incoming, brainId));
     });
   }, [api, brainId]);
-  const required = teacherNeedsKey(provider), configured = !required || statuses.some(value => value.provider === provider && value.configured);
-  const status = statuses.find(value => value.provider === provider), report = teacherDurableReport(job);
+  useEffect(() => {
+    const scope = owner.current; let current = true;
+    if (!api || !scope || configurable && !endpoint) return;
+    void api.status({ provider, ...(endpoint ? { endpoint } : {}) }).then(next => {
+      if (current && owner.current === scope) setStatuses(next);
+    }).catch(reason => { if (current && owner.current === scope) setError(conciseUiMessage(reason, "Teacher connection could not load.")); });
+    return () => { current = false; };
+  }, [api, provider, endpoint, configurable, credentialEpoch]);
+  const required = teacherNeedsKey(provider), acceptsKey = modelProvider(provider).key !== "none";
+  const status = teacherConnectionStatus(statuses, provider, endpoint), configured = !connection.error && (!required || status?.configured === true);
+  const keySaved = Boolean(status?.keyHint), report = teacherDurableReport(job);
   const active = job?.state === "queued" || job?.state === "running" || job?.state === "cancelling";
   const operate = async (work: () => Promise<void>) => {
     const scope = owner.current; if (!api || !scope || busyRef.current) return;
@@ -73,21 +92,21 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
     finally { if (owner.current === scope) { busyRef.current = false; setBusy(false); } }
   };
   const saveKey = () => operate(async () => {
-    if (!api || !required || !key.trim()) return;
-    const scope = owner.current, next = await api.saveCredential({ provider, apiKey: key });
+    if (!api || !acceptsKey || connection.error || !key.trim()) return;
+    const scope = owner.current, next = await api.saveCredential({ provider, apiKey: key, ...(endpoint ? { endpoint } : {}) });
     if (owner.current !== scope) return;
     setStatuses(next); setKey(""); setCredentialEpoch(value => value + 1);
     notice.current(`${teacherProviderLabels[provider]} key stored in device storage, not this brain.`);
   });
   const removeKey = () => operate(async () => {
-    if (!api || !required || !configured || !window.confirm(`Remove the saved ${teacherProviderLabels[provider]} teacher key? Learned neural state is not changed.`)) return;
-    const scope = owner.current, next = await api.removeCredential(provider);
+    if (!api || !acceptsKey || !keySaved || !window.confirm(`Remove the saved ${teacherProviderLabels[provider]} teacher key? Learned neural state is not changed.`)) return;
+    const scope = owner.current, next = await api.removeCredential(provider, endpoint);
     if (owner.current !== scope) return;
     setStatuses(next); setKey(""); setCredentialEpoch(value => value + 1);
   });
   const start = () => operate(async () => {
     if (!api || active || !configured) return;
-    const input: Omit<ApiTeacherTrainingRequest, "requestId"> = { brainId, provider, model: model.trim(), prompts: prompts.split(/\n+/).map(value => value.trim()).filter(Boolean),
+    const input: Omit<ApiTeacherTrainingRequest, "requestId"> = { brainId, provider, model: model.trim(), ...(endpoint ? { endpoint } : {}), prompts: prompts.split(/\n+/).map(value => value.trim()).filter(Boolean),
       ...(mediaOutputs.length ? { responseModalities: ["text", ...mediaOutputs] } : {}) };
     const pending = teacherSubmitIdentity(submit.current, input, () => crypto.randomUUID()); submit.current = pending;
     const scope = owner.current, started = await api.start({ ...input, requestId: pending.requestId });
@@ -121,16 +140,20 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
     <div className="integration-card__head"><span><Icon name="brain" size={18} /></span><div><strong>Teacher learning</strong><small>Optional API or local teacher · OmniCortex remains your brain</small></div></div>
     <div className="integration-fields integration-fields--three">
       <label><span>Provider</span><select aria-label="Teacher provider" value={provider} disabled={busy} onChange={event => {
-        setProvider(event.target.value as ApiTeacherProvider); setModel(""); setKey(""); setMediaOutputs([]); setError(""); submit.current = undefined;
+        const next = event.target.value as ApiTeacherProvider;
+        setProvider(next); setEndpointValue(modelProvider(next).defaultEndpoint ?? ""); setModel(""); setKey(""); setMediaOutputs([]); setError(""); submit.current = undefined;
       }}>{Object.entries(teacherProviderLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
-      <ApiTeacherModelPicker provider={provider} model={model} onChange={setModel} configured={configured} credentialEpoch={credentialEpoch} api={api} />
-      {required ? <label><span>API key</span><input type="password" autoComplete="off" disabled={busy} value={key} onChange={event => setKey(event.target.value)} placeholder={status?.keyHint ?? "Paste your key"} /></label>
-        : <div><strong>Local connection</strong><small>127.0.0.1:11434 · no API key. Choose an installed model; no model is pulled or started for you.</small></div>}
+      <ApiTeacherModelPicker provider={provider} endpoint={endpoint} model={model} onChange={setModel} configured={configured} credentialEpoch={credentialEpoch} api={api} />
+      {acceptsKey ? <label><span>API key{required ? "" : " · optional"}</span><input type="password" autoComplete="off" disabled={busy} value={key} onChange={event => setKey(event.target.value)} placeholder={status?.keyHint ?? "Paste your key"} /></label>
+        : <div><strong>Local connection</strong><small>Local server · no API key. Choose an installed model; no model is pulled or started for you.</small></div>}
     </div>
-    {required ? <div className="integration-actions">
-      <button type="button" className="button button--secondary" disabled={!api || busy || !key.trim()} onClick={() => void saveKey()}>Store key</button>
-      <button type="button" className="button button--danger" disabled={!api || busy || !configured} onClick={() => void removeKey()}>Remove key</button>
-      <small>{configured ? `Key configured · ${status?.persistence ?? "device storage"}` : "Add your provider key"}</small>
+    {configurable ? <label><span>API base URL</span><input aria-label="Teacher API base URL" type="url" spellCheck={false} autoComplete="off" disabled={busy} value={endpointValue} onChange={event => {
+      setEndpointValue(event.target.value); setKey(""); setModel(""); setError(""); submit.current = undefined;
+    }} placeholder={modelProvider(provider).defaultEndpoint ?? "https://your-server.example/v1"} /></label> : null}
+    {acceptsKey ? <div className="integration-actions">
+      <button type="button" className="button button--secondary" disabled={!api || busy || Boolean(connection.error) || !key.trim()} onClick={() => void saveKey()}>Store key</button>
+      <button type="button" className="button button--danger" disabled={!api || busy || !keySaved} onClick={() => void removeKey()}>Remove key</button>
+      <small>{keySaved ? `Key configured · ${status?.persistence ?? "device storage"}` : required ? "Add your provider key" : "API key is optional for this endpoint"}</small>
     </div> : null}
     <label><span>Learning questions · one per line</span><textarea rows={5} value={prompts} onChange={event => setPrompts(event.target.value)} placeholder={"Explain a concept with evidence…\nShow a correct tool trajectory for…"} /></label>
     {teacherMediaOutputChoices(provider).length ? <fieldset className="api-teacher-panel__media"><legend>Include generated media in these lessons</legend>
@@ -143,7 +166,7 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
       {active ? <><button type="button" className="button button--secondary" disabled={busy} onClick={() => void control("pause")}>Pause learning</button><button type="button" className="button button--danger" disabled={busy} onClick={() => void control("stop")}>Stop learning</button></> : null}
       {report?.resumable ? <button type="button" className="button button--secondary" disabled={busy} onClick={() => void control("resume")}>Resume learning</button> : null}
     </div>
-    {job ? <div role="status"><strong>{job.label}</strong><small>{Math.round(job.progress * 100)}%{report ? ` · ${report.learned.toLocaleString()} of ${report.requested.toLocaleString()} learned` : ""}</small>{job.error ? <small>{conciseUiMessage(job.error)}</small> : null}</div> : null}
+    {job ? <div role="status"><strong>{job.label}</strong><small>{measuredProgressPercent(job.progress, job.state === "complete")}%{report ? ` · ${report.learned.toLocaleString()} of ${report.requested.toLocaleString()} learned` : ""}</small>{job.error ? <small>{conciseUiMessage(job.error)}</small> : null}</div> : null}
     {report?.durableState === "review-required" ? <div className="api-teacher-panel__review">
       <p>A provider request or neural update may already have completed. It was not repeated automatically. Inspect the uncertain question before deciding.</p>
       <button type="button" className="button button--ghost" disabled={busy} onClick={() => void inspect()}>Inspect uncertain questions</button>
@@ -153,6 +176,6 @@ function TeacherOwner({ brainId, api, onNotice, initialProvider = "openai" }: Pr
         <button type="button" className="button button--secondary" disabled={busy || !job} onClick={() => void resolve(index, "retry")}>{receivedReview?.jobId === job?.id && receivedReview?.indexes.includes(index) ? "Recheck received response" : "Allow another attempt"}</button>
       </div>)}
     </div> : null}
-    {error ? <small role="alert">{error}</small> : null}
+    {connection.error || error ? <small role="alert">{connection.error ?? error}</small> : null}
   </div>;
 }

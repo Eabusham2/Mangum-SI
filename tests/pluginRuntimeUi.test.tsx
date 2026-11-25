@@ -39,7 +39,7 @@ function contribution(values: Partial<PluginRuntimeMountedContribution> = {}): P
 }
 
 describe("plugin feature runtime UI boundaries", () => {
-  it("allows activation only for the fresh exact brain/package/catalog/instance review", () => {
+  it("allows activation for the enabled current brain/package without an extra approval", () => {
     expect(pluginRuntimeActivationReview({ brainId: "brain-a", expectedContentSha256: HASH, entry, access, packageValue, moduleId: module.id }))
       .toMatchObject({ allowed: true, catalogRevision: 7, instanceRevision: 9 });
     expect(pluginRuntimeActivationReview({ brainId: "brain-b", expectedContentSha256: HASH, entry, access, packageValue, moduleId: module.id }))

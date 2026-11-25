@@ -126,13 +126,20 @@ accepted only from `chat-action` or the final typed `actions` result. Response
 prose, tags, slash commands, and hidden prompts are never parsed into actions.
 
 Reversible app navigation uses the same typed channel. For example,
-`{"kind":"tool","toolId":"studio.ui","action":"open-creativity","arguments":{}}`
-opens the local Imagination workspace only after its trusted execution reaches
+`{"kind":"tool","toolId":"studio.settings","action":"open-permissions","arguments":{}}`
+opens the local permissions view only after its trusted execution reaches
 `complete`. The renderer does not inspect chat prose for this route. Because
 the route changes only local UI state, it is always available at `auto` and
 does not inherit file, process, network, browser, or source permissions. Its
 proposed, running, and completed states remain visible as an action card and
 the completed invocation is written to the operational tool audit.
+
+The historical `studio.ui/open-creativity` action is retired: it is absent
+from current tool availability and teaching, and new execution fails even if
+an old saved grant exists. Historical receipts remain readable. Imagination
+is produced directly in Conversation by the native multimodal action; there is
+no separate Imagination workspace to open. Opening permissions does not change
+any grant.
 
 The worker commits every preview to a content-addressed brain-local cache and
 passes its absolute path only to the trusted main process. The main process

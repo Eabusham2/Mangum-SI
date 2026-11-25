@@ -21,14 +21,15 @@ def public_reply_text_binding(raw, canonical, *, interrupted=False):
         "removedPrefixUtf16": utf16(raw[:prefix]), "removedSuffixUtf16": utf16(raw[len(raw) - suffix:]) if suffix else 0}
 
 
-def generation_completion(token_ids, decode, stopped_by_steer=False, private_steered=False, native_stopped=False):
+def generation_completion(token_ids, decode, stopped_by_steer=False, private_steered=False, native_stopped=False,
+                          self_wait=False):
     steered = bool(stopped_by_steer or private_steered)
     text = "" if private_steered else decode(token_ids)
     interrupted = steered or native_stopped
-    result = {"text": text if interrupted else text.strip(), "steered": steered,
+    result = {"text": text if interrupted or self_wait else text.strip(), "steered": steered,
               "nativeStopped": bool(native_stopped and not steered),
               "zeroTokenYield": interrupted and not text}
-    if not interrupted and not any(
+    if not interrupted and (not self_wait or not text) and not any(
         character.isprintable() and not character.isspace() for character in text
     ):
         # This is an observation about the decoder's output, not evidence of
@@ -41,7 +42,7 @@ def generation_completion(token_ids, decode, stopped_by_steer=False, private_ste
             "no-printable-text" if text else
             "no-decoded-text" if len(token_ids) else "no-generated-tokens"
         )
-    binding = public_reply_text_binding(text, result["text"], interrupted=interrupted)
+    binding = public_reply_text_binding(text, result["text"], interrupted=interrupted or self_wait and not result.get("noReply"))
     if binding is not None: result["publicTextBinding"] = binding
     return result
 

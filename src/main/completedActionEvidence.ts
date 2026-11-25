@@ -1,13 +1,29 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { lstat, mkdir, open, opendir, readFile, readdir, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { DatabaseSync } from "node:sqlite";
 import type { ActionEvent, ToolExecutionResult, ToolInvocation } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
+import { checkedUltraToolTiming } from "../shared/ultraToolTiming";
+import { requireNoUnresolvedNativeToolIntent } from "./toolIntentJournal";
+import { checkedInheritedImaginationDelivery, sameNativeImaginationDelivery,
+  type InheritedImaginationDelivery } from "./ultraInheritedImagination";
+import { admitNativeImaginationPublicationRead, receivedNativeImagination } from "./nativeImaginationReceive";
+import { rewriteNativeJsonValues } from "./nativeJsonValues";
+
+export interface NativeImaginationAcknowledgementObligation {
+  format: "omni-main-native-imagination-publication";
+  version: 1;
+  delivery: InheritedImaginationDelivery;
+  state: "pending" | "retired";
+  attempts: number;
+  updatedAt: string;
+  error?: string;
+}
 
 export interface CompletedActionEvidenceReceipt {
   brainId: string; evidenceId: string; executionId: string; evidenceSha256: string;
@@ -21,18 +37,55 @@ export interface CompletedActionEvidenceJob {
   state: "pending" | "complete";
   createdAt: string; updatedAt: string; attempts: number;
   provenance: Record<string, unknown>;
-  route?: { eventId: string; utterance: string; toolId: string; action: string; arguments: Record<string, unknown> };
+  route?: { eventId: string; utterance: string; toolId: string; action: string; arguments: Record<string, unknown>;
+    /** Stamped only from the actual Main action context, never tool arguments. */
+    chatTurnId?: string };
   routeComplete: boolean;
   receipt?: CompletedActionEvidenceReceipt;
   error?: string;
   /** Learning-only continuation of a retained native cursor, never an effect/grant. */
   mergeContinuation?: { pendingId: string; originalEvidenceId: string; parentId: string };
+  /** Durable host-publication acknowledgement, independent of neural learning. */
+  nativeImagination?: NativeImaginationAcknowledgementObligation | null;
 }
 
 const digest = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 const hex = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9-]{36}$/i;
 const CHUNK = 64 * 1024;
+const safeId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export interface CleanedActionEvidenceTombstone {
+  format: "omni-cleaned-action-evidence"; version: 1;
+  brainId: string; evidenceId: string; evidenceSha256: string; operationId: string;
+  originBrainId: string; executionId: string; actionEventId: string;
+  chatTurnId?: string; neuralActionId?: string;
+  /** Hash of protocol identity plus the canonical operand hash, never raw operands. */
+  effectSha256: string;
+  /** Explicit remapped learning-only identity; immutable source attribution stays. */
+  capturedEvidenceId?: string;
+}
+export interface UnlearningEvidenceRecord {
+  id: string; sha256: string; text: string; logicalId: string; turnId?: string; actionEventId?: string;
+}
+export function validateCleanedActionEvidenceTombstone(value: unknown, brainId?: string): CleanedActionEvidenceTombstone {
+  const row = value as CleanedActionEvidenceTombstone;
+  const required = ["format", "version", "brainId", "evidenceId", "evidenceSha256", "operationId", "originBrainId", "executionId", "actionEventId", "effectSha256"];
+  if (!row || typeof row !== "object" || Array.isArray(row) || row.format !== "omni-cleaned-action-evidence" || row.version !== 1 ||
+      required.some(key => !Object.hasOwn(row, key)) || Object.keys(row).some(key => ![...required, "chatTurnId", "neuralActionId", "capturedEvidenceId"].includes(key)) ||
+      ![row.brainId, row.originBrainId, row.operationId, row.actionEventId].every(value => typeof value === "string" && safeId.exec(value)?.[0] === value) ||
+      brainId !== undefined && row.brainId !== brainId || !uuid.test(row.executionId) ||
+      ![row.evidenceId, row.evidenceSha256, row.effectSha256].every(value => typeof value === "string" && hex.exec(value)?.[0] === value) ||
+      (row.capturedEvidenceId ?? row.evidenceId) !== digest(`${row.originBrainId}\0${row.executionId}\0completed-action-result-v1`) ||
+      row.capturedEvidenceId !== undefined && (typeof row.capturedEvidenceId !== "string" || !hex.test(row.capturedEvidenceId)) ||
+      row.chatTurnId !== undefined && (typeof row.chatTurnId !== "string" || safeId.exec(row.chatTurnId)?.[0] !== row.chatTurnId) ||
+      row.neuralActionId !== undefined && (typeof row.neuralActionId !== "string" || !/^[a-f0-9]{32}$/.test(row.neuralActionId)))
+    throw new Error("Invalid cleaned completed-effect tombstone.");
+  return row;
+}
+function effectHash(toolId: string, action: string, args: Record<string, unknown>): string {
+  return digest(JSON.stringify([toolId, action, effectArguments(args, toolId)]));
+}
 
 function effectArguments(value: Record<string, unknown>, toolId: string): string {
   const normalized = { ...value };
@@ -159,7 +212,26 @@ export function validateActionEvidenceJob(value: unknown, brainId?: string): Com
     Object.keys(job.mergeContinuation).sort().join(",") !== "originalEvidenceId,parentId,pendingId")) {
     throw new Error("Invalid merged action-result learning continuation.");
   }
+  if (job.route?.chatTurnId !== undefined && (typeof job.route.chatTurnId !== "string" || safeId.exec(job.route.chatTurnId)?.[0] !== job.route.chatTurnId ||
+      job.provenance.chatTurnId !== undefined && job.provenance.chatTurnId !== job.route.chatTurnId))
+    throw new Error("Completed route evidence lost its actual Main chat-turn identity.");
   if (job.receipt) validateActionEvidenceReceipt(job.receipt, job);
+  if (job.nativeImagination) {
+    const pending = job.nativeImagination;
+    checkedInheritedImaginationDelivery(pending.delivery);
+    if (pending.format !== "omni-main-native-imagination-publication" || pending.version !== 1 ||
+        !["pending", "retired"].includes(pending.state) || !Number.isSafeInteger(pending.attempts) || pending.attempts < 0 ||
+        typeof pending.updatedAt !== "string" || !Number.isFinite(Date.parse(pending.updatedAt)) ||
+        (pending.error !== undefined && typeof pending.error !== "string") ||
+        Object.keys(pending).some(key => !["format", "version", "delivery", "state", "attempts", "updatedAt", "error"].includes(key)) ||
+        pending.delivery.authorizationExecutionId !== job.executionId ||
+        pending.delivery.brainId !== job.provenance.originBrainId || pending.delivery.turnId !== job.provenance.chatTurnId ||
+        pending.delivery.rootActionId !== job.provenance.neuralActionId || job.provenance.toolId !== "modality.imagine" ||
+        job.provenance.action !== "generate" || job.provenance.executionState !== "complete")
+      throw new Error("Native imagination publication obligation lost its original execution.");
+  }
+  if (job.provenance.ultraTiming !== undefined) checkedUltraToolTiming(job.provenance.ultraTiming,
+    { brainId: String(job.provenance.originBrainId), executionId: job.executionId });
   if (job.state === "complete" && (!job.receipt || !job.routeComplete)) throw new Error("Completed evidence job lacks exact neural/route receipts.");
   return job;
 }
@@ -199,20 +271,217 @@ export class CompletedActionEvidenceStore {
   private readonly staged = new Map<string, Promise<CompletedActionEvidenceJob>>();
   private recoveryIndexTail: Promise<unknown> = Promise.resolve();
   private recoveryIndexFresh = false;
+  private readonly jobWrites = new Map<string, Promise<unknown>>();
+  private readonly sourceWrites = new Map<string, Promise<unknown>>();
   constructor(readonly enginePath: string, readonly brainId: string,
     private readonly admit: (bytes: number, directory: string, writing?: boolean) => Promise<void>) {
     this.directory = join(enginePath, "action-result-learning");
   }
   evidencePath(id: string): string { if (!hex.test(id)) throw new Error("Invalid evidence ID."); return join(this.directory, "evidence", `${id}.jsonl`); }
   jobPath(id: string): string { if (!hex.test(id)) throw new Error("Invalid evidence ID."); return join(this.directory, "jobs", `${id}.json`); }
+  private tombstonePath(id: string): string { if (!hex.test(id)) throw new Error("Invalid evidence ID."); return join(this.directory, "tombstones", `${id}.json`); }
+  private async sourceWrite<T>(ids: readonly string[], operation: () => Promise<T>, index = 0): Promise<T> {
+    const id = ids[index];
+    if (id === undefined) return operation();
+    const prior = this.sourceWrites.get(id) ?? Promise.resolve();
+    const pending = prior.catch(() => undefined).then(() => this.sourceWrite(ids, operation, index + 1));
+    this.sourceWrites.set(id, pending);
+    try { return await pending; } finally { if (this.sourceWrites.get(id) === pending) this.sourceWrites.delete(id); }
+  }
+  private async ownedDirectory(kind: "evidence" | "jobs" | "tombstones"): Promise<string | undefined> {
+    const engine = await lstat(this.enginePath);
+    if (!engine.isDirectory() || engine.isSymbolicLink()) throw new Error("Evidence owner no longer has a real engine directory.");
+    for (const path of [this.directory, join(this.directory, kind)]) {
+      const info = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+      if (!info) return undefined;
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Evidence inventory directory is unsafe.");
+    }
+    return join(this.directory, kind);
+  }
+  private async ownedBytes(path: string): Promise<Buffer> {
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const before = await file.stat({ bigint: true }), named = await lstat(path, { bigint: true });
+      if (!before.isFile() || named.isSymbolicLink() || before.dev !== named.dev || before.ino !== named.ino || before.size > BigInt(Number.MAX_SAFE_INTEGER))
+        throw new Error("Evidence cleanup source is not an owned regular file.");
+      await this.admit(Number(before.size) * 12 + 131072, this.directory, false);
+      const bytes = await file.readFile(), after = await file.stat({ bigint: true }), final = await lstat(path, { bigint: true });
+      if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+          final.isSymbolicLink() || before.dev !== final.dev || before.ino !== final.ino || before.size !== final.size || before.mtimeNs !== final.mtimeNs || before.ctimeNs !== final.ctimeNs)
+        throw new Error("Evidence cleanup source changed during its exact read.");
+      return bytes;
+    } finally { await file.close(); }
+  }
+  private async tombstone(id: string): Promise<CleanedActionEvidenceTombstone | undefined> {
+    if (!await this.ownedDirectory("tombstones")) return undefined;
+    try {
+      const row = validateCleanedActionEvidenceTombstone(JSON.parse((await this.ownedBytes(this.tombstonePath(id))).toString("utf8")), this.brainId);
+      if (row.evidenceId !== id) throw new Error("Cleaned effect tombstone filename changed its exact identity.");
+      return row;
+    }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  }
+  private async requireUncleaned(id: string): Promise<void> {
+    if (await this.tombstone(id)) throw new Error("This completed effect's source was cleaned by user request; it cannot be restored, learned or repeated.");
+  }
+  private async evidenceSource(id: string): Promise<{ bytes: Buffer; sha256: string; body: Record<string, unknown>; text: string }> {
+    if (!await this.ownedDirectory("evidence")) throw new Error("Evidence cleanup source is unavailable.");
+    const bytes = await this.ownedBytes(this.evidencePath(id)), text = bytes.toString("utf8"), sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error("Evidence source is not exact UTF-8 text.");
+    rewriteNativeJsonValues(text, new Map());
+    const body = JSON.parse(text) as Record<string, unknown>;
+    const job = await this.read(id), merge = job?.provenance.mergeSource as Record<string, unknown> | undefined;
+    const capturedId = merge?.capturedEvidenceId ?? merge?.evidenceId ?? id;
+    if (!body || body.format !== "omni-completed-action-result-v1" || body.evidenceId !== capturedId || !uuid.test(String(body.executionId)) ||
+        typeof body.originBrainId !== "string" || safeId.exec(body.originBrainId)?.[0] !== body.originBrainId ||
+        capturedId !== digest(`${body.originBrainId}\0${body.executionId}\0completed-action-result-v1`) ||
+        capturedId !== id && (!job || !merge || merge.evidenceSha256 !== sha256) ||
+        !body.arguments || typeof body.arguments !== "object" || Array.isArray(body.arguments) ||
+        typeof body.toolId !== "string" || typeof body.action !== "string" || typeof body.actionEventId !== "string" ||
+        safeId.exec(body.actionEventId)?.[0] !== body.actionEventId || !["complete", "failed"].includes(String(body.executionState)) ||
+        body.executionState === "failed" && body.dispatchStarted !== true)
+      throw new Error("Evidence cleanup source lost its actual completed owner/binding.");
+    if (job && (job.evidenceSha256 !== sha256 || job.executionId !== body.executionId)) throw new Error("Evidence source differs from its exact queue seal.");
+    return { bytes, sha256, body, text };
+  }
+  /** Page actual full bodies; the caller privately aliases their identities for
+   * classification. The limit bounds one page, never the total history. */
+  async unlearningInventory(afterId?: string, limit = 32): Promise<{ records: UnlearningEvidenceRecord[]; nextAfterId?: string }> {
+    if (afterId !== undefined && !hex.test(afterId) || !Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid evidence cleanup cursor/page size.");
+    const directory = await this.ownedDirectory("evidence");
+    if (!directory) return { records: [] };
+    const ids: string[] = [];
+    for await (const entry of await opendir(directory)) {
+      if (entry.name.endsWith(".tmp")) continue;
+      if (!/^[a-f0-9]{64}\.jsonl$/.test(entry.name) || !entry.isFile() || entry.isSymbolicLink()) throw new Error("Evidence cleanup inventory is unsafe.");
+      const id = entry.name.slice(0, -6);
+      if (afterId !== undefined && id <= afterId) continue;
+      if (await this.tombstone(id)) throw new Error("Cleaned evidence still has raw bytes; finish its exact cleanup before another inventory.");
+      if (ids.length <= limit || id < ids[ids.length - 1]!) {
+        await this.admit((ids.length + 1) * 512, this.directory, false);
+        ids.push(id); ids.sort(); if (ids.length > limit + 1) ids.pop();
+      }
+    }
+    const records: UnlearningEvidenceRecord[] = [];
+    let retainedBytes = 0;
+    for (const id of ids.slice(0, limit)) {
+      const source = await this.evidenceSource(id);
+      retainedBytes += source.bytes.length;
+      await this.admit(retainedBytes * 12 + 131072, this.directory, false);
+      records.push({ id, logicalId: id, sha256: source.sha256, text: source.text,
+        ...(typeof source.body.chatTurnId === "string" ? { turnId: source.body.chatTurnId } : {}),
+        actionEventId: String(source.body.actionEventId) });
+    }
+    return { records, ...(ids.length > limit ? { nextAfterId: records.at(-1)!.id } : {}) };
+  }
+  /** Main already holds its owner writer and committed source fence. No paths,
+   * new execution grants or inferred records can enter this CAS deletion. */
+  async applyUnlearning(selections: readonly { id: string; sha256: string }[], operationId: string,
+    requireCurrent: () => Promise<void>): Promise<{ removedEvidence: number; removedJobs: number; tombstonedEffects: number; committed: true }> {
+    if (typeof operationId !== "string" || safeId.exec(operationId)?.[0] !== operationId || typeof requireCurrent !== "function" || !Array.isArray(selections))
+      throw new Error("Evidence cleanup requires its actual operation and current host authority.");
+    const selected = selections.map(value => {
+      if (!value || Object.keys(value).sort().join(",") !== "id,sha256" || !hex.test(value.id) || !hex.test(value.sha256)) throw new Error("Invalid exact evidence selection.");
+      return { id: value.id, sha256: value.sha256 };
+    });
+    if (new Set(selected.map(value => value.id)).size !== selected.length) throw new Error("Evidence cleanup cannot repeat a selected identity.");
+    return this.sourceWrite(selected.map(value => value.id).sort(), async () => {
+      await requireCurrent();
+      if (!selected.length) {
+        await this.ownedDirectory("evidence");
+        return { removedEvidence: 0, removedJobs: 0, tombstonedEffects: 0, committed: true };
+      }
+      const checked: Array<{ id: string; sha256: string; tombstone: CleanedActionEvidenceTombstone }> = [];
+      for (const selection of selected) {
+        await requireCurrent();
+        const prior = await this.tombstone(selection.id);
+        if (prior) {
+          if (prior.evidenceSha256 !== selection.sha256) throw new Error("Cleaned evidence selection changed its exact hash.");
+          checked.push({ ...selection, tombstone: prior }); continue;
+        }
+        const source = await this.evidenceSource(selection.id);
+        if (source.sha256 !== selection.sha256) throw new Error("Evidence cleanup CAS hash changed; no selected source was removed.");
+        const job = await this.read(selection.id);
+        if (job?.nativeImagination?.state === "pending") throw new Error("Retire the existing native publication before cleaning its evidence source.");
+        const row = source.body;
+        const tombstone = validateCleanedActionEvidenceTombstone({ format: "omni-cleaned-action-evidence", version: 1, brainId: this.brainId,
+          evidenceId: selection.id, evidenceSha256: selection.sha256, operationId, originBrainId: row.originBrainId, executionId: row.executionId,
+          actionEventId: row.actionEventId, ...(row.chatTurnId === undefined ? {} : { chatTurnId: row.chatTurnId }),
+          ...(row.neuralActionId === undefined ? {} : { neuralActionId: row.neuralActionId }),
+          ...(row.evidenceId === selection.id ? {} : { capturedEvidenceId: row.evidenceId }),
+          effectSha256: effectHash(String(row.toolId), String(row.action), row.arguments as Record<string, unknown>) }, this.brainId);
+        checked.push({ ...selection, tombstone });
+      }
+      await requireCurrent(); await this.prepare();
+      const directory = join(this.directory, "tombstones");
+      await mkdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+      await this.ownedDirectory("tombstones");
+      let removedEvidence = 0, removedJobs = 0;
+      for (const item of checked) await this.jobWrite(item.id, async () => {
+        await requireCurrent();
+        if (!await this.tombstone(item.id)) await this.writeTombstone(item.tombstone, requireCurrent);
+        this.recoveryIndexFresh = false;
+        const path = this.evidencePath(item.id);
+        const present = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+        if (present) {
+          if (!present.isFile() || present.isSymbolicLink() || await actionEvidenceFileHash(path) !== item.sha256)
+            throw new Error("Evidence cleanup source changed after its tombstone; no changed body was removed.");
+          await requireCurrent(); await unlink(path); removedEvidence++;
+        }
+        const jobPath = this.jobPath(item.id), job = await lstat(jobPath).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+        if (job) {
+          if (!job.isFile() || job.isSymbolicLink()) throw new Error("Evidence cleanup queue file is unsafe.");
+          const raw = validateActionEvidenceJob(JSON.parse((await this.ownedBytes(jobPath)).toString("utf8")), this.brainId);
+          if (raw.evidenceSha256 !== item.sha256 || raw.executionId !== item.tombstone.executionId) throw new Error("Evidence cleanup queue changed its exact source.");
+          await requireCurrent(); await unlink(jobPath); removedJobs++;
+        }
+      });
+      for (const kind of ["evidence", "jobs", "tombstones"] as const) {
+        const directory = await this.ownedDirectory(kind);
+        if (directory && process.platform !== "win32") { const file = await open(directory, "r"); try { await file.sync(); } finally { await file.close(); } }
+      }
+      return { removedEvidence, removedJobs, tombstonedEffects: checked.length, committed: true };
+    });
+  }
+  private async writeTombstone(value: CleanedActionEvidenceTombstone, requireCurrent: () => Promise<void>): Promise<void> {
+    const row = validateCleanedActionEvidenceTombstone(value, this.brainId), path = this.tombstonePath(row.evidenceId);
+    const temporary = `${path}.${randomUUID()}.tmp`, body = JSON.stringify(row) + "\n";
+    await this.admit(Buffer.byteLength(body) * 4 + 65536, this.directory, true);
+    await requireCurrent();
+    const file = await open(temporary, "wx", 0o600);
+    try { await file.writeFile(body, "utf8"); await file.sync(); await file.close(); await requireCurrent(); await rename(temporary, path); }
+    catch (error) { await file.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); throw error; }
+    if (process.platform !== "win32") { const parent = await open(dirname(path), "r"); try { await parent.sync(); } finally { await parent.close(); } }
+  }
+  async admitNativePublicationRead(bytes: number): Promise<void> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("Native publication transfer extent is invalid.");
+    await admitNativeImaginationPublicationRead(this.brainId, bytes);
+    await this.admit(bytes, this.directory, false);
+  }
   /** Exact operational replay prevention, not neural memory or text retrieval. */
   recoverNativeEffect(invocation: ToolInvocation, owner: { turnId: string; neuralActionId: string }): Promise<ToolExecutionResult | undefined> {
-    const operation = this.recoveryIndexTail.then(() => this.recoverNativeEffectOwned(invocation, owner));
+    const operation = this.recoveryIndexTail.then(async () => {
+      const result = await this.recoverNativeEffectOwned(invocation, owner);
+      if (!result) await requireNoUnresolvedNativeToolIntent(dirname(this.enginePath), invocation,
+        { brainId: this.brainId, chatTurnId: owner.turnId, nativeActionId: owner.neuralActionId },
+        bytes => this.admit(bytes, this.directory, false));
+      return result;
+    });
     this.recoveryIndexTail = operation.catch(() => undefined); return operation;
   }
   private async recoverNativeEffectOwned(invocation: ToolInvocation, owner: { turnId: string; neuralActionId: string }): Promise<ToolExecutionResult | undefined> {
     if (invocation.brainId !== this.brainId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(owner.turnId) || !/^[a-f0-9]{32}$/.test(owner.neuralActionId)) {
       throw new Error("Retained effect lookup requires a controller-owned native turn/action.");
+    }
+    const cleaned = await this.ownedDirectory("tombstones");
+    if (cleaned) for await (const entry of await opendir(cleaned)) {
+      if (entry.name.endsWith(".tmp")) continue;
+      if (!/^[a-f0-9]{64}\.json$/.test(entry.name) || !entry.isFile() || entry.isSymbolicLink()) throw new Error("Cleaned effect inventory is unsafe.");
+      const row = await this.tombstone(entry.name.slice(0, -5));
+      if (row?.chatTurnId !== owner.turnId || row.neuralActionId !== owner.neuralActionId) continue;
+      if (row.effectSha256 !== effectHash(invocation.toolId, invocation.action, invocation.arguments))
+        throw new Error("A cleaned performed action changed its operands; its external effect will not be repeated.");
+      throw new Error("This external effect was already performed and its source was cleaned by user request; it will not be repeated or reconstructed.");
     }
     const directory = join(this.directory, "evidence"), info = await lstat(directory, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined; throw error;
@@ -276,6 +545,8 @@ export class CompletedActionEvidenceStore {
           body.executionState === "failed" && body.dispatchStarted !== true) throw new Error("Retained effect body is not a terminal execution receipt.");
       return { id: String(body.executionId), toolId: invocation.toolId, action: invocation.action, state: body.executionState as "complete" | "failed",
         startedAt: body.startedAt, finishedAt: body.completedAt, ...(body.dispatchStarted === true ? { dispatchStarted: true } : {}),
+        ...(body.ultraTiming === undefined ? {} : { ultraTiming: checkedUltraToolTiming(body.ultraTiming,
+          { brainId: String(body.originBrainId), executionId: String(body.executionId) }) }),
         ...(body.outputPresent ? { output: body.output } : {}), ...(typeof body.executionError === "string" ? { error: body.executionError } : {}),
         recoveredEffectReceipt: { evidenceId: String(row.evidence_id), originalActionEventId: String(body.actionEventId), originalBrainId: String(body.originBrainId) } };
     } finally { database.close(); }
@@ -291,14 +562,39 @@ export class CompletedActionEvidenceStore {
   }
   async read(id: string): Promise<CompletedActionEvidenceJob | undefined> {
     try {
+      if (await this.tombstone(id)) return undefined;
       const path = this.jobPath(id), info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink()) throw new Error("Evidence job is not an owned regular file.");
       await this.admit(info.size * 8, this.directory, false);
       return validateActionEvidenceJob(JSON.parse(await readFile(path, "utf8")), this.brainId);
     } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   }
+  private async jobWrite<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const prior = this.jobWrites.get(id) ?? Promise.resolve();
+    const pending = prior.catch(() => undefined).then(operation);
+    this.jobWrites.set(id, pending);
+    try { return await pending; }
+    finally { if (this.jobWrites.get(id) === pending) this.jobWrites.delete(id); }
+  }
   async save(job: CompletedActionEvidenceJob): Promise<void> {
-    validateActionEvidenceJob(job, this.brainId); await this.prepare();
+    validateActionEvidenceJob(job, this.brainId); await this.requireUncleaned(job.evidenceId); await this.prepare();
+    await this.jobWrite(job.evidenceId, async () => {
+      await this.requireUncleaned(job.evidenceId);
+      const current = await this.read(job.evidenceId);
+      if (current?.nativeImagination === null && job.nativeImagination === undefined) job = { ...job, nativeImagination: null };
+      if (current?.nativeImagination) {
+        if (job.nativeImagination && !sameNativeImaginationDelivery(current.nativeImagination.delivery, job.nativeImagination.delivery))
+          throw new Error("Evidence save cannot replace its retained native publication.");
+        const incoming = job.nativeImagination;
+        job = { ...job, nativeImagination: current.nativeImagination.state === "retired" || !incoming
+          ? current.nativeImagination : { ...incoming, attempts: Math.max(incoming.attempts, current.nativeImagination.attempts) } };
+      }
+      await this.writeJob(job);
+    });
+  }
+  private async writeJob(job: CompletedActionEvidenceJob): Promise<void> {
+    validateActionEvidenceJob(job, this.brainId);
+    await this.requireUncleaned(job.evidenceId);
     const path = this.jobPath(job.evidenceId), temporary = `${path}.${randomUUID()}.tmp`;
     const file = await open(temporary, "wx", 0o600);
     try {
@@ -311,11 +607,11 @@ export class CompletedActionEvidenceStore {
           offset += result.bytesWritten;
         }
       }
-      await file.sync(); await file.close(); await rename(temporary, path);
+      await file.sync(); await file.close(); await this.requireUncleaned(job.evidenceId); await rename(temporary, path);
     } catch (error) { await file.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); throw error; }
     if (process.platform !== "win32") { const parent = await open(join(this.directory, "jobs"), "r"); try { await parent.sync(); } finally { await parent.close(); } }
   }
-  async pending(): Promise<CompletedActionEvidenceJob[]> {
+  private async recoverOrphans(): Promise<void> {
     await this.prepare();
     // A crash between immutable evidence rename and queue-manifest publish
     // does not lose an already captured actual outcome. Recover only its
@@ -323,6 +619,7 @@ export class CompletedActionEvidenceStore {
     for (const name of await readdir(join(this.directory, "evidence"))) {
       if (!/^[a-f0-9]{64}\.jsonl$/.test(name)) { if (name.endsWith(".tmp")) continue; throw new Error("Unknown evidence file."); }
       const evidenceId = name.slice(0, -6);
+      if (await this.tombstone(evidenceId)) continue;
       if (await this.read(evidenceId)) continue;
       const path = this.evidencePath(evidenceId), header = await evidenceHeader(path,
         bytes => this.admit(bytes, this.directory, false));
@@ -335,6 +632,9 @@ export class CompletedActionEvidenceStore {
         executionId: String(executionId), evidenceSha256: await actionEvidenceFileHash(path), state: "pending",
         createdAt: now, updatedAt: now, attempts: 0, provenance, ...(route ? { route } : {}), routeComplete: !route });
     }
+  }
+  async pending(): Promise<CompletedActionEvidenceJob[]> {
+    await this.recoverOrphans();
     const result: CompletedActionEvidenceJob[] = [];
     for (const name of await readdir(join(this.directory, "jobs"))) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) { if (name.endsWith(".tmp")) continue; throw new Error("Unknown evidence queue entry."); }
@@ -356,20 +656,143 @@ export class CompletedActionEvidenceStore {
     for (const name of files.keys()) if (name.startsWith("evidence/") && !manifested.has(name.slice(9, -6))) count += 1;
     return count;
   }
-  stage(event: ActionEvent, output: unknown, route?: CompletedActionEvidenceJob["route"], chatTurnId?: string): Promise<CompletedActionEvidenceJob> {
+  async stage(event: ActionEvent, output: unknown, route?: CompletedActionEvidenceJob["route"], chatTurnId?: string): Promise<CompletedActionEvidenceJob> {
     const execution = event.execution;
     if (event.brainId !== this.brainId || !actualTerminalToolOutcome(execution) ||
         !uuid.test(execution.id) || execution.output !== output) return Promise.reject(new Error("Only an actual completed execution can enter result learning."));
-    return this.stageReceipt(execution, event.action.arguments, event.id, event.neuralActionId, route, chatTurnId);
+    const endConsumer = receivedNativeImagination(output)?.enterConsumer(output as Record<string, unknown>);
+    try {
+      const job = await this.stageReceipt(execution, event.action.arguments, event.id, event.neuralActionId, route, chatTurnId);
+      return await this.retainNativePublication(job, execution);
+    } finally { endConsumer?.(); }
   }
-  stageTool(invocation: ToolInvocation, execution: ToolExecutionResult, chatTurnId?: string, actionEventId?: string): Promise<CompletedActionEvidenceJob> {
+  async stageTool(invocation: ToolInvocation, execution: ToolExecutionResult, chatTurnId?: string, actionEventId?: string): Promise<CompletedActionEvidenceJob> {
     if (invocation.brainId !== this.brainId || !actualTerminalToolOutcome(execution) || !uuid.test(execution.id)) {
       return Promise.reject(new Error("Only an actual completed execution can enter result learning."));
     }
     if (actionEventId !== undefined && (!actionEventId || actionEventId.includes("\0"))) return Promise.reject(new Error("Trusted completed action context is invalid."));
-    return this.stageReceipt(execution, invocation.arguments, actionEventId ?? execution.id,
-      typeof invocation.arguments.neuralActionId === "string" ? invocation.arguments.neuralActionId : undefined,
-      undefined, chatTurnId);
+    const endConsumer = receivedNativeImagination(execution.output)?.enterConsumer(execution.output as Record<string, unknown>);
+    try {
+      const job = await this.stageReceipt(execution, invocation.arguments, actionEventId ?? execution.id,
+        typeof invocation.arguments.neuralActionId === "string" ? invocation.arguments.neuralActionId : undefined,
+        undefined, chatTurnId);
+      return await this.retainNativePublication(job, execution);
+    } finally { endConsumer?.(); }
+  }
+
+  private async retainNativePublication(job: CompletedActionEvidenceJob, execution: ToolExecutionResult): Promise<CompletedActionEvidenceJob> {
+    const output = execution.output;
+    if (!output || typeof output !== "object" || Array.isArray(output) || !Object.hasOwn(output, "nativeDelivery")) return job;
+    const targetField = Object.getOwnPropertyDescriptor(output, "nativeDelivery");
+    const resultField = Object.getOwnPropertyDescriptor(output, "nativeResultJson");
+    if (!targetField || !("value" in targetField) || !resultField || !("value" in resultField))
+      throw new Error("Native publication requires original plain result data.");
+    const delivery = checkedInheritedImaginationDelivery(targetField.value);
+    if (delivery.brainId !== this.brainId || delivery.authorizationExecutionId !== execution.id || execution.state !== "complete" ||
+        typeof resultField.value !== "string" || digest(resultField.value) !== delivery.resultSha256 ||
+        job.provenance.originBrainId !== this.brainId || job.provenance.chatTurnId !== delivery.turnId ||
+        job.provenance.neuralActionId !== delivery.rootActionId || job.provenance.toolId !== "modality.imagine" || job.provenance.action !== "generate")
+      throw new Error("Native publication does not belong to the actual completed execution.");
+    // This is the EXISTING evidence job, not another receipt store. A copied
+    // obligation cannot issue a live owner; the drainer re-verifies its files.
+    return this.jobWrite(job.evidenceId, async () => {
+      const saved = await this.read(job.evidenceId);
+      if (!saved || saved.evidenceSha256 !== job.evidenceSha256 || saved.executionId !== execution.id)
+        throw new Error("Native publication has no durable completed evidence job.");
+      if (saved.nativeImagination) {
+        if (!sameNativeImaginationDelivery(saved.nativeImagination.delivery, delivery))
+          throw new Error("Native publication changed its original retained target.");
+        return saved;
+      }
+      saved.nativeImagination = { format: "omni-main-native-imagination-publication", version: 1,
+        delivery, state: "pending", attempts: 0, updatedAt: new Date().toISOString() };
+      await this.writeJob(saved);
+      return saved;
+    });
+  }
+
+  /** Read exact body only after this store's physical transfer admission. */
+  async nativePublicationSource(evidenceId: string): Promise<{ job: CompletedActionEvidenceJob; body: Record<string, unknown> }> {
+    const job = await this.read(evidenceId);
+    if (!job?.nativeImagination || job.brainId !== this.brainId || job.provenance.originBrainId !== this.brainId)
+      throw new Error("Native publication is absent, copied or belongs to a historical owner.");
+    return { job, body: await this.nativePublicationBody(job) };
+  }
+  private async nativePublicationBody(job: CompletedActionEvidenceJob): Promise<Record<string, unknown>> {
+    const evidenceId = job.evidenceId;
+    await this.requireUncleaned(evidenceId);
+    const path = this.evidencePath(evidenceId), file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const before = await file.stat({ bigint: true }), named = await lstat(path, { bigint: true });
+      if (!before.isFile() || named.isSymbolicLink() || before.dev !== named.dev || before.ino !== named.ino ||
+          before.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Native publication evidence is not an owned regular file.");
+      await this.admitNativePublicationRead(Number(before.size) * 12 + 1048576);
+      const raw = await file.readFile(), after = await file.stat({ bigint: true }), final = await lstat(path, { bigint: true });
+      if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs ||
+          before.ctimeNs !== after.ctimeNs || final.isSymbolicLink() || before.dev !== final.dev || before.ino !== final.ino ||
+          before.size !== final.size || before.mtimeNs !== final.mtimeNs || before.ctimeNs !== final.ctimeNs ||
+          createHash("sha256").update(raw).digest("hex") !== job.evidenceSha256)
+        throw new Error("Native publication evidence changed its exact immutable body.");
+      const body = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      await this.requireUncleaned(evidenceId);
+      return body;
+    } finally { await file.close(); }
+  }
+
+  async pendingNativePublications(withRead: <T>(job: CompletedActionEvidenceJob, operation: () => Promise<T>) => Promise<T>): Promise<CompletedActionEvidenceJob[]> {
+    const present = await lstat(this.directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined; throw error;
+    });
+    if (!present) return [];
+    if (!present.isDirectory() || present.isSymbolicLink()) throw new Error("Native publication queue directory is unsafe.");
+    await this.recoverOrphans();
+    const result: CompletedActionEvidenceJob[] = [];
+    for await (const entry of await opendir(join(this.directory, "jobs"))) {
+      if (!/^[a-f0-9]{64}\.json$/.test(entry.name) || !entry.isFile() || entry.isSymbolicLink()) continue;
+      let job = await this.read(entry.name.slice(0, -5));
+      if (job && job.nativeImagination === undefined && job.provenance.originBrainId === this.brainId &&
+          job.provenance.toolId === "modality.imagine" && job.provenance.action === "generate" && job.provenance.executionState === "complete") {
+        // A crash can happen after the immutable evidence rename, before the
+        // ACK field is added. Recover its DATA from those exact sealed bytes;
+        // this does not manufacture a live native owner or repeat generation.
+        const body = await withRead(job, () => this.nativePublicationBody(job!));
+        const output = body.output;
+        if (body.outputPresent === true && output && typeof output === "object" && !Array.isArray(output) && Object.hasOwn(output, "nativeDelivery")) {
+          job = await this.retainNativePublication(job, { id: job.executionId, toolId: "modality.imagine", action: "generate",
+            state: "complete", dispatchStarted: true, startedAt: String(body.startedAt), finishedAt: String(body.completedAt), output });
+        } else {
+          await this.jobWrite(job.evidenceId, async () => {
+            const current = await this.read(job!.evidenceId);
+            if (current && current.nativeImagination === undefined) {
+              current.nativeImagination = null; // Immutable body checked; not a native delivery.
+              await this.writeJob(current);
+            }
+          });
+          job = await this.read(job.evidenceId);
+        }
+      }
+      // Imported history is data only; it never arms an old delivery target.
+      if (job?.nativeImagination?.state === "pending" && job.provenance.originBrainId === this.brainId &&
+          job.nativeImagination.delivery.brainId === this.brainId) result.push(job);
+    }
+    return result;
+  }
+
+  async noteNativePublicationAttempt(evidenceId: string, delivery: InheritedImaginationDelivery,
+    retired: boolean, error?: string): Promise<void> {
+    await this.jobWrite(evidenceId, async () => {
+      // Read AFTER taking the same job writer queue as neural learning. An ACK
+      // may not replace a newer learning receipt with a stale pending copy.
+      const job = await this.read(evidenceId);
+      if (!job?.nativeImagination || job.provenance.originBrainId !== this.brainId ||
+          !sameNativeImaginationDelivery(job.nativeImagination.delivery, delivery))
+        throw new Error("Native acknowledgement cannot replace its durable publication target.");
+      if (job.nativeImagination.state === "retired") return;
+      job.nativeImagination = { ...job.nativeImagination, state: retired ? "retired" : "pending",
+        attempts: job.nativeImagination.attempts + 1, updatedAt: new Date().toISOString(), ...(error ? { error } : {}) };
+      if (retired) delete job.nativeImagination.error;
+      await this.writeJob(job);
+    });
   }
   private stageReceipt(execution: ToolExecutionResult, args: Record<string, unknown>, actionEventId: string,
     neuralActionId?: string, route?: CompletedActionEvidenceJob["route"], chatTurnId?: string): Promise<CompletedActionEvidenceJob> {
@@ -380,8 +803,8 @@ export class CompletedActionEvidenceStore {
     const current = this.staged.get(evidenceId);
     if (current) return current.then(job => route && !job.route
       ? this.stageReceipt(execution, args, actionEventId, neuralActionId, route, chatTurnId) : job);
-    const operation = (async () => {
-      await this.prepare();
+    const operation = this.sourceWrite([evidenceId], async () => {
+      await this.requireUncleaned(evidenceId); await this.prepare();
       const prior = await this.read(evidenceId);
       if (prior) {
         if (await actionEvidenceFileHash(this.evidencePath(evidenceId)) !== prior.evidenceSha256) throw new Error("Retained execution evidence changed.");
@@ -392,6 +815,8 @@ export class CompletedActionEvidenceStore {
         actionEventId, ...(neuralActionId ? { neuralActionId } : {}),
         ...(chatTurnId ? { chatTurnId } : {}), toolId: execution.toolId, action: execution.action,
         completedAt: execution.finishedAt!, executionState: execution.state,
+        ...(execution.ultraTiming === undefined ? {} : { ultraTiming: checkedUltraToolTiming(execution.ultraTiming,
+          { brainId: this.brainId, executionId: execution.id }) }),
         ...(execution.dispatchStarted ? { dispatchStarted: true } : {}), ...(execution.error ? { executionError: execution.error } : {}) };
       const record = { ...provenance, evidenceId, executionId: execution.id, startedAt: execution.startedAt,
         ...(route ? { learningRoute: route } : {}), arguments: args, outputPresent: output !== undefined,
@@ -423,7 +848,7 @@ export class CompletedActionEvidenceStore {
         evidenceId, executionId: execution.id, evidenceSha256: sha.digest("hex"), state: "pending", createdAt: now,
         updatedAt: now, attempts: 0, provenance, ...(route ? { route } : {}), routeComplete: !route };
       await this.save(job); return job;
-    })().finally(() => { this.staged.delete(evidenceId); });
+    }).finally(() => { this.staged.delete(evidenceId); });
     this.staged.set(evidenceId, operation); return operation;
   }
 }
@@ -434,12 +859,13 @@ export async function savedActionEvidenceFiles(engineDirectory: string, verifyCo
   const info = await lstat(root).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
   if (!info) return files;
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Action evidence root is unsafe.");
-  for (const kind of ["jobs", "evidence"]) {
-    const directory = join(root, kind), detail = await lstat(directory);
+  for (const kind of ["jobs", "evidence", "tombstones"]) {
+    const directory = join(root, kind), detail = await lstat(directory).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+    if (!detail) continue;
     if (!detail.isDirectory() || detail.isSymbolicLink()) throw new Error("Action evidence directory is unsafe.");
     for (const name of await readdir(directory)) {
       if (name.endsWith(".tmp")) continue;
-      if (!(kind === "jobs" ? /^[a-f0-9]{64}\.json$/ : /^[a-f0-9]{64}\.jsonl$/).test(name)) throw new Error("Action evidence entry is unsafe.");
+      if (!(kind === "evidence" ? /^[a-f0-9]{64}\.jsonl$/ : /^[a-f0-9]{64}\.json$/).test(name)) throw new Error("Action evidence entry is unsafe.");
       const path = join(directory, name), file = await lstat(path);
       if (!file.isFile() || file.isSymbolicLink()) throw new Error("Action evidence entry is not a regular file.");
       files.set(`${kind}/${name}`, path);
@@ -451,9 +877,17 @@ export async function savedActionEvidenceFiles(engineDirectory: string, verifyCo
 
 export async function validateSavedActionEvidenceFiles(files: ReadonlyMap<string, string>, verifyContentHashes = true): Promise<void> {
   for (const [name, path] of files) {
-    if (!/^(?:jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl)$/.test(name)) throw new Error("Unsafe saved evidence path.");
+    if (!/^(?:jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl|tombstones\/[a-f0-9]{64}\.json)$/.test(name)) throw new Error("Unsafe saved evidence path.");
     const detail = await lstat(path);
     if (!detail.isFile() || detail.isSymbolicLink()) throw new Error("Saved evidence contains a filesystem link or nonfile.");
+  }
+  for (const [name, path] of files) if (name.startsWith("tombstones/")) {
+    const info = await lstat(path);
+    if (getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed - 64 * 1024 * 1024 < info.size * 12 || freemem() - 64 * 1024 * 1024 < info.size * 12)
+      throw new Error("Cleaned effect metadata awaits physical transfer RAM.");
+    const row = validateCleanedActionEvidenceTombstone(JSON.parse(await readFile(path, "utf8")));
+    if (name !== `tombstones/${row.evidenceId}.json` || files.has(`jobs/${row.evidenceId}.json`) || files.has(`evidence/${row.evidenceId}.jsonl`))
+      throw new Error("Cleaned evidence cannot retain or restore its raw body/learning queue.");
   }
   for (const [name, path] of files) if (name.startsWith("jobs/")) {
     const job = await readSavedEvidenceJob(path);
@@ -466,11 +900,27 @@ export async function validateSavedActionEvidenceFiles(files: ReadonlyMap<string
 /** Rekey only current queue ownership/receipt; immutable executed data stays. */
 export async function rekeyActionEvidenceJobs(engineDirectory: string, brainId: string): Promise<void> {
   const files = await savedActionEvidenceFiles(engineDirectory);
+  const replace = async (path: string, value: unknown): Promise<void> => {
+    const temporary = `${path}.${randomUUID()}.tmp`, handle = await open(temporary, "wx", 0o600);
+    try {
+      for (const part of actionEvidenceJsonChunks(value)) {
+        const bytes = Buffer.from(part, "utf8"); let offset = 0;
+        while (offset < bytes.length) { const result = await handle.write(bytes, offset, bytes.length - offset); if (result.bytesWritten < 1) throw new Error("Rekeyed evidence writer made no progress."); offset += result.bytesWritten; }
+      }
+      await handle.writeFile("\n", "utf8"); await handle.sync(); await handle.close(); await rename(temporary, path);
+    } catch (error) { await handle.close().catch(() => undefined); await unlink(temporary).catch(() => undefined); throw error; }
+    if (process.platform !== "win32") { const directory = await open(dirname(path), "r"); try { await directory.sync(); } finally { await directory.close(); } }
+  };
   for (const [name, path] of files) if (name.startsWith("jobs/")) {
     const job = await readSavedEvidenceJob(path);
     job.brainId = brainId;
     if (job.receipt) job.receipt = { ...job.receipt, brainId };
-    const store = new CompletedActionEvidenceStore(engineDirectory, brainId, async () => undefined);
-    await store.save(job);
+    validateActionEvidenceJob(job, brainId);
+    await replace(path, job);
+  } else if (name.startsWith("tombstones/")) {
+    const row = validateCleanedActionEvidenceTombstone(JSON.parse(await readFile(path, "utf8")));
+    const replacement = validateCleanedActionEvidenceTombstone({ ...row, brainId });
+    // Replace the owned manifest inode; a fork may initially share a hard link.
+    await replace(path, replacement);
   }
 }

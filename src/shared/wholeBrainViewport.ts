@@ -9,9 +9,19 @@ export interface WholeBrainViewport {
   sparseDetail?: WholeBrainInspectionPage;
   members?: WholeBrainInspectionPage;
 }
+function sameSnapshotValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) return Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length && left.every((value, index) => sameSnapshotValue(value, right[index]));
+  const a = left as Record<string, unknown>, b = right as Record<string, unknown>;
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length && names.every(name => Object.hasOwn(b, name) && sameSnapshotValue(a[name], b[name]));
+}
 export function sameWholeBrainSnapshot(left: WholeBrainInspectionPage, right: WholeBrainInspectionPage): boolean {
-  return left.brainId === right.brainId && (Object.keys(left.snapshot) as Array<keyof typeof left.snapshot>)
-    .every(key => left.snapshot[key] === right.snapshot[key]);
+  // IPC separately clones each page. Equal nested MSS/store bindings are
+  // the same snapshot even though their JavaScript object identities differ.
+  return left.brainId === right.brainId && sameSnapshotValue(left.snapshot, right.snapshot);
 }
 export function retainWholeBrainWindow(current: WholeBrainViewport, page: WholeBrainInspectionPage): WholeBrainViewport {
   if (page.entity === "cortex") return { ...current, [page.cortex?.entity === "modules" ? "parameters" : "parameterDetail"]: page };

@@ -22,8 +22,11 @@ describe("fresh total-RAM-first baseline with working-set headroom", () => {
     expect(large.allowed).toBe(true);
     expect(small.nativeArchitecture!.shape.dModel).toBeGreaterThan(64);
     expect(large.nativeArchitecture!.shape.dModel).toBeGreaterThan(small.nativeArchitecture!.shape.dModel);
-    expect(large.nativeArchitecture!.shape.layers).toBeGreaterThan(small.nativeArchitecture!.shape.layers);
-    expect(large.nativeArchitecture!.inventory).toEqual(nativeCoreInventory(large.nativeArchitecture!.shape, "block-sparse-v1"));
+    const selected = large.nativeArchitecture!;
+    const smallSelected = small.nativeArchitecture!;
+    if (selected.formatVersion !== 2 || smallSelected.formatVersion !== 2) throw new Error("Unspecified architecture choice must preserve the existing native profile.");
+    expect(selected.shape.layers).toBeGreaterThan(smallSelected.shape.layers);
+    expect(selected.inventory).toEqual(nativeCoreInventory(selected.shape, "block-sparse-v1"));
     expect(large.nativeArchitecture!.sizing).toMatchObject({ isAutomaticDefault: true,
       transientAvailableRamUsedForShape: false, ramPercentageIsCeilingNotUsageTarget: true,
       workingSetIsOsRssGuarantee: false, selectionMode: "ram-first-headroom-default" });
@@ -88,11 +91,13 @@ describe("fresh total-RAM-first baseline with working-set headroom", () => {
   it("keeps manual context maximum physical and permits declared spill without changing saved shapes", async () => {
     const auto = await planner(32 * GIB).plan({ mode: "auto" }, { hardwareTier: "personal" });
     expect(auto.context.maximumTokens).toBeGreaterThan(32768);
+    const selected = auto.nativeArchitecture!;
+    if (selected.formatVersion === 7) throw new Error("Fresh sizing cannot invent connected Basic parents.");
     const manual = await planner(32 * GIB).plan({ mode: "manual", requestedContextTokens: String(auto.context.selectedTokens * 4),
       storagePoolMode: "manual", storagePoolBytes: String(1024 * GIB) }, {
       hardwareTier: "personal", modelBytes: auto.resources.modelBytes,
-      modelHiddenSize: auto.nativeArchitecture!.shape.dModel, modelLayers: auto.nativeArchitecture!.shape.layers,
-      fixedWorkingMemoryItems: auto.selectedItems, modelWorkspaceSlots: auto.nativeArchitecture!.shape.workspaceLatents,
+      modelHiddenSize: selected.shape.dModel, modelLayers: selected.shape.layers,
+      fixedWorkingMemoryItems: auto.selectedItems, modelWorkspaceSlots: selected.shape.workspaceLatents,
       enforceContextFloor: false });
     expect(manual.nativeArchitecture).toBeUndefined();
     expect(manual.context.maximumTokens).toBeGreaterThan(32768);

@@ -12,6 +12,8 @@ import weakref
 
 from .operation_auto_registry import FORWARD_KINDS, FORWARD_STAGES, PRIVATE_OPERATION
 from .whole_path_execution import digest, select_whole_path_candidate
+from .native_speed_calibration import calibration_rounds, reservation_samples
+from .native_speed_profiles import prepare_speed_profile, record_speed_profile, speed_profile_selector
 from .whole_path_scheduler import select_complete_operation, qualification_allowed, owned_operation_choice
 
 FORWARD_NUMERIC_GATE = "exact-full-forward-output-workspace-action-activity-equality"
@@ -84,9 +86,11 @@ class FullForwardOperationPolicy:
             prepare_candidates = getattr(ops, "mixed_candidates", None)
             candidates = prepare_candidates(operation, review, current=current) if callable(prepare_candidates) else review["candidates"]
             mixed_pool = bool(getattr(candidates, "has_mixed", False))
-            with ops.calibration_reservation(self._samples, len(candidates)), ops.pure_scope(flags):
-                for sample in range(-1, self._samples):
-                    for index, candidate in enumerate(candidates):
+            profile = prepare_speed_profile(ops, operation, review, candidates)
+            with ops.calibration_reservation(reservation_samples(self._samples), len(candidates)), ops.pure_scope(flags):
+                for sample, ordered in calibration_rounds(candidates, review["currentCandidate"], self._samples,
+                        preferred_plan_sha=None if profile is None else profile.preferred_plan_sha):
+                    for index, candidate, calibration in ordered:
                         current()
                         with self._lock:
                             self._progress = {"candidate": index + 1, "candidates": len(candidates),
@@ -118,6 +122,7 @@ class FullForwardOperationPolicy:
                                 if trial is not None and trial is not reference: trial.close()
                                 raise
                         receipt["exactFullForwardOutputWorkspaceActionActivityEquality"] = exact
+                        receipt["calibration"] = calibration
                         receipt["actualOutputContractSha256"] = None if trial is None else trial.contract
                         receipt["receiptSha256"] = digest({key: value for key, value in receipt.items() if key != "receiptSha256"})
                         self.ops.append_receipt(job, {"phase": "warmup" if sample < 0 else "measured",
@@ -132,11 +137,10 @@ class FullForwardOperationPolicy:
                         if failure is not None: raise failure
                 current()
                 with self._lock: self._progress["stage"] = "selecting"
-                decision = select_complete_operation(self, self.ops.receipts(job), selector=select_whole_path_candidate, identity=identity,
+                decision = select_complete_operation(self, self.ops.receipts(job), selector=speed_profile_selector(profile, select_whole_path_candidate),
+                    issued=(issued, count), identity=identity,
                     current_candidate=self.primitive(review["currentCandidate"]), minimum_samples=self._samples,
                     verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id)
-                if self.ops.receipt_head(job) != (issued, count):
-                    raise RuntimeError("full-forward qualification receipt custody changed")
                 current()
                 candidate = review["currentCandidate"]
                 if decision["decision"] == "propose-at-quiescence":
@@ -152,6 +156,7 @@ class FullForwardOperationPolicy:
                 # There is deliberately no branch that reuses it on a new call.
                 plan = self._store_plan(operation["stratumKey"], operation, candidate,
                     reference, (issued, count), descriptor=ops.output_descriptor(reference))
+                record_speed_profile(profile, decision, candidate)
                 self.ops.append_receipt(job, {"phase": "selection", "operationId": self._operation,
                     "comparison": decision, "exactFullForwardEqualityRequired": True, "crossInputReuse": False})
             current()
@@ -198,3 +203,8 @@ class FullForwardOperationPolicy:
                 with self._lock: self._phase, self._reason = "failed-fallback", "private-forward-release-failed-no-real-replay"
                 raise cleanup_error
         return fallback()
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

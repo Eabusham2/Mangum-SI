@@ -28,27 +28,40 @@ class EncodedMediaFile:
     def __init__(self, directory, policy, expected_bytes, *, cancelled=lambda: False):
         self.policy, self.cancelled, self.path, self.lease, self.handle = policy, cancelled, None, None, None
         self.byte_count, self.sha256, self.closed, self.complete = 0, None, False, False
+        self._closing, self._backing_retired = False, False
         self._digest = hashlib.sha256()
+        self.promised, self._inherited_storage = expected_bytes, None
+        from .media_artifact_operation import inherited_media_storage
+        inherited = inherited_media_storage(self, expected_bytes, "encoded")
+        if inherited is not None: _track(self)
         try:
             self.check()
             placed = policy.allocate_spill_file(expected_bytes, "native encoded media activity", ".activity", cancelled=self.check)
             if placed is not None:
-                self.lease, self.path = placed, Path(placed.path); descriptor = placed.open(os.O_RDWR)
+                self.lease, self.path = placed, Path(placed.path)
+                if inherited is not None: inherited.bind_reservation(self.lease, self.path)
+                else: descriptor = placed.open(os.O_RDWR)
             else:
                 directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
                 self.path = directory / (uuid.uuid4().hex + ".activity")
-                self.lease = policy.reserve_spill(expected_bytes, "native encoded media activity")
-                self.lease.bind_path(self.path)
-                descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            self.handle = os.fdopen(descriptor, "r+b", buffering=0)
+                self.lease = (inherited.admit_spill("backing", expected_bytes, "native encoded media activity") if inherited is not None else
+                    policy.reserve_spill(expected_bytes, "native encoded media activity"))
+                if inherited is not None: inherited.bind_reservation(self.lease, self.path)
+                else:
+                    self.lease.bind_path(self.path)
+                    descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            self.handle = inherited.open_backing() if inherited is not None else os.fdopen(descriptor, "r+b", buffering=0)
             value = os.fstat(self.handle.fileno()); self.identity = (value.st_dev, value.st_ino)
             self.promised = expected_bytes
             self.lease.commit(path=self.path, promised_bytes=expected_bytes, retain_open_backing=True)
-            _track(self)
+            if inherited is None: _track(self)
         except BaseException: self.close(); raise
     def check(self):
         if self.closed: raise RuntimeError("owned media payload is closed")
         if self.cancelled(): raise InterruptedError("media encoding stopped at an I/O boundary")
+        if self._inherited_storage is not None:
+            from .media_artifact_operation import require_inherited_media_storage_write
+            require_inherited_media_storage_write(self)
     def verify(self):
         self.check(); value, opened = self.path.lstat(), os.fstat(self.handle.fileno())
         if (not stat.S_ISREG(value.st_mode) or (value.st_dev, value.st_ino) != self.identity
@@ -59,6 +72,7 @@ class EncodedMediaFile:
         if self.complete: raise RuntimeError("encoded media payload is already sealed")
         if not isinstance(payload, bytes): raise TypeError("media encoders write bounded byte chunks")
         self.policy.require_disk(len(payload) + 4096, "native media encoder write")
+        if self._inherited_storage is not None: self._inherited_storage.require_write(self)
         if self.byte_count + len(payload) > self.promised: raise RuntimeError("media encoder exceeded its declared storage bound")
         if self.handle.write(payload) != len(payload): raise RuntimeError("media encoder write was incomplete")
         self._digest.update(payload); self.byte_count += len(payload)
@@ -113,15 +127,25 @@ class EncodedMediaFile:
             return destination
         finally: temporary.unlink(missing_ok=True)
     def close(self):
-        if self.closed: return
-        self.closed = True
-        if self.handle is not None: self.handle.close(); self.handle = None
-        if self.path is not None:
-            try:
-                value = self.path.lstat()
-                if stat.S_ISREG(value.st_mode) and (value.st_dev, value.st_ino) == getattr(self, "identity", None): self.path.unlink()
-            except FileNotFoundError: pass
-        if self.lease is not None: self.lease.backing_closed(); self.lease = None
+        from .media_artifact_operation import close_inherited_media_storage
+        if close_inherited_media_storage(self): return
+        # Inherited terminal cleanup has already returned these owners; it
+        # does not need to set the ordinary backing-phase flag.
+        if self._closing or (self.closed and self.handle is None and self.lease is None): return
+        self.closed = self._closing = True
+        try:
+            if self.handle is not None: self.handle.close(); self.handle = None
+            if not self._backing_retired:
+                if self.path is not None:
+                    try:
+                        value = self.path.lstat()
+                        if stat.S_ISREG(value.st_mode) and (value.st_dev, value.st_ino) == getattr(self, "identity", None): self.path.unlink()
+                    except FileNotFoundError: pass
+                self._backing_retired = True
+            # Refusing/losing this acknowledgement cannot reopen the writer
+            # or forget the original promise; retry this lease only.
+            if self.lease is not None: self.lease.backing_closed(); self.lease = None
+        finally: self._closing = False
 
 
 class TensorMediaView:
@@ -356,6 +380,9 @@ def existing_media_sha256(path):
 
 def write_media_payload(path, payload):
     from .media_artifact_operation import media_payload_write
-    with media_payload_write(path, len(payload)):
+    with media_payload_write(path, len(payload)) as owned:
+        if owned is not None:
+            from .ultra_inherited_imagination_job import write_inherited_media_payload, is_inherited_media_payload_writer
+            if is_inherited_media_payload_writer(owned): return write_inherited_media_payload(owned, payload)
         if isinstance(payload, EncodedMediaFile): return payload.copy_to(path)
         Path(path).write_bytes(payload); return Path(path)

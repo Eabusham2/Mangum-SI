@@ -41,6 +41,11 @@ export interface MapGeoJson {
   features: Array<{ type: "Feature"; geometry: Record<string, unknown> | null; properties: Record<string, unknown> | null; [key: string]: unknown }>;
   [key: string]: unknown;
 }
+/** Explicit WGS84 coordinates; map lookups never acquire device location. */
+export interface MapCoordinates {
+  latitude: number;
+  longitude: number;
+}
 export interface MapSearchResult {
   format: "omni-map-search";
   version: 1;
@@ -48,6 +53,13 @@ export interface MapSearchResult {
   connectionId: string;
   connectionRevision: number;
   query: string;
+  /** Omitted by historical forward-search receipts. */
+  operation?: "search" | "reverse";
+  /** Supplied reverse-lookup coordinates, not a claimed device/GPS fix. */
+  coordinates?: MapCoordinates;
+  /** Forward-search ranking bias, not a strict geographic filter. */
+  locationBias?: MapCoordinates;
+  radiusKm?: number;
   geoJson: MapGeoJson;
   bounds: [number, number, number, number] | null;
   attribution: string;
@@ -68,7 +80,7 @@ export interface MapDisplayResult {
   bounds: [number, number, number, number] | null;
   attribution: string;
   attributionUrl?: string;
-  search?: Pick<MapSearchResult, "connectionId" | "connectionRevision" | "query" | "provenance">;
+  search?: Pick<MapSearchResult, "connectionId" | "connectionRevision" | "query" | "provenance" | "operation" | "coordinates" | "locationBias" | "radiusKm">;
   /** No street tiles or geography are invented or downloaded. */
   basemapDownloaded: false;
   untrustedTaskData: true;

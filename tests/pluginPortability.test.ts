@@ -110,9 +110,11 @@ function brainAuthority() {
 async function enablePackage(
   plugins: PluginService,
   packageValue: OmniPluginPackage,
-  brainId: string
+  brainId: string,
+  modelOwned = false
 ) {
-  const installed = await plugins.installPackage(packageValue, "portable fixture");
+  const installed = modelOwned ? await plugins.installModelTool(brainId, packageValue, "portable fixture")
+    : await plugins.installPackage(packageValue, "portable fixture");
   const entry = (await plugins.list()).find((candidate) => candidate.pluginId === packageValue.manifest.id)!;
   await plugins.setEnabled(packageValue.manifest.id, true, entry.activeContentSha256, entry.revision);
   const toolId = pluginToolId(packageValue.manifest.id, packageValue.manifest.tools[0]!.id);
@@ -148,6 +150,15 @@ describe("declarative plugin portability", () => {
     await plugins.initialize();
     return { root, catalog, authority, plugins };
   }
+
+  it("trusted copy keeps model-authored activation ownership without importing a new publisher", async () => {
+    const source = await service("model-fork"), fixture = packageFixture("model-fork-fixture");
+    const { installed } = await enablePackage(source.plugins, fixture, "brain-source", true);
+    await source.plugins.cloneTrustedPortable("brain-source", "brain-child");
+    expect(await source.catalog.ownsModelTool("brain-child", fixture.manifest.id, installed.contentSha256)).toBe(true);
+    expect(await source.plugins.instance("brain-child", fixture.manifest.id)).toMatchObject({ enabled: true, contentSha256: installed.contentSha256 });
+    expect(await source.catalog.ownsModelTool("unrelated-brain", fixture.manifest.id, installed.contentSha256)).toBe(false);
+  });
 
   it("preserves exact packages, reviewed selections, semantic receipts, and dormant external authority", async () => {
     const source = await service("source");

@@ -6,9 +6,7 @@ provider call or device capture was run for this slice. The user's deferred
 new-brain/merged-resume proof remains deferred. Existing prefill and one-shot
 cached-decoder interfaces remain separate and working; they were not replaced.
 
-Current research-versus-required-source dispositions are recorded in
-[final-execution-dispositions.md](final-execution-dispositions.md). In
-particular, [retained-context-storage.md](retained-context-storage.md) records
+[Retained-context storage](retained-context-storage.md) records
 the actual required retained-page ownership/admission/Manual-rebalance consumer
 and its evidence boundary; diagnostic device projections alone never close it.
 
@@ -541,6 +539,11 @@ unreviewed wave kinds, absent job identities, stale owners/policies and cross-ra
 worlds remain ordinary. The saved JSON records exact owner/session/operation,
 review, selected device/policy/topology/budget and source-manifest hashes; reading
 it after restart cannot restore authority. No new basic mode/checkbox was added.
+
+The installation-wide **Acceleration** switch also gates that optional
+preflight. Off does not query the armed learner's hardware review or write
+its optimization provenance receipt. The ordinary learner, source receipts,
+checkpoint publication and RCC admission still run as usual.
 
 The first unfrozen learner schedule remains ordinary. A later requested local
 wave is eligible only at its actual locked serial boundary. Its real token

@@ -10,6 +10,7 @@ import math
 import os
 import sqlite3
 import tempfile
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -43,8 +44,53 @@ def active_diagnostic_scopes():
     return tuple(id(journal) for journal in _OBSERVERS.get())
 
 
+def retain_finalization_journal(journal, cursor):
+    """Transfer one actual chat baseline out of its returning call lifetime.
+
+    A completed generation can await output admission after ``chat`` returns.
+    Its baseline must not be closed by that call's finally, nor remain an
+    ambient observer of unrelated work while the exact finisher is paused.
+    """
+    from .chat_finalization import require_chat_finalization_journal_owner
+    require_chat_finalization_journal_owner(cursor, journal)
+    if type(journal) is not ParameterDeltaJournal or journal.closed:
+        raise ValueError("finalization needs its actual open parameter baseline")
+    previous = getattr(journal, "_finalization_owner", None)
+    if previous is not None and previous() is not cursor:
+        raise ValueError("parameter baseline already belongs to another finalizer")
+    call = _CALL.get()
+    if call is not None: call[:] = [value for value in call if value is not journal]
+    _OBSERVERS.set(tuple(value for value in _OBSERVERS.get() if value is not journal))
+    journal._finalization_owner = weakref.ref(cursor)
+
+
 @contextmanager
-def native_parameter_read_only():
+def finalization_journal_scope(journal, cursor):
+    from .chat_finalization import require_chat_finalization_journal_owner
+    require_chat_finalization_journal_owner(cursor, journal)
+    if (type(journal) is not ParameterDeltaJournal or journal.closed
+            or getattr(journal, "_finalization_owner", lambda: None)() is not cursor):
+        raise ValueError("finalization lost its retained parameter baseline")
+    # Native26 journals compare their independently retained packed owners.
+    # Native16 journals observe exactly this finisher's actual writes again.
+    token = None if hasattr(journal, "_ultra") else _OBSERVERS.set((*_OBSERVERS.get(), journal))
+    try: yield
+    finally:
+        if token is not None: _OBSERVERS.reset(token)
+
+
+def close_finalization_journal(journal, cursor):
+    from .chat_finalization import require_chat_finalization_journal_owner
+    require_chat_finalization_journal_owner(cursor, journal)
+    if (type(journal) is not ParameterDeltaJournal
+            or getattr(journal, "_finalization_owner", lambda: None)() is not cursor):
+        raise ValueError("parameter retirement has another finalization owner")
+    journal.close()
+    journal._finalization_owner = None
+
+
+@contextmanager
+def native_parameter_read_only(*, owner_predicate=None):
     """Reject native learned writes before an outer diagnostic sees them.
 
     Private inference shares the actual packed owners, not copied weights.
@@ -53,12 +99,17 @@ def native_parameter_read_only():
     Ordinary activity buffers are separately owned by the private caller.
     """
     class ReadOnly:
-        def before_write(self, *_args, **_kwargs):
-            raise RuntimeError("private native inference cannot mutate learned parameters")
-        def register_sparse_zero_owner(self, *_args, **_kwargs):
-            raise RuntimeError("private native inference cannot grow learned parameters")
-        def retire_sparse_zero_owner(self, *_args, **_kwargs):
-            raise RuntimeError("private native inference cannot retire learned parameters")
+        def before_write(self, module, *_args, **_kwargs):
+            if owner_predicate is None or owner_predicate(module):
+                raise RuntimeError("private native inference cannot mutate learned parameters")
+        def register_sparse_zero_owner(self, parent, *_args, **_kwargs):
+            if owner_predicate is None or owner_predicate(parent):
+                raise RuntimeError("private native inference cannot grow learned parameters")
+        def retire_sparse_zero_owner(self, parent, *_args, **_kwargs):
+            if owner_predicate is None or owner_predicate(parent):
+                raise RuntimeError("private native inference cannot retire learned parameters")
+    if owner_predicate is not None and not callable(owner_predicate):
+        raise ValueError("native read-only owner scope must be an actual predicate")
     token = _OBSERVERS.set((ReadOnly(), *_OBSERVERS.get()))
     try:
         yield
@@ -130,6 +181,15 @@ class ParameterDeltaJournal:
 
     def __init__(self, roots, *, directory, reserve_ram, reserve_disk, include_state=False, resource_policy=None):
         self.roots = tuple(roots)
+        if any(any(key in root.__dict__ for key in ("_ultra_native_owner_registry",
+                "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry")) for _prefix, root in self.roots):
+            from .ultra_parameter_diagnostics import UltraParameterDeltaJournal
+            self._ultra = UltraParameterDeltaJournal(self.roots, directory=directory, reserve_ram=reserve_ram,
+                reserve_disk=reserve_disk, include_state=include_state, resource_policy=resource_policy)
+            self.closed = False
+            call = _CALL.get()
+            if call is not None: call.append(self)
+            return
         self.directory = Path(directory)
         self.reserve_ram, self.reserve_disk = reserve_ram, reserve_disk
         self.database = None
@@ -140,6 +200,15 @@ class ParameterDeltaJournal:
         self._disk_quota = None
         self._sidecar_quotas = []
         self.original = self.inventory()
+        if any(item.get("basic_encoding") for item in self.original.values()):
+            from .basic_parameter_diagnostics import attach_basic_journal
+            self.by_module = {(id(item["module"]), item["name"]): item for item in self.original.values()}
+            self._parallel_topology, self._sparse_containers = [], {}
+            attach_basic_journal(self)
+            _OBSERVERS.set((*_OBSERVERS.get(), self))
+            call = _CALL.get()
+            if call is not None: call.append(self)
+            return
         self._parallel_topology = [module.capture_packed_topology_boundary()
             for _prefix, root in self.roots for module in root.modules()
             if hasattr(module, "parallel_connections") and callable(getattr(module, "capture_packed_topology_boundary", None))]
@@ -160,6 +229,10 @@ class ParameterDeltaJournal:
             call.append(self)
 
     def inventory(self):
+        if hasattr(self, "_ultra"): return self._ultra.inventory()
+        from .basic_parameter_diagnostics import basic_inventory
+        basic = basic_inventory(self.roots)
+        if basic is not None: return basic
         result, seen = {}, set()
         for prefix, root in self.roots:
             for name, parameter in (() if self.include_state else root.named_parameters()):
@@ -243,6 +316,8 @@ class ParameterDeltaJournal:
         return value
 
     def mark_version(self, item):
+        from .basic_parameter_diagnostics import mark_basic_version
+        if mark_basic_version(item): return
         value = self.current(item)
         item["observed"] = (id(value), int(value._version))
 
@@ -267,6 +342,9 @@ class ParameterDeltaJournal:
     def before_write(self, module, target, replacement, start):
         if self.closed:
             raise RuntimeError("core diagnostic journal is closed")
+        if hasattr(self, "_basic"):
+            if self.lookup(module, target) is None: return None
+            raise RuntimeError("Basic diagnostic bytes require their actual prepared group/restoration writer")
         item = self.lookup(module, target)
         if item is None:
             return None # modalities, row resistance, and new owners are not this metric
@@ -360,6 +438,8 @@ class ParameterDeltaJournal:
         return total
 
     def delta_norm(self):
+        if hasattr(self, "_ultra"): return self._ultra.delta_norm()
+        if hasattr(self, "_basic"): return self._basic.delta_norm()
         if self.closed:
             raise RuntimeError("core diagnostic journal already closed")
         current = self.inventory()
@@ -423,6 +503,9 @@ class ParameterDeltaJournal:
 
     def restore(self):
         """Restore only actual first-original byte changes, resolving live names."""
+        if hasattr(self, "_ultra"): return self._ultra.restore()
+        if hasattr(self, "_basic"):
+            raise RuntimeError("Basic's genuine enclosing beforeimage, not a diagnostic, owns rollback")
         if not self.include_state: raise RuntimeError("diagnostic-only journal is not a rollback owner")
         for owner, keys in self._parallel_topology:
             owner.restore_topology_boundary(keys)
@@ -461,19 +544,42 @@ class ParameterDeltaJournal:
         The caller must hold the neural mutation boundary. Export never closes
         the live journal; commit the surrounding paused-turn record first.
         """
+        if hasattr(self, "_ultra"): return self._ultra.export_resume_state(destination, binding_id=binding_id)
         from .parameter_journal_state import export_journal_state
         return export_journal_state(self, destination, binding_id=binding_id)
 
     @classmethod
     def from_resume_state(cls, roots, source, *, binding_id, expected_manifest_sha256,
-                          directory, reserve_ram, reserve_disk, resource_policy=None):
+                          directory, reserve_ram, reserve_disk, resource_policy=None, _ultra_inherited_binding=None):
         """Bind a sealed baseline to the loaded checkpoint's named owners."""
+        roots = tuple(roots)
+        if any(any(key in root.__dict__ for key in ("_ultra_native_owner_registry",
+                "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry")) for _prefix, root in roots):
+            from .ultra_parameter_diagnostics import UltraParameterDeltaJournal
+            result = object.__new__(cls)
+            result.roots, result.closed = tuple(roots), False
+            result._ultra = UltraParameterDeltaJournal.from_resume_state(result.roots, source,
+                binding_id=binding_id, expected_manifest_sha256=expected_manifest_sha256, directory=directory,
+                reserve_ram=reserve_ram, reserve_disk=reserve_disk, resource_policy=resource_policy,
+                _inherited_binding=_ultra_inherited_binding)
+            call = _CALL.get()
+            if call is not None: call.append(result)
+            return result
+        if _ultra_inherited_binding is not None:
+            raise ValueError("ordinary native diagnostics cannot adopt an Ultra inherited source capability")
         from .parameter_journal_state import import_journal_state
         return import_journal_state(cls, roots, source, binding_id=binding_id,
             expected_manifest_sha256=expected_manifest_sha256, directory=directory,
             reserve_ram=reserve_ram, reserve_disk=reserve_disk, resource_policy=resource_policy)
 
     def close(self):
+        if hasattr(self, "_basic"):
+            return self._basic.close()
+        if hasattr(self, "_ultra"):
+            self._ultra.close()
+            self.closed = True
+            self.roots = ()
+            return
         if self.closed:
             return
         self.closed = True
@@ -497,3 +603,8 @@ class ParameterDeltaJournal:
         self.reserve_ram = self.reserve_disk = self.resource_policy = None
         self._disk_quota = None
         self._sidecar_quotas.clear()
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

@@ -218,10 +218,13 @@ describe("trusted task attachment continuation scopes", () => {
     const facade = new TaskContinuationAttachments(repository, new TaskAttachmentService(repository), async () => 3);
     await expect(facade.readForTask("scope-copy", "successor", file.id)).rejects.toThrow(/exact authenticated saved execution/);
     const proof = { brainId: "scope-copy", turnId: "successor", inputSha256: sha("successor"), attentionEpoch: 3, checkpointId: "a".repeat(64) };
+    const localOnly = { activeLocalScopeOnly: true } as const;
+    await expect(facade.validateCurrentInput("scope-copy", "successor", proof.inputSha256, undefined, localOnly)).rejects.toThrow(/exact authenticated saved execution/);
     await expect(facade.activateRetained({ ...proof, inputSha256: sha("different") })).rejects.toThrow(/does not prove/);
     expect(copied.snapshot("successor")?.state).toBe("dormant");
     await facade.activateRetained(proof);
     expect(copied.snapshot("successor")?.activation).toEqual(proof);
+    await expect(facade.validateCurrentInput("scope-copy", "successor", proof.inputSha256, undefined, localOnly)).rejects.toThrow(/original active same-owner file scope/);
     await expect(facade.readForTask("scope-copy", "successor", file.id)).resolves.toMatchObject({ content: "exact portable bytes", attachment: { turnId: "original", brainId: "scope-copy" } });
     expect(await readFile(join(destination, "attachments", "blobs", `${file.contentSha256}.data`))).toEqual(originalBlob);
     expect(copied.snapshot("successor")?.record).toEqual(sourceScope.record);

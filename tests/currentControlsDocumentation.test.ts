@@ -2,22 +2,23 @@ import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
 import { declaredDocumentationCurriculumPack } from "../src/main/documentationCurriculumPack";
 
-it("declares current attachment, teacher and replay controls as v24 ordinary manuals without simulated outcomes", () => {
+it("declares current controls as ordinary user manuals with exact content hashes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ version: 24, id: "omni-v2-user-documentation-24", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
-  const guide = pack.records.find(row => row.id === "user-guide")!, integrations = pack.records.find(row => row.id === "integrations")!;
-  expect(guide.content).toContain("attachments, not an automatic training job");
-  expect(guide.content).toContain("no\n   blocking conversational tool quiz");
-  expect(guide.content).toContain("Choose from provider models");
-  expect(guide.content).toContain("Local GGUF teacher");
-  expect(guide.content).toContain("Record → Saved recordings");
-  expect(guide.content).toContain("one sealed, immutable container");
-  expect(guide.content).toContain("An explicit relative `entryPath`");
-  expect(guide.content).toContain("Training & Evolution");
-  expect(guide.content).not.toContain("Parser for the next file or folder");
-  expect(guide.content).toContain("timer pauses while hovered or focused");
-  expect(integrations.content).toContain("localTeacher");
-  expect(integrations.content).toContain("Pack version 24");
+  expect(pack).toMatchObject({ version: 46, id: "omni-v2-user-documentation-35", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
+  const guide = pack.records.find(row => row.id === "user-guide")!.content;
+  const integrations = pack.records.find(row => row.id === "integrations")!.content;
+  for (const phrase of ["## Start here", "## Conversation", "## Training & Evolution",
+    "## Backups and exports", "## Troubleshooting", "Selecting an attachment alone does not start a training job",
+    "Saved recordings", "skill-learning.md", "mobile-companions.md", "agent-forks.md", "remote-hosting.md", "/nap", "Nap practice",
+    "existing native connections without adding Nap memory layers", "During Nap only", "no learned group is wiped or recycled"]) {
+    expect(guide.includes(phrase), phrase).toBe(true);
+  }
+  for (const phrase of ["Choose from provider models", "Local GGUF teacher", "localTeacher",
+    "one sealed container", "entryPath", "Bundled program help", "brain.weights", "baseParameterChecksum",
+    "unlearn-status", "not_recalled_in_check", "second boundary", "Clean chat too?", "{cleaned by user request}",
+    "existing-native-core", "addedMemoryLayerCount:0", "accumulated-native-gradients", "ordinaryLearningChanged:false", "recyclingPerformed:false"]) expect(integrations.includes(phrase), phrase).toBe(true);
+  expect(guide).not.toContain("Parser for the next file or folder");
+  expect(guide).not.toMatch(/^#+.*(?:Verification boundary|Recorded evidence|October \d|Current reconciliation)/m);
   for (const row of pack.records) {
     expect(row.contentSha256).toBe(createHash("sha256").update(row.content).digest("hex"));
     expect(row.bytes).toBe(Buffer.byteLength(row.content));
@@ -25,13 +26,14 @@ it("declares current attachment, teacher and replay controls as v24 ordinary man
   }
 });
 
-it("includes current operation, map and MCP controls in ordinary manuals, not audit or private-chat records", () => {
+it("keeps advanced operation and MCP reference available outside the main walkthrough", () => {
   const pack = declaredDocumentationCurriculumPack();
   const guide = pack.records.find(row => row.id === "user-guide")!.content;
   const integrations = pack.records.find(row => row.id === "integrations")!.content;
-  for (const phrase of ["Advanced · automatic operation placement", "Enable Auto for future operations", "Stop Auto",
-    "Optional basemaps", "Filesystem disclosures and diagnostics", "format2"]) expect(guide).toContain(phrase);
-  for (const phrase of ["window.omni.nativeOperationAuto", "stageCoverageByWorkKind", "maps.basemaps.list/save/remove",
-    "mcp.roots.status/select/review/clear", "mcp.diagnostics.page"]) expect(integrations).toContain(phrase);
+  for (const phrase of ["native-operation-auto.md", "manual-regional-execution.md", "INTEGRATIONS.md"])
+    expect(guide.includes(phrase), phrase).toBe(true);
+  for (const phrase of ["window.omni.nativeOperationAuto", "stageCoverageByWorkKind", "Stop Auto",
+    "Optional basemaps", "mcp.roots.status/select/review/clear", "mcp.diagnostics.page"])
+    expect(integrations.includes(phrase), phrase).toBe(true);
   expect(pack.records.some(row => /REQUEST_VERBATIM|AMENDMENTS|CONTINUATION|test-results|pasted-text/.test(row.path))).toBe(false);
 });

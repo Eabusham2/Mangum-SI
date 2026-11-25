@@ -39,7 +39,8 @@ def normalize_architecture_change(value: Optional[Mapping[str, Any]]) -> Optiona
     if mutation not in _OPERATIONS:
         raise ValueError("unsupported typed architecture mutation")
     fields = _OPERATIONS[mutation]
-    if set(value) - {"mutation", *fields}:
+    geometry = mutation in {"resize-width", "repartition-heads"}
+    if set(value) - {"mutation", *fields, *({"regionPath"} if geometry else set())}:
         raise ValueError("unsupported architecture mutation fields")
     result: dict[str, Any] = {"mutation": mutation}
     for field in fields:
@@ -51,6 +52,12 @@ def normalize_architecture_change(value: Optional[Mapping[str, Any]]) -> Optiona
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1 or amount > (1 << 53) - 1:
             raise ValueError("architecture %s must be a positive safe integer" % field)
         result[field] = amount
+    if "regionPath" in value:
+        path = value["regionPath"]
+        if (type(path) is not list or not 1 <= len(path) <= 128
+                or any(type(part) is not str or not part or "\0" in part or len(part.encode("utf-8")) > 4096 for part in path)):
+            raise ValueError("qualified geometry needs a bounded exact nonempty regionPath")
+        result["regionPath"] = list(path)
     result["compatibilityBoundary"] = ("Isolated geometry candidate only: copied logical trits/controls are exact; "
         "new coordinates are explicitly initialized; normalization, head partitioning or RoPE may change the function. "
         "Training and evaluation must pass before any live activation. No improvement is asserted."
@@ -79,6 +86,8 @@ def geometry_candidate_config(parent, mutation):
     change = normalize_architecture_change({key: value for key, value in mutation.items() if key != "compatibilityBoundary"})
     if change is None or change["mutation"] not in {"resize-width", "repartition-heads"}:
         raise ValueError("geometry config requires an explicit width/head candidate operation")
+    if "regionPath" in change:
+        raise ValueError("qualified Ultra region geometry requires its actual native parent registry, not a standalone config")
     for key in ("d_model", "d_ff", "n_heads", "idea_dim"):
         if type(parent.get(key)) is not int or not 1 <= parent[key] <= (1 << 53) - 1:
             raise ValueError("parent geometry needs positive safe integer " + key)
@@ -148,6 +157,15 @@ def geometry_axis_segments(name, old_shape, new_shape, old_geometry, new_geometr
         if old_shape[1] != 2 * old_d or new_shape[1] != 2 * new_d:
             raise ValueError("argument recurrent state/token axes are invalid")
         cols = groups(old_d, new_d, 2)
+    elif name.startswith("decoder.standard_regional."):
+        if name.startswith(("decoder.standard_regional.dynamics.", "decoder.standard_regional.branches.")):
+            if list(old_shape) != [2 * old_d, old_d] or list(new_shape) != [2 * new_d, new_d]:
+                raise ValueError("Standard response/branch coordinates differ from their two declared fields")
+            rows = groups(old_d, new_d, 2)
+        elif name == "decoder.standard_regional.sensory.heads.concept_feedback":
+            if list(old_shape) != [old_d, 2 * old_d] or list(new_shape) != [new_d, 2 * new_d]:
+                raise ValueError("Standard sensory concept/feedback input coordinates are invalid")
+            cols = groups(old_d, new_d, 2)
     elif name.startswith("liquid.cell.") and old_shape[1] == 2 * old_geometry["idea_dim"]:
         if new_shape[1] != 2 * new_geometry["idea_dim"]:
             raise ValueError("liquid input/state axes are invalid")
@@ -642,7 +660,11 @@ def reseal_native_descriptor(config: Any, mutation: Mapping[str, Any]) -> Option
         shape["dModel"] = int(config.d_model)
         shape["feedForward"] = int(config.d_ff)
         shape["nHeads"] = int(config.n_heads)
-    result["inventory"] = native_core_inventory(shape, result.get("sizing", {}).get("routerStorageLayout"), inventory_version=result["formatVersion"])
+    if result["formatVersion"] == 5:
+        from .standard_native_architecture import standard_shape_inventory
+        standard_shape_inventory(result)
+    else:
+        result["inventory"] = native_core_inventory(shape, result.get("sizing", {}).get("routerStorageLayout"), inventory_version=result["formatVersion"])
     old_lineage = previous.get("evolutionLineage", {})
     history = list(old_lineage.get("mutations", ()))
     normalized = normalize_architecture_change({key: value for key, value in mutation.items() if key != "compatibilityBoundary"})
@@ -669,6 +691,14 @@ def validate_compatible_architecture_lineage(descriptor: Mapping[str, Any], orig
     checked against the reconstructed root. No origin receipt is rewritten.
     """
     current = validate_native_architecture(descriptor)
+    if current["formatVersion"] == 5:
+        # Its closed pure-DATA parser already reconstructs every regional/
+        # sensory inventory and original parent hash. Bind that same root to
+        # the actual immutable origin when the central loader supplies it.
+        expected = current.get("evolutionLineage", {}).get("rootArchitectureSha256", current["sha256"])
+        if origin_descriptor is not None and validate_native_architecture(origin_descriptor)["sha256"] != expected:
+            raise ValueError("Standard architecture lineage does not bind immutable origin")
+        return
     lineage = current.get("evolutionLineage")
     if lineage is None:
         if origin_descriptor is not None and validate_native_architecture(origin_descriptor)["sha256"] != current["sha256"]:
@@ -741,7 +771,7 @@ def assert_architecture_quiescent(brain: Any) -> None:
             raise RuntimeError("architecture mutation cannot cross an active distributed record window")
     checkpoints = getattr(brain, "ingestion_checkpoints", {})
     for checkpoint in checkpoints.values() if isinstance(checkpoints, Mapping) else ():
-        if isinstance(checkpoint, Mapping) and any(checkpoint.get(key) for key in ("activeRecordWindowSha256", "activeRecordWindowCursor", "windowOffset")):
+        if isinstance(checkpoint, Mapping) and any(checkpoint.get(key) for key in ("activeRecordWindowSha256", "activeMediaWindowSha256", "activeRecordWindowCursor", "windowOffset")):
             raise RuntimeError("architecture mutation cannot cross an active source-record window cursor")
     if checkpoints:
         # A paused between-record cursor is still bound to the exact packed

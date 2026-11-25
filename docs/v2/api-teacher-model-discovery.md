@@ -1,56 +1,38 @@
-# API teacher model discovery
+# Choose a teacher model
 
-Omni AGI Studio can read the model catalogue exposed to a user-supplied API
-credential for OpenAI, Anthropic, or Gemini. Discovery is a settings aid for an
-external teacher. It does not replace OmniCortex, select a model, start a
-teacher job, call generation, prove endpoint compatibility, or change learned
-state.
+Omni AGI Studio can list models from configured OpenAI, Anthropic, Gemini, OpenRouter, and local Ollama connections.
 
-## Provider contracts
+## Use the model picker
 
-- OpenAI uses one fixed `GET https://api.openai.com/v1/models` request and the
-  returned model IDs/basic metadata described by the
-  [official List models reference](https://developers.openai.com/api/reference/resources/models/methods/list).
-- Anthropic uses `GET https://api.anthropic.com/v1/models` with
-  `anthropic-version: 2023-06-01`, page size 1000, and the documented
-  `after_id` / `last_id` / `has_more` cursor sequence from the
-  [official List Models reference](https://platform.claude.com/docs/en/api/models/list).
-- Gemini uses `GET https://generativelanguage.googleapis.com/v1beta/models`,
-  page size 1000, and the opaque `pageToken` / `nextPageToken` sequence from
-  the [official Models API reference](https://ai.google.dev/api/models).
-  Authentication uses the `x-goog-api-key` header described by the
-  [official Gemini API reference](https://ai.google.dev/api).
+1. Select the provider in the API teacher settings.
+2. Save its API key, or configure the local Ollama endpoint.
+3. Choose **Choose from provider models**.
+4. Select an ID from the returned list, or enter an exact ID manually.
 
-Provider-returned order is preserved. Gemini exposes its resource name and the
-documented `baseModelId`; the latter is the suggested manual model value. A
-listed model can still be unavailable for the teacher endpoint, account,
-region, billing state, input, or requested operation. Every result therefore
-states `generationCompatibilityVerified: false`.
+Listing models does not start a learning job. Start the teacher request after reviewing the selected model and material. A provider may charge for teacher requests.
 
-## Credential and request boundary
+A listed model may still be unavailable for your account or chosen operation. For a persistent list that you can edit or use offline, open [Saved model catalog](model-catalog.md).
 
-Credentials remain in the existing installation-private `SecureSecretStore`.
-Discovery makes no network request when the selected provider is unconfigured.
-Requests use fixed HTTPS origins, `redirect: error`, bounded two-MiB pages and
-an explicit eight-MiB cumulative resource refusal. Exceeding that budget fails
-the discovery; it never truncates a catalogue and reports it complete.
+## Connection reference
 
-The renderer supplies a bounded request ID and provider. Repeating the same
-active ID for that provider shares one in-flight request. Cancellation is bound
-to the same pair. Pagination rejects repeated cursors. Credential replacement
-or removal aborts matching work; main rereads and verifies the credential
-revision and digest immediately before returning a result, so stale responses
-are discarded. Results never contain a credential or authorization header,
-and provider/fetch errors redact the known secret.
+The current discovery implementation uses these endpoints:
 
-The manual model field remains authoritative. Discovery returns candidates for
-review but never overwrites that field or silently launches generation.
+| Provider | Listing endpoint |
+| --- | --- |
+| OpenAI | `https://api.openai.com/v1/models` |
+| Anthropic | `https://api.anthropic.com/v1/models` |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta/models` |
+| OpenRouter | `https://openrouter.ai/api/v1/models/user` |
+| Ollama | `/api/tags` on the configured loopback server |
 
-## Evidence boundary
+Hosted providers use the installation's saved credential. Ollama lists models available to the local server. Provider-returned order is preserved; Gemini's `baseModelId` supplies the selectable ID.
 
-Six focused cases use fake HTTP responses and an in-memory fake secret reader.
-They cover no-network unconfigured behavior, the fixed OpenAI request,
-Anthropic and Gemini pagination, metadata projection, request-ID cancellation,
-redirect refusal, provider-error redaction, and credential-change retirement.
-No real key was read or written and no provider, model, generation, training,
-account, billing, region, or compatibility check ran.
+## Results and cancellation
+
+Results contain model IDs and provider metadata. `generationCompatibilityVerified: false` means discovery has not tested a model's ability to handle a teacher request.
+
+Stop cancels the matching discovery request. Switching providers or changing credentials retires its pending result. Listing failures leave the manual model field available.
+
+Responses are bounded to 2 MiB per page and 8 MiB in total. Exceeding that budget reports a discovery error rather than a partial list marked complete. Credentials and authorization headers are excluded from results.
+
+[Learning guide](../TRAINING.md) · [Connections and tools](INTEGRATIONS.md)

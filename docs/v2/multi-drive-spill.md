@@ -4,9 +4,12 @@
 
 The native packed-core, mutable router/control and working-attention pagers now
 place real backing files in selected drive pools. This includes saved-activation restoration
-images. Placement chooses the highest measured write rate that has capacity,
+images. Placement chooses the highest measured read/write service rate that has capacity,
 then tries the next selected pool. Unknown rates do not masquerade as measured
 speeds. Only generated session directories and generated filenames are used.
+Legacy write-only samples remain a fallback proxy. Calibration updates only
+existing, identity-verified local grants; it does not grant unselected paths.
+The bounded file-read sample can include the OS page cache, not raw disk speed.
 
 The existing single-drive path is retained when no additional directories are
 selected. Authoritative checkpoints, snapshots, origins and journals stay in

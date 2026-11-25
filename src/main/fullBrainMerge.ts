@@ -12,6 +12,9 @@ import { captureMcpTaskCustody } from "./mcpTaskCustody";
 import { MCP_TASK_DIRECTORY } from "./mcpTaskStore";
 import { mcpTaskEnginePath } from "./mcpTaskArchive";
 import { sqliteBackupFilename, sqliteFilename } from "./sqliteFilename";
+import { requireSameMergeArchitecture } from "../shared/brainArchitecture";
+import { readFullMergeArchitectureConfig, requireFullMergeAssemblyArchitecture,
+  requireLiveFullMergeArchitecture } from "./fullMergeArchitecture";
 
 const FORMAT = "omni-full-brain-merge";
 const VERSION = 1;
@@ -255,12 +258,44 @@ export class FullBrainMergeCoordinator {
     return this.start(job.request, signal);
   }
 
+  private async requireArchitecture(request: FullMergeRequest, job?: Job): Promise<void> {
+    const options = { admit: this.hooks.admit };
+    const destination = { ...request.config, hardwareTier: request.hardwareTier };
+    if (!job?.snapshotComplete) {
+      await requireLiveFullMergeArchitecture(this.root, request.parentIds, destination, options);
+      return;
+    }
+    identifier(job.targetBrainId);
+    const index = new DatabaseSync(sqliteFilename(join(this.operation(request.operationId), "files.sqlite3")), { readOnly: true });
+    try {
+      const configs = [];
+      for (const parentId of request.parentIds) {
+        const saved = index.prepare("SELECT sha256,bytes FROM files WHERE parent_id=? AND path='engine/brain.json'").get(parentId);
+        const sha = saved?.sha256, bytes = Number(saved?.bytes);
+        if (typeof sha !== "string" || !HASH.test(sha) || !Number.isSafeInteger(bytes) || bytes < 0) {
+          throw new Error("The sealed parent architecture configuration is missing; resume cannot use live replacement state.");
+        }
+        const staging = join(this.operation(request.operationId), "target", "merge", "blobs", sha);
+        const published = join(this.root, job.targetBrainId, "merge", "blobs", sha);
+        configs.push(await readFullMergeArchitectureConfig(await exists(staging) ? staging : published, options, { sha256: sha, bytes }));
+      }
+      requireSameMergeArchitecture(configs, destination);
+    } finally { index.close(); }
+  }
+
   async start(input: FullMergeRequest, externalSignal?: AbortSignal): Promise<FullMergeProgress> {
     const request = normalizeRequest(input);
     if (this.running.has(request.operationId)) throw new Error("This merge is already running.");
     if (await exists(join(this.root, ".full-merge-cancellations", `${request.operationId}.json`))) {
       throw new Error("This merge was cancelled. Review a new operation.");
     }
+    const savedJobPath = join(this.operation(request.operationId), "job.json");
+    const savedJob = await exists(savedJobPath) ? JSON.parse(await readFile(savedJobPath, "utf8")) as Job : undefined;
+    if (savedJob && (savedJob.format !== FORMAT || savedJob.formatVersion !== VERSION
+        || savedJob.requestSha256 !== digest(request) || digest(savedJob.request) !== savedJob.requestSha256)) {
+      throw new Error("The merge request changed; review a new operation.");
+    }
+    await this.requireArchitecture(request, savedJob);  // BEFORE job writes or parent freeze/unload.
     await this.hooks.validateSettings(request.config);
     const controller = new AbortController();
     const abort = (): void => controller.abort(externalSignal?.reason);
@@ -342,6 +377,7 @@ export class FullBrainMergeCoordinator {
       }
       if (job.snapshotComplete) await rm(join(directory, ".mcp-task-snapshots"), { recursive: true, force: true });
       const assembly = this.assemblyInput(job, db, target, blobs, signal);
+      await requireFullMergeAssemblyArchitecture(assembly);
       // The snapshot manifest is inside the final instance and therefore part
       // of its portable, unsanitized state. Every distinct event stays intact.
       await this.writeSnapshotIndex(job, db, target, signal);

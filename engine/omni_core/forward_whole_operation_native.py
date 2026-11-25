@@ -101,10 +101,19 @@ class NativeFullForwardOperationOps(NativeCachedWholeOperationOps):
             c._JoinedEmbedding, c._JoinedNorm, c._JoinedHead, c._JoinedWorkspace,
             c._JoinedMemoryProjection, c._BorrowedGains, c._BorrowedSequence}
         packed_types = {m.PackedAdaptiveBitLinear, m.PackedAdaptiveTernaryEmbedding}
+        if closure.get("basicDomain") is not None:
+            from .basic_packed_owner import BasicPackedOwner
+            from .basic_tables import BasicPackedEmbedding, require_basic_table
+            from .basic_gains import BasicRMSNorm, BasicPackedScalar, require_basic_gain
+            allowed.update({BasicPackedOwner, BasicPackedEmbedding, BasicRMSNorm, BasicPackedScalar})
+            packed_types.add(BasicPackedOwner)
         from .packed_connections import PackedContactPage, PooledParallelConnections
         allowed.update({PackedContactPage, PooledParallelConnections, torch.nn.ModuleDict})
         packed_types.add(PackedContactPage)
         for name, module in extra:
+            if closure.get("basicDomain") is not None:
+                if type(module) is BasicPackedEmbedding: require_basic_table(module, kind="embedding")
+                elif type(module) in (BasicRMSNorm, BasicPackedScalar): require_basic_gain(module)
             if (type(module) not in allowed or "forward" in vars(module) or self._has_hooks(module)
                     or getattr(module, "_online_transaction", None) is not None):
                 raise ValueError("unreviewed full-forward action/control implementation")

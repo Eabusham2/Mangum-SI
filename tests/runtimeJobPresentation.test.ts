@@ -25,6 +25,11 @@ function job(
 }
 
 describe("runtime job cancellation presentation", () => {
+  it("keeps fractional producer progress and does not round an unfinished job to complete", () => {
+    expect(runtimeJobProgressPresentation({ ...job("running"), progress: 0.123456 })).toMatchObject({ percent: 12.35, statusText: "12.35% complete" });
+    expect(runtimeJobProgressPresentation({ ...job("running"), progress: 1 }).percent).toBe(99.99);
+    expect(runtimeJobProgressPresentation({ ...job("complete"), progress: 1 }).percent).toBe(100);
+  });
   it("keeps cold substrate preparation indeterminate until traversal begins", () => {
     const preparing = {
       ...job("running"),

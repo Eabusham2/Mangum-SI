@@ -16,6 +16,7 @@ export interface HtmlArtifactContent {
   html: string;
   css?: string;
   script?: string;
+  chatDraft?: true;
   tools: HtmlArtifactToolDeclaration[];
   height: number;
 }
@@ -61,6 +62,8 @@ export interface HtmlArtifactLaunch {
   url: string;
   height: number;
   scriptEnabled: boolean;
+  /** An opt-in renderer-only text proposal port, never a send operation. */
+  chatDraftEnabled?: true;
 }
 
 export interface HtmlArtifactToolRequest {

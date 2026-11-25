@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,10 @@ import { InstanceLifecycleController } from "../src/main/instanceLifecycleContro
 import { BrainRepository } from "../src/main/brainRepository";
 import { BrainService, RuntimeJobManager } from "../src/main/brainService";
 import { ChatActionController } from "../src/main/chatActionController";
+import { TaskAttachmentService } from "../src/main/taskAttachmentService";
+import { TaskAttachmentStore } from "../src/main/taskAttachmentStore";
+import { TaskContinuationAttachments } from "../src/main/taskContinuationAttachments";
+import { TaskContinuationScopeStore } from "../src/main/taskContinuationScope";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 import type { NativeInstanceStatus } from "../src/shared/instanceLifecycleApi";
 import type { InstanceResumeFrontier } from "../src/shared/instanceLifecycle";
@@ -33,6 +37,22 @@ async function controllerFixture() {
 }
 
 describe("explicit instance lifecycle host contract", () => {
+  it("parks a composer reply without unloading and resumes only its saved turn", async () => {
+    const f = await controllerFixture();
+    await f.controller.load("fixture");
+    f.native.resume = frontier;
+    f.controller.noteFrontier("fixture", frontier, true);
+    expect(await f.controller.status("fixture")).toMatchObject({ phase: "suspended", learnedRuntimeResident: true, resume: frontier });
+    expect(f.controller.canRun("fixture", frontier.turnId)).toBe(false);
+    let woke = false;
+    const saved = f.controller.waitUntilLoaded("fixture", undefined, frontier.turnId).then(() => { woke = true; });
+    await Promise.resolve(); expect(woke).toBe(false);
+    await f.controller.load("fixture", frontier.checkpointId);
+    await saved;
+    expect(woke).toBe(true);
+    expect(f.controller.canRun("fixture", "another-turn")).toBe(false);
+    expect(f.load).toHaveBeenCalledOnce(); expect(f.suspend).not.toHaveBeenCalled();
+  });
   it("defaults Auto-load off and persists only the local preference without loading", async () => {
     const f = await controllerFixture();
     expect(await f.controller.status("fixture")).toMatchObject({ phase: "unloaded", autoLoad: false });
@@ -83,6 +103,15 @@ describe("explicit instance lifecycle host contract", () => {
     expect(controller.canRun("fixture")).toBe(false);
     expect(controller.canRun("fixture", "another-turn")).toBe(false);
     expect(controller.canRun("fixture", "ancestral-turn")).toBe(true);
+    const inherited = f.native.inheritedExecutions;
+    expect(() => controller.noteBestWorkInheritedActionFrontier("fixture", inherited.entries[0]!.id, "ancestral-turn", inherited))
+      .toThrow(/exact suspended inherited turn/);
+    inherited.entries[0]!.status = "suspended";
+    expect(() => controller.noteBestWorkInheritedActionFrontier("fixture", "b".repeat(64), "ancestral-turn", inherited))
+      .toThrow(/exact suspended inherited turn/);
+    controller.noteBestWorkInheritedActionFrontier("fixture", inherited.entries[0]!.id, "ancestral-turn", inherited);
+    expect(controller.canRun("fixture", "ancestral-turn")).toBe(true);
+    expect(controller.canRun("fixture")).toBe(false);
     expect(resumeBackground).not.toHaveBeenCalled(); expect(releaseDispatch).not.toHaveBeenCalled();
     let rootReady = false; const pending = controller.waitUntilLoaded("fixture").then(() => { rootReady = true; });
     await Promise.resolve(); expect(rootReady).toBe(false);
@@ -166,11 +195,25 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
     release.get("copy")!(); expect((await copy).brainMessage.content).toBe("copy");
     release.get("original")!(); expect((await original).brainMessage.content).toBe("original");
   });
-  it.each(["resume", "stop", "detach"] as const)("gates implicit load, releases the writer and preserves Resume/Stop/recovery-detach=%s", async (mode) => {
+  it.each(["resume", "stop", "detach", "composer", "finalization-composer", "private-composer", "private-detach", "private-detach-files",
+    "private-visible", "private-sampled", "private-action"] as const)("gates implicit load, releases the writer and preserves exact continuation=%s", async (mode) => {
+    const privateSearch = mode.startsWith("private-");
+    const finalization = mode === "finalization-composer";
+    const visibleTokens = mode === "private-visible" ? 1 : 0;
+    const selected: InstanceResumeFrontier = privateSearch ? { ...frontier, checkpointId: "c".repeat(32), sampledTokens: mode === "private-sampled" ? 1 : visibleTokens,
+      publishedTokens: visibleTokens, phase: "native-private-search-boundary" } : finalization ? {
+        ...frontier, checkpointId: "c".repeat(32), sampledTokens: 1, phase: "native-chat-finalization-boundary"
+      } : frontier;
+    const composed = mode === "composer" || mode === "private-composer" || finalization;
+    const detaching = mode === "detach" || mode === "private-detach" || mode === "private-detach-files";
     const path = await root(), original = new BrainRepository(join(path, "brains")); await original.initialize();
     let brain = await original.create({ ...DEFAULT_CONFIG, name: "Tiny lifecycle fixture", onlineLearning: false });
     brain = { ...brain, readiness: { ...brain.readiness, state: "ready" } };
     const repository = { root: original.root, brainDirectory: (id: string) => original.brainDirectory(id),
+      configureUltraPortability: original.configureUltraPortability.bind(original),
+      assertUnlearningSnapshotAllowed: original.assertUnlearningSnapshotAllowed.bind(original),
+      appendConversationActions: original.appendConversationActions.bind(original),
+      admitMetadataTransfer: original.admitMetadataTransfer.bind(original),
       get: vi.fn(async () => structuredClone(brain)), prepareConfig: (config: typeof brain.config) => original.prepareConfig(config),
       save: vi.fn(async (next: typeof brain) => { brain = structuredClone(next); return structuredClone(brain); }) } as unknown as BrainRepository;
     const native: NativeInstanceStatus = { brainId: brain.id, learnedRuntimeResident: false, minimumContextTokens: 8, reconnect: [] };
@@ -178,7 +221,9 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
     const requests: string[] = [], tokens: string[] = [];
     const engine = {
       on: vi.fn(), instanceStatus: vi.fn(async () => structuredClone(native)), claimForeground: vi.fn(async () => undefined),
-      suspendChat: vi.fn(async () => { native.resume = frontier; suspendFirst(); return { requested: true }; }),
+      suspendChat: vi.fn(async () => { native.resume = selected;
+        native.presentation = { input: "input", publishedText: privateSearch ? "" : "A", actions: [] };
+        suspendFirst(); return { requested: true }; }),
       request: vi.fn(async (method: string) => { requests.push(method);
         if (method === "load") native.learnedRuntimeResident = true;
         if (method === "suspend_instance") { native.learnedRuntimeResident = false; return { ...native, unloaded: true }; }
@@ -189,14 +234,48 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
       requestStream: vi.fn(async (method: string, params: Record<string, unknown>, onEvent: (event: unknown) => void,
         _timeout: number, _signal: AbortSignal, _stream: string, _priority: string, context: { onTransition(event: unknown): void }) => {
         context.onTransition({ method, state: "running", requestId: frontier.turnId, owner: "chat", label: "Chat", brainId: brain.id, turnId: frontier.turnId });
-        onEvent({ type: "chat-token", brainId: brain.id, streamId: frontier.turnId, sequence: method === "chat" ? 4 : 5, data: { delta: method === "chat" ? "A" : "B" } });
+        if ((!privateSearch || method !== "chat") && (!finalization || method === "chat")) onEvent({ type: "chat-token", brainId: brain.id, streamId: frontier.turnId,
+          sequence: method === "chat" ? 4 : 5, data: { delta: method === "chat" ? "A" : "B" } });
         if (method === "chat") { await first; return { suspended: true, turnCommitted: false, brainId: brain.id,
-          turnId: frontier.turnId, inputSha256: digest("input"), resume: frontier }; }
-        expect(params).not.toHaveProperty("input"); expect(params.checkpointId).toBe(frontier.checkpointId);
-        native.resume = undefined; return { text: "AB" };
+          turnId: frontier.turnId, inputSha256: digest("input"), resume: selected,
+          ...(mode === "private-action" ? { bestWorkEffectActionId: "a".repeat(32) } : {}) }; }
+        expect(params).not.toHaveProperty("input");
+        expect(params).toMatchObject({ brainId: brain.id, checkpointId: selected.checkpointId, pendingNoResultActions: [] });
+        expect(_stream).toBe(selected.turnId);
+        native.resume = undefined;
+        if (!privateSearch) return { text: finalization ? "A" : "AB" };
+        const created_at = "2026-10-13T12:00:00Z", turn_id = selected.turnId, checksum = "b".repeat(64);
+        return { text: "B", turnCommitted: true, idempotentCompletion: false,
+          humanMessage: { id: "fixture-human", role: "human", turn_id, created_at, content: "input", attention_epoch: 0 },
+          message: { id: "fixture-reply", role: "brain", turn_id, created_at, content: "B", attention_epoch: 0 },
+          trace: { id: "fixture-trace", turn_id, created_at, input_sha256: selected.inputSha256, parameter_checksum_after: checksum, attention_epoch: 0 },
+          turnReceipt: { format: "omni-completed-chat-turn", formatVersion: 1, turnId: turn_id, inputSha256: selected.inputSha256,
+            humanMessageId: "fixture-human", brainMessageId: "fixture-reply", traceId: "fixture-trace", inferenceCount: 1,
+            parameterChecksumAfter: checksum, committedAt: created_at } };
       })
     };
     const service = new BrainService(repository, engine as unknown as EngineSupervisor);
+    if (privateSearch && detaching) {
+      const engineDirectory = join(repository.brainDirectory(brain.id), "engine");
+      await mkdir(engineDirectory, { recursive: true });
+      await writeFile(join(engineDirectory, "brain.json"), JSON.stringify({ brain_id: brain.id,
+        config: { working_memory_slots: brain.config.workingMemorySlots } }), { flag: "wx" });
+    }
+    const files = mode === "private-detach-files" ? await (async () => {
+      const base = new TaskAttachmentService(repository);
+      const attachments = new TaskContinuationAttachments(repository, base, id => service.currentChatAttentionEpoch(id));
+      const source = await base.stageBytes(brain.id, { requestId: "fixture-file", data: Buffer.from("Exact predecessor bytes."),
+        displayName: "fixture.txt", kind: "file", mimeType: "text/plain",
+        source: { kind: "local-file", originalPath: "/fixture/fixture.txt", selectedAt: "2026-10-13T12:00:00Z" } });
+      await base.bindToTurn(brain.id, "predecessor", [source.id]);
+      await attachments.transfer({ brainId: brain.id, predecessorTurnId: "predecessor", successorTurnId: selected.turnId,
+        predecessorInputSha256: digest("predecessor"), successorInputSha256: selected.inputSha256, attentionEpoch: 0 }, new AbortController().signal);
+      const scopes = new TaskContinuationScopeStore(TaskAttachmentStore.databasePath(repository.brainDirectory(brain.id)), brain.id);
+      const originalScope = scopes.snapshot(selected.turnId);
+      expect(originalScope).toMatchObject({ state: "active", aliases: [{ attachmentId: source.id, owningTurnId: "predecessor" }] });
+      service.setTaskAttachmentService(attachments);
+      return { attachments, scopes, source, originalScope };
+    })() : undefined;
     const releaseShutdown = service.beginRuntimeShutdown();
     expect(() => service.loadInstance(brain.id)).toThrow(/checkpointing before exit/);
     await expect(service.preflightStart(brain.id)).rejects.toThrow(/checkpointing before exit/);
@@ -206,20 +285,55 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
     expect((await service.loadInstance(brain.id)).phase).toBe("loaded");
     let settled = false;
     const abort = new AbortController();
-    const turn = service.chat(brain.id, "input", abort.signal, (event) => { if (event.type === "chat-token") tokens.push(event.delta); }, frontier.turnId).then((result) => { settled = true; return result; });
+    const dispatch = vi.fn(async () => undefined);
+    const turn = service.chat(brain.id, "input", abort.signal, (event) => { if (event.type === "chat-token") tokens.push(event.delta); }, frontier.turnId,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, dispatch).then((result) => { settled = true; return result; });
     await vi.waitFor(() => expect(engine.requestStream).toHaveBeenCalledOnce());
-    expect((await service.unloadInstance(brain.id)).phase).toBe("suspended");
+    if (mode === "private-visible" || mode === "private-sampled" || mode === "private-action") {
+      const rejected = turn.catch((error: unknown) => error);
+      expect(await service.pauseInstanceTurn(brain.id, frontier.turnId)).toBe(false);
+      expect(await rejected).toHaveProperty("message", expect.stringMatching(mode === "private-action" ? /Invalid native Best Work handoff identity/ : /exact owned suspension frontier/));
+      expect(dispatch).not.toHaveBeenCalled(); expect(engine.requestStream).toHaveBeenCalledOnce();
+      return;
+    }
+    const premature = turn.then<never>(() => { throw new Error("The original turn completed before it reached its saved boundary."); });
+    if (composed) {
+      expect(await service.pauseInstanceTurn(brain.id, "not-the-active-turn")).toBe(false);
+      expect(engine.suspendChat).not.toHaveBeenCalled();
+      expect(await Promise.race([service.pauseInstanceTurn(brain.id, frontier.turnId), premature])).toBe(true);
+      expect(await service.instanceStatus(brain.id)).toMatchObject({ phase: "suspended", learnedRuntimeResident: true, resume: selected });
+      expect(requests).toEqual(["load"]);
+    } else expect((await Promise.race([service.unloadInstance(brain.id), premature])).phase).toBe("suspended");
     expect(settled).toBe(false);
-    await service.updateConfig(brain.id, { ...brain.config, name: "Offline changed", systemRamMode: "manual", systemRamSharePercent: 44 });
-    expect(requests).toEqual(["load", "suspend_instance"]);
-    await expect(service.updateConfig(brain.id, { ...brain.config, contextWindowTokens: 7 })).rejects.toThrow(/eight|frontier/);
-    if (mode === "detach") {
-      const detached = expect(turn).rejects.toMatchObject({ code: "INSTANCE_CONTINUATION_DETACHED", brainId: brain.id, turnId: frontier.turnId });
+    if (!composed) {
+      await service.updateConfig(brain.id, { ...brain.config, name: "Offline changed", systemRamMode: "manual", systemRamSharePercent: 44 });
+      expect(requests).toEqual(["load", "suspend_instance"]);
+      await expect(service.updateConfig(brain.id, { ...brain.config, contextWindowTokens: 7 })).rejects.toThrow(/eight|frontier/);
+    }
+    if (detaching) {
+      const detached = expect(turn).rejects.toMatchObject({ code: "INSTANCE_CONTINUATION_DETACHED", brainId: brain.id, turnId: frontier.turnId, frontier: selected });
       await service.detachInstanceHostContinuations(brain.id); await detached;
       expect(requests).not.toContain("stop_suspended_chat"); expect(engine.requestStream).toHaveBeenCalledOnce();
-      expect(native.resume).toEqual(frontier); expect(native.learnedRuntimeResident).toBe(false);
-      await service.loadInstance(brain.id, frontier.checkpointId);
+      expect(native.resume).toEqual(selected); expect(native.learnedRuntimeResident).toBe(false);
+      await service.loadInstance(brain.id, selected.checkpointId);
       expect(engine.requestStream).toHaveBeenCalledOnce(); // No retired attachment wakes and replays after Load.
+      if (privateSearch) {
+        const actions = new ChatActionController(service, { execute: vi.fn(), cancel: vi.fn(() => 0) }, { start: vi.fn() });
+        native.presentation!.publishedText = "private branch text";
+        await expect(service.instanceResumePresentation(brain.id)).rejects.toThrow(/not bound to its native continuation/);
+        native.presentation!.publishedText = "";
+        const attachment = await service.instanceResumePresentation(brain.id);
+        expect(attachment).toMatchObject({ brainId: brain.id, frontier: selected, input: "input", publishedText: "", hostAttached: false, priorActions: [] });
+        const result = await actions.resumeInstanceTurn(brain.id, selected.checkpointId);
+        expect(result.brainMessage).toMatchObject({ content: "B", turnId: selected.turnId });
+        expect(engine.requestStream.mock.calls.map(([method]) => method)).toEqual(["chat", "resume_chat"]);
+        if (files) {
+          expect(result.humanMessage).toMatchObject({ turnId: selected.turnId, taskAttachmentIds: [files.source.id] });
+          expect(files.scopes.snapshot(selected.turnId)).toEqual(files.originalScope);
+          await expect(files.attachments.readForTask(brain.id, selected.turnId, files.source.id)).resolves.toMatchObject({
+            content: "Exact predecessor bytes.", attachment: { turnId: "predecessor", parametersChanged: false } });
+        }
+      }
       return;
     }
     if (mode === "stop") {
@@ -230,12 +344,14 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
       expect((await service.instanceStatus(brain.id)).resume).toBeUndefined();
       return;
     }
-    expect((await service.loadInstance(brain.id, frontier.checkpointId)).phase).toBe("loaded");
+    expect((await service.loadInstance(brain.id, selected.checkpointId)).phase).toBe("loaded");
     const result = await turn;
     expect(engine.requestStream.mock.calls.map(([method]) => method)).toEqual(["chat", "resume_chat"]);
-    expect(tokens).toEqual(["A", "B"]); expect(result.brainMessage.content).toBe("AB");
+    expect(tokens).toEqual(privateSearch ? ["B"] : finalization ? ["A"] : ["A", "B"]);
+    expect(result.brainMessage.content).toBe(privateSearch ? "B" : finalization ? "A" : "AB");
     expect(result.brain.messages.filter((message) => message.role === "human")).toHaveLength(1);
-    expect(result.brain.config.name).toBe("Offline changed");
+    if (composed) expect(requests).toEqual(["load"]);
+    else expect(result.brain.config.name).toBe("Offline changed");
   });
   it("cold reattachment suppresses prior external proposals and skips capability reconnection", async () => {
     const action: StructuredAction = { kind: "tool", source: "brain", actionId: "a".repeat(32), toolId: "web.search", action: "search", arguments: { query: "already handled" } };
@@ -247,7 +363,7 @@ describe("same-turn BrainService continuation with a protocol-only worker", () =
     const prepare = vi.fn(async () => []); controller.setCapabilityPreparation(prepare);
     await controller.resumeInstanceTurn("fixture", frontier.checkpointId);
     expect(service.chat).toHaveBeenCalledWith("fixture", "input", expect.any(AbortSignal), expect.any(Function), frontier.turnId,
-      undefined, undefined, undefined, frontier);
+      undefined, undefined, undefined, frontier, undefined, undefined, undefined, expect.any(Function));
     expect(tools.execute).not.toHaveBeenCalled(); expect(tools.cancel).not.toHaveBeenCalled(); expect(prepare).not.toHaveBeenCalled();
   });
   it("lets explicit Stop settle a host effect parked behind Unload without executing it", async () => {

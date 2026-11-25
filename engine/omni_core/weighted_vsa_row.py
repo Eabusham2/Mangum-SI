@@ -9,12 +9,24 @@ import hashlib
 import json
 import math
 import struct
+import gc as _score_gc
+import sys as _score_sys
 
 import torch
+
+from .acceleration import acceleration_enabled
+from . import jsonl_span_runtime as _score_runtime
 
 MAGIC = b"\xffOV2"  # Invalid as an old canonical ternary prefix.
 HEADER = struct.Struct("<4sQ")
 CONTACT = struct.Struct("<QBB")  # coordinate, sign-with-padding, strength/resistance
+_SCORE_KEY = object()
+_SCORE_LEGACY = _score_runtime.legacy
+_SCORE_PROFILE, _SCORE_TRACE = _score_runtime.profile, _score_runtime.trace
+_SCORE_GC_CALLBACKS = _score_gc.callbacks
+_SCORE_TYPE, _SCORE_BYTES, _SCORE_INT = type, bytes, int
+_SCORE_LEN, _SCORE_ANY, _SCORE_RANGE = len, any, range
+_BASE_LEVELS = tuple(tuple(((byte >> shift) & 3) - 1 for shift in (0, 2, 4, 6)) for byte in range(256))
 
 
 def validate_contacts(records: bytes, dimensions: int) -> bytes:
@@ -54,15 +66,50 @@ def make_payload(signs: bytes, state: bytes, records: bytes, dimensions: int) ->
     return HEADER.pack(MAGIC, len(records) // CONTACT.size) + signs + state + records
 
 
-def iter_weighted_levels(payload: bytes, dimensions: int):
+def iter_weighted_levels(payload: bytes, dimensions: int, *, _paged_score=None):
     """Read discrete contributions directly; no expanded learned row needed."""
     signs, state, records = payload_parts(payload, dimensions)
     repeats = {}
     for coordinate, sign, value in CONTACT.iter_unpack(records):
         repeats[coordinate] = repeats.get(coordinate, 0) + ((sign & 3) - 1) * ((value & 15) + 1)
+    # The scorer uses exact floats and the stock enumerate. Recheck after
+    # parsing, since resource/control hooks can install an observer there.
+    if (acceleration_enabled() and _paged_score is _SCORE_KEY and _SCORE_LEGACY and _score_runtime._witness is not None
+            and _score_sys.getprofile is _score_runtime.PROFILE and _score_sys.gettrace is _score_runtime.TRACE
+            and _SCORE_PROFILE() is None and _SCORE_TRACE() is None
+            and _score_gc.callbacks is _SCORE_GC_CALLBACKS and not _SCORE_GC_CALLBACKS
+            and _SCORE_TYPE(dimensions) is _SCORE_INT
+            and _SCORE_TYPE(signs) is _SCORE_BYTES and _SCORE_TYPE(state) is _SCORE_BYTES
+            and _SCORE_LEN(signs) == (dimensions + 3) // 4 and _SCORE_LEN(state) == dimensions
+            and range is _SCORE_RANGE):
+        try:
+            exact_repeats = not _SCORE_ANY(_SCORE_TYPE(key) is not _SCORE_INT or _SCORE_TYPE(value) is not _SCORE_INT
+                for key, value in repeats.items())
+        except MemoryError:
+            exact_repeats = False
+        if exact_repeats:
+            full = dimensions - dimensions % 4
+            for i in _SCORE_RANGE(0, full, 4):
+                s0, s1, s2, s3 = _BASE_LEVELS[signs[i >> 2]]
+                yield s0 * ((state[i] & 15) + 1) + repeats.get(i, 0)
+                i += 1
+                yield s1 * ((state[i] & 15) + 1) + repeats.get(i, 0)
+                i += 1
+                yield s2 * ((state[i] & 15) + 1) + repeats.get(i, 0)
+                i += 1
+                yield s3 * ((state[i] & 15) + 1) + repeats.get(i, 0)
+            for coordinate in _SCORE_RANGE(full, dimensions):
+                sign = ((signs[coordinate // 4] >> (2 * (coordinate % 4))) & 3) - 1
+                yield sign * ((state[coordinate] & 15) + 1) + repeats.get(coordinate, 0)
+            return
     for coordinate in range(dimensions):
         sign = ((signs[coordinate // 4] >> (2 * (coordinate % 4))) & 3) - 1
         yield sign * ((state[coordinate] & 15) + 1) + repeats.get(coordinate, 0)
+
+
+_SCORE_DECODER = iter_weighted_levels
+_SCORE_CODE = _SCORE_DECODER.__code__
+_SCORE_ADDRESS = id(_SCORE_CODE)
 
 
 def weighted_levels(payload: bytes, dimensions: int) -> torch.Tensor:

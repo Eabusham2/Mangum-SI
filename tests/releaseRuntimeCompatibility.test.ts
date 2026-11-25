@@ -66,7 +66,7 @@ describe("native release Python compatibility", () => {
     for (const name of ["ios", "release"]) {
       expect(read(`.github/workflows/${name}.yml`)).toContain("OMNI_GATEWAY_ENDPOINT: http://127.0.0.1:41838");
     }
-    const smoke = read("mobile/ios/OmniCompanionUITests/CompanionSmokeTests.swift");
+    const smoke = read("tests/mobile/ios/ui/CompanionSmokeTests.swift");
     expect(smoke).toContain('app.scrollViews["conversationScrollView"]');
     expect(smoke).toContain("XCTAssertTrue(human.exists)");
   });

@@ -85,15 +85,15 @@ One final affected run passed **84 tests** in 3.647 seconds:
 
 ```sh
 PYTHONPATH=engine .venv/bin/python -m unittest \
-  engine.tests.test_weighted_native_connections \
-  engine.tests.test_packed_adaptive_linear \
-  engine.tests.test_packed_adaptive_embedding \
-  engine.tests.test_packed_adaptive_conv \
-  engine.tests.test_ternary_packing \
-  engine.tests.test_native_core_paging \
-  engine.tests.test_packed_collective \
-  engine.tests.test_parameter_diagnostics \
-  engine.tests.test_packed_mutation_snapshot -q
+  tests.engine.test_weighted_native_connections \
+  tests.engine.test_packed_adaptive_linear \
+  tests.engine.test_packed_adaptive_embedding \
+  tests.engine.test_packed_adaptive_conv \
+  tests.engine.test_ternary_packing \
+  tests.engine.test_native_core_paging \
+  tests.engine.test_packed_collective \
+  tests.engine.test_parameter_diagnostics \
+  tests.engine.test_packed_mutation_snapshot -q
 ```
 
 Coverage includes exact forward gains/input gradients; all convolution dimensions and both directions; a tiny loss-backward fixture decreasing loss from 4 to 1 to 0 through learned strength bytes; unit migration; saved-state and inference companion round trips; corruption rejection; canonical seeded replay; contact birth admission; RAM/disk/journal rollback; aborted small-head transactions; and actual two-rank Gloo synchronization with exact rollback. The Gloo fixture used loopback after a hostname-resolution warning.

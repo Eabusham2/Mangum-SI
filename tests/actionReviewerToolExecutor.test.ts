@@ -26,6 +26,7 @@ describe("ToolExecutor unified optional-review authority", () => {
     level = "full"; revision = 1; ownerConfiguration = reviewTestConfiguration(); permissionsChanged = undefined;
     service = { repository: { brainDirectory: () => directory },
       listToolPermissions: vi.fn(async () => [{ toolId: "fixture.tool", label: "Fixture", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
+        { toolId: "brain.weights", label: "Weight editing", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
         { toolId: "plugin.fixture.inspect", label: "Fixture plugin", level: "full", revision: 1, updatedAt: "2026-10-13T12:00:00Z" }]),
       authorizeInlineImagination: vi.fn(async () => undefined), queueCompletedToolExecution: vi.fn(async () => undefined),
       onToolPermissionChanged: (listener: typeof permissionsChanged) => { permissionsChanged = listener; }
@@ -53,6 +54,19 @@ describe("ToolExecutor unified optional-review authority", () => {
     expect((await executor.execute(proposal)).state).toBe("complete"); expect(review).not.toHaveBeenCalled();
     dispatch.mockClear(); install(); level = "off";
     expect((await executor.execute(proposal)).state).toBe("failed"); expect(review).not.toHaveBeenCalled(); expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(["propose", "assist"])("keeps default Auto for weight %s while honoring the optional overseer's Ask verdict", async action => {
+    level = "auto";
+    const weight: ToolInvocation = { brainId, toolId: "brain.weights", action, arguments: { objective: "Inspect a measured weakness" } };
+    expect((await executor.execute(weight, undefined, `without-reviewer-${action}`)).state).toBe("complete");
+    expect(dispatch).toHaveBeenCalledOnce(); expect(review).not.toHaveBeenCalled(); dispatch.mockClear();
+    review.mockResolvedValue({ verdict: "ask", summary: "Review the selected weight changes or provider disclosure.",
+      evidence: [{ sourceId: "action.proposed", quote: "brain.weights" }] });
+    install();
+    const reviewed = await run(weight, `with-reviewer-${action}`);
+    expect(reviewed).toMatchObject({ state: "approval-required", actionReview: { verdict: "ask", proposedInvocation: weight } });
+    expect(review).toHaveBeenCalledOnce(); expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("uses one exact one-use approval for a flagged Full action, without an endless re-review", async () => {

@@ -4,11 +4,21 @@ import {
   NativeCandidateToolBoundaryError, NativeCandidateToolService,
   type NativeCandidateToolDependencies
 } from "../src/main/nativeCandidateToolService";
-import type { AuthorizedNativeCandidateOperation, EvolutionRunRecord } from "../src/main/evolutionController";
+import type { AuthorizedNativeCandidateOperation, EvolutionCandidateRecord, EvolutionRunRecord } from "../src/main/evolutionController";
 import { ToolExecutor } from "../src/main/toolExecutor";
+import { ChatActionController } from "../src/main/chatActionController";
+import { createChatToolObservation } from "../src/main/chatToolObservation";
+import { WeightSpaceToolService } from "../src/main/weightSpaceToolService";
 import { nativeCandidateToolRequest, type NativeCandidateToolJob } from "../src/shared/nativeCandidateTool";
 import type { HostActionOriginAuthority } from "../src/shared/hostActionAuthority";
-import type { RecursiveEvolutionReassessment, ToolInvocation } from "../src/shared/types";
+import type { ChatResult, RecursiveEvolutionReassessment, StructuredAction, ToolInvocation } from "../src/shared/types";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InstanceLifecycleController, type InstanceRuntimeReplacement } from "../src/main/instanceLifecycleController";
+import { transferNativeEvolutionAuthority } from "../src/main/nativeEvolutionAuthority";
+import type { NativeInstanceStatus } from "../src/shared/instanceLifecycleApi";
 
 const brainId = "native-tool-fixture";
 const request = { candidateKind: "neural", objective: "Improve the selected evidence", texts: [" first\n", "second"], recursive: false };
@@ -94,6 +104,147 @@ describe("native candidate strict operands and source routing (no model)", () =>
 });
 
 describe("detached native candidate jobs (fake controller/FIFO only)", () => {
+  it.each([
+    ["weights", "commits"], ["practice", "commits"], ["weights", "fails"], ["practice", "cancels"], ["weights", "steers"]
+  ] as const)("returns a selected %s queue receipt without entering evolution before its parent reply %s", async (kind, outcome) => {
+    const f = tracked(), release = deferred<void>(), released = deferred<void>(), finish = deferred<void>();
+    const observed = deferred<NativeCandidateToolJob>(), steered = deferred<void>(), abort = new AbortController();
+    const target = Object.create(ToolExecutor.prototype) as ToolExecutor;
+    target.setNativeCandidateToolService(f.service);
+    target.setWeightSpaceToolService(new WeightSpaceToolService({ candidates: f.service, job: f.controller.nativeToolJob,
+      assertOwner: f.dependencies.assertOwner, assertLoadedBoundary: f.dependencies.assertLoadedBoundary,
+      checkResources: f.dependencies.checkResources, inspect: async () => { throw new Error("Unexpected inspection"); } }));
+    const dispatch = target as unknown as { dispatch(invocation: ToolInvocation, ...args: unknown[]): Promise<unknown> };
+    const toolId = kind === "weights" ? "brain.weights" : "source.self-modify";
+    const action: StructuredAction = { kind: "evolve", source: "brain", toolId, action: "propose", bestWorkInlineResult: true,
+      arguments: kind === "weights" ? { objective: "Check one logical edit", weightPatch: { format: "omni-weight-patch", version: 1,
+        brainId, baseParameterChecksum: "a".repeat(64), edits: [{ target: "layer", component: "weight", offset: 0, values: [{ sign: 1 }] }] } }
+        : { objective: "Practice the isolated task", candidateKind: "neural", practice: true, assemblyIdPage: { viewTruncated: true },
+            assemblyIdView: { owned: "neural metadata" }, sourceTurnId: "turn", assemblyIds: ["internal"] } };
+    const actionId = "a".repeat(32), now = "2026-11-25T00:00:00.000Z";
+    const execute = vi.fn(async (invocation: ToolInvocation, _progress: unknown, requestId: string | undefined,
+      onCompleted: ((result: import("../src/shared/types").ToolExecutionResult) => Promise<void>) | undefined,
+      context: import("../src/main/learningExecutionContext").ToolExecutionContext | undefined) => {
+      expect(context?.nativeActionId).toBe(actionId);
+      expect(context?.awaitNativeCandidateReplyCommit).toBeTypeOf("function");
+      const output = await dispatch.dispatch(invocation, f.origin.signal, requestId, undefined, "auto", context?.actionEventId,
+        undefined, "turn", undefined, undefined, f.authority, undefined, actionId, undefined,
+        undefined, undefined, context?.awaitNativeCandidateReplyCommit);
+      const result = { id: randomUUID(), toolId, action: "propose", state: "complete" as const, dispatchStarted: true as const,
+        startedAt: now, finishedAt: now, output };
+      await onCompleted?.(result);
+      return result;
+    });
+    const controller = new ChatActionController({
+      chat: async (_id, input, _sig, stream, turnId): Promise<ChatResult> => {
+        if (turnId === "steer-successor") return { brain: { messages: [] } as unknown as ChatResult["brain"],
+          humanMessage: { id: "new-human", turnId, role: "human", content: input, createdAt: now },
+          brainMessage: { id: "new-reply", turnId, role: "brain", content: "Updated direction", createdAt: now },
+          trace: { id: "new-trace" } as ChatResult["trace"], proposedActions: [] };
+        await f.coordinator.run(brainId, async () => {
+          stream!({ type: "chat-action", sequence: 1, actionId, action });
+          await release.promise;
+        });
+        released.resolve();
+        // As with a saved handoff, the write lock is now free but this reply
+        // is still active. No proposal can evaluate or change the parent yet.
+        await finish.promise;
+        if (outcome === "fails" || outcome === "cancels") throw new Error("Fixture reply did not commit");
+        return { brain: { messages: [] } as unknown as ChatResult["brain"],
+          humanMessage: { id: "human", turnId: "turn", role: "human", content: "Original input", createdAt: now },
+          brainMessage: { id: "reply", turnId: "turn", role: "brain", content: "Queued, not applied", createdAt: now },
+          trace: { id: "trace" } as ChatResult["trace"], proposedActions: [{ ...action, actionId }],
+          ...(outcome === "steers" ? { generationEnd: "steered" } : {}) };
+      },
+      steerChat: async () => { steered.resolve(); },
+      observeChatActionResult: async (id, turnId, event, output) => {
+        const evidence = createChatToolObservation(id, turnId, event, output, () => true)!;
+        const job = JSON.parse(evidence.payloadJson).output as NativeCandidateToolJob;
+        observed.resolve(job);
+        return { brainId: id, turnId, observationId: evidence.observationId, accepted: true };
+      }
+    }, { execute, cancel: () => 0 }, { start: vi.fn() });
+    const reply = controller.send(brainId, "Original input", abort.signal, "turn");
+    // Attach before simulating failures so no abandoned rejection can pass a test.
+    const completion = outcome === "fails" || outcome === "cancels" ? expect(reply).rejects.toThrow("Fixture reply did not commit") : reply;
+    try {
+      const job = await observed.promise;
+      expect(job).toMatchObject({ state: "queued", candidateKind: kind === "weights" ? "weights" : "neural" });
+      expect(f.controller.startAuthorized).not.toHaveBeenCalled();
+      release.resolve(); await released.promise;
+      // An unrelated FIFO user enters immediately. The queued candidate isn't
+      // allowed to acquire even though the originating writer released.
+      await f.coordinator.run(brainId, async () => expect(f.controller.startAuthorized).not.toHaveBeenCalled());
+      expect(f.jobs.get(job.id)?.state).toBe("queued");
+      if (outcome === "cancels") abort.abort(new Error("Explicit Stop"));
+      let successor: Promise<ChatResult> | undefined;
+      if (outcome === "steers") {
+        successor = controller.send(brainId, "Updated instruction", undefined, "steer-successor",
+          { kind: "steer", source: "human", createdAt: now, replacesTurnId: "turn" });
+        await steered.promise;
+      }
+      finish.resolve(); await completion;
+      await successor;
+      await eventually(() => f.jobs.get(job.id)?.state === (outcome === "commits" ? "complete" : "failed"));
+      expect(f.controller.startAuthorized).toHaveBeenCalledTimes(outcome === "commits" ? 1 : 0);
+      expect(execute).toHaveBeenCalledOnce(); // Final proposal reconciliation did not repeat it.
+    } finally { release.resolve(); finish.resolve(); }
+  });
+
+  it("retains only its actual transferred live job through own suspend/recovery, not a general origin exemption", async () => {
+    const f = tracked(), root = await mkdtemp(join(tmpdir(), "omni-tool-replacement-authority-"));
+    let native: NativeInstanceStatus = { brainId, learnedRuntimeResident: false, minimumContextTokens: 0, reconnect: [] };
+    let token: InstanceRuntimeReplacement | undefined, checkTransfer: (() => Promise<void>) | undefined;
+    const lifecycle = new InstanceLifecycleController(root, { inspect: async () => structuredClone(native),
+      fit: async () => ({ brainId, checkedAt: "fixture", allowed: true, minimumContextTokens: 0, blockers: [] }),
+      load: async () => { native.learnedRuntimeResident = true; }, suspend: async () => {
+        f.setLoaded(false); await f.service.forgetForRuntimeReplacement(brainId, token); await checkTransfer!();
+        native = { ...native, unloaded: true, learnedRuntimeResident: false };
+        lifecycle.acknowledgeReplacementRelease(token!, native); return structuredClone(native);
+      } });
+    try {
+      await lifecycle.load(brainId);
+      vi.mocked(f.controller.startAuthorized).mockImplementation(async (_request, operation) => {
+        const run = fakeRun(); await operation.onRunCreated?.(run.id, run.candidateIds[0]!); f.runs.set(run.id, run);
+        await operation.deferInstallation?.(async () => {
+          token = await lifecycle.beginRuntimeReplacement(brainId, "exact-tool-replacement");
+          const transfer = await transferNativeEvolutionAuthority(operation.authority, lifecycle, token);
+          checkTransfer = () => transfer.assertCurrent();
+          try {
+            await lifecycle.suspendRuntimeReplacement(token);
+            await f.service.forgetForRuntimeReplacement(brainId, token); await transfer.assertCurrent();
+            expect(operation.authority.signal.aborted).toBe(false);
+            await expect(operation.authority.assertCurrent()).rejects.toThrow("explicitly unloaded");
+            f.setLoaded(true); f.runs.set(run.id, fakeRun(run.id, "promoted")); return {} as EvolutionCandidateRecord;
+          } finally { transfer.close(); lifecycle.endRuntimeReplacement(token); }
+        });
+        return run;
+      });
+      const job = await f.send("propose", request, "exact-transferred-job");
+      await eventually(() => f.jobs.get(job.id)?.run?.state === "promoted");
+      expect(f.jobs.get(job.id)).toMatchObject({ state: "complete", liveAuthorityPersisted: false });
+    } finally { await f.service.shutdown(); await rm(root, { recursive: true, force: true }); }
+  });
+  it("leaves the original FIFO before consuming its one deferred native installation", async () => {
+    const f = tracked(), phases: string[] = [];
+    vi.mocked(f.controller.startAuthorized).mockImplementation(async (_request, operation) => {
+      expect(f.writerOwned()).toBe(true); phases.push("evaluate");
+      const run = fakeRun(); await operation.onRunCreated?.(run.id, run.candidateIds[0]!); f.runs.set(run.id, run);
+      await operation.deferInstallation?.(async () => {
+        expect(f.writerOwned()).toBe(false);
+        return f.coordinator.run(brainId, async () => {
+          await operation.authority.assertCurrent(); phases.push("install");
+          const promoted = fakeRun(run.id, "promoted"); f.runs.set(run.id, promoted);
+          return {} as EvolutionCandidateRecord;
+        });
+      });
+      return run;
+    });
+    const job = await f.send("propose", request, "deferred-native-install");
+    await eventually(() => f.jobs.get(job.id)?.run?.state === "promoted");
+    expect(phases).toEqual(["evaluate", "install"]);
+    expect(f.jobs.get(job.id)).toMatchObject({ state: "complete", run: { state: "promoted" } });
+  });
   it("returns a durable queued handle without waiting for the chat writer, with exact idempotent operands and real run ID", async () => {
     const f = tracked(), gate = deferred<void>(), acquired = deferred<void>();
     const foreground = f.coordinator.run(brainId, async () => { acquired.resolve(); await gate.promise; }); await acquired.promise;

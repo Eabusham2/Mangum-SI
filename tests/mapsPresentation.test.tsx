@@ -12,6 +12,30 @@ const display: MapDisplayResult = { format: "omni-map-display", version: 1, disp
   dataOrigin: "supplied-geojson", geoJson: { type: "FeatureCollection", features: [{ type: "Feature", properties: { label: "<script>raw</script>" }, geometry: { type: "Point", coordinates: [13, 52] } }] },
   bounds: [13, 52, 13, 52], attribution: "<script>source</script>", attributionUrl: "https://example.invalid/licence", basemapDownloaded: false, untrustedTaskData: true };
 describe("map/template presentation (static structure, not actual canvas/visual acceptance)", () => {
+  it("projects a completed device location onto the existing canvas with accuracy and capture time", () => {
+    const output = { format: "omni-location", version: 1, source: "device-geolocation", coordinateSystem: "WGS84", gpsSourceVerified: false,
+      coords: { latitude: 12, longitude: 34, accuracy: 25 }, timestamp: 1700000000000 };
+    const event: ActionEvent = { id: "location", brainId: "synthetic-owner", state: "complete", createdAt: "2026-10-25T00:00:00Z", updatedAt: "2026-10-25T00:00:00Z",
+      action: { kind: "tool", source: "brain", toolId: "system.location", action: "current", arguments: {} },
+      execution: { id: "location-read", toolId: "system.location", action: "current", state: "complete", startedAt: "2026-10-25T00:00:00Z", output } };
+    const map = mapDisplayFromAction(event)!; expect(map.bounds).toEqual([34, 12, 34, 12]);
+    const html = renderToStaticMarkup(<MapResultView result={map} />);
+    expect(html).toContain("accuracy ±25 m"); expect(html).toContain("2023-11-14T22:13:20.000Z");
+    expect(html).not.toContain("<iframe"); expect(html).not.toContain("<img");
+    expect(mapDisplayFromAction({ ...event, state: "running" })).toBeUndefined();
+    expect(mapDisplayFromAction({ ...event, execution: { ...event.execution!, action: "capabilities" } })).toBeUndefined();
+    expect(mapDisplayFromAction({ ...event, execution: { ...event.execution!, output: { ...output, coords: { ...output.coords, latitude: 91 } } } })).toBeUndefined();
+  });
+  it("renders reverse-geocoded places through the existing map without acquiring device location", () => {
+    const event: ActionEvent = { id: "reverse", brainId: "synthetic-owner", state: "complete", createdAt: "2026-10-25T00:00:00Z", updatedAt: "2026-10-25T00:00:00Z",
+      action: { kind: "tool", source: "brain", toolId: "maps.search", action: "reverse", arguments: { latitude: 52, longitude: 13 } },
+      execution: { id: "reverse-lookup", toolId: "maps.search", action: "reverse", state: "complete", startedAt: "2026-10-25T00:00:00Z", output: {
+        format: "omni-map-search", version: 1, provider: "private-photon", operation: "reverse", connectionId: "private", connectionRevision: 1, query: "52,13",
+        geoJson: display.geoJson, attribution: "Synthetic provider", untrustedTaskData: true, provenance: { endpoint: "https://example.invalid/reverse", cached: false }
+      } } };
+    expect(mapDisplayFromAction(event)?.geoJson).toEqual(display.geoJson);
+    expect(mapDisplayFromAction(event)?.basemapDownloaded).toBe(false);
+  });
   it("labels offline coordinates honestly, preserves attribution and makes no remote iframe, tile or script", () => {
     const html = renderToStaticMarkup(<MapResultView result={display} />);
     expect(html).toContain("Offline coordinate canvas"); expect(html).toContain("No street basemap was downloaded"); expect(html).toContain("&lt;script&gt;source&lt;/script&gt;");

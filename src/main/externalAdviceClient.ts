@@ -1,15 +1,23 @@
 import type { ExternalAdviceProvider } from "../shared/externalAdvice";
 import { ollamaLoopbackEndpoint, ollamaLocalModelId } from "./apiTeacherProviders";
+import { isCliModelProvider, isModelProvider, modelProvider, modelProviderEndpoint, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
+import type { CliModelClientRequest, CliModelClientResult } from "../shared/cliModels";
 
 type FetchLike = typeof fetch;
 
 export interface ExternalAdviceClientRequest {
+  /** Main-issued resource owner only; never sent in a provider body. */
+  brainId?: string;
+  /** An explicitly requested app-wide advisory call, without a brain owner. */
+  scope?: "app-assistant";
   provider: ExternalAdviceProvider;
   model: string;
   endpoint?: string;
   text: string;
   maxOutputTokens: number;
   credential?: string;
+  cliExecutable?: string;
+  localResidentBytes?: number;
 }
 
 export interface ExternalAdviceClientResult {
@@ -19,7 +27,14 @@ export interface ExternalAdviceClientResult {
 }
 
 export type ExternalAdviceDeltaHandler = (delta: string) => void | Promise<void>;
-export interface ExternalAdviceClientOptions { timeoutMs?: number }
+export interface ExternalAdviceClientOptions {
+  timeoutMs?: number;
+  cliClient?: { stream(request: CliModelClientRequest, onDelta: ExternalAdviceDeltaHandler, signal: AbortSignal): Promise<CliModelClientResult> };
+  /** Holds the brain-level or app-wide helper allocation until transport cleanup joins. */
+  acquireResources?(request: ExternalAdviceClientRequest, signal: AbortSignal): Promise<{ release(): void | Promise<void> }>;
+  /** Main-only test/deployment injection; never a model operand. */
+  validateNetwork?(url: URL): Promise<void>;
+}
 
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_STREAM_BYTES = 16 * 1024 * 1024;
@@ -27,15 +42,16 @@ const MAX_EVENT_BYTES = 1024 * 1024;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 
-const REMOTE_ENDPOINTS: Readonly<Record<Exclude<ExternalAdviceProvider, "openai-compatible-local" | "ollama">, string>> = {
+const REMOTE_ENDPOINTS: Readonly<Partial<Record<ExternalAdviceProvider, string>>> = {
   openai: "https://api.openai.com/v1/responses",
   anthropic: "https://api.anthropic.com/v1/messages",
   gemini: "https://generativelanguage.googleapis.com/v1beta",
-  openrouter: "https://openrouter.ai/api/v1/chat/completions"
+  openrouter: "https://openrouter.ai/api/v1/chat/completions",
+  groq: "https://api.groq.com/openai/v1/chat/completions"
 };
 
 function provider(value: unknown): ExternalAdviceProvider {
-  if (!["openai", "anthropic", "gemini", "openrouter", "ollama", "openai-compatible-local"].includes(String(value))) {
+  if (!isModelProvider(value)) {
     throw new Error("Unsupported external-advice provider.");
   }
   return value as ExternalAdviceProvider;
@@ -60,6 +76,8 @@ function cleanError(value: unknown, credential?: string): string {
   return result
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
     .replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
+    .replace(/\bou-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
     .replace(/[\r\n\0]+/g, " ")
     .slice(0, 1_000);
 }
@@ -79,8 +97,9 @@ export function externalAdviceLoopbackEndpoint(value: unknown): string {
   return url.toString().replace(/\/$/, "");
 }
 
-function endpointFor(request: ExternalAdviceClientRequest): string {
-  if (request.provider !== "openai-compatible-local" && request.provider !== "ollama" && request.endpoint !== undefined) {
+export function externalAdviceRequestEndpoint(request: ExternalAdviceClientRequest): string {
+  if (isCliModelProvider(request.provider)) throw new Error("CLI model connections do not use HTTP endpoints.");
+  if (!providerEndpointConfigurable(request.provider) && request.endpoint !== undefined) {
     throw new Error("Remote external-advice endpoints are fixed and cannot be overridden.");
   }
   if (request.provider === "gemini") {
@@ -92,7 +111,20 @@ function endpointFor(request: ExternalAdviceClientRequest): string {
     return `${externalAdviceLoopbackEndpoint(request.endpoint)}/chat/completions`;
   }
   if (request.provider === "ollama") return `${ollamaLoopbackEndpoint(request.endpoint)}/chat/completions`;
-  return REMOTE_ENDPOINTS[request.provider];
+  if (providerEndpointConfigurable(request.provider)) return `${modelProviderEndpoint(request.provider, request.endpoint)}/chat/completions`;
+  return REMOTE_ENDPOINTS[request.provider] ?? `${modelProvider(request.provider).defaultEndpoint}/chat/completions`;
+}
+
+/** Custom public destinations keep the same DNS/private-network policy as the
+ * existing host tools, in addition to exact URL scope and refusal of redirects. */
+export async function validateExternalAdviceRequestNetwork(request: ExternalAdviceClientRequest, signal: AbortSignal,
+  validate?: (url: URL) => Promise<void>): Promise<void> {
+  if (modelProvider(request.provider).endpointMode !== "public-https") return;
+  signal.throwIfAborted();
+  const url = new URL(externalAdviceRequestEndpoint(request));
+  if (validate) await validate(url);
+  else { const { assertSafeRemoteUrl } = await import("./brainService"); await assertSafeRemoteUrl(url); }
+  signal.throwIfAborted();
 }
 
 function requestBody(request: ExternalAdviceClientRequest): Record<string, unknown> {
@@ -108,7 +140,8 @@ function requestBody(request: ExternalAdviceClientRequest): Record<string, unkno
       generationConfig: { maxOutputTokens: request.maxOutputTokens } };
   }
   return { model: request.model, messages: [{ role: "user", content: request.text }],
-    ...(request.provider === "openrouter" ? { max_completion_tokens: request.maxOutputTokens, provider: { allow_fallbacks: false } } : { max_tokens: request.maxOutputTokens }), stream: true };
+    ...(request.provider === "openrouter" ? { max_completion_tokens: request.maxOutputTokens, provider: { allow_fallbacks: false } }
+      : request.provider === "groq" ? { max_completion_tokens: request.maxOutputTokens } : { max_tokens: request.maxOutputTokens }), stream: true };
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -132,6 +165,7 @@ async function readError(response: Response, credential?: string): Promise<strin
       chunks.push(value);
     }
   } catch { return `HTTP ${response.status}`; }
+  finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
   const bytes = new Uint8Array(Math.min(total, 64 * 1024)); let offset = 0;
   for (const chunk of chunks) { const take = Math.min(chunk.byteLength, bytes.byteLength - offset); bytes.set(chunk.subarray(0, take), offset); offset += take; if (offset === bytes.byteLength) break; }
   let message = new TextDecoder().decode(bytes);
@@ -147,7 +181,9 @@ interface SseEvent { event?: string; data: string }
 
 async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<SseEvent> {
   const reader = body.getReader(); const decoder = new TextDecoder();
-  const abort = () => { void reader.cancel(signal.reason).catch(() => undefined); };
+  let cancellation: Promise<void> | undefined;
+  const cancel = (): Promise<void> => cancellation ??= reader.cancel(signal.reason).catch(() => undefined);
+  const abort = () => { void cancel(); };
   signal.addEventListener("abort", abort, { once: true });
   let pending = "", eventName: string | undefined, data: string[] = [], rawBytes = 0, eventBytes = 0;
   const emit = (): SseEvent | undefined => {
@@ -189,7 +225,7 @@ async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal)
     }
     const final = emit(); if (final) yield final;
     signal.throwIfAborted();
-  } finally { signal.removeEventListener("abort", abort); reader.releaseLock(); }
+  } finally { signal.removeEventListener("abort", abort); await cancel(); reader.releaseLock(); }
 }
 
 function toolContent(value: unknown): boolean {
@@ -210,12 +246,27 @@ export class ExternalAdviceClient {
     const timer = setTimeout(() => timeout.abort(new Error(`External-advice request timed out after ${timeoutMs} ms.`)), timeoutMs);
     timer.unref?.();
     const combined = AbortSignal.any([signal, timeout.signal]);
-    try { return await this.streamBounded(request, onDelta, combined); }
-    finally { clearTimeout(timer); }
+    let lease: Awaited<ReturnType<NonNullable<ExternalAdviceClientOptions["acquireResources"]>>> | undefined;
+    try {
+      combined.throwIfAborted();
+      if (request.scope === "app-assistant" && request.brainId !== undefined) throw new Error("An app helper request cannot have a brain owner.");
+      lease = await this.options.acquireResources?.(request, combined);
+      if (request.scope === "app-assistant" && !lease) throw new Error("App helper resource admission is unavailable.");
+      combined.throwIfAborted();
+      if (isCliModelProvider(request.provider)) {
+        if (request.credential !== undefined || request.endpoint !== undefined) throw new Error("CLI authentication belongs to the CLI; API credentials/endpoints cannot be forwarded.");
+        if (!this.options.cliClient) throw new Error("The installed CLI model adapter is unavailable.");
+        return await this.options.cliClient.stream({ provider: request.provider, model: model(request.model), text: request.text,
+          maxOutputTokens: request.maxOutputTokens, ...(request.cliExecutable ? { executable: request.cliExecutable } : {}),
+          ...(request.localResidentBytes !== undefined ? { localResidentBytes: request.localResidentBytes } : {}) }, onDelta, combined);
+      }
+      return await this.streamBounded(request, onDelta, combined);
+    }
+    finally { clearTimeout(timer); await lease?.release(); }
   }
 
   private async streamBounded(request: ExternalAdviceClientRequest, onDelta: ExternalAdviceDeltaHandler, signal: AbortSignal): Promise<ExternalAdviceClientResult> {
-    const selectedProvider = provider(request?.provider), selectedModel = model(request?.model);
+    const selectedProvider = provider(request?.provider), selectedModel = modelProviderModelId(selectedProvider, request?.model);
     if (selectedProvider === "ollama") ollamaLocalModelId(selectedModel);
     if (typeof request.text !== "string" || !request.text.trim() || request.text.includes("\0") || Buffer.byteLength(request.text) > MAX_REQUEST_BYTES) {
       throw new Error("External-advice request text is empty or exceeds 4 MiB.");
@@ -224,9 +275,9 @@ export class ExternalAdviceClient {
       throw new Error("External-advice output tokens must be between 1 and 65,536.");
     }
     if (selectedProvider === "ollama" && request.credential) throw new Error("Local Ollama uses no API key; an unrelated credential cannot be forwarded.");
-    const credential = cleanCredential(request.credential, selectedProvider !== "openai-compatible-local" && selectedProvider !== "ollama");
+    const credential = cleanCredential(request.credential, modelProvider(selectedProvider).key === "required");
     const safe = { ...request, provider: selectedProvider, model: selectedModel, credential };
-    const endpoint = endpointFor(safe), headers: Record<string, string> = {
+    const endpoint = externalAdviceRequestEndpoint(safe), headers: Record<string, string> = {
       accept: "text/event-stream", "content-type": "application/json"
     };
     if (selectedProvider === "anthropic") { headers["x-api-key"] = credential!; headers["anthropic-version"] = "2023-06-01"; }
@@ -235,8 +286,11 @@ export class ExternalAdviceClient {
     if (selectedProvider === "openrouter") headers["x-openrouter-cache"] = "false";
     let response: Response;
     try {
-      response = await this.fetcher(endpoint, { method: "POST", headers, body: JSON.stringify(requestBody(safe)), signal, redirect: "manual" });
+      await validateExternalAdviceRequestNetwork(safe, signal, this.options.validateNetwork);
+      response = await this.fetcher(endpoint, { method: "POST", headers, body: JSON.stringify(requestBody(safe)), signal,
+        redirect: modelProvider(selectedProvider).endpointMode === "public-https" ? "error" : "manual" });
     } catch (error) { throw new Error(`External-advice request failed: ${cleanError(error, credential)}`); }
+    try {
     if (response.redirected || response.type === "opaqueredirect" || response.status >= 300 && response.status < 400) {
       throw new Error("External-advice request refused an authentication or endpoint redirect.");
     }
@@ -302,5 +356,6 @@ export class ExternalAdviceClient {
     if (!complete) throw new Error("External-advice stream ended without a completion event.");
     if (!output.trim()) throw new Error("External-advice provider returned no text.");
     return { text: output, ...(providerRequestId ? { providerRequestId } : {}), ...(finishReason ? { finishReason } : {}) };
+    } finally { await response.body?.cancel().catch(() => undefined); }
   }
 }

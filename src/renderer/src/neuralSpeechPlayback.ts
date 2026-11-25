@@ -35,6 +35,8 @@ export function createNeuralSpeechSynthesisAdapter(
       let cancelled = false;
       let finished = false;
       let accepted = false;
+      let producerFinished = false;
+      let cancellationRequested = false;
       let jobId: string | undefined;
       let player: NeuralWavePlayer | undefined;
       let unsubscribe: (() => void) | undefined;
@@ -43,11 +45,17 @@ export function createNeuralSpeechSynthesisAdapter(
         active.delete(cancel);
         if (player) { player.onplaying = null; player.onended = null; player.onerror = null; }
       };
+      const cancelProducer = (): void => {
+        if (!jobId || accepted || producerFinished || cancellationRequested) return;
+        cancellationRequested = true;
+        void api.cancel(jobId).catch(() => undefined);
+      };
       const fail = (error: unknown): void => {
         if (cancelled || finished) return;
         finished = true;
         cleanup();
         player?.pause();
+        cancelProducer();
         handlers.onError(error instanceof Error ? error.message : String(error));
       };
       const cancel = (): void => {
@@ -56,17 +64,18 @@ export function createNeuralSpeechSynthesisAdapter(
         player?.pause();
         if (player) player.src = "";
         cleanup();
-        if (jobId && !accepted) void api.cancel(jobId).catch(() => undefined);
+        cancelProducer();
       };
       const receive = (job: RuntimeJob): void => {
         if (job.brainId !== owner || job.kind !== "audio" ||
             (job.speechRequestId !== requestId && job.id !== jobId)) return;
         jobId = job.id;
-        if (cancelled) {
-          if (!["complete", "cancelled", "failed"].includes(job.state)) void api.cancel(job.id).catch(() => undefined);
+        producerFinished = ["complete", "cancelled", "failed"].includes(job.state);
+        if (cancelled || finished) {
+          cancelProducer();
           return;
         }
-        if (accepted || finished) return;
+        if (accepted) return;
         if (job.state === "failed" || job.state === "cancelled") {
           fail(new Error(job.error ?? "Same-brain waveform generation did not complete.")); return;
         }

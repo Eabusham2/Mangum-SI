@@ -18,7 +18,7 @@ export function ToolActionPicker({ description, action, disabled, onChange }: {
   return <>
     <label><span>Action</span>{description?.actions.length ? <select aria-label="Tool action" disabled={disabled} value={action} onChange={event => onChange(event.target.value)}>
       {!description.actions.includes(action) ? <option value={action}>{action || "Choose an action"}</option> : null}
-      {description.actions.map(value => <option key={value} value={value}>{value}</option>)}
+      {description.actions.map(value => <option key={value} value={value}>{description.actionTitles?.[value] ?? value}</option>)}
     </select> : <input aria-label="Tool action" value={action} disabled={disabled} onChange={event => onChange(event.target.value)} />}</label>
     {schema ? <details open={fieldsOpen} onToggle={event => setFieldsOpen(event.currentTarget.open)}><summary>Declared action fields</summary>{fieldsOpen ? <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 220, overflow: "auto" }}>{JSON.stringify(schema, null, 2)}</pre> : null}</details> : null}
     {description?.source === "unregistered" ? <p role="status">This saved tool is not currently registered.</p> : null}

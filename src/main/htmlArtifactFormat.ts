@@ -93,13 +93,15 @@ export function htmlArtifactContentSha256(value: HtmlArtifactContent): string {
 
 export function normalizeHtmlArtifactContent(value: unknown): HtmlArtifactContent {
   const row = object(value, "HTML artifact");
-  exactKeys(row, ["title", "html", "css", "script", "tools", "height"], "HTML artifact");
+  exactKeys(row, ["title", "html", "css", "script", "chatDraft", "tools", "height"], "HTML artifact");
   const normalizedScript = script(row.script);
   const normalizedTools = tools(row.tools);
   const normalizedCss = css(row.css);
   if (normalizedTools.length && !normalizedScript) {
     throw new Error("Only a scripted HTML artifact may request host tools.");
   }
+  if (row.chatDraft !== undefined && typeof row.chatDraft !== "boolean" || row.chatDraft === true && !normalizedScript)
+    throw new Error("Only a scripted HTML artifact may opt in to proposing a chat draft.");
   const height = row.height === undefined ? 360 : Number(row.height);
   if (!Number.isSafeInteger(height) || height < 160 || height > 1_200) {
     throw new Error("HTML artifact height must be an integer from 160 through 1200 pixels.");
@@ -111,6 +113,7 @@ export function normalizeHtmlArtifactContent(value: unknown): HtmlArtifactConten
     html: html(row.html),
     ...(normalizedCss ? { css: normalizedCss } : {}),
     ...(normalizedScript ? { script: normalizedScript } : {}),
+    ...(row.chatDraft === true ? { chatDraft: true as const } : {}),
     tools: normalizedTools,
     height
   };
@@ -118,7 +121,7 @@ export function normalizeHtmlArtifactContent(value: unknown): HtmlArtifactConten
 
 export function validateHtmlArtifactContent(value: unknown): HtmlArtifactContent {
   const row = object(value, "Saved HTML artifact");
-  exactKeys(row, ["format", "version", "title", "html", "css", "script", "tools", "height"], "Saved HTML artifact");
+  exactKeys(row, ["format", "version", "title", "html", "css", "script", "chatDraft", "tools", "height"], "Saved HTML artifact");
   if (row.format !== HTML_ARTIFACT_CONTENT_FORMAT || row.version !== HTML_ARTIFACT_CONTENT_VERSION) {
     throw new Error("Unsupported saved HTML artifact format.");
   }
@@ -127,6 +130,7 @@ export function validateHtmlArtifactContent(value: unknown): HtmlArtifactContent
     html: row.html,
     ...(row.css === undefined ? {} : { css: row.css }),
     ...(row.script === undefined ? {} : { script: row.script }),
+    ...(row.chatDraft === undefined ? {} : { chatDraft: row.chatDraft }),
     tools: row.tools,
     height: row.height
   });

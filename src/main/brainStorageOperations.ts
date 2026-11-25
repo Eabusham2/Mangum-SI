@@ -40,6 +40,10 @@ function safeCount(value: number | undefined, fallback: number): number {
 
 export class BrainStorageOperationSession extends EventEmitter {
   readonly controller = new AbortController();
+  private resolveSettled!: () => void;
+  private cleanupFinished = false;
+  /** Resolves only after the owning handler has finished its cleanup. */
+  readonly settled = new Promise<void>(resolve => { this.resolveSettled = resolve; });
   private readonly startedAtMs: number;
   private pauseRequested = false;
   private resumeWaiters = new Set<() => void>();
@@ -244,16 +248,22 @@ export class BrainStorageOperationSession extends EventEmitter {
           : String(error)
     );
   }
+
+  get isSettled(): boolean { return this.cleanupFinished; }
+  finish(): void { this.cleanupFinished = true; this.resolveSettled(); }
 }
 
 export class BrainStorageOperationManager extends EventEmitter {
   private readonly sessions = new Map<string, BrainStorageOperationSession>();
+  private admissionOpen = true;
+  private draining?: Promise<void>;
 
   create(
     operationId: string,
     kind: BrainStorageOperationKind,
     sourceBrainId?: string
   ): BrainStorageOperationSession {
+    if (!this.admissionOpen) throw new Error("Storage work is closing; wait for shutdown or retry after it is cancelled.");
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(operationId)) {
       throw new Error("Invalid storage operation id.");
     }
@@ -289,6 +299,23 @@ export class BrainStorageOperationManager extends EventEmitter {
     for (const session of this.sessions.values()) session.cancel();
   }
 
+  /** Stop new work first, then wait for each handler's final cleanup boundary. */
+  cancelAllAndWait(): Promise<void> {
+    this.admissionOpen = false;
+    if (this.draining) return this.draining;
+    const owned = [...this.sessions.values()];
+    for (const session of owned) session.cancel();
+    const pending = Promise.all(owned.map(session => session.settled)).then(() => undefined);
+    this.draining = pending;
+    void pending.finally(() => { if (this.draining === pending) this.draining = undefined; });
+    return pending;
+  }
+
+  resumeAdmissions(): void {
+    if (this.draining) throw new Error("Storage cleanup has not settled yet.");
+    this.admissionOpen = true;
+  }
+
   finish(operationId: string): void {
     const session = this.sessions.get(operationId);
     if (!session) return;
@@ -296,10 +323,11 @@ export class BrainStorageOperationManager extends EventEmitter {
     if (current.state !== "complete" && current.state !== "failed" && current.state !== "cancelled") {
       return;
     }
+    session.finish();
     while (this.sessions.size > 256) {
-      const oldest = this.sessions.keys().next().value;
-      if (!oldest || oldest === operationId) break;
-      this.sessions.delete(oldest);
+      const retired = [...this.sessions].find(([id, value]) => id !== operationId && value.isSettled);
+      if (!retired) break;
+      this.sessions.delete(retired[0]);
     }
   }
 

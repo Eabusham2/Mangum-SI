@@ -91,6 +91,10 @@ export interface UserQuestionRecord {
   suggestedResponse?: UserQuestionResponse;
   source?: UserQuestionSource;
   requestSha256: string;
+  /** Trusted host-only consent: a timer or suggested answer cannot authorize cleanup. */
+  explicitResponseRequired?: true;
+  /** This control answer is acknowledged without ordinary neural result learning. */
+  deliveryPolicy?: "native-unlearning-consent";
   status: UserQuestionStatus;
   createdAt: string;
   updatedAt: string;

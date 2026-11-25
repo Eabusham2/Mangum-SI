@@ -61,7 +61,7 @@ connected by invented band-to-band pathways.
   separate repeated/self contacts, exact weighted metadata, stable/orbiting
   geometry, aggregate aliases, no guessed firing, exact descriptor-driven
   cortical ranges, separated repeated capacity and result-key invalidation.
-- `engine.tests.test_cortical_viewer_evidence`: **5 cases / 25 ms**. Tiny
+- `tests.engine.test_cortical_viewer_evidence`: **5 cases / 25 ms**. Tiny
   safe-tensor files and non-neural fake owners establish bias endpoint identity,
   link validation, known-base/repeated capacity reporting, invalid-token paging
   rejection and capture-ID/actual-axis behavior.
@@ -76,55 +76,3 @@ No model constructor, neural forward, initial training, user corpus, device
 capture, closed suite, load benchmark, CI or release ran in this slice. These
 checks establish source/render-data contracts, not real trained activity,
 whole-model latency, screenshot acceptance or all-platform operation.
-
-## Specific CUA states for the root lane
-
-The root can serve `work/brain-map-evidence/viewport.html` with its existing
-local Vite server. Query options are `theme=light|dark`, `width=320` and `dim=3d`.
-The fixture is explicitly synthetic and never claims trained activity.
-
-1. Sparse map: select one real node, switch 2D→3D, drag and use arrow/reset
-   buttons, return to 2D; selection and external page controls stay usable.
-2. Repeated weighted contacts: hover/focus each independent curve and confirm
-   original endpoint IDs, sign, strength, plasticity and ordinals. Aggregate
-   records must not say their display sign is an individual learned sign.
-3. At 320 px width and in light/dark themes, check the dimension/orbit toolbar,
-   explanatory scope line, paging controls and selected-node text for overlap.
-4. Cortical map: select weight and bias owners, then search/switch groups,
-   switch brain or provoke an inspection failure. Old selection/count/trits
-   must not remain as if they belonged to the new query.
-5. Navigate to a far paged/slot offset, then a new module. Scroll starts at the
-   new viewport; tombstone-only repeated pages still allow Next.
-6. Observe an already loaded real forward owner, switch viewport/toggle quickly,
-   and confirm actual output-axis labels. An unloaded/storage-only owner stays
-   unavailable. No brain is loaded solely to inspect it.
-7. Until real per-contact spike identity exists, every such edge says firing
-   unobserved; nonzero signs or strong weights must never create a firing flash.
-
-Actual LIF/router event capture is a separate follow-through. It must preserve
-real owner/channel identity and never assign spikes to semantic UUIDs by
-similarity, confidence or an arbitrary activation threshold.
-
-## Focused visual follow-through from the root lane
-
-The root's CUA inspection confirmed an actual min-content sizing defect:
-the 320 px fixture grew to 676.921875 px and clipped its toolbar. Removing the
-aspect-ratio/min-height width expansion and measuring the actual SVG meet-scale
-now keeps the graph within its parent, preserves readable selected labels and
-44 screen-px hit targets, and hides only optional narrow unselected text.
-Two new sizing-helper cases passed in 2 ms; the earlier 12 cases were not rerun.
-
-At the same narrow state, root observed an actual 318×440 SVG inside the 320 px
-fixture and 14 px measured label height; selection and rotation worked. The
-desktop dark/right-rotated state then revealed a distinct selected-label/cluster
-text collision. Screen-space label/count suppression now reserves selected text
-first and retains every real node/contact/title/inspector record. Two new
-collision cases passed in 15 ms. Root retested only that affected desktop state:
-the selected label was readable, optional overlapping text was suppressed and
-all four nodes/six contacts retained accessibility records.
-
-Screenshots are retained in `test-results/brain-map-ui-manual`, including
-`01-narrow-before-sizing.jpg`, the accepted 02/03 narrow states,
-`04-desktop-dark.jpg` and `05-desktop-label-collision-fixed.jpg`. These are
-synthetic real-component visual checks, not an actual model firing or an
-all-theme/all-platform UI acceptance claim.

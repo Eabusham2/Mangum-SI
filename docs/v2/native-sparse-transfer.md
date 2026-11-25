@@ -151,7 +151,7 @@ These are reported focused runs, not a whole-suite or release claim:
   385 ms. One later `cancelled-unapplied` case passed in 91 ms with the previous
   nine skipped: 10 distinct Node cases total. They use tiny owned SQLite and a
   synthetic native bridge, not a real neural owner.
-- `engine/tests/test_sparse_substrate_transfer.py`: an initial run exposed a
+- `tests/engine/test_sparse_substrate_transfer.py`: an initial run exposed a
   genuine list-index versus paged-index dispatch error (4 passed, 3 errored).
   The affected three passed in 69 ms after repair. A stricter native metadata/
   fingerprint guard plus one new case later produced five affected passes in

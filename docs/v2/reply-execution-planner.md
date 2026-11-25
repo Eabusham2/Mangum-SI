@@ -83,7 +83,7 @@ do not pretend to inventory facts or expose hidden chain-of-thought.
 
 ## Focused evidence
 
-Seventeen distinct new cases in `engine/tests/test_reply_execution_planner.py`
+Seventeen distinct new cases in `tests/engine/test_reply_execution_planner.py`
 passed across affected selections. They import stdlib-only modules under an
 isolated test package, use inert metadata/clocks/callbacks, actual Events and a
 tiny real SQLite effect ledger, and inspect the actual chat/generation/Worker

@@ -207,7 +207,7 @@ def _verified_forward_from_staging(
     except (ValueError, OSError):
         observed = None
     if observed is not None:
-        with sqlite3.connect(verification_path) as connection:
+        with closing(sqlite3.connect(verification_path)) as connection, connection:
             from .paged_forward_index import iter_entries
             for entry in iter_entries(store, observed):
                 row = connection.execute(
@@ -222,7 +222,7 @@ def _verified_forward_from_staging(
     def guard(size: int) -> bool:
         _reserve(disk_reserve, size, "verified forward cache publication")
         return True
-    with sqlite3.connect(verification_path) as connection:
+    with closing(sqlite3.connect(verification_path)) as connection, connection:
         size = connection.execute("SELECT COALESCE(MAX(LENGTH(entry_json)),0) FROM rebuild_forward_entries").fetchone()[0]
         _reserve(memory_reserve, 4 * int(size) + 4096, "verified bounded forward group reconstruction")
         entries = (json.loads(row[0]) for row in connection.execute(
@@ -558,7 +558,9 @@ def rebuild_committed_paged_cache(
             # Drop each shard page before fetching the next one.
             first = None
         verification_path = staged_directory / "verification.sqlite3"
-        with sqlite3.connect(verification_path) as connection:
+        # A SQLite transaction context does not close its file handle. Retire
+        # the staging handles before unlink, publication or failure cleanup.
+        with closing(sqlite3.connect(verification_path)) as connection, connection:
             connection.execute(
                 "CREATE TABLE rebuild_assembly_rows ("
                 "ordinal INTEGER PRIMARY KEY,record_json BLOB NOT NULL,assembly_id TEXT NOT NULL UNIQUE)"
@@ -640,7 +642,7 @@ def rebuild_committed_paged_cache(
         after = -1
         next_ordinal = 0
         while True:
-            with sqlite3.connect(verification_path) as connection:
+            with closing(sqlite3.connect(verification_path)) as connection, connection:
                 page = connection.execute(
                     "SELECT ordinal,record_json FROM rebuild_assembly_rows "
                     "WHERE ordinal>? ORDER BY ordinal LIMIT 64", (after,),
@@ -660,7 +662,7 @@ def rebuild_committed_paged_cache(
         if next_ordinal != expected["assemblies"]:
             raise ValueError("assembly persistence ordinal count mismatch")
 
-        with sqlite3.connect(verification_path) as connection:
+        with closing(sqlite3.connect(verification_path)) as connection, connection:
             if connection.execute("SELECT COUNT(*) FROM rebuild_synapse_ids").fetchone()[0] != expected["synapses"]:
                 raise ValueError("synapse shard global ID count mismatch")
         forward_index = _verified_forward_from_staging(
@@ -669,7 +671,7 @@ def rebuild_committed_paged_cache(
         )
         endpoint_index.finish_rebuild(pointer, synapse_shards, forward_sha256=forward_index["contentSha256"])
         verification_path.unlink()
-        with sqlite3.connect(staged_path) as connection:
+        with closing(sqlite3.connect(staged_path)) as connection, connection:
             if connection.execute("SELECT COUNT(*) FROM progress_checkpoints").fetchone()[0] != 0:
                 raise ValueError("rebuilt cache unexpectedly contains an ingestion cursor")
         status = index.status()
@@ -694,7 +696,7 @@ def rebuild_committed_paged_cache(
         install_generation_journal(staged_path, store, pointer,
                                    disk_reserve=working_disk_reserve)
         index.discard_or_reconcile_uncommitted(generation_id)
-        with sqlite3.connect(staged_path) as connection:
+        with closing(sqlite3.connect(staged_path)) as connection, connection:
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("rebuilt SQLite cache failed integrity check")
             busy, _log, _checkpointed = connection.execute(
@@ -921,7 +923,7 @@ def finish_verified_index_from_loaded_vectors(
     observed_assemblies = 0
     observed_synapses = 0
     verification_path = prepared.staged_directory / "verification.sqlite3"
-    with sqlite3.connect(verification_path) as connection:
+    with closing(sqlite3.connect(verification_path)) as connection, connection:
         connection.execute(
             "CREATE TABLE rebuild_assembly_rows ("
             "ordinal INTEGER PRIMARY KEY,record_json BLOB NOT NULL,assembly_id TEXT NOT NULL UNIQUE)"
@@ -1007,7 +1009,7 @@ def finish_verified_index_from_loaded_vectors(
     after = -1
     ordinal_expected = 0
     while True:
-        with sqlite3.connect(verification_path) as connection:
+        with closing(sqlite3.connect(verification_path)) as connection, connection:
             page = connection.execute(
                 "SELECT ordinal,record_json FROM rebuild_assembly_rows "
                 "WHERE ordinal>? ORDER BY ordinal LIMIT 64", (after,),
@@ -1038,7 +1040,7 @@ def finish_verified_index_from_loaded_vectors(
                 after = ordinal
     if ordinal_expected != expected["assemblies"]:
         raise ValueError("assembly persistence ordinal count mismatch")
-    with sqlite3.connect(verification_path) as connection:
+    with closing(sqlite3.connect(verification_path)) as connection, connection:
         if connection.execute("SELECT COUNT(*) FROM rebuild_synapse_ids").fetchone()[0] != expected["synapses"]:
             raise ValueError("synapse shard global ID count mismatch")
     forward_index = _verified_forward_from_staging(
@@ -1047,7 +1049,7 @@ def finish_verified_index_from_loaded_vectors(
     )
     endpoint_index.finish_rebuild(prepared.pointer, synapse_shards, forward_sha256=forward_index["contentSha256"])
     verification_path.unlink()
-    with sqlite3.connect(staged_path) as connection:
+    with closing(sqlite3.connect(staged_path)) as connection, connection:
         if connection.execute("SELECT COUNT(*) FROM progress_checkpoints").fetchone()[0] != 0:
             raise ValueError("rebuilt cache unexpectedly contains an ingestion cursor")
     status = index.status()
@@ -1093,7 +1095,7 @@ def finish_verified_index_from_loaded_vectors(
         loaded_substrate._validate_packed_vector_identity()
         loaded_substrate._paged_load_incomplete = False
         del loaded_substrate._deferred_lazy_synapse_shards
-    with sqlite3.connect(staged_path) as connection:
+    with closing(sqlite3.connect(staged_path)) as connection, connection:
         if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("rebuilt SQLite cache failed integrity check")
         busy, _log, _checkpointed = connection.execute(

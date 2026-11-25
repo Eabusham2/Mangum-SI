@@ -1,6 +1,8 @@
 import type { LiveVoiceCapabilities, LiveVoicePreferences, LiveVoiceDeliveryMode, LiveVoicePace } from "./liveVoice";
 
 export const NATIVE_SPEECH_OUTPUT_THRESHOLD = 200_000_000_000;
+export const NATIVE_SPEECH_INPUT_MIN_TPS = 200;
+export const VOICE_GENERATION_WINDOW_MS = 30 * 60_000;
 export type VoiceRoutePreference = "auto" | "platform" | "native";
 
 /** Host presentation settings, never behavioral instructions or learned state. */
@@ -39,6 +41,8 @@ export interface NativeVoiceParameterEvidence {
 export interface InstanceVoiceSnapshot extends InstanceVoicePreferences {
   parameterEvidence: NativeVoiceParameterEvidence | null;
   parameterDetail: string;
+  /** Current host process only; imported or inherited performance is not evidence of this host's speed. */
+  recentGenerationTps?: number | null;
 }
 export interface InstanceVoiceUpdateRequest {
   brainId: string;
@@ -86,7 +90,7 @@ export function instanceVoiceSettingsFromLegacy(value: unknown): InstanceVoiceSe
 export interface ResolvedVoiceRoute {
   requested: VoiceRoutePreference;
   route: "platform" | "native" | null;
-  reason: "manual" | "platform-auto-input" | "automatic-through-200b" |
+  reason: "manual" | "platform-auto-input" | "automatic-native-input" | "automatic-through-200b" |
     "automatic-above-200b" | "awaiting-native-accounting";
   available: boolean;
   detail: string;
@@ -99,11 +103,12 @@ export interface ResolvedInstanceVoice {
   controllerPreferences: LiveVoicePreferences | null;
 }
 
-/** The size threshold applies to output only. No unavailable route falls back. */
+/** Auto input evaluates current capability, size and speed. Explicit native routes never fall back. */
 export function resolveInstanceVoice(
   settings: InstanceVoiceSettings,
   evidence: NativeVoiceParameterEvidence | null,
-  capabilities: LiveVoiceCapabilities & { nativeAudioChatInput?: boolean }
+  capabilities: LiveVoiceCapabilities & { nativeAudioChatInput?: boolean },
+  recentGenerationTps: number | null = null
 ): ResolvedInstanceVoice {
   const selected = validateInstanceVoiceSettings(settings);
   const completeEvidence = evidence?.source === "committed-native-parameter-accounting" &&
@@ -114,19 +119,27 @@ export function resolveInstanceVoice(
   const count = completeEvidence && evidence &&
     Number.isSafeInteger(evidence.totalNeuralParameters) && evidence.totalNeuralParameters >= 0
     ? evidence.totalNeuralParameters : null;
-  const inputRoute = selected.input === "native" ? "native" : "platform";
+  const nativeInputAvailable = capabilities.microphoneCapture && capabilities.neuralListening && capabilities.nativeAudioChatInput === true;
+  const fast = recentGenerationTps !== null && Number.isFinite(recentGenerationTps) && recentGenerationTps >= NATIVE_SPEECH_INPUT_MIN_TPS;
+  const large = count !== null && count > NATIVE_SPEECH_OUTPUT_THRESHOLD;
+  const automaticNativeInput = selected.input === "auto" && large && fast && nativeInputAvailable;
+  const inputRoute = selected.input === "native" || automaticNativeInput ? "native" : "platform";
   const outputRoute = selected.output === "auto"
     ? count === null ? null : count > NATIVE_SPEECH_OUTPUT_THRESHOLD ? "native" : "platform"
     : selected.output;
   const inputAvailable = capabilities.microphoneCapture && (inputRoute === "platform"
-    ? capabilities.speechRecognition : capabilities.neuralListening && capabilities.nativeAudioChatInput === true);
+    ? capabilities.speechRecognition : nativeInputAvailable);
   const outputAvailable = outputRoute === "native" ? capabilities.neuralVoice
     : outputRoute === "platform" ? capabilities.speechSynthesis : false;
+  const platformInputDetail = selected.input !== "auto" ? "Platform speech recognition is selected."
+    : !large ? "Automatic input uses platform recognition until the brain is measured above 200B parameters."
+      : !fast ? `Automatic input uses platform recognition until the recent 30-minute average reaches ${NATIVE_SPEECH_INPUT_MIN_TPS} tokens/sec.`
+        : "Automatic input uses platform recognition because direct audio input is not available on this host.";
   const input: ResolvedVoiceRoute = { requested: selected.input, route: inputRoute,
-    reason: selected.input === "auto" ? "platform-auto-input" : "manual", available: inputAvailable,
+    reason: automaticNativeInput ? "automatic-native-input" : selected.input === "auto" ? "platform-auto-input" : "manual", available: inputAvailable,
     detail: inputAvailable ? inputRoute === "native"
       ? "Same-brain raw audio conversation input is selected; no platform transcript is substituted."
-      : "Platform speech recognition is selected."
+      : platformInputDetail
       : inputRoute === "native" ? "Direct same-brain audio conversation input is unavailable. An assisted raw-audio observation plus platform transcript is not a native conversation route; no platform fallback was substituted."
         : "Platform microphone capture or speech recognition is unavailable." };
   const output: ResolvedVoiceRoute = { requested: selected.output, route: outputRoute,

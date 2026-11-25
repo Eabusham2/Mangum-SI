@@ -10,15 +10,15 @@ const normalized = (text: string): string => `${text.replace(/\r\n?/g, "\n").tri
 const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
   ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => [key, canonical(child)])) : value;
 
-it("binds exact pack24 regional instructions and eight public records without invented hardware or activation outcomes", () => {
+it("binds exact pack28 regional instructions and twenty-four public records without invented hardware or activation outcomes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ version: 24, id: "omni-v2-user-documentation-24", format: "omni-ordinary-document-curriculum",
+  expect(pack).toMatchObject({ version: 28, id: "omni-v2-user-documentation-28", format: "omni-ordinary-document-curriculum",
     sourceKind: "project-authored-user-documentation", ordinaryNeuralLearning: true, hiddenPrompt: false, behavioralPersona: false,
     preferenceLabels: false, rewardModel: false, executedHostActions: false });
   expect(pack.records.map(row => row.path)).toEqual([
     "docs/v2/USER_GUIDE.md", "docs/v2/INTEGRATIONS.md", "docs/v2/plugins.md", "docs/v2/html-artifacts.md",
     "docs/v2/executable-training-parsers.md", "docs/v2/managed-environments.md", "docs/v2/clipboard.md",
-    "docs/v2/api-teacher-model-discovery.md"
+    "docs/v2/api-teacher-model-discovery.md", "docs/v2/adobe-connected-apps.md", "docs/v2/administrator-access.md", "docs/v2/model-catalog.md", "docs/v2/brain-abilities.md", "docs/TRAINING.md", "docs/v2/learning.md", "docs/v2/navigation.md", "docs/v2/skill-learning.md", "docs/v2/USER_PROFILE.md", "docs/v2/agent-forks.md", "docs/v2/remote-hosting.md", "docs/v2/calendars.md", "docs/v2/everyday-utilities.md", "docs/v2/mobile-companions.md", "docs/v2/trusted-backend-addons.md", "docs/v2/mcp.md"
   ]);
   for (const row of pack.records) {
     const content = normalized(readFileSync(resolve(row.path), "utf8"));
@@ -29,15 +29,11 @@ it("binds exact pack24 regional instructions and eight public records without in
   const { sha256, records, ...metadata } = pack;
   expect(sha256).toBe(hash(JSON.stringify(canonical({ ...metadata, records: records.map(({ content: _content, ...row }) => row) }))));
   const guide = records.find(row => row.id === "user-guide")!.content, integrations = records.find(row => row.id === "integrations")!.content;
-  for (const text of ["### Manual regional execution", "Draft multiple routes", "Save memory & storage", "Activate reviewed routes",
-    "Saved preferences do not arm a lease", "separately chosen global RAM policy", "not native CUDA compute",
-    "Automatic placement uses the separate control below", "Retained device-cache/context migration",
-    "concurrent\ndevice execution", "thirteen individually registered operation kinds",
-    "Mutable\nmemory and learning state stays with its actual owner"])
-    expect(guide).toContain(text);
-  for (const text of ["Pack version 24", "window.omni.regionalExecution", "activate({ brainId, reviewId })", "deactivate({ brainId, epoch })",
-    "opaque current review ID", "never exported, copied", "packed-cpu-tile-fallback", "nativeComputeSupported:false",
-    "no regional\ntraining", "native-mixed-sequential", "actual Worker request",
-    "training do not advertise this mixed mode", "not privately replay or relocate"])
-    expect(integrations).toContain(text);
+  for (const text of ["device-resources.md", "manual-regional-execution.md", "native-operation-auto.md",
+    "packed CPU-tile fallback"]) expect(guide.includes(text), text).toBe(true);
+  for (const text of ["window.omni.regionalExecution", "activate({ brainId, reviewId })", "deactivate({ brainId, epoch })",
+    "current review", "never exported or copied", "packed-cpu-tile-fallback", "nativeComputeSupported:false",
+    "do not provide regional training", "native-mixed-sequential",
+    "Perception, media and training do not use that mixed mode", "memory, learning and publication owners"])
+    expect(integrations.includes(text), text).toBe(true);
 });

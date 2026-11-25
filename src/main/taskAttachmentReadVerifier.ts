@@ -128,7 +128,7 @@ export class TaskAttachmentReadVerifier {
 
   async withVerifiedFile<T>(binding: TaskAttachmentReadBinding, assertAuthority: () => Promise<void>,
     operation: (file: FileHandle) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (!SHA.test(binding.contentSha256) || !SHA.test(binding.authorityKey) || !Number.isSafeInteger(binding.bytes) || binding.bytes < 1) {
+    if (!SHA.test(binding.contentSha256) || !SHA.test(binding.authorityKey) || !Number.isSafeInteger(binding.bytes) || binding.bytes < 0) {
       throw new Error("Attachment read binding is invalid.");
     }
     signal?.throwIfAborted(); await assertAuthority();

@@ -7,6 +7,12 @@ ordinary shell, install a runtime, download an image, run a repository setup
 script, adopt an existing user environment, or imply that all host/guest
 isolation has been certified.
 
+## Use an environment
+
+Ask the brain to check sandbox or VM availability, then to create and run work in an environment. Review the requested command and resource allocation when prompted. Use status to inspect it and Stop to end its work.
+
+The required runtime must already be installed. For a VM, attach the local image you want to use. An unavailable adapter is reported in the result. A VM can keep running after the brain is unloaded; check its status and stop it explicitly when finished.
+
 ## Tool lifecycle
 
 Both tools provide `capabilities`, `create`, `list`, `status`, `load`, `run`,
@@ -50,7 +56,7 @@ not being Off.
 
 ## Sandbox adapters
 
-On current macOS source, the local adapter is `/usr/bin/sandbox-exec` when it
+On macOS, the local adapter is `/usr/bin/sandbox-exec` when it
 actually exists. Apple’s local manual marks this command deprecated, and Studio
 reports that fact. The generated profile disables network, allows writes only
 inside the owned workspace, denies reads of user/volume/network/temp roots
@@ -67,8 +73,7 @@ On Windows, Studio can use Microsoft's already-installed Windows Sandbox CLI
 on a compatible Windows 11 24H2-or-later host. It resolves `wsb.exe` from the
 exact Microsoft Windows Sandbox package family under the standard protected
 WindowsApps location and requires Windows Authenticode to report a valid
-signature; the generic executable finder/PATH cannot authorize it, and an
-injected test resolver is not production discovery. Nonstandard OS/package
+signature; the generic executable finder/PATH cannot authorize it. Nonstandard OS/package
 locations fail closed rather than trusting an environment-provided executable.
 A read-only, recognized and untruncated `wsb list --raw` probe must also succeed. Studio does
 not enable the optional Windows feature, restart Windows, install an edition,
@@ -137,36 +142,9 @@ Permanent instance deletion first cancels environment operations, refuses to
 continue if a managed VM cannot be stopped, and then removes that exact
 installation-private VM runtime before deleting the confirmed brain directory.
 
-## Recorded evidence and limits
+## Platform references
 
-Focused source tests cover checksummed SQLite state, request idempotence,
-interrupted recovery, cancellation/Stop, ToolExecutor Off/Ask/Auto routing,
-declared schemas, dormant copy/merge, and a pure injected Lima command path.
-The Lima fixture verifies a local `file:` digest, private clean runtime
-environment, no remote-template/URL/mount/user-provision/credential operand, and exact
-create/start/shell/stop command construction; it does not boot a real VM.
-
-One actual bounded macOS `sandbox-exec` fixture ran `/usr/bin/true`, proved a
-synthetic host environment value did not cross, wrote one file inside its owned
-workspace, and was denied reading a controlled file outside that workspace.
-It ran no user program, model, provider, download, user setup script, or privileged
-change.
-
-Seven focused Windows adapter cases use an injected CLI process boundary to
-verify hardened configuration, exact UUID selection, refusal to adopt/stop an
-unrelated Sandbox, trusted executable provenance, serialized cross-brain Start,
-crash-surviving-command and failed-Stop disposal, disposable Stop/reload, command construction,
-typed unavailable guest output, and cancellation by whole-owned-Sandbox teardown.
-They do not boot Windows Sandbox, verify a particular Windows edition/package,
-or prove the undocumented `--raw` JSON shape; parsing therefore binds the
-exact UUID and treats unrecognized status as unknown.
-
-Real Lima boot/guest execution, Linux bubblewrap, an actual Windows Sandbox
-boot/exec/Stop, hostile sandbox certification, crash behavior of every
-external runtime, packaged platform acceptance, CI, signing, and release
-remain open.
-
-Primary Windows references: [Windows Sandbox CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli),
+Windows documentation: [Windows Sandbox CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli),
 [supported editions and disposable/single-instance behavior](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/),
 [installation prerequisites](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install),
 and [configuration controls](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file).

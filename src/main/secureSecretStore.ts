@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -32,6 +32,8 @@ function emptyDocument(): SecretDocument {
  */
 export class SecureSecretStore {
   private readonly session = new Map<string, string>();
+  private readonly sessionNonce = randomUUID();
+  private readonly sessionRevisions = new Map<string, string>();
   private mutationQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -97,6 +99,7 @@ export class SecureSecretStore {
     }
     if (!this.protector.available()) {
       this.session.set(safeId, clean);
+      this.sessionRevisions.set(safeId, randomUUID());
       return "session";
     }
     return this.serializeMutation<"encrypted">(async () => {
@@ -104,6 +107,7 @@ export class SecureSecretStore {
       document.records[safeId] = this.protector.encrypt(clean).toString("base64");
       await this.writeDocument(document);
       this.session.delete(safeId);
+      this.sessionRevisions.delete(safeId);
       return "encrypted" as const;
     });
   }
@@ -127,9 +131,31 @@ export class SecureSecretStore {
     return (await this.get(id)) !== undefined;
   }
 
+  /** Opaque credential authority metadata; never decrypts or reflects a secret. */
+  async revision(id: string): Promise<string | undefined> {
+    const safeId = requireSecretId(id);
+    await this.mutationQueue;
+    if (this.session.has(safeId)) {
+      const revision = this.sessionRevisions.get(safeId);
+      if (!revision) throw new Error("Session credential revision is unavailable.");
+      return createHash("sha256").update(JSON.stringify([
+        "omni-secret-revision-v1", "session", safeId, this.sessionNonce, revision
+      ])).digest("hex");
+    }
+    let document: SecretDocument;
+    try { document = await this.readDocument(); }
+    catch { throw new Error("Credential revision metadata is unavailable."); }
+    const encoded = document.records[safeId];
+    if (!encoded) return undefined;
+    return createHash("sha256").update(JSON.stringify([
+      "omni-secret-revision-v1", "encrypted", safeId, encoded
+    ])).digest("hex");
+  }
+
   async remove(id: string): Promise<boolean> {
     const safeId = requireSecretId(id);
     let removed = this.session.delete(safeId);
+    this.sessionRevisions.delete(safeId);
     if (!this.protector.available()) return removed;
     return this.serializeMutation(async () => {
       const document = await this.readDocument();

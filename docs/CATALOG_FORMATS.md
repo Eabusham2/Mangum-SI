@@ -94,85 +94,27 @@ downloaded from HTTPS. A catalog entry can pin its SHA-256 digest. Remote
 downloads use the same public-network/redirect guard and bounded reader as
 other catalog imports.
 
-## `.omnipack` modality pack
+## Native imagination, not modality-weight packs
 
-An `.omnipack` is a ZIP file containing exactly four paths:
+Image, audio, and video generation use the selected OmniCortex brain's own
+native regions and learned state. Partial `.omnipack` installation is not
+supported. Learn from media data, import a complete compatible native `.omni`,
+or use a reviewed whole-brain merge instead of replacing a modality with a
+separate weight bundle.
 
-```text
-manifest.json
-model-card.md
-checksums.sha256
-tensors/modality.safetensors
-```
+Historical installed-pack provenance in existing saved brains remains intact.
+It is history only, not current readiness evidence or permission to install
+weights. Removing the installer does not erase previously saved weights or
+user files.
 
-The compressed file is limited to 512 MiB and expanded content to 1 GiB.
-Encrypted entries, symbolic links, duplicate/extra paths, unsupported ZIP
-methods, traversal names, and missing checksum records are rejected.
-`checksums.sha256` must cover the other three files exactly once.
-
-The manifest contract is:
-
-```json
-{
-  "format": "omni-modality-pack",
-  "formatVersion": 1,
-  "architecture": "OmniCortex",
-  "architectureSchemaVersion": 1,
-  "pack": {
-    "id": "example-vision-pack",
-    "name": "Example vision pack",
-    "version": "1.0.0",
-    "modalities": ["vision"]
-  },
-  "compatibility": {
-    "dModel": 64,
-    "modalityChannels": 16,
-    "imageSize": 16,
-    "audioSamples": 256,
-    "videoFrames": 4
-  },
-  "licenseLedger": {
-    "license": "MIT",
-    "provenanceUrl": "https://example.org/model-card",
-    "sourceUrl": "https://example.org/training-source"
-  },
-  "files": {
-    "model-card.md": {
-      "sha256": "64 lowercase hexadecimal characters",
-      "bytes": 1234
-    },
-    "tensors/modality.safetensors": {
-      "sha256": "64 lowercase hexadecimal characters",
-      "bytes": 5678
-    }
-  }
-}
-```
-
-`modalities` may contain one or more unique values from `vision`, `image`,
-`audio`, and `video`. Every tensor name must begin with the matching
-`modalities.<kind>.` namespace, and every declared modality must contribute at
-least one tensor.
-
-Installation has two validation boundaries:
-
-1. Electron validates the ZIP directory, checksums, manifest, license ledger,
-   safe-tensor header, dtypes, offsets, sizes, and namespace inventory, then
-   stages only the tensor and inspectable metadata below that brain.
-2. The Python worker independently checks architecture/schema, the complete
-   compatibility record, enabled modality set, exact expected tensor inventory
-   and shapes, finite values, and namespace. It transactionally restores the
-   old modality state if any load or save step fails.
-
-An installed pack changes only the declared modality parameters. It cannot
-replace the text decoder, spiking router, liquid controller, idea graph,
-permissions, credentials, or application code. Its digest, source label,
-license, provenance, model card, and installed time remain inspectable.
+The automatic video runtime is a codec binary for reading/writing media, not
+a generative model. Optional API teachers and connected tools remain separate,
+explicitly selected workflows; native imagination does not fall back to them.
 
 ## GitHub and third-party distribution
 
 GitHub is treated as a transport, not an installer. A URL may point directly to
-a recipe JSON, `.omnipack`, or complete `.omni`, but Omni AGI Studio never
+a recipe JSON or complete `.omni`, but Omni AGI Studio never
 clones and executes an arbitrary repository as part of import. Publishers
 should provide immutable release assets, SHA-256 values, a model card, dataset
 provenance, and a license declaration. License metadata is informative and

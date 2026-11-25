@@ -10,7 +10,7 @@ import {
   type EvolutionToolExecutor
 } from "../src/main/evolutionController";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
-import { EVOLUTION_BENCHMARK_DOMAINS } from "../src/main/evolutionPolicy";
+import { EVOLUTION_BENCHMARK_DOMAINS, EVOLUTION_EVALUATOR_VERSION } from "../src/main/evolutionPolicy";
 import {
   DEFAULT_CONFIG,
   type BrainDocument,
@@ -118,7 +118,7 @@ function proposalOutput(worktree: string, branch: string, parentCommit = PARENT_
     worktree,
     branch,
     parentCommit,
-    evaluatorVersion: 1,
+    evaluatorVersion: EVOLUTION_EVALUATOR_VERSION,
     evaluatorSha256: EVALUATOR_SHA256,
     benchmarkDomains: [...EVOLUTION_BENCHMARK_DOMAINS],
     sourceEditLineage,
@@ -140,7 +140,7 @@ function passingEvaluationOutput(
     boundaryPassed: true,
     diffSha256: DIFF_SHA256,
     parentCommit,
-    evaluatorVersion: 1,
+    evaluatorVersion: EVOLUTION_EVALUATOR_VERSION,
     evaluatorSha256: EVALUATOR_SHA256,
     benchmarkDomains: [...EVOLUTION_BENCHMARK_DOMAINS],
     checks: [
@@ -259,6 +259,7 @@ describe("EvolutionController", () => {
       expect.objectContaining({ kind: "neural", available: false }),
       expect.objectContaining({ kind: "data", available: false }),
       expect.objectContaining({ kind: "substrate", available: false }),
+      expect.objectContaining({ kind: "weights", available: false }),
       expect.objectContaining({ kind: "architecture", available: false })
     ]);
     const run = await controller.start({
@@ -748,6 +749,11 @@ describe("EvolutionController", () => {
         kind: "substrate",
         available: true,
         protocol: "evolution.*"
+      }),
+      expect.objectContaining({
+        kind: "weights",
+        available: true,
+        protocol: "brain.weights"
       }),
       expect.objectContaining({
         kind: "architecture",

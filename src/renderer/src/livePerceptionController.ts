@@ -94,7 +94,9 @@ const INITIAL_CAPTURE_TARGETS: Record<
   micro: { width: 320, height: 180, fps: 1, benchmark: "fallback" },
   personal: { width: 960, height: 540, fps: 8, benchmark: "balanced" },
   gpu: { width: 1920, height: 1080, fps: 24, benchmark: "high" },
-  workstation: { width: 2560, height: 1440, fps: 30, benchmark: "native" }
+  workstation: { width: 2560, height: 1440, fps: 30, benchmark: "native" },
+  // An initial capture bound, not neural throughput or a device guarantee.
+  "ultra-workstation": { width: 2560, height: 1440, fps: 30, benchmark: "native" }
 };
 
 function positiveFinite(value: unknown): number | undefined {

@@ -12,6 +12,7 @@ import { LocalTeacherSse } from "./localTeacherSse";
 
 export type LocalTeacherEndpoint = { socketPath: string } | { hostname: "127.0.0.1"; port: number };
 export interface LocalTeacherServerOptions {
+  brainId?: string;
   root: string;
   sessionId: string;
   executable: string;
@@ -111,7 +112,7 @@ export async function openLocalTeacherServer(options: LocalTeacherServerOptions)
   };
   try {
     options.onPhase?.("loading-local-teacher");
-    child = await startLocalTeacherChild({ root: options.root, relativeDirectory: `local-teachers/attempts/${options.sessionId}`, executable: options.executable,
+    child = await startLocalTeacherChild({ brainId: options.brainId, root: options.root, relativeDirectory: `local-teachers/attempts/${options.sessionId}`, executable: options.executable,
       arguments: args, signal: options.signal, maxLogBytes: null, reserveLogWrite: options.reserveLogWrite, timeoutMs: options.generation.timeoutMs,
       requireCurrent: options.requireCurrent, checkResources: options.checkResources,
       onLog: text => { tail = (tail + text).slice(-8192); if ("port" in endpoint && tail.includes(`listening on http://127.0.0.1:${endpoint.port}`)) listenObserved = true; } });

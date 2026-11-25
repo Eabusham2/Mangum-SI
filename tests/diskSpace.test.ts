@@ -43,23 +43,23 @@ describe("global disk space-left contract", () => {
     });
   });
 
-  it("pauses exactly at the one global reserve boundary", () => {
+  it("allows the exact explicitly requested reserve and refuses a deficit", () => {
     const exact = calculateDiskSpaceReport({
       diskTotalBytes: 100 * GIB,
       diskFreeBytes: 25 * GIB,
       mandatoryReserveBytes: 20 * GIB,
       components: { operationWriteBytes: 5 * GIB }
     });
-    const above = calculateDiskSpaceReport({
+    const below = calculateDiskSpaceReport({
       diskTotalBytes: 100 * GIB,
-      diskFreeBytes: 25 * GIB + 1,
+      diskFreeBytes: 25 * GIB - 1,
       mandatoryReserveBytes: 20 * GIB,
       components: { operationWriteBytes: 5 * GIB }
     });
 
-    expect(exact.projectedRemainingBytes).toBe(MANDATORY_FREE_DISK_BYTES);
-    expect(exact.paused).toBe(true);
-    expect(above.paused).toBe(false);
+    expect(exact.projectedRemainingBytes).toBe(20 * GIB);
+    expect(exact.paused).toBe(false);
+    expect(below.paused).toBe(true);
   });
 
   it("returns the measured projection or a typed retryable pause", async () => {
@@ -77,12 +77,12 @@ describe("global disk space-left contract", () => {
     });
     await expect(
       requireDiskWrite("/unused-in-injected-test", {
-        operationWriteBytes: 26 * GIB
+        operationWriteBytes: 31 * GIB
       }, { read })
     ).rejects.toBeInstanceOf(DiskReservePauseError);
   });
 
-  it("keeps the local-brain disk minimum independent of the RAM/device reserve", () => {
+  it("imposes no leftover-space minimum based on the RAM or device platform", () => {
     expect(adaptiveDiskReserve({
       platform: "linux",
       diskTotalBytes: 16 * GIB
@@ -106,7 +106,7 @@ describe("global disk space-left contract", () => {
     })).toBe(MANDATORY_FREE_DISK_BYTES);
   });
 
-  it("does not clamp the required reserve to an undersized volume or an override", () => {
+  it("honors explicit user reserves without introducing a hidden minimum", () => {
     expect(adaptiveDiskReserve({ diskTotalBytes: 0 })).toBe(MANDATORY_FREE_DISK_BYTES);
     expect(adaptiveDiskReserve({
       diskTotalBytes: 16 * GIB,
@@ -117,7 +117,7 @@ describe("global disk space-left contract", () => {
       diskFreeBytes: 15 * GIB,
       mandatoryReserveBytes: GIB
     });
-    expect(report.mandatoryReserveBytes).toBe(MANDATORY_FREE_DISK_BYTES);
-    expect(report.paused).toBe(true);
+    expect(report.mandatoryReserveBytes).toBe(GIB);
+    expect(report.paused).toBe(false);
   });
 });

@@ -6,12 +6,13 @@ untouched until the existing once-only adoption boundary.
 """
 from __future__ import annotations
 
+import hashlib
 from contextlib import ExitStack
 
 import torch
 
 from .cached_activity_snapshot import CacheFork
-from .cached_whole_operation_native import CompleteCachedTrial, NativeCachedWholeOperationOps
+from .cached_whole_operation_native import CompleteCachedTrial, NativeCachedWholeOperationOps, _PrivateCachedTrialRetirement
 from .decoder_execution_native import _tensor_guard
 from .prefill_whole_operation_auto import (PREFILL_KINDS, PREFILL_STAGES,
     PREFILL_NUMERIC_GATE, PREFILL_REUSE_BASIS)
@@ -82,6 +83,33 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
             return True
         except (ValueError, RuntimeError, AttributeError, IndexError): return False
 
+    def _viewport_binding(self):
+        pager = self.brain.core_pager
+        return dict(getattr(pager, "_observation_requests", {})), dict(getattr(pager, "_observation_scopes", {}))
+
+    def _viewport_sha(self, observations, binding):
+        requests, scopes = binding
+        if (observations.get("requests", {}) != requests or observations.get("scopes", {}) != scopes
+                or self._viewport_binding() != binding):
+            raise RuntimeError("full-prefix cortical viewport changed during the private trial")
+        hasher = hashlib.sha256(digest(binding).encode("ascii"))
+        for owner, row in observations.get("rows", {}).items():
+            start, count = requests.get(owner, (-1, 0))
+            values = row["values"]
+            if not (row["start"] == start and 0 < len(values) <= count and row["end"] == start + len(values)):
+                raise RuntimeError("full-prefix cortical observation exceeds its admitted viewport")
+            # Compare the visible native values in emission order. Wall time
+            # stamps when each private trial ran, not what it computed; the
+            # selected observation keeps the timestamp from its original run.
+            fields = {key: value for key, value in row.items() if key not in ("observedAtUnix", "values")}
+            hasher.update(digest([owner, fields]).encode("ascii"))
+            # Only serialize a small slice inside the existing viewport-row
+            # reservation, and observe Stop during a large viewport proof.
+            for offset in range(0, len(values), 64):
+                self.brain.working_attention_pager.check_cancelled()
+                hasher.update(digest(values[offset:offset + 64]).encode("ascii"))
+        return hasher.hexdigest()
+
     def capture_prefix(self, window, cue, cache, generator, sampling, session, review, *, stopped):
         closure, stack = self._closure(), ExitStack()
         try:
@@ -96,6 +124,7 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
                 guards, layout = (_tensor_guard(window), _tensor_guard(cue)), self._prefix_geometry(window, closure)
                 rng = generator.get_state().clone()
                 old_sha = None if cache is None else self.cache_sha(cache)
+                viewport_binding = self._viewport_binding()
                 state, binding = self._state(closure, scope, session), review["binding"]
                 sampling_contract = {key: value for key, value in sampling.items() if key != "text_boundaries"}
                 sampling_contract["textBoundaries"] = (None if sampling["text_boundaries"] is None
@@ -103,7 +132,8 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
                 geometry_sha = digest([scope["registry"], layout, None if cue is None else list(cue.shape)])
                 identity = {"ownerId": self.brain.brain_id, "ownerSessionId": session, "workKind": closure["kind"],
                     "stageCoverage": list(PREFILL_STAGES), "geometrySha256": geometry_sha,
-                    "workloadSha256": digest([self._hash_tensor(window), self._hash_tensor(cue), old_sha, self._hash_tensor(rng)]),
+                    "workloadSha256": digest([self._hash_tensor(window), self._hash_tensor(cue), old_sha,
+                        self._hash_tensor(rng), viewport_binding]),
                     "samplingContractSha256": digest(sampling_contract),
                     **{key: binding[key] for key in ("policySha256", "topologySha256", "budgetSha256")},
                     "cache": {"heat": "cold", "logicalStateSha256": digest({"newCache": None, "retainedOriginal": old_sha}),
@@ -111,7 +141,7 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
                 lease.mark_allocated(size)
             return {"window": window, "cue": cue, "cache": cache, "generator": generator, "sampling": sampling,
                 "rng": rng, "guards": guards, "originalCacheSha256": old_sha, "closure": closure, "scope": scope,
-                "stack": stack, "identity": identity, "prefixGeometry": layout,
+                "stack": stack, "identity": identity, "prefixGeometry": layout, "viewportBinding": viewport_binding,
                 "originalActivity": self._activities(closure),
                 "originalCorticalObservations": getattr(self.brain.core_pager, "_observations", None),
                 "residency": [(module, self.brain.core_pager._owners[module].device) for module in closure["packed"]],
@@ -126,6 +156,7 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
             cache = operation["cache"]
             return (operation["guards"] == (_tensor_guard(operation["window"]), _tensor_guard(operation["cue"]))
                 and torch.equal(operation["generator"].get_state(), operation["rng"])
+                and self._viewport_binding() == operation["viewportBinding"]
                 and self.operation_state(operation, session) == operation["identity"]["nativeState"]
                 and self._prefix_geometry(operation["window"], operation["closure"]) == operation["prefixGeometry"]
                 and (cache is None or not getattr(cache, "_closed", False)
@@ -141,12 +172,17 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
 
     def execute(self, candidate, operation, observer, stopped):
         from .native_token_sampling import sample_native_token
-        fork, transient = CacheFork(), None
+        fork = CacheFork()
+        private = _PrivateCachedTrialRetirement(fork)
+        failed_grant = None
         def stage(name):
             if observer is not None: observer.stage_completed(name)
             if stopped.is_set(): raise InterruptedError("complete full-prefix trial stopped at a real stage boundary")
         try:
             self.admit_candidate(candidate)
+            viewport_binding = operation["viewportBinding"]
+            if self._viewport_binding() != viewport_binding:
+                raise RuntimeError("full-prefix cortical viewport changed before the private trial")
             # Streamed blocks keep their existing per-tile guards. Reserve only
             # the actual maximal one-block/readout envelope, not a full-prefix
             # expanded hidden/logit tensor or a synthetic reduced workload.
@@ -158,9 +194,9 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
             size += int(operation["window"].shape[0] * self.brain.config.vocab_size * 16)
             self.brain.resource_policy.require_device(candidate["executionDevice"], size, "full-prefix streamed working/readout")
             if not candidate["executionDevice"].startswith("cuda:"):
-                transient = self.brain.resource_policy.reserve_ram(size, "full-prefix streamed working/readout")
+                private.grant = self.brain.resource_policy.reserve_ram(size, "full-prefix streamed working/readout")
             observations = {}
-            requests = getattr(self.brain.core_pager, "_observation_requests", {})
+            requests, _scopes = viewport_binding
             if requests:
                 observed_size = 4096 + sum(int(count) * 64 + 1024 for _start, count in requests.values())
                 lease = self.brain.resource_policy.reserve_ram(observed_size, "private full-prefix viewport rows")
@@ -196,8 +232,22 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
             stage(PREFILL_STAGES[7])
             self.synchronize(candidate["asyncDevices"])
             contract = digest({"prefixCache": self.cache_sha(fork.cache), "activity": self._activity_sha(activity),
-                "sampling": self._sample_sha(sample, rng)})
-            return CompleteCachedTrial(fork, sample, rng, activity, contract, observations)
-        except BaseException: fork.close(); raise
-        finally:
-            if transient is not None: transient.release()
+                "logits": self._hash_tensor(logits), "sampling": self._sample_sha(sample, rng),
+                "corticalViewport": self._viewport_sha(observations, viewport_binding)})
+            if stopped.is_set(): raise InterruptedError("complete full-prefix trial stopped during its exact proof")
+            trial = CompleteCachedTrial(fork, sample, rng, activity, contract, observations)
+            try:
+                private.retire_grant()
+            except BaseException as error:
+                failed_grant = error
+                raise
+            if stopped.is_set(): raise InterruptedError("complete full-prefix trial stopped before delivery")
+            return trial
+        except BaseException as error:
+            cleanup = private.retire(failed_grant=failed_grant)
+            if cleanup is not None:
+                private.operation_error, private.cleanup_error = error, cleanup
+                # Store custody on the existing operation before observer
+                # finish and its journal can mask the producer's exception.
+                operation["_failedNativePrefixTrial"] = private
+            raise

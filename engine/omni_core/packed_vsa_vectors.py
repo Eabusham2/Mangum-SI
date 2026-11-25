@@ -19,10 +19,15 @@ import hashlib
 import json
 import math
 import struct
+import gc as _packed_gc
+import sys as _packed_sys
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, Iterator
 
 import torch
+
+from .acceleration import acceleration_enabled
+from . import jsonl_span_runtime as _packed_runtime
 
 
 FORMAT = "omni-packed-vsa-vectors"
@@ -34,6 +39,15 @@ _FULL_BYTE_VALID = tuple(
     all(((byte >> shift) & 3) != 3 for shift in (0, 2, 4, 6))
     for byte in range(256)
 )
+_LITERAL_BYTE_VALID = _FULL_BYTE_VALID
+_ROW_LEGACY = _packed_runtime.legacy
+_ROW_PROFILE, _ROW_TRACE = _packed_runtime.profile, _packed_runtime.trace
+_ROW_GC_CALLBACKS = _packed_gc.callbacks
+_ROW_TYPE, _ROW_BYTES, _ROW_INT = type, bytes, int
+_ROW_ANY, _ROW_RANGE, _ROW_MIN = any, range, min
+_ROW_WORD_BYTES = 256
+_ROW_WORD_MASK = int.from_bytes(b"\x55" * _ROW_WORD_BYTES, "little")
+_ROW_FROM_BYTES = int.from_bytes
 
 
 def _valid_dimension(value: Any) -> int:
@@ -123,7 +137,25 @@ def _validate_packed_row(row: bytes | bytearray | memoryview, dimensions: int) -
     if len(row) != width:
         raise ValueError("packed vector row width is invalid")
     complete_bytes = dimensions // 4
-    if any(not _FULL_BYTE_VALID[byte] for byte in row[:complete_bytes]):
+    reserved = None
+    if (acceleration_enabled() and _ROW_LEGACY and _packed_runtime._witness is not None
+            and _ROW_TYPE(dimensions) is _ROW_INT and complete_bytes >= _ROW_WORD_BYTES
+            and _ROW_TYPE(row) is _ROW_BYTES and _FULL_BYTE_VALID is _LITERAL_BYTE_VALID and any is _ROW_ANY
+            and _packed_sys.getprofile is _packed_runtime.PROFILE and _packed_sys.gettrace is _packed_runtime.TRACE
+            and _ROW_PROFILE() is None and _ROW_TRACE() is None
+            and _packed_gc.callbacks is _ROW_GC_CALLBACKS and not _ROW_GC_CALLBACKS):
+        try:
+            reserved = False
+            # The low bit of a pair is set here only for the reserved 11.
+            # Leave the final partial byte to its original, ordered checks.
+            for offset in _ROW_RANGE(0, complete_bytes, _ROW_WORD_BYTES):
+                word = _ROW_FROM_BYTES(row[offset:_ROW_MIN(offset + _ROW_WORD_BYTES, complete_bytes)], "little")
+                if word & (word >> 1) & _ROW_WORD_MASK:
+                    reserved = True
+                    break
+        except MemoryError:
+            reserved = None
+    if (any(not _FULL_BYTE_VALID[byte] for byte in row[:complete_bytes]) if reserved is None else reserved):
         raise ValueError("packed vector contains a reserved two-bit code")
     remainder = dimensions % 4
     if remainder:

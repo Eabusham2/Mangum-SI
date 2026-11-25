@@ -2,6 +2,7 @@ import type {
   ChatDeliveryReceiptState,
   ChatMessage
 } from "../../shared/types";
+import { DEFAULT_BUSY_COMPOSER_ACTION, type BusyComposerAction } from "../../shared/appSettings";
 
 /**
  * A renderer submission generation advances for every normal or Steer turn.
@@ -173,8 +174,16 @@ export function chatMessageDeliveryState(
 }
 
 /** UI metadata, never assistant prose or a claim about the model's intent. */
+export function chatMessageSelfWaitId(message: ChatMessage): string | undefined {
+  // Native ledger rows and Main presentation mirrors keep their own casing.
+  // This is display metadata only, never permission or a wakeup authority.
+  const row = message as ChatMessage & { self_wait_id?: unknown; selfWaitId?: unknown };
+  const value = row.selfWaitId ?? row.self_wait_id;
+  return message.role === "brain" && typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value) ? value : undefined;
+}
+
 export function chatNoReplyPresentation(message: ChatMessage): { label: string; ariaLabel: string } | undefined {
-  if (message.role !== "brain" || message.generationEnd !== "no-reply" || message.content !== "") return undefined;
+  if (message.role !== "brain" || message.generationEnd !== "no-reply" || message.content !== "" || chatMessageSelfWaitId(message)) return undefined;
   return {
     label: "No reply · input saved",
     ariaLabel: "Generation completed without printable assistant text. The human input and measured trace are saved."
@@ -290,6 +299,10 @@ export function mergeCommittedChatMessages(
 
 export type ComposerSubmitIntent = "none" | "newline" | "send" | "queue" | "steer";
 
+export function composerBusyAction(preference: BusyComposerAction, modifier: boolean, canSteer: boolean): BusyComposerAction {
+  return canSteer && (preference === "steer") !== modifier ? "steer" : "queue";
+}
+
 export type ComposerResponsePhase =
   | "idle"
   | "loading"
@@ -338,15 +351,14 @@ export function composerSubmitIntent(input: {
   turnActive: boolean;
   queueAvailable: boolean;
   steerAvailable: boolean;
+  busyAction?: BusyComposerAction;
 }): ComposerSubmitIntent {
   if (input.key !== "Enter") return "none";
   if (input.shiftKey) return "newline";
-  if (
-    input.turnActive &&
-    input.steerAvailable &&
-    (input.ctrlKey || input.metaKey)
-  ) return "steer";
-  return input.turnActive && input.queueAvailable ? "queue" : "send";
+  if (!input.turnActive || !input.queueAvailable && !input.steerAvailable) return "send";
+  const action = composerBusyAction(input.busyAction ?? DEFAULT_BUSY_COMPOSER_ACTION,
+    input.ctrlKey || input.metaKey, input.steerAvailable);
+  return action === "steer" || input.queueAvailable ? action : "none";
 }
 
 /**

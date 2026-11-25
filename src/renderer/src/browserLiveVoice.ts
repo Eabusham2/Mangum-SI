@@ -245,6 +245,9 @@ export function createOmniLiveVoiceChatAdapter(
     send: (brainId, transcript, turnId) =>
       chat.send(brainId, transcript, turnId),
     ...(typeof chat.sendAudio === "function" ? { sendAudio: (brainId: string, input: import("../../shared/nativeAudioChat").NativeAudioChatRequest, turnId: string) => chat.sendAudio(brainId, input, turnId) } : {}),
+    ...(typeof chat.acknowledgeOutputCopy === "function" ? { discardOutputCopy: async (result: import("../../shared/types").ChatResult) => {
+      if (result.desktopOutputCopy) await chat.acknowledgeOutputCopy(result.desktopOutputCopy);
+    } } : {}),
     cancel: (brainId, turnId) => chat.cancel(brainId, turnId),
     subscribe: (listener) => chat.onStream(listener)
   };

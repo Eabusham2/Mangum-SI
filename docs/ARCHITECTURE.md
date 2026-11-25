@@ -2,17 +2,20 @@
 
 ## Implementation status
 
-OmniCortex is an experimental, small-scale research architecture. The current implementation exercises real training, plasticity, persistence, and modality paths, but it is not evidence of AGI, consciousness, biological equivalence, or frontier-model quality.
+OmniCortex is a research architecture. Its Basic, Standard and Ultra choices are normally available without an experimental opt-in. Source, operator and component checks are not evidence of AGI, consciousness, biological equivalence, frontier-model quality or a passed whole-brain lifecycle. Unsupported device/format combinations and actual resource or ownership failures still refuse before proceeding.
 
 External models are not used to create or answer for a new brain. Every new
 Build starts from recorded random OmniCortex initialization. Import is a
-separate compatibility operation for an existing `.omni` checkpoint whose
-version-1 container, architecture declaration, schema version, license ledger,
-file lengths, checksums, and tensor contents pass validation.
+separate operation for an existing `.omni` checkpoint whose container,
+required features, architecture declaration, schema version, license ledger,
+file lengths, checksums, and tensor contents pass validation. New exports use
+container format 2 with complete Brain Map/catalog closure. Supported native
+format-1 archives without catalog state remain read-only legacy imports;
+unknown required features are rejected rather than silently omitted.
 
 The word “brain” is a product metaphor. The implementation keeps these states distinct:
 
-- dense slow model parameters;
+- native learned cortical connections;
 - authoritative packed ternary synapses and separate non-weight activity;
 - plastic fast weights, LIF activity, and STDP traces;
 - liquid recurrent state;
@@ -20,7 +23,7 @@ The word “brain” is a product metaphor. The implementation keeps these state
   signed ternary synapses;
 - bounded conversation and working-memory state;
 - optional retained source material;
-- modality-pack parameters;
+- native image, audio, and video region parameters belonging to the same brain;
 - tool permissions, which are enforced outside the model.
 
 ## Process boundary
@@ -47,14 +50,70 @@ The renderer has no direct Node.js, filesystem, process, or credential access. E
 
 ## Build initialization and hardware selection
 
-`Automatic` hardware selection is resolved once in Electron before brain creation. The current profiler considers logical CPU count, system memory, and Electron GPU status:
+Hardware sizing is separate from the brain's architecture. Auto configures the
+chosen architecture; it must not silently switch Basic, Standard or Ultra.
+These are architecture/storage choices, not fixed intelligence levels or
+hardware tiers. Existing saved brains load their recorded learned geometry;
+supported learning-driven growth is separate from resource settings. Runtime
+RAM, context and spill settings can change only within supported
+resource and retained in-use context limits.
+
+The choices also have different storage contracts: Basic uses plain grouped
+ternary codes with shared scales, whereas Standard and Ultra retain learned
+connection-strength and resistance state. A ternary sign alphabet is not an
+all-in 1.58-bit storage or RAM claim. See the [model card's storage disclosure](MODEL_CARD.md#weight-representation-and-storage)
+for the exact distinctions and verification scope.
+
+Basic's canonical connections use bit-contiguous radix-3 groups of 128 values
+(203 code bits) plus shared positive FP16 scales, without per-contact strength
+or resistance streams. Standard preserves the existing native16 design
+(16 strength levels) with six shared refinements: ongoing two-way regional feedback, context-adaptive
+attention, heterogeneous response/history and Best Pick-controlled compact
+branches, contribution-based local/delayed/selective-replay learning,
+same-brain multilevel sensory/imagination feedback, and completion-driven
+responses. Ultra combines its 26-level connections and six recurrent
+processing roles with the 23 mechanisms covering dynamics, plasticity,
+refinement, memory/replay, sensory/spatial processing, clocks and action gating.
+These implementation contracts do not establish trained behavior.
+
+The older hardware-profile resolver considers logical CPU count, system memory,
+and Electron GPU status:
 
 - Workstation at 48 GiB RAM, or at least 32 GiB plus 24 logical CPUs;
 - GPU at 12 GiB RAM plus an available GPU process;
 - Personal at 16 GiB RAM;
 - Micro otherwise.
 
-That selection scales transformer width/layers, sequence length, media dimensions and duration, batch size, gradient accumulation, and related limits. A GPU or Workstation worker prefers CUDA, then an installed usable DirectML path, then CPU. This is build-time selection, not a claim of continuous runtime re-profiling.
+Those thresholds select a resource baseline, not a fixed parameter-count or
+transformer-width ceiling. Basic retains its resource-derived sizing. Fresh
+Standard and Ultra instead use the versioned initial-material developmental
+seed policy: built-in origin lessons, supplementary capability lessons,
+documentation and selected initial-source byte estimates determine a modest
+nonzero starting width, depth and workspace table. This is an explicit
+engineering volume heuristic, not a biological conversion, semantic capacity
+measurement or claim of optimal trained size. The exact inventory of the chosen
+shape is sealed in the build descriptor. RCC, context, scratch and storage
+affect admission only: a shortfall does not silently resize that seed.
+Historical fixed-profile counts are reference
+baselines, not the size of every new brain; the preflight descriptor and saved
+Runtime Card identify the selected instance. Existing saved shapes are not
+silently resized to a preset when loaded. New Auto and Extended plans require
+a selected context of at least 2,048 tokens; authenticated smaller saved
+windows retain their compatibility behavior without dropping in-use state.
+Execution backends are architecture- and operation-specific: an available GPU
+does not override a CPU-only or otherwise unsupported route. The Runtime Card
+reports the actual placement/fallback. Neither a hardware label nor a planner
+estimate is measured neural throughput or blanket GPU qualification.
+
+For Standard and Ultra, supported learning adds representations, connections
+and processing modules subject to current allocation admission. Width/head
+changes and layer additions are separate architecture-evolution operations,
+not an automatic fixed number of new layers per token. Changing those software
+dimensions is not equivalent to adding anatomical human cortical layers.
+Near ninety percent of a measured selected RAM/storage grant, work pauses
+at its recoverable boundary. Increasing the deficient grant clears the lock;
+cache reclaim alone does not substitute for the required allocation review.
+Stop, status and allocation controls remain accessible.
 
 The public worker accepts one creation origin: `ground-up` with
 `foundation_model_id=none`. It allocates fresh packed ternary synapses from the recorded
@@ -129,9 +188,34 @@ liquid activity, plastic traces, bounded update scratch, and fixed structural
 constants still use higher precision, so the entire process is not 1.58-bit.
 The packed shards must cover every eligible projection and dynamic synapse.
 
+## Best Work middle layer refinement
+
+Best Work keeps its ordinary response branch and unlooped comparison branches.
+Alternating exploratory branches can reuse a contiguous middle window of four
+existing decoder layers, or three when needed to retain a layer before and
+after the window. Shallower decoders keep their original path. Connected brains
+use their actual regional depth and exchange order, not the flattened map of
+borrowed layers. No second model or new learned weights are introduced.
+
+Refinement uses two damped substeps with total integration time one, then blends
+the result equally with the window's original output. This is an anchored
+Runge–Kutta-style update, not repeated undamped application or classical RK4.
+Only activations are refined; learned parameters are read-only. Each evaluation
+sees genuine previous-token context through private copy-on-write cache state.
+Only the first evaluation's canonical KV is retained, once per layer/token.
+Nonfinite later refinement returns the finite anchor and records that fallback;
+an invalid first anchor, cancellation or execution error does not become a
+fabricated successful candidate.
+
+The branch policy follows private workers, selection, visible replay and exact
+resume. Completed candidate records include loop evidence from all reporting
+regions. Looped candidates require additional compute and resource admission;
+their correctness or reasoning advantage is not implied by likelihood or
+agreement. Numeric and source checks do not establish trained-model gains.
+
 ## Plastic and growable state
 
-The spiking router stores recurrent weights, pre/post traces, stability, use counts, membrane state, and spike counts in `plasticity.safetensors`. A presynaptic spike followed by a postsynaptic spike potentiates the connection; reversed timing depresses it. Router stability can resist repeated updates, while ongoing interference and decay weaken structures that are not reinforced. Packed cortical stability is a separate source gate; the earlier FP32-anchor code must not be counted as working after all learned parameters become packed.
+Weighted native router paths keep recurrent connections and separate pre/post traces, stability, use counts, membrane state and spike counts in their format's owned state. A presynaptic spike followed by a postsynaptic spike can potentiate the connection; reversed timing can depress it. Temporary activity is distinct from learned connection state. Basic uses its plain packed representation rather than adding Standard/Ultra per-contact strength or resistance fields; persistence follows the selected native format, not a universal `plasticity.safetensors` layout.
 
 The neural substrate stores distributed neurons, assemblies, and their
 effective ternary synapses as authoritative memory. Concept and idea labels are
@@ -143,8 +227,8 @@ assembly, synapse, idea, concept, expert, recall-hop, or shard-count ceiling.
 Host RAM and disk reserve checks gate allocation, record measured pauses, and
 allow later growth to resume.
 
-The substrate persists in immutable, content-addressed generations rather than
-inside one ever-growing plasticity tensor. Hash-bucketed JSON shards hold
+Sidecar-backed substrate formats persist in immutable, content-addressed
+generations rather than inside one ever-growing plasticity tensor. Hash-bucketed JSON shards hold
 neuron, assembly, and synapse records; safe-tensor shards hold hypervectors and
 higher-precision sparse learning state. The atomically promoted engine metadata
 selects one generation, so an interrupted save cannot make an orphaned newer
@@ -157,7 +241,13 @@ resource guard. Expert growth is live and sparse; the next atomic save persists
 the new structure. Growth does not resize the live transformer's dense base
 tensors.
 
-Slow parameters have a second metaplastic protection path. Squared gradients update persistent importance tensors, and an EWC-like penalty resists movement away from persistent anchors. Successful online steps move anchors gradually; promoted training or automatic replay candidates commit them. Rejected or interrupted candidates restore weights, anchors, and importance together.
+Slow-learning protection is format-specific. Native weighted paths retain
+their discrete resistance/metaplastic history; older supported anchor-based
+paths also have their own stability state. Basic updates its actual packed
+owners through a bounded gradient journal, without a floating master model
+or per-contact strength/resistance mirror. Rejected work restores the same
+transaction's supported neural, protection, RNG and host state; this is not
+a guarantee of non-forgetting or proof that every recovery/device path passed.
 
 ## Memory recipes
 
@@ -173,8 +263,9 @@ For a new ground-up Build, hardware profiling and the live RAM/storage envelope
 derive active token capacity and recurrent/paged memory items. The selected
 item population also determines the learned global-workspace latent count, so
 the preflight planner recalculates and reports the exact native parameter total
-instead of applying a fixed external-model size. The versioned Auto counts and
-storage bases are recorded in
+instead of applying a fixed external-model size. Versioned baseline memory
+counts and storage assumptions, rather than current new-build size ceilings,
+are recorded in
 `architecture/omnicortex-ground-up-v1.json`.
 Accepted native ground-up OmniCortex imports retain their recorded
 context/model shape; their effective values remain visible in the architecture
@@ -182,10 +273,16 @@ manifest and Runtime Card. Legacy Starter, Blank, foundation, Falcon, and
 hybrid shapes are rejected instead of entering a compatibility mode. Token
 context and latent assembly slots are separate temporary working spaces.
 Whole-input integration latents scale at one quarter of the recurrent workspace
-without the former fixed 32-latent ceiling. Response generation has a separate
-hardware- and organic-state-derived budget, so a large temporary context does
-not force equally long output. These values are not personality or curiosity
-controls. Working memory remains temporary and does not guarantee exact recall.
+without the former fixed 32-latent ceiling. Ordinary response generation has no
+tier- or organic-state-derived length cap: native completion and explicit
+caller/user length constraints determine length. Stop and actual resource
+admission remain operational boundaries.
+Generated-media progress also has no default tier preview-count cap; explicit
+caller limits remain meaningful. Permissions constrain effects independently
+of output length or preview delivery.
+A large temporary context does not force equally long output. Working memory
+remains temporary and does not guarantee exact recall. Full output delivery
+and pause/resume qualification remain separate from this length policy.
 
 Decay lowers transient activation, eligibility, and not-yet-stabilized neural
 strength but never cardinality-deletes a neuron, assembly, synapse, or vector
@@ -195,17 +292,26 @@ lossy, so exact source recovery requires Total Recall / Retain exact sources.
 
 ## Multimodal baselines
 
-All current packs share the configured assembly/hypervector dimension. A
-ground-up Build initializes them with the same recorded seed and trains the
-local modality fixture before readiness; a compatible historical import may
-preserve recorded pack weights:
+The native modality regions share the configured assembly/hypervector dimension
+and belong to the same saved brain, rather than independent provider models.
+A ground-up Build initializes their connections from its recorded seed;
+loading an accepted saved brain preserves its recorded modality weights:
 
 - a compact convolutional vision encoder;
 - a VQ image autoencoder with a ternary, idea/time-conditioned latent transformer trained against an explicit latent noise-prediction objective;
 - a two-stage residual-vector-quantized audio codec with a ternary latent-token generator;
 - a compressed video autoencoder with factorized spatial/temporal latent denoising, an explicit noise-prediction objective, and a CfC-like liquid temporal gate.
 
-Fixtures prove that every pack can overfit a miniature example, save as safe tensors, reload, and generate byte-identical seeded output. Image input supports Pillow-compatible images. Audio accepts PCM WAV directly, formats supported by libsndfile such as FLAC/OGG, and FFmpeg-decoded MP3/M4A/AAC when the user has configured an external FFmpeg runtime. Video accepts animated GIF/WebP and externally FFmpeg-backed MP4/WebM/MOV. Generated artifacts are PNG, WAV, and H.264 MP4 when that runtime is available; animated PNG remains the built-in fallback. These are tiny functional baselines inspired by DiT, EnCodec, and Latte, not quality-equivalent reproductions.
+Small modality fixtures exercise individual components; they do not establish
+full-brain integration, trained quality or biological equivalence. Image input
+supports Pillow-compatible images. Audio accepts PCM WAV, formats supported by
+libsndfile such as FLAC/OGG, and FFmpeg-decoded MP3/M4A/AAC. Video accepts
+animated GIF/WebP and FFmpeg-backed MP4/WebM/MOV. Studio uses a configured host
+FFmpeg when present, or provisions its checksummed runtime for a supported
+platform. An unavailable runtime is reported explicitly. Generated artifacts
+are PNG, WAV, and H.264 MP4 when the runtime is available; animated PNG remains
+the built-in fallback. These are compact research implementations inspired by
+DiT, EnCodec, and Latte, not quality-equivalent reproductions.
 
 ## Persistence and lineage
 
@@ -217,7 +323,16 @@ On Windows the default repository root is:
 
 `OMNI_AGI_DATA_DIR` overrides the base directory; the app appends `brains`. If neither Windows location nor an override is available, Electron's `userData` directory is used.
 
-The implemented layout is:
+The exact payload layout depends on the saved native format. Basic selects
+its canonical codes/scales, plain memory, private RNG, controls and activity
+through a unified mutable-state generation; it does not require fabricated
+legacy core/plasticity sidecars or inference exports to restore. Ultra selects
+its own complete native components. Merged brains retain the original parent
+state and ancestry trees as well as the selected current state. Copy/restore
+must follow those real metadata references.
+
+The common application layout below includes sidecar-backed native profiles;
+it is not a required file list for every architecture:
 
 ```text
 brains/
@@ -270,18 +385,25 @@ Substrate generation manifests and blobs are immutable and content-addressed;
 the metadata commit record moves last. The event database uses WAL mode, full
 synchronization, payload hashes, and triggers that reject updates or deletes.
 
-Forks receive independent application state and neural metadata. Immutable tensor bytes are materialized from the repository's content-addressed store with hard links where supported and copy fallback elsewhere; subsequent atomic replacement makes the branches diverge. Merge preview inventories novel neurons, assemblies, ternary synapses, replay examples, evidence records, and branch-local artifacts. The authoritative worker streams a canonical digest over each brain's ID, engine/config identity, neural parameter checksum, substrate records and vectors, and replay vectors; it also reports addition, duplicate, and divergence counts. Electron binds that digest and every reviewed file hash into the review token. The merge RPC recomputes and requires the exact worker digest before mutation, so either the source fork or target base changing after review is rejected. Every regular file is separately hashed and assigned a content-addressed target path; symlinks, non-regular files, corrupt blobs, and out-of-branch paths are skipped and surfaced as review conflicts. Merge copies reviewed overlays and replay examples, emits a hash-backed merge manifest, preserves target-side divergent nodes, and never averages complete dense checkpoints.
+Whole-brain merges accept eligible parents of the same architecture: Basic
+with Basic, Standard with Standard, and Ultra with Ultra. They preserve and
+interconnect learned regions in one graph rather than converting another
+model or averaging complete checkpoints. Exact duplicate retained state can
+share a region while all parent histories remain preserved. Source/schema,
+ownership, resource and supported-device checks remain necessary.
+
+Forks receive independent application state and neural metadata. Immutable tensor bytes are materialized from the repository's content-addressed store with hard links where supported and copy fallback elsewhere; subsequent atomic replacement makes the branches diverge. Fork-overlay merge preview inventories novel neurons, assemblies, ternary synapses, replay examples, evidence records, and branch-local artifacts. The authoritative worker streams a canonical digest over each brain's ID, engine/config identity, neural parameter checksum, substrate records and vectors, and replay vectors; it also reports addition, duplicate, and divergence counts. Electron binds that digest and every reviewed file hash into the review token. The merge RPC recomputes and requires the exact worker digest before mutation, so either the source fork or target base changing after review is rejected. Every regular file is separately hashed and assigned a content-addressed target path; symlinks, non-regular files, corrupt blobs, and out-of-branch paths are skipped and surfaced as review conflicts. The overlay operation copies reviewed state and replay examples, emits a hash-backed merge manifest, and preserves target-side divergent nodes.
 
 ## `.omni` boundary
 
 `.omni` is the only supported portable whole-brain checkpoint container. It
 carries both the selected current/origin payload and the immutable origin
-payload, including each selected substrate generation, JSON state, safe
-tensors, packed inference shards, a model card, lineage, and SHA-256 records.
-The exact version-1 contract and privacy limitations are documented in
-[OMNI_FORMAT.md](OMNI_FORMAT.md). Declarative builder recipes and modality-only
-`.omnipack` files have separate non-executable contracts in
-[CATALOG_FORMATS.md](CATALOG_FORMATS.md).
+payload, including each selected native state generation, required tensor/code
+files, a model card, lineage, and SHA-256 records. The archive contract and
+privacy limitations are documented in
+[OMNI_FORMAT.md](OMNI_FORMAT.md). Declarative builder recipes have a separate
+non-executable contract in [CATALOG_FORMATS.md](CATALOG_FORMATS.md). Partial
+modality-weight pack installation is not supported.
 
 Downloaded bundles are treated as data. A streaming ZIP/ZIP64 reader validates
 paths, duplicate names, overlapping payloads, encryption/symlink flags,
@@ -291,20 +413,24 @@ engine format, substrate manifests/blobs, secret-redaction declaration, source
 license ledger, and safe-tensor headers. There is no product-defined archive
 byte, entry-count, or expanded-size ceiling; extraction pauses before crossing
 the disk reserve, and ordinary filesystem/platform limits still apply. Recipes
-reject unknown fields and contain no command field. Modality packs are
-revalidated by both Electron and the neural worker and may replace only
-declared `modalities.<kind>.*` tensors with exact compatible shapes and finite
-values. No path loads pickle data or runs repository setup scripts.
+reject unknown fields and contain no command field. Native imagination uses
+the selected brain's own learned regions; it cannot install replacement
+modality weights or fall back to a separate generative model. Historic pack
+provenance remains saved history, not readiness evidence or install authority.
+No path loads pickle data or runs repository setup scripts.
 
-Current, origin, and private-archive exports carry materialized current and
-immutable-origin safe tensors, the exact referenced substrate generations, and
-both exact packed-ternary trees. Export writes entries incrementally and
-upgrades to ZIP64 when physical ZIP fields require it; import extracts and
+Current, origin, and private-archive exports carry the exact current and
+immutable-origin payloads required by their saved format, including referenced
+native generations and retained parents. Sidecar-backed profiles also carry
+their required substrate and packed-ternary trees; Basic's grouped radix-3
+bytes are not reinterpreted as that older inference format. Export writes
+entries incrementally and upgrades to ZIP64 when physical ZIP fields require
+it; import extracts and
 hashes entries incrementally before an atomic brain promotion. A
-`referenced-local` export replaces safe tensors with valid placeholders and
-packed files with local-reference markers, recording every real object hash.
-Import resolves every object before verifying safe-tensor headers and packed
-coverage. It succeeds only when the local repository still has all referenced
+`referenced-local` export uses format-aware placeholders or local-reference
+markers, recording every real object hash. Import resolves every object before
+verifying the actual native manifests, headers and required code/tensor files.
+It succeeds only when the local repository still has all referenced
 objects, so it is a storage convenience, not a shareable checkpoint.
 
 ## Tools and agents

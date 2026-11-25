@@ -24,6 +24,8 @@ describe("private Photon adapter (local HTTP/synthetic provider fixtures, no acc
   }
   const search = (service: MapsService, revision = 1, query = "Berlin", signal = new AbortController().signal, extra: object = {}) =>
     service.execute("brain-one", "maps.search", "search", { connectionId: "private", expectedRevision: revision, query, ...extra }, signal) as Promise<MapSearchResult>;
+  const reverse = (service: MapsService, extra: object = {}, signal = new AbortController().signal) =>
+    service.execute("brain-one", "maps.search", "reverse", { connectionId: "private", expectedRevision: 1, latitude: 52.52, longitude: 13.405, ...extra }, signal) as Promise<MapSearchResult>;
   it("does not select a public service, install/connect/test anything or accept unreviewed retention", async () => {
     const fetcher = vi.fn(), f = await fixture(fetcher as typeof fetch); expect(await f.service.list()).toEqual([]);
     await expect(f.service.save({ ...settings(), retainedResultsAccepted: false } as unknown as MapConnectionSave)).rejects.toThrow(/retention/);
@@ -101,5 +103,75 @@ describe("private Photon adapter (local HTTP/synthetic provider fixtures, no acc
     const f = await fixture(); if (process.platform !== "win32") expect((await stat(f.path)).mode & 0o777).toBe(0o600);
     const path = join(root, "not-a-database.sqlite3"); await mkdir(path);
     await expect(new MapsService(path, f.secretStore).initialize()).rejects.toThrow(/owned regular database/);
+  });
+  it("reverse-geocodes explicit coordinates on the reviewed sibling route and retains exact source/owner-bound display provenance", async () => {
+    const fetcher = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response(JSON.stringify(body))), f = await fixture(fetcher as typeof fetch);
+    await f.service.save({ ...settings("https://private.invalid/proxy/photon/api/"), bearerToken: "synthetic-private-fixture-bearer" });
+    const result = await reverse(f.service, { radiusKm: 0.25, language: "de", limit: 3 });
+    const requested = new URL(String(fetcher.mock.calls[0]![0]));
+    expect(requested.origin).toBe("https://private.invalid"); expect(requested.pathname).toBe("/proxy/photon/reverse");
+    expect(Object.fromEntries(requested.searchParams)).toEqual({ lat: "52.52", lon: "13.405", radius: "0.25", limit: "3", lang: "de" });
+    expect(fetcher.mock.calls[0]![1]).toMatchObject({ method: "GET", redirect: "manual", credentials: "omit", headers: { Authorization: "Bearer synthetic-private-fixture-bearer" } });
+    expect(result).toMatchObject({ operation: "reverse", coordinates: { latitude: 52.52, longitude: 13.405 }, radiusKm: 0.25,
+      provenance: { endpoint: "https://private.invalid/proxy/photon/reverse", cached: false }, geoJson: { features: body.features } });
+    expect(result).not.toHaveProperty("locationBias"); expect(JSON.stringify(result)).not.toContain("synthetic-private-fixture-bearer");
+    const cached = await reverse(f.service, { radiusKm: 0.25, language: "de", limit: 3 });
+    expect(cached.provenance.cached).toBe(true); expect(cached.provenance.responseSha256).toBe(result.provenance.responseSha256); expect(fetcher).toHaveBeenCalledOnce();
+    const displayed = await f.service.execute("brain-one", "maps.display", "show", { searchResultId: result.searchResultId }, new AbortController().signal) as MapDisplayResult;
+    expect(displayed.search).toMatchObject({ operation: "reverse", coordinates: result.coordinates, radiusKm: 0.25, provenance: result.provenance });
+    expect(displayed.geoJson).toEqual(result.geoJson);
+    await expect(f.service.execute("other-brain", "maps.display", "show", { searchResultId: result.searchResultId }, new AbortController().signal)).rejects.toThrow(/not available to this instance/);
+  });
+  it("adds optional paired search bias without acquiring location or mixing biased, unbiased and reverse caches", async () => {
+    const fetcher = vi.fn(async (_url: unknown) => new Response(JSON.stringify(body))), f = await fixture(fetcher as typeof fetch);
+    await f.service.save(settings());
+    const biased = await search(f.service, 1, "cafe", undefined, { latitude: 0, longitude: -180 });
+    expect(biased).toMatchObject({ operation: "search", locationBias: { latitude: 0, longitude: -180 } }); expect(biased).not.toHaveProperty("coordinates");
+    expect(new URL(String(fetcher.mock.calls[0]![0])).searchParams.get("lat")).toBe("0");
+    await search(f.service, 1, "cafe", undefined, { latitude: 0, longitude: -180 }); expect(fetcher).toHaveBeenCalledOnce();
+    const unbiased = await search(f.service, 1, "cafe"); expect(unbiased).not.toHaveProperty("locationBias");
+    await search(f.service, 1, "cafe", undefined, { latitude: 90, longitude: 180 });
+    await reverse(f.service, { latitude: 0, longitude: -180 }); expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+  it("rejects partial/nonfinite/out-of-range coordinates, invalid reverse scope and undeclared operands before network access", async () => {
+    const fetcher = vi.fn(), f = await fixture(fetcher as typeof fetch); await f.service.save(settings());
+    for (const extra of [{ latitude: 4 }, { longitude: 8 }, { latitude: NaN, longitude: 1 }, { latitude: 0, longitude: Infinity },
+      { latitude: 91, longitude: 0 }, { latitude: 0, longitude: -181 }, { latitude: "52", longitude: 13 }]) {
+      await expect(search(f.service, 1, "cafe", undefined, extra)).rejects.toThrow(/WGS84/);
+    }
+    for (const extra of [{ latitude: undefined }, { longitude: undefined }, { latitude: -Infinity }, { longitude: 181 },
+      { radiusKm: -1 }, { radiusKm: 5000.01 }, { radiusKm: NaN }, { radiusKm: "1" }, { query: "override" }, { bbox: [0, 0, 1, 1] },
+      { bearerToken: "spoofed" }, { endpoint: "https://other.invalid/reverse" }, { refresh: "yes" }]) {
+      await expect(reverse(f.service, extra)).rejects.toThrow();
+    }
+    await expect(reverse(f.service, { expectedRevision: 0 })).rejects.toThrow(/current revision/);
+    await f.service.save({ ...settings(), expectedRevision: 1, enabled: false });
+    await expect(reverse(f.service, { expectedRevision: 2 })).rejects.toThrow(/enabled map connection/); expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("does not guess a reverse endpoint for a custom search gateway or silently retarget its credential", async () => {
+    const fetcher = vi.fn(async (_url: unknown) => new Response(JSON.stringify(body))), f = await fixture(fetcher as typeof fetch);
+    await f.service.save({ ...settings("https://private.invalid/custom-forward-gateway"), bearerToken: "synthetic-private-fixture-bearer" });
+    await expect(reverse(f.service)).rejects.toThrow(/custom search route is not automatically retargeted/); expect(fetcher).not.toHaveBeenCalled();
+    await search(f.service); expect(new URL(String(fetcher.mock.calls[0]![0])).pathname).toBe("/custom-forward-gateway");
+  });
+  it("shares provider backoff with forward search, never follows reverse redirects and allows caller cancellation", async () => {
+    const fetcher = vi.fn(async () => new Response(null, { status: 307, headers: { Location: "https://other.invalid/reverse" } })), f = await fixture(fetcher as typeof fetch);
+    await f.service.save({ ...settings(), bearerToken: "synthetic-private-fixture-bearer" });
+    await expect(reverse(f.service)).rejects.toMatchObject({ output: { status: 307, endpoint: "http://127.0.0.1:2322/reverse", automaticRetry: false } });
+    expect(fetcher).toHaveBeenCalledOnce();
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "120" } }));
+    await expect(reverse(f.service)).rejects.toMatchObject({ output: { status: 429, retryAfterMs: 120000, automaticRetry: false } });
+    const controller = new AbortController(), waiting = search(f.service, 1, "different", controller.signal), rejected = expect(waiting).rejects.toThrow("fixture location stop");
+    controller.abort(new Error("fixture location stop")); await rejected; expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it("cancels reverse reads on connection revision and refuses credential reflection through the shared lookup path", async () => {
+    let start!: () => void; const started = new Promise<void>(resolve => { start = resolve; });
+    const fetcher = vi.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => { start(); init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true }); }));
+    const f = await fixture(fetcher as typeof fetch); await f.service.save(settings());
+    const pending = reverse(f.service), rejected = expect(pending).rejects.toThrow(/settings changed/); await started;
+    await f.service.save({ ...settings(), expectedRevision: 1 }); await rejected;
+    const secret = "synthetic-private-fixture-bearer"; fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ ...body, reflected: secret })));
+    await f.service.save({ ...settings(), expectedRevision: 2, bearerToken: secret });
+    await expect(reverse(f.service, { expectedRevision: 3 })).rejects.toThrow(/reflected its private credential/);
   });
 });

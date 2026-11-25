@@ -1,16 +1,52 @@
 import {
   Fragment,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
+  useId,
+  type Dispatch,
+  type SetStateAction,
   type KeyboardEvent,
   type ReactNode
 } from "react";
+import { architectureChoiceLabel, brainArchitectureChoice } from "@shared/brainArchitecture";
+import { BrainArchitectureSelector } from "./BrainArchitectureSelector";
+import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan,
+  type BuilderHardwareChoice, type BuilderResourcePlanResult } from "./builderArchitecture";
+import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "./builderStatsDisplay";
+import { useDesktopChatCopyAdoption } from "./useDesktopChatCopyAdoption";
+import { isPersonalizationCommand } from "./brainPersonalization";
+import { useBrainPersonalization } from "./useBrainPersonalization";
+import { PersonalizationOffer } from "./PersonalizationOffer";
+import { LinkedVaultAccess } from "./LinkedVaultAccess";
+import { PermissionGroups } from "./PermissionGroups";
+import { permissionToolLabel } from "./permissionGrouping";
+import { useAppSettings } from "./useAppSettings";
+import { DesktopUpdateControls } from "./DesktopUpdateControls";
+import { DictationPreferencesContext, DictationShortcutSetting } from "./DictationPreferences";
+import { useComposerDictation } from "./useComposerDictation";
+import { DictationMicButton } from "./DictationMicButton";
+import { SideChatLayout } from "./SideChatPanel";
+import { sideChatCommand } from "../../shared/sideChat";
+import { ExternalAgentsPanel } from "./ExternalAgentsPanel";
+import { NativeAgentsPanel } from "./NativeAgentsPanel";
+import { useSettingsDomainRefresh } from "./useSettingsDomainRefresh";
+import { teachCommand } from "./teachFactControls";
+import { useTeachFact } from "./useTeachFact";
+import { TeachFactPanel } from "./TeachFactPanel";
+import { isNapCommand, napWaitsForCurrentWork, type NapControls } from "./napControls";
+import { useNap } from "./useNap";
+import { ChatCleanupContent, ChatCleanupNote } from "./ChatCleanupContent";
+import { chatCleanupPresentation, ChatCleanupPresentationFence } from "./chatCleanupPresentation";
+import { nativeUnlearningConsentAnswer, respondToNativeUnlearningConsent } from "./nativeUnlearningConsent";
 import {
   createPresetConfig,
+  type ArchitectureChoice,
   type ArchitecturePreset,
   type BrainConfig,
   type BrainDocument,
@@ -25,6 +61,7 @@ import {
   type ChatQueueState,
   type ConversationLedgerEntry,
   type ChatStreamEvent,
+  type ChatResult,
   type ChatTurnMetadata,
   type DeleteInstanceRequest,
   type DeleteInstanceResult,
@@ -49,6 +86,7 @@ import {
   type StoragePoolMode,
   type SystemRamMode,
   type WorkingMemoryMode,
+  type WorkingMemoryPlanRequest,
   type WorkingMemoryResourcePlan,
   type McpTransport,
   type McpServerSummary,
@@ -60,6 +98,7 @@ import type {
   BrainSnapshotSummary
 } from "@shared/types";
 import { chatInputCapacity } from "@shared/chatInput";
+import { measuredProgressPercent } from "@shared/measuredProgress";
 import { chatHostSuspensionStatus } from "@shared/chatSuspension";
 import { pausedOutputLabel, savedChatSuspension } from "./chatSuspensionPresentation";
 import {
@@ -77,9 +116,29 @@ import type {
   LiveVoiceSynthesisSession
 } from "@shared/liveVoice";
 import { demoSummaries, makeDemoBrain } from "./demo";
+import { RetainedWorkspaceLayout, type WorkspaceVisibility } from "./RetainedWorkspaceLayout";
+import { brainSessionId, createWorkspaceTabsState, focusedSession, paneForTab, workspaceTabsReducer, type WorkspaceSession } from "./workspaceTabsState";
+import { useWorkspaceDomIds, useWorkspacePresentation, WorkspacePresentationScope } from "./WorkspaceDomScope";
+import { WorkspaceBackButton, useWorkspaceBackScope } from "./WorkspaceBackButton";
+import { WorkspaceBackHistory, WorkspaceBackInputGate, dismissWorkspaceBackLayer, dispatchFocusedBackScope, installDocumentBackGuard, workspaceBackKey,
+  type WorkspaceBackSource, type WorkspaceNavigationLocation, type WorkspaceNavigationRequest } from "./workspaceBackNavigation";
+import { matchWorkspaceBuildEvent, type WorkspaceCreateIntent } from "./workspaceBuildOwner";
+import { FocusedWorkspaceOwner } from "./focusedWorkspaceOwner";
 import { EvolutionWorkspace } from "./EvolutionWorkspace";
-import { ComposerSubmitControl } from "./ComposerSubmitControl";
+import { BusyComposerActionContext, ComposerSubmitControl } from "./ComposerSubmitControl";
+import { DEFAULT_BUSY_COMPOSER_ACTION } from "../../shared/appSettings";
+import { developmentalAllocationLock } from "./developmentalAllocationLock";
 import { UniversalSourcePicker } from "./UniversalSourcePicker";
+import { MessageTokenCount } from "./MessageTokenCount";
+import { appendStreamedReply, EMPTY_STREAMED_REPLY, startStreamedReply } from "./messageTokens";
+import { OnboardingTour } from "./OnboardingTour";
+import { PersonalizationPanel, PERSONALIZATION_PANEL_ID } from "./PersonalizationPanel";
+import { ModelConnectionsPanel, MODEL_CONNECTIONS_PANEL_ID } from "./ModelConnectionsPanel";
+import { shouldOfferOnboarding, recordOnboardingOutcome } from "./onboardingTutorial";
+import { FirstBrainGuide } from "./FirstBrainGuide";
+import { shouldOfferFirstBrainGuide, finishFirstBrainGuide } from "./firstBrainGuideState";
+import { InitialLearningMaterials } from "./InitialLearningMaterials";
+import { detachBuildSource } from "./buildSourceRemoval";
 import "./universalSourcePicker.css";
 import "./streamlinedBrainControls.css";
 import { librarySelection, toggleLibrarySelection, selectVisibleLibraryBrains } from "./librarySelection";
@@ -91,8 +150,13 @@ import { chatDirectionStripItem, isSteerDirectionMessage } from "./chatDirection
 import { chatMessageAttribution } from "./chatMessageAttribution";
 import { McpAuthenticationPanel } from "./McpAuthenticationPanel";
 import { McpCredentialPanel } from "./McpCredentialPanel";
-import { McpPresetPicker } from "./McpPresetPicker";
+import { IntegrationAdder } from "./IntegrationAdder";
+import { useCreativeCloudAvailability } from "./useCreativeCloudAvailability";
+import { ConnectedAppCapabilities } from "./ConnectedAppCapabilities";
+import { availableConnectionId, connectedAppStatus, MCP_LIBRARY_CHANGED_EVENT, observeConnectedAppRegistry } from "./connectedAppPresentation";
+import { AdobeConnectionsPanel } from "./AdobeConnectionsPanel";
 import { MapConnectionPanel } from "./MapConnectionPanel";
+import { CalendarConnectionsPanel } from "./CalendarConnectionsPanel";
 import { MapBasemapPanel } from "./MapBasemapPanel";
 import { MapRasterView } from "./MapRasterView";
 import { mapRasterFromAction } from "./mapRasterPresentation";
@@ -103,13 +167,17 @@ import { McpAppView } from "./McpAppView";
 import { HtmlArtifactView } from "./HtmlArtifactView";
 import { chatHtmlArtifactRequest } from "./htmlArtifactPresentation";
 import { PluginManager } from "./PluginManager";
+import { ApplicationAddonsPanel, APPLICATION_ADDONS_PANEL_ID } from "./ApplicationAddonsPanel";
 import { PluginApprovalReviewView, PluginToolApprovalReviewView } from "./PluginApprovalReview";
+import { ModelToolApprovalReviewView, modelToolApprovalReview } from "./ModelToolApprovalReview";
+import { ChatSelfWaitStatus, completedSelfWaitTurn, isVisibleScheduledWake, useChatSelfWait } from "./ChatSelfWaitStatus";
 import { LearningWorkspace } from "./LearningWorkspace";
 import { ExternalAdvicePanel } from "./ExternalAdvicePanel";
 import { ActionReviewDetails } from "./ActionReviewDetails";
 import { BuildProgressStatus, StorageOperationTiming } from "./BuildProgressStatus";
-import { PluginThemeHost, savePluginThemeSelection, clearPluginThemeSelection } from "./PluginThemes";
-import { applyPortablePresentationOnce } from "./portablePresentation";
+import { TrainingEventLog } from "./TrainingEventLog";
+import { PluginThemeHost, loadPluginThemeSelection } from "./PluginThemes";
+import { applyPortablePresentationOnceAsync } from "./portablePresentation";
 import { PluginRuntimeContributionsProvider, PluginRuntimeSlot } from "./PluginRuntimeContributions";
 import { PluginRuntimeApprovalQueue } from "./PluginRuntimeApprovals";
 import { SparseSubstrateJobsProvider, SparseSubstrateJobsPanel, SparseSubstrateJobCard, useSparseSubstrateActionJob } from "./SparseSubstrateJobs";
@@ -123,7 +191,8 @@ import { CachedDecoderExecutionControls } from "./CachedDecoderExecutionControls
 import { NativeOperationAutoControls } from "./NativeOperationAutoControls";
 import { PonderPresentationLedger, reconcilePonderPresentation, type PonderPresentation } from "./ponderSelfReportPresentation";
 import { groupPonderActions } from "./chatPonderGroups";
-import { splitPublicReplyAtActions, verifyReplyActionLocations, type PublicReplySource, type VerifiedReplyLocation } from "./chatReplyProjection";
+import { liveReplyVerificationExtent, splitPublicReplyAtActions, stillMatchesVerifiedReplyPrefix, verifyReplyActionLocations,
+  type PublicReplySource, type VerifiedReplyLocation } from "./chatReplyProjection";
 import { PonderSelfReportView } from "./PonderSelfReportView";
 import { McpHostServicesPanel } from "./McpHostServicesPanel";
 import { McpTasksPanel } from "./McpTasksPanel";
@@ -142,7 +211,11 @@ import { ToolActionPicker, defaultToolAction } from "./ToolActionPicker";
 import type { ToolDescription } from "../../shared/toolDescriptions";
 import type { InheritedTaskFileReview } from "../../shared/inheritedTaskFiles";
 import type { InstanceLifecycleState } from "../../shared/instanceLifecycle";
-import type { DeviceResourceSettings } from "@shared/deviceResources";
+import type { DeviceResourceSettings, DeviceResourceTopology } from "@shared/deviceResources";
+import { BuilderResourceSummary } from "./BuildResourceSummaryCards";
+import { RemoteHostingControls } from "./RemoteHostingControls";
+import { AgentForkSettings, AgentResourceNotice } from "./AgentForkSettings";
+import { agentForkActionLabel } from "./agentForkPresentation";
 import { Icon, type IconName } from "./icons";
 import {
   createTextFrameBatcher,
@@ -150,6 +223,7 @@ import {
   patchChatActionPreview,
   type TextFrameBatcher
 } from "./chatStreaming";
+import { applyIdleSpeechEvent, retireCommittedIdleSpeech, type IdleSpeechView } from "./idleSpeechPresentation";
 import {
   anchoredTimelineScrollTop,
   latestChatTimelineWindow,
@@ -177,6 +251,7 @@ import {
   mergeChatVisibleLearningJob,
   workspaceChatActivityPresentation,
   workspaceViewWaitsForForegroundTurn,
+  type BestWorkAgentRamRecovery,
   type ChatWorkspaceActivitySnapshot
 } from "./chatWorkspaceActivity";
 import {
@@ -206,7 +281,14 @@ import { VoiceRoutingControls } from "./VoiceRoutingControls";
 import { useTaskAttachmentDraft } from "./useTaskAttachmentDraft";
 import { TaskAttachmentStrip } from "./TaskAttachmentStrip";
 import { MessageTaskAttachments } from "./MessageTaskAttachments";
+import { contextObservation, latestContextObservation } from "../../shared/liveContextTelemetry";
+import { ChatOutputAttachment } from "./ChatOutputAttachment";
+import { ChatWorkspaceControlCard, chatWorkspaceControlLabel, chatWorkspaceReceipt, chatWorkspaceReceiptLabel } from "./ChatWorkspaceControlCard";
+import { BrainImportControl, type BrainImportSelection } from "./BrainImportControl";
+import { BuildPersonalizationChoice } from "./BuildPersonalizationChoice";
+import { runtimeInvariantWarningRows } from "./runtimeInvariantWarnings";
 import { NativeAudioInputSummary } from "./NativeAudioInputSummary";
+import { VOICE_TRANSCRIPT_TOOL, voiceTranscriptFromAction, type VoiceTranscriptReceipt } from "../../shared/voiceTranscript";
 import type { ChatTaskAttachmentHandle } from "@shared/taskAttachments";
 import type { TouchBarState } from "@shared/touchBar";
 import {
@@ -216,12 +298,14 @@ import {
   type ConversationTouchBarInput
 } from "./touchBarPresentation";
 import { studioUiDestination } from "./studioUiActions";
+import { studioInterfaceCommandForBrain } from "../../shared/studioInterface";
 import { LivePerceptionPanel } from "./LivePerceptionPanel";
 import { CallLayout } from "./CallLayout";
 import {
   clearSubmittedChatDraft,
   chatMessageDeliveryState,
   chatNoReplyPresentation,
+  chatMessageSelfWaitId,
   composerSubmitIntent,
   composerTurnCapabilities,
   isCurrentChatSubmission,
@@ -240,7 +324,6 @@ import {
   chatActionSearchActivity,
   chatActionMcpAppViewId,
   chatActionStateLabel,
-  chatActionTitle,
   chatApprovalStatus,
   cleanChatActionStatus
 } from "./chatActionPresentation";
@@ -277,7 +360,10 @@ import {
   type NeuralParameterAccountingPresentation
 } from "./neuralRuntimePresentation";
 import { brainProvenancePresentation } from "./brainProvenancePresentation";
-import { CognitionProgressView } from "./CognitionProgressView";
+import { BestWorkProgressView, CognitionProgressView } from "./CognitionProgressView";
+import { insertBestWorkReplyPieces, isBestWorkEpisode, retireChatBestWorkEpisodes, updateChatBestWorkEpisodes,
+  type ChatBestWorkEpisode } from "./chatBestWorkProgress";
+import { checkedBestWorkSteeringRequest } from "../../shared/bestWorkSteering";
 import type { CognitionProgress } from "../../shared/cognition";
 import {
   connectionCountPresentation,
@@ -293,11 +379,20 @@ import {
   initializationRunningPresentation
 } from "./initializationRecoveryPresentation";
 import {
-  GIB_BYTES,
   INITIAL_WEB_CRAWL_RESERVE_BYTES,
   plannedTrainingSourceBytes
 } from "./buildResourcePlanning";
 import { nativeSystemToolExamples } from "./systemToolPresentation";
+import { bytesToStorageGbText, formatStorageGb, storageGbTextToBytes } from "./storageBudgetInput";
+import { StorageBudgetEditor } from "./StorageBudgetEditor";
+import { ContextCapacitySlider, useStableCapacityMaximum } from "./ContextCapacitySlider";
+import { retainedContextSelection } from "./retainedContextSelection";
+import { chatToolActivity, chatToolActivityIcon, chatToolActivityStateLabel, chatToolDeclaredIcon } from "./chatToolActivity";
+import { ToolActivityDescriptions, useToolActivityDescription } from "./ToolActivityDescriptions";
+import { ChatToolActivitySummary } from "./ChatToolActivitySummary";
+import { ToolGlyph } from "./ToolGlyph";
+import { StudioSettingsReviewView } from "./StudioSettingsReview";
+import { ChatToolActivityDetails } from "./ChatToolActivityDetails";
 import { hydrateLibrarySubstrateTotals } from "./librarySubstrateTotals";
 import {
   runtimeJobIsActive,
@@ -331,14 +426,18 @@ type WorkspaceView =
   | "map"
   | "tools"
   | "settings";
-type HardwareChoice = "auto" | "micro" | "personal" | "gpu" | "workstation";
+type WorkspaceViewRequest = { sequence: number; view: WorkspaceView; connectedApps?: true };
 type PermissionLevel = "off" | "ask" | "auto" | "full";
 type ModalityId = "vision" | "image" | "audio" | "video";
 
 interface BuilderExtras {
   spillPoolSelectionId?: string;
-  hardware: HardwareChoice;
+  architectureChoice: ArchitectureChoice;
+  hardware: BuilderHardwareChoice;
   initialTraining: boolean;
+  personalized: boolean;
+  /** Display/progress hint only; Main independently sizes the frozen snapshot. */
+  personalizedSourceBytes?: number;
   initialResources: BuilderResource[];
   modalities: Record<ModalityId, boolean>;
   tools: Record<string, PermissionLevel>;
@@ -421,20 +520,30 @@ const navItems: Array<{ id: WorkspaceView; label: string; icon: IconName }> = [
 ];
 
 const buildToolProtocolIds: Record<string, string[]> = {
+  calendar: ["integration.calendar"],
+  utilities: ["utility.calculate", "utility.convert"],
+  clock: ["system.time", "studio.schedule", "studio.stopwatch"],
+  location: ["system.location"],
+  profile: ["user.info"],
   stats: ["system.stats"],
   teacher: ["data.distill-api"],
   files: ["system.files"],
   shell: ["system.shell"],
   code: ["code.execute"],
-  web: ["web.fetch", "web.search"],
+  web: ["web.fetch", "web.search", "adobe.document", "adobe.creative-cloud"],
   browser: ["browser.automation"],
   device: ["device.input"],
   imagination: ["modality.imagine"],
   agents: ["agent.fork"],
-  evolution: ["source.self-modify"]
+  evolution: ["source.self-modify", "studio.activity"]
 };
 
 const standardBuildAccess: Record<string, PermissionLevel> = {
+  calendar: "ask",
+  utilities: "ask",
+  clock: "ask",
+  location: "ask",
+  profile: "ask",
   stats: "ask",
   teacher: "ask",
   files: "ask",
@@ -476,10 +585,9 @@ function formatBytes(value: number) {
   return `${(value / 1_099_511_627_776).toFixed(2)} TB`;
 }
 
-function wholeGiBTextToBytes(value: string): string | undefined {
-  const normalized = value.trim().replace(/^0+(?=\d)/, "");
-  if (!/^\d+$/.test(normalized) || normalized === "0") return undefined;
-  return (BigInt(normalized) * BigInt(GIB_BYTES)).toString();
+function storageGbBytesText(value: string): string | undefined {
+  const bytes = storageGbTextToBytes(value);
+  return bytes === undefined ? undefined : String(bytes);
 }
 
 function relativeTime(value: string) {
@@ -635,6 +743,9 @@ function AppearanceMenu({
   preferences,
   workspacePreferences,
   resolvedColorScheme,
+  accelerationEnabled,
+  accelerationAvailable,
+  onAccelerationChange,
   onChange,
   onWorkspaceChange,
   onNotificationsChange
@@ -642,6 +753,9 @@ function AppearanceMenu({
   preferences: AppearancePreferences;
   workspacePreferences: AppearanceWorkspacePreferences;
   resolvedColorScheme: "light" | "dark";
+  accelerationEnabled: boolean;
+  accelerationAvailable: boolean;
+  onAccelerationChange: (enabled: boolean) => Promise<void>;
   onChange: (preferences: AppearancePreferences) => void;
   onWorkspaceChange: (preferences: AppearanceWorkspacePreferences) => void;
   onNotificationsChange: (enabled: boolean) => Promise<boolean>;
@@ -650,6 +764,7 @@ function AppearanceMenu({
   const [profileName, setProfileName] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState("");
   const [notificationBusy, setNotificationBusy] = useState(false);
+  const [accelerationBusy, setAccelerationBusy] = useState(false);
   const container = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const activePack = activeAppearancePack(preferences);
@@ -789,6 +904,27 @@ function AppearanceMenu({
               <Icon name="close" size={14} />
             </button>
           </header>
+
+          <fieldset className="appearance-fieldset appearance-notifications">
+            <legend>Performance</legend>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Acceleration"
+              aria-describedby="app-acceleration-description"
+              aria-checked={accelerationEnabled}
+              disabled={!accelerationAvailable || accelerationBusy}
+              onClick={() => {
+                setAccelerationBusy(true);
+                void onAccelerationChange(!accelerationEnabled).finally(() => setAccelerationBusy(false));
+              }}
+            >
+              <span><strong>Acceleration</strong><small id="app-acceleration-description">
+                Use supported lossless speedups for local Omni work, including Best Work and forks. Applies to new work.
+              </small></span>
+              <i aria-hidden="true"><b /></i>
+            </button>
+          </fieldset>
 
           <fieldset className="appearance-fieldset appearance-profiles">
             <legend>
@@ -977,10 +1113,27 @@ function AppearanceMenu({
               <i aria-hidden="true"><b /></i>
             </button>
           </fieldset>
+          <DictationShortcutSetting />
+          <fieldset className="appearance-fieldset">
+            <legend>Chat controls</legend>
+            <label>While a reply is generating
+              <select value={workspacePreferences.busyComposerAction ?? DEFAULT_BUSY_COMPOSER_ACTION}
+                onChange={event => onWorkspaceChange({ ...workspacePreferences,
+                  busyComposerAction: event.target.value === "queue" ? "queue" : "steer" })}>
+                <option value="steer">Steer by default</option>
+                <option value="queue">Queue by default</option>
+              </select>
+            </label>
+            <small>Hold Ctrl or ⌘ to use the other action, with the button or Enter.</small>
+          </fieldset>
         </section>
       ) : null}
     </div>
   );
+}
+
+function localTutorialStorage(): Storage | undefined {
+  try { return window.localStorage; } catch { return undefined; }
 }
 
 function Titlebar({
@@ -991,9 +1144,21 @@ function Titlebar({
   appearance,
   appearanceWorkspace,
   resolvedColorScheme,
+  accelerationEnabled,
+  accelerationAvailable,
+  onAccelerationChange,
   onAppearanceChange,
   onAppearanceWorkspaceChange,
-  onNotificationsChange
+  onNotificationsChange,
+  onGuide,
+  onPersonalization,
+  personalizationOpen,
+  onModelConnections,
+  modelConnectionsOpen,
+  onAddons,
+  addonsOpen,
+  onBack,
+  canBack
 }: {
   page: AppPage;
   brain: BrainDocument | null;
@@ -1002,13 +1167,26 @@ function Titlebar({
   appearance: AppearancePreferences;
   appearanceWorkspace: AppearanceWorkspacePreferences;
   resolvedColorScheme: "light" | "dark";
+  accelerationEnabled: boolean;
+  accelerationAvailable: boolean;
+  onAccelerationChange: (enabled: boolean) => Promise<void>;
   onAppearanceChange: (preferences: AppearancePreferences) => void;
   onAppearanceWorkspaceChange: (preferences: AppearanceWorkspacePreferences) => void;
   onNotificationsChange: (enabled: boolean) => Promise<boolean>;
+  onGuide: () => void;
+  onPersonalization: () => void;
+  personalizationOpen: boolean;
+  onModelConnections: () => void;
+  modelConnectionsOpen: boolean;
+  onAddons: () => void;
+  addonsOpen: boolean;
+  onBack: () => void;
+  canBack: boolean;
 }) {
   return (
     <header className="titlebar">
       <div className="titlebar__drag">
+        <WorkspaceBackButton canNavigateBack={canBack} onBack={onBack} />
         <button className="brand" onClick={onLibrary} aria-label="Open brain library">
           <BrandMark />
           <span className="brand__name">Omni</span>
@@ -1031,10 +1209,24 @@ function Titlebar({
             <span aria-hidden="true">Preview<span className="titlebar__preview-detail"> · no engine</span></span>
           </div>
         ) : <span aria-hidden="true" style={{ marginLeft: "auto" }} />}
+        <Button kind="ghost" icon="agents" onClick={onModelConnections} title="Model connections" aria-label="Model connections" className="titlebar__global-action"
+          aria-haspopup="dialog" aria-expanded={modelConnectionsOpen}
+          aria-controls={modelConnectionsOpen ? MODEL_CONNECTIONS_PANEL_ID : undefined}>Models</Button>
+        <Button kind="ghost" icon="code" onClick={onAddons} title="Add-ons" aria-label="Add-ons" className="titlebar__global-action"
+          aria-haspopup="dialog" aria-expanded={addonsOpen}
+          aria-controls={addonsOpen ? APPLICATION_ADDONS_PANEL_ID : undefined}>Add-ons</Button>
+        <Button kind="ghost" icon="brain" onClick={onPersonalization} title="Personalization" aria-label="Personalization" className="titlebar__global-action"
+          aria-haspopup="dialog" aria-expanded={personalizationOpen}
+          aria-controls={personalizationOpen ? PERSONALIZATION_PANEL_ID : undefined}>Personalization</Button>
+        <Button kind="ghost" icon="sparkles" onClick={onGuide} title="Replay onboarding and demo tutorial" aria-label="Guide" className="titlebar__global-action">Guide</Button>
+        {window.omni?.desktopUpdates ? <DesktopUpdateControls api={window.omni.desktopUpdates} /> : null}
         <AppearanceMenu
           preferences={appearance}
           workspacePreferences={appearanceWorkspace}
           resolvedColorScheme={resolvedColorScheme}
+          accelerationEnabled={accelerationEnabled}
+          accelerationAvailable={accelerationAvailable}
+          onAccelerationChange={onAccelerationChange}
           onChange={onAppearanceChange}
           onWorkspaceChange={onAppearanceWorkspaceChange}
           onNotificationsChange={onNotificationsChange}
@@ -1068,6 +1260,8 @@ function LibraryPage({
   onDelete,
   onBuild,
   onImport,
+  importProgress,
+  pendingImportId,
   onExport,
   onMerged,
   demo
@@ -1078,7 +1272,9 @@ function LibraryPage({
   onDuplicate: (summaries: BrainSummary[]) => Promise<void>;
   onDelete: (summaries: BrainSummary[]) => void;
   onBuild: () => void;
-  onImport: () => void;
+  onImport(selection: BrainImportSelection, operationId: string): Promise<void>;
+  importProgress?: BrainStorageOperationEvent;
+  pendingImportId?: string;
   onExport: (summaries: BrainSummary[], mode?: BrainExportMode) => Promise<void>;
   onMerged: () => void;
   demo: boolean;
@@ -1154,23 +1350,15 @@ function LibraryPage({
             <Button kind="primary" icon="plus" onClick={onBuild} disabled={busy}>
               Build a new brain
             </Button>
-            <Button icon="upload" onClick={onImport} disabled={busy} title="Import a complete .omni brain export">
-              Import brain
-            </Button>
-          </div>
-          <div className="privacy-note">
-            <Icon name="check" size={14} />
-            <span>Local-first</span>
-            <i />
-            <span>No hidden behavioral prompt</span>
-            <i />
-            <span>Your data stays yours</span>
+            <BrainImportControl onImport={onImport} disabled={busy} api={window.omni?.brain}
+              progress={importProgress} pendingOperationId={pendingImportId} />
           </div>
         </div>
         <EmptyVisual />
       </section>
 
       <section className="library-content">
+        <details className="brain-settings-disclosure"><summary>Server-hosted brains</summary><RemoteHostingControls page="library" disabled={busy} /></details>
         <div className="section-heading">
           <div>
             <h2>Your brains</h2>
@@ -1239,7 +1427,7 @@ function LibraryPage({
                   key={brain.id}
                   tabIndex={busy ? -1 : 0}
                   role={selecting ? "checkbox" : "button"}
-                  aria-label={`${selecting ? "Select" : "Open"} brain ${brain.name}`}
+                  aria-label={`${selecting ? "Select" : "Open"} ${architectureChoiceLabel(brain.architectureChoice ?? "standard")} brain ${brain.name}`}
                   aria-checked={selecting ? selectedIds.has(brain.id) : undefined}
                   aria-disabled={busy}
                   onClick={() => { if (!busy) { if (selecting) toggleBrain(brain.id); else onOpen(brain); } }}
@@ -1259,7 +1447,7 @@ function LibraryPage({
                   </div>
                   <div className="brain-card__identity">
                     <h3>{brain.name}</h3>
-                    <span>{instanceKindLabel(brain)}{brain.activeMode ? " · Active Mode" : ""}</span>
+                    <span>{architectureChoiceLabel(brain.architectureChoice ?? "standard")} · {instanceKindLabel(brain)}{brain.activeMode ? " · Active Mode" : ""}</span>
                   </div>
                   <p className="brain-card__thought">
                     {instanceOriginDescription(brain)}
@@ -1355,22 +1543,26 @@ function DeleteInstanceDialog({
   onCancel: () => void;
   onConfirm: (request: DeleteInstanceRequest) => Promise<void>;
 }) {
+  const domId = useWorkspaceDomIds();
   const [stage, setStage] = useState<1 | 2 | 3>(1);
   const [typedName, setTypedName] = useState("");
   const [finalConfirmation, setFinalConfirmation] = useState("");
   const finalPhrase = `PERMANENTLY DELETE ${target.name}`;
+  const navigationDialog = useRef<HTMLElement>(null);
+  useWorkspaceBackScope(navigationDialog, () => { if (busy) return "blocked"; onCancel(); return "handled"; });
 
   return (
     <div className="instance-delete-backdrop" role="presentation">
       <section
         className="instance-delete-dialog"
+        ref={navigationDialog}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="instance-delete-title"
+        aria-labelledby={domId("instance-delete-title")}
       >
         <div className="instance-delete-dialog__icon"><Icon name="warning" size={22} /></div>
         <span className="instance-delete-dialog__step">Confirmation {stage} of 3</span>
-        <h2 id="instance-delete-title">Delete instance {target.name}?</h2>
+        <h2 id={domId("instance-delete-title")}>Delete instance {target.name}?</h2>
         {stage === 1 ? (
           <>
             <p>
@@ -1451,9 +1643,14 @@ function InitializationCancelDialog({
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }) {
+  const domId = useWorkspaceDomIds();
+  const dialog = useRef<HTMLElement>(null);
+  useWorkspaceBackScope(dialog, () => { if (busy) return "blocked"; onClose(); return "handled"; });
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
       if (event.key !== "Escape" || busy) return;
+      const host = dialog.current?.closest<HTMLElement>(".workspace-session-host");
+      if (host && (host.hidden || host.dataset.focused !== "true")) return;
       event.preventDefault();
       onClose();
     };
@@ -1465,15 +1662,16 @@ function InitializationCancelDialog({
     <div className="instance-delete-backdrop initialization-cancel-backdrop" role="presentation">
       <section
         className="instance-delete-dialog initialization-cancel-dialog"
+        ref={dialog}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="initialization-cancel-title"
-        aria-describedby="initialization-cancel-detail"
+        aria-labelledby={domId("initialization-cancel-title")}
+        aria-describedby={domId("initialization-cancel-detail")}
       >
         <div className="instance-delete-dialog__icon"><Icon name="pause" size={22} /></div>
         <span className="instance-delete-dialog__step">Recoverable cancellation</span>
-        <h2 id="initialization-cancel-title">Cancel training for {brainName}?</h2>
-        <p id="initialization-cancel-detail">
+        <h2 id={domId("initialization-cancel-title")}>Cancel training for {brainName}?</h2>
+        <p id={domId("initialization-cancel-detail")}>
           This stops the active worker job and returns this mind to a paused, resumable state.
           Work after the most recent durable checkpoint may be replayed when training resumes.
         </p>
@@ -1547,7 +1745,21 @@ function SimpleBuildWizard({
   onCancel: () => void;
   onCreate: (config: BrainConfig, extras: BuilderExtras) => Promise<void>;
 }) {
+  const domId = useWorkspaceDomIds();
   const [step, setStep] = useState(0);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(() => shouldOfferFirstBrainGuide(localTutorialStorage()));
+  const [starterMaterialsBusy, setStarterMaterialsBusy] = useState(false);
+  const [initialTextBusy, setInitialTextBusy] = useState(false);
+  const initialTextStage = useRef(false);
+  const [sourceRemovalCount, setSourceRemovalCount] = useState(0);
+  const pendingSourceRemovals = useRef(new Set<string>());
+  const sourceOperationsBusy = starterMaterialsBusy || initialTextBusy || sourceRemovalCount > 0;
+  const navigationScope = useRef<HTMLElement>(null);
+  useWorkspaceBackScope(navigationScope, () => {
+    if (building || sourceOperationsBusy) return "blocked";
+    if (step === 0) return "none";
+    setStep(current => Math.max(0, current - 1)); return "handled";
+  }, step > 0);
   const [name, setName] = useState("Nova");
   const [building, setBuilding] = useState(false);
   const [detectedHardware, setDetectedHardware] = useState<SystemHardwareProfile | null>(null);
@@ -1566,21 +1778,26 @@ function SimpleBuildWizard({
   const [storagePoolMode, setStoragePoolMode] = useState<StoragePoolMode>(
     "auto"
   );
-  const [manualStoragePoolGiB, setManualStoragePoolGiB] = useState(
-    "20"
+  const [manualStoragePoolGB, setManualStoragePoolGB] = useState(
+    ""
   );
+  const [storageBudgetEditing, setStorageBudgetEditing] = useState(false);
   const [deviceResources, setDeviceResources] = useState<DeviceResourceSettings>();
+  const [builderTopology, setBuilderTopology] = useState<DeviceResourceTopology>();
   const effectiveDeviceResources = useMemo(() => synchronizeDeviceRam(deviceResources, systemRamMode, systemRamSharePercent),
     [deviceResources, systemRamMode, systemRamSharePercent]);
-  const [memoryPlan, setMemoryPlan] = useState<WorkingMemoryResourcePlan | null>(null);
-  const [memoryPlanPending, setMemoryPlanPending] = useState(false);
+  const [resourcePlanResult, setResourcePlanResult] = useState<BuilderResourcePlanResult | null>(null);
+  const [statsHistory, setStatsHistory] = useState<BuilderStatsHistory>({});
   const builderMainContentRef = useRef<HTMLDivElement>(null);
   const [webDraft, setWebDraft] = useState("");
+  const [initialText, setInitialText] = useState("");
   const [resourceRestoreError, setResourceRestoreError] = useState("");
   const [config] = useState<BrainConfig>(() => createPresetConfig("whole-brain", "Nova"));
   const [extras, setExtras] = useState<BuilderExtras>({
+    architectureChoice: "ultra",
     hardware: "auto",
     initialTraining: false,
+    personalized: true,
     initialResources: [],
     modalities: { vision: true, image: true, audio: true, video: true },
     tools: buildAccessLevels(true)
@@ -1594,6 +1811,54 @@ function SimpleBuildWizard({
     (resource) => resource.kind === "web"
   ).length;
   const selectedTrainingBytes = plannedTrainingSourceBytes(extras.initialResources);
+  const memoryRequest = useMemo((): { request: WorkingMemoryPlanRequest | null; key: string | null; error: string } => {
+    if (!detectedHardware) return { request: null, key: null, error: "" };
+    try {
+      const request: WorkingMemoryPlanRequest = {
+        personalized: extras.personalized,
+        ...builderArchitectureRequest(extras.architectureChoice, extras.hardware, detectedHardware.recommendedTier),
+        mode: workingMemoryMode,
+        ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
+        ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
+        systemRamMode,
+        acceleratorAvailable: detectedHardware.gpu.available,
+        trainingSourceBytes: selectedTrainingBytes,
+        storagePoolMode,
+        ...(systemRamMode === "manual" ? { systemRamSharePercent } : {}),
+        ...(storagePoolMode === "manual"
+          ? { storagePoolBytes: storageGbBytesText(manualStoragePoolGB) ?? "" } : {}),
+        ...(workingMemoryMode === "manual" ? { requestedContextTokens: manualContextTokens } : {})
+      };
+      return { request, key: builderResourcePlanRequestKey(request), error: "" };
+    } catch (error) {
+      return { request: null, key: null,
+        error: conciseUiMessage(error instanceof Error ? error.message : "The selected architecture could not be sized.") };
+    }
+  }, [detectedHardware, manualContextTokens, selectedTrainingBytes, manualStoragePoolGB, storagePoolMode,
+    systemRamMode, systemRamSharePercent, workingMemoryMode, extras.architectureChoice, extras.hardware,
+    extras.spillPoolSelectionId, extras.personalized, effectiveDeviceResources]);
+  const currentResourcePlan = currentBuilderResourcePlan(extras.architectureChoice, memoryRequest.key, resourcePlanResult);
+  const memoryPlan = currentResourcePlan.plan;
+  const personalTrainingBytes = memoryPlan?.personalization?.enabled ? memoryPlan.personalization.sourceBytes : 0;
+  const initialLearningSourceCount = extras.initialResources.length + (personalTrainingBytes > 0 ? 1 : 0);
+  const memoryPlanPending = Boolean(window.omni) && currentResourcePlan.pending;
+  const memoryPlanError = memoryRequest.error || currentResourcePlan.error;
+  // Previous estimates are presentation only: memoryPlan remains the strict
+  // current-request result used by all submission and allocation controls.
+  const displayedStats = builderStatsDisplay(extras.architectureChoice, memoryPlan, statsHistory);
+  const statsArePrevious = displayedStats.previous || storageBudgetEditing;
+  const statsPlan = displayedStats.plan;
+  const statsArchitecture = statsPlan?.architecture?.format === "omni-ground-up-architecture-profile" ? statsPlan.architecture : undefined;
+  const statsForest = statsPlan?.architecture?.format === "omni-ultra-connected-resource-profile" ? statsPlan.architecture : undefined;
+  const contextBudgetScope = JSON.stringify({ ...memoryRequest.request, mode: undefined,
+    requestedContextTokens: undefined, requestedItems: undefined });
+  const storageBudgetScope = JSON.stringify({ ...memoryRequest.request, mode: undefined,
+    requestedContextTokens: undefined, requestedItems: undefined, storagePoolMode: undefined, storagePoolBytes: undefined });
+  const storageCapacityBytes = useStableCapacityMaximum(storageBudgetScope,
+    memoryPlan?.resources.maximumStoragePoolBytes, memoryPlanPending);
+  const memoryPlanPlaceholder = memoryPlanError ? "Plan unavailable" : memoryPlanPending ? "Recalculating…" : "Waiting for device…";
+  const initializedArchitecture = memoryPlan?.architecture?.format === "omni-ground-up-architecture-profile" ? memoryPlan.architecture : undefined;
+  const currentForestArchitecture = memoryPlan?.architecture?.format === "omni-ultra-connected-resource-profile" ? memoryPlan.architecture : undefined;
 
   useEffect(() => {
     let active = true;
@@ -1613,51 +1878,29 @@ function SimpleBuildWizard({
   }, [step]);
 
   useEffect(() => {
-    if (!window.omni || !detectedHardware) return;
+    if (!window.omni || !memoryRequest.request || memoryRequest.key === null) return;
+    const request = memoryRequest.request, requestKey = memoryRequest.key, architectureChoice = extras.architectureChoice;
     let active = true;
+    setResourcePlanResult({ requestKey, plan: null, pending: true, error: "" });
     const timer = window.setTimeout(() => {
-      setMemoryPlanPending(true);
-      void window.omni!.catalog.resourcePlan({
-        mode: workingMemoryMode,
-        ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
-        ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
-        hardwareTier: extras.hardware === "auto" ? detectedHardware.recommendedTier : extras.hardware,
-        systemRamMode,
-        acceleratorAvailable: detectedHardware.gpu.available,
-        trainingSourceBytes: selectedTrainingBytes,
-        storagePoolMode,
-        ...(systemRamMode === "manual" ? { systemRamSharePercent } : {}),
-        ...(storagePoolMode === "manual"
-          ? { storagePoolBytes: wholeGiBTextToBytes(manualStoragePoolGiB) ?? "" }
-          : {}),
-        ...(workingMemoryMode === "manual"
-          ? { requestedContextTokens: manualContextTokens }
-          : {})
-      }).then((plan) => {
-        if (active) setMemoryPlan(plan);
-      }).catch(() => {
-        if (active) setMemoryPlan(null);
-      }).finally(() => {
-        if (active) setMemoryPlanPending(false);
+      void Promise.resolve().then(() => window.omni!.catalog.resourcePlan(request)).then((plan) => {
+        if (active) {
+          setResourcePlanResult({ requestKey, plan, pending: false, error: "" });
+          setStatsHistory(previous => rememberBuilderStats(previous, architectureChoice, plan));
+        }
+      }).catch((error: unknown) => {
+        if (active) {
+          setResourcePlanResult({ requestKey, plan: null, pending: false,
+            error: conciseUiMessage(error instanceof Error ? error.message : "The selected architecture could not be sized.") });
+        }
       });
-    }, workingMemoryMode === "manual" || systemRamMode === "manual" || storagePoolMode === "manual" ? 180 : 0);
+    }, request.mode === "manual" || request.systemRamMode === "manual" || request.storagePoolMode === "manual" ? 180 : 0);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [
-    detectedHardware,
-    manualContextTokens,
-    selectedTrainingBytes,
-    manualStoragePoolGiB,
-    storagePoolMode,
-    systemRamMode,
-    systemRamSharePercent,
-    workingMemoryMode,
-    extras.hardware,
-    extras.spillPoolSelectionId,
-    effectiveDeviceResources
-  ]);
+    // The key is the complete serialized request, not a subset of UI fields.
+  }, [memoryRequest.key]);
 
   useEffect(() => {
     if (!window.omni) return;
@@ -1735,23 +1978,46 @@ function SimpleBuildWizard({
     setWebDraft("");
   };
 
-  const removeInitialResource = (resource: BuilderResource): void => {
-    setExtras((current) => ({
-      ...current,
-      initialResources: current.initialResources.filter(
-        (candidate) => candidate.id !== resource.id
-      )
-    }));
-    if (resource.kind !== "web") {
-      void window.omni?.data.discardBuildResource(resource.id);
+  const addInitialText = async (): Promise<void> => {
+    if (!initialText.trim() || building || sourceOperationsBusy || initialTextStage.current) return;
+    initialTextStage.current = true; setInitialTextBusy(true);
+    const draft = initialText;
+    try {
+      const resource: BuildResourceSelection = window.omni
+        ? await window.omni.data.stageBuildText(draft)
+        : { id: `demo-text-${Date.now()}`, kind: "files", label: "Pasted text", itemCount: 1,
+          bytes: new TextEncoder().encode(draft).byteLength, fileCount: 1 };
+      setExtras(current => ({ ...current, initialResources: [...current.initialResources, resource] }));
+      setInitialText(current => current === draft ? "" : current); setResourceRestoreError("");
+    } catch (error) { setResourceRestoreError(conciseUiMessage(error instanceof Error ? error.message : "The text could not be added. Your draft is unchanged.")); }
+    finally { initialTextStage.current = false; setInitialTextBusy(false); }
+  };
+
+  const removeInitialResource = async (resource: BuilderResource): Promise<boolean> => {
+    if (pendingSourceRemovals.current.has(resource.id)) return false;
+    pendingSourceRemovals.current.add(resource.id); setSourceRemovalCount(value => value + 1);
+    try {
+      await detachBuildSource(resource, window.omni?.data.discardBuildResource, id => {
+        setExtras(current => ({ ...current, initialResources: current.initialResources.filter(item => item.id !== id) }));
+      });
+      setResourceRestoreError(""); return true;
+    } catch (error) {
+      setResourceRestoreError(conciseUiMessage(error instanceof Error ? error.message : "This source could not be detached. It remains selected."));
+      return false;
+    } finally {
+      pendingSourceRemovals.current.delete(resource.id); setSourceRemovalCount(value => value - 1);
     }
   };
 
   const submit = async () => {
+    if (sourceOperationsBusy || initialTextStage.current || building || memoryPlanBlocksProgress) return;
     const extendedConfig = {
       ...config,
+      architectureChoice: extras.architectureChoice,
+      ...(extras.architectureChoice === "ultra" ? { bestWorkEnabled: true } : {}),
       ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
       name: name.trim(),
+      personalized: extras.personalized,
       preset: config.preset,
       runtime: "adaptive-core" as const,
       description: config.description,
@@ -1783,7 +2049,8 @@ function SimpleBuildWizard({
       await onCreate(extendedConfig, {
         ...extras,
         modalities: { vision: true, image: true, audio: true, video: true },
-        initialTraining: extras.initialResources.length > 0
+        initialTraining: extras.initialResources.length > 0 || extras.personalized,
+        personalizedSourceBytes: memoryPlan?.personalization?.sourceBytes ?? 0
       });
     } finally {
       setBuilding(false);
@@ -1795,37 +2062,21 @@ function SimpleBuildWizard({
   );
   const fullAuthorityEnabled = systemAccessEnabled &&
     Object.values(extras.tools).every((level) => level === "full");
-  const storageRequiredGiB = Math.max(
-    1,
-    Math.ceil((memoryPlan?.resources.requiredStoragePoolBytes ?? 20 * GIB_BYTES) / GIB_BYTES)
-  );
-  const storageMaximumGiB = Math.max(
-    1,
-    Math.floor((memoryPlan?.resources.maximumStoragePoolBytes ?? 20 * GIB_BYTES) / GIB_BYTES)
-  );
-  const storageSliderMinimumGiB = Math.min(storageRequiredGiB, storageMaximumGiB);
-  const storageSliderUnavailable = Boolean(
-    memoryPlan && storageRequiredGiB > storageMaximumGiB
-  );
   const chooseStoragePoolMode = (mode: StoragePoolMode): void => {
     if (mode === "manual" && storagePoolMode !== "manual") {
-      setManualStoragePoolGiB(
-        String(Math.max(
-          1,
-          Math.ceil(
-            (memoryPlan?.resources.sharedStoragePoolBytes ?? 20 * GIB_BYTES) / GIB_BYTES
-          )
-        ))
-      );
+      const maximum = storageCapacityBytes ?? 0;
+      setManualStoragePoolGB(bytesToStorageGbText(Math.min(maximum,
+        memoryPlan?.resources.sharedStoragePoolBytes ?? maximum)));
     }
     setStoragePoolMode(mode);
   };
-  const memoryPlanBlocksProgress = memoryPlanPending || (
+  const memoryPlanBlocksProgress = storageBudgetEditing || memoryPlanPending || Boolean(memoryPlanError) || (
     memoryPlan ? !memoryPlan.allowed : Boolean(window.omni)
   );
 
   const identityStage = (
     <div className="builder-stage simple-builder-stage" key="identity">
+      <RemoteHostingControls page="build" disabled={building || sourceOperationsBusy} />
       <div className="builder-stage__intro">
         <span className="stage-number">01</span>
         <div>
@@ -1844,6 +2095,8 @@ function SimpleBuildWizard({
         />
         <small>The display name can change later. Its lineage and origin cannot.</small>
       </label>
+      <BuildPersonalizationChoice value={extras.personalized} disabled={building || sourceOperationsBusy}
+        onChange={personalized => { setResourcePlanResult(null); setExtras(current => ({ ...current, personalized })); }} />
       <section className="build-foundation-note" aria-label="Neural origin">
         <span><Icon name="brain" size={20} /></span>
         <div>
@@ -1869,78 +2122,22 @@ function SimpleBuildWizard({
           </p>
         </div>
       </div>
-      <div className="memory-storage-inputs" aria-label="Memory and storage calculation">
-        <div>
-          <small>Selected experiences</small>
-          <strong>
-            {extras.initialResources.length
-              ? `${extras.initialResources.length} source${extras.initialResources.length === 1 ? "" : "s"}`
-              : "Conversation first"}
-          </strong>
-          <span>
-            {selectedLocalTrainingBytes > 0 ? `${formatBytes(selectedLocalTrainingBytes)} local data` : "No local source bytes"}
-            {selectedWebResourceCount > 0
-              ? ` · ${formatBytes(selectedWebResourceCount * INITIAL_WEB_CRAWL_RESERVE_BYTES)} initial web reserve`
-              : ""}
-          </span>
-        </div>
-        <div>
-          <small>RAM allocation</small>
-          <strong>
-            {memoryPlan ? formatBytes(memoryPlan.resources.systemRamBudgetBytes) : "Measuring…"}
-          </strong>
-          <span>
-            {memoryPlan
-              ? `${memoryPlan.resources.systemRamSharePercent}% of the safe Omni pool`
-              : "Device benchmark pending"}
-          </span>
-          {detectedHardware ? <span>{detectedHardware.recommendedTier} · {detectedHardware.logicalCpus} CPU threads</span> : null}
-        </div>
-        <div>
-          <small>Shared drive spill pool</small>
-          <strong>
-            {memoryPlan ? formatBytes(memoryPlan.resources.sharedStoragePoolBytes) : "Measuring…"}
-          </strong>
-          <span>One reusable pool for training scratch, cold neural state, and growth</span>
-        </div>
-        <div>
-          <small>Native core</small>
-          <strong>
-            {memoryPlan?.architecture
-              ? `${memoryPlan.architecture.exactLogicalParameterCount.toLocaleString()} parameters`
-              : "Calculating…"}
-          </strong>
-          <span>
-            {memoryPlan?.architecture
-              ? `Packed ternary signs · ${formatBytes(memoryPlan.architecture.packedTernaryWeightBytes)}; strength and plasticity · ${memoryPlan.architecture.connectionStateBytes === undefined ? "not reported" : formatBytes(memoryPlan.architecture.connectionStateBytes)}. Runtime state is budgeted separately.`
-              : "Versioned OmniCortex architecture profile"}
-          </span>
-        </div>
-        <div>
-          <small>Disk free now</small>
-          <strong>
-            {memoryPlan ? formatBytes(memoryPlan.diskSpace.diskFreeBytes) : "Measuring…"}
-          </strong>
-          <span>
-            {memoryPlan
-              ? `${formatBytes(memoryPlan.diskSpace.diskTotalBytes)} total · live device reading`
-              : "Reading the selected storage volume"}
-          </span>
-        </div>
-        <div>
-          <small>Space left after plan</small>
-          <strong>
-            {memoryPlan
-              ? formatBytes(memoryPlan.diskSpace.projectedRemainingBytes)
-              : "Calculating…"}
-          </strong>
-          <span>
-            {memoryPlan
-              ? `${formatBytes(memoryPlan.diskSpace.projectedAboveReserveBytes)} above the mandatory ${formatBytes(memoryPlan.diskSpace.mandatoryReserveBytes)} reserve`
-              : "Includes model, checkpoints, spill, scratch, and future growth"}
-          </span>
-        </div>
-      </div>
+      <BrainArchitectureSelector value={extras.architectureChoice} disabled={building}
+        onChange={architectureChoice => {
+          if (architectureChoice === extras.architectureChoice) return;
+          setResourcePlanResult(null);
+          setExtras(current => ({ ...current, architectureChoice }));
+        }} />
+      {memoryPlanError ? <p className="builder-note builder-note--warning" role="alert">{memoryPlanError}</p> : null}
+      <BuilderResourceSummary plan={statsPlan} topology={builderTopology}
+        sourceCount={extras.initialResources.length} localBytes={selectedLocalTrainingBytes}
+        webCount={selectedWebResourceCount} webReserveBytes={INITIAL_WEB_CRAWL_RESERVE_BYTES}
+        formatBytes={formatBytes} placeholder={memoryPlanPlaceholder} pending={memoryPlanPending}
+        previousMessage={statsArePrevious
+          ? storageBudgetEditing ? "Release the budget slider to check the new value."
+            : memoryPlanPending ? "Updating estimates… Previous values remain visible."
+              : "Previous estimates · the new plan is unavailable."
+          : undefined} />
       <div className="memory-storage-flow" aria-label="Runtime memory order">
         <span>
           <b>1</b>
@@ -1964,38 +2161,38 @@ function SimpleBuildWizard({
                 <small>Sized for this brain and device; checked again before loading.</small>
               </span>
               <em>
-                {memoryPlanPending
-                  ? "Checking…"
-                  : memoryPlan
-                    ? `${memoryPlan.context.selectedTokens.toLocaleString()} tokens`
-                    : "Detecting device"}
+                {statsPlan
+                  ? `${statsPlan.context.selectedTokens.toLocaleString()} tokens${statsArePrevious ? storageBudgetEditing ? " · budget not checked" : memoryPlanPending ? " · updating…" : " · previous estimate" : ""}`
+                  : memoryPlanPending ? "Checking…" : "Detecting device"}
               </em>
             </div>
-            {memoryPlan ? (
+            {statsPlan ? (
               <small className="working-memory-planner__context-floor">
-                Context uses RAM first; cold attention can use the designated storage pool. Auto selected {memoryPlan.context.autoTokens.toLocaleString()} tokens.
+                Context uses RAM first; cold attention can use the designated storage pool. Auto selected {statsPlan.context.autoTokens.toLocaleString()} tokens.
               </small>
             ) : null}
-            {memoryPlan ? (
+            {statsPlan ? (
               <dl
                 className="working-memory-placement"
-                aria-label="Core, active-context, and neural-memory placement"
+                aria-label="Core and active-context placement"
+                aria-busy={memoryPlanPending || undefined}
+                data-estimates={statsArePrevious ? "previous" : "current"}
               >
                 <div>
                   <dt>Core + runtime</dt>
                   <dd>
                     <strong>
-                      {memoryPlan.offload.modelSpillBytes > 0
-                        ? memoryPlan.architecture
+                      {statsPlan.offload.modelSpillBytes > 0
+                        ? statsPlan.architecture
                           ? "Packed neural state uses storage assist"
                           : "Neural state needs storage assist"
-                        : `${formatBytes(memoryPlan.resources.modelWorkingSetBytes + memoryPlan.resources.runtimeOverheadBytes)} resident`}
+                        : `${formatBytes(statsPlan.resources.modelWorkingSetBytes + statsPlan.resources.runtimeOverheadBytes)} resident`}
                     </strong>
                     <small>
-                      {memoryPlan.offload.modelSpillBytes > 0
-                        ? `${formatBytes(memoryPlan.offload.modelSpillBytes)} cold neural state · active layers remain in RAM`
-                        : `${memoryPlan.architecture?.exactLogicalParameterCount.toLocaleString() ?? "Measured"} logical neural parameters · ${
-                            memoryPlan.context.evidence.acceleratorAvailable
+                      {statsPlan.offload.modelSpillBytes > 0
+                        ? `${formatBytes(statsPlan.offload.modelSpillBytes)} cold neural state · active layers remain in RAM`
+                        : `${statsArchitecture?.exactLogicalParameterCount.toLocaleString() ?? (statsForest ? "Preserved regional" : "Measured")} logical neural parameters · ${
+                            statsPlan.context.evidence.acceleratorAvailable
                               ? "RAM / accelerator"
                               : "RAM"
                           }`}
@@ -2006,26 +2203,11 @@ function SimpleBuildWizard({
                   <dt>Active context</dt>
                   <dd>
                     <strong>
-                      {memoryPlan.context.selectedTokens <= memoryPlan.context.maximumTokens
-                        ? `${formatBytes(memoryPlan.context.evidence.selectedContextResidentBytes)} resident`
+                      {statsPlan.context.selectedTokens <= statsPlan.context.maximumTokens
+                        ? `${formatBytes(statsPlan.context.evidence.selectedContextResidentBytes)} resident`
                         : "Over the resident/model maximum"}
                     </strong>
-                    <small>{memoryPlan.context.selectedTokens.toLocaleString()} tokens · hot activity in RAM, cold attention can use the designated pool</small>
-                  </dd>
-                </div>
-                <div>
-                  <dt>Neural memory</dt>
-                  <dd>
-                    <strong>
-                      {memoryPlan.offload.required
-                        ? `${memoryPlan.offload.residentMemoryItems.toLocaleString()} hot · ${memoryPlan.offload.pagedMemoryItems.toLocaleString()} paged`
-                        : `${memoryPlan.selectedItems.toLocaleString()} resident`}
-                    </strong>
-                    <small>
-                      {memoryPlan.offload.required
-                        ? `Cold patterns use storage · about ${memoryPlan.offload.estimatedSlowdownPercent}% slower when paged`
-                        : "No neural-memory storage paging"}
-                    </small>
+                    <small>{statsPlan.context.selectedTokens.toLocaleString()} tokens · hot activity in RAM, cold attention can use the designated pool</small>
                   </dd>
                 </div>
               </dl>
@@ -2055,8 +2237,8 @@ function SimpleBuildWizard({
                 </button>
               ))}
             </div>
-            {workingMemoryMode === "manual" ? (
-              <div className="working-memory-planner__manual">
+              <div className="working-memory-planner__manual" hidden={workingMemoryMode !== "manual"}
+                style={workingMemoryMode !== "manual" ? { display: "none" } : undefined}>
                 <label>
                   <span>Active context tokens</span>
                   <input
@@ -2067,30 +2249,23 @@ function SimpleBuildWizard({
                     aria-invalid={memoryPlan ? !memoryPlan.allowed : undefined}
                   />
                 </label>
-                <input
-                  className="memory-capacity-slider"
-                  type="range"
-                  min={1}
-                  max={Math.max(1, memoryPlan?.context.maximumTokens ?? 1)}
-                  step={1}
-                  value={Math.max(
-                    1,
-                    Math.min(
-                      memoryPlan?.context.maximumTokens ?? 1,
-                      Number.parseInt(manualContextTokens, 10) || 1
-                    )
-                  )}
-                  onChange={(event) => setManualContextTokens(event.target.value)}
-                  aria-label="Manual active-context size"
-                  aria-describedby="manual-context-range-explanation"
+                <ContextCapacitySlider
+                  hidden={workingMemoryMode !== "manual"}
+                  scopeKey={contextBudgetScope}
+                  pending={memoryPlanPending}
+                  minimum={memoryPlan?.context.floorTokens ?? 2048}
+                  maximum={memoryPlan?.context.maximumTokens}
+                  value={manualContextTokens}
+                  onChange={setManualContextTokens}
+                  ariaLabel="Manual active-context size"
+                  describedBy={domId("manual-context-range-explanation")}
                   style={memoryPlan ? contextCapacityBandStyle(memoryPlan) as React.CSSProperties : undefined}
                 />
-                <small id="manual-context-range-explanation">
+                <small id={domId("manual-context-range-explanation")}>
                   Baseline {memoryPlan?.context.floorTokens.toLocaleString() ?? "checking…"} · Auto {memoryPlan?.context.autoTokens.toLocaleString() ?? "checking…"} · RAM + storage maximum {memoryPlan?.context.maximumTokens.toLocaleString() ?? "checking…"}.
-                  Green marks the measured suitable range; darker or warmer ends need caution. Typed values pass the same live physical and model-limit check.
+                  The color band stays fixed for this resource configuration while you move the slider. Green marks the baseline suitable range; darker or warmer ends need caution. Typed values still receive the live fit check.
                 </small>
               </div>
-            ) : null}
             {memoryPlan ? (
               <div
                 className={cx("working-memory-planner__status", !memoryPlan.allowed && "is-blocked", memoryPlan.offload.required && "uses-storage")}
@@ -2117,12 +2292,13 @@ function SimpleBuildWizard({
               </div>
             ) : null}
             <details className="brain-settings-disclosure">
-              <summary>GPU memory &amp; drives</summary>
+              <summary>GPU/TPU/LPU/NPU memory &amp; drives</summary>
             <DeviceAllocationSelector catalog={window.omni?.catalog} settings={effectiveDeviceResources}
+              onTopology={setBuilderTopology}
               ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={building}
               plan={memoryPlan?.deviceResources} planPending={memoryPlanPending}
               onChange={(settings, selectionId) => {
-                setDeviceResources(settings); setMemoryPlanPending(Boolean(window.omni));
+                setDeviceResources(settings);
                 const ram = settings.allocations.find((entry) => entry.deviceId === "ram:system");
                 if (ram) { setSystemRamMode(ram.mode); setSystemRamSharePercent(ram.percent); }
                 if (selectionId) setExtras((current) => ({ ...current, spillPoolSelectionId: selectionId }));
@@ -2161,17 +2337,17 @@ function SimpleBuildWizard({
                 </div>
                 {systemRamMode === "manual" ? (
                   <div className="system-ram-budget__manual">
-                    <label htmlFor="system-ram-percent">
+                    <label htmlFor={domId("system-ram-percent")}>
                       <span>Omni share of safe pool (%)</span>
                       <input
-                        id="system-ram-percent"
+                        id={domId("system-ram-percent")}
                         type="number"
                         min={MIN_SYSTEM_RAM_SHARE_PERCENT}
                         max={MAX_SYSTEM_RAM_SHARE_PERCENT}
                         step={1}
                         value={systemRamSharePercent}
                         onChange={(event) => setSystemRamSharePercent(Number(event.target.value))}
-                        aria-describedby="build-system-ram-explanation"
+                        aria-describedby={domId("build-system-ram-explanation")}
                         aria-invalid={memoryPlan ? !memoryPlan.allowed : undefined}
                       />
                     </label>
@@ -2185,11 +2361,11 @@ function SimpleBuildWizard({
                         clampSystemRamSharePercent(Number(event.target.value))
                       )}
                       aria-label="Omni share of safely available memory"
-                      aria-describedby="build-system-ram-explanation"
+                      aria-describedby={domId("build-system-ram-explanation")}
                     />
                   </div>
                 ) : null}
-                <small id="build-system-ram-explanation">
+                <small id={domId("build-system-ram-explanation")}>
                   100% means all currently available memory inside Omni’s safe pool. The adaptive device/OS reserve is always excluded. {STORAGE_BOUNDARY_COPY}
                 </small>
                 {memoryPlan ? (
@@ -2223,13 +2399,13 @@ function SimpleBuildWizard({
             <details className="system-ram-budget storage-pool-budget">
               <summary>
                 <span>
-                  <strong>Shared drive pool</strong>
+                  <strong>Brain storage budget</strong>
                   <small>Auto by default · one device-wide pool is reused by every instance instead of multiplying storage per brain.</small>
                 </span>
                 <em>
                   {memoryPlan
-                    ? `${storagePoolMode === "auto" ? "Auto" : "Custom"} · ${formatBytes(memoryPlan.resources.sharedStoragePoolBytes)}`
-                    : storagePoolMode === "auto" ? "Auto" : `${manualStoragePoolGiB || "—"} GiB`}
+                    ? `${storagePoolMode === "auto" ? "Auto" : "Custom"} · ${formatStorageGb(memoryPlan.resources.sharedStoragePoolBytes)}`
+                    : storagePoolMode === "auto" ? "Auto" : `${manualStoragePoolGB || "—"} GB`}
                 </em>
               </summary>
               <div className="system-ram-budget__body">
@@ -2253,45 +2429,23 @@ function SimpleBuildWizard({
                 </div>
                 {storagePoolMode === "manual" ? (
                   <div className="working-memory-planner__manual storage-pool-budget__manual">
-                    <label htmlFor="build-storage-pool-gib">
-                      <span>Shared pool capacity</span>
-                      <input
-                        id="build-storage-pool-gib"
-                        type="text"
-                        inputMode="numeric"
-                        value={manualStoragePoolGiB}
-                        onChange={(event) => setManualStoragePoolGiB(
-                          event.target.value.replace(/[^0-9]/g, "")
-                        )}
-                        aria-label="Build shared pool capacity"
-                        aria-describedby="build-storage-pool-explanation"
-                        aria-invalid={memoryPlan ? !memoryPlan.allowed : undefined}
-                      />
-                    </label>
-                    <input
-                      type="range"
-                      min={storageSliderMinimumGiB}
-                      max={storageMaximumGiB}
-                      step={1}
-                      value={Math.max(
-                        storageSliderMinimumGiB,
-                        Math.min(
-                          storageMaximumGiB,
-                          Number.parseInt(manualStoragePoolGiB, 10) || 1
-                        )
-                      )}
-                      disabled={storageSliderUnavailable}
-                      onChange={(event) => setManualStoragePoolGiB(event.target.value)}
-                      aria-label="Build shared storage pool in GiB"
-                      aria-describedby="build-storage-pool-explanation"
+                    <StorageBudgetEditor
+                      value={manualStoragePoolGB} onChange={setManualStoragePoolGB}
+                      onEditingChange={setStorageBudgetEditing}
+                      maximumBytes={storageCapacityBytes ?? 0} requiredBytes={memoryPlan?.resources.requiredStoragePoolBytes ?? 0}
+                      scopeKey={storageBudgetScope} pending={memoryPlanPending}
+                      inputId={domId("build-storage-pool-gb")} label="Storage budget"
+                      inputAriaLabel="Build shared pool capacity" sliderAriaLabel="Build storage budget in GB"
+                      describedBy={domId("build-storage-pool-explanation")} invalid={memoryPlan ? !memoryPlan.allowed : undefined}
                     />
-                    <small id="build-storage-pool-explanation">
-                      Required {memoryPlan ? formatBytes(memoryPlan.resources.requiredStoragePoolBytes) : "measuring…"} · physical maximum {memoryPlan ? formatBytes(memoryPlan.resources.maximumStoragePoolBytes) : "measuring…"}. The {memoryPlan ? formatBytes(memoryPlan.diskSpace.mandatoryReserveBytes) : "device-adaptive"} free-space reserve remains outside this pool.
+                    <small id={domId("build-storage-pool-explanation")}>
+                      Required {memoryPlan ? formatStorageGb(memoryPlan.resources.requiredStoragePoolBytes) : "measuring…"} · physical maximum {storageCapacityBytes === undefined ? "measuring…" : formatStorageGb(storageCapacityBytes)}.
+                      {memoryPlan?.diskSpace.mandatoryReserveBytes ? ` The selected ${formatStorageGb(memoryPlan.diskSpace.mandatoryReserveBytes)} free-space reserve remains outside this pool.` : " The slider reaches the measured free capacity, including fractional GB. Actual file, checkpoint and scratch requirements still apply."}
                     </small>
                   </div>
                 ) : (
                   <small>
-                    Auto reports selected training data and budgets scratch space, model state, cold neural pages, checkpoints, and future growth while retaining the device-adaptive OS/recovery reserve.
+                    Auto budgets scratch space, model state, cold neural pages, checkpoints and future growth from measured free storage. It does not impose a fixed leftover-space reserve.
                   </small>
                 )}
               </div>
@@ -2308,11 +2462,11 @@ function SimpleBuildWizard({
         <span className="stage-number">02</span>
         <div>
           <h2 tabIndex={-1}>Initial learning</h2>
-          <p>Add files, media, folders, or a website.</p>
+          <p>Add text, files, media, folders, Obsidian vaults, or a website.</p>
         </div>
       </div>
       <div className="build-resource-actions">
-        <UniversalSourcePicker label="Add source" icon="plus" disabled={building}
+        <UniversalSourcePicker label="Add source" icon="plus" disabled={building || initialTextBusy}
           onSelect={selection => void selectInitialResource(selection)} />
         <label className="build-resource-url">
           <Icon name="search" size={15} />
@@ -2336,6 +2490,25 @@ function SimpleBuildWizard({
           </button>
         </label>
       </div>
+      <details className="build-resource-text"><summary>Paste text</summary>
+        <label>Text to learn<textarea rows={4} value={initialText} disabled={building || initialTextBusy}
+          onChange={event => setInitialText(event.target.value)} /></label>
+        <button type="button" className="button button--secondary" disabled={!initialText.trim() || building || sourceOperationsBusy}
+          onClick={() => void addInitialText()}>{initialTextBusy ? "Adding text…" : "Add text"}</button>
+      </details>
+      <InitialLearningMaterials
+        resources={extras.initialResources.filter((resource): resource is BuildResourceSelection => resource.kind !== "web")}
+        onAddResources={resources => setExtras(current => ({ ...current,
+          initialResources: [...current.initialResources.filter(resource => !resources.some(added => added.id === resource.id)), ...resources]
+        }))}
+        onRemoveResources={ids => {
+          for (const resource of extras.initialResources) if (ids.includes(resource.id)) void removeInitialResource(resource);
+        }}
+        ramGb={detectedHardware ? detectedHardware.totalMemoryBytes / (1024 ** 3) : undefined}
+        disabled={building || initialTextBusy || sourceRemovalCount > 0}
+        demo={!window.omni}
+        onBusyChange={setStarterMaterialsBusy}
+      />
       <div className="build-resource-list" aria-label="Initial learning resources">
         {extras.initialResources.map((resource) => (
           <div key={resource.id}>
@@ -2365,7 +2538,8 @@ function SimpleBuildWizard({
               type="button"
               aria-label={`Remove ${resource.label} from this build`}
               title="Remove from this build; original files are not deleted"
-              onClick={() => removeInitialResource(resource)}
+              disabled={building || sourceOperationsBusy}
+              onClick={() => void removeInitialResource(resource)}
             >
               <Icon name="close" size={13} /> Remove
             </button>
@@ -2403,7 +2577,7 @@ function SimpleBuildWizard({
             }))
           }
           label="System access"
-          description="Allow visible, cancellable use of files, code, web, browser, device input, imagination, agents, and evolution. Risky actions ask first."
+          description="Allow visible, cancellable use of files, code, web, connected apps, browser, device input, imagination, agents, and evolution. Risky actions ask first."
         />
         <Toggle
           checked={fullAuthorityEnabled}
@@ -2433,32 +2607,27 @@ function SimpleBuildWizard({
           <span><small>READY TO CREATE</small><strong>{name || "Unnamed mind"}</strong></span>
         </div>
         <dl>
+          <div><dt>Architecture</dt><dd>{architectureChoiceLabel(extras.architectureChoice)}</dd></div>
           <div><dt>Working memory</dt><dd>{memoryPlan ? `${memoryPlan.context.selectedTokens.toLocaleString()} tokens` : "Hardware-sized automatically"}</dd></div>
-          <div><dt>RAM budget</dt><dd>{memoryPlan ? `${formatBytes(memoryPlan.resources.systemRamBudgetBytes)} · ${memoryPlan.resources.systemRamSharePercent}% after system reserve` : "Measuring device"}</dd></div>
-          <div><dt>Shared storage</dt><dd>{memoryPlan ? `${formatBytes(memoryPlan.resources.sharedStoragePoolBytes)} · ${storagePoolMode === "auto" ? "Auto" : "Custom"}` : "Measuring device"}</dd></div>
-          <div><dt>Disk space left</dt><dd>{memoryPlan ? `${formatBytes(memoryPlan.diskSpace.projectedRemainingBytes)} · ${formatBytes(memoryPlan.diskSpace.projectedAboveReserveBytes)} above reserve` : "Measuring device"}</dd></div>
-          <div><dt>Native core</dt><dd>{memoryPlan?.architecture ? `${memoryPlan.architecture.exactLogicalParameterCount.toLocaleString()} logical neural parameters · locally initialized` : "Calculating exact architecture"}</dd></div>
+          <div><dt>RAM budget</dt><dd>{memoryPlan ? `${formatBytes(memoryPlan.resources.systemRamBudgetBytes)} · ${memoryPlan.resources.systemRamEffectivePercent ?? memoryPlan.resources.systemRamSharePercent}% after system reserve${memoryPlan.resources.systemRamEffectivePercent === undefined ? "" : ` (auto-increased; ${memoryPlan.resources.systemRamSharePercent}% starting selection)`}` : "Measuring device"}</dd></div>
+          <div><dt>Brain storage budget</dt><dd>{memoryPlan ? `${formatStorageGb(memoryPlan.resources.sharedStoragePoolBytes)} · ${storagePoolMode === "auto" ? "Auto" : "Custom"}` : "Measuring device"}</dd></div>
+          <div><dt>Disk space left</dt><dd>{memoryPlan ? `${formatStorageGb(memoryPlan.diskSpace.projectedRemainingBytes)} · ${formatStorageGb(memoryPlan.diskSpace.projectedAboveReserveBytes)} above reserve` : "Measuring device"}</dd></div>
+          <div><dt>Native core</dt><dd>{initializedArchitecture ? `${initializedArchitecture.exactLogicalParameterCount.toLocaleString()} logical neural parameters · locally initialized` : currentForestArchitecture ? `${formatBytes(currentForestArchitecture.encodedStateBytes)} current regional state` : "Calculating exact architecture"}</dd></div>
           <div><dt>System access</dt><dd>{!systemAccessEnabled ? "Off" : fullAuthorityEnabled ? "Full Authority" : "On · risky actions ask"}</dd></div>
-          <div><dt>First learning</dt><dd>{extras.initialResources.length ? `Tool basics + ${extras.initialResources.length} queued source${extras.initialResources.length === 1 ? "" : "s"} · ${formatBytes(selectedTrainingBytes)} sizing input` : "Tool basics only · language starts primitive"}</dd></div>
+          <div><dt>First learning</dt><dd>{initialLearningSourceCount ? `Tool basics + ${initialLearningSourceCount} queued source${initialLearningSourceCount === 1 ? "" : "s"} · ${formatBytes(selectedTrainingBytes + personalTrainingBytes)} sizing input${personalTrainingBytes > 0 ? " · personal facts included" : ""}` : "Tool basics only · language starts primitive"}</dd></div>
         </dl>
       </div>
     </div>
   );
   const stageContent = [identityStage, dataStage, memoryStorageStage, accessStage];
   return (
-    <main className="builder-page simple-builder">
+    <main ref={navigationScope} className="builder-page simple-builder">
       <aside className="builder-sidebar">
         <button
           className="builder-back"
           aria-label="Brain Library"
-          onClick={() => {
-            for (const resource of extras.initialResources) {
-              if (resource.kind !== "web") {
-                void window.omni?.data.discardBuildResource(resource.id);
-              }
-            }
-            onCancel();
-          }}
+          disabled={building || sourceOperationsBusy}
+          onClick={onCancel}
         >
           <Icon name="arrow" size={15} /> <span>Brain Library</span>
         </button>
@@ -2472,6 +2641,7 @@ function SimpleBuildWizard({
             <li key={title} className={cx(index === step && "is-active", index < step && "is-complete")}>
               <button
                 type="button"
+                disabled={building || sourceOperationsBusy}
                 onClick={() => setStep(index)}
                 aria-current={index === step ? "step" : undefined}
                 aria-label={`Step ${index + 1}: ${title}. ${copy}`}
@@ -2491,18 +2661,25 @@ function SimpleBuildWizard({
         <span className="visually-hidden" role="status" aria-live="polite">
           Step {step + 1} of {simpleBuildSteps.length}: {simpleBuildSteps[step]?.[0] ?? "Build"}
         </span>
-        <div ref={builderMainContentRef} className="builder-main__content">{stageContent[step]}</div>
+        {setupGuideOpen ? <FirstBrainGuide step={step} onStepChange={setStep} disabled={building || sourceOperationsBusy}
+          onDismiss={() => { finishFirstBrainGuide(localTutorialStorage()); setSetupGuideOpen(false); }} /> : null}
+        <div ref={builderMainContentRef} className="builder-main__content">
+          {resourceRestoreError && step !== 1 ? <p className="builder-note builder-note--warning" role="alert">{resourceRestoreError}</p> : null}
+          {!setupGuideOpen ? <Button className="first-brain-guide-toggle" kind="ghost" icon="sparkles"
+            onClick={() => setSetupGuideOpen(true)}>Setup guide</Button> : null}
+          {stageContent[step]}
+        </div>
         <footer className="builder-footer">
           <span>
             Step {step + 1} of {simpleBuildSteps.length}
             <i>{simpleBuildSteps.map((_, index) => <b key={index} className={index <= step ? "is-filled" : ""} />)}</i>
           </span>
           <div>
-            {step > 0 ? <Button onClick={() => setStep((current) => current - 1)}>Back</Button> : null}
+            {step > 0 ? <Button disabled={building || sourceOperationsBusy} onClick={() => setStep((current) => current - 1)}>Back</Button> : null}
             {step < simpleBuildSteps.length - 1 ? (
               <Button
                 kind="primary"
-                disabled={!name.trim() || (step === 2 && memoryPlanBlocksProgress)}
+                disabled={!name.trim() || sourceOperationsBusy || (step === 2 && memoryPlanBlocksProgress)}
                 onClick={() => setStep((current) => current + 1)}
               >
                 Continue <Icon name="arrow" size={14} />
@@ -2511,7 +2688,7 @@ function SimpleBuildWizard({
               <Button
                 kind="primary"
                 icon={building ? "pulse" : "sparkles"}
-                disabled={!name.trim() || building || memoryPlanBlocksProgress}
+                disabled={!name.trim() || building || sourceOperationsBusy || memoryPlanBlocksProgress}
                 onClick={() => void submit()}
               >
                 {building ? "Creating origin…" : `Create ${name || "brain"}`}
@@ -2526,31 +2703,54 @@ function SimpleBuildWizard({
 
 function WorkspaceShell({
   brain,
+  visible = true,
+  focused = true,
   view,
   onView,
   onLibrary,
+  onOpenMainBrain,
   onActiveModeChange,
   onBrainChange,
-  onToast
+  onToast,
+  connectedAppsRequest
 }: {
   brain: BrainDocument;
+  visible?: boolean;
+  focused?: boolean;
   view: WorkspaceView;
   onView: (view: WorkspaceView) => void;
   onLibrary: () => void;
+  onOpenMainBrain: (brainId: string) => void;
   onActiveModeChange: (result: BrainActiveModeResult) => Promise<void>;
   onBrainChange: (brain: BrainDocument) => void;
   onToast: (message: string) => void;
+  connectedAppsRequest?: number;
 }) {
+  const domId = useWorkspaceDomIds();
   const [health, setHealth] = useState("Checking runtime…");
   const [compactInspectorOpen, setCompactInspectorOpen] = useState(false);
   const [adviceOpen, setAdviceOpen] = useState(false);
   const [adviceVisited, setAdviceVisited] = useState(false);
   const [instanceState, setInstanceState] = useState<InstanceLifecycleState>();
   const [loadReviewRequest, setLoadReviewRequest] = useState(0);
+  const [visitedViews, setVisitedViews] = useState<Set<WorkspaceView>>(() => new Set([view]));
+  useEffect(() => { setVisitedViews(current => current.has(view) ? current : new Set([...current, view])); }, [view]);
   const runtimeLoaded = !window.omni?.brain.lifecycle || instanceState?.brainId === brain.id && instanceState.phase === "loaded";
+  const inheritedResume = instanceState?.inheritedExecutions?.entries.find(entry => entry.status === "queued" || entry.status === "suspended");
   const [chatActivity, setChatActivity] = useState<ChatWorkspaceActivitySnapshot>(
     EMPTY_CHAT_WORKSPACE_ACTIVITY
   );
+  const napBusy = napWaitsForCurrentWork(chatActivity, Boolean(runtimeLoaded));
+  const nap = useNap(brain.id, window.omni?.evolution, onToast, napBusy);
+  const receiveChatActivity = useCallback((activity: ChatWorkspaceActivitySnapshot): void => {
+    setChatActivity(activity);
+    nap.setBusy(napWaitsForCurrentWork(activity, Boolean(runtimeLoaded)));
+  }, [runtimeLoaded, nap.setBusy]);
+  const requestNap = (busyNow = false): Promise<boolean> => {
+    nap.setBusy(napBusy || busyNow);
+    onView("data");
+    return nap.request();
+  };
   const chatActivityStatus = workspaceChatActivityPresentation(chatActivity);
   const offlineSettings = view === "settings" && instanceState && !instanceState.learnedRuntimeResident && ["unloaded", "suspended", "error"].includes(instanceState.phase);
   const viewWaitsForTurn = !offlineSettings && workspaceViewWaitsForForegroundTurn(view, chatActivity);
@@ -2610,13 +2810,13 @@ function WorkspaceShell({
   }, [view]);
 
   useEffect(() => {
-    if (!compactInspectorOpen) return;
+    if (!compactInspectorOpen || !visible || !focused) return;
     const closeOnEscape = (event: globalThis.KeyboardEvent): void => {
       if (event.key === "Escape") setCompactInspectorOpen(false);
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [compactInspectorOpen]);
+  }, [compactInspectorOpen, visible, focused]);
 
   return (
     <PluginRuntimeContributionsProvider brainId={brain.id} onNotice={onToast}>
@@ -2625,8 +2825,8 @@ function WorkspaceShell({
       <aside className="workspace-rail">
         <button
           className="rail-library"
-          onClick={() => runOutsideForegroundTurn(onLibrary)}
-          aria-label={chatActivity.turnActive ? "Brain library; waiting for current reply" : "Brain library"}
+          onClick={onLibrary}
+          aria-label="Open brain library in a new tab"
         >
           <Icon name="library" size={19} />
           <span className="rail-label">Brain library</span>
@@ -2690,7 +2890,7 @@ function WorkspaceShell({
           </div>
           <div className="workspace-header__actions">
             {view === "chat" ? <PluginRuntimeSlot slot="chat.toolbar" /> : null}
-            {window.omni?.advice ? <button type="button" className="button button--ghost" aria-controls="external-advice-panel" aria-expanded={adviceOpen}
+            {window.omni?.advice ? <button type="button" className="button button--ghost" aria-controls={domId("external-advice-panel")} aria-expanded={adviceOpen}
               title="Separate optional assistant and pre-action reviewer" onClick={() => { setAdviceVisited(true); setAdviceOpen(open => !open); }}>Assistant</button> : null}
             {window.omni?.brain.lifecycle ? <InstanceLifecycleControls key={brain.id} brainId={brain.id} name={brain.name}
               api={window.omni.brain} onState={setInstanceState}
@@ -2698,7 +2898,7 @@ function WorkspaceShell({
             {view === "chat" ? (
               <button
                 className="icon-button workspace-inspector-toggle"
-                aria-controls="chat-cortex-panel"
+                aria-controls={domId("chat-cortex-panel")}
                 aria-expanded={compactInspectorOpen}
                 aria-label={compactInspectorOpen ? "Close cortex inspector" : "Open cortex inspector"}
                 title={compactInspectorOpen ? "Close cortex inspector" : "Open live cortex and runtime card"}
@@ -2721,22 +2921,28 @@ function WorkspaceShell({
           brain={brain}
           runtimeLoaded={Boolean(runtimeLoaded)}
           resumeCheckpointId={instanceState?.resume?.checkpointId}
-          inheritedExecutionId={instanceState?.inheritedExecutions?.entries.find(entry => entry.status === "queued" || entry.status === "suspended")?.id}
-          hidden={view !== "chat"}
+          inheritedExecutionId={inheritedResume?.id}
+          pausedReply={!runtimeLoaded && instanceState?.brainId === brain.id &&
+            Boolean(instanceState.resume || inheritedResume?.status === "suspended")}
+          resumeCompatible={instanceState?.resumeCompatibility?.compatible !== false}
+          hidden={!visible || view !== "chat"}
+          focused={focused}
           onBrainChange={onBrainChange}
           onActiveModeChange={onActiveModeChange}
           onToast={onToast}
           onNavigate={onView}
-          onActivityChange={setChatActivity}
+          onOpenMainBrain={onOpenMainBrain}
+          onActivityChange={receiveChatActivity}
+          onNap={requestNap}
+          onOpenHelpers={() => setAdviceOpen(true)}
         />
-        {view !== "chat" ? (
-          <div className={cx("workspace-view-host", viewWaitsForTurn && "is-waiting")}>
+          <div className={cx("workspace-view-host", viewWaitsForTurn && "is-waiting")} hidden={view === "chat"} inert={view === "chat" || undefined}>
             <div
               className="workspace-view-host__content"
               inert={viewWaitsForTurn || (!runtimeLoaded && view !== "settings" && view !== "tools") || undefined}
               aria-busy={viewWaitsForTurn || undefined}
             >
-              {view === "data" ? (
+              {visitedViews.has("data") || view === "data" ? <div className="workspace-view-retained" hidden={view !== "data"} inert={view !== "data" || undefined}><WorkspacePresentationScope visible={visible && view === "data"} focused={focused && view === "data"}>
                 <DataWorkspace
                   brain={brain}
                   foregroundTurnActive={chatActivity.turnActive}
@@ -2744,21 +2950,28 @@ function WorkspaceShell({
                   onBrainChange={onBrainChange}
                   onToast={onToast}
                   onOpenPermissions={() => onView("tools")}
+                  nap={nap}
                 />
-              ) : view === "map" ? (
+              </WorkspacePresentationScope></div> : null}
+              {visitedViews.has("map") || view === "map" ? <div className="workspace-view-retained" hidden={view !== "map"} inert={view !== "map" || undefined}><WorkspacePresentationScope visible={visible && view === "map"} focused={focused && view === "map"}>
                 <BrainMapWorkspace brain={brain} onBack={() => onView("chat")} />
-              ) : view === "tools" ? (
-                <ToolsWorkspace key={brain.id} brain={brain} onBrainChange={onBrainChange} onToast={onToast} />
-              ) : view === "settings" ? (
+              </WorkspacePresentationScope></div> : null}
+              {visitedViews.has("tools") || view === "tools" ? <div className="workspace-view-retained" hidden={view !== "tools"} inert={view !== "tools" || undefined}><WorkspacePresentationScope visible={visible && view === "tools"} focused={focused && view === "tools"}>
+                <ToolsWorkspace key={brain.id} brain={brain} onBrainChange={onBrainChange} onToast={onToast}
+                  connectedAppsRequest={view === "tools" ? connectedAppsRequest : undefined} />
+              </WorkspacePresentationScope></div> : null}
+              {visitedViews.has("settings") || view === "settings" ? <div className="workspace-view-retained" hidden={view !== "settings"} inert={view !== "settings" || undefined}><WorkspacePresentationScope visible={visible && view === "settings"} focused={focused && view === "settings"}>
                 <DeviceRuntimeWorkspace
                   key={brain.id}
                   brain={brain}
-                  foregroundTurnActive={chatActivity.turnActive && chatActivity.phase !== "reply-complete-learning" && chatActivity.phase !== "action-result-learning"}
+                  foregroundTurnActive={Boolean(runtimeLoaded) && chatActivity.turnActive && chatActivity.phase !== "reply-complete-learning" && chatActivity.phase !== "action-result-learning"}
+                  bestWorkRamRecovery={chatActivity.bestWorkRamRecovery}
                   instanceState={instanceState} onReviewLoad={() => setLoadReviewRequest((value) => value + 1)}
                   onBrainChange={onBrainChange}
+                  onOpenMainBrain={onOpenMainBrain}
                   onToast={onToast}
                 />
-              ) : null}
+              </WorkspacePresentationScope></div> : null}
             </div>
             {viewWaitsForTurn ? (
               <div className="workspace-view-host__waiting" role="status" aria-live="polite">
@@ -2770,7 +2983,6 @@ function WorkspaceShell({
               </div>
             ) : null}
           </div>
-        ) : null}
       </section>
     </main>
     </SparseSubstrateJobsProvider>
@@ -2795,7 +3007,7 @@ function pendingChatToolFromAction(event: ActionEvent): PendingChatTool | null {
   if (event.state !== "approval-required" || !event.execution?.approvalToken ||
       !event.action.toolId || !event.action.action) return null;
   return {
-    label: `${chatActionTitle(event.action)} proposed in chat`,
+    label: `${chatToolActivity(event).title} proposed in chat`,
     source: event.action.source === "human" ? "human" : "brain",
     actionEventId: event.id,
     invocation: {toolId: event.action.toolId, action: event.action.action,
@@ -2830,10 +3042,11 @@ function valueRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, readablePonder = false, onReadablePonder, flushPonder,
-  children, childStatus, inlineMedia = true }: {
+function ChatActionCard({ event, onCancel, onDiscardTemporaryData, onApprove, onDecline, ponderReports, readablePonder = false, onReadablePonder, flushPonder,
+  children, childStatus, inlineMedia = true, onArtifactChatDraft }: {
   event: ActionEvent;
   onCancel?: () => Promise<void>;
+  onDiscardTemporaryData?: () => Promise<boolean>;
   onApprove?: () => Promise<void>;
   onDecline?: (instruction?: string) => Promise<void>;
   ponderReports?: PonderPresentation[];
@@ -2843,27 +3056,31 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
   children?: ReactNode;
   childStatus?: string;
   inlineMedia?: boolean;
+  onArtifactChatDraft?: (text: string, append?: boolean) => boolean;
 }) {
   const [cancelling, setCancelling] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const [temporaryDataDiscarded, setTemporaryDataDiscarded] = useState(false);
   const [approving, setApproving] = useState(false);
-  const iconByKind: Record<ActionEvent["action"]["kind"], IconName> = {
-    talk: "chat",
-    tool: "terminal",
-    imagine: "sparkles",
-    agent: "agents",
-    ponder: "brain",
-    learn: "database",
-    evolve: "pulse",
-    stop: "close"
-  };
-  const title = chatActionTitle(event.action);
+  const [workspaceControlStatus, setWorkspaceControlStatus] = useState<{ owner: string; label: string }>();
+  const controlReceipt = chatWorkspaceReceipt(event);
+  const controlOwner = controlReceipt ? `${event.brainId}:${event.id}:${controlReceipt.id}` : undefined;
+  const description = useToolActivityDescription(event.brainId, event.action.toolId);
+  // Icon selection reads only tool/action identity; streamed progress does not reparse custom paths.
+  const declaredIcon = useMemo(() => chatToolDeclaredIcon(event, description),
+    [event.action.toolId, event.action.action, description]);
+  const activity = chatToolActivity(event, description);
+  const title = activity.title;
   const sparseJob = useSparseSubstrateActionJob(event);
-  const stateLabel = sparseJob ? sparseJobLabel(sparseJob.state) : mcpTaskActionLabel(event) ?? (event.cancellationRequested ? "Cancelling" : chatActionStateLabel(event.state));
+  const stateLabel = sparseJob ? sparseJobLabel(sparseJob.state) :
+    (workspaceControlStatus?.owner === controlOwner ? workspaceControlStatus?.label : undefined) ??
+    chatWorkspaceControlLabel(event) ?? mcpTaskActionLabel(event) ?? agentForkActionLabel(event) ??
+    (event.cancellationRequested ? "Cancelling" : chatToolActivityStateLabel(event) ?? chatActionStateLabel(event.state));
   const searchActivity = chatActionSearchActivity(event.action, event.state);
   const mcpAppViewId = chatActionMcpAppViewId(event);
   const mapResult = useMemo(() => mapDisplayFromAction(event), [event.id, event.state, event.action, event.execution]);
   const mapRaster = useMemo(() => mapRasterFromAction(event), [event.id, event.state, event.action, event.execution]);
-  const visibleArguments = event.action.kind === "ponder"
+  const visibleArguments = event.action.toolId === VOICE_TRANSCRIPT_TOOL ? {} : event.action.kind === "ponder"
     ? Object.fromEntries(Object.entries(event.action.arguments).filter(([key]) => key !== "ponderSelfReport")) : event.action.arguments;
   const argumentsText = Object.keys(visibleArguments).length
     ? JSON.stringify(visibleArguments)
@@ -2872,14 +3089,15 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
   return (
     <>
       {inlineMedia ? <ChatImaginationMedia event={event} /> : null}
+      {inlineMedia ? <ChatOutputAttachment event={event} /> : null}
+      <ChatWorkspaceControlCard event={event} api={window.omni} onStatus={receipt => {
+        if (controlOwner && receipt.brainId === event.brainId && receipt.id === controlReceipt?.id)
+          setWorkspaceControlStatus({ owner: controlOwner, label: chatWorkspaceReceiptLabel(receipt) });
+      }} />
       <details className={cx("chat-action-card", `chat-action-card--${event.state}`)}>
-      <summary aria-label={`${title}: ${stateLabel}${childStatus ? `. ${childStatus}` : ""}. Expand action details`}>
-        <span className="chat-action-card__icon"><Icon name={iconByKind[event.action.kind]} size={15} /></span>
-        <span className="chat-action-card__summary-copy">
-          <strong>{title}</strong>
-          <small>{searchActivity ? `${stateLabel} · ${searchActivity}` : stateLabel}{childStatus ? ` · ${childStatus}` : ""}</small>
-        </span>
-        <Icon name="chevron" size={13} />
+      <summary aria-label={`${title}${activity.detail ? `: ${activity.detail}` : ""}: ${stateLabel}${childStatus ? `. ${childStatus}` : ""}. Expand action details`}>
+        <ChatToolActivitySummary event={event} activity={activity} icon={chatToolActivityIcon(event, description)}
+          declaredIcon={declaredIcon} stateLabel={stateLabel} searchActivity={searchActivity} childStatus={childStatus} />
       </summary>
       <div className="chat-action-card__body">
         <div className="chat-action-card__head">
@@ -2895,6 +3113,7 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
           </span>
         ) : null}
         {argumentsText ? <code>{argumentsText.length > 360 ? `${argumentsText.slice(0, 357)}…` : argumentsText}</code> : null}
+        <ChatToolActivityDetails key={`${event.brainId}:${event.id}`} event={event} />
         {event.error ? <p>{cleanChatActionStatus(event.error, event.action)}</p> : null}
         {event.action.kind === "ponder" && onReadablePonder ? ponderReports?.map(row => <PonderSelfReportView key={row.report.id}
           row={row} readable={readablePonder} onReadableChange={onReadablePonder} flush={flushPonder} />) : null}
@@ -2902,9 +3121,9 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
         {event.state === "running" && event.progress !== undefined ? (
           <span
             className="chat-action-card__progress"
-            aria-label={`${Math.round(event.progress * 100)} percent complete`}
+            aria-label={`${measuredProgressPercent(event.progress)} percent complete`}
           >
-            <i style={{ width: `${Math.round(event.progress * 100)}%` }} />
+            <i style={{ width: `${measuredProgressPercent(event.progress)}%` }} />
             <small>{cleanChatActionStatus(event.statusLabel, event.action)}</small>
           </span>
         ) : null}
@@ -2917,7 +3136,18 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
             {cancelling || event.cancellationRequested ? "Cancelling this action…" : "Cancel this action"}
           </Button>
         ) : null}
+        {onDiscardTemporaryData && !temporaryDataDiscarded ? (
+          <Button kind="ghost" icon="close" disabled={discarding} onClick={() => {
+            setDiscarding(true);
+            void onDiscardTemporaryData().then(discarded => { if (discarded) setTemporaryDataDiscarded(true); })
+              .finally(() => setDiscarding(false));
+          }}>
+            {discarding ? "Reviewing temporary data…" : "Discard temporary data…"}
+          </Button>
+        ) : null}
         <PluginApprovalReviewView event={event} />
+        <ModelToolApprovalReviewView execution={event.execution} brainId={event.brainId} toolId={event.action.toolId} action={event.action.action} />
+        <StudioSettingsReviewView key={`${event.brainId}:${event.id}`} execution={event.execution} brainId={event.brainId} toolId={event.action.toolId} action={event.action.action} />
         <ActionReviewDetails execution={event.execution} onDecline={onDecline} />
         {sparseJob ? <SparseSubstrateJobCard key={`${sparseJob.brainId}/${sparseJob.id}`} job={sparseJob} /> : null}
         {onApprove && pendingChatToolFromAction(event) ? (
@@ -2927,9 +3157,13 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
               setApproving(true);
               void onApprove().finally(() => setApproving(false));
             }}>
-            {approving ? "Approving this action…" : "Approve exact action"}
+            {approving ? "Approving this action…" : modelToolApprovalReview(event.execution, { brainId: event.brainId, toolId: event.action.toolId, action: event.action.action })?.kind === "model-tool-addition" ? "Approve addition" : "Approve exact action"}
           </Button>
         ) : null}
+        {onDecline && modelToolApprovalReview(event.execution, { brainId: event.brainId, toolId: event.action.toolId, action: event.action.action }) ?
+          <Button kind="ghost" icon="close" disabled={approving} onClick={() => {
+            setApproving(true); void onDecline().finally(() => setApproving(false));
+          }}>Decline</Button> : null}
         <ChatImaginationMedia event={event} placement="audit" />
         {studioUiDestination(event) ? (
           <span className="chat-action-card__artifact">
@@ -2938,7 +3172,7 @@ function ChatActionCard({ event, onCancel, onApprove, onDecline, ponderReports, 
         ) : null}
         {mcpAppViewId ? <McpAppView brainId={event.brainId} viewId={mcpAppViewId} /> : null}
         <McpTaskActionView event={event} />
-        {chatHtmlArtifactRequest(event) ? <HtmlArtifactView event={event} /> : null}
+        {chatHtmlArtifactRequest(event) ? <HtmlArtifactView event={event} onChatDraft={onArtifactChatDraft} /> : null}
         {mapResult ? <MapResultView result={mapResult} /> : null}
         {mapRaster ? <MapRasterView result={mapRaster} /> : null}
         <span className="chat-action-card__meta">
@@ -3033,6 +3267,7 @@ function DatasetActivityCard({
   const progress = activeJob
     ? jobProgress.fraction
     : fileHashProgress;
+  const progressPercent = progress === null ? null : measuredProgressPercent(progress, job?.state === "complete" && !activePreview);
   const state = activePreview?.phase ?? job?.state ?? preview?.phase ?? "queued";
   const label = activePreview?.message ?? job?.label ?? preview?.message ?? "Preparing dataset";
   const cancellable = Boolean(activePreview || activeJob);
@@ -3059,15 +3294,15 @@ function DatasetActivityCard({
         </div>
         <span
           className={cx("chat-action-card__progress", progress === null && "is-indeterminate")}
-          aria-label={progress === null ? "Dataset progress is streaming" : `${Math.round(progress * 100)} percent complete`}
+          aria-label={progressPercent === null ? "Dataset progress is streaming" : `${progressPercent} percent complete`}
         >
-          <i style={progress === null ? undefined : { width: `${Math.round(progress * 100)}%` }} />
+          <i style={progressPercent === null ? undefined : { width: `${progressPercent}%` }} />
           <small>
             {activePreview
               ? `${activePreview.hashedFiles} hashed · ${formatBytes(activePreview.hashedBytes)} read`
               : progress === null
                 ? jobProgress.statusText
-                : `${Math.round(progress * 100)}% complete`}
+                : `${progressPercent}% complete`}
           </small>
         </span>
         {activePreview || jobProgress.showCoverage ? <dl className="chat-attachment-card__metrics">
@@ -3118,35 +3353,68 @@ function DatasetActivityCard({
   );
 }
 
+const focusedTouchBarPublisher = new FocusedWorkspaceOwner();
+
 function ChatWorkspace({
   brain,
   runtimeLoaded = true,
   resumeCheckpointId,
   inheritedExecutionId,
+  pausedReply = false,
+  resumeCompatible = true,
   hidden,
+  focused = true,
   onBrainChange,
   onToast,
   onNavigate,
+  onOpenMainBrain,
   onActiveModeChange,
-  onActivityChange
+  onActivityChange,
+  onNap,
+  onOpenHelpers
 }: {
   brain: BrainDocument;
   runtimeLoaded?: boolean;
   resumeCheckpointId?: string;
   inheritedExecutionId?: string;
+  pausedReply?: boolean;
+  resumeCompatible?: boolean;
   hidden?: boolean;
+  focused?: boolean;
   onBrainChange: (brain: BrainDocument) => void;
   onToast: (message: string) => void;
   onNavigate: (view: WorkspaceView) => void;
+  onOpenMainBrain: (brainId: string) => void;
   onActiveModeChange: (result: BrainActiveModeResult) => Promise<void>;
   onActivityChange: (activity: ChatWorkspaceActivitySnapshot) => void;
+  onNap: (busyNow?: boolean) => Promise<boolean>;
+  onOpenHelpers: () => void;
 }) {
+  const domId = useWorkspaceDomIds();
+  const selfWait = useChatSelfWait(brain.id, window.omni?.clock);
   const [input, setInput] = useState("");
+  const { preferences: dictationPreferences } = useContext(DictationPreferencesContext);
+  const busyComposerAction = useContext(BusyComposerActionContext);
+  const [composerTransition, setComposerTransition] = useState<"pausing" | "resuming">();
+  const composerTransitionRef = useRef(false);
+  const touchBarOwner = useRef(Symbol("brain-touchbar-owner"));
+  const isTouchBarFocused = focused && !hidden;
+  const isTouchBarFocusedRef = useRef(isTouchBarFocused);
+  isTouchBarFocusedRef.current = isTouchBarFocused;
   const [sending, setSending] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [attachmentDragActive, setAttachmentDragActive] = useState(false);
   const [callOpen, setCallOpen] = useState(false);
   const [captureOpen, setCaptureOpen] = useState(false);
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const [agentsView, setAgentsView] = useState<"helpers" | "forks" | "settings">(() => brain.config.agentForkEnabled ? "helpers" : "settings");
+  useEffect(() => {
+    const open = (event: Event) => {
+      if ((event as CustomEvent<{ brainId?: string }>).detail?.brainId === brain.id) { setAgentsView("helpers"); setAgentsOpen(true); }
+    };
+    window.addEventListener("omni-open-helper-agents", open);
+    return () => window.removeEventListener("omni-open-helper-agents", open);
+  }, [brain.id]);
   const [chatPreferenceBusy, setChatPreferenceBusy] = useState<"best-work" | "active" | null>(null);
   const [chatPreferenceStatus, setChatPreferenceStatus] = useState("");
   const chatPreferenceOwner = useRef({ brainId: brain.id, pending: false, active: true });
@@ -3171,7 +3439,16 @@ function ChatWorkspace({
   const [toolStatus, setToolStatus] = useState("");
   const [toolRunning, setToolRunning] = useState(false);
   const [actionEvents, setActionEvents] = useState<ActionEvent[]>([]);
-  const ponderLedger = useMemo(() => new PonderPresentationLedger(brain.id), [brain.id]);
+  const [cleanupRevision, setCleanupRevision] = useState(0);
+  const cleanupFence = useMemo(() => new ChatCleanupPresentationFence(brain.id), [brain.id]);
+  const cleanupActionRef = useRef<(event: ActionEvent) => boolean>(() => false);
+  const cleanupConsentBusyRef = useRef(false);
+  const cleanupConsentOwnerRef = useRef(0);
+  const [cleanupConsentBusy, setCleanupConsentBusy] = useState(false);
+  const [cleanupSnapshotPending, setCleanupSnapshotPending] = useState(false);
+  const acceptedIdleJobsRef = useRef(new Set<string>());
+  const scheduledStreamTurnsRef = useRef(new Set<string>());
+  const ponderLedger = useMemo(() => new PonderPresentationLedger(brain.id), [brain.id, cleanupRevision]);
   const [ponderRevision, setPonderRevision] = useState(0);
   const [readablePonder, setReadablePonder] = useState(false);
   const [ponderError, setPonderError] = useState("");
@@ -3183,11 +3460,12 @@ function ChatWorkspace({
   const [conversationHasOlder, setConversationHasOlder] = useState(false);
   const [conversationAtLatest, setConversationAtLatest] = useState(true);
   const [conversationPageRevision, setConversationPageRevision] = useState(0);
-  const [partialText, setPartialText] = useState("");
+  const [partialReply, setPartialText] = useState(EMPTY_STREAMED_REPLY);
+  const { text: partialText, tokenCount: partialTokenCount } = partialReply;
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [uncommittedOutputs, setUncommittedOutputs] = useState<UncommittedChatOutput[]>([]);
   const [postReplyWork, setPostReplyWork] = useState<Array<{
-    turnId: string; label: string; ariaLabel: string;
+    turnId: string; label: string; ariaLabel: string; turnCommitted: boolean;
   }>>([]);
   const [activeTurnStartedAtMs, setActiveTurnStartedAtMs] = useState<number | null>(null);
   const [chatOutputClockMs, setChatOutputClockMs] = useState<number | null>(null);
@@ -3195,10 +3473,19 @@ function ChatWorkspace({
   const [measuredOutput, setMeasuredOutput] = useState<{ tokens: number; rate?: number } | null>(null);
   const [cognitionProgress, setCognitionProgress] = useState<CognitionProgress | null>(null);
   const cognitionProgressRef = useRef<CognitionProgress | null>(null);
+  const [bestWorkEpisodes, setBestWorkEpisodes] = useState<ChatBestWorkEpisode[]>([]);
+  const [actionReplySequenceRevision, setActionReplySequenceRevision] = useState(0);
+  const actionReplySequencesRef = useRef(new Map<string, Map<string, number>>());
+  const activeBestWorkRef = useRef<{ turnId: string; episodeId: string } | null>(null);
+  const retireBestWorkPresentation = useCallback((turnId: string): void => {
+    if (activeBestWorkRef.current?.turnId === turnId) activeBestWorkRef.current = null;
+    setBestWorkEpisodes(current => retireChatBestWorkEpisodes(current, turnId));
+  }, []);
   const measuredOutputRef = useRef<{ tokens: number; rate?: number } | null>(null);
   const outputRateStartRef = useRef<{ at: number; count: number } | null>(null);
   const [chatQueue, setChatQueue] = useState<ChatQueueState | null>(null);
   const [chatDeliveryStatus, setChatDeliveryStatus] = useState("");
+  const [bestWorkRamRecovery, setBestWorkRamRecovery] = useState<BestWorkAgentRamRecovery>();
   const [inheritedFileReview, setInheritedFileReview] = useState<{
     brainId: string; executionId: string; review: InheritedTaskFileReview; input: string;
     busy: boolean; paused: boolean; error?: string;
@@ -3211,12 +3498,25 @@ function ChatWorkspace({
   const [optimisticHumans, setOptimisticHumans] = useState<ChatMessage[]>([]);
   const [sessionCommittedMessages, setSessionCommittedMessages] =
     useState<ChatMessage[]>([]);
+  const enqueueDesktopChatCopy = useDesktopChatCopyAdoption(window.omni?.chat);
+  const outputRecoveryTurnRef = useRef<string | undefined>(undefined);
+  const adoptDesktopChatCopy = useCallback((result: Pick<ChatResult, "desktopOutputCopy">, discard = false) => {
+    const turnId = result.desktopOutputCopy?.turnId;
+    if (!discard && turnId && outputRecoveryTurnRef.current === turnId &&
+        (!activeTurnIdRef.current || activeTurnIdRef.current === turnId)) {
+      outputRecoveryTurnRef.current = undefined; setChatDeliveryStatus("");
+    }
+    enqueueDesktopChatCopy(result, discard);
+  }, [enqueueDesktopChatCopy]);
+  const [idleSpeechViews, setIdleSpeechViews] = useState<Record<string, IdleSpeechView>>({});
   const [queuedTurns, setQueuedTurns] = useState<QueuedChatTurn[]>([]);
   const [followingOutput, setFollowingOutput] = useState(true);
   const [timelineWindow, setTimelineWindow] = useState<ChatTimelineWindow>(() =>
     latestChatTimelineWindow(brain.messages.length)
   );
   const [workspaceSnapshot, setWorkspaceSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const allocationLock = developmentalAllocationLock(workspaceSnapshot?.runtimeCard);
+  const allocationLocked = Boolean(allocationLock);
   const [workspaceDelta, setWorkspaceDelta] =
     useState<WorkspaceTelemetryDelta | undefined>();
   const [inspectorTab, setInspectorTab] = useState<"state" | "runtime">("state");
@@ -3279,7 +3579,7 @@ function ChatWorkspace({
     stop(): void;
     call(): void;
   } | null>(null);
-  const partialTextRef = useRef("");
+  const partialReplyRef = useRef(EMPTY_STREAMED_REPLY);
   const generationPhasesRef = useRef(new Map<string, ChatGenerationPhase>());
   const committedTurnIdsRef = useRef(new Set<string>());
   const receivedInputTurnIdsRef = useRef(new Set<string>());
@@ -3321,6 +3621,15 @@ function ChatWorkspace({
   const onNavigateRef = useRef(onNavigate);
   const liveVoiceGenerationActive = Boolean(liveVoiceState?.activeUtterance &&
     generationPhasesRef.current.get(liveVoiceState.activeUtterance.turnId) === "responding");
+  const personalization = useBrainPersonalization({ brainId: brain.id, api: window.omni?.userProfile,
+    opened: focused && brain.readiness.state === "ready",
+    busy: sending || Boolean(activeTurnId) || liveVoiceGenerationActive || queuedTurns.length > 0,
+    onStatus: onToast });
+  const teaching = useTeachFact({ brainId: brain.id, api: window.omni?.teaching, onStatus: onToast,
+    onCompleted: (result, command) => {
+      onBrainChangeRef.current(result.brain);
+      if (command !== undefined) setInput(current => current === command ? "" : current);
+    } });
 
   const refreshWorkspaceSnapshot = useCallback(async (): Promise<void> => {
     const workspace = window.omni?.brain.workspace;
@@ -3332,11 +3641,13 @@ function ChatWorkspace({
     }
     const request = ++workspaceRequestRef.current;
     try {
-      const snapshot = await workspace(brain.id);
+      let snapshot = await workspace(brain.id);
       if (request !== workspaceRequestRef.current || snapshot.brainId !== brain.id) {
         return;
       }
       const previous = workspaceSnapshotRef.current;
+      snapshot = { ...snapshot, contextObservation: latestContextObservation(brain.id, activeTurnIdRef.current,
+        snapshot.contextObservation, previous?.contextObservation) };
       workspaceSnapshotRef.current = snapshot;
       setWorkspaceDelta(workspaceTelemetryDelta(previous, snapshot));
       setWorkspaceSnapshot(snapshot);
@@ -3374,7 +3685,9 @@ function ChatWorkspace({
 
   const loadLatestConversation = async (): Promise<ChatMessage[]> => {
     if (!window.omni) return [];
+    const epoch = cleanupFence.snapshot();
     const page = await window.omni.chat.listPage(brain.id, undefined, 120);
+    if (!cleanupFence.current(epoch) || currentBrainIdRef.current !== brain.id) return [];
     setPersistedConversation(page.entries);
     setConversationTotal(page.totalEntries);
     setConversationHasOlder(page.hasOlder);
@@ -3385,6 +3698,7 @@ function ChatWorkspace({
 
   const loadOlderConversation = async (): Promise<void> => {
     if (!window.omni || !conversationHasOlder) return;
+    const epoch = cleanupFence.snapshot();
     const before = persistedConversation[0]?.sequence;
     if (before === undefined) return;
     const viewport = messageStreamRef.current;
@@ -3398,6 +3712,7 @@ function ChatWorkspace({
       };
     }
     const page = await window.omni.chat.listPage(brain.id, before, 40);
+    if (!cleanupFence.current(epoch) || currentBrainIdRef.current !== brain.id) return;
     const merged = new Map<number, ConversationLedgerEntry>();
     [...page.entries, ...persistedConversation].forEach((entry) =>
       merged.set(entry.sequence, entry)
@@ -3414,6 +3729,46 @@ function ChatWorkspace({
     setConversationPageRevision((current) => current + 1);
   };
 
+  cleanupActionRef.current = (event: ActionEvent): boolean => {
+    const cleanup = event.unlearningJob?.chatCleanup, receipt = cleanup?.receipt;
+    if (event.brainId !== brain.id || cleanup?.state !== "complete" || !receipt) return false;
+    if (cleanupFence.applied(receipt)) return true;
+    const turns = new Set([...generationPhasesRef.current.keys(), ...activeHumanTurnsRef.current.keys()]);
+    for (const message of [...brain.messages, ...persistedConversation.flatMap(entry => entry.message ? [entry.message] : []),
+      ...sessionCommittedMessages, ...optimisticHumans]) {
+      const turnId = message.turnId ?? message.deliveryReceipt?.turnId;
+      if (turnId) turns.add(turnId);
+    }
+    if (!cleanupFence.commit(receipt, event.unlearningJob!.updatedAt, turns)) return true;
+    textTurnGenerationRef.current += 1;
+    tokenBatcherRef.current?.reset(); partialReplyRef.current = EMPTY_STREAMED_REPLY;
+    activeTurnIdRef.current = null; activeHumanTurnsRef.current.clear();
+    setBestWorkRamRecovery(undefined);
+    activeBestWorkRef.current = null; setBestWorkEpisodes([]);
+    actionReplySequencesRef.current.clear();
+    generationPhasesRef.current.clear(); streamSequenceRef.current.clear(); actionTurnIdsRef.current.clear();
+    committedTurnIdsRef.current.clear(); receivedInputTurnIdsRef.current.clear();
+    cancelledTurnIdsRef.current.clear(); steeredTurnIdsRef.current.clear(); suspendedTurnIdsRef.current.clear();
+    acceptedIdleJobsRef.current.clear(); pendingTimelineAnchorRef.current = null;
+    savedReplyVoiceGenerationRef.current += 1; savedReplySessionRef.current?.cancel(); savedReplySessionRef.current = null;
+    liveVoiceControllerRef.current?.retireCleanedConversation();
+    setSavedReplyVoice(null); setPartialText(EMPTY_STREAMED_REPLY); setActiveTurnId(null); setSending(false); setCancellingTurn(false);
+    setActiveTurnStartedAtMs(null); setChatOutputClockMs(null); setChatQueue(null); chatQueueRef.current = null;
+    setOptimisticHumans([]); setSessionCommittedMessages([]); setUncommittedOutputs([]); setQueuedTurns([]);
+    setActionEvents([]); setPendingTool(null); setToolRunning(false); setToolStatus(""); setPostReplyWork([]);
+    setAttachmentReceipts([]); setIdleSpeechViews({}); setPersistedConversation([]); setConversationTotal(0);
+    setConversationHasOlder(false); setConversationAtLatest(true); setTimelineWindow(latestChatTimelineWindow(0));
+    setCleanupRevision(value => value + 1); setCleanupSnapshotPending(true); setPonderError(""); setChatDeliveryStatus("");
+    const epoch = cleanupFence.snapshot();
+    void loadLatestConversation().catch(() => { if (cleanupFence.current(epoch)) onToast("Cleaned history could not refresh yet."); });
+    void window.omni?.brain.get(brain.id).then(value => {
+      if (cleanupFence.current(epoch) && currentBrainIdRef.current === brain.id) {
+        onBrainChangeRef.current(value); setCleanupSnapshotPending(false);
+      }
+    }).catch(() => undefined);
+    return true;
+  };
+
   useEffect(() => {
     onBrainChangeRef.current = onBrainChange;
   }, [onBrainChange]);
@@ -3424,6 +3779,7 @@ function ChatWorkspace({
 
   useEffect(() => {
     let active = true;
+    const epoch = cleanupFence.snapshot();
     if (!window.omni) {
       setPersistedConversation([]);
       setConversationTotal(brain.messages.length);
@@ -3432,7 +3788,7 @@ function ChatWorkspace({
       return;
     }
     void window.omni.chat.listPage(brain.id, undefined, 120).then((page) => {
-      if (!active) return;
+      if (!active || !cleanupFence.current(epoch)) return;
       setPersistedConversation(page.entries);
       setConversationTotal(page.totalEntries);
       setConversationHasOlder(page.hasOlder);
@@ -3466,6 +3822,10 @@ function ChatWorkspace({
       preferences: { ...DEFAULT_LIVE_VOICE_PREFERENCES },
       chat: createOmniLiveVoiceChatAdapter(window.omni.chat),
       onAcceptedReply: (reply) => {
+        if (!cleanupFence.acceptsTurn(reply.turnId)) {
+          if (reply.chatResult) adoptDesktopChatCopy(reply.chatResult, true);
+          return;
+        }
         generationPhasesRef.current.delete(reply.turnId);
         committedTurnIdsRef.current.delete(reply.turnId);
         streamSequenceRef.current.delete(reply.turnId);
@@ -3485,6 +3845,7 @@ function ChatWorkspace({
           );
           result.actionEvents.forEach(routeStudioAction);
         }
+        adoptDesktopChatCopy(result);
       }
     });
     liveVoiceControllerRef.current = controller;
@@ -3506,8 +3867,8 @@ function ChatWorkspace({
         setCognitionProgress(null);
         outputRateStartRef.current = null;
         tokenBatcherRef.current?.reset();
-        partialTextRef.current = "";
-        setPartialText("");
+        partialReplyRef.current = EMPTY_STREAMED_REPLY;
+        setPartialText(EMPTY_STREAMED_REPLY);
         setOptimisticHumans((current) => [
           ...current.filter((message) => !message.id.startsWith("pending-voice-")),
           {
@@ -3522,13 +3883,14 @@ function ChatWorkspace({
         activeTurnIdRef.current = utterance.turnId;
         setActiveTurnId(utterance.turnId);
       } else if (activeTurnIdRef.current?.startsWith("voice-")) {
+        retireBestWorkPresentation(activeTurnIdRef.current);
         streamSequenceRef.current.delete(activeTurnIdRef.current);
         activeTurnIdRef.current = null;
         setActiveTurnId(null);
         setActiveTurnStartedAtMs(null);
         setChatOutputClockMs(null);
-        partialTextRef.current = "";
-        setPartialText("");
+        partialReplyRef.current = EMPTY_STREAMED_REPLY;
+        setPartialText(EMPTY_STREAMED_REPLY);
       }
       if (
         !state.enabled ||
@@ -3613,6 +3975,10 @@ function ChatWorkspace({
     setFollowingOutput(true);
     setOptimisticHumans([]);
     setSessionCommittedMessages([]);
+    setCleanupSnapshotPending(false); cleanupConsentOwnerRef.current += 1;
+    cleanupConsentBusyRef.current = false; setCleanupConsentBusy(false);
+    acceptedIdleJobsRef.current.clear();
+    scheduledStreamTurnsRef.current.clear();
     setQueuedTurns([]);
     setUncommittedOutputs([]);
     setPostReplyWork([]);
@@ -3623,17 +3989,21 @@ function ChatWorkspace({
     steeredTurnIdsRef.current.clear();
     suspendedTurnIdsRef.current.clear();
     actionTurnIdsRef.current.clear();
+    actionReplySequencesRef.current.clear();
     activeTurnIdRef.current = null;
     setActiveTurnId(null);
+    setBestWorkRamRecovery(undefined);
     setSending(false);
-    partialTextRef.current = "";
-    setPartialText("");
+    partialReplyRef.current = EMPTY_STREAMED_REPLY;
+    setPartialText(EMPTY_STREAMED_REPLY);
     setActiveTurnStartedAtMs(null);
     setChatOutputClockMs(null);
     measuredOutputRef.current = null;
     setMeasuredOutput(null);
     cognitionProgressRef.current = null;
     setCognitionProgress(null);
+    activeBestWorkRef.current = null;
+    setBestWorkEpisodes([]);
     outputRateStartRef.current = null;
     setChatQueue(null);
     chatQueueRef.current = null;
@@ -3663,6 +4033,7 @@ function ChatWorkspace({
     optimisticHumans,
     sending,
     partialText,
+    idleSpeechViews,
     actionEvents.length,
     attachmentReceipts,
     datasetPreview,
@@ -3682,6 +4053,7 @@ function ChatWorkspace({
       );
     });
     const unsubscribeJobs = window.omni.train.onEvent(({ job }) => {
+      personalization.controller.observeJob(job);
       if (job.brainId !== brain.id || !isChatVisibleLearningJob(job)) return;
       setLearningJobs((current) => mergeChatVisibleLearningJob(current, job));
       if (job.state === "cancelling") {
@@ -3713,19 +4085,20 @@ function ChatWorkspace({
       unsubscribeJobs();
       unsubscribePreview();
     };
-  }, [brain.id]);
+  }, [brain.id, personalization.controller]);
 
   useEffect(() => {
     if (!window.omni) return;
     return window.omni.chat.onAction((event) => {
       if (event.brainId !== brain.id) return;
+      if (cleanupActionRef.current(event) || !cleanupFence.acceptsAction(event)) return;
       setActionEvents((current) => mergeChatActionEvent(current, event));
       routeStudioAction(event);
       setToolRunning(event.state === "running");
       setToolStatus(
         event.state === "failed"
-          ? `${chatActionTitle(event.action)} failed: ${cleanChatActionStatus(event.error, event.action)}`
-          : `${chatActionTitle(event.action)}: ${chatActionStateLabel(event.state)}.`
+          ? `${chatToolActivity(event).title} failed: ${cleanChatActionStatus(event.error, event.action)}`
+          : `${chatToolActivity(event).title}: ${chatToolActivityStateLabel(event) ?? chatActionStateLabel(event.state)}.`
       );
       const pending = pendingChatToolFromAction(event);
       if (pending) {
@@ -3748,8 +4121,8 @@ function ChatWorkspace({
     if (!window.omni) return;
     const batcher = createTextFrameBatcher(
       (delta) => {
-        partialTextRef.current += delta;
-        setPartialText(partialTextRef.current);
+        partialReplyRef.current = appendStreamedReply(partialReplyRef.current, delta);
+        setPartialText(partialReplyRef.current);
         setMeasuredOutput(measuredOutputRef.current);
       },
       (callback) => window.requestAnimationFrame(callback),
@@ -3758,16 +4131,18 @@ function ChatWorkspace({
     tokenBatcherRef.current = batcher;
     const finishGeneration = (turnId: string, createdAt: string, provisional: boolean): void => {
       finishPonder(turnId);
+      retireBestWorkPresentation(turnId);
       if (activeTurnIdRef.current !== turnId) return;
+      setBestWorkRamRecovery(undefined);
       batcher.flush();
       if (provisional) {
-        const content = partialTextRef.current;
+        const content = partialReplyRef.current.text;
         setUncommittedOutputs((current) => retainUncommittedChatOutput(
           current, turnId, content, createdAt
         ));
       }
       batcher.reset();
-      partialTextRef.current = "";
+      partialReplyRef.current = EMPTY_STREAMED_REPLY;
       activeTurnIdRef.current = null;
       cognitionProgressRef.current = null;
       setCognitionProgress(null);
@@ -3775,7 +4150,7 @@ function ChatWorkspace({
       setActiveTurnId(null);
       setActiveTurnStartedAtMs(null);
       setChatOutputClockMs(null);
-      setPartialText("");
+      setPartialText(EMPTY_STREAMED_REPLY);
       setChatQueue(null);
       setCancellingTurn(false);
       setSending(false);
@@ -3783,13 +4158,63 @@ function ChatWorkspace({
     };
     const removeListener = window.omni.chat.onStream((event: ChatStreamEvent) => {
       if (event.brainId !== brain.id) return;
+      if (event.type === "chat-action" && cleanupActionRef.current(event.actionEvent)) return;
+      if (!cleanupFence.acceptsTurn(event.turnId)) {
+        scheduledStreamTurnsRef.current.delete(event.turnId);
+        if (event.type === "chat-reply-committed") adoptDesktopChatCopy(event, true);
+        return;
+      }
+      if (event.type === "idle-speech-start" || event.type === "idle-speech-prefix" ||
+          event.type === "idle-speech-token" || event.type === "idle-speech-state") {
+        if (event.type === "idle-speech-start") acceptedIdleJobsRef.current.add(event.jobId);
+        else if (cleanupFence.snapshot() > 0 && !acceptedIdleJobsRef.current.has(event.jobId)) return;
+        setIdleSpeechViews(current => applyIdleSpeechEvent(current, event));
+        if (event.type === "idle-speech-state" && (event.state === "complete" || event.state === "steered")) {
+          void window.omni?.brain.get(brain.id).then(onBrainChange).catch(() => {
+            // Keep the exact provisional job visible until saved custody is
+            // observed; a refresh failure must not erase its emitted output.
+          });
+        }
+        return;
+      }
+      if (!generationPhasesRef.current.has(event.turnId) && isVisibleScheduledWake(event, brain.id, null)) {
+        // Clock owns the saved task and occurrence. Open only its real Main
+        // stream; unrelated internal learning/research turns remain hidden.
+        generationPhasesRef.current.set(event.turnId, "responding");
+        scheduledStreamTurnsRef.current.add(event.turnId);
+        // A human may have submitted while the Clock was acquiring its turn.
+        // Keep that controller, but still accept this wake's committed reply.
+        if (!activeTurnIdRef.current) {
+          activeTurnIdRef.current = event.turnId; setActiveTurnId(event.turnId);
+          const started = Date.now(); setActiveTurnStartedAtMs(started); setChatOutputClockMs(started);
+          batcher.reset(); partialReplyRef.current = EMPTY_STREAMED_REPLY; setPartialText(EMPTY_STREAMED_REPLY);
+          measuredOutputRef.current = null; setMeasuredOutput(null); outputRateStartRef.current = null;
+          cognitionProgressRef.current = null; setCognitionProgress(null); setChatDeliveryStatus("");
+        }
+      }
       const previousPhase = generationPhasesRef.current.get(event.turnId);
-      if (!previousPhase) return;
+      if (!previousPhase) {
+        if (event.type === "chat-reply-committed") adoptDesktopChatCopy(event, true);
+        return;
+      }
       const lastSequence = streamSequenceRef.current.get(event.turnId) ?? -1;
-      if (event.sequence <= lastSequence) return;
+      if (event.sequence <= lastSequence) {
+        if (event.type === "chat-reply-committed") adoptDesktopChatCopy(event, true);
+        return;
+      }
       streamSequenceRef.current.set(event.turnId, event.sequence);
       generationPhasesRef.current.set(event.turnId,
         advanceChatGenerationPhase(previousPhase, event));
+      if (event.type === "chat-output-recovery") {
+        if (event.turnId === activeTurnIdRef.current) {
+          outputRecoveryTurnRef.current = event.turnId;
+          setBestWorkRamRecovery(previousPhase === "responding" && event.state === "held" &&
+            event.recoveryKind === "best-work-agent-ram" ? { brainId: event.brainId, turnId: event.turnId } : undefined);
+          retireBestWorkPresentation(event.turnId);
+          setChatDeliveryStatus(event.notice); cognitionProgressRef.current = null; setCognitionProgress(null);
+        }
+        return;
+      }
       // Action/media work has its own lane, including updates from an older
       // completed reply while a newer text turn owns generation controls.
       if (event.type === "chat-input-accepted") {
@@ -3800,8 +4225,17 @@ function ChatWorkspace({
         return;
       }
       if (event.type === "chat-action") {
+        if (!cleanupFence.acceptsAction(event.actionEvent)) return;
         ponderLedger.recognize(event.actionEvent, event.turnId);
         actionTurnIdsRef.current.set(event.actionEvent.id, event.turnId);
+        const sequences = actionReplySequencesRef.current.get(event.turnId) ?? new Map<string, number>();
+        // A status or persisted receipt may replace the card, but must not
+        // move the original action past a later Best Work episode.
+        if (!sequences.has(event.actionEvent.id)) {
+          sequences.set(event.actionEvent.id, event.sequence);
+          actionReplySequencesRef.current.set(event.turnId, sequences);
+          setActionReplySequenceRevision(value => value + 1);
+        }
         setActionEvents((current) => mergeChatActionEvent(current, event.actionEvent));
         routeStudioAction(event.actionEvent);
         setToolRunning(event.actionEvent.state === "running");
@@ -3813,8 +4247,8 @@ function ChatWorkspace({
         }
         setToolStatus(
           event.actionEvent.state === "failed"
-            ? `${chatActionTitle(event.actionEvent.action)} failed: ${cleanChatActionStatus(event.actionEvent.error, event.actionEvent.action)}`
-            : `${chatActionTitle(event.actionEvent.action)}: ${chatActionStateLabel(event.actionEvent.state)}.`
+            ? `${chatToolActivity(event.actionEvent).title} failed: ${cleanChatActionStatus(event.actionEvent.error, event.actionEvent.action)}`
+            : `${chatToolActivity(event.actionEvent).title}: ${chatToolActivityStateLabel(event.actionEvent) ?? chatActionStateLabel(event.actionEvent.state)}.`
         );
         return;
       }
@@ -3831,17 +4265,19 @@ function ChatWorkspace({
         if (previousPhase === "settled") return;
         const presentation = replyCompleteLearningPresentation(event);
         if (!presentation) return;
-        // Freeze the final buffered output before allowing the next ordinary
-        // Send. It remains explicitly uncommitted until the exact saved rows.
-        finishGeneration(event.turnId, event.createdAt, !event.turnCommitted);
         setPostReplyWork((current) => [
           ...current.filter((work) => work.turnId !== event.turnId),
-          { turnId: event.turnId, label: presentation.label, ariaLabel: presentation.ariaLabel }
+          { turnId: event.turnId, label: presentation.label, ariaLabel: presentation.ariaLabel,
+            turnCommitted: presentation.turnCommitted }
         ]);
+        // Freeze final text and reopen manual Send, but keep its queued
+        // follow-ups waiting for this reply's commit or terminal disposition.
+        finishGeneration(event.turnId, event.createdAt, !event.turnCommitted);
         void refreshWorkspaceSnapshot();
         return;
       }
       if (event.type === "chat-reply-committed") {
+        try {
         committedTurnIdsRef.current.add(event.turnId);
         setSessionCommittedMessages((current) => mergeCommittedChatMessages(
           current, [event.humanMessage, event.brainMessage]
@@ -3854,9 +4290,11 @@ function ChatWorkspace({
           ...(event.pendingActions > 0 && previousPhase !== "settled" ? [{
             turnId: event.turnId,
             label: "Reply saved · action work continues",
-            ariaLabel: "The exact chat turn is saved. Optional action and artifact work continues independently."
+            ariaLabel: "The exact chat turn is saved. Optional action and artifact work continues independently.",
+            turnCommitted: true
           }] : [])
         ]);
+        } finally { adoptDesktopChatCopy(event); }
         return;
       }
       if (event.type === "chat-state" &&
@@ -3878,7 +4316,7 @@ function ChatWorkspace({
             ? chatHostSuspensionStatus(event.suspension) : "Host attachment ended; the input is not resubmitted automatically.");
           void loadLatestConversation().catch(() => undefined);
         }
-        if (event.state === "no-reply" && committed && !activeTurnIdRef.current) {
+        if (event.state === "no-reply" && committed && !activeTurnIdRef.current && !event.selfWait) {
           setChatDeliveryStatus("Input saved · generation produced no printable reply.");
         }
         if (event.state === "steered") {
@@ -3912,12 +4350,36 @@ function ChatWorkspace({
           setToolStatus(terminalStatus);
         }
         void refreshWorkspaceSnapshot();
+        if (scheduledStreamTurnsRef.current.delete(event.turnId)) {
+          generationPhasesRef.current.delete(event.turnId); streamSequenceRef.current.delete(event.turnId);
+          committedTurnIdsRef.current.delete(event.turnId); receivedInputTurnIdsRef.current.delete(event.turnId);
+        }
         return;
       }
       if (event.turnId !== activeTurnIdRef.current || previousPhase !== "responding") return;
+      if (event.type === "chat-context") {
+        setWorkspaceSnapshot(current => {
+          if (!current || current.brainId !== brain.id || activeTurnIdRef.current !== event.turnId ||
+              generationPhasesRef.current.get(event.turnId) !== "responding") return current;
+          const next = { ...current, contextObservation: latestContextObservation(brain.id, event.turnId,
+            contextObservation(event.context), current.contextObservation) };
+          workspaceSnapshotRef.current = next;
+          return next;
+        });
+        return;
+      }
       if (event.type === "chat-cognition") {
         const prior = cognitionProgressRef.current;
         cognitionProgressRef.current = event.progress;
+        const progress = event.progress;
+        if (isBestWorkEpisode(progress)) {
+          const owner = activeBestWorkRef.current;
+          if (prior?.episodeId !== progress.episodeId && owner?.episodeId !== progress.episodeId) batcher.flush();
+          const offset = partialReplyRef.current.text.length;
+          setBestWorkEpisodes(current => updateChatBestWorkEpisodes(current, event.turnId, offset, event.sequence, progress));
+          if (progress.active) activeBestWorkRef.current = { turnId: event.turnId, episodeId: progress.episodeId };
+          else if (owner?.turnId === event.turnId && owner.episodeId === progress.episodeId) activeBestWorkRef.current = null;
+        }
         if (!prior || prior.phase !== event.progress.phase || prior.active !== event.progress.active) {
           setCognitionProgress(event.progress);
         }
@@ -3925,11 +4387,13 @@ function ChatWorkspace({
       }
       if (event.type === "chat-state" && event.state === "queued") {
         if (!event.queue) return;
+        setBestWorkRamRecovery(undefined);
         chatQueueRef.current = event.queue;
         setChatQueue(event.queue);
         setCancellingTurn(false);
         setChatDeliveryStatus(chatQueueStatus(event.queue));
       } else if (event.type === "chat-state" && event.state === "started") {
+        setBestWorkRamRecovery(undefined);
         chatQueueRef.current = null;
         setChatQueue(null);
         setCancellingTurn(false);
@@ -3956,14 +4420,25 @@ function ChatWorkspace({
         }
         batcher.push(event.delta);
       }
+    }, { brainId: brain.id, committedReplies: true });
+    const removeOutputRecovery = window.omni.chat.onOutputRecovery?.(notice => {
+      if (notice.brainId === brain.id && (notice.turnId === activeTurnIdRef.current ||
+          !activeTurnIdRef.current && committedTurnIdsRef.current.has(notice.turnId))) {
+        outputRecoveryTurnRef.current = notice.turnId; setChatDeliveryStatus(notice.notice);
+      }
+    });
+    void window.omni.chat.attachIdleSpeech?.(brain.id).catch(() => {
+      // This requests only the current loaded owner. No idle pass/Load is
+      // started when the renderer opens while that identity is inactive.
     });
     return () => {
       removeListener();
+      removeOutputRecovery?.();
       batcher.reset();
       if (tokenBatcherRef.current === batcher) tokenBatcherRef.current = null;
       streamSequenceRef.current.clear();
     };
-  }, [brain.id, refreshWorkspaceSnapshot, ponderLedger, finishPonder]);
+  }, [brain.id, refreshWorkspaceSnapshot, ponderLedger, finishPonder, retireBestWorkPresentation]);
 
   useEffect(() => {
     if (!runtimeLoaded || (!resumeCheckpointId && !inheritedExecutionId) || !window.omni?.brain.resumePresentation) {
@@ -3995,8 +4470,9 @@ function ChatWorkspace({
       streamSequenceRef.current.set(turnId, attachment.frontier.lastStreamSequence);
       receivedInputTurnIdsRef.current.add(turnId);
       activeHumanTurnsRef.current.set(turnId, { content: attachment.input, createdAt: new Date().toISOString() });
+      setBestWorkRamRecovery(undefined);
       activeTurnIdRef.current = turnId; setActiveTurnId(turnId);
-      partialTextRef.current = attachment.publishedText; setPartialText(attachment.publishedText);
+      partialReplyRef.current = startStreamedReply(attachment.publishedText); setPartialText(partialReplyRef.current);
       setSending(true); setCancellingTurn(false); setActiveTurnStartedAtMs(Date.now());
       setChatDeliveryStatus(attachment.priorActions.length
         ? "Continuing the saved turn. Earlier action proposals are retained but are not replayed. External sessions require explicit reconnection."
@@ -4005,7 +4481,8 @@ function ChatWorkspace({
         const result = inheritedExecutionId
           ? await window.omni!.brain.resumeInheritedTurn({ brainId: brain.id, executionId: inheritedExecutionId })
           : await window.omni!.brain.resumeTurn({ brainId: brain.id, checkpointId: resumeCheckpointId! });
-        if (active) onBrainChangeRef.current(result.brain);
+        try { if (active) onBrainChangeRef.current(result.brain); }
+        finally { adoptDesktopChatCopy(result, !active); }
       }
     }).catch((reason: unknown) => {
       if (!active) return;
@@ -4035,14 +4512,80 @@ function ChatWorkspace({
     };
   }, [brain.id, brain.updatedAt, refreshWorkspaceSnapshot]);
 
+  const consumePersonalizationCommand = (text: string, queuedTurn?: QueuedChatTurn): boolean => {
+    if (!isPersonalizationCommand(text)) return false;
+    // Explicit app command: do not take attachments, reset a response, create
+    // a chat turn, or pass the command through neural Send/Queue/Steer.
+    if (queuedTurn) {
+      setQueuedTurns(current => current.filter(turn => turn.id !== queuedTurn.id));
+      setOptimisticHumans(current => current.filter(message => message.id !== `queued-${queuedTurn.id}`));
+      if (queuedTurn.attachments?.length) void taskAttachmentDraft.restore(queuedTurn.attachments.map(value => value.id))
+        .catch(error => onToast(conciseUiMessage(error, "The queued files could not be restored to the draft.")));
+      void persistDeliveryReceipt(queuedTurn.id, "cancelled", { content: queuedTurn.text, createdAt: queuedTurn.createdAt,
+        attachmentIds: queuedTurn.attachments?.map(value => value.id) });
+    }
+    personalization.controller.setBusy(sending || Boolean(activeTurnIdRef.current) || liveVoiceGenerationActive
+      || queuedTurns.some(turn => turn.id !== queuedTurn?.id));
+    personalization.controller.request();
+    return true;
+  };
+
+  const consumeTeachingCommand = (text: string, queuedTurn?: QueuedChatTurn): boolean => {
+    const command = teachCommand(text);
+    if (!command) return false;
+    if (queuedTurn) {
+      setQueuedTurns(current => current.filter(turn => turn.id !== queuedTurn.id));
+      setOptimisticHumans(current => current.filter(message => message.id !== `queued-${queuedTurn.id}`));
+      if (queuedTurn.attachments?.length) void taskAttachmentDraft.restore(queuedTurn.attachments.map(value => value.id))
+        .catch(error => onToast(conciseUiMessage(error, "The queued files could not be restored to the draft.")));
+      void persistDeliveryReceipt(queuedTurn.id, "cancelled", { content: queuedTurn.text, createdAt: queuedTurn.createdAt,
+        attachmentIds: queuedTurn.attachments?.map(value => value.id) });
+    }
+    teaching.controller.openForm(command.fact || undefined, text);
+    if (command.fact) void teaching.controller.submit(sending || Boolean(activeTurnIdRef.current) || liveVoiceGenerationActive);
+    return true;
+  };
+
+  const consumeNapCommand = (text: string, queuedTurn?: QueuedChatTurn): boolean => {
+    if (!isNapCommand(text)) return false;
+    // The explicit command uses the existing improvement writer. It must not
+    // reset/steer the reply or take the unrelated attachment draft.
+    const ownerBrainId = brain.id;
+    if (queuedTurn) {
+      setQueuedTurns(current => current.filter(turn => turn.id !== queuedTurn.id));
+      setOptimisticHumans(current => current.filter(message => message.id !== `queued-${queuedTurn.id}`));
+      if (queuedTurn.attachments?.length) void taskAttachmentDraft.restore(queuedTurn.attachments.map(value => value.id))
+        .catch(error => onToast(conciseUiMessage(error, "The queued files could not be restored to the draft.")));
+      void persistDeliveryReceipt(queuedTurn.id, "cancelled", { content: queuedTurn.text, createdAt: queuedTurn.createdAt,
+        attachmentIds: queuedTurn.attachments?.map(value => value.id) });
+    }
+    void onNap(sending || Boolean(activeTurnIdRef.current) || liveVoiceGenerationActive
+      || queuedTurns.some(turn => turn.id !== queuedTurn?.id) || postReplyWork.length > 0
+      || queuedLearningJobCount > 0).then(accepted => {
+      if (currentBrainIdRef.current !== ownerBrainId) return;
+      if (accepted && !queuedTurn) setInput(current => current === text ? "" : current);
+      else if (!accepted && queuedTurn) setInput(current => recoverFailedChatDraft(current, text));
+    }).catch(error => {
+      if (currentBrainIdRef.current !== ownerBrainId) return;
+      if (queuedTurn) setInput(current => recoverFailedChatDraft(current, text));
+      onToast(conciseUiMessage(error, "Nap could not start. Your draft and files stay here."));
+    });
+    return true;
+  };
+
   const send = async (
     turnMetadata?: ChatTurnMetadata,
-    queuedTurn?: QueuedChatTurn
+    queuedTurn?: QueuedChatTurn,
+    draftText = input
   ) => {
+    if (consumeNapCommand(queuedTurn?.text ?? draftText, queuedTurn)) return;
+    if (consumeTeachingCommand(queuedTurn?.text ?? draftText, queuedTurn)) return;
+    if (consumePersonalizationCommand(queuedTurn?.text ?? draftText, queuedTurn)) return;
+    if (allocationLock) { onToast(allocationLock.message); return; }
     if (waitingInheritedFileReview) { onToast("Review the saved task's files first, or leave that task paused. Your draft is retained."); return; }
     if (taskAttachmentDraft.busy && !queuedTurn) { onToast("Wait for attachment preparation, or stop it before sending."); return; }
     if (!runtimeLoaded) { onToast("Load this instance to send or continue neural work. Its saved turn is retained."); return; }
-    const text = (queuedTurn?.text ?? input).trim();
+    const text = (queuedTurn?.text ?? draftText).trim();
     const capacity = chatInputCapacity(text, brain.config.contextWindowTokens);
     if (text && !capacity.fits) {
       if (queuedTurn) setInput((current) => recoverFailedChatDraft(current, text));
@@ -4060,6 +4603,7 @@ function ChatWorkspace({
       return;
     }
     const submissionGeneration = ++textTurnGenerationRef.current;
+    const cleanupEpoch = cleanupFence.snapshot();
     const turnId = queuedTurn?.id ?? globalThis.crypto?.randomUUID?.() ??
       `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const createdAt = queuedTurn?.createdAt ?? turnMetadata?.createdAt ?? new Date().toISOString();
@@ -4097,6 +4641,7 @@ function ChatWorkspace({
     }
     tokenBatcherRef.current?.reset();
     streamSequenceRef.current.delete(turnId);
+    setBestWorkRamRecovery(undefined);
     activeTurnIdRef.current = turnId;
     setActiveTurnId(turnId);
     const turnStartedAtMs = Date.now();
@@ -4108,8 +4653,8 @@ function ChatWorkspace({
     cognitionProgressRef.current = null;
     setCognitionProgress(null);
     setOutputRateClockMs(null);
-    partialTextRef.current = "";
-    setPartialText("");
+    partialReplyRef.current = EMPTY_STREAMED_REPLY;
+    setPartialText(EMPTY_STREAMED_REPLY);
     try {
       if (window.omni) {
         // Save the human bubble before neural work begins. A remounted chat can
@@ -4129,7 +4674,8 @@ function ChatWorkspace({
           turnId,
           metadata
         );
-        if (currentBrainIdRef.current !== brain.id) return;
+        try {
+        if (currentBrainIdRef.current !== brain.id || !cleanupFence.current(cleanupEpoch)) return;
         // The chat result is authoritative. The separate ledger page can lag
         // behind an atomic background save, so keep these exact messages in
         // this session until the page catches up.
@@ -4159,6 +4705,7 @@ function ChatWorkspace({
         // Refresh history for older turns and actions, but a transient page
         // read failure must never turn a committed reply into a failed send.
         await loadLatestConversation().catch(() => undefined);
+        if (!cleanupFence.current(cleanupEpoch)) return;
         if (result.actionEvents?.length) {
           setActionEvents((current) => {
             const merged = new Map(current.map((event) => [event.id, event]));
@@ -4170,8 +4717,8 @@ function ChatWorkspace({
           if (lastAction) {
             setToolStatus(
               lastAction.state === "failed"
-                ? `${chatActionTitle(lastAction.action)} failed: ${cleanChatActionStatus(lastAction.error, lastAction.action)}`
-                : `${chatActionTitle(lastAction.action)}: ${chatActionStateLabel(lastAction.state)}.`
+                ? `${chatToolActivity(lastAction).title} failed: ${cleanChatActionStatus(lastAction.error, lastAction.action)}`
+                : `${chatToolActivity(lastAction).title}: ${chatToolActivityStateLabel(lastAction) ?? chatActionStateLabel(lastAction.state)}.`
             );
             if (
               lastAction.state === "approval-required" &&
@@ -4180,7 +4727,7 @@ function ChatWorkspace({
               lastAction.action.action
             ) {
               setPendingTool({
-                label: `${chatActionTitle(lastAction.action)} proposed in natural chat`,
+                label: `${chatToolActivity(lastAction).title} proposed in natural chat`,
                 source: lastAction.action.source === "human" ? "human" : "brain",
                 actionEventId: lastAction.id,
                 invocation: {
@@ -4194,19 +4741,20 @@ function ChatWorkspace({
             }
           }
         }
+        } finally { adoptDesktopChatCopy(result, currentBrainIdRef.current !== brain.id || !cleanupFence.current(cleanupEpoch)); }
       }
     } catch (error) {
-      if (currentBrainIdRef.current !== brain.id) return;
+      if (currentBrainIdRef.current !== brain.id || !cleanupFence.current(cleanupEpoch)) return;
       if (steeredTurnIdsRef.current.has(turnId) || suspendedTurnIdsRef.current.has(turnId)) return;
       if (!committedTurnIdsRef.current.has(turnId)) {
         const saved = savedChatSuspension(await loadLatestConversation().catch(() => []), brain.id, turnId);
-        if (currentBrainIdRef.current !== brain.id) return;
+        if (currentBrainIdRef.current !== brain.id || !cleanupFence.current(cleanupEpoch)) return;
         if (saved) {
           suspendedTurnIdsRef.current.add(turnId);
           setOptimisticHumans(current => settleOptimisticChatTurn(current, turnId, saved.state));
           if (activeTurnIdRef.current === turnId) {
             tokenBatcherRef.current?.flush();
-            const publishedPrefix = partialTextRef.current;
+            const publishedPrefix = partialReplyRef.current.text;
             setUncommittedOutputs(current => settleUncommittedChatOutput(retainUncommittedChatOutput(
               current, turnId, publishedPrefix, saved.createdAt), turnId, saved.state));
           } else {
@@ -4263,8 +4811,9 @@ function ChatWorkspace({
         onToast(error instanceof Error ? error.message : "The local brain could not respond.");
       }
     } finally {
-      if (currentBrainIdRef.current !== brain.id) return;
+      if (currentBrainIdRef.current !== brain.id || !cleanupFence.current(cleanupEpoch)) return;
       finishPonder(turnId);
+      retireBestWorkPresentation(turnId);
       setPostReplyWork((current) => current.filter((work) => work.turnId !== turnId));
       // Late frames for retired turns are ignored by the stream's known-turn
       // guard; retain metadata only while its real work/result is outstanding.
@@ -4287,8 +4836,8 @@ function ChatWorkspace({
       setActiveTurnId(null);
       setActiveTurnStartedAtMs(null);
       setChatOutputClockMs(null);
-      partialTextRef.current = "";
-      setPartialText("");
+      partialReplyRef.current = EMPTY_STREAMED_REPLY;
+      setPartialText(EMPTY_STREAMED_REPLY);
       setSending(false);
     }
   };
@@ -4296,6 +4845,7 @@ function ChatWorkspace({
   const approvePendingTool = async (selected: PendingChatTool | null = pendingTool) => {
     if (!selected || cancellingTurn || !window.omni || approvingActionIdsRef.current.has(selected.actionEventId)) return;
     const approval = selected;
+    const cleanupEpoch = cleanupFence.snapshot();
     if (approval.approvalExpiresAt && Date.now() >= Date.parse(approval.approvalExpiresAt)) {
       onToast("This action's approval expired. Ask the brain to propose it again.");
       return;
@@ -4315,9 +4865,12 @@ function ChatWorkspace({
         actionEventId: approval.actionEventId,
         approvalToken: approval.approvalToken
       });
+      if (!cleanupFence.current(cleanupEpoch)) return;
       setActionEvents((current) => mergeChatActionEvent(current, result.actionEvent));
       await loadLatestConversation();
+      if (!cleanupFence.current(cleanupEpoch)) return;
       const refreshed = await window.omni.brain.get(brain.id);
+      if (!cleanupFence.current(cleanupEpoch)) return;
       onBrainChange(refreshed);
       if (
         result.actionEvent.state === "approval-required" &&
@@ -4343,6 +4896,7 @@ function ChatWorkspace({
         setToolStatus(`${approval.label} completed and its structured result was learned.`);
       }
     } catch (error) {
+      if (!cleanupFence.current(cleanupEpoch)) return;
       setPendingTool(approval);
       onToast(error instanceof Error ? error.message : "The approved tool could not run.");
     } finally {
@@ -4354,14 +4908,35 @@ function ChatWorkspace({
   const declinePendingTool = async (event: ActionEvent, instruction?: string): Promise<void> => {
     const pending = pendingChatToolFromAction(event);
     if (!pending || !window.omni) return;
+    const cleanupEpoch = cleanupFence.snapshot();
     const result = await window.omni.chat.declineAction({ brainId: brain.id,
       actionEventId: event.id, approvalToken: pending.approvalToken });
+    if (!cleanupFence.current(cleanupEpoch)) return;
     setActionEvents(current => mergeChatActionEvent(current, result));
     setPendingTool(current => current?.actionEventId === event.id ? null : current);
     if (instruction) setInput(current => recoverFailedChatDraft(current, instruction));
   };
 
-  const steerCurrentTurn = async (queuedTurn?: QueuedChatTurn): Promise<void> => {
+  const steerBestWork = async (turnId: string, episodeId: string, text: string, branchIndex?: number): Promise<void> => {
+    const api = window.omni?.chat;
+    if (!api?.steerBestWork || activeTurnIdRef.current !== turnId ||
+        activeBestWorkRef.current?.turnId !== turnId || activeBestWorkRef.current.episodeId !== episodeId) {
+      throw new Error("This Best Work search is no longer accepting directions.");
+    }
+    if (allocationLock) throw new Error(allocationLock.message);
+    const direction = text.trim();
+    const capacity = chatInputCapacity(direction, brain.config.contextWindowTokens);
+    if (!capacity.fits) throw new Error(capacity.reason!);
+    const accepted = await api.steerBestWork(checkedBestWorkSteeringRequest({ brainId: brain.id, turnId, episodeId, text: direction,
+      ...(branchIndex === undefined ? {} : { branchIndex }) }));
+    if (!accepted) throw new Error("Direction not applied. Try again if the search is still working.");
+  };
+
+  const steerCurrentTurn = async (queuedTurn?: QueuedChatTurn, queuedForDelivery = false): Promise<void> => {
+    if (consumeNapCommand(queuedTurn?.text ?? input, queuedTurn)) return;
+    if (consumeTeachingCommand(queuedTurn?.text ?? input, queuedTurn)) return;
+    if (consumePersonalizationCommand(queuedTurn?.text ?? input, queuedTurn)) return;
+    if (allocationLock) { onToast(allocationLock.message); return; }
     if (cancellingTurn) return;
     if (!runtimeLoaded) { onToast("Load this instance before steering; the saved task is retained."); return; }
     if (taskAttachmentDraft.busy && !queuedTurn) { onToast("Wait for attachment preparation, or stop it before steering."); return; }
@@ -4374,9 +4949,32 @@ function ChatWorkspace({
       await send(undefined, queuedTurn);
       return;
     }
+    const bestWork = activeBestWorkRef.current;
+    if (bestWork?.turnId === replacesTurnId) {
+      if (queuedTurn ? queuedTurn.attachments?.length : taskAttachmentDraft.entries.length) {
+        onToast("Best Work steering is text only. Your attachments are retained for the next message.");
+        return;
+      }
+      const cleanupEpoch = cleanupFence.snapshot();
+      try {
+        await steerBestWork(replacesTurnId, bestWork.episodeId, text);
+        if (!cleanupFence.current(cleanupEpoch) || currentBrainIdRef.current !== brain.id) return;
+        if (queuedTurn && queuedForDelivery) {
+          setQueuedTurns(current => current.filter(item => item.id !== queuedTurn.id));
+          setOptimisticHumans(current => preserveSteeredChatMessage(current, queuedTurn.id));
+          void persistDeliveryReceipt(queuedTurn.id, "steered", { content: text, createdAt: queuedTurn.createdAt });
+        } else if (!queuedTurn) {
+          setInput(current => clearSubmittedChatDraft(current, text));
+        }
+        onToast("Direction sent to all Best Work branches.");
+      } catch (error) {
+        if (cleanupFence.current(cleanupEpoch)) onToast(conciseUiMessage(error, "Best Work steering could not be sent."));
+      }
+      return;
+    }
     await persistDeliveryReceipt(replacesTurnId, "steered");
     tokenBatcherRef.current?.flush();
-    const emittedPrefix = partialTextRef.current;
+    const emittedPrefix = partialReplyRef.current.text;
     if (emittedPrefix) {
       setUncommittedOutputs((current) => retainUncommittedChatOutput(current, replacesTurnId,
         emittedPrefix, new Date().toISOString()).map((output) => output.turnId === replacesTurnId
@@ -4390,9 +4988,13 @@ function ChatWorkspace({
     }, queuedTurn);
   };
 
-  const queueCurrentTurn = (): void => {
+  const queueCurrentTurn = (draftText = input): void => {
+    if (consumeNapCommand(draftText)) return;
+    if (consumeTeachingCommand(draftText)) return;
+    if (consumePersonalizationCommand(draftText)) return;
+    if (allocationLock) { onToast(allocationLock.message); return; }
     if (taskAttachmentDraft.busy) { onToast("Wait for attachment preparation, or stop it before queuing."); return; }
-    const text = input.trim();
+    const text = draftText.trim();
     if (!text) return;
     const capacity = chatInputCapacity(text, brain.config.contextWindowTokens);
     if (!capacity.fits) { onToast(capacity.reason!); return; }
@@ -4414,15 +5016,56 @@ function ChatWorkspace({
     ]);
   };
 
-  const submitOrdinaryTurn = (): void => {
+  const submitOrdinaryTurn = (text = input): void => {
+    if (cleanupConsentBusyRef.current) return;
+    const side = sideChatCommand(text);
+    if (side) {
+      const api = window.omni?.sideChat;
+      if (!api) { onToast("Side chat is only available in the desktop runtime."); return; }
+      if (taskAttachmentDraft.entries.length || taskAttachmentDraft.busy) {
+        onToast("Remove draft attachments before opening a text-only side chat."); return;
+      }
+      void api.open(brain.id, side.question).then(async snapshot => {
+        if (currentBrainIdRef.current === brain.id) setInput(current => clearSubmittedChatDraft(current, text));
+        if (side.question) await api.send(snapshot.id, side.question);
+      }).catch(error => { if (currentBrainIdRef.current === brain.id) onToast(conciseUiMessage(error, "Side chat could not send.")); });
+      return;
+    }
+    if (nativeUnlearningConsentAnswer(text) && !taskAttachmentDraft.entries.length && !taskAttachmentDraft.busy && window.omni?.questions) {
+      const owner = ++cleanupConsentOwnerRef.current, epoch = cleanupFence.snapshot();
+      cleanupConsentBusyRef.current = true; setCleanupConsentBusy(true);
+      void respondToNativeUnlearningConsent({ brainId: brain.id, text, freshDirectSend: true,
+        hasAttachments: false, attachmentBusy: false, api: window.omni.questions,
+        current: () => currentBrainIdRef.current === brain.id && cleanupConsentOwnerRef.current === owner && cleanupFence.current(epoch) }).then(consumed => {
+        if (currentBrainIdRef.current !== brain.id || cleanupConsentOwnerRef.current !== owner) return;
+        if (consumed) { setInput(current => clearSubmittedChatDraft(current, text)); return; }
+        if (!cleanupFence.current(epoch)) return;
+        if (sending || activeTurnIdRef.current || liveVoiceGenerationActive) queueCurrentTurn(text);
+        else void send(undefined, undefined, text);
+      }).catch(error => { if (currentBrainIdRef.current === brain.id) onToast(conciseUiMessage(error, "The cleanup answer could not be confirmed. Your draft is retained.")); })
+        .finally(() => {
+          if (cleanupConsentOwnerRef.current === owner) { cleanupConsentBusyRef.current = false; setCleanupConsentBusy(false); }
+        });
+      return;
+    }
     const active = sending || Boolean(activeTurnIdRef.current) ||
       liveVoiceGenerationActive;
     if (active) {
-      queueCurrentTurn();
+      queueCurrentTurn(text);
       return;
     }
-    void send();
+    void send(undefined, undefined, text);
   };
+
+  const dictation = useComposerDictation({
+    owner: brain.id,
+    focused,
+    enabled: !hidden && runtimeLoaded && Boolean(window.omni) && !allocationLocked &&
+      !cleanupConsentBusy && !cancellingTurn && !composerTransition && !waitingInheritedFileReview && !taskAttachmentDraft.busy &&
+      !preparingVoiceCall && !liveVoiceState?.enabled,
+    shortcut: dictationPreferences.shortcut,
+    input, onInput: setInput, onSend: submitOrdinaryTurn, onError: onToast
+  });
 
   const discardQueuedTurns = (): void => {
     void taskAttachmentDraft.restore(queuedTurns.flatMap(turn => turn.attachments?.map(value => value.id) ?? [])).catch(() => undefined);
@@ -4466,6 +5109,7 @@ function ChatWorkspace({
     });
   };
   const sendQueuedNow = (id: string): void => {
+    if (allocationLock) { onToast(allocationLock.message); return; }
     const turn = queuedTurns.find(item => item.id === id);
     if (!turn || cancellingTurn) return;
     if (waitingInheritedFileReview) { onToast("The queued message is retained while the saved task's files await review."); return; }
@@ -4474,12 +5118,17 @@ function ChatWorkspace({
     if (!capacity.fits) { onToast(capacity.reason!); return; }
     const active = activeTurnIdRef.current;
     if (sending && !active) return;
+    if (active && activeBestWorkRef.current?.turnId === active) {
+      void steerCurrentTurn(turn, true);
+      return;
+    }
     setQueuedTurns(current => current.filter(item => item.id !== id));
     void (active ? steerCurrentTurn(turn) : send(undefined, turn));
   };
 
+  const awaitingReplyCommit = postReplyWork.some(work => !work.turnCommitted);
   useEffect(() => {
-    if (waitingInheritedFileReview || sending || activeTurnIdRef.current || liveVoiceGenerationActive || !queuedTurns.length) return;
+    if (!runtimeLoaded || resumeCheckpointId || inheritedExecutionId || allocationLocked || waitingInheritedFileReview || sending || activeTurnIdRef.current || liveVoiceGenerationActive || awaitingReplyCommit || !queuedTurns.length) return;
     const next = queuedTurns[0]!;
     setQueuedTurns((current) =>
       current[0]?.id === next.id
@@ -4487,7 +5136,35 @@ function ChatWorkspace({
         : current.filter((turn) => turn.id !== next.id)
     );
     void send(undefined, next);
-  }, [sending, activeTurnId, liveVoiceGenerationActive, queuedTurns, waitingInheritedFileReview]);
+  }, [runtimeLoaded, resumeCheckpointId, inheritedExecutionId, sending, activeTurnId, liveVoiceGenerationActive, awaitingReplyCommit, queuedTurns, waitingInheritedFileReview, allocationLocked]);
+
+  const changeComposerPlayback = async (mode: "pausing" | "resuming") => {
+    const api = window.omni?.brain;
+    const activeTurn = activeTurnIdRef.current;
+    if (!api || composerTransitionRef.current || (mode === "pausing" && (!activeTurn || !api.pauseTurn)) ||
+        (mode === "resuming" && (!pausedReply || !resumeCompatible))) return;
+    dictation.cancel();
+    composerTransitionRef.current = true;
+    setComposerTransition(mode);
+    try {
+      if (mode === "pausing") {
+        setChatDeliveryStatus("Pausing at the next safe checkpoint…");
+        if (!await api.pauseTurn!({ brainId: brain.id, turnId: activeTurn! })) {
+          setChatDeliveryStatus("The current reply could not be paused; no reply was stopped.");
+        } else setChatDeliveryStatus("Reply paused. Resume to continue from the saved checkpoint.");
+      } else {
+        const result = await api.load({ brainId: brain.id, ...(resumeCheckpointId ? { expectedCheckpointId: resumeCheckpointId } : {}) });
+        if (result.phase !== "loaded") throw new Error(result.error?.message ?? "The saved reply is still paused.");
+      }
+    } catch (reason) {
+      const message = conciseUiMessage(reason, mode === "pausing" ? "The reply could not be paused." : "The saved reply could not resume.");
+      setChatDeliveryStatus(message);
+      onToast(message);
+    } finally {
+      composerTransitionRef.current = false;
+      setComposerTransition(undefined);
+    }
+  };
 
   const cancelChatTool = async () => {
     if (!window.omni) return;
@@ -4524,6 +5201,7 @@ function ChatWorkspace({
       if (!liveVoiceActive) {
         if (count < 1) {
           setCancellingTurn(false);
+          retireBestWorkPresentation(activeTurn);
           setOptimisticHumans((current) =>
             settleOptimisticChatTurn(current, activeTurn, "cancelled")
           );
@@ -4533,8 +5211,8 @@ function ChatWorkspace({
           setActiveTurnId(null);
           setActiveTurnStartedAtMs(null);
           setChatOutputClockMs(null);
-          partialTextRef.current = "";
-          setPartialText("");
+          partialReplyRef.current = EMPTY_STREAMED_REPLY;
+          setPartialText(EMPTY_STREAMED_REPLY);
           setSending(false);
           chatQueueRef.current = null;
           setChatQueue(null);
@@ -4556,14 +5234,15 @@ function ChatWorkspace({
       setOptimisticHumans((current) =>
         settleOptimisticChatTurn(current, activeTurn, "cancelled")
       );
+      retireBestWorkPresentation(activeTurn);
       tokenBatcherRef.current?.reset();
       streamSequenceRef.current.delete(activeTurn);
       activeTurnIdRef.current = null;
       setActiveTurnId(null);
       setActiveTurnStartedAtMs(null);
       setChatOutputClockMs(null);
-      partialTextRef.current = "";
-      setPartialText("");
+      partialReplyRef.current = EMPTY_STREAMED_REPLY;
+      setPartialText(EMPTY_STREAMED_REPLY);
       setSending(false);
       setCancellingTurn(false);
       chatQueueRef.current = null;
@@ -4598,7 +5277,22 @@ function ChatWorkspace({
     }
   };
 
+  const discardActionTemporaryData = async (event: ActionEvent): Promise<boolean> => {
+    const turnId = event.chatTurnId ?? actionTurnIdsRef.current.get(event.id);
+    if (!window.omni || !turnId || !event.neuralActionId) return false;
+    try {
+      const result = await window.omni.chat.discardRetainedImagination(brain.id, turnId, event.neuralActionId);
+      if (!result.discarded) return false;
+      onToast(`Discarded ${result.retiredFiles.toLocaleString()} temporary files. Saved state and artifacts were kept.`);
+      return true;
+    } catch (error) {
+      onToast(conciseUiMessage(error, "Temporary media data was not confirmed discarded."));
+      return false;
+    }
+  };
+
   const toggleLiveVoice = async (): Promise<void> => {
+    dictation.cancel();
     const controller = liveVoiceControllerRef.current;
     if (!controller) {
       onToast("Live voice requires the packaged desktop runtime.");
@@ -4675,6 +5369,7 @@ function ChatWorkspace({
   const attachExperience = async (
     selection: ExperienceUploadKind | "folder" = "files"
   ) => {
+    if (allocationLock) { onToast(allocationLock.message); return; }
     if (!window.omni) {
       onNavigate("data");
       return;
@@ -4864,6 +5559,14 @@ function ChatWorkspace({
   };
 
   const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (!dictation.active && event.key === "Enter" && !event.shiftKey && sideChatCommand(input)) {
+      event.preventDefault(); submitOrdinaryTurn(); return;
+    }
+    if ((pausedReply || composerTransitionRef.current) && event.key === "Enter" && !event.shiftKey) { event.preventDefault(); return; }
+    if (dictation.active && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault(); dictation.stop(); return;
+    }
     const currentTurnActive = sending || Boolean(activeTurnIdRef.current) ||
       liveVoiceGenerationActive;
     const intent = composerSubmitIntent({
@@ -4873,7 +5576,8 @@ function ChatWorkspace({
       metaKey: event.metaKey,
       turnActive: currentTurnActive,
       queueAvailable: currentTurnActive,
-      steerAvailable: currentTurnActive && !cancellingTurn
+      steerAvailable: currentTurnActive && runtimeLoaded && !allocationLocked && !cancellingTurn && !isComposerCleanupAnswer,
+      busyAction: busyComposerAction
     });
     if (intent === "none" || intent === "newline") return;
     event.preventDefault();
@@ -4931,20 +5635,42 @@ function ChatWorkspace({
           runtime: brain.config.runtime
         }];
   }, [brain.createdAt, brain.messages, brain.config.runtime, optimisticHumans, persistedMessages, sessionCommittedMessages, uncommittedOutputs, queuedTurns, directions.records]);
+  useEffect(() => {
+    const ids = new Set([...brain.messages, ...persistedMessages, ...sessionCommittedMessages].map(message => message.id));
+    setIdleSpeechViews(current => retireCommittedIdleSpeech(current, ids));
+  }, [brain.messages, persistedMessages, sessionCommittedMessages]);
+  useEffect(() => { setIdleSpeechViews({}); }, [brain.id]);
   const displayedActions = useMemo(() => {
+    const fullCleanedTurns = new Set(displayedMessages.filter(message => chatCleanupPresentation(message)?.fullBlock)
+      .flatMap(message => message.turnId ?? []));
+    const fullCleanedMessages = new Set(displayedMessages.filter(message => chatCleanupPresentation(message)?.fullBlock).map(message => message.id));
     const merged = new Map(persistedActions.map((event) => [event.id, event]));
     actionEvents.forEach((event) => merged.set(event.id, event));
-    return [...merged.values()];
-  }, [actionEvents, persistedActions]);
+    return [...merged.values()].filter(event => !fullCleanedTurns.has(event.chatTurnId ?? "") &&
+      !fullCleanedMessages.has(event.replyAnchor?.messageId ?? ""));
+  }, [actionEvents, persistedActions, displayedMessages]);
+  const voiceTranscripts = useMemo(() => {
+    const transcripts = new Map<string, VoiceTranscriptReceipt>();
+    for (const event of displayedActions) {
+      const saved = voiceTranscriptFromAction(event);
+      if (saved && !transcripts.has(saved.inputSha256)) transcripts.set(saved.inputSha256, saved);
+    }
+    return transcripts;
+  }, [displayedActions]);
   const ponderPresentation = useMemo(() => reconcilePonderPresentation(ponderLedger.snapshot(), displayedMessages, displayedActions),
     [ponderLedger, ponderRevision, displayedMessages, displayedActions]);
   const displayedActionIds = useMemo(() => new Set(displayedActions.map(event => event.neuralActionId).filter(Boolean)), [displayedActions]);
   const ponderActionGroups = useMemo(() => groupPonderActions(displayedActions), [displayedActions]);
+  const liveReplyProofExtent = useMemo(() => liveReplyVerificationExtent(brain.id, activeTurnId, displayedActions),
+    [brain.id, activeTurnId, displayedActions]);
+  // Text after every relevant prefix is not an input to anchor verification.
+  // Keep the effect's input steady while those later bytes stream in.
+  const liveReplyProofText = liveReplyProofExtent ? partialText.slice(0, liveReplyProofExtent) : "";
   const publicReplySources = useMemo<PublicReplySource[]>(() => [
     ...displayedMessages.flatMap(message => message.role === "brain" && message.turnId
       ? [{ key: `message-${message.id}`, turnId: message.turnId, messageId: message.id, content: message.content, live: false }] : []),
-    ...(activeTurnId ? [{ key: `live-${activeTurnId}`, turnId: activeTurnId, content: partialText, live: true }] : [])
-  ], [displayedMessages, activeTurnId, partialText]);
+    ...(activeTurnId ? [{ key: `live-${activeTurnId}`, turnId: activeTurnId, content: liveReplyProofText, live: true }] : [])
+  ], [displayedMessages, activeTurnId, liveReplyProofText]);
   const [replyLocationProof, setReplyLocationProof] = useState<{
     brainId: string; sources: PublicReplySource[]; events: ActionEvent[]; locations: Map<string, VerifiedReplyLocation>;
   }>();
@@ -4976,9 +5702,7 @@ function ChatWorkspace({
       const source = sources.get(location.sourceKey), prior = priorSources.get(location.sourceKey);
       // New output may append while hashing is in flight. Reuse a verified
       // position only while its exact public prefix and ownership are intact.
-      if (source && prior && source.turnId === prior.turnId && source.messageId === prior.messageId && source.live === prior.live &&
-          source.content.length >= location.utf16Offset &&
-          source.content.slice(0, location.utf16Offset) === prior.content.slice(0, location.utf16Offset)) result.set(event.id, location);
+      if (source && prior && stillMatchesVerifiedReplyPrefix(source, prior, location.utf16Offset)) result.set(event.id, location);
     }
     return result;
   }, [brain.id, replyLocationProof, displayedActions, publicReplySources]);
@@ -4992,6 +5716,36 @@ function ChatWorkspace({
     }
     return result;
   }, [ponderActionGroups, replyActionLocations]);
+  const selfWaitMessageTurns = useMemo(() => new Set(displayedActions.flatMap(event => {
+    const turnId = completedSelfWaitTurn(event); return turnId ? [turnId] : [];
+  })), [displayedActions]);
+  const bestWorkByTurn = useMemo(() => {
+    const result = new Map<string, ChatBestWorkEpisode[]>();
+    for (const row of bestWorkEpisodes) {
+      const episodes = result.get(row.turnId) ?? [];
+      episodes.push(row);
+      result.set(row.turnId, episodes);
+    }
+    return result;
+  }, [bestWorkEpisodes]);
+  const actionOnlyBestWork = useMemo(() => {
+    const printableTurns = new Set(displayedMessages.flatMap(message =>
+      message.role === "brain" && message.turnId && message.content.trim() ? [message.turnId] : []));
+    const turns = new Map<string, string>();
+    for (const message of displayedMessages) {
+      const turnId = message.turnId;
+      if (message.role === "human" && turnId && turnId !== activeTurnId && !printableTurns.has(turnId) &&
+          bestWorkByTurn.has(turnId) && !chatCleanupPresentation(message) && !turns.has(turnId)) turns.set(turnId, message.id);
+    }
+    const actionsByTurn = new Map<string, ActionEvent[]>(), ids = new Set<string>();
+    for (const action of ponderActionGroups.roots) {
+      const turnId = action.chatTurnId;
+      if (!turnId || !turns.has(turnId) || !actionReplySequencesRef.current.get(turnId)?.has(action.id)) continue;
+      const actions = actionsByTurn.get(turnId) ?? [];
+      actions.push(action); actionsByTurn.set(turnId, actions); ids.add(action.id);
+    }
+    return { turns, actionsByTurn, ids };
+  }, [displayedMessages, activeTurnId, bestWorkByTurn, ponderActionGroups, actionReplySequenceRevision]);
   const timelineEntries = useMemo(() => [
       ...displayedMessages.map((message, order) => ({
         kind: "message" as const,
@@ -5000,7 +5754,7 @@ function ChatWorkspace({
         order,
         message
       })),
-      ...ponderActionGroups.roots.filter(event => !replyActionLocations.has(event.id)).map((event, order) => ({
+      ...ponderActionGroups.roots.filter(event => !replyActionLocations.has(event.id) && !actionOnlyBestWork.ids.has(event.id)).map((event, order) => ({
         kind: "action" as const,
         id: `action-${event.id}`,
         createdAt: event.createdAt,
@@ -5044,6 +5798,7 @@ function ChatWorkspace({
       displayedMessages,
       ponderActionGroups,
       replyActionLocations,
+      actionOnlyBestWork,
       learningJobs
     ]);
   useLayoutEffect(() => {
@@ -5158,12 +5913,14 @@ function ChatWorkspace({
       ? olderChatTimelineWindow(current)
       : newerChatTimelineWindow(current));
   };
-  const recentTrace = brain.traces.at(-1);
+  const recentTrace = cleanupSnapshotPending ? undefined : brain.traces.at(-1);
   const measuredActivity = meanObservedTraceActivation(
     recentTrace?.activatedConcepts
   );
   const voicePondering = liveVoiceGenerationActive && liveVoiceState?.phase === "pondering";
-  const textTurnVisiblyActive = Boolean(activeTurnId);
+  const quietlyWaiting = Boolean(selfWait.wait && selfWait.wait.state !== "continuing"
+    && (!activeTurnId || !selfWait.wait.originTurnId || selfWait.wait.originTurnId === activeTurnId));
+  const textTurnVisiblyActive = Boolean(activeTurnId) && !pausedReply;
   const pondering = voicePondering || (
     textTurnVisiblyActive &&
     actionEvents.some(
@@ -5177,6 +5934,8 @@ function ChatWorkspace({
     (textTurnVisiblyActive && actionEvents.some((event) => event.state === "running"));
   const cortexState = cancellingTurn
     ? "Stopping response"
+    : quietlyWaiting
+      ? "Waiting for a saved wakeup"
     : chatQueue
       ? `Queued behind ${chatQueue.queuedBehind.label}`
       : pondering
@@ -5192,7 +5951,7 @@ function ChatWorkspace({
               ? "Idle · learning needs attention"
               : "Idle / ready";
   const showTurnActivity =
-    textTurnVisiblyActive || voicePondering;
+    (textTurnVisiblyActive || voicePondering) && (!quietlyWaiting || Boolean(partialText));
   const voiceStatus = liveVoiceState ? liveVoiceStatusCopy(liveVoiceState) : null;
   const showVoiceStatus = Boolean(
     liveVoiceState &&
@@ -5201,7 +5960,9 @@ function ChatWorkspace({
       liveVoiceState.phase === "unavailable" ||
       liveVoiceState.phase === "starting")
   );
-  const turnActive = sending || textTurnVisiblyActive || liveVoiceGenerationActive;
+  const turnActive = !pausedReply && (sending || textTurnVisiblyActive || liveVoiceGenerationActive);
+  const isComposerCleanupAnswer = Boolean(nativeUnlearningConsentAnswer(input) && window.omni?.questions &&
+    !taskAttachmentDraft.entries.length && !taskAttachmentDraft.busy);
   const composerResponsePhase = !turnActive
     ? "idle"
     : partialText ? "generating" : "loading";
@@ -5211,6 +5972,9 @@ function ChatWorkspace({
   const runningLearningJobCount = learningJobs.filter(
     (job) => job.state === "running" || job.state === "cancelling"
   ).length;
+  const activeRamRecovery = runtimeLoaded && turnActive && !cancellingTurn && !chatQueue &&
+    bestWorkRamRecovery?.brainId === brain.id && bestWorkRamRecovery.turnId === activeTurnId
+    ? bestWorkRamRecovery : undefined;
   useLayoutEffect(() => {
     onActivityChange({
       turnActive,
@@ -5220,6 +5984,7 @@ function ChatWorkspace({
           : "responding"
         : "idle",
       ...(chatQueue ? { queue: chatQueue } : {}),
+      ...(activeRamRecovery ? { bestWorkRamRecovery: activeRamRecovery } : {}),
       queuedMessages: queuedTurns.length,
       queuedJobs: queuedLearningJobCount,
       runningJobs: runningLearningJobCount,
@@ -5227,6 +5992,7 @@ function ChatWorkspace({
     });
   }, [
     onActivityChange,
+    activeRamRecovery,
     chatQueue,
     queuedLearningJobCount,
     queuedTurns.length,
@@ -5241,7 +6007,7 @@ function ChatWorkspace({
     revision: Math.max(1, touchBarRevisionRef.current),
     brainId: brain.id,
     instanceName: brain.name,
-    visible: !hidden,
+    visible: isTouchBarFocused,
     runtimeLoaded,
     draftHasContent: touchBarDraftHasContent,
     draftFits: draftCapacity.fits,
@@ -5265,6 +6031,7 @@ function ChatWorkspace({
     const touchBar = window.omni?.window.touchBar;
     if (!touchBar) return;
     return touchBar.onAction((event) => {
+      if (!isTouchBarFocusedRef.current || !focusedTouchBarPublisher.owns(touchBarOwner.current)) return;
       const accepted = touchBarAcceptedStateRef.current;
       const current = touchBarActionContextRef.current;
       const matched = matchTouchBarAction(event, accepted);
@@ -5290,16 +6057,34 @@ function ChatWorkspace({
     });
   }, [brain.id]);
 
+  useLayoutEffect(() => {
+    if (!isTouchBarFocused) return;
+    const owner = touchBarOwner.current;
+    focusedTouchBarPublisher.claim(owner);
+    return () => {
+      ++touchBarScopeRef.current;
+      touchBarAcceptedStateRef.current = null;
+      if (!focusedTouchBarPublisher.release(owner)) return;
+      void window.omni?.window.touchBar?.update(null).catch(() => undefined);
+    };
+  }, [isTouchBarFocused, brain.id]);
+
   useEffect(() => {
     const touchBar = window.omni?.window.touchBar;
     const scope = ++touchBarScopeRef.current;
+    if (!isTouchBarFocused || !focusedTouchBarPublisher.owns(touchBarOwner.current)) {
+      touchBarAcceptedStateRef.current = null;
+      return;
+    }
     if (!touchBar) {
       touchBarAcceptedStateRef.current = null;
       return;
     }
     const current = touchBarActionContextRef.current;
     if (!current || current.input.brainId !== brain.id) return;
-    const revision = ++touchBarRevisionRef.current;
+    const revision = focusedTouchBarPublisher.nextRevision(touchBarOwner.current);
+    if (revision === undefined) return;
+    touchBarRevisionRef.current = revision;
     const proposed = conversationTouchBarState({ ...current.input, revision });
     if (!proposed) {
       touchBarAcceptedStateRef.current = null;
@@ -5310,6 +6095,8 @@ function ChatWorkspace({
       const latest = touchBarActionContextRef.current;
       if (
         scope !== touchBarScopeRef.current ||
+        !isTouchBarFocusedRef.current ||
+        !focusedTouchBarPublisher.owns(touchBarOwner.current) ||
         revision !== touchBarRevisionRef.current ||
         latest?.input.brainId !== proposed.brainId
       ) return;
@@ -5324,6 +6111,7 @@ function ChatWorkspace({
     cancellingTurn,
     draftCapacity.fits,
     hidden,
+    isTouchBarFocused,
     liveVoiceState?.enabled,
     preparingVoiceCall,
     runtimeLoaded,
@@ -5338,7 +6126,9 @@ function ChatWorkspace({
     return () => {
       ++touchBarScopeRef.current;
       touchBarAcceptedStateRef.current = null;
-      void touchBar?.update(null).catch(() => undefined);
+      if (focusedTouchBarPublisher.release(touchBarOwner.current)) {
+        void touchBar?.update(null).catch(() => undefined);
+      }
     };
   }, [brain.id]);
 
@@ -5357,6 +6147,7 @@ function ChatWorkspace({
     ? workspaceTelemetryPresentation({
         workspace: workspaceSnapshot,
         delta: workspaceDelta,
+        activeTurnId: runtimeLoaded && !cancellingTurn ? activeTurnId : null,
         currentExperience: turnActive
             ? "responding"
             : postReplyWork.length
@@ -5393,10 +6184,19 @@ function ChatWorkspace({
     const childStatus = waiting ? `${waiting} awaiting approval` : running ? `${running} active action${running === 1 ? "" : "s"}` : undefined;
     return <Fragment key={event.id}>
       <ChatActionCard event={event} inlineMedia={inlineMedia} childStatus={childStatus}
+        onArtifactChatDraft={(text, append) => {
+          if (hidden || currentBrainIdRef.current !== event.brainId || event.brainId !== brain.id || !append && input.trim()) return false;
+          dictation.cancel();
+          setInput(current => !current.trim() ? text : append ? `${current}\n\n${text}` : current);
+          return true;
+        }}
         ponderReports={ponderPresentation.byAction.get(event.id)} readablePonder={readablePonder}
         onReadablePonder={setReadablePonder} flushPonder={Boolean(hidden)}
         onDecline={pendingChatToolFromAction(event) ? instruction => declinePendingTool(event, instruction) : undefined}
         onCancel={chatActionCancellationTarget(event, actionTurnIdsRef.current.get(event.id)) ? () => cancelActionJob(event) : undefined}
+        onDiscardTemporaryData={brain.config.nativeArchitecture?.hardwareTier === "ultra-workstation" &&
+          event.inlineGenerationOwned && event.neuralActionId && ["failed", "stopped"].includes(event.state) &&
+          (event.chatTurnId ?? actionTurnIdsRef.current.get(event.id)) ? () => discardActionTemporaryData(event) : undefined}
         onApprove={pendingChatToolFromAction(event) ? () => approvePendingTool(pendingChatToolFromAction(event)) : undefined}>
         {children.length ? <div className="chat-ponder-actions" aria-label="Actions selected during this Ponder">
           {children.map(child => renderChatAction(child, false))}
@@ -5404,22 +6204,42 @@ function ChatWorkspace({
       </ChatActionCard>
       {/* Generated output stays visible even while the Ponder audit is closed. */}
       {children.map(child => <ChatImaginationMedia key={`media-${child.id}`} event={child} />)}
+      {children.map(child => <ChatOutputAttachment key={`file-${child.id}`} event={child} />)}
     </Fragment>;
   };
-  const renderPublicReply = (sourceKey: string, content: string): ReactNode | undefined => {
-    const events = replyActionsBySource.get(sourceKey);
-    if (!events?.length) return undefined;
+  const renderReplyPieces = (content: string, events: readonly ActionEvent[], offsets: ReadonlyMap<string, number>,
+    turnId?: string, live = false): ReactNode | undefined => {
+    const episodes = turnId ? bestWorkByTurn.get(turnId) ?? [] : [];
+    if (!events.length && !episodes.length) return undefined;
+    const sequences = turnId && episodes.length ? actionReplySequencesRef.current.get(turnId) : undefined;
+    const { pieces } = splitPublicReplyAtActions(content, events, offsets, sequences);
+    return insertBestWorkReplyPieces(content, pieces, episodes, sequences).map(piece => {
+      if (piece.kind === "text") return <span className="message__text-segment" key={`text-${piece.start}`}>{piece.text}</span>;
+      if (piece.kind === "action") return <div className="message__reply-action" key={`action-${piece.event.id}`}>{renderChatAction(piece.event)}</div>;
+      const { episode } = piece;
+      return <BestWorkProgressView key={`best-work-${episode.progress.episodeId}`} progress={episode.progress}
+        onSteer={live && runtimeLoaded && !allocationLocked && !cancellingTurn && window.omni?.chat.steerBestWork
+          ? (index, text) => steerBestWork(episode.turnId, episode.progress.episodeId, text, index) : undefined} />;
+    });
+  };
+  const renderPublicReply = (sourceKey: string, content: string, turnId?: string, live = false): ReactNode | undefined => {
+    const events = (replyActionsBySource.get(sourceKey) ?? []).filter(event => !actionOnlyBestWork.ids.has(event.id));
     const offsets = new Map(events.flatMap(event => {
       const location = replyActionLocations.get(event.id);
       return location ? [[event.id, location.utf16Offset] as const] : [];
     }));
-    const { pieces } = splitPublicReplyAtActions(content, events, offsets);
-    return pieces.map(piece => piece.kind === "text"
-      ? <span className="message__text-segment" key={`text-${piece.start}`}>{piece.text}</span>
-      : <div className="message__reply-action" key={`action-${piece.event.id}`}>{renderChatAction(piece.event)}</div>);
+    return renderReplyPieces(content, events, offsets, turnId, live);
+  };
+  const renderActionOnlyBestWork = (turnId: string): ReactNode | undefined => {
+    const events = actionOnlyBestWork.actionsByTurn.get(turnId) ?? [];
+    // No printable message can provide an inline anchor. There is no text
+    // to split, so interleave these already turn-bound cards by stream order.
+    return renderReplyPieces("", events, new Map(events.map(event => [event.id, 0])), turnId);
   };
   const liveReplyKey = activeTurnId ? `live-${activeTurnId}` : "";
-  const liveReplyHasActions = Boolean(replyActionsBySource.get(liveReplyKey)?.length);
+  const liveBestWork = activeTurnId ? bestWorkByTurn.get(activeTurnId) ?? [] : [];
+  const liveBestWorkActive = liveBestWork.some(row => row.progress.active);
+  const liveReplyHasActivity = Boolean(replyActionsBySource.get(liveReplyKey)?.length || liveBestWork.length);
 
   const changeChatPreference = async (kind: "best-work" | "active", enabled: boolean): Promise<void> => {
     const owner = chatPreferenceOwner.current;
@@ -5454,6 +6274,8 @@ function ChatWorkspace({
   };
 
   return (
+    <ToolActivityDescriptions brainId={brain.id} api={window.omni} permissions={brain.toolPermissions}>
+    <SideChatLayout parentId={brain.id} api={window.omni?.sideChat} hidden={hidden}>
     <div className="chat-layout" hidden={hidden}>
       <section
         className={cx(
@@ -5505,21 +6327,42 @@ function ChatWorkspace({
               <span>Active mode</span>
             </label>
           </div>
-          <button type="button" aria-expanded={callOpen} aria-controls="chat-call-panel"
+          <button type="button" aria-expanded={agentsOpen} aria-controls={domId("chat-agent-settings")}
+            onClick={() => setAgentsOpen(open => !open)} title="Helper agents, Omni forks and allocation">
+            <Icon name="agents" size={15} /> Agents
+          </button>
+          <button type="button" aria-expanded={callOpen} aria-controls={domId("chat-call-panel")}
             onClick={() => setCallOpen(current => !current)} title="Voice, camera and screen sharing">
             <Icon name="microphone" size={15} /> Call
             {liveVoiceState?.enabled ? <i aria-label="Call active" /> : null}
           </button>
-          <button type="button" aria-expanded={captureOpen} aria-controls="chat-capture-panel"
+          <button type="button" aria-expanded={captureOpen} aria-controls={domId("chat-capture-panel")}
             onClick={() => setCaptureOpen(current => !current)} title="Record recent and ongoing spontaneous imagination">
             <Icon name="video" size={15} /> Record
           </button>
         </div>
         {chatPreferenceStatus ? <p className="chat-preference-status" role="status" aria-live="polite">{chatPreferenceStatus}</p> : null}
-        <div id="chat-capture-panel" className="chat-capture-panel" hidden={!captureOpen}>
+        {window.omni?.agentForks ? <AgentResourceNotice brainId={brain.id} onOpenAllocation={() => onNavigate("settings")} onOpenMainBrain={onOpenMainBrain} /> : null}
+        <div id={domId("chat-agent-settings")} className="chat-agent-drawer" hidden={!agentsOpen}>
+          {agentsOpen ? <div className="panel-tabs" role="group" aria-label="Agent controls">
+            <button type="button" className={agentsView === "helpers" ? "is-active" : ""} aria-pressed={agentsView === "helpers"} onClick={() => setAgentsView("helpers")}>Helper models</button>
+            <button type="button" className={agentsView === "forks" ? "is-active" : ""} aria-pressed={agentsView === "forks"} onClick={() => setAgentsView("forks")}>Self-forks</button>
+            <button type="button" className={agentsView === "settings" ? "is-active" : ""} aria-pressed={agentsView === "settings"} onClick={() => setAgentsView("settings")}>Settings</button>
+          </div> : null}
+          {agentsOpen && agentsView === "helpers" ? <ExternalAgentsPanel key={`helpers-${brain.id}`} brainId={brain.id} api={window.omni?.externalAgents}
+            onConfigureModels={onOpenHelpers} /> : null}
+          {agentsOpen && agentsView === "forks" ? <NativeAgentsPanel key={`forks-${brain.id}`} brainId={brain.id} api={window.omni?.agentForks?.native}
+            onOpenBrain={onOpenMainBrain} /> : null}
+          {agentsOpen && agentsView === "settings" ? <AgentForkSettings key={brain.id} brain={brain} onOpenAllocation={() => onNavigate("settings")} onOpenMainBrain={onOpenMainBrain}
+            onSave={async request => {
+              if (!window.omni?.agentForks) throw new Error("Agent controls are unavailable.");
+              onBrainChange(await window.omni.agentForks.configure(brain.id, request));
+            }} /> : null}
+        </div>
+        <div id={domId("chat-capture-panel")} className="chat-capture-panel" hidden={!captureOpen}>
           {captureOpen && !hidden ? <ImaginationCaptureControls brainId={brain.id} api={window.omni?.modality.capture} /> : null}
         </div>
-        <CallLayout open={callOpen} controls={<section id="chat-call-panel" className="chat-call-panel" hidden={!callOpen} aria-label="Call controls">
+        <CallLayout open={callOpen} controls={<section id={domId("chat-call-panel")} className="chat-call-panel" hidden={!callOpen} aria-label="Call controls">
           <button type="button" className="chat-call-start" onClick={() => void toggleLiveVoice()}
             disabled={preparingVoiceCall || !runtimeLoaded && !liveVoiceState?.enabled}
             aria-label={liveVoiceState?.enabled ? "Stop live voice" : "Start live voice"}>
@@ -5607,7 +6450,7 @@ function ChatWorkspace({
             }}
           >
           <PluginRuntimeSlot slot="chat.before" />
-          {!displayedMessages.length ? (
+          {!displayedMessages.length && !Object.keys(idleSpeechViews).length ? (
             <div className="chat-empty">
               <span><BrandMark size={42} /></span>
               <strong>{brain.name} has no conversation yet</strong>
@@ -5648,12 +6491,15 @@ function ChatWorkspace({
             {
             entry.kind === "message" ? (
               <>
-              {entry.message.ponderSelfReports?.filter(report => !displayedActionIds.has(report.actionId)).map(report => <details key={report.id}
+              {chatCleanupPresentation(entry.message)?.fullBlock ? null : entry.message.ponderSelfReports?.filter(report => !displayedActionIds.has(report.actionId)).map(report => <details key={report.id}
                 className="chat-action-card"><summary>Ponder</summary><PonderSelfReportView row={{ report, live: false }}
                   readable={readablePonder} onReadableChange={setReadablePonder} flush /></details>)}
               <MessageBubble
                 message={entry.message}
-                contentProjection={renderPublicReply(entry.id, entry.message.content)}
+                voiceTranscript={entry.message.nativeAudioInput ? voiceTranscripts.get(entry.message.nativeAudioInput.inputSha256) : undefined}
+                quietWait={selfWaitMessageTurns.has(entry.message.turnId ?? String((entry.message as ChatMessage & { turn_id?: unknown }).turn_id ?? ""))}
+                contentProjection={renderPublicReply(entry.id, entry.message.content,
+                  entry.message.role === "brain" && entry.message.content.trim() ? entry.message.turnId : undefined)}
                 brainId={brain.id}
                 brainName={brain.name}
                 onOwnVoice={() => playSavedReplyWithOwnVoice(entry.message)}
@@ -5663,6 +6509,8 @@ function ChatWorkspace({
                 uncommittedOutputState={uncommittedOutputs.find((output) =>
                   output.message.id === entry.message.id)?.state}
               />
+              {entry.message.role === "human" && entry.message.turnId && actionOnlyBestWork.turns.get(entry.message.turnId) === entry.message.id
+                ? <div className="chat-action-stream">{renderActionOnlyBestWork(entry.message.turnId)}</div> : null}
               </>
             ) : entry.kind === "action" ? (
               <div className="chat-action-stream" aria-label="Visible chat action">
@@ -5690,6 +6538,29 @@ function ChatWorkspace({
             </div>
           ))}
           {ponderError || ponderPresentation.error ? <p role="alert">{ponderError || ponderPresentation.error}</p> : null}
+          {timelineAtLatest ? Object.values(idleSpeechViews).map(output => (
+            <div key={`idle-${output.jobId}`} className="message message--brain" data-idle-job-id={output.jobId}>
+              <div className="message__avatar"><BrandMark size={28} /></div>
+              <div className="message__body">
+                <div className="message__meta">
+                  <strong>{brain.name}</strong>
+                  <span>{output.state === "restoring" ? "Restoring saved output" : output.state === "speaking" ? "Active Mode · speaking"
+                    : output.state === "paused" ? output.durable ? "Paused · saved" : "Paused · source retained"
+                    : output.state === "failed" ? "Output retained · awaiting recovery" : "Saving conversation projection"}</span>
+                  <span>{output.outputTokens.toLocaleString()} published tokens</span>
+                </div>
+                <div className={cx("message__streaming-text", output.state !== "speaking" && "message__streaming-text--reply-complete")} aria-live="polite">
+                  {output.content ? renderPublicReply(`idle-${output.jobId}`, output.content) ?? output.content
+                    : <em>{output.state === "restoring" ? "Reading the exact published prefix…"
+                      : output.state === "paused" ? output.utf8Bytes > 0 || output.reconstruction
+                        ? "Published output is retained; its display is paused."
+                        : "No text published yet; the private frontier is retained."
+                      : output.state === "failed" ? "The output source is retained for recovery." : "Forming prompt-free speech…"}</em>}
+                </div>
+                <MessageTokenCount content={output.content} />
+              </div>
+            </div>
+          )) : null}
           {showTurnActivity && timelineAtLatest ? (
             <div className="message message--brain">
               <div className="message__avatar">
@@ -5701,11 +6572,15 @@ function ChatWorkspace({
                   <span
                     className="pondering-label"
                   >
-                    <i /> {
+                    {quietlyWaiting ? null : <i />} {
                       cancellingTurn
                         ? "Stopping"
+                        : quietlyWaiting
+                          ? "Waiting"
                         : chatQueue
                           ? "Queued"
+                          : liveBestWorkActive
+                            ? "Best Work"
                           : cognitionProgress?.active
                             ? cognitionProgress.phase === "ponder" ? "Pondering" : "Best Work"
                           : pondering
@@ -5715,14 +6590,14 @@ function ChatWorkspace({
                               : "Responding"
                     }
                   </span>
-                  <ResponseOutputCounter presentation={responseOutputPresentation} cognitionWithoutOutput={cognitionProgress?.active} />
+                  {!quietlyWaiting && !liveBestWorkActive ? <ResponseOutputCounter presentation={responseOutputPresentation} cognitionWithoutOutput={cognitionProgress?.active} /> : null}
                 </div>
-                {partialText || liveReplyHasActions ? (
+                {partialText || liveReplyHasActivity ? (
                   <div
-                    className="message__streaming-text"
+                    className={cx("message__streaming-text", (quietlyWaiting || liveBestWorkActive) && "message__streaming-text--reply-complete")}
                     aria-live="polite"
                   >
-                    {renderPublicReply(liveReplyKey, partialText) ?? partialText}
+                    {renderPublicReply(liveReplyKey, partialText, activeTurnId ?? undefined, true) ?? partialText}
                   </div>
                 ) : (
                   <div className="pondering">
@@ -5742,7 +6617,9 @@ function ChatWorkspace({
                     </em>
                   </div>
                 )}
-                {cognitionProgress ? <CognitionProgressView progress={cognitionProgress} /> : null}
+                {cognitionProgress && !quietlyWaiting && !liveBestWorkActive && !isBestWorkEpisode(cognitionProgress)
+                  ? <CognitionProgressView progress={cognitionProgress} /> : null}
+                {partialText ? <MessageTokenCount count={partialTokenCount} /> : null}
               </div>
             </div>
           ) : null}
@@ -5756,6 +6633,11 @@ function ChatWorkspace({
           ) : null}
         </div>
         <div className="composer-wrap">
+          <TeachFactPanel state={teaching.state} onChange={teaching.controller.setText}
+            onSubmit={() => void teaching.controller.submit(sending || Boolean(activeTurnIdRef.current) || liveVoiceGenerationActive)}
+            onClose={teaching.controller.close} />
+          <PersonalizationOffer state={personalization.state} onLearn={personalization.controller.request}
+            onLater={personalization.controller.later} />
           {window.omni?.questions ? <UserQuestionPanel brainId={brain.id} api={window.omni.questions} presentation="conversation" /> : null}
           {waitingInheritedFileReview && inheritedFileReview ? <InheritedTaskFilesReview
             review={inheritedFileReview.review} input={inheritedFileReview.input}
@@ -5784,7 +6666,7 @@ function ChatWorkspace({
               });
             }} /> : null}
           <ChatDirectionStrip key={brain.id} items={directions.records.map(chatDirectionStripItem)} total={directions.total}
-            canSteer={runtimeLoaded && composerTurn.steerAvailable && !cancellingTurn}
+            canSteer={runtimeLoaded && !allocationLocked && composerTurn.steerAvailable && !cancellingTurn}
             busy={directions.busy} hasOlder={directions.hasOlder}
             onOlder={() => void directions.older()} onDismiss={directions.dismiss}
             onRevise={async text => {
@@ -5854,59 +6736,88 @@ function ChatWorkspace({
               )}
             </div>
           ) : null}
+          {allocationLock ? <div className="chat-tool-status" role="alert" aria-label="RCC allocation required">
+            <span><Icon name="warning" size={15} /></span>
+            <p>{allocationLock.message}</p>
+            <Button onClick={() => onNavigate("settings")}>Review allocation</Button>
+          </div> : null}
+          <ChatSelfWaitStatus wait={activeTurnId && !quietlyWaiting ? undefined : selfWait.wait} sampledAt={selfWait.sampledAt} error={selfWait.error} onRetry={selfWait.retry} />
           <div className="composer">
             <textarea
-              readOnly={!runtimeLoaded}
+              data-chat-dictation-input="true"
+              readOnly={!runtimeLoaded && !window.omni?.questions}
               value={input}
-              onChange={(event) => setInput(event.target.value)}
+              onChange={(event) => { dictation.cancel(); setInput(event.target.value); }}
               onKeyDown={onComposerKeyDown}
               placeholder={
                 turnActive
                   ? composerTurn.queueAvailable
-                    ? `Message ${brain.name} now — Enter queues it…`
+                    ? `Message ${brain.name} now — Enter ${busyComposerAction === "steer" ? "steers" : "queues"} it…`
                     : `Message ${brain.name} now — Enter sends it…`
                   : `Talk to ${brain.name}…`
               }
               rows={1}
               aria-label={`Message ${brain.name}`}
-              aria-describedby={!draftCapacity.fits && input.trim() ? "chat-input-capacity-error" : undefined}
+              aria-describedby={!draftCapacity.fits && input.trim() ? domId("chat-input-capacity-error") : undefined}
               aria-keyshortcuts="Enter Shift+Enter Control+Enter Meta+Enter"
             />
             {!draftCapacity.fits && input.trim() ? (
-              <div id="chat-input-capacity-error" className="chat-tool-status" role="status">
+              <div id={domId("chat-input-capacity-error")} className="chat-tool-status" role="status">
                 <span><Icon name="warning" size={15} /></span>
                 <p>{draftCapacity.reason}</p>
               </div>
             ) : null}
+            {dictation.active ? <div className="composer__dictation-status" role="status" aria-live="polite">
+              {dictation.waitingForRelease ? "Release shortcut to send" : dictation.state?.phase === "stopping" ? "Finishing transcript…" : dictation.state?.starting ? "Starting dictation…" : "Listening…"}
+              <button type="button" onClick={dictation.cancel}>Cancel</button>
+            </div> : null}
             <div className="composer__bottom">
               <div className="composer__source-actions">
                 <UniversalSourcePicker key={`attach-${brain.id}`} label="Attach" active={!hidden}
                   disabled={taskAttachmentDraft.busy || !window.omni}
                   onSelect={selection => void taskAttachmentDraft.stage(selection)} />
                 <UniversalSourcePicker key={`learn-${brain.id}`} label="Learn" icon="brain" active={!hidden}
-                  disabled={attaching || !runtimeLoaded || !window.omni}
+                  disabled={allocationLocked || attaching || !runtimeLoaded || !window.omni}
                   onSelect={selection => void attachExperience(selection)} />
+                <button type="button" className="universal-source-picker__trigger" disabled={!window.omni?.teaching}
+                  aria-expanded={teaching.state.open} title="Teach a short fact to current context and learned state"
+                  onClick={() => {
+                    const command = teachCommand(input);
+                    teaching.controller.openForm(command ? command.fact || undefined : input || undefined, command ? input : undefined);
+                  }}><Icon name="brain" size={16} /><span>{teaching.state.pending ? "Teaching…" : "Teach"}</span></button>
               </div>
               <span className="composer__input-count" title={composerTelemetryAriaLabel}
                 aria-label={`${draftTokenCount.toLocaleString()} input tokens. ${composerTelemetryAriaLabel}`}>
                 {draftTokenCount ? compactNumber(draftTokenCount) : ""}
               </span>
-              <ComposerSubmitControl active={turnActive} stopping={cancellingTurn}
-                canSend={Boolean(runtimeLoaded && input.trim() && window.omni && draftCapacity.fits && !taskAttachmentDraft.busy && !waitingInheritedFileReview)}
-                canSteer={runtimeLoaded && composerTurn.steerAvailable}
-                onSend={submitOrdinaryTurn} onSteer={() => void steerCurrentTurn()}
-                onStop={() => void cancelChatTool()} />
+              <DictationMicButton active={dictation.active}
+                disabled={!runtimeLoaded || !window.omni || allocationLocked || cleanupConsentBusy || cancellingTurn ||
+                  Boolean(composerTransition) || waitingInheritedFileReview || taskAttachmentDraft.busy || preparingVoiceCall || Boolean(liveVoiceState?.enabled)}
+                onStart={dictation.start} onStop={dictation.stop} onCancel={dictation.cancel} />
+              <ComposerSubmitControl active={turnActive} stopping={cancellingTurn} hasText={Boolean(input.trim())}
+                paused={pausedReply} transition={composerTransition} busyAction={busyComposerAction}
+                voiceMode={!turnActive && !dictation.active && !input.trim() && Boolean(window.omni) &&
+                  (pausedReply || !taskAttachmentDraft.entries.length && !taskAttachmentDraft.busy && runtimeLoaded &&
+                    !allocationLocked && !waitingInheritedFileReview && !preparingVoiceCall)}
+                onVoiceMode={() => setCallOpen(true)}
+                canSend={Boolean(!dictation.active && !cleanupConsentBusy && window.omni && (nativeUnlearningConsentAnswer(input) && window.omni.questions && !taskAttachmentDraft.entries.length && !taskAttachmentDraft.busy
+                  || isNapCommand(input) || isPersonalizationCommand(input) || teachCommand(input) !== undefined || sideChatCommand(input) !== undefined
+                  || runtimeLoaded && !allocationLocked && input.trim() && draftCapacity.fits && !taskAttachmentDraft.busy && !waitingInheritedFileReview))}
+                canSteer={runtimeLoaded && !allocationLocked && composerTurn.steerAvailable && !isComposerCleanupAnswer}
+                onSend={() => submitOrdinaryTurn()} onSteer={() => { if (sideChatCommand(input)) submitOrdinaryTurn(); else void steerCurrentTurn(); }}
+                onPause={window.omni?.brain.pauseTurn && activeTurnId && !chatQueue && !liveVoiceState?.enabled ? () => void changeComposerPlayback("pausing") : undefined}
+                onResume={resumeCompatible ? () => void changeComposerPlayback("resuming") : undefined} />
             </div>
           </div>
           {!window.omni ? <p className="composer-disclaimer" role="status">
             Preview only — no brain is connected. Sending and learning are unavailable.
           </p> : null}
-          {window.omni && !runtimeLoaded ? <p className="composer-disclaimer" role="status">Load this brain to chat.</p> : null}
+          {window.omni && !runtimeLoaded ? <p className="composer-disclaimer" role="status">{pausedReply ? "Reply paused. Resume to continue." : "Load this brain to chat."}</p> : null}
         </div>
         </CallLayout>
       </section>
 
-      <aside id="chat-cortex-panel" className="cortex-panel" aria-label="Cortex and runtime inspector">
+      <aside id={domId("chat-cortex-panel")} className="cortex-panel" aria-label="Cortex and runtime inspector">
         <div className="panel-tabs">
           <button className={inspectorTab === "state" ? "is-active" : ""} onClick={() => setInspectorTab("state")}>
             Live cortex
@@ -5970,11 +6881,15 @@ function ChatWorkspace({
         )}
       </aside>
     </div>
+    </SideChatLayout>
+    </ToolActivityDescriptions>
   );
 }
 
 function MessageBubble({
   message,
+  voiceTranscript,
+  quietWait = false,
   contentProjection,
   brainId,
   brainName,
@@ -5985,6 +6900,8 @@ function MessageBubble({
   uncommittedOutputState
 }: {
   message: ChatMessage;
+  voiceTranscript?: VoiceTranscriptReceipt;
+  quietWait?: boolean;
   /** View-only segments; copying, voice and persistence retain the full message. */
   contentProjection?: ReactNode;
   brainId: string;
@@ -5995,7 +6912,10 @@ function MessageBubble({
   ownVoiceQuality?: "needs-speech-training" | "unverified";
   uncommittedOutputState?: UncommittedChatOutput["state"];
 }) {
+  const cleanup = chatCleanupPresentation(message);
+  if (cleanup?.fullBlock) return <ChatCleanupNote presentation={cleanup} />;
   const isBrain = message.role === "brain";
+  if (isBrain && (quietWait || chatMessageSelfWaitId(message)) && !message.content.trim()) return null;
   const attribution = chatMessageAttribution(message, brainName);
   const deliveryState = chatMessageDeliveryState(message);
   const durableReceipt = message.deliveryReceipt?.presentationOnly === true;
@@ -6086,16 +7006,25 @@ function MessageBubble({
           {paused ? <span className="message-queue-label">{paused}</span> : null}
           {isBrain && message.runtime ? <span className="runtime-label">{message.runtime.replace("-", " ")}</span> : null}
         </div>
-        {noReply ? null : <div className="message__content">{contentProjection ?? message.content}</div>}
+        {noReply ? null : <div className="message__content">{cleanup
+          ? <ChatCleanupContent presentation={cleanup} /> : contentProjection ?? message.content}</div>}
         {!isBrain && message.nativeAudioInput ? <NativeAudioInputSummary input={message.nativeAudioInput} /> : null}
-        {!isBrain && message.turnId && message.taskAttachmentIds?.length ? <MessageTaskAttachments
+        {!isBrain && !cleanup && voiceTranscript && message.nativeAudioInput &&
+          voiceTranscript.brainId === message.nativeAudioInput.sourceBrainId &&
+          voiceTranscript.turnId === message.nativeAudioInput.sourceTurnId &&
+          voiceTranscript.utteranceId === message.nativeAudioInput.utteranceId &&
+          voiceTranscript.inputSha256 === message.nativeAudioInput.inputSha256
+          ? <div className="message__content" aria-label="Transcript written by the brain">
+              <small>Brain transcript</small><p>{voiceTranscript.text}</p>
+            </div> : null}
+        {message.turnId && message.taskAttachmentIds?.length ? <MessageTaskAttachments
           brainId={brainId} turnId={message.turnId} attachmentIds={message.taskAttachmentIds} received={message.inputReceipt?.committed === true} /> : null}
         {isBrain ? (
           <div className="message__actions">
             {message.content ? <button aria-label="Copy response" onClick={() => void navigator.clipboard?.writeText(message.content)}>
               <Icon name="copy" size={14} />
             </button> : null}
-            {onOwnVoice && !uncommittedOutputState && !noReply && Boolean(message.content.trim()) ? (
+            {onOwnVoice && !cleanup && !uncommittedOutputState && !noReply && Boolean(message.content.trim()) ? (
               <button
                 aria-label={ownVoicePhase ? "Stop own waveform playback" : "Play reply with own neural voice"}
                 title={`${ownVoicePhase === "preparing" ? "Producing waveform · click to cancel" : ownVoicePhase === "playing"
@@ -6109,12 +7038,14 @@ function MessageBubble({
             ) : null}
           </div>
         ) : null}
+        <MessageTokenCount content={message.content} />
       </div>
     </article>
   );
 }
 
 function CortexOrb({ activity }: { activity: number | null }) {
+  const orbId = useId();
   const measured = activity === null
     ? null
     : Math.max(0, Math.min(1, activity));
@@ -6129,17 +7060,17 @@ function CortexOrb({ activity }: { activity: number | null }) {
     >
       <svg viewBox="0 0 240 170" role="img" aria-hidden="true">
         <defs>
-          <radialGradient id="orbGlow" cx="50%" cy="46%" r="60%">
+          <radialGradient id={`${orbId}-orbGlow`} cx="50%" cy="46%" r="60%">
             <stop offset="0" stopColor="#d9ccff" stopOpacity=".42" />
             <stop offset=".45" stopColor="#8d6cff" stopOpacity=".2" />
             <stop offset="1" stopColor="#4b2f92" stopOpacity="0" />
           </radialGradient>
-          <linearGradient id="nodeLine" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id={`${orbId}-nodeLine`} x1="0" y1="0" x2="1" y2="1">
             <stop stopColor="#a993ff" stopOpacity=".12" />
             <stop offset=".5" stopColor="#d2c7ff" stopOpacity=".7" />
             <stop offset="1" stopColor="#5ce0d8" stopOpacity=".16" />
           </linearGradient>
-          <filter id="softGlow">
+          <filter id={`${orbId}-softGlow`}>
             <feGaussianBlur stdDeviation="3" result="blur" />
             <feMerge>
               <feMergeNode in="blur" />
@@ -6147,7 +7078,7 @@ function CortexOrb({ activity }: { activity: number | null }) {
             </feMerge>
           </filter>
         </defs>
-        <ellipse cx="120" cy="84" rx="89" ry="73" fill="url(#orbGlow)" />
+        <ellipse cx="120" cy="84" rx="89" ry="73" fill={`url(#${orbId}-orbGlow)`} />
         {[
           [66, 81, 101, 44],
           [101, 44, 151, 55],
@@ -6164,7 +7095,7 @@ function CortexOrb({ activity }: { activity: number | null }) {
           [84, 129, 151, 55],
           [66, 81, 139, 122]
         ].map(([x1, y1, x2, y2], index) => (
-          <line key={index} x1={x1} y1={y1} x2={x2} y2={y2} stroke="url(#nodeLine)" strokeWidth={index % 3 === 0 ? 1.3 : 0.8} />
+          <line key={index} x1={x1} y1={y1} x2={x2} y2={y2} stroke={`url(#${orbId}-nodeLine)`} strokeWidth={index % 3 === 0 ? 1.3 : 0.8} />
         ))}
         {[
           [66, 81, 4],
@@ -6184,7 +7115,7 @@ function CortexOrb({ activity }: { activity: number | null }) {
             r={radius}
             fill={index === 6 ? "#e8e3ff" : index % 3 === 0 ? "#6de3d9" : "#9c83ff"}
             opacity={0.55 + (index % 4) * 0.1}
-            filter="url(#softGlow)"
+            filter={`url(#${orbId}-softGlow)`}
           />
         ))}
         <path d="M53 68c-14 26-5 59 19 77M181 55c17 17 23 39 16 61" fill="none" stroke="#9d87ee" strokeOpacity=".18" />
@@ -6237,6 +7168,7 @@ function BrainSnapshotsPanel({
   onBrainChange: (brain: BrainDocument) => void;
   onToast: (message: string) => void;
 }) {
+  const domId = useWorkspaceDomIds();
   const snapshotApiAvailable =
     typeof window.omni?.brain?.listSnapshots === "function";
   const [snapshots, setSnapshots] = useState<BrainSnapshotSummary[]>([]);
@@ -6354,11 +7286,11 @@ function BrainSnapshotsPanel({
   };
 
   return (
-    <section className="surface brain-snapshots" aria-labelledby="brain-snapshots-heading" aria-busy={Boolean(busy)}>
+    <section className="surface brain-snapshots" aria-labelledby={domId("brain-snapshots-heading")} aria-busy={Boolean(busy)}>
       <div className="resource-settings-section-heading brain-snapshots__heading">
         <span className="resource-settings-section-icon"><Icon name="archive" size={18} /></span>
         <span>
-          <h2 id="brain-snapshots-heading">Recovery points</h2>
+          <h2 id={domId("brain-snapshots-heading")}>Recovery points</h2>
           <p>Save and restore this identity&apos;s exact document plus durable neural state.</p>
         </span>
       </div>
@@ -6421,7 +7353,7 @@ function BrainSnapshotsPanel({
   );
 }
 
-function RuntimeCard({
+export function RuntimeCard({
   brain,
   workspace,
   telemetry
@@ -6442,8 +7374,7 @@ function RuntimeCard({
     trainingSources: brain.trainingSources
   });
   const rows = [
-    ["Behavioral system prompt", workspace ? (workspace.hiddenBehavioralPrompt ? "Present" : "None") : "Pending measurement"],
-    ["Long-term source injection", workspace ? (workspace.rawLongTermTextInjected ? "Present" : "None") : "Pending measurement"],
+    ...runtimeInvariantWarningRows(workspace),
     [
       "Temporary context",
       telemetry?.contextText ?? "Measuring committed neural state…"
@@ -6472,10 +7403,12 @@ function RuntimeCard({
       ? [["Fresh attention", telemetry.freshAttentionText]]
       : []),
     [
-      "Baseline response budget",
-      workspace?.contextWindow.generationBudgetTokens
-        ? `${workspace.contextWindow.generationBudgetTokens} tokens · adjusted per turn from neural state`
-        : "Hardware baseline · adjusted per turn from neural state"
+      "Response length",
+      typeof workspace?.contextWindow.generationBudgetTokens === "number"
+        ? `${workspace.contextWindow.generationBudgetTokens} tokens · explicit limit`
+        : workspace?.contextWindow.generationBudgetTokens === null
+          ? "Natural completion · explicit requests and RCC apply"
+          : "Waiting for runtime policy"
     ],
     ["Storage assist · prior check", brain.config.memoryOffloadBytes > 0 ? `${formatBytes(brain.config.memoryOffloadBytes)} on demand · estimated ${brain.config.memoryOffloadSlowdownPercent}% slower for memory-heavy work` : "None then · see current errors above"],
     ...neuralResourceRuntimeRows(workspace?.runtimeCard),
@@ -6528,18 +7461,26 @@ function RuntimeCard({
 function DeviceRuntimeWorkspace({
   brain,
   foregroundTurnActive = false,
+  bestWorkRamRecovery,
   instanceState,
   onReviewLoad,
   onBrainChange,
+  onOpenMainBrain,
   onToast
 }: {
   brain: BrainDocument;
   foregroundTurnActive?: boolean;
+  bestWorkRamRecovery?: BestWorkAgentRamRecovery;
   instanceState?: InstanceLifecycleState;
   onReviewLoad?: () => void;
   onBrainChange: (brain: BrainDocument) => void;
+  onOpenMainBrain: (brainId: string) => void;
   onToast: (message: string) => void;
 }) {
+  const domId = useWorkspaceDomIds();
+  const ramRecoveryTurnId = foregroundTurnActive && bestWorkRamRecovery?.brainId === brain.id
+    ? bestWorkRamRecovery.turnId : undefined;
+  const ramReviewActive = ramRecoveryTurnId !== undefined;
   const persistedMode = brain.config.systemRamMode ?? "auto";
   const persistedShare = persistedMode === "manual"
     ? clampSystemRamSharePercent(brain.config.systemRamSharePercent)
@@ -6561,18 +7502,31 @@ function DeviceRuntimeWorkspace({
   const [storagePoolMode, setStoragePoolMode] = useState<StoragePoolMode>(
     persistedStoragePoolMode
   );
-  const [manualStoragePoolGiB, setManualStoragePoolGiB] = useState(
-    String(Math.max(1, Math.ceil(persistedStoragePoolBytes / GIB_BYTES)))
+  const [manualStoragePoolGB, setManualStoragePoolGB] = useState(
+    bytesToStorageGbText(persistedStoragePoolBytes)
   );
+  const [storageBudgetEditing, setStorageBudgetEditing] = useState(false);
   const persistedDeviceResourcesKey = JSON.stringify(brain.config.deviceResources ?? null);
   const [deviceResources, setDeviceResources] = useState<DeviceResourceSettings | undefined>(brain.config.deviceResources);
-  const effectiveDeviceResources = useMemo(() => synchronizeDeviceRam(deviceResources, systemRamMode, systemRamSharePercent),
-    [deviceResources, systemRamMode, systemRamSharePercent]);
+  const ramReviewConfig = useMemo((): BrainConfig | undefined => {
+    if (!ramReviewActive) return undefined;
+    const percent = clampSystemRamSharePercent(systemRamSharePercent);
+    const current = brain.config;
+    // Leave the saved context, spill, accelerator and execution choices alone.
+    // The full reviewed envelope would also replace planner-derived fields.
+    return { ...current, systemRamMode, systemRamSharePercent: systemRamMode === "manual" ? percent : 0,
+      ...(current.deviceResources ? { deviceResources: synchronizeDeviceRam(current.deviceResources, systemRamMode, percent) } : {}) };
+  }, [brain.config, ramReviewActive, systemRamMode, systemRamSharePercent]);
+  const effectiveDeviceResources = useMemo(() => ramReviewConfig
+    ? ramReviewConfig.deviceResources
+    : synchronizeDeviceRam(deviceResources, systemRamMode, systemRamSharePercent),
+    [ramReviewConfig, deviceResources, systemRamMode, systemRamSharePercent]);
   useEffect(() => {
     setDeviceResources((JSON.parse(persistedDeviceResourcesKey) as DeviceResourceSettings | null) ?? undefined);
   }, [brain.id, persistedDeviceResourcesKey]);
   const [detectedHardware, setDetectedHardware] = useState<SystemHardwareProfile | null>(null);
   const [resourcePlan, setResourcePlan] = useState<WorkingMemoryResourcePlan | null>(null);
+  const [resourcePlanKey, setResourcePlanKey] = useState<string | null>(null);
   const [resourcePlanPending, setResourcePlanPending] = useState(Boolean(window.omni));
   const [resourceError, setResourceError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -6582,6 +7536,42 @@ function DeviceRuntimeWorkspace({
   const [mobileBusy, setMobileBusy] = useState(false);
   const [mobileError, setMobileError] = useState("");
   const [freshAttentionBusy, setFreshAttentionBusy] = useState(false);
+  const settingsMemoryRequest = useMemo((): WorkingMemoryPlanRequest | null => !detectedHardware ? null : ramReviewConfig ? {
+    brainId: brain.id, mode: "manual", requestedItems: String(ramReviewConfig.workingMemorySlots),
+    requestedContextTokens: String(ramReviewConfig.contextWindowTokens),
+    ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
+    acceleratorAvailable: detectedHardware.gpu.available, systemRamMode: ramReviewConfig.systemRamMode,
+    ...(ramReviewConfig.systemRamMode === "manual" ? { systemRamSharePercent: ramReviewConfig.systemRamSharePercent } : {}),
+    storagePoolMode: ramReviewConfig.storagePoolMode,
+    ...(ramReviewConfig.storagePoolMode === "manual" ? { storagePoolBytes: String(ramReviewConfig.storagePoolBytes) } : {})
+  } : ({
+    mode: workingMemoryMode, brainId: brain.id,
+    ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
+    acceleratorAvailable: detectedHardware.gpu.available, systemRamMode,
+    ...(systemRamMode === "manual" ? { systemRamSharePercent } : {}), storagePoolMode,
+    ...(storagePoolMode === "manual" ? { storagePoolBytes: storageGbBytesText(manualStoragePoolGB) ?? "" } : {}),
+    ...(workingMemoryMode === "manual" ? { requestedContextTokens: manualContextTokens } : {})
+  }), [detectedHardware, workingMemoryMode, brain.id, effectiveDeviceResources, systemRamMode,
+    systemRamSharePercent, storagePoolMode, manualStoragePoolGB, manualContextTokens, ramReviewConfig]);
+  const settingsRequestKey = settingsMemoryRequest ? JSON.stringify({ request: settingsMemoryRequest,
+    ramRecoveryTurnId, nativeArchitecture: brain.config.nativeArchitecture?.sha256,
+    workingMemorySlots: brain.config.workingMemorySlots }) : null;
+  const resourcePlanIsCurrent = settingsRequestKey !== null && settingsRequestKey === resourcePlanKey;
+  const resourcePlanIsPending = Boolean(window.omni) && (resourcePlanPending || settingsRequestKey !== null && !resourcePlanIsCurrent);
+  const settingsContextScope = JSON.stringify({ ...settingsMemoryRequest, mode: undefined, requestedContextTokens: undefined,
+    nativeArchitecture: brain.config.nativeArchitecture?.sha256 });
+  const settingsStorageScope = JSON.stringify({ ...settingsMemoryRequest, mode: undefined, requestedContextTokens: undefined,
+    storagePoolMode: undefined, storagePoolBytes: undefined, nativeArchitecture: brain.config.nativeArchitecture?.sha256 });
+  const settingsStorageMaximumBytes = useStableCapacityMaximum(settingsStorageScope,
+    resourcePlanIsCurrent ? resourcePlan?.resources.maximumStoragePoolBytes : undefined, resourcePlanIsPending);
+  const displayedWorkingMemoryMode = ramReviewActive ? persistedMemoryMode : workingMemoryMode;
+  const displayedContextTokens = ramReviewActive ? String(persistedContextTokens) : manualContextTokens;
+  const displayedStorageMode = ramReviewActive ? persistedStoragePoolMode : storagePoolMode;
+  const displayedStorageBudget = ramReviewActive ? bytesToStorageGbText(persistedStoragePoolBytes) : manualStoragePoolGB;
+  const retainedContext = retainedContextSelection({ brainId: brain.id, lifecycle: instanceState,
+    baselineTokens: resourcePlan?.context.floorTokens ?? 8, mode: displayedWorkingMemoryMode,
+    manualDraft: displayedContextTokens,
+    selectedTokens: resourcePlanIsCurrent ? resourcePlan?.context.selectedTokens : undefined });
 
   useEffect(() => {
     const nextMode = brain.config.systemRamMode ?? "auto";
@@ -6590,8 +7580,8 @@ function DeviceRuntimeWorkspace({
     setWorkingMemoryMode(brain.config.workingMemoryMode ?? "auto");
     setManualContextTokens(String(brain.config.contextWindowTokens));
     setStoragePoolMode(brain.config.storagePoolMode ?? "auto");
-    setManualStoragePoolGiB(
-      String(Math.max(1, Math.ceil((brain.config.storagePoolBytes ?? 0) / GIB_BYTES)))
+    setManualStoragePoolGB(
+      bytesToStorageGbText(brain.config.storagePoolBytes ?? 0)
     );
   }, [
     brain.id,
@@ -6640,32 +7630,18 @@ function DeviceRuntimeWorkspace({
   }, [brain.id]);
 
   useEffect(() => {
-    if (!window.omni || !detectedHardware) return;
+    if (!window.omni || !settingsMemoryRequest || settingsRequestKey === null) return;
+    const request = settingsMemoryRequest, requestKey = settingsRequestKey;
     let active = true;
+    setResourcePlanPending(true);
     const timer = window.setTimeout(() => {
-      setResourcePlanPending(true);
       setResourceError("");
-      void window.omni!.catalog.resourcePlan({
-        mode: workingMemoryMode,
-        brainId: brain.id,
-        ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
-        acceleratorAvailable: detectedHardware.gpu.available,
-        systemRamMode,
-        ...(systemRamMode === "manual" ? { systemRamSharePercent } : {}),
-        storagePoolMode,
-        ...(storagePoolMode === "manual"
-          ? { storagePoolBytes: wholeGiBTextToBytes(manualStoragePoolGiB) ?? "" }
-          : {}),
-        ...(workingMemoryMode === "manual"
-          ? {
-              requestedContextTokens: manualContextTokens
-            }
-          : {})
-      }).then((plan) => {
-        if (active) setResourcePlan(plan);
+      void window.omni!.catalog.resourcePlan(request).then((plan) => {
+        if (active) { setResourcePlan(plan); setResourcePlanKey(requestKey); }
       }).catch((error: unknown) => {
         if (!active) return;
         setResourcePlan(null);
+        setResourcePlanKey(requestKey);
         setResourceError(
           error instanceof Error ? error.message : "The resource preflight could not run."
         );
@@ -6677,46 +7653,23 @@ function DeviceRuntimeWorkspace({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [
-    brain.id,
-    brain.config.workingMemorySlots,
-    brain.config.nativeArchitecture?.sha256,
-    detectedHardware,
-    manualContextTokens,
-    manualStoragePoolGiB,
-    storagePoolMode,
-    systemRamMode,
-    systemRamSharePercent,
-    workingMemoryMode,
-    effectiveDeviceResources
-  ]);
+  }, [settingsRequestKey]);
 
-  const dirty =
+  const ramDirty = systemRamMode !== persistedMode ||
+    (systemRamMode === "manual" && (ramReviewConfig?.systemRamSharePercent ?? systemRamSharePercent) !== persistedShare);
+  const dirty = ramReviewActive ? ramDirty :
     JSON.stringify(effectiveDeviceResources ?? null) !== persistedDeviceResourcesKey ||
-    systemRamMode !== persistedMode ||
-    (systemRamMode === "manual" && systemRamSharePercent !== persistedShare) ||
+    ramDirty ||
     workingMemoryMode !== persistedMemoryMode ||
     (workingMemoryMode === "manual" &&
       Number.parseInt(manualContextTokens, 10) !== persistedContextTokens) ||
     storagePoolMode !== persistedStoragePoolMode ||
     (storagePoolMode === "manual" &&
-      wholeGiBTextToBytes(manualStoragePoolGiB) !== String(persistedStoragePoolBytes));
-  const planBlocked = Boolean(resourcePlan && !resourcePlan.allowed);
-  const contextFloorTokens = Math.max(8, resourcePlan?.context.floorTokens ?? 8);
-  const contextMaximumTokens = Math.max(8, resourcePlan?.context.maximumTokens ?? 8);
-  const contextSliderMinimumTokens = Math.min(contextFloorTokens, contextMaximumTokens);
-  const storageRequiredGiB = Math.max(
-    1,
-    Math.ceil((resourcePlan?.resources.requiredStoragePoolBytes ?? GIB_BYTES) / GIB_BYTES)
-  );
-  const storageMaximumGiB = Math.max(
-    1,
-    Math.floor((resourcePlan?.resources.maximumStoragePoolBytes ?? GIB_BYTES) / GIB_BYTES)
-  );
-  const storageSliderMinimumGiB = Math.min(storageRequiredGiB, storageMaximumGiB);
-  const storageSliderUnavailable = Boolean(
-    resourcePlan && storageRequiredGiB > storageMaximumGiB
-  );
+      storageGbBytesText(manualStoragePoolGB) !== String(persistedStoragePoolBytes));
+  const contextCheckPending = !ramReviewActive && !retainedContext.known;
+  const planBlocked = Boolean(resourcePlan && !resourcePlan.allowed) || !ramReviewActive && retainedContext.known && retainedContext.blocked;
+  const saveBlocked = !dirty || saving || resourcePlanIsPending || !resourcePlanIsCurrent || !resourcePlan?.allowed ||
+    (ramReviewActive ? !window.omni : storageBudgetEditing || retainedContext.blocked || foregroundTurnActive);
 
   const chooseSystemRamMode = (mode: SystemRamMode): void => {
     if (mode === "manual" && systemRamMode !== "manual") {
@@ -6731,6 +7684,7 @@ function DeviceRuntimeWorkspace({
   };
 
   const chooseWorkingMemoryMode = (mode: WorkingMemoryMode): void => {
+    if (ramReviewActive) return;
     if (mode === "manual" && workingMemoryMode !== "manual") {
       setManualContextTokens(
         String(resourcePlan?.context.selectedTokens ?? persistedContextTokens)
@@ -6740,24 +7694,32 @@ function DeviceRuntimeWorkspace({
   };
 
   const chooseStoragePoolMode = (mode: StoragePoolMode): void => {
+    if (ramReviewActive) return;
     if (mode === "manual" && storagePoolMode !== "manual") {
       const suggestedBytes = Math.max(
         resourcePlan?.resources.sharedStoragePoolBytes ?? 0,
         resourcePlan?.resources.requiredStoragePoolBytes ?? 0,
         persistedStoragePoolBytes
       );
-      setManualStoragePoolGiB(
-        String(Math.max(1, Math.ceil(suggestedBytes / GIB_BYTES)))
+      setManualStoragePoolGB(
+        bytesToStorageGbText(Math.min(settingsStorageMaximumBytes ?? suggestedBytes, suggestedBytes))
       );
     }
     setStoragePoolMode(mode);
   };
 
   const saveResourceEnvelope = async (): Promise<void> => {
-    if (!resourcePlan?.allowed || resourcePlanPending || saving || foregroundTurnActive) return;
+    if (saveBlocked || !resourcePlan) return;
     setSaving(true);
     setResourceError("");
     try {
+      if (ramRecoveryTurnId !== undefined) {
+        if (!ramReviewConfig || !window.omni) return;
+        const updated = await window.omni.brain.update(brain.id, ramReviewConfig, { bestWorkRamTurnId: ramRecoveryTurnId });
+        onBrainChange(updated);
+        onToast("RAM allocation saved.");
+        return;
+      }
       const nextConfig = configWithResourceEnvelope(
         { ...brain.config, ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}) },
         resourcePlan,
@@ -6783,14 +7745,15 @@ function DeviceRuntimeWorkspace({
   };
 
   const resetResourceEnvelope = (): void => {
-    setDeviceResources((JSON.parse(persistedDeviceResourcesKey) as DeviceResourceSettings | null) ?? undefined);
     setSystemRamMode(persistedMode);
     setSystemRamSharePercent(initialManualSystemRamSharePercent(brain.config));
+    if (ramReviewActive) return;
+    setDeviceResources((JSON.parse(persistedDeviceResourcesKey) as DeviceResourceSettings | null) ?? undefined);
     setWorkingMemoryMode(persistedMemoryMode);
     setManualContextTokens(String(persistedContextTokens));
     setStoragePoolMode(persistedStoragePoolMode);
-    setManualStoragePoolGiB(
-      String(Math.max(1, Math.ceil(persistedStoragePoolBytes / GIB_BYTES)))
+    setManualStoragePoolGB(
+      bytesToStorageGbText(persistedStoragePoolBytes)
     );
   };
 
@@ -6824,7 +7787,7 @@ function DeviceRuntimeWorkspace({
   };
 
   const startMobilePairing = async (): Promise<void> => {
-    if (!window.omni || mobileBusy) return;
+    if (!window.omni || mobileBusy || ramReviewActive) return;
     setMobileBusy(true);
     setMobileError("");
     try {
@@ -6840,7 +7803,7 @@ function DeviceRuntimeWorkspace({
   };
 
   const stopMobileGateway = async (): Promise<void> => {
-    if (!window.omni || mobileBusy) return;
+    if (!window.omni || mobileBusy || ramReviewActive) return;
     setMobileBusy(true);
     setMobileError("");
     try {
@@ -6856,7 +7819,7 @@ function DeviceRuntimeWorkspace({
   };
 
   const revokeMobileDevice = async (deviceId: string): Promise<void> => {
-    if (!window.omni || mobileBusy) return;
+    if (!window.omni || mobileBusy || ramReviewActive) return;
     setMobileBusy(true);
     setMobileError("");
     try {
@@ -6872,6 +7835,7 @@ function DeviceRuntimeWorkspace({
 
   return (
     <div className="content-page resource-settings-page">
+      <div inert={ramReviewActive || undefined}><PluginRuntimeSlot slot="settings.before" /></div>
       <div className="content-page__title resource-settings-page__title">
         <div>
           <span className="eyebrow-text">BRAIN SETTINGS</span>
@@ -6889,22 +7853,31 @@ function DeviceRuntimeWorkspace({
       </div>
 
       <div className="resource-settings-layout">
+        <RemoteHostingControls brainId={brain.id} page="rcc" disabled={saving || foregroundTurnActive} />
+        <AgentForkSettings key={brain.id} brain={brain} disabled={saving || ramReviewActive} onOpenMainBrain={onOpenMainBrain}
+          onOpenAllocation={() => document.getElementById(domId("ram-policy-heading"))?.scrollIntoView({ block: "center", behavior: "smooth" })}
+          onSave={async request => {
+            if (!window.omni?.agentForks) throw new Error("Agent controls are unavailable.");
+            onBrainChange(await window.omni.agentForks.configure(brain.id, request));
+          }} />
+        <LinkedVaultAccess key={`vault-${brain.id}`} brainId={brain.id} personalized={brain.config.personalized === true}
+          api={window.omni?.userProfile} disabled={ramReviewActive} />
         {onReviewLoad ? <section className="surface resource-settings-residency"><h2>Brain loading</h2>
           <p>{instanceState?.phase === "loaded" ? "Loaded and ready." : "Not loaded. You can edit settings before loading."}
             {instanceState?.resume ? ` The saved turn retains ${instanceState.resume.publishedTokens.toLocaleString()} published tokens.` : ""}</p>
-          <Button onClick={onReviewLoad}>Check memory and load</Button>
+          <Button disabled={ramReviewActive} onClick={onReviewLoad}>Check memory and load</Button>
         </section> : null}
 
-        <section className="surface resource-settings-policy" aria-labelledby="ram-policy-heading">
+        <section className="surface resource-settings-policy" aria-labelledby={domId("ram-policy-heading")}>
           <div className="resource-settings-section-heading">
             <span className="resource-settings-section-icon"><Icon name="memory" size={19} /></span>
             <span>
-              <h2 id="ram-policy-heading">RAM allocation</h2>
+              <h2 id={domId("ram-policy-heading")}>RAM allocation</h2>
               <p>Auto leaves room for the system. A custom limit uses a share of the remaining memory.</p>
             </span>
           </div>
 
-          <fieldset className="resource-settings-mode-picker">
+          <fieldset className="resource-settings-mode-picker" disabled={ramReviewActive && saving}>
             <legend>Omni-wide RAM policy</legend>
             <button
               type="button"
@@ -6934,19 +7907,20 @@ function DeviceRuntimeWorkspace({
 
           {systemRamMode === "manual" ? (
             <div className="resource-settings-custom-cap">
-              <label htmlFor="settings-system-ram-percent">
+              <label htmlFor={domId("settings-system-ram-percent")}>
                 <span>
                   <strong>Omni share of safe pool</strong>
-                  <small id="settings-system-ram-help">Minimum 30% for stable operation; maximum 100% of physical RAM after the adaptive OS reserve.</small>
+                  <small id={domId("settings-system-ram-help")}>Minimum 30% for stable operation; maximum 100% of physical RAM after the adaptive OS reserve.</small>
                 </span>
                 <span className="resource-settings-custom-cap__value">
                   <input
-                    id="settings-system-ram-percent"
+                    id={domId("settings-system-ram-percent")}
                     type="number"
                     min={MIN_SYSTEM_RAM_SHARE_PERCENT}
                     max={MAX_SYSTEM_RAM_SHARE_PERCENT}
                     step={1}
                     value={systemRamSharePercent}
+                    disabled={ramReviewActive && saving}
                     onChange={(event) => {
                       const next = Number.parseInt(event.target.value, 10);
                       if (Number.isFinite(next)) setSystemRamSharePercent(next);
@@ -6954,7 +7928,7 @@ function DeviceRuntimeWorkspace({
                     onBlur={() => setSystemRamSharePercent(
                       clampSystemRamSharePercent(systemRamSharePercent)
                     )}
-                    aria-describedby="settings-system-ram-help"
+                    aria-describedby={domId("settings-system-ram-help")}
                     aria-invalid={planBlocked || undefined}
                   />
                   <span aria-hidden="true">%</span>
@@ -6966,11 +7940,12 @@ function DeviceRuntimeWorkspace({
                 max={MAX_SYSTEM_RAM_SHARE_PERCENT}
                 step={1}
                 value={clampSystemRamSharePercent(systemRamSharePercent)}
+                disabled={ramReviewActive && saving}
                 onChange={(event) => setSystemRamSharePercent(
                   clampSystemRamSharePercent(Number(event.target.value))
                 )}
                 aria-label="Advanced Omni RAM cap percentage"
-                aria-describedby="settings-system-ram-help"
+                aria-describedby={domId("settings-system-ram-help")}
               />
               <div className="resource-settings-custom-cap__range" aria-hidden="true">
                 <span>30% stability floor</span>
@@ -6987,7 +7962,7 @@ function DeviceRuntimeWorkspace({
                 <p>Recent activity stays in faster memory. Older attention can move to the storage pool.</p>
               </span>
             </div>
-            <fieldset className="resource-settings-mode-picker resource-settings-mode-picker--three">
+            <fieldset className="resource-settings-mode-picker resource-settings-mode-picker--three" disabled={ramReviewActive}>
               <legend>Working-memory size</legend>
               {(
                 [
@@ -6999,8 +7974,8 @@ function DeviceRuntimeWorkspace({
                 <button
                   type="button"
                   key={mode}
-                  className={workingMemoryMode === mode ? "is-active" : ""}
-                  aria-pressed={workingMemoryMode === mode}
+                  className={displayedWorkingMemoryMode === mode ? "is-active" : ""}
+                  aria-pressed={displayedWorkingMemoryMode === mode}
                   onClick={() => chooseWorkingMemoryMode(mode)}
                 >
                   <Icon name={icon} size={16} />
@@ -7008,71 +7983,70 @@ function DeviceRuntimeWorkspace({
                 </button>
               ))}
             </fieldset>
-            {workingMemoryMode === "manual" ? (
-              <div className="resource-settings-custom-cap">
-                <label htmlFor="settings-context-tokens">
+              <div className="resource-settings-custom-cap" hidden={displayedWorkingMemoryMode !== "manual"}
+                style={displayedWorkingMemoryMode !== "manual" ? { display: "none" } : undefined}>
+                <label htmlFor={domId("settings-context-tokens")}>
                   <span>
                     <strong>Working-memory tokens</strong>
-                    <small id="settings-context-help">The green band is measured for this model and device. Typed values receive the same physical preflight.</small>
+                    <small id={domId("settings-context-help")}>The color band stays fixed for this model and resource configuration, not the selected slider value. Typed values receive the same physical preflight.</small>
                   </span>
                   <span className="resource-settings-custom-cap__value resource-settings-custom-cap__value--wide">
                     <input
-                      id="settings-context-tokens"
+                      id={domId("settings-context-tokens")}
                       type="text"
                       inputMode="numeric"
-                      value={manualContextTokens}
+                      value={displayedContextTokens}
+                      disabled={ramReviewActive}
                       onChange={(event) => setManualContextTokens(
                         event.target.value.replace(/[^0-9]/g, "")
                       )}
                       aria-label="Working-memory tokens"
-                      aria-describedby="settings-context-help"
+                      aria-describedby={`${domId("settings-context-help")} ${domId("settings-retained-context-help")}`}
                       aria-invalid={planBlocked || undefined}
                     />
                     <span aria-hidden="true">tokens</span>
                   </span>
                 </label>
-                <input
-                  className="memory-capacity-slider"
-                  type="range"
-                  min={contextSliderMinimumTokens}
-                  max={contextMaximumTokens}
-                  step={256}
-                  value={Math.max(
-                    contextSliderMinimumTokens,
-                    Math.min(
-                      contextMaximumTokens,
-                      Number.parseInt(manualContextTokens, 10) || 8
-                    )
-                  )}
-                  disabled={contextFloorTokens > contextMaximumTokens}
-                  onChange={(event) => setManualContextTokens(event.target.value)}
-                  aria-label="Working-memory token limit"
-                  aria-describedby="settings-context-help"
+                <ContextCapacitySlider
+                  hidden={displayedWorkingMemoryMode !== "manual"}
+                  scopeKey={settingsContextScope}
+                  pending={resourcePlanIsPending}
+                  minimum={retainedContext.minimumTokens ?? resourcePlan?.context.floorTokens ?? 8}
+                  disabled={ramReviewActive || !retainedContext.known}
+                  maximum={resourcePlanIsCurrent ? resourcePlan?.context.maximumTokens : undefined}
+                  value={displayedContextTokens}
+                  onChange={setManualContextTokens}
+                  ariaLabel="Working-memory token limit"
+                  describedBy={`${domId("settings-context-help")} ${domId("settings-retained-context-help")}`}
                   style={resourcePlan ? contextCapacityBandStyle(resourcePlan) as React.CSSProperties : undefined}
                 />
                 <div className="resource-settings-custom-cap__range">
-                  <span>Baseline {resourcePlan?.context.floorTokens.toLocaleString() ?? "measuring"}</span>
+                  <span>Minimum {retainedContext.minimumTokens?.toLocaleString() ?? "checking retained state"}</span>
                   <span>Auto {resourcePlan?.context.autoTokens.toLocaleString() ?? "measuring"}</span>
                   <span>Maximum {resourcePlan?.context.maximumTokens.toLocaleString() ?? "measuring"}</span>
                 </div>
+                <small id={domId("settings-retained-context-help")} role={!ramReviewActive && retainedContext.known && retainedContext.blocked ? "alert" : "status"}>
+                  {ramReviewActive ? "The current reply keeps its saved context." : retainedContext.error ?? (retainedContext.occupiedTokens
+                    ? `The retained execution needs at least ${retainedContext.occupiedTokens.toLocaleString()} context tokens. Its saved state is kept.`
+                    : "The instance reports no occupied execution context. The device baseline still applies.")}
+                </small>
               </div>
-            ) : null}
           </div>
 
           <div className="resource-settings-subsection">
             <div className="resource-settings-section-heading">
               <span className="resource-settings-section-icon"><Icon name="archive" size={18} /></span>
               <span>
-                <h2>Storage pool</h2>
+                <h2>Brain storage budget</h2>
                 <p>One shared pool covers model overflow, learning, saved state, and growth.</p>
               </span>
             </div>
-            <fieldset className="resource-settings-mode-picker">
+            <fieldset className="resource-settings-mode-picker" disabled={ramReviewActive}>
               <legend>Shared-storage policy</legend>
               <button
                 type="button"
-                className={storagePoolMode === "auto" ? "is-active" : ""}
-                aria-pressed={storagePoolMode === "auto"}
+                className={displayedStorageMode === "auto" ? "is-active" : ""}
+                aria-pressed={displayedStorageMode === "auto"}
                 onClick={() => chooseStoragePoolMode("auto")}
               >
                 <Icon name="sparkles" size={16} />
@@ -7080,68 +8054,42 @@ function DeviceRuntimeWorkspace({
               </button>
               <button
                 type="button"
-                className={storagePoolMode === "manual" ? "is-active" : ""}
-                aria-pressed={storagePoolMode === "manual"}
+                className={displayedStorageMode === "manual" ? "is-active" : ""}
+                aria-pressed={displayedStorageMode === "manual"}
                 onClick={() => chooseStoragePoolMode("manual")}
               >
                 <Icon name="settings" size={16} />
-                <span><strong>Custom size</strong><small>Choose a physical ceiling while preserving the free-space reserve.</small></span>
+                <span><strong>Custom size</strong><small>Choose a GB budget up to the measured free drive capacity.</small></span>
               </button>
             </fieldset>
-            {storagePoolMode === "manual" ? (
+            {displayedStorageMode === "manual" ? (
               <div className="resource-settings-custom-cap">
-                <label htmlFor="settings-storage-pool-gib">
-                  <span>
-                    <strong>Shared pool capacity</strong>
-                    <small id="settings-storage-pool-help">Must cover current model, learning scratch, checkpoint headroom, and future neural growth.</small>
-                  </span>
-                  <span className="resource-settings-custom-cap__value">
-                    <input
-                      id="settings-storage-pool-gib"
-                      type="text"
-                      inputMode="numeric"
-                      value={manualStoragePoolGiB}
-                      onChange={(event) => setManualStoragePoolGiB(
-                        event.target.value.replace(/[^0-9]/g, "")
-                      )}
-                      aria-label="Shared pool capacity"
-                      aria-describedby="settings-storage-pool-help"
-                      aria-invalid={planBlocked || undefined}
-                    />
-                    <span aria-hidden="true">GiB</span>
-                  </span>
-                </label>
-                <input
-                  type="range"
-                  min={storageSliderMinimumGiB}
-                  max={storageMaximumGiB}
-                  step={1}
-                  value={Math.max(
-                    storageSliderMinimumGiB,
-                    Math.min(
-                      storageMaximumGiB,
-                      Number.parseInt(manualStoragePoolGiB, 10) || 1
-                    )
-                  )}
-                  disabled={storageSliderUnavailable}
-                  onChange={(event) => setManualStoragePoolGiB(event.target.value)}
-                  aria-label="Shared storage pool in GiB"
-                  aria-describedby="settings-storage-pool-help"
+                <StorageBudgetEditor
+                  value={displayedStorageBudget} onChange={setManualStoragePoolGB} disabled={ramReviewActive}
+                  onEditingChange={setStorageBudgetEditing}
+                  maximumBytes={settingsStorageMaximumBytes ?? 0} requiredBytes={resourcePlan?.resources.requiredStoragePoolBytes ?? 0}
+                  scopeKey={settingsStorageScope} pending={resourcePlanIsPending}
+                  inputId={domId("settings-storage-pool-gb")}
+                  label={<><strong>Storage budget</strong><small id={domId("settings-storage-pool-help")}>Must cover current model, learning scratch, checkpoint headroom, and future neural growth.</small></>}
+                  inputAriaLabel="Shared pool capacity" sliderAriaLabel="Storage budget in GB"
+                  describedBy={domId("settings-storage-pool-help")} invalid={planBlocked || undefined}
+                  valueClassName="resource-settings-custom-cap__value resource-settings-custom-cap__value--wide"
                 />
                 <div className="resource-settings-custom-cap__range">
-                  <span>Required {resourcePlan ? formatBytes(resourcePlan.resources.requiredStoragePoolBytes) : "measuring"}</span>
-                  <span>Physical maximum {resourcePlan ? formatBytes(resourcePlan.resources.maximumStoragePoolBytes) : "measuring"}</span>
+                  <span>Required {resourcePlan ? formatStorageGb(resourcePlan.resources.requiredStoragePoolBytes) : "measuring"}</span>
+                  <span>Physical maximum {settingsStorageMaximumBytes === undefined ? "measuring" : formatStorageGb(settingsStorageMaximumBytes)}</span>
                 </div>
               </div>
             ) : null}
           </div>
 
           <details className="brain-settings-disclosure">
-            <summary>GPU memory &amp; drives</summary>
+            <summary>GPU/TPU/LPU/NPU memory &amp; drives</summary>
           <DeviceAllocationSelector catalog={window.omni?.catalog} brainId={brain.id} settings={effectiveDeviceResources}
-            ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={saving}
-            plan={resourcePlan?.deviceResources} planPending={resourcePlanPending}
+            ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={saving || ramReviewActive}
+            plan={resourcePlan?.deviceResources} planPending={resourcePlanIsPending}
             onChange={(settings) => {
+              if (ramReviewActive) return;
               setDeviceResources(settings); setResourcePlanPending(Boolean(window.omni));
               const ram = settings.allocations.find((entry) => entry.deviceId === "ram:system");
               if (ram) { setSystemRamMode(ram.mode); setSystemRamSharePercent(ram.percent); }
@@ -7151,17 +8099,18 @@ function DeviceRuntimeWorkspace({
             <summary>Advanced execution</summary>
           {window.omni?.decoderExecution ? <DecoderExecutionControls api={window.omni.decoderExecution} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
-            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving} /> : null}
+            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving || ramReviewActive} /> : null}
           {window.omni?.cachedDecoderExecution ? <CachedDecoderExecutionControls api={window.omni.cachedDecoderExecution} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
-            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving} /> : null}
+            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving || ramReviewActive} /> : null}
           {window.omni?.nativeOperationAuto ? <NativeOperationAutoControls api={window.omni.nativeOperationAuto} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
-            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving} /> : null}
+            foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving || ramReviewActive} /> : null}
           {window.omni?.regionalExecution ? <RegionalExecutionControls api={window.omni.regionalExecution} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
-            foregroundTurnActive={foregroundTurnActive} settings={effectiveDeviceResources} dirty={dirty} disabled={saving}
+            foregroundTurnActive={foregroundTurnActive} settings={effectiveDeviceResources} dirty={dirty} disabled={saving || ramReviewActive}
             onChange={settings => {
+              if (ramReviewActive) return;
               // Selecting a regional target must not silently replace the
               // separately selected global RAM policy or raise its ceiling.
               setDeviceResources(synchronizeDeviceRam(settings, systemRamMode, systemRamSharePercent));
@@ -7171,34 +8120,40 @@ function DeviceRuntimeWorkspace({
           <div
             className={cx(
               "resource-settings-preflight",
-              resourcePlanPending && "is-pending",
+              (resourcePlanIsPending || contextCheckPending) && "is-pending",
               planBlocked && "is-blocked"
             )}
             role={planBlocked || resourceError ? "alert" : "status"}
             aria-live="polite"
-            aria-busy={resourcePlanPending}
+            aria-busy={resourcePlanIsPending || contextCheckPending}
           >
             <Icon
-              name={resourcePlanPending ? "pulse" : planBlocked || resourceError ? "warning" : "check"}
+              name={resourcePlanIsPending || contextCheckPending ? "pulse" : planBlocked || resourceError ? "warning" : "check"}
               size={16}
             />
             <span>
               <strong>
-                {resourcePlanPending
+                {resourcePlanIsPending
                   ? "Measuring this device…"
                   : resourceError
                     ? "Memory check unavailable"
+                    : contextCheckPending
+                      ? "Checking retained context…"
                     : planBlocked
                       ? "These settings do not fit safely"
                       : resourcePlan
                         ? systemRamMode === "auto"
-                          ? `Auto recommends ${resourcePlan.resources.systemRamSharePercent}% after the system reserve`
-                          : `${resourcePlan.resources.systemRamSharePercent}% passes the memory check`
+                          ? resourcePlan.resources.systemRamEffectivePercent === undefined
+                            ? `Auto recommends ${resourcePlan.resources.systemRamSharePercent}% after the system reserve`
+                            : `Auto-increased to ${resourcePlan.resources.systemRamEffectivePercent}% · ${resourcePlan.resources.systemRamSharePercent}% starting selection`
+                          : resourcePlan.resources.systemRamEffectivePercent === undefined
+                            ? `${resourcePlan.resources.systemRamSharePercent}% passes the memory check`
+                            : `Auto-increased to ${resourcePlan.resources.systemRamEffectivePercent}% · ${resourcePlan.resources.systemRamSharePercent}% starting selection`
                         : "Connect the desktop runtime to measure this device"}
               </strong>
               <small>
-                {resourceError ||
-                  (resourcePlanPending
+                {resourceError || (!ramReviewActive && retainedContext.error) ||
+                  (resourcePlanIsPending
                     ? "Running bounded RAM-copy and durable storage-write checks."
                     : resourcePlan?.blockers.join(" ") ||
                       "The saved choice is checked again before every start.")}
@@ -7223,16 +8178,17 @@ function DeviceRuntimeWorkspace({
             <Button
               kind="primary"
               icon={saving ? "pulse" : "check"}
-              disabled={!dirty || saving || resourcePlanPending || !resourcePlan?.allowed || foregroundTurnActive}
+              disabled={saveBlocked}
               onClick={() => void saveResourceEnvelope()}
             >
-              {saving ? "Saving resources…" : "Save memory & storage"}
+              {saving ? "Saving resources…" : ramReviewActive ? "Save RAM allocation" : "Save memory & storage"}
             </Button>
             <Button disabled={!dirty || saving} onClick={resetResourceEnvelope}>
               Discard change
             </Button>
           </div>
-          {dirty && foregroundTurnActive ? <p className="resource-settings-note" role="status">You can review and edit this allocation now. Apply it after the current reply finishes; the running reply keeps its admitted memory envelope.</p> : null}
+          {ramReviewActive ? <p className="resource-settings-note" role="status">The current reply is waiting for RAM to receive the retained agent work. You can review a larger RAM allocation; other settings stay unchanged.</p>
+            : dirty && foregroundTurnActive ? <p className="resource-settings-note" role="status">You can review and edit this allocation now. Apply it after the current reply finishes; the running reply keeps its admitted memory envelope.</p> : null}
         </section>
 
         <aside className="resource-settings-sidebar">
@@ -7241,7 +8197,7 @@ function DeviceRuntimeWorkspace({
             <div className="resource-settings-section-heading">
               <span className="resource-settings-section-icon"><Icon name="activity" size={18} /></span>
               <span>
-                <h2 id="safe-pool-heading">Device memory</h2>
+                <h2 id={domId("safe-pool-heading")}>Device memory</h2>
                 <p>{detectedHardware ? `${detectedHardware.platform} · ${detectedHardware.architecture} · ${detectedHardware.recommendedTier}` : "Detecting hardware…"}</p>
               </span>
             </div>
@@ -7277,11 +8233,11 @@ function DeviceRuntimeWorkspace({
                 </div>
                 <div>
                   <dt>Shared storage capacity</dt>
-                  <dd>{formatBytes(resourcePlan.resources.sharedStoragePoolBytes)}</dd>
+                  <dd>{formatStorageGb(resourcePlan.resources.sharedStoragePoolBytes)}</dd>
                 </div>
                 <div>
                   <dt>Storage required now</dt>
-                  <dd>{formatBytes(resourcePlan.resources.requiredStoragePoolBytes)}</dd>
+                  <dd>{formatStorageGb(resourcePlan.resources.requiredStoragePoolBytes)}</dd>
                 </div>
               </dl>
             ) : (
@@ -7295,7 +8251,7 @@ function DeviceRuntimeWorkspace({
           <div className="resource-settings-section-heading">
             <span className="resource-settings-section-icon"><Icon name="pulse" size={18} /></span>
             <span>
-              <h2 id="throughput-heading">Device measurements</h2>
+              <h2 id={domId("throughput-heading")}>Device measurements</h2>
             </span>
           </div>
           {resourcePlan ? (
@@ -7331,7 +8287,7 @@ function DeviceRuntimeWorkspace({
           <div className="resource-settings-section-heading">
             <span className="resource-settings-section-icon"><Icon name="database" size={18} /></span>
             <span>
-              <h2 id="adaptive-training-heading">Current training allocation</h2>
+              <h2 id={domId("adaptive-training-heading")}>Current training allocation</h2>
             </span>
           </div>
           {resourcePlan ? (
@@ -7378,7 +8334,7 @@ function DeviceRuntimeWorkspace({
           <div className="resource-settings-section-heading">
             <span className="resource-settings-section-icon"><Icon name="agents" size={18} /></span>
             <span>
-              <h2 id="mobile-companion-heading">Connect a phone</h2>
+              <h2 id={domId("mobile-companion-heading")}>Connect a phone</h2>
               <p>Use the same brain and conversation from the companion app.</p>
             </span>
           </div>
@@ -7388,7 +8344,7 @@ function DeviceRuntimeWorkspace({
               <input
                 type="checkbox"
                 checked={mobileLan}
-                disabled={mobileStatus?.state === "listening" || mobileBusy}
+                disabled={mobileStatus?.state === "listening" || mobileBusy || ramReviewActive}
                 onChange={(event) => setMobileLan(event.target.checked)}
               />
               <span>
@@ -7400,13 +8356,13 @@ function DeviceRuntimeWorkspace({
               <Button
                 kind="primary"
                 icon={mobileBusy ? "pulse" : "agents"}
-                disabled={mobileBusy}
+                disabled={mobileBusy || ramReviewActive}
                 onClick={() => void startMobilePairing()}
               >
                 {mobileBusy ? "Updating…" : mobileStatus?.state === "listening" ? "New pairing code" : "Pair a phone"}
               </Button>
               {mobileStatus?.state === "listening" ? (
-                <Button disabled={mobileBusy} onClick={() => void stopMobileGateway()}>
+                <Button disabled={mobileBusy || ramReviewActive} onClick={() => void stopMobileGateway()}>
                   Stop mobile access
                 </Button>
               ) : null}
@@ -7459,7 +8415,7 @@ function DeviceRuntimeWorkspace({
                   </span>
                   <button
                     type="button"
-                    disabled={mobileBusy}
+                    disabled={mobileBusy || ramReviewActive}
                     onClick={() => void revokeMobileDevice(device.id)}
                   >
                     Remove
@@ -7472,6 +8428,7 @@ function DeviceRuntimeWorkspace({
           )}
         </details>
       </div>
+      <div inert={ramReviewActive || undefined}><PluginRuntimeSlot slot="settings.after" /></div>
     </div>
   );
 }
@@ -7501,7 +8458,7 @@ function TrainingTelemetryMetrics({
       <span>
         <small>Disk space left</small>
         <strong>{telemetry.storage}</strong>
-        <em>Live worker reading · mandatory reserve enforced</em>
+        <em>Live worker reading · actual write-space checked</em>
       </span>
     </div>
   );
@@ -7513,7 +8470,8 @@ function DataWorkspace({
   onBack,
   onOpenPermissions,
   onBrainChange,
-  onToast
+  onToast,
+  nap
 }: {
   brain: BrainDocument;
   foregroundTurnActive: boolean;
@@ -7521,6 +8479,7 @@ function DataWorkspace({
   onOpenPermissions: () => void;
   onBrainChange: (brain: BrainDocument) => void;
   onToast: (message: string) => void;
+  nap: NapControls;
 }) {
   const [activeJob, setActiveJob] = useState<RuntimeJob | null>(null);
   const [resumableManifest, setResumableManifest] = useState<DatasetResumeCandidate | null>(null);
@@ -7641,6 +8600,7 @@ function DataWorkspace({
       <i><b style={progress === null ? undefined : { width: progress + "%" }} /></i>
     </div> : null}
     {telemetry ? <TrainingTelemetryMetrics telemetry={telemetry} /> : null}
+    <TrainingEventLog brainId={brain.id} api={window.omni?.brain} job={activeJob} />
     {coverage ? <div className="training-coverage" role="status">
       <strong>{(coverage.processedRecords + coverage.rejectedRecords).toLocaleString()} / {coverage.discoveredRecords.toLocaleString()} records visited</strong>
       <small>{coverage.processedRecords.toLocaleString()} learned · {coverage.rejectedRecords.toLocaleString()} rejected · {(coverage.processedFiles + coverage.rejectedFiles).toLocaleString()} / {coverage.discoveredFiles.toLocaleString()} file passes{coverage.complete ? " · complete" : " · resumable"}</small>
@@ -7663,6 +8623,7 @@ function DataWorkspace({
   </section>;
 
   return <div className="content-page data-page training-evolution-page" data-training-active={stopState.active}>
+    <PluginRuntimeSlot slot="training.before" />
     <div className="content-page__title"><div>
       <button className="content-page__back" aria-label="Back to conversation" onClick={onBack}><Icon name="arrow" size={13} className="map-arrow-back" /> Conversation</button>
       <h1>Training &amp; Evolution</h1>
@@ -7670,13 +8631,16 @@ function DataWorkspace({
     {foregroundTurnActive ? <div className="data-foreground-queue-note" role="status"><Icon name="chat" size={15} />
       <span>Current reply continues. New learning joins the shared queue.</span></div> : null}
     <LearningWorkspace brainId={brain.id} embedded api={window.omni?.learning} questions={window.omni?.questions}
-      data={window.omni?.data} localTeacher={window.omni?.localTeacher} runtimeStatus={runtimeStatus}
+      data={window.omni?.data} starterMaterials={window.omni?.starterMaterials} localTeacher={window.omni?.localTeacher} runtimeStatus={runtimeStatus}
       renderImprovement={objective => <EvolutionWorkspace key={brain.id} brain={brain} objective={objective} embedded
-        onOpenPermissions={onOpenPermissions} onToast={onToast} />} />
+        nap={nap} onOpenPermissions={onOpenPermissions} onToast={onToast} />} />
+    <PluginRuntimeSlot slot="training.after" />
   </div>;
 }
 function BrainMapWorkspace({ brain, onBack }: { brain: BrainDocument; onBack: () => void }) {
-  return <WholeBrainMap brainId={brain.id} api={window.omni?.wholeBrainInspection} observeActivity={window.omni?.brain.routerActivity} onBack={onBack} />;
+  const presentation = useWorkspacePresentation();
+  return <WholeBrainMap brainId={brain.id} api={window.omni?.wholeBrainInspection} observeActivity={presentation.visible ? window.omni?.brain.routerActivity : undefined} onBack={onBack}
+    before={<PluginRuntimeSlot slot="map.before" />} after={<PluginRuntimeSlot slot="map.after" />} />;
 }
 
 
@@ -7688,11 +8652,22 @@ const nativeToolExamples = nativeSystemToolExamples(
   typeof navigator === "undefined" ? "" : navigator.platform
 );
 const protocolMeta: Record<string, { label: string; icon: IconName; action: string; args: Record<string, unknown> }> = {
+  "integration.calendar": { label: "Calendars", icon: "settings", action: "connections", args: {} },
+  "utility.calculate": { label: "Calculator", icon: "code", action: "evaluate", args: { expression: "(12 + 8) / 4" } },
+  "utility.convert": { label: "Unit & time conversions", icon: "settings", action: "list", args: {} },
+  "system.time": { label: "Date & time", icon: "activity", action: "now", args: {} },
+  "studio.schedule": { label: "Reminders & timers", icon: "activity", action: "list", args: {} },
+  "studio.tools": { label: "Tool maker", icon: "code", action: "list", args: {} },
+  "studio.configure": { label: "Omni interface settings", icon: "settings", action: "inspect", args: { operation: "interface.get" } },
+  "studio.stopwatch": { label: "Stopwatch & laps", icon: "activity", action: "list", args: {} },
+  "system.location": { label: "Location / GPS", icon: "search", action: "capabilities", args: {} },
   "system.files": { label: "System files", icon: "file", action: "list", args: { path: nativeToolExamples.directory } },
   "system.shell": { label: "System shell", icon: "terminal", action: "run", args: { command: nativeToolExamples.shellCommand, cwd: nativeToolExamples.directory } },
   "code.execute": { label: "Code runner", icon: "code", action: "run", args: { language: "python", entryPath: nativeToolExamples.pythonEntryPath, arguments: [] } },
   "web.fetch": { label: "Web fetch", icon: "download", action: "fetch", args: { url: "https://example.com", maxBytes: 1000000 } },
   "web.search": { label: "Web search", icon: "search", action: "search", args: { query: "neuromorphic computing", limit: 5 } },
+  "adobe.document": { label: "Adobe PDF documents", icon: "file", action: "connections", args: {} },
+  "adobe.creative-cloud": { label: "Creative Cloud Libraries", icon: "image", action: "accounts", args: {} },
   "browser.automation": { label: "Browser task", icon: "expand", action: "task", args: { url: "https://example.com" } },
   "device.input": { label: "Device input", icon: "activity", action: "move-pointer", args: { x: 640, y: 360 } },
   "modality.imagine": { label: "Imagination", icon: "sparkles", action: "generate", args: { modality: "image", conceptIds: [] } },
@@ -7734,15 +8709,25 @@ function mergeToolPermissionDefaults(
   return [...known, ...unknown];
 }
 
-function ToolsWorkspace({
+export function ToolsWorkspace({
   brain,
   onBrainChange,
-  onToast
+  onToast,
+  connectedAppsRequest
 }: {
   brain: BrainDocument;
   onBrainChange: (brain: BrainDocument) => void;
   onToast: (message: string) => void;
+  connectedAppsRequest?: number;
 }) {
+  const domId = useWorkspaceDomIds();
+  const toolsRoot = useRef<HTMLDivElement>(null);
+  const connectedApps = useRef<HTMLDivElement>(null), consumedConnectedAppsRequest = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (connectedAppsRequest === undefined || consumedConnectedAppsRequest.current === connectedAppsRequest) return;
+    connectedApps.current?.scrollIntoView({ block: "start" });
+    consumedConnectedAppsRequest.current = connectedAppsRequest;
+  }, [connectedAppsRequest]);
   const [permissions, setPermissions] = useState<ToolPermissionRecord[]>(() =>
     mergeToolPermissionDefaults(brain.toolPermissions, brain.createdAt)
   );
@@ -7761,10 +8746,23 @@ function ToolsWorkspace({
   const [approvalToken, setApprovalToken] = useState("");
   const [executionReview, setExecutionReview] = useState<ToolExecutionResult>();
   const [running, setRunning] = useState(false);
-  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
-  const [mcpRegistry, setMcpRegistry] = useState<McpRegistrySummary>({ enabled: true, instanceEnabled: true, servers: [] });
+  const [mcpServerValues, setMcpServers] = useState<McpServerSummary[]>([]);
+  const [mcpRegistryValue, setMcpRegistry] = useState<McpRegistrySummary>({ enabled: true, instanceEnabled: true, servers: [] });
+  const [mcpRegistryOwner, setMcpRegistryOwner] = useState("");
+  const [mcpReadyValue, setMcpStatusReady] = useState(false);
+  const [mcpErrorValue, setMcpStatusError] = useState("");
+  const currentMcpOwner = mcpRegistryOwner === brain.id;
+  const mcpServers = currentMcpOwner ? mcpServerValues.filter(server => server.brainId === brain.id) : [];
+  const googleWorkspaceServer = mcpServers.find(server => server.googleWorkspace && server.effectiveEnabled) ??
+    mcpServers.find(server => server.googleWorkspace);
+  const mcpRegistry = currentMcpOwner ? mcpRegistryValue : { enabled: true, instanceEnabled: true, servers: [] };
+  const mcpStatusReady = currentMcpOwner && mcpReadyValue, mcpStatusError = currentMcpOwner ? mcpErrorValue : "";
   const [mcpForAll, setMcpForAll] = useState(true);
-  const [mcpId, setMcpId] = useState("");
+  const [mcpExcludedIds, setMcpExcludedIds] = useState<string[]>([]);
+  const [mcpInstances, setMcpInstances] = useState<Array<Pick<BrainSummary, "id" | "name">>>([]);
+  const [mcpInstancesBusy, setMcpInstancesBusy] = useState(false), [mcpInstancesError, setMcpInstancesError] = useState("");
+  const mcpInstancesPending = useRef<object | null>(null);
+  const [mcpId, setMcpId] = useState(() => `custom-${globalThis.crypto.randomUUID().slice(0, 8)}`);
   const [mcpLabel, setMcpLabel] = useState("");
   const [mcpTransport, setMcpTransport] = useState<McpTransport>("http");
   const [mcpUrl, setMcpUrl] = useState("");
@@ -7772,17 +8770,35 @@ function ToolsWorkspace({
   const [mcpArgs, setMcpArgs] = useState("");
   const [mcpToken, setMcpToken] = useState("");
   const [mcpEnvironmentText, setMcpEnvironmentText] = useState("");
+  const [mcpEditorOpen, setMcpEditorOpen] = useState(false);
   const [integrationBusy, setIntegrationBusy] = useState(false);
+  const [confirmMcpRemoval, setConfirmMcpRemoval] = useState("");
   const [approvalTimeout, setApprovalTimeout] = useState("30");
+  const approvalTimeoutSaved = useRef("30"), approvalTimeoutDraft = useRef("30"), settingsReadVersion = useRef(0);
+  const adoptApprovalTimeout = (seconds: number): void => {
+    const next = String(seconds), dirty = approvalTimeoutDraft.current !== approvalTimeoutSaved.current;
+    approvalTimeoutSaved.current = next;
+    if (!dirty) { approvalTimeoutDraft.current = next; setApprovalTimeout(next); }
+  };
+  const creativeCloud = useCreativeCloudAvailability(window.omni?.adobeDocuments?.creativeCloud);
+  const visiblePermissions = permissions.filter(permission => permission.toolId === "adobe.creative-cloud" ? creativeCloud.configured
+    : permission.toolId === "adobe.document" ? creativeCloud.pdfConfigured : true);
+  const selectedToolAvailable = selectedTool === "adobe.creative-cloud" ? creativeCloud.configured
+    : selectedTool === "adobe.document" ? creativeCloud.pdfConfigured : true;
+  const integrationOwner = useRef<object | null>(null);
+  const integrationPending = useRef<object | null>(null), integrationToast = useRef(onToast);
+  integrationToast.current = onToast;
+  const registryObserver = useRef<ReturnType<typeof observeConnectedAppRegistry> | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
+    const settingsVersion = settingsReadVersion.current;
     setPermissions(mergeToolPermissionDefaults(brain.toolPermissions, brain.createdAt));
     if (!window.omni) return () => {
       active = false;
     };
     void window.omni.tool.listPermissions(brain.id).then((records) => {
-      if (active) setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
+      if (active && settingsVersion === settingsReadVersion.current) setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
     }).catch((error: unknown) => {
       if (active) onToast(error instanceof Error ? error.message : "Tool permissions could not load.");
     });
@@ -7793,11 +8809,27 @@ function ToolsWorkspace({
 
   useEffect(() => {
     let active = true;
+    const settingsVersion = settingsReadVersion.current;
     if (window.omni) void window.omni.tool.descriptions(brain.id).then(page => {
-      if (active && page.brainId === brain.id) setToolDescriptions(page.tools);
+      if (active && settingsVersion === settingsReadVersion.current && page.brainId === brain.id) setToolDescriptions(page.tools);
     }).catch(reason => { if (active) onToast(reason instanceof Error ? reason.message : "Tool action descriptions could not load."); });
     return () => { active = false; };
   }, [brain.id, brain.toolPermissions, toolDescriptionRevision, onToast]);
+
+  useEffect(() => {
+    const api = window.omni;
+    if (!api?.pluginRuntime?.onEvent) return;
+    let active = true, revision = 0;
+    const unsubscribe = api.pluginRuntime.onEvent(event => {
+      if (event.brainId !== brain.id || event.kind !== "tools") return;
+      const current = ++revision;
+      void Promise.all([api.tool.listPermissions(brain.id), api.tool.descriptions(brain.id)]).then(([records, page]) => {
+        if (!active || revision !== current || page.brainId !== brain.id) return;
+        setPermissions(mergeToolPermissionDefaults(records, brain.createdAt)); setToolDescriptions(page.tools);
+      }).catch(error => { if (active && revision === current) onToast(conciseUiMessage(error, "New tool permissions could not refresh.")); });
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [brain.id, brain.createdAt, onToast]);
 
   const selectedDescription = toolDescriptions.find(value => value.id === selectedTool);
   useEffect(() => {
@@ -7805,23 +8837,74 @@ function ToolsWorkspace({
   }, [action, selectedDescription]);
 
   useEffect(() => {
-    if (!window.omni) return;
-    let active = true;
-    void Promise.all([
-      window.omni.mcp.registry(brain.id),
-      window.omni.tool.preferences()
-    ]).then(([registry, preferences]) => {
-      if (!active) return;
-      setMcpRegistry(registry);
-      setMcpServers(registry.servers);
-      setApprovalTimeout(String(preferences.approvalTimeoutSeconds));
-    }).catch((error) => onToast(error instanceof Error ? error.message : "Integration settings could not load."));
-    return () => {
-      active = false;
-    };
-  }, [brain.id, onToast]);
+    const api = window.omni; if (!api) return;
+    const owner = {}; integrationOwner.current = owner;
+    setRunning(false); setApprovalToken(""); setExecutionReview(undefined); setResultText("");
+    setMcpRegistryOwner(brain.id);
+    setMcpStatusReady(false); setMcpStatusError(""); setMcpServers([]);
+    setMcpRegistry({ enabled: true, instanceEnabled: true, servers: [] });
+    setMcpEditorOpen(false); setConfirmMcpRemoval(""); setMcpExcludedIds([]);
+    setMcpToken(""); setMcpEnvironmentText(""); setMcpInstances([]); setMcpInstancesError("");
+    integrationPending.current = null; mcpInstancesPending.current = null;
+    setIntegrationBusy(false); setMcpInstancesBusy(false);
+    const observer = observeConnectedAppRegistry(brain.id, api.mcp, registry => {
+      if (integrationOwner.current !== owner) return;
+      setMcpRegistry(registry); setMcpServers(registry.servers); setMcpStatusReady(true); setMcpStatusError(""); setToolDescriptionRevision(value => value + 1);
+      const settingsVersion = settingsReadVersion.current;
+      void api.tool.listPermissions(brain.id).then(records => {
+        if (integrationOwner.current === owner && settingsVersion === settingsReadVersion.current) setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
+      }).catch(error => { if (integrationOwner.current === owner) integrationToast.current(conciseUiMessage(error, "Connected-app permissions could not refresh.")); });
+    }, error => { if (integrationOwner.current === owner) setMcpStatusError(conciseUiMessage(error, "Connected-app status could not refresh.")); });
+    registryObserver.current = observer;
+    const refreshLibraryRegistry = () => void observer.refresh();
+    window.addEventListener(MCP_LIBRARY_CHANGED_EVENT, refreshLibraryRegistry);
+    const settingsVersion = settingsReadVersion.current;
+    void api.tool.preferences().then(preferences => {
+      if (integrationOwner.current === owner && settingsVersion === settingsReadVersion.current) adoptApprovalTimeout(preferences.approvalTimeoutSeconds);
+    }).catch(error => { if (integrationOwner.current === owner) integrationToast.current(conciseUiMessage(error, "Integration settings could not load.")); });
+    return () => { window.removeEventListener(MCP_LIBRARY_CHANGED_EVENT, refreshLibraryRegistry);
+      if (integrationOwner.current === owner) integrationOwner.current = null;
+      if (registryObserver.current === observer) registryObserver.current = undefined; observer.close(); };
+  }, [brain.id, brain.createdAt]);
+  useSettingsDomainRefresh(brain.id, ["tool-policy.set", "tool-preferences.update", "mcp.", "plugins."], async event => {
+    const api = window.omni, owner = integrationOwner.current, version = ++settingsReadVersion.current;
+    if (!api || !owner) return;
+    try {
+      if (event.operation.startsWith("mcp.") || event.operation.startsWith("plugins.")) await registryObserver.current?.refresh();
+      const [records, descriptions, preferences] = await Promise.all([api.tool.listPermissions(brain.id), api.tool.descriptions(brain.id), api.tool.preferences()]);
+      if (integrationOwner.current !== owner || version !== settingsReadVersion.current || descriptions.brainId !== brain.id) return;
+      setPermissions(mergeToolPermissionDefaults(records, brain.createdAt)); setToolDescriptions(descriptions.tools);
+      adoptApprovalTimeout(preferences.approvalTimeoutSeconds);
+      if (event.operation === "tool-policy.set") { setApprovalToken(""); setExecutionReview(undefined); }
+    } catch { if (integrationOwner.current === owner && version === settingsReadVersion.current) integrationToast.current("Tool settings could not refresh."); }
+  });
+
+  const openIntegrationSetup = (id: "creative-cloud-connections" | "custom-integration-maker" | "connected-app-adder") => {
+    if (id === "connected-app-adder") void creativeCloud.refresh();
+    const target = toolsRoot.current?.querySelector<HTMLElement>(`[id="${domId(id)}"]`); if (!target) { onToast("This integration setup is unavailable in this preview."); return; }
+    const disclosure = target instanceof HTMLDetailsElement ? target : target.querySelector<HTMLDetailsElement>(".plugin-manager__maker");
+    if (disclosure) disclosure.open = true;
+    target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    (disclosure?.querySelector<HTMLElement>("summary") ?? target).focus({ preventScroll: true });
+  };
+
+  const readMcpInstances = async () => {
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api || !owner || mcpInstancesPending.current === owner) return;
+    mcpInstancesPending.current = owner; setMcpInstancesBusy(true); setMcpInstancesError("");
+    try {
+      const values = await api.brain.list();
+      if (integrationOwner.current === owner) setMcpInstances(values.map(({ id, name }) => ({ id, name })));
+    } catch (error) { if (integrationOwner.current === owner) setMcpInstancesError(conciseUiMessage(error, "Saved instance names could not load.")); }
+    finally { if (mcpInstancesPending.current === owner) mcpInstancesPending.current = null;
+      if (integrationOwner.current === owner) setMcpInstancesBusy(false); }
+  };
 
   const chooseTool = (toolId: string) => {
+    if (toolId === "system.elevation") {
+      setSelectedTool("system.shell"); setAction("capabilities"); setArgumentsText("{}");
+      setResultText(""); setApprovalToken(""); setExecutionReview(undefined); return;
+    }
     const meta = protocolMeta[toolId] ?? {
       label: permissions.find((item) => item.toolId === toolId)?.label ?? toolId,
       icon: "terminal" as const,
@@ -7837,6 +8920,7 @@ function ToolsWorkspace({
   };
 
   const setPermission = async (toolId: string, level: PermissionLevel) => {
+    settingsReadVersion.current++;
     if (!window.omni) {
       setPermissions((current) => current.map((item) => (item.toolId === toolId ? { ...item, level } : item)));
       onToast("Demo permission changed visually; no tool executor is connected.");
@@ -7863,7 +8947,8 @@ function ToolsWorkspace({
   };
 
   const execute = async () => {
-    if (!window.omni) {
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api) {
       setResultText("Design preview only. Tool execution requires the packaged desktop runtime.");
       return;
     }
@@ -7873,13 +8958,14 @@ function ToolsWorkspace({
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         throw new Error("Arguments must be a JSON object.");
       }
-      const result = await window.omni.tool.execute({
+      const result = await api.tool.execute({
         brainId: brain.id,
         toolId: selectedTool,
         action,
         arguments: parsed as Record<string, unknown>,
         approvalToken: approvalToken || undefined
       });
+      if (integrationOwner.current !== owner) return;
       if (result.state === "approval-required" && result.approvalToken) {
         setApprovalToken(result.approvalToken);
         setExecutionReview(result);
@@ -7894,12 +8980,19 @@ function ToolsWorkspace({
             ? JSON.stringify(result.output ?? { state: "complete" }, null, 2)
             : result.error ?? "Tool failed without an error message."
         );
-        onBrainChange(await window.omni.brain.get(brain.id));
+        const currentBrain = await api.brain.get(brain.id);
+        if (integrationOwner.current !== owner) return;
+        onBrainChange(currentBrain);
+        if (selectedTool === "studio.tools") {
+          const records = await api.tool.listPermissions(brain.id);
+          if (integrationOwner.current !== owner) return;
+          setPermissions(mergeToolPermissionDefaults(records, brain.createdAt)); setToolDescriptionRevision(value => value + 1);
+        }
       }
     } catch (error) {
-      setResultText(error instanceof Error ? error.message : "Tool invocation failed.");
+      if (integrationOwner.current === owner) setResultText(error instanceof Error ? error.message : "Tool invocation failed.");
     } finally {
-      setRunning(false);
+      if (integrationOwner.current === owner) setRunning(false);
     }
   };
 
@@ -7914,20 +9007,22 @@ function ToolsWorkspace({
   };
 
   const addMcpServer = async () => {
-    if (!window.omni) return;
-    setIntegrationBusy(true);
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api || !owner || integrationPending.current === owner) return;
+    integrationPending.current = owner; setIntegrationBusy(true);
     try {
       let environment: Record<string, string> | undefined;
       if (mcpTransport === "stdio" && mcpEnvironmentText.trim()) {
         try { environment = JSON.parse(mcpEnvironmentText) as Record<string, string>; }
         catch { throw new Error("Local server variables must be a valid JSON name/value object."); }
       }
-      const added = await window.omni.mcp.add({
+      const added = await api.mcp.add({
         brainId: brain.id,
         id: mcpId.trim(),
         label: mcpLabel.trim() || mcpId.trim(),
         transport: mcpTransport,
         scope: mcpForAll ? "all" : "instance",
+        ...(mcpForAll && mcpExcludedIds.length ? { disabledBrainIds: mcpExcludedIds } : {}),
         ...(mcpTransport === "http"
           ? { url: mcpUrl.trim(), bearerToken: mcpToken.trim() || undefined }
           : {
@@ -7936,87 +9031,115 @@ function ToolsWorkspace({
               ...(environment ? { environment } : {})
             })
       });
+      if (integrationOwner.current !== owner) return;
+      if (added.brainId !== brain.id) throw new Error("The added connection returned another instance.");
       setMcpServers((current) => [...current.filter((item) => item.id !== added.id), added]);
-      setMcpToken("");
-      setMcpEnvironmentText("");
-      const next = await window.omni.tool.listPermissions(brain.id);
+      setMcpToken(""); setMcpEnvironmentText(""); setMcpEditorOpen(false);
+      await registryObserver.current?.refresh();
+      const next = await api.tool.listPermissions(brain.id);
+      if (integrationOwner.current !== owner) return;
       setPermissions(mergeToolPermissionDefaults(next, brain.createdAt));
-      onBrainChange(await window.omni.brain.get(brain.id));
+      const current = await api.brain.get(brain.id); if (integrationOwner.current !== owner) return;
+      onBrainChange(current);
       onToast(added.connected ? `Connected ${added.label} · ${added.tools.length} tools · ${added.schemaLearning === "complete" ? "capabilities learned" : "capability learning pending"}`
         : `Added ${added.label} · ${added.authentication?.state === "required" ? "sign-in needed" : "connection pending"}`);
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "MCP server could not connect.");
+      if (integrationOwner.current === owner) onToast(conciseUiMessage(error, "The app could not connect."));
     } finally {
-      setIntegrationBusy(false);
+      if (integrationPending.current === owner) integrationPending.current = null;
+      if (integrationOwner.current === owner) setIntegrationBusy(false);
+    }
+  };
+
+  const connectGoogleWorkspace = async (): Promise<void> => {
+    const mcp = window.omni?.mcp, owner = integrationOwner.current;
+    if (!mcp?.connectGoogleWorkspace || !owner || integrationPending.current === owner) return;
+    integrationPending.current = owner; setIntegrationBusy(true);
+    try {
+      await mcp.connectGoogleWorkspace(brain.id);
+      if (integrationOwner.current !== owner) return;
+      onToast("Finish connecting Google Workspace in your browser.");
+      await registryObserver.current?.refresh();
+    } catch (error) {
+      if (integrationOwner.current === owner) onToast(conciseUiMessage(error, "Google Workspace could not connect."));
+    } finally {
+      if (integrationPending.current === owner) integrationPending.current = null;
+      if (integrationOwner.current === owner) setIntegrationBusy(false);
     }
   };
 
   const configureMcp = async (request: McpRegistryUpdateRequest): Promise<void> => {
-    if (!window.omni || integrationBusy) return;
-    setIntegrationBusy(true);
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api || !owner || integrationPending.current === owner) return;
+    integrationPending.current = owner; setIntegrationBusy(true);
     try {
-      await window.omni.mcp.configure(request);
-      const registry = await window.omni.mcp.registry(brain.id);
-      setMcpRegistry(registry);
-      setMcpServers(registry.servers);
-      setPermissions(mergeToolPermissionDefaults(await window.omni.tool.listPermissions(brain.id), brain.createdAt));
+      await api.mcp.configure(request);
+      if (integrationOwner.current === owner) await registryObserver.current?.refresh();
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "MCP access could not be changed.");
+      if (integrationOwner.current === owner) onToast(conciseUiMessage(error, "App access could not be changed."));
     } finally {
-      setIntegrationBusy(false);
+      if (integrationPending.current === owner) integrationPending.current = null;
+      if (integrationOwner.current === owner) setIntegrationBusy(false);
     }
   };
 
   const removeMcpServer = async (serverId: string) => {
-    if (!window.omni) return;
-    setIntegrationBusy(true);
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api || !owner || integrationPending.current === owner) return;
+    integrationPending.current = owner; setIntegrationBusy(true);
     try {
-      await window.omni.mcp.remove(brain.id, serverId);
-      setMcpServers((current) => current.filter((item) => item.id !== serverId));
-      setPermissions(mergeToolPermissionDefaults(await window.omni.tool.listPermissions(brain.id), brain.createdAt));
+      await api.mcp.remove(brain.id, serverId);
+      if (integrationOwner.current === owner) { setConfirmMcpRemoval(""); await registryObserver.current?.refresh(); }
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "MCP server could not be removed.");
+      if (integrationOwner.current === owner) onToast(conciseUiMessage(error, "The app connection could not be removed."));
     } finally {
-      setIntegrationBusy(false);
+      if (integrationPending.current === owner) integrationPending.current = null;
+      if (integrationOwner.current === owner) setIntegrationBusy(false);
     }
   };
 
   const refreshMcpServer = async (serverId: string): Promise<void> => {
-    if (!window.omni || integrationBusy) return;
-    setIntegrationBusy(true);
+    const api = window.omni, owner = integrationOwner.current;
+    if (!api || !owner || integrationPending.current === owner) return;
+    integrationPending.current = owner; setIntegrationBusy(true);
     try {
-      const refreshed = await window.omni.mcp.refresh(brain.id, serverId);
+      const refreshed = await api.mcp.refresh(brain.id, serverId);
+      if (integrationOwner.current !== owner) return;
+      if (refreshed.brainId !== brain.id || refreshed.id !== serverId) throw new Error("The refreshed connection returned another app or instance.");
       setMcpServers((current) => [
         ...current.filter((item) => item.id !== refreshed.id),
         refreshed
       ]);
-      setPermissions(
-        mergeToolPermissionDefaults(
-          await window.omni.tool.listPermissions(brain.id),
-          brain.createdAt
-        )
-      );
-      onBrainChange(await window.omni.brain.get(brain.id));
+      const permissions = await api.tool.listPermissions(brain.id); if (integrationOwner.current !== owner) return;
+      setPermissions(mergeToolPermissionDefaults(permissions, brain.createdAt));
+      const current = await api.brain.get(brain.id); if (integrationOwner.current !== owner) return;
+      onBrainChange(current);
       onToast(
         refreshed.connected
           ? `Refreshed ${refreshed.label}; ${refreshed.tools.length} typed tools are available.`
           : `${refreshed.label} refreshed but is not connected${refreshed.error ? `: ${refreshed.error}` : "."}`
       );
     } catch (error) {
-      onToast(error instanceof Error ? error.message : "MCP server could not be refreshed.");
+      if (integrationOwner.current === owner) onToast(conciseUiMessage(error, "The app connection could not be refreshed."));
     } finally {
-      setIntegrationBusy(false);
+      if (integrationPending.current === owner) integrationPending.current = null;
+      if (integrationOwner.current === owner) setIntegrationBusy(false);
     }
   };
 
   const saveApprovalTimeout = async () => {
     if (!window.omni) return;
+    const api = window.omni, owner = integrationOwner.current, version = settingsReadVersion.current, submitted = approvalTimeoutDraft.current;
     try {
-      const value = await window.omni.tool.setPreferences({
-        approvalTimeoutSeconds: Number(approvalTimeout)
+      const value = await api.tool.setPreferences({
+        approvalTimeoutSeconds: Number(submitted)
       });
-      setApprovalTimeout(String(value.approvalTimeoutSeconds));
-      onToast(`Ask approvals now wait ${value.approvalTimeoutSeconds} seconds.`);
+      if (integrationOwner.current !== owner) return;
+      const actual = version === settingsReadVersion.current ? value : await api.tool.preferences();
+      if (integrationOwner.current !== owner) return;
+      approvalTimeoutSaved.current = String(actual.approvalTimeoutSeconds);
+      if (approvalTimeoutDraft.current === submitted) { approvalTimeoutDraft.current = approvalTimeoutSaved.current; setApprovalTimeout(approvalTimeoutSaved.current); }
+      onToast(`Ask approvals now wait ${actual.approvalTimeoutSeconds} seconds.`);
     } catch (error) {
       onToast(error instanceof Error ? error.message : "Approval timeout could not be saved.");
     }
@@ -8025,20 +9148,22 @@ function ToolsWorkspace({
   const onPluginNotice = (message: string): void => {
     onToast(message);
     setToolDescriptionRevision(value => value + 1);
+    const owner = integrationOwner.current;
     if (window.omni) void window.omni.tool.listPermissions(brain.id).then(records => {
-      setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
+      if (owner && integrationOwner.current === owner) setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
     }).catch(error => onToast(error instanceof Error ? error.message : "Current tool permissions could not refresh."));
   };
 
   return (
-    <div className="content-page tools-page">
+    <div ref={toolsRoot} className="content-page tools-page">
       <div className="content-page__title">
         <div>
           <span className="eyebrow-text">VISIBLE CAPABILITIES</span>
           <h1>Tools & permissions</h1>
           <p>Every tool protocol is explicit, permissioned per brain, and recorded in the operational journal.</p>
         </div>
-        <span className="pack-status"><i /> {permissions.filter((item) => item.level !== "off").length} enabled</span>
+        <Button kind="secondary" icon="plus" onClick={() => openIntegrationSetup("connected-app-adder")}>Add connected app</Button>
+        <span className="pack-status"><i /> {visiblePermissions.filter((item) => item.level !== "off").length} tools enabled</span>
       </div>
       <div className="tools-layout">
         <section className="surface permission-surface">
@@ -8046,38 +9171,43 @@ function ToolsWorkspace({
             <div><h2>Authority matrix</h2><p>Ask is the recommended default for consequential actions.</p></div>
             <span className="permission-legend">OFF · ASK · AUTO · FULL</span>
           </div>
-          <div className="permission-list">
-            {permissions.map((permission) => {
-              const meta = protocolMeta[permission.toolId] ?? { label: permission.label, icon: "terminal" as const };
+          <PermissionGroups permissions={visiblePermissions} selectedTool={selectedTool} renderPermission={(permission) => {
+              const isElevation = permission.toolId === "system.elevation";
+              const meta = isElevation ? { label: "Administrator access", icon: "terminal" as const }
+                : protocolMeta[permission.toolId] ?? { label: permission.label, icon: "terminal" as const };
               return (
                 <div key={permission.toolId} className={cx("permission-row", selectedTool === permission.toolId && "is-selected")}>
-                  <button className="permission-row__identity" disabled={running} onClick={() => chooseTool(permission.toolId)}>
-                    <span><Icon name={meta.icon} size={17} /></span>
-                    <span><strong>{meta.label}</strong><small>{permission.toolId}</small></span>
+                  <button className="permission-row__identity" disabled={running} onClick={() => chooseTool(permission.toolId)}
+                    title={isElevation ? "Inspect this computer's administrator-access support" : undefined}>
+                    <span><ToolGlyph declaredIcon={toolDescriptions.find(value => value.id === permission.toolId)?.icon} fallback={meta.icon} size={17} /></span>
+                    <span><strong>{permissionToolLabel(permission.toolId, meta.label)}</strong><small>{isElevation ? "Always skips extra app approval only; OS consent still applies." : permission.toolId}</small></span>
                   </button>
                   <div className="segmented segmented--permissions">
-                    {(["off", "ask", "auto", "full"] as const).map((level) => (
+                    {(isElevation ? ["off", "ask", "full"] as const : ["off", "ask", "auto", "full"] as const).map((level) => (
                       <button
                         key={level}
-                        className={permission.level === level ? "is-active" : ""}
+                        className={permission.level === level || isElevation && level === "ask" && permission.level === "auto" ? "is-active" : ""}
+                        aria-pressed={permission.level === level || isElevation && level === "ask" && permission.level === "auto"}
+                        title={isElevation ? level === "full" ? "Always allow app-side elevation; native OS consent and policy still apply"
+                          : level === "ask" ? "Ask before each exact elevated command" : "Block elevated commands" : undefined}
                         onClick={() => void setPermission(permission.toolId, level)}
                       >
-                        {level[0]?.toUpperCase() + level.slice(1)}
+                        {isElevation && level === "full" ? "Always" : level[0]?.toUpperCase() + level.slice(1)}
                       </button>
                     ))}
                   </div>
                   <time>{relativeTime(permission.updatedAt)}</time>
                 </div>
               );
-            })}
-          </div>
-          {!permissions.length ? <div className="table-empty">No tool protocols are registered for this brain.</div> : null}
+            }} />
+          {!visiblePermissions.length ? <div className="table-empty">No tool protocols are registered for this brain.</div> : null}
           <ProcessMemorySettings brainId={brain.id} api={window.omni?.processMemory} />
         </section>
         <aside className="surface tool-console">
           <div className="tool-console__head">
-            <span><Icon name={selectedMeta.icon} size={18} /></span>
-            <div><small>TEST PROTOCOL</small><strong>{selectedMeta.label}</strong></div>
+            <span><ToolGlyph declaredIcon={selectedDescription?.actionIcons && Object.hasOwn(selectedDescription.actionIcons, action)
+              ? selectedDescription.actionIcons[action] : selectedDescription?.icon} fallback={selectedMeta.icon} size={18} /></span>
+            <div><small>TEST PROTOCOL</small><strong>{permissionToolLabel(selectedTool, selectedMeta.label)}</strong></div>
           </div>
           <ToolActionPicker description={selectedDescription} action={action} disabled={running}
             onChange={value => { setAction(value); setApprovalToken(""); setExecutionReview(undefined); }} />
@@ -8086,6 +9216,8 @@ function ToolsWorkspace({
             <textarea value={argumentsText} disabled={running} onChange={(event) => { setArgumentsText(event.target.value); setApprovalToken(""); setExecutionReview(undefined); }} rows={10} spellCheck={false} />
           </label>
           <PluginToolApprovalReviewView execution={executionReview} toolId={selectedTool} action={action} />
+          <ModelToolApprovalReviewView execution={executionReview} brainId={brain.id} toolId={selectedTool} action={action} />
+          <StudioSettingsReviewView key={`${brain.id}:${selectedTool}:${action}:${executionReview?.id ?? ""}`} execution={executionReview} brainId={brain.id} toolId={selectedTool} action={action} />
           <ActionReviewDetails execution={executionReview} />
           {approvalToken ? <Button kind="ghost" icon="close" onClick={() => void (async () => {
             if (!window.omni) return;
@@ -8095,10 +9227,10 @@ function ToolsWorkspace({
           <Button
             kind="primary"
             icon={running ? "close" : approvalToken ? "check" : "play"}
-            disabled={!running && (!action.trim() || selectedDescription?.source === "unregistered")}
+            disabled={!running && (!selectedToolAvailable || !action.trim() || selectedDescription?.source === "unregistered")}
             onClick={() => void (running ? cancelExecution() : execute())}
           >
-            {running ? "Cancel execution" : approvalToken ? "Approve & run" : "Run action"}
+            {running ? "Cancel execution" : approvalToken ? modelToolApprovalReview(executionReview, { brainId: brain.id, toolId: selectedTool, action })?.kind === "model-tool-addition" ? "Approve addition" : "Approve & run" : "Run action"}
           </Button>
           <div className="tool-output">
             <span>OUTPUT</span>
@@ -8110,53 +9242,75 @@ function ToolsWorkspace({
           </div>
         </aside>
       </div>
-      <section className="surface integration-surface">
+      <section id={domId("custom-integration-maker")} className="surface integration-surface" tabIndex={-1}>
         <PluginRuntimeSlot slot="tools" showProviderError />
         <SparseSubstrateJobsPanel />
         <PluginManager key={brain.id} brainId={brain.id} onNotice={onPluginNotice}
           onCapabilitiesChanged={pluginId => {
             setToolDescriptionRevision(value => value + 1);
+            const owner = integrationOwner.current;
+            if (window.omni) void window.omni.tool.listPermissions(brain.id).then(records => {
+              if (owner && integrationOwner.current === owner) setPermissions(mergeToolPermissionDefaults(records, brain.createdAt));
+            }).catch(error => { if (owner && integrationOwner.current === owner) onToast(conciseUiMessage(error, "Tool permissions could not refresh.")); });
             if (selectedTool.startsWith(`plugin.${pluginId}.`)) {
               if (approvalToken) setResultText("Plugin access or version changed. Submit a new exact action for review.");
               setApprovalToken(""); setExecutionReview(undefined);
             }
           }} />
       </section>
+      {creativeCloud.configured || creativeCloud.pdfConfigured ? <section className="surface integration-surface"><AdobeConnectionsPanel /></section> : null}
+      {window.omni?.calendars ? <section className="surface integration-surface"><CalendarConnectionsPanel api={window.omni.calendars} /></section> : null}
       {window.omni?.maps ? <section className="surface integration-surface"><MapConnectionPanel /></section> : null}
       {window.omni?.maps?.basemaps ? <section className="surface integration-surface"><MapBasemapPanel api={window.omni.maps.basemaps} /></section> : null}
       <section className="surface integration-surface">
         <div className="surface-title">
           <div>
-            <h2>Learning & integrations</h2>
-            <p>API teachers and MCP schemas enter durable neural learning. Credentials never enter a mind, prompt, trace, or export.</p>
+            <h2>Connected apps &amp; learning</h2>
+            <p>Link services and review access. Account credentials stay on this device.</p>
           </div>
           <label className="approval-timeout-control">
             <span>Ask wait · seconds</span>
-            <span><input type="number" min={1} max={3600} value={approvalTimeout} onChange={(event) => setApprovalTimeout(event.target.value)} /><Button onClick={() => void saveApprovalTimeout()}>Save</Button></span>
+            <span><input type="number" min={1} max={3600} value={approvalTimeout} onChange={(event) => { approvalTimeoutDraft.current = event.target.value; setApprovalTimeout(event.target.value); }} /><Button onClick={() => void saveApprovalTimeout()}>Save</Button></span>
           </label>
         </div>
         <div className="integration-grid">
           <ApiTeacherPanel brainId={brain.id} api={window.omni?.teacher} onNotice={onToast} />
-          <div className="integration-card">
+          <div className="integration-card" ref={connectedApps}>
             <div className="integration-card__head">
               <span><Icon name="terminal" size={18} /></span>
-              <div><strong>MCP tools</strong><small>Connect remote Streamable HTTP or an installed local stdio server</small></div>
+              <div><strong>Connected apps</strong><small>Connect a service or an installed local bridge</small></div>
             </div>
             <div className="mcp-access-controls">
-              <label><input type="checkbox" checked={mcpRegistry.enabled} disabled={integrationBusy}
-                onChange={event => void configureMcp({ enabled: event.target.checked })} /> MCP enabled on this device</label>
-              <label><input type="checkbox" checked={mcpRegistry.instanceEnabled} disabled={integrationBusy || !mcpRegistry.enabled}
-                onChange={event => void configureMcp({ brainId: brain.id, enabled: event.target.checked })} /> Allow MCP for {brain.name}</label>
+              <label><input type="checkbox" checked={mcpRegistry.enabled} disabled={integrationBusy || !mcpStatusReady}
+                onChange={event => void configureMcp({ enabled: event.target.checked })} /> MCP-based apps enabled on this device</label>
+              <label><input type="checkbox" checked={mcpRegistry.instanceEnabled} disabled={integrationBusy || !mcpStatusReady || !mcpRegistry.enabled}
+                onChange={event => void configureMcp({ brainId: brain.id, enabled: event.target.checked })} /> Allow MCP-based apps for {brain.name}</label>
+              <Button disabled={integrationBusy || !window.omni} onClick={() => void registryObserver.current?.refresh()}>Refresh status</Button>
             </div>
-            <McpPresetPicker disabled={integrationBusy} onChoose={(draft) => {
-                setMcpId(draft.id); setMcpLabel(draft.label); setMcpTransport(draft.transport);
+            {mcpStatusError ? <p role="alert">{mcpStatusError} Use Refresh status to try again. Any shown connection states are from the last successful read.</p>
+              : !mcpStatusReady ? <p role="status">{window.omni ? "Reading app connection status…" : "Live connection status is unavailable in this UI-only preview."}</p> : null}
+            <IntegrationAdder id={domId("connected-app-adder")} disabled={integrationBusy} creativeCloudAvailable={creativeCloud.configured}
+              loadCatalog={window.omni?.mcp?.catalog}
+              onGoogleWorkspace={window.omni?.mcp?.connectGoogleWorkspace ? () => void connectGoogleWorkspace() : undefined}
+              onBrowse={() => void creativeCloud.refresh()} onChoose={(draft) => {
+                setMcpId(availableConnectionId(draft.id, mcpServers)); setMcpLabel(draft.label); setMcpTransport(draft.transport);
                 setMcpUrl(draft.url ?? ""); setMcpCommand(draft.command); setMcpArgs(draft.args.join("\n"));
-                setMcpToken(""); setMcpEnvironmentText("");
-                onToast("Connection draft prepared. No installation, sign-in, connection or access grant has run.");
-              }} />
-            <div className="integration-fields integration-fields--three">
+                setMcpToken(""); setMcpEnvironmentText(""); setMcpExcludedIds([]); setMcpEditorOpen(true);
+              }} onCustom={() => {
+                setMcpId(`custom-${globalThis.crypto.randomUUID().slice(0, 8)}`); setMcpLabel(""); setMcpTransport("http");
+                setMcpUrl(""); setMcpCommand(""); setMcpArgs(""); setMcpToken(""); setMcpEnvironmentText(""); setMcpExcludedIds([]); setMcpEditorOpen(true);
+              }} onPluginMaker={() => openIntegrationSetup("custom-integration-maker")}
+              onCreativeCloud={() => openIntegrationSetup("creative-cloud-connections")} />
+            <details className="connected-app-setup" open={currentMcpOwner && mcpEditorOpen} onToggle={event => setMcpEditorOpen(event.currentTarget.open)}>
+              <summary>{mcpLabel ? `Set up ${mcpLabel}` : "Custom connection setup"}</summary>
+              <div className="integration-fields">
+                <label><span>Connection name</span><input value={mcpLabel} onChange={event => setMcpLabel(event.target.value)} placeholder="My service" /></label>
+                {mcpTransport === "http" ? <label><span>Service address</span><input type="url" value={mcpUrl} onChange={event => setMcpUrl(event.target.value)} placeholder="https://your-service.example/mcp" /></label>
+                  : <label><span>Installed bridge executable</span><input value={mcpCommand} onChange={event => setMcpCommand(event.target.value)} placeholder={navigator.platform.startsWith("Win") ? "C:\\Program Files\\MCP\\server.exe" : "/usr/local/bin/mcp-server"} /></label>}
+              </div>
+              <details><summary>Advanced connection details</summary>
+                <div className="integration-fields integration-fields--three">
               <label><span>Server id</span><input value={mcpId} onChange={(event) => setMcpId(event.target.value)} placeholder="coding" /></label>
-              <label><span>Label</span><input value={mcpLabel} onChange={(event) => setMcpLabel(event.target.value)} placeholder="Coding tools" /></label>
               <label>
                 <span>Connection</span>
                 <select value={mcpTransport} onChange={(event) => setMcpTransport(event.target.value as McpTransport)}>
@@ -8166,13 +9320,11 @@ function ToolsWorkspace({
               </label>
             </div>
             {mcpTransport === "http" ? (
-              <div className="integration-fields integration-fields--endpoint">
-                <label><span>HTTPS or loopback endpoint</span><input value={mcpUrl} onChange={(event) => setMcpUrl(event.target.value)} placeholder="http://127.0.0.1:3000/mcp" /></label>
+              <div className="integration-fields">
                 <label><span>Bearer token · optional</span><input type="password" autoComplete="off" value={mcpToken} onChange={(event) => setMcpToken(event.target.value)} /></label>
               </div>
             ) : (
               <div className="integration-fields integration-fields--endpoint">
-                <label><span>Absolute executable path</span><input value={mcpCommand} onChange={(event) => setMcpCommand(event.target.value)} placeholder={navigator.platform.startsWith("Win") ? "C:\\Program Files\\MCP\\server.exe" : "/usr/local/bin/mcp-server"} /></label>
                 <label><span>Arguments · one per line</span><textarea rows={3} value={mcpArgs} onChange={(event) => setMcpArgs(event.target.value)} placeholder="--workspace&#10;/absolute/project/path" /></label>
                 <details className="mcp-environment-editor"><summary>Credential environment · optional</summary>
                   <label><span>Variables · JSON name/value object</span><textarea rows={3} autoComplete="off" spellCheck={false}
@@ -8180,6 +9332,7 @@ function ToolsWorkspace({
                 </details>
               </div>
             )}
+              </details>
             <div className="integration-actions">
               <label className="mcp-add-scope"><input type="checkbox" checked={mcpForAll} onChange={event => setMcpForAll(event.target.checked)} /> Add for all instances</label>
               <Button
@@ -8188,17 +9341,39 @@ function ToolsWorkspace({
                 disabled={integrationBusy || !mcpId.trim() || (mcpTransport === "http" ? !mcpUrl.trim() : !mcpCommand.trim())}
                 onClick={() => void addMcpServer()}
               >
-                Connect server
+                Add connection
               </Button>
               <small>Each tool follows this instance’s permissions.</small>
             </div>
+            {mcpForAll ? <details className="connected-app-exclusions" onToggle={event => { if (event.currentTarget.open) void readMcpInstances(); }}>
+              <summary>Exclude specific instances</summary>
+              {mcpInstancesBusy ? <p role="status">Reading saved instances…</p> : null}
+              {mcpInstancesError ? <p role="alert">{mcpInstancesError}</p> : null}
+              <div>{mcpInstances.map(instance => <label key={instance.id}>
+                <input type="checkbox" checked={mcpExcludedIds.includes(instance.id)} disabled={integrationBusy || mcpInstancesBusy}
+                  onChange={event => { const checked = event.currentTarget.checked;
+                    setMcpExcludedIds(current => checked ? [...current, instance.id] : current.filter(id => id !== instance.id)); }} />
+                Exclude {instance.name}
+              </label>)}</div>
+              <Button disabled={mcpInstancesBusy || !window.omni} onClick={() => void readMcpInstances()}>Refresh instances</Button>
+            </details> : null}
+            </details>
+            {googleWorkspaceServer ? <details className="connected-app-account" open>
+              <summary>Google Workspace account</summary>
+              <McpAuthenticationPanel key={`${brain.id}:${googleWorkspaceServer.id}:workspace-account`}
+                brainId={brain.id} server={googleWorkspaceServer} onChanged={() => void registryObserver.current?.refresh()} />
+            </details> : null}
             <div className="mcp-server-list">
               {mcpServers.map((server) => (
                 <div key={server.id} className={server.effectiveEnabled ? "" : "mcp-server--disabled"}>
-                  <span><i className={server.connected && server.effectiveEnabled ? "is-connected" : ""} /><strong>{server.label}</strong><small>{server.tools.length} tools · {server.transport}{server.disabledReason ? ` · ${server.disabledReason}` : server.error ? ` · ${server.error}` : ""}</small></span>
+                  <span><i className={server.connected && server.effectiveEnabled ? "is-connected" : ""} /><strong>{server.label}</strong>
+                    <small className="connected-app-state">{connectedAppStatus(server)}</small>
+                    <small>{server.scope === "all" ? "Available to all instances" : "Added for this instance only"}</small>
+                    {server.disabledReason || server.error || (server.googleWorkspace && server.authentication?.error)
+                      ? <small>{server.disabledReason || server.error || server.authentication?.error}</small> : null}</span>
                   <span className="mcp-server-list__actions">
                     <label><input type="checkbox" checked={server.globallyEnabled} disabled={integrationBusy || !mcpRegistry.enabled}
-                      onChange={event => void configureMcp({ registryId: server.registryId, enabled: event.target.checked })} /> Server enabled</label>
+                      onChange={event => void configureMcp({ registryId: server.registryId, enabled: event.target.checked })} /> App enabled</label>
                     <select aria-label={`${server.label} access for ${brain.name}`} value={server.accessOverride}
                       disabled={integrationBusy || !mcpRegistry.enabled || !mcpRegistry.instanceEnabled || !server.globallyEnabled}
                       onChange={event => void configureMcp({ brainId: brain.id, registryId: server.registryId, accessOverride: event.target.value as "inherit" | "on" | "off" })}>
@@ -8207,19 +9382,31 @@ function ToolsWorkspace({
                       <option value="off">Off for this instance</option>
                     </select>
                     <Button icon="pulse" disabled={integrationBusy} onClick={() => void refreshMcpServer(server.id)}>Refresh</Button>
-                    <Button kind="danger" disabled={integrationBusy} onClick={() => void removeMcpServer(server.id)}>Remove server</Button>
+                    <Button kind="danger" disabled={integrationBusy} onClick={() => setConfirmMcpRemoval(server.id)}>Remove connection</Button>
                   </span>
-                  {server.transport === "http" ? <McpAuthenticationPanel key={`${brain.id}:${server.id}:${server.authentication?.state}:${server.credentialConfigured}`} brainId={brain.id} server={server}
-                    onChanged={() => { const api = window.omni?.mcp; if (api) void api.registry(brain.id).then(registry => { setMcpRegistry(registry); setMcpServers(registry.servers); }).catch(error => onToast(error instanceof Error ? error.message : "MCP status could not refresh.")); }} /> : null}
-                  <McpCredentialPanel key={`${brain.id}:${server.id}:credentials`} brainId={brain.id} server={server} onSaved={updated => {
+                  {confirmMcpRemoval === server.id ? <div className="connected-app-confirm-removal" role="group" aria-label={`Confirm removing ${server.label}`}>
+                    <p>Remove {server.label}{server.scope === "all" ? " from all instances on this device" : " from this instance"}? {server.googleWorkspace
+                      ? "Other Google Workspace services stay connected. Completed results stay in history."
+                      : "Its saved credentials will be removed. Completed results stay in history."}</p>
+                    <Button kind="danger" disabled={integrationBusy} onClick={() => void removeMcpServer(server.id)}>Remove {server.label}</Button>
+                    <Button disabled={integrationBusy} onClick={() => setConfirmMcpRemoval("")}>Keep connection</Button>
+                  </div> : null}
+                  <ConnectedAppCapabilities server={server} />
+                  {server.transport === "http" && !server.googleWorkspace ? <details className="connected-app-account"
+                    open={Boolean(server.authentication?.state && server.authentication.state !== "none")}>
+                    <summary>Account connection</summary>
+                    <McpAuthenticationPanel key={`${brain.id}:${server.id}:${server.authentication?.state}:${server.credentialConfigured}`} brainId={brain.id} server={server}
+                      onChanged={() => void registryObserver.current?.refresh()} />
+                  </details> : null}
+                  {!server.googleWorkspace ? <McpCredentialPanel key={`${brain.id}:${server.id}:credentials`} brainId={brain.id} server={server} onSaved={updated => {
                     setMcpServers(current => current.map(item => item.id === updated.id ? updated : item));
                     setMcpRegistry(current => ({ ...current, servers: current.servers.map(item => item.id === updated.id ? updated : item) }));
-                  }} />
+                  }} /> : null}
                   <McpHostServicesPanel brainId={brain.id} serverId={server.id} connected={server.connected} enabled={server.effectiveEnabled}
                     roots={window.omni?.mcp.roots} diagnostics={window.omni?.mcp.diagnostics} />
                 </div>
               ))}
-              {!mcpServers.length ? <small>No MCP servers connected to this mind.</small> : null}
+              {mcpStatusReady && !mcpServers.length ? <small>No app connections added yet.</small> : null}
             </div>
             <McpTasksPanel key={brain.id} brainId={brain.id} api={window.omni?.mcp.tasks} tools={window.omni?.tool} servers={mcpServers} />
           </div>
@@ -8230,58 +9417,75 @@ function ToolsWorkspace({
 }
 
 
-export function App() {
+function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summaries, setSummaries, showToast, onOpenBrain, readBrain, onDeleted, onHome, storageOperation, viewRequest, setupRequest, onPageChange, navigationRequest, onNavigationChange, visible, focused }: {
+  session: WorkspaceSession;
+  activeBrain: BrainDocument | null;
+  setActiveBrain: Dispatch<SetStateAction<BrainDocument | null>>;
+  summaries: BrainSummary[];
+  setSummaries: Dispatch<SetStateAction<BrainSummary[]>>;
+  showToast(message: string): void;
+  onOpenBrain(document: BrainDocument, sourceSession: string, view?: WorkspaceView, replace?: boolean): void;
+  readBrain(summary: BrainSummary | string): Promise<BrainDocument>;
+  onDeleted(brainId: string): void;
+  onHome(): void;
+  storageOperation: BrainStorageOperationEvent | null;
+  viewRequest?: WorkspaceViewRequest;
+  setupRequest?: number;
+  onPageChange(sessionId: string, page: AppPage): void;
+  navigationRequest?: WorkspaceNavigationRequest;
+  onNavigationChange(location: WorkspaceNavigationLocation): void;
+} & WorkspaceVisibility) {
   const demo = !window.omni;
-  const [appearance, setAppearance] = useState<AppearancePreferences>(() => {
-    const platform = typeof navigator === "undefined"
-      ? ""
-      : `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
-    try {
-      return loadAppearancePreferences(window.localStorage, platform);
-    } catch {
-      return defaultAppearanceForPlatform(platform);
-    }
-  });
-  const [systemUsesDark, setSystemUsesDark] = useState(() =>
-    typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-color-scheme: dark)").matches
-      : true
-  );
-  const [appearanceWorkspace, setAppearanceWorkspace] = useState<AppearanceWorkspacePreferences>(
-    () => {
-      try {
-        return loadAppearanceWorkspace(window.localStorage);
-      } catch {
-        return loadAppearanceWorkspace({
-          getItem: () => null,
-          setItem: () => undefined
-        });
-      }
-    }
-  );
-  const [page, setPage] = useState<AppPage>("library");
-  const [summaries, setSummaries] = useState<BrainSummary[]>(demo ? demoSummaries : []);
-  const [activeBrain, setActiveBrain] = useState<BrainDocument | null>(null);
+  const [page, setPage] = useState<AppPage>(session.kind === "brain" ? "workspace" : "library");
+  useEffect(() => { if (setupRequest && session.kind === "home") setPage("build"); }, [setupRequest, session.kind]);
+  const importOwner = useRef<string | null>(null);
+  const [importOperationId, setImportOperationId] = useState<string>();
+  const [importProgress, setImportProgress] = useState<BrainStorageOperationEvent>();
+  const [importBusy, setImportBusy] = useState(false);
+  useEffect(() => window.omni?.brain.onStorageOperation(event => {
+    if (event.kind === "import" && event.operationId === importOwner.current) setImportProgress(event);
+  }), []);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("chat");
+  useEffect(() => { if (viewRequest) setWorkspaceView(viewRequest.view); }, [viewRequest?.sequence]);
+  useEffect(() => { onPageChange(session.id, page); }, [session.id, page, onPageChange]);
+  useEffect(() => {
+    onNavigationChange({ sessionId: session.id, page, ...(page === "workspace" ? { view: workspaceView } : {}) });
+  }, [session.id, page, workspaceView, onNavigationChange]);
+  const appliedNavigationSequence = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!navigationRequest || appliedNavigationSequence.current === navigationRequest.sequence) return;
+    const target = navigationRequest?.location;
+    if (!target || target.sessionId !== session.id || (session.kind === "home" ? target.page === "workspace" : target.page !== "workspace")) return;
+    const view = target.view ?? "chat";
+    if (page === target.page && (page !== "workspace" || workspaceView === view)) {
+      // A retained owner may already be at this page: acknowledge the new sequence
+      // even when React's state setters would produce no commit.
+      appliedNavigationSequence.current = navigationRequest.sequence;
+      onNavigationChange(target);
+      return;
+    }
+    setPage(target.page);
+    if (target.page === "workspace") setWorkspaceView(view);
+  }, [navigationRequest?.sequence, session.id, session.kind, page, workspaceView, onNavigationChange]);
+  const [buildVisited, setBuildVisited] = useState(page === "build");
+  useEffect(() => { if (page === "build") setBuildVisited(true); }, [page]);
   const selectedWorkspaceView = navItems.some(item => item.id === workspaceView) ? workspaceView : "chat";
-  const [loading, setLoading] = useState(!demo);
+  // Brain sessions mount with the document already fetched by their opener.
+  // Only Home owns the initial library read; later operations set their own wait.
+  const [loading, setLoading] = useState(!demo && session.kind === "home");
   const [buildProgress, setBuildProgress] = useState<BuildProgressEvent | null>(null);
   const [activeBuildJob, setActiveBuildJob] = useState<RuntimeJob | null>(null);
   const [retryingInitialization, setRetryingInitialization] = useState(false);
   const [initializationStopIntent, setInitializationStopIntent] =
     useState<InitializationStopIntent | null>(null);
   const [confirmingInitializationCancel, setConfirmingInitializationCancel] = useState(false);
-  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
-  const toastSequence = useRef(0);
+  const createIntent = useRef<WorkspaceCreateIntent | null>(null);
+  const pendingOpen = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<
     Pick<BrainSummary, "id" | "name" | "rootId"> | null
   >(null);
   const pendingDeleteTargets = useRef<Array<Pick<BrainSummary, "id" | "name" | "rootId">>>([]);
   const [deletingInstance, setDeletingInstance] = useState(false);
-  const [storageOperation, setStorageOperation] =
-    useState<BrainStorageOperationEvent | null>(null);
-  const notificationDispatchTimes = useRef<Partial<Record<LocalNotificationOutcome, number>>>({});
-  const resolvedColorScheme = resolveColorScheme(appearance.mode, systemUsesDark);
   const initializationRecovery = activeBrain?.readiness.state === "failed"
     ? initializationRecoveryPresentation(activeBrain.readiness)
     : undefined;
@@ -8320,54 +9524,12 @@ export function App() {
     buildMetrics?.synapseDelta !== undefined ||
     buildMetrics?.diskSpace !== undefined;
 
-  useLayoutEffect(() => {
-    const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
-    document.documentElement.dataset.platform = /macintosh|mac os|macintel/i.test(platform)
-      ? "macos"
-      : /windows|win32|win64/i.test(platform)
-        ? "windows"
-        : /linux/i.test(platform)
-          ? "linux"
-          : "other";
-  }, []);
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = (event: MediaQueryListEvent | MediaQueryList): void => {
-      setSystemUsesDark(event.matches);
-    };
-    update(query);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-
   useEffect(() => {
     if (!window.omni) return;
-    return window.omni.brain.onBuild((event) => setBuildProgress(event));
-  }, []);
-
-  useEffect(() => {
-    if (!window.omni || typeof window.omni.brain.onStorageOperation !== "function") return;
-    return window.omni.brain.onStorageOperation((event) => {
-      setStorageOperation(event);
+    return window.omni.brain.onBuild((event) => {
+      if (matchWorkspaceBuildEvent(session, event, createIntent.current)) setBuildProgress(event);
     });
-  }, []);
-
-  useEffect(() => {
-    if (
-      !storageOperation ||
-      !["complete", "failed", "cancelled"].includes(storageOperation.state)
-    ) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setStorageOperation((current) =>
-        current?.operationId === storageOperation.operationId ? null : current
-      );
-    }, 5_000);
-    return () => window.clearTimeout(timer);
-  }, [storageOperation]);
+  }, [session.id]);
 
   useEffect(() => {
     const correlatedReadinessSettled =
@@ -8410,101 +9572,9 @@ export function App() {
     };
   }, [activeBrain?.id, activeBrain?.readiness.state]);
 
-  useLayoutEffect(() => {
-    applyAppearanceAttributes(document.documentElement, appearance, resolvedColorScheme);
-    try {
-      saveAppearancePreferences(window.localStorage, appearance);
-    } catch {
-      // Storage can be unavailable in hardened or ephemeral renderer profiles.
-    }
-    void window.omni?.window.setAppearance({
-      schemaVersion: 1,
-      mode: appearance.mode,
-      resolvedColorScheme,
-      layout: appearance.layout
-    }).catch(() => {
-      // DOM appearance remains functional if native chrome cannot be updated.
-    });
-  }, [appearance, resolvedColorScheme]);
-
-  useLayoutEffect(() => {
-    applyWorkspaceArrangement(document.documentElement, appearanceWorkspace.arrangement);
-    try {
-      saveAppearanceWorkspace(window.localStorage, appearanceWorkspace);
-    } catch {
-      // Presentation preferences remain active for this session if storage is unavailable.
-    }
-  }, [appearanceWorkspace]);
-
-  const showToast = useCallback((message: string) => {
-    const presentedMessage = conciseUiMessage(message);
-    setToast({ id: ++toastSequence.current, text: presentedMessage });
-    dispatchLocalNotification({
-      enabled: appearanceWorkspace.notificationsEnabled,
-      visible: document.visibilityState === "visible",
-      message: presentedMessage,
-      now: Date.now(),
-      lastDispatchedAt: notificationDispatchTimes.current,
-      environment: browserNotificationEnvironment()
-    });
-  }, [appearanceWorkspace.notificationsEnabled]);
-
-  useEffect(() => {
-    const api = window.omni?.portable; if (!api) return;
-    let current = true;
-    void api.status().then(status => {
-      if (!current) return;
-      applyPortablePresentationOnce(status, window.localStorage, value => {
-        setAppearance(value.appearance); setAppearanceWorkspace(value.workspace);
-        if (value.theme) savePluginThemeSelection(window.localStorage, value.theme);
-        else clearPluginThemeSelection(window.localStorage);
-      });
-    }).catch(error => { if (current) showToast(error instanceof Error ? error.message : "Portable appearance could not be restored."); });
-    return () => { current = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!window.omni) return;
-    const removeImported = window.omni.brain.onImported((imported) => {
-      setActiveBrain((current) => current?.id === imported.id ? imported : current);
-      void window.omni!.brain.list().then((next) => {
-        setSummaries(next);
-        setLoading(false);
-        showToast(`${imported.name} was imported into the Brain Library.`);
-      }).catch((error: unknown) => {
-        showToast(
-          error instanceof Error
-            ? `${imported.name} was imported, but the Library could not refresh: ${error.message}`
-            : `${imported.name} was imported, but the Library could not refresh.`
-        );
-      });
-    });
-    const removeImportFailed = window.omni.brain.onImportFailed((failure) => {
-      showToast(`${failure.fileName} could not be imported: ${failure.message}`);
-    });
-    return () => {
-      removeImported();
-      removeImportFailed();
-    };
-  }, []);
-
-  const changeNotifications = async (enabled: boolean): Promise<boolean> => {
-    if (!enabled) {
-      setAppearanceWorkspace((current) => ({ ...current, notificationsEnabled: false }));
-      return true;
-    }
-    const granted = await requestLocalNotifications(browserNotificationEnvironment());
-    if (!granted) {
-      showToast("Desktop notifications are unavailable or were not allowed.");
-      return false;
-    }
-    setAppearanceWorkspace((current) => ({ ...current, notificationsEnabled: true }));
-    return true;
-  };
-
   useEffect(() => {
     const brainApi = window.omni?.brain;
-    if (!brainApi || typeof brainApi.list !== "function" || page !== "library") return;
+    if (!brainApi || typeof brainApi.list !== "function" || page !== "library" || !visible) return;
     let active = true;
     void brainApi
       .list()
@@ -8520,7 +9590,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [page]);
+  }, [page, visible]);
 
   const missingLibrarySubstrateIds = summaries
     .filter(
@@ -8536,6 +9606,7 @@ export function App() {
     if (
       typeof loadPersistedSubstrate !== "function" ||
       page !== "library" ||
+      !visible ||
       !missingLibrarySubstrateIds
     ) return;
     let cancelled = false;
@@ -8554,28 +9625,27 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [missingLibrarySubstrateIds, page]);
+  }, [missingLibrarySubstrateIds, page, visible]);
 
-  const openBrain = async (summary: BrainSummary | string, nextView: WorkspaceView = "chat") => {
+  const openBrain = async (summary: BrainSummary | string, nextView?: WorkspaceView) => {
+    const intent = ++pendingOpen.current;
     setLoading(true);
     try {
-      if (typeof summary === "string" && !window.omni) throw new Error("The native instance is unavailable in this design preview.");
-      const document = window.omni
-        ? await window.omni.brain.get(typeof summary === "string" ? summary : summary.id)
-        : typeof summary !== "string" ? makeDemoBrain(summary.id, summary.name, createPresetConfig(summary.preset, summary.name)) : null;
-      if (!document) throw new Error("The native instance could not be opened.");
-      setActiveBrain(document);
-      setWorkspaceView(nextView);
-      setPage("workspace");
+      const document = await readBrain(summary);
+      if (intent === pendingOpen.current) onOpenBrain(document, session.id, nextView);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "This brain could not be opened.");
     } finally {
-      setLoading(false);
+      if (intent === pendingOpen.current) setLoading(false);
     }
   };
 
   const createBrain = async (config: BrainConfig, extras: BuilderExtras) => {
+    if (createIntent.current) throw new Error("This tab is already creating a brain.");
+    const intent = { uiRequestId: globalThis.crypto.randomUUID(), brainId: undefined as string | undefined };
+    createIntent.current = intent;
     setBuildProgress({
+      uiRequestId: intent.uiRequestId,
       sequence: 0,
       phase: "allocating",
       progress: 0.01,
@@ -8583,12 +9653,15 @@ export function App() {
     });
     let hardwareTier: HardwareTier | undefined;
     let acceleratorAvailable: boolean | undefined;
+    let stopBuildJobEvents: (() => void) | undefined;
+    try {
+    if (config.architectureChoice !== extras.architectureChoice) throw new Error("Build architecture changed; review the selected architecture again.");
     if (extras.hardware === "auto" && window.omni) {
       const profile = await window.omni.catalog.hardwareProfile();
-      hardwareTier = profile.recommendedTier;
+      hardwareTier = builderArchitectureRequest(extras.architectureChoice, extras.hardware, profile.recommendedTier).hardwareTier;
       acceleratorAvailable = profile.gpu.available;
-    } else if (extras.hardware !== "auto") {
-      hardwareTier = extras.hardware;
+    } else {
+      hardwareTier = builderArchitectureRequest(extras.architectureChoice, extras.hardware).hardwareTier;
     }
     const initialResources = extras.initialTraining
       ? extras.initialResources.map((resource) =>
@@ -8597,23 +9670,26 @@ export function App() {
             : { kind: "selection" as const, selectionId: resource.id }
         )
       : [];
-    const initialSources = extras.initialTraining
+    const initialSources = (extras.initialTraining
       ? extras.initialResources.reduce(
           (total, resource) => total + (resource.kind === "web" ? 1 : resource.itemCount),
           0
         )
-      : 0;
-    const stopBuildJobEvents = window.omni?.train.onEvent(({ job }) => {
-      if (!["ingestion", "crawl"].includes(job.kind)) return;
+      : 0) + (extras.personalized && (extras.personalizedSourceBytes ?? 0) > 0 ? 1 : 0);
+    stopBuildJobEvents = window.omni?.train.onEvent(({ job }) => {
+      if (createIntent.current !== intent || !intent.brainId || job.brainId !== intent.brainId || !["ingestion", "crawl"].includes(job.kind)) return;
       setActiveBuildJob(job);
     });
-    try {
       const document = window.omni
         ? await window.omni.brain.create({
+          uiRequestId: intent.uiRequestId,
+          personalized: extras.personalized,
           config,
           ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
           hardwareTier,
           workingMemory: {
+            personalized: extras.personalized,
+            architectureChoice: extras.architectureChoice,
             mode: config.workingMemoryMode,
             ...(config.deviceResources ? { deviceResources: config.deviceResources } : {}),
             ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
@@ -8646,13 +9722,15 @@ export function App() {
           initialResources
           })
         : makeDemoBrain(`demo-${Date.now()}`, config.name, config);
-      setActiveBrain(document);
+      if (createIntent.current !== intent) return;
+      onOpenBrain(document, session.id, "chat", true);
       setSummaries((current) => [
       {
         id: document.id,
         name: document.name,
         preset: document.config.preset,
         runtime: document.config.runtime,
+        architectureChoice: brainArchitectureChoice(document.config),
         updatedAt: document.updatedAt,
         concepts: Object.keys(document.concepts).length,
         synapses: Object.keys(document.synapses).length,
@@ -8668,12 +9746,8 @@ export function App() {
         activeMode: document.config.idleCognition,
         ...brainSummaryProvenanceFields(document)
       },
-      ...current.map((summary) =>
-        document.config.idleCognition ? { ...summary, activeMode: false } : summary
-      )
+      ...current.filter(summary => summary.id !== document.id)
       ]);
-      setWorkspaceView("chat");
-      setPage("workspace");
       showToast(
       initialResources.length > 0
         ? `${document.name} is ready; initial learning${
@@ -8687,25 +9761,28 @@ export function App() {
       if (window.omni) {
         const next = await window.omni.brain.list().catch(() => []);
         setSummaries(next);
-        for (const summary of next) {
-          if (summary.name !== config.name) continue;
-          const candidate = await window.omni.brain.get(summary.id).catch(() => undefined);
-          if (candidate?.readiness.state !== "failed") continue;
-          setActiveBrain(candidate);
-          setWorkspaceView("chat");
-          setPage("workspace");
+        // Never find a failed create by display name: simultaneous builds may
+        // have identical names. Only the producer-bound owner is eligible.
+        if (intent.brainId) {
+          const candidate = await window.omni.brain.get(intent.brainId).catch(() => undefined);
+          if (candidate?.readiness.state === "failed" && createIntent.current === intent) {
+          onOpenBrain(candidate, session.id, "chat");
           showToast(
             candidate.readiness.failure?.message ??
               "Initial learning paused and can be retried safely."
           );
           return;
+          }
         }
       }
       throw error;
     } finally {
       stopBuildJobEvents?.();
-      setActiveBuildJob(null);
-      setBuildProgress(null);
+      if (createIntent.current === intent) {
+        createIntent.current = null;
+        setActiveBuildJob(null);
+        setBuildProgress(null);
+      }
     }
   };
 
@@ -8801,23 +9878,25 @@ export function App() {
     }
   };
 
-  const importBrain = async () => {
+  const importBrain = async (selection: BrainImportSelection, operationId: string) => {
     if (!window.omni) {
-      showToast("In Electron, this opens a verified .omni bundle from your device.");
-      return;
+      throw new Error("Native brain import is available in the desktop app.");
     }
+    if (importOwner.current) throw new Error("This Home tab already owns an import.");
+    importOwner.current = operationId; setImportOperationId(operationId); setImportProgress(undefined); setImportBusy(true);
     try {
-      const document = await window.omni.brain.importFile();
+      const document = selection.kind === "file"
+        ? await window.omni.brain.importFile(operationId)
+        : await window.omni.catalog.importUrl({ url: selection.url, expectedSha256: selection.expectedSha256, operationId });
       if (document) {
-        setActiveBrain(document);
-        setPage("workspace");
+        // Import adds saved data only. Opening/loading is a separate user action, including when Auto-load is configured.
         const next = await window.omni.brain.list();
         setSummaries(next);
-        showToast(`${document.name} was imported and opened.`);
+        showToast(`${document.name} was imported into the Brain Library.`);
       }
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "The selected .omni bundle could not be imported.");
-    }
+      showToast(error instanceof Error ? error.message : "The native bundle could not be imported."); throw error;
+    } finally { if (importOwner.current === operationId) { importOwner.current = null; setImportBusy(false); } }
   };
 
   const updateActiveBrain = useCallback((document: BrainDocument) => {
@@ -8940,10 +10019,7 @@ export function App() {
               : summary
           )
       );
-      if (activeBrain?.id === result.brainId) {
-        setActiveBrain(null);
-        setPage("library");
-      }
+      onDeleted(result.brainId);
       setDeleteTarget(pendingDeleteTargets.current.shift() ?? null);
       showToast(
         `${result.name} was permanently deleted and cannot be recovered.${
@@ -8983,22 +10059,14 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
-      <PluginThemeHost />
-      <div className="mica-glow mica-glow--one" />
-      <div className="mica-glow mica-glow--two" />
-      <Titlebar
-        page={page}
-        brain={activeBrain}
-        demo={demo}
-        onLibrary={() => setPage("library")}
-        appearance={appearance}
-        appearanceWorkspace={appearanceWorkspace}
-        resolvedColorScheme={resolvedColorScheme}
-        onAppearanceChange={setAppearance}
-        onAppearanceWorkspaceChange={setAppearanceWorkspace}
-        onNotificationsChange={changeNotifications}
-      />
+    <div className="workspace-owner">
+      {buildVisited || page === "build" ? (
+        <div className="workspace-retained-page" hidden={page !== "build"} inert={page !== "build" || undefined}>
+          <WorkspacePresentationScope visible={visible && page === "build"} focused={focused && page === "build"}>
+            <SimpleBuildWizard onCancel={() => setPage("library")} onCreate={createBrain} />
+          </WorkspacePresentationScope>
+        </div>
+      ) : null}
       {page === "library" ? (
         <LibraryPage
           summaries={summaries}
@@ -9008,16 +10076,13 @@ export function App() {
           onDelete={requestSelectedDeletion}
           onExport={exportSelectedBrains}
           onBuild={() => setPage("build")}
-          onImport={() => void importBrain()}
+          onImport={importBrain}
+          importProgress={importProgress}
+          pendingImportId={importBusy ? importOperationId : undefined}
           onMerged={() => { if (window.omni) void window.omni.brain.list().then(setSummaries).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Library refresh failed.")); }}
           demo={demo}
         />
-      ) : page === "build" ? (
-        <SimpleBuildWizard
-          onCancel={() => setPage("library")}
-          onCreate={createBrain}
-        />
-      ) : initializationRunning ? (
+      ) : page === "build" ? null : initializationRunning ? (
         <main className="library-page initialization-recovery-page">
           <section className="library-empty initialization-recovery-card" role="status" aria-live="polite">
             <span className="initialization-recovery-card__icon">
@@ -9047,6 +10112,7 @@ export function App() {
             {initializationRunning!.telemetry ? (
               <TrainingTelemetryMetrics telemetry={initializationRunning!.telemetry} />
             ) : null}
+            {initializationControlBrainId ? <TrainingEventLog brainId={initializationControlBrainId} api={window.omni?.brain} job={activeInitializationJob} warning={buildProgress?.trainingLogWarning} /> : null}
             <small>{initializationRunning!.guidance}</small>
             <div className="initialization-recovery-card__actions">
               <Button
@@ -9107,7 +10173,16 @@ export function App() {
             </span>
             <h3>{initializationRecovery!.title}</h3>
             <p>{initializationRecovery!.detail}</p>
+            <TrainingEventLog brainId={activeBrain.id} api={window.omni?.brain} />
             <small>{initializationRecovery!.guidance}</small>
+            {/RCC allocation|increase[^.]*allocation/i.test(activeBrain.readiness.failure?.message ?? "") ? (
+              <details className="brain-settings-disclosure">
+                <summary>Review allocation before resuming</summary>
+                <DeviceRuntimeWorkspace key={activeBrain.id} brain={activeBrain}
+                  onBrainChange={updateActiveBrain} onToast={showToast}
+                  onOpenMainBrain={brainId => void openBrain(brainId, "settings")} />
+              </details>
+            ) : null}
             <div className="initialization-recovery-card__actions">
               <Button
                 kind="primary"
@@ -9119,7 +10194,7 @@ export function App() {
                   ? initializationRecovery!.busyLabel
                   : initializationRecovery!.actionLabel}
               </Button>
-              <Button icon="library" onClick={() => setPage("library")}>
+              <Button icon="library" onClick={onHome}>
                 Back to library
               </Button>
             </div>
@@ -9127,10 +10202,14 @@ export function App() {
         </main>
       ) : activeBrain ? (
         <WorkspaceShell
+          connectedAppsRequest={viewRequest?.connectedApps ? viewRequest.sequence : undefined}
           brain={activeBrain}
+          visible={visible}
+          focused={focused}
           view={selectedWorkspaceView}
           onView={setWorkspaceView}
-          onLibrary={() => setPage("library")}
+          onLibrary={onHome}
+          onOpenMainBrain={brainId => void openBrain(brainId, "settings")}
           onActiveModeChange={applyActiveModeResult}
           onBrainChange={updateActiveBrain}
           onToast={showToast}
@@ -9144,7 +10223,9 @@ export function App() {
           onDelete={requestSelectedDeletion}
           onExport={exportSelectedBrains}
           onBuild={() => setPage("build")}
-          onImport={() => void importBrain()}
+          onImport={importBrain}
+          importProgress={importProgress}
+          pendingImportId={importBusy ? importOperationId : undefined}
           demo={demo}
           onMerged={() => { if (window.omni) void window.omni.brain.list().then(setSummaries).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Library refresh failed.")); }}
         />
@@ -9160,6 +10241,7 @@ export function App() {
           <BrandMark size={52} />
           <strong>{buildProgress.label}</strong>
           <BuildProgressStatus progress={buildProgress} />
+          {initializationControlBrainId ? <TrainingEventLog brainId={initializationControlBrainId} api={window.omni?.brain} job={activeInitializationJob} warning={buildProgress?.trainingLogWarning} /> : null}
           {initializationControlBrainId ?? initialMaterialsBrainId ? <PluginRuntimeApprovalQueue
             key={initializationControlBrainId ?? initialMaterialsBrainId}
             brainId={(initializationControlBrainId ?? initialMaterialsBrainId)!} /> : null}
@@ -9188,7 +10270,7 @@ export function App() {
                  <div>
                    <dt>Disk space left</dt>
                    <dd>
-                     {formatBytes(buildMetrics.diskSpace.projectedRemainingBytes)}
+                     {formatStorageGb(buildMetrics.diskSpace.projectedRemainingBytes)}
                      {buildMetrics.diskSpace.paused ? " · reserve pause" : ""}
                    </dd>
                  </div>
@@ -9253,7 +10335,7 @@ export function App() {
           onConfirm={permanentlyDeleteInstance}
         />
       ) : null}
-      {storageOperation ? (
+      {storageOperation && !(page === "library" && storageOperation.operationId === importOperationId) ? (
         <aside
           className={`storage-operation-card storage-operation-card--${storageOperation.state}`}
           role="status"
@@ -9301,7 +10383,7 @@ export function App() {
             {storageOperation.diskSpace ? (
               <div>
                 <dt>Disk after operation</dt>
-                <dd>{formatBytes(storageOperation.diskSpace.projectedRemainingBytes)} free · {formatBytes(storageOperation.diskSpace.mandatoryReserveBytes)} reserve</dd>
+                <dd>{formatStorageGb(storageOperation.diskSpace.projectedRemainingBytes)} free{storageOperation.diskSpace.mandatoryReserveBytes > 0 ? ` · ${formatStorageGb(storageOperation.diskSpace.mandatoryReserveBytes)} selected reserve` : ""}</dd>
               </div>
             ) : null}
           </dl>
@@ -9334,9 +10416,328 @@ export function App() {
           ) : null}
         </aside>
       ) : null}
-      {toast ? (
-        <ToastNotice key={toast.id} text={toast.text} onDismiss={() => setToast(current => current?.id === toast.id ? null : current)} />
-      ) : null}
     </div>
   );
+}
+
+/** One native window/appearance owner; retained sessions are presentation peers. */
+export function App() {
+  const demo = !window.omni;
+  const [onboardingOpen, setOnboardingOpen] = useState(() => shouldOfferOnboarding(localTutorialStorage()));
+  const [personalizationOpen, setPersonalizationOpen] = useState(false);
+  const [modelConnectionsOpen, setModelConnectionsOpen] = useState(false);
+  const [addonsOpen, setAddonsOpen] = useState(false);
+  const [setupRequested, setSetupRequested] = useState(false);
+  const [hostingConnection, setHostingConnection] = useState<{ connected: boolean; hostName: string }>();
+  const hostingBootstrapped = useRef(false);
+  useEffect(() => {
+    const open = (): void => {
+      setAddonsOpen(false); setPersonalizationOpen(false); setOnboardingOpen(false); setModelConnectionsOpen(true);
+    };
+    window.addEventListener("omni-open-model-connections", open);
+    return () => window.removeEventListener("omni-open-model-connections", open);
+  }, []);
+  const [guidedSetup, setGuidedSetup] = useState<{ sessionId: string; sequence: number }>();
+  const setupSequence = useRef(0);
+  const { appearance, appearanceWorkspace, setAppearance, setAppearanceWorkspace, restorePresentation, dictation, setDictation,
+    accelerationEnabled, accelerationAvailable, setAccelerationEnabled } = useAppSettings(() => {
+    const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+    let appearance: AppearancePreferences, workspace: AppearanceWorkspacePreferences;
+    try { appearance = loadAppearancePreferences(window.localStorage, platform); } catch { appearance = defaultAppearanceForPlatform(platform); }
+    try { workspace = loadAppearanceWorkspace(window.localStorage); } catch { workspace = loadAppearanceWorkspace({ getItem: () => null, setItem: () => undefined }); }
+    let pluginTheme;
+    try { pluginTheme = loadPluginThemeSelection(window.localStorage); } catch { /* Legacy theme cache may be unavailable. */ }
+    return { appearance, workspace, ...(pluginTheme === undefined ? {} : { pluginTheme }) };
+  }, window.omni?.appSettings, message => showToast(message));
+  const [systemUsesDark, setSystemUsesDark] = useState(() => typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)").matches : true);
+  const [tabs, dispatchTabs] = useReducer(workspaceTabsReducer, undefined, createWorkspaceTabsState);
+  const tabsRef = useRef(tabs); tabsRef.current = tabs;
+  const [documents, setDocuments] = useState<Record<string, BrainDocument>>({});
+  const documentsRef = useRef(documents); documentsRef.current = documents;
+  const settingsMetadataReads = useRef(new Map<string, number>());
+  const deletedIds = useRef(new Set<string>());
+  useSettingsDomainRefresh("*", ["brain."], async event => {
+    const id = event.brainId, api = window.omni;
+    if (!id || !api || deletedIds.current.has(id) || !documentsRef.current[id] ||
+        !Object.values(tabsRef.current.sessions).some(session => session.kind === "brain" && session.brainId === id)) return;
+    const version = (settingsMetadataReads.current.get(id) ?? 0) + 1; settingsMetadataReads.current.set(id, version);
+    const priorConfig = JSON.stringify(documentsRef.current[id]!.config), priorName = documentsRef.current[id]!.name;
+    const fresh = await api.brain.get(id);
+    if (settingsMetadataReads.current.get(id) !== version || deletedIds.current.has(id) || fresh.id !== id) return;
+    setDocuments(current => {
+      const existing = current[id];
+      if (!existing || existing.name !== priorName || JSON.stringify(existing.config) !== priorConfig) return current;
+      // Refresh persisted configuration only. Current messages, traces, active
+      // native turns, chat input and component-local drafts retain their owner.
+      return { ...current, [id]: { ...existing, config: fresh.config, name: fresh.name, updatedAt: fresh.updatedAt } };
+    });
+  });
+  const reads = useRef(new Map<string, Promise<BrainDocument>>());
+  useEffect(() => {
+    const api = window.omni;
+    return api?.agentForks?.native?.onEvent?.(event => {
+      const id = event.parentId;
+      if (event.job?.kind !== "merge" || event.job.state !== "applied" || event.job.result?.brainId !== id ||
+          !documentsRef.current[id] || deletedIds.current.has(id)) return;
+      const request = (settingsMetadataReads.current.get(id) ?? 0) + 1;
+      settingsMetadataReads.current.set(id, request);
+      const prior = JSON.stringify(documentsRef.current[id]!.config);
+      void api.brain.get(id).then(fresh => {
+        if (fresh.id !== id || deletedIds.current.has(id) || settingsMetadataReads.current.get(id) !== request) return;
+        setDocuments(current => current[id] && JSON.stringify(current[id]!.config) === prior
+          ? { ...current, [id]: { ...current[id]!, config: fresh.config, name: fresh.name, updatedAt: fresh.updatedAt } } : current);
+      }).catch(error => console.error("Saved merge metadata refresh:", error));
+    });
+  }, []);
+  const [viewRequests, setViewRequests] = useState<Record<string, WorkspaceViewRequest>>({});
+  const viewSequence = useRef(0);
+  const [pages, setPages] = useState<Record<string, AppPage>>({});
+  const backHistory = useRef(new WorkspaceBackHistory());
+  const backInput = useRef(new WorkspaceBackInputGate());
+  const [navigationLocations, setNavigationLocations] = useState<Record<string, WorkspaceNavigationLocation>>({});
+  const [navigationRequests, setNavigationRequests] = useState<Record<string, WorkspaceNavigationRequest>>({});
+  const navigationSequence = useRef(0);
+  const [canNavigateBack, setCanNavigateBack] = useState(false);
+  const [summaries, setSummaries] = useState<BrainSummary[]>(demo ? demoSummaries : []);
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const toastSequence = useRef(0);
+  const notificationDispatchTimes = useRef<Partial<Record<LocalNotificationOutcome, number>>>({});
+  const [storageOperation, setStorageOperation] = useState<BrainStorageOperationEvent | null>(null);
+  const resolvedColorScheme = resolveColorScheme(appearance.mode, systemUsesDark);
+  const selected = focusedSession(tabs);
+  const selectedBrain = selected.kind === "brain" ? documents[selected.brainId] ?? null : null;
+  const validNavigationLocation = useCallback((location: WorkspaceNavigationLocation): boolean => {
+    const session = tabsRef.current.sessions[location.sessionId];
+    if (!session) return false;
+    if (session.kind === "home") return location.page !== "workspace";
+    return location.page === "workspace" && !deletedIds.current.has(session.brainId) && Boolean(documentsRef.current[session.brainId]);
+  }, []);
+  const navigationChanged = useCallback((location: WorkspaceNavigationLocation): void => {
+    if (!validNavigationLocation(location)) return;
+    setNavigationLocations(current => {
+      const previous = current[location.sessionId];
+      return previous?.page === location.page && previous.view === location.view ? current : { ...current, [location.sessionId]: location };
+    });
+    if (focusedSession(tabsRef.current).id === location.sessionId) {
+      backHistory.current.record(location);
+      setCanNavigateBack(backHistory.current.canBack(validNavigationLocation));
+    }
+  }, [validNavigationLocation]);
+  useEffect(() => {
+    const location = navigationLocations[selected.id];
+    if (location && validNavigationLocation(location)) backHistory.current.record(location);
+    setCanNavigateBack(backHistory.current.canBack(validNavigationLocation));
+  }, [selected.id, navigationLocations, tabs.sessions, documents, validNavigationLocation]);
+  const navigateBack = useCallback((source: WorkspaceBackSource): void => {
+    if (!backInput.current.accept(source, performance.now())) return;
+    if (dismissWorkspaceBackLayer(document) !== "none") return;
+    if (dispatchFocusedBackScope(document) !== "none") return;
+    const target = backHistory.current.back(validNavigationLocation);
+    setCanNavigateBack(backHistory.current.canBack(validNavigationLocation));
+    if (!target) return;
+    // Restore presentation of the already-retained owner only: no load, cancel,
+    // source removal or native brain operation is part of Back.
+    setNavigationRequests(current => ({ ...current, [target.sessionId]: { sequence: ++navigationSequence.current, location: target } }));
+    dispatchTabs({ type: "focus-tab", tabId: target.sessionId });
+  }, [validNavigationLocation]);
+  useEffect(() => {
+    const keydown = (event: globalThis.KeyboardEvent): void => {
+      if (document.activeElement?.tagName === "IFRAME") return;
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      const editing = Boolean(target?.closest('input, textarea, [contenteditable="true"], [role="textbox"]'));
+      if (!workspaceBackKey(event, editing, /mac/i.test(navigator.platform))) return;
+      event.preventDefault();
+      navigateBack("keyboard");
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [navigateBack]);
+  useEffect(() => {
+    if (window.omni) return;
+    return installDocumentBackGuard(window, window.history, window.location.href, () => navigateBack("browser"));
+  }, [navigateBack]);
+  useEffect(() => {
+    if (!setupRequested) return;
+    if (selected.kind === "home") {
+      setGuidedSetup({ sessionId: selected.id, sequence: ++setupSequence.current });
+      setSetupRequested(false);
+    } else dispatchTabs({ type: "new-home" });
+  }, [setupRequested, selected.id, selected.kind]);
+  const showToast = useCallback((message: string) => {
+    const text = conciseUiMessage(message);
+    setToast({ id: ++toastSequence.current, text });
+    dispatchLocalNotification({ enabled: appearanceWorkspace.notificationsEnabled, visible: document.visibilityState === "visible", message: text, now: Date.now(), lastDispatchedAt: notificationDispatchTimes.current, environment: browserNotificationEnvironment() });
+  }, [appearanceWorkspace.notificationsEnabled]);
+  useLayoutEffect(() => {
+    const platform = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+    document.documentElement.dataset.platform = /macintosh|mac os|macintel/i.test(platform) ? "macos" : /windows|win32|win64/i.test(platform) ? "windows" : /linux/i.test(platform) ? "linux" : "other";
+  }, []);
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = (event: MediaQueryListEvent | MediaQueryList): void => setSystemUsesDark(event.matches);
+    update(query); query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  useLayoutEffect(() => {
+    applyAppearanceAttributes(document.documentElement, appearance, resolvedColorScheme);
+    try { saveAppearancePreferences(window.localStorage, appearance); } catch { /* Session appearance remains active. */ }
+    void window.omni?.window.setAppearance({ schemaVersion: 1, mode: appearance.mode, resolvedColorScheme, layout: appearance.layout }).catch(() => undefined);
+  }, [appearance, resolvedColorScheme]);
+  useLayoutEffect(() => {
+    applyWorkspaceArrangement(document.documentElement, appearanceWorkspace.arrangement);
+    try { saveAppearanceWorkspace(window.localStorage, appearanceWorkspace); } catch { /* Session arrangement remains active. */ }
+  }, [appearanceWorkspace]);
+  useEffect(() => {
+    const api = window.omni?.portable; if (!api) return;
+    let current = true;
+    void api.status().then(status => {
+      if (!current) return;
+      return applyPortablePresentationOnceAsync(status, window.localStorage, async value =>
+        current && await restorePresentation({ appearance: value.appearance, workspace: value.workspace, pluginTheme: value.theme ?? null }) && current);
+    }).catch(error => { if (current) showToast(error instanceof Error ? error.message : "Portable appearance could not be restored."); });
+    return () => { current = false; };
+  }, []);
+  useEffect(() => {
+    const api = window.omni?.brain; if (!api) return;
+    const imported = api.onImported(document => {
+      if (deletedIds.current.has(document.id)) return;
+      setDocuments(current => current[document.id] ? { ...current, [document.id]: document } : current);
+      void api.list().then(setSummaries).then(() => showToast(`${document.name} was imported into the Brain Library.`)).catch(error => showToast(error instanceof Error ? error.message : "The Library could not refresh."));
+    });
+    const failed = api.onImportFailed(failure => showToast(`${failure.fileName} could not be imported: ${failure.message}`));
+    const storage = api.onStorageOperation?.(setStorageOperation);
+    return () => { imported(); failed(); storage?.(); };
+  }, []);
+  useEffect(() => {
+    if (!storageOperation || !["complete", "failed", "cancelled"].includes(storageOperation.state)) return;
+    const timer = window.setTimeout(() => setStorageOperation(current => current?.operationId === storageOperation.operationId ? null : current), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [storageOperation]);
+
+  const readBrain = useCallback(async (summary: BrainSummary | string): Promise<BrainDocument> => {
+    const id = typeof summary === "string" ? summary : summary.id;
+    if (deletedIds.current.has(id)) throw new Error("This brain was deleted.");
+    if (documentsRef.current[id]) return documentsRef.current[id];
+    const existing = reads.current.get(id); if (existing) return existing;
+    const read = (async () => {
+      const result = window.omni ? await window.omni.brain.get(id)
+        : typeof summary !== "string" ? makeDemoBrain(id, summary.name, createPresetConfig(summary.preset, summary.name)) : undefined;
+      if (deletedIds.current.has(id)) throw new Error("This brain was deleted while it was opening.");
+      if (!result) throw new Error("The native instance could not be opened.");
+      return documentsRef.current[id] ?? result;
+    })();
+    reads.current.set(id, read);
+    try { return await read; } finally { if (reads.current.get(id) === read) reads.current.delete(id); }
+  }, []);
+  const openBrain = useCallback((document: BrainDocument, sourceSession: string, view?: WorkspaceView, replace = false): void => {
+    if (deletedIds.current.has(document.id)) return;
+    const state = tabsRef.current;
+    const reveal = focusedSession(state).id === sourceSession && Boolean(paneForTab(state, sourceSession));
+    setDocuments(current => current[document.id] && !replace ? current : { ...current, [document.id]: document });
+    if (reveal && view !== undefined) setViewRequests(current => ({ ...current, [document.id]: { sequence: ++viewSequence.current, view } }));
+    dispatchTabs({ type: "open-brain", brainId: document.id, label: documentsRef.current[document.id]?.name ?? document.name, sourceHome: state.sessions[sourceSession]?.kind === "home" ? sourceSession : undefined, reveal });
+  }, []);
+  useEffect(() => {
+    const api = window.omni?.remoteHosting;
+    if (!api) return;
+    let active = true;
+    const stop = api.onConnection?.(state => { if (active) setHostingConnection(state); });
+    void api.context().then(async context => {
+      if (!active || context.mode !== "remote" || hostingBootstrapped.current) return;
+      hostingBootstrapped.current = true;
+      setOnboardingOpen(false);
+      setHostingConnection({ connected: context.connected !== false, hostName: context.host?.name ?? "Server" });
+      if (context.brainId) {
+        const brain = await readBrain(context.brainId);
+        if (active) openBrain(brain, focusedSession(tabsRef.current).id, context.page === "rcc" ? "settings" : "chat");
+      } else if (context.page === "build") setSetupRequested(true);
+    }).catch(() => { if (active) setHostingConnection({ connected: false, hostName: "Server" }); });
+    return () => { active = false; stop?.(); };
+  }, [readBrain, openBrain]);
+  const setSessionBrain = useCallback((brainId: string, update: SetStateAction<BrainDocument | null>): void => {
+    if (deletedIds.current.has(brainId)) return;
+    setDocuments(current => {
+      const next = typeof update === "function" ? update(current[brainId] ?? null) : update;
+      return next && next.id === brainId && next !== current[brainId] ? { ...current, [brainId]: next } : current;
+    });
+  }, []);
+  useEffect(() => {
+    for (const document of Object.values(documents)) {
+      const session = tabs.sessions[brainSessionId(document.id)];
+      if (session && session.label !== document.name) dispatchTabs({ type: "label", brainId: document.id, label: document.name });
+    }
+  }, [documents, tabs.sessions]);
+  const forgetBrain = useCallback((brainId: string): void => {
+    deletedIds.current.add(brainId);
+    const sessionId = brainSessionId(brainId);
+    backHistory.current.forgetSession(sessionId);
+    setNavigationLocations(current => { const next = { ...current }; delete next[sessionId]; return next; });
+    setNavigationRequests(current => { const next = { ...current }; delete next[sessionId]; return next; });
+    setCanNavigateBack(backHistory.current.canBack(validNavigationLocation));
+    setDocuments(current => { const next = { ...current }; delete next[brainId]; return next; });
+    dispatchTabs({ type: "forget-brain", brainId });
+  }, [validNavigationLocation]);
+  const pageChanged = useCallback((sessionId: string, page: AppPage): void => setPages(current => current[sessionId] === page ? current : { ...current, [sessionId]: page }), []);
+  const home = useCallback((): void => dispatchTabs({ type: "new-home" }), []);
+  useEffect(() => window.omni?.appSettings?.onInterfaceCommand?.(value => {
+    const focused = focusedSession(tabsRef.current);
+    const command = studioInterfaceCommandForBrain(value, focused.kind === "brain" ? focused.brainId : undefined);
+    if (!command || deletedIds.current.has(command.brainId)) return;
+    if (command.kind === "notice") { showToast(`Omni · ${command.text}`); return; }
+    const target = command.destination;
+    setModelConnectionsOpen(target === "models");
+    setAddonsOpen(target === "add-ons");
+    setPersonalizationOpen(target === "personalization");
+    setOnboardingOpen(target === "guide");
+    if (target === "home") { home(); return; }
+    const view: WorkspaceView | undefined = target === "conversation" ? "chat" : target === "learn" ? "data" :
+      target === "brain-map" ? "map" : target === "tools" || target === "connected-apps" ? "tools" :
+      target === "brain-settings" ? "settings" : undefined;
+    if (!view) return;
+    const sequence = ++viewSequence.current;
+    setViewRequests(current => ({ ...current, [command.brainId]: {
+      sequence, view, ...(target === "connected-apps" ? { connectedApps: true as const } : {})
+    } }));
+  }), [home, showToast]);
+  const changeNotifications = async (enabled: boolean): Promise<boolean> => {
+    if (enabled && !await requestLocalNotifications(browserNotificationEnvironment())) { showToast("Desktop notifications are unavailable or were not allowed."); return false; }
+    setAppearanceWorkspace(current => ({ ...current, notificationsEnabled: enabled })); return true;
+  };
+  const dictationContext = useMemo(() => ({ preferences: dictation, onChange: setDictation }), [dictation, setDictation]);
+  return <DictationPreferencesContext.Provider value={dictationContext}><BusyComposerActionContext.Provider
+    value={appearanceWorkspace.busyComposerAction ?? DEFAULT_BUSY_COMPOSER_ACTION}><div className="app-shell">
+    <PluginThemeHost /><div className="mica-glow mica-glow--one" /><div className="mica-glow mica-glow--two" />
+    <Titlebar page={selected.kind === "brain" ? "workspace" : pages[selected.id] ?? "library"} brain={selectedBrain} demo={demo} onLibrary={home}
+      appearance={appearance} appearanceWorkspace={appearanceWorkspace} resolvedColorScheme={resolvedColorScheme}
+      accelerationEnabled={accelerationEnabled} accelerationAvailable={accelerationAvailable} onAccelerationChange={setAccelerationEnabled}
+      onAppearanceChange={setAppearance} onAppearanceWorkspaceChange={setAppearanceWorkspace} onNotificationsChange={changeNotifications}
+      onGuide={() => { setModelConnectionsOpen(false); setAddonsOpen(false); setPersonalizationOpen(false); setOnboardingOpen(true); }}
+      onModelConnections={() => { setAddonsOpen(false); setPersonalizationOpen(false); setOnboardingOpen(false); setModelConnectionsOpen(true); }} modelConnectionsOpen={modelConnectionsOpen}
+      onPersonalization={() => { setModelConnectionsOpen(false); setAddonsOpen(false); setOnboardingOpen(false); setPersonalizationOpen(true); }} personalizationOpen={personalizationOpen}
+      onAddons={() => { setModelConnectionsOpen(false); setOnboardingOpen(false); setPersonalizationOpen(false); setAddonsOpen(true); }} addonsOpen={addonsOpen}
+      onBack={() => navigateBack("button")} canBack={canNavigateBack} />
+    {hostingConnection ? <div className="remote-hosting-status" role={hostingConnection.connected ? "status" : "alert"}>
+      {hostingConnection.connected ? `Hosted on ${hostingConnection.hostName} · compute, memory and storage are on the server`
+        : `Connection to ${hostingConnection.hostName} lost. Work may continue there. Reopen its hosted window to inspect current state; nothing was retried locally.`}
+    </div> : null}
+    <RetainedWorkspaceLayout state={tabs} dispatch={dispatchTabs} onNavigateBack={() => navigateBack("native")} renderSession={(session, visibility) =>
+      <WorkspaceSessionController session={session} activeBrain={session.kind === "brain" ? documents[session.brainId] ?? null : null}
+        setActiveBrain={update => { if (session.kind === "brain") setSessionBrain(session.brainId, update); }}
+        summaries={summaries} setSummaries={setSummaries} showToast={showToast} readBrain={readBrain} onOpenBrain={openBrain}
+        onDeleted={forgetBrain} onHome={home} onPageChange={pageChanged} storageOperation={visibility.focused ? storageOperation : null}
+        setupRequest={guidedSetup?.sessionId === session.id ? guidedSetup.sequence : undefined}
+        navigationRequest={navigationRequests[session.id]} onNavigationChange={navigationChanged}
+        viewRequest={session.kind === "brain" ? viewRequests[session.brainId] : undefined} {...visibility} />
+    } />
+    {personalizationOpen ? <PersonalizationPanel api={window.omni?.userProfile} onClose={() => setPersonalizationOpen(false)} /> : null}
+    {modelConnectionsOpen ? <ModelConnectionsPanel api={window.omni?.advice} onClose={() => setModelConnectionsOpen(false)} /> : null}
+    {addonsOpen ? <ApplicationAddonsPanel api={window.omni?.plugins} onClose={() => setAddonsOpen(false)} /> : null}
+    {onboardingOpen ? <OnboardingTour onClose={outcome => {
+      recordOnboardingOutcome(localTutorialStorage(), outcome); setOnboardingOpen(false);
+    }} onStartSetup={() => {
+      recordOnboardingOutcome(localTutorialStorage(), "completed"); setOnboardingOpen(false); setSetupRequested(true);
+    }} /> : null}
+    {toast ? <ToastNotice key={toast.id} text={toast.text} onDismiss={() => setToast(current => current?.id === toast.id ? null : current)} /> : null}
+  </div></BusyComposerActionContext.Provider></DictationPreferencesContext.Provider>;
 }

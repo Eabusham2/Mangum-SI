@@ -42,8 +42,10 @@ from .model import (
 )
 from .working_attention_paging import current_working_attention_pager
 from .operation_auto_policy import measured_perception
-from .media_randomness import media_generator, media_randn, media_codec_sample
+from .media_randomness import media_generator, media_randn, media_codec_sample, media_generator_lifetime
+from .basic_media_learning import basic_media_random, basic_speech_sampling
 from .media_canvas import MediaCanvasView
+from .standard_sensory import sensory_feedback_for
 
 
 IMAGINATION_MODALITIES = ("image", "audio", "video")
@@ -182,6 +184,15 @@ def _should_publish(completed: int, total: int, every: int) -> bool:
     return completed == 1 or completed == total or completed % max(1, every) == 0
 
 
+def _ultra_code_table(table):
+    # Ordinary tiers do not import or execute the Ultra adapter. It consumes
+    # the actual transposed owner; it never fabricates legacy packed getters.
+    if getattr(table.projection, "owner", None) is None:
+        return None
+    from . import ultra_native_modality_table
+    return ultra_native_modality_table if ultra_native_modality_table.native_owner(table) is not None else None
+
+
 class _PackedTernaryTableRead(torch.autograd.Function):
     """Read requested codes only, then update their authoritative contacts."""
 
@@ -230,6 +241,11 @@ class PackedTernaryTable(nn.Module):
     _CODE_BLOCK = 64
     _SAMPLE_BLOCK = 256
 
+    def __new__(cls, *arguments, **keywords):
+        from .native_projection_construction import construct_native_column_table
+        result = construct_native_column_table(cls, arguments, keywords)
+        return super().__new__(cls) if result is NotImplemented else result
+
     def __init__(self, rows: int, dimensions: int, *, scale: float) -> None:
         super().__init__()
         self.rows = int(rows)
@@ -245,6 +261,8 @@ class PackedTernaryTable(nn.Module):
             raise ValueError("ternary table indices must be integers")
         if bool((indices < 0).any()) or bool((indices >= self.rows).any()):
             raise IndexError("ternary table index is out of range")
+        native = _ultra_code_table(self)
+        if native is not None: return native.read(self, indices)
         trigger = self.projection._autograd_trigger
         if not self.training:
             trigger = trigger.detach()
@@ -281,6 +299,8 @@ class PackedTernaryTable(nn.Module):
 
     @torch.no_grad()
     def _read_values(self, indices):
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "read", indices)
         flat = indices.reshape(-1)
         scratch = min(flat.numel(), self._SAMPLE_BLOCK) * min(self.dimensions, PACKED_TERNARY_OUTPUT_BLOCK) * 32
         with self._compute_scope(indices.device, indices.numel() * self.dimensions * 4 + scratch, "native modality selected-code activity"):
@@ -322,10 +342,14 @@ class PackedTernaryTable(nn.Module):
     def scores(self, inputs):
         """Negative squared distance, omitting the code-independent input norm."""
         self._validate_activity(inputs)
+        native = _ultra_code_table(self)
+        if native is not None: return native.scores(self, inputs)
         return _PackedTernaryTableScores.apply(inputs, self)
 
     @torch.no_grad()
     def _scores(self, inputs):
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "scores", inputs)
         flat = inputs.reshape(-1, self.dimensions)
         samples = max(1, min(self._SAMPLE_BLOCK, (1024 * 1024) // max(1, self.rows)))
         scratch = (self.rows + min(samples, flat.shape[0]) * self.rows + min(self.rows, self._CODE_BLOCK) * min(self.dimensions, PACKED_TERNARY_OUTPUT_BLOCK) * 8) * 4
@@ -341,6 +365,8 @@ class PackedTernaryTable(nn.Module):
     @torch.no_grad()
     def nearest_indices(self, inputs):
         self._validate_activity(inputs)
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "nearest", inputs)
         flat = inputs.reshape(-1, self.dimensions)
         samples = max(1, min(self._SAMPLE_BLOCK, (1024 * 1024) // max(1, self.rows)))
         scratch = (self.rows + min(samples, flat.shape[0]) * self.rows + min(self.rows, self._CODE_BLOCK) * min(self.dimensions, PACKED_TERNARY_OUTPUT_BLOCK) * 8) * 4
@@ -355,6 +381,8 @@ class PackedTernaryTable(nn.Module):
 
     @torch.no_grad()
     def _score_input_gradient(self, gradient):
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "score-gradient", gradient)
         flat = gradient.reshape(-1, self.rows)
         scratch = (min(self.rows, self._CODE_BLOCK) * min(self.dimensions, PACKED_TERNARY_OUTPUT_BLOCK) * 8 + min(flat.shape[0], self._SAMPLE_BLOCK) * min(self.dimensions, PACKED_TERNARY_OUTPUT_BLOCK)) * 4
         with self._compute_scope(gradient.device, flat.shape[0] * self.dimensions * 4 + scratch, "native modality score backward"):
@@ -376,6 +404,8 @@ class PackedTernaryTable(nn.Module):
         if (tuple(gradient.shape) != (*indices.shape, self.dimensions)
                 or indices.dtype not in (torch.int32, torch.int64) or indices.device != gradient.device):
             raise ValueError("ternary selected-code gradient shape or values are invalid")
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "learn-selected", indices, gradient)
         projection = self.projection
         row_block, code_block, sample_block, scratch = self._learning_tile_shape(indices.numel())
         with self._compute_scope(gradient.device, scratch, "native modality selected-code learning"), packed_row_owner(projection):
@@ -472,11 +502,15 @@ class PackedTernaryTable(nn.Module):
 
     @torch.no_grad()
     def learn_from_gradient(self, gradient: torch.Tensor) -> int:
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "learn", gradient)
         with self.projection._packed_residency_scope(gradient.device), packed_row_owner(self.projection):
             return self._learn_from_gradient_impl(gradient)
 
     @torch.no_grad()
     def _learn_from_gradient_impl(self, gradient: torch.Tensor) -> int:
+        native = _ultra_code_table(self)
+        if native is not None: return native.direct(self, "learn", gradient)
         if tuple(gradient.shape) != (self.rows, self.dimensions):
             raise ValueError("ternary table gradient shape is invalid")
         if not bool(torch.isfinite(gradient).all()):
@@ -542,7 +576,13 @@ class VectorQuantizer(nn.Module):
 
 def _codec_token_logits(predicted: torch.Tensor, codebook: PackedTernaryTable) -> torch.Tensor:
     """Project a learned latent onto actual packed-codebook IDs, with no new head."""
-    if (predicted.ndim != 3 or not isinstance(codebook, PackedTernaryTable) or
+    actual_table = isinstance(codebook, PackedTernaryTable)
+    if not actual_table:
+        from .basic_tables import BasicColumnCodebook, require_basic_table
+        if type(codebook) is BasicColumnCodebook:
+            require_basic_table(codebook, kind="column-codebook")
+            actual_table = True
+    if (predicted.ndim != 3 or not actual_table or
             predicted.shape[1] != codebook.dimensions):
         raise ValueError("audio codec token projection has incompatible shapes")
     tokens = predicted.transpose(1, 2).float()
@@ -598,7 +638,13 @@ class TinyVisionEncoder(nn.Module):
         )
         self.projection = BitLinear(channels * 2, shared_dim, bias=True)
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
+    def forward(self, images: torch.Tensor, *, concept=None) -> torch.Tensor:
+        regional = sensory_feedback_for(self)
+        if regional is not None:
+            latent = images
+            for layer in tuple(self.features.children())[:-1]: latent = layer(latent)
+            base = F.normalize(self.projection(latent.mean(dim=(-2, -1))), dim=-1)
+            return regional.sensory("vision", latent, base, concept)
         features = self.features(images).flatten(1)
         return F.normalize(self.projection(features), dim=-1)
 
@@ -764,7 +810,12 @@ class TinyImageImagination(nn.Module):
         quantized, commitment = self.quantizer(latent)
         timestep = 0.55
         alpha = 1.0 - timestep * 0.72
-        noise = torch.randn_like(quantized)
+        noise = basic_media_random(self, quantized)
+        if noise is NotImplemented:
+            if hasattr(self.encoder_projection, "owner"):
+                from .ultra_native_regional import native_media_random
+                noise = native_media_random(self, quantized)
+            else: noise = torch.randn_like(quantized)
         noisy = alpha**0.5 * quantized + (1.0 - alpha) ** 0.5 * noise
         predicted_noise = self.denoiser(noisy, idea, timestep=timestep)
         diffusion_loss = F.mse_loss(predicted_noise, noise)
@@ -780,7 +831,9 @@ class TinyImageImagination(nn.Module):
         embedding = F.normalize(
             self.encoder_projection(latent.mean(dim=(-2, -1))), dim=-1
         )
-        return {
+        regional = sensory_feedback_for(self)
+        if regional is not None: embedding = regional.sensory("image", latent, embedding, idea)
+        result = {
             "reconstruction": reconstructed,
             "embedding": embedding,
             "commitment_loss": commitment,
@@ -791,14 +844,18 @@ class TinyImageImagination(nn.Module):
                 + 0.05 * diffusion_loss
             ),
         }
+        if regional is not None: result["loss"] = result["loss"] + .1 * regional.sensory_loss(embedding, idea)
+        return result
 
-    def encode(self, images: torch.Tensor) -> torch.Tensor:
+    def encode(self, images: torch.Tensor, *, concept=None) -> torch.Tensor:
         """Map an image directly into the brain's shared idea space."""
 
         latent = self.encoder(images)
-        return F.normalize(
+        base = F.normalize(
             self.encoder_projection(latent.mean(dim=(-2, -1))), dim=-1
         )
+        regional = sensory_feedback_for(self)
+        return base if regional is None else regional.sensory("image", latent, base, concept)
 
     def generate(
         self,
@@ -826,10 +883,16 @@ class TinyImageImagination(nn.Module):
         preview_steps = _preview_steps(total_steps, maximum_previews)
         for index in range(total_steps):
             _check_cancelled(cancel_check)
+            regional = sensory_feedback_for(self)
+            step_idea = idea
+            if regional is not None:
+                base = F.normalize(self.encoder_projection(latent.mean(dim=(-2, -1))), dim=-1)
+                step_idea = regional.sensory("image", latent, base, idea)
+                condition = self.idea_projection(step_idea)[:, :, None, None]
             rate = 0.35 / float(index + 1)
             prediction = self.denoiser(
                 latent + condition,
-                idea,
+                step_idea,
                 timestep=1.0 - index / float(total_steps),
             )
             latent = latent - rate * prediction
@@ -893,7 +956,12 @@ class TinyAudioCodec(nn.Module):
         # unknown suffix is zero, so predicting its IDs cannot simply copy the
         # target vectors through the noncausal latent transformer.
         length = quantized.shape[-1]
-        prefix_lengths = torch.randint(0, length, (quantized.shape[0],), device=latent.device)
+        prefix_lengths = basic_media_random(self, quantized, integer_high=length)
+        if prefix_lengths is NotImplemented:
+            if hasattr(self.encoder_projection, "owner"):
+                from .ultra_native_regional import native_media_random
+                prefix_lengths = native_media_random(self, quantized, integer_high=length)
+            else: prefix_lengths = torch.randint(0, length, (quantized.shape[0],), device=latent.device)
         unknown = torch.arange(length, device=latent.device)[None, :] >= prefix_lengths[:, None]
         known = (~unknown).unsqueeze(1)
         predicted_tokens = self.token_generator(quantized.detach() * known, idea, timestep=0.0)
@@ -909,8 +977,12 @@ class TinyAudioCodec(nn.Module):
         embedding = F.normalize(
             self.encoder_projection(latent.mean(dim=-1)), dim=-1
         )
+        regional = sensory_feedback_for(self)
+        if regional is not None:
+            embedding = regional.sensory("audio", latent, embedding, idea)
         loss = (F.mse_loss(reconstruction, waveform)
                 + 0.05 * (loss_a + loss_b) + 0.15 * token_loss)
+        if regional is not None: loss = loss + .1 * regional.sensory_loss(embedding, idea)
         return {
             "reconstruction": reconstruction,
             "embedding": embedding,
@@ -918,15 +990,17 @@ class TinyAudioCodec(nn.Module):
             "loss": loss,
         }
 
-    def encode(self, waveform: torch.Tensor) -> torch.Tensor:
+    def encode(self, waveform: torch.Tensor, *, concept=None) -> torch.Tensor:
         """Map a bounded waveform directly into the shared idea space."""
 
         if waveform.ndim == 2:
             waveform = waveform.unsqueeze(1)
         latent = self.encoder(waveform)
-        return F.normalize(
+        base = F.normalize(
             self.encoder_projection(latent.mean(dim=-1)), dim=-1
         )
+        regional = sensory_feedback_for(self)
+        return base if regional is None else regional.sensory("audio", latent, base, concept)
 
     def generate(
         self,
@@ -959,14 +1033,23 @@ class TinyAudioCodec(nn.Module):
         for index in range(total_steps):
             _check_cancelled(cancel_check)
             end = math.ceil(self.latent_samples * float(index + 1) / float(total_steps))
-            predicted = self.token_generator(latent, idea, timestep=0.0)
-            first_logits = _codec_token_logits(predicted[:, :, filled:end], codebook_a)
-            first_ids = _sample_codec_ids(first_logits, generator)
+            regional = sensory_feedback_for(self)
+            step_idea = idea
+            if regional is not None:
+                base = F.normalize(self.encoder_projection(latent.mean(dim=-1)), dim=-1)
+                step_idea = regional.sensory("audio", latent, base, idea)
+                continuous_condition = self.idea_projection(step_idea).view_as(latent)
+            with basic_speech_sampling(self, final_prediction=index == total_steps - 1):
+                predicted = self.token_generator(latent, step_idea, timestep=0.0)
+            with basic_speech_sampling(self):
+                first_logits = _codec_token_logits(predicted[:, :, filled:end], codebook_a)
+                first_ids = _sample_codec_ids(first_logits, generator)
             first = codebook_a(first_ids).to(idea.dtype).transpose(1, 2)
-            residual_logits = _codec_token_logits(
-                predicted[:, :, filled:end] - first, codebook_b
-            )
-            residual_ids = _sample_codec_ids(residual_logits, generator)
+            with basic_speech_sampling(self):
+                residual_logits = _codec_token_logits(
+                    predicted[:, :, filled:end] - first, codebook_b
+                )
+                residual_ids = _sample_codec_ids(residual_logits, generator)
             residual = codebook_b(residual_ids).to(idea.dtype).transpose(1, 2)
             latent[:, :, filled:end] = first + residual
             filled = end
@@ -1077,7 +1160,12 @@ class TinyVideoImagination(nn.Module):
         condition = self._condition(idea)
         timestep = 0.6
         alpha = 1.0 - timestep * 0.7
-        noise = torch.randn_like(latent)
+        noise = basic_media_random(self, latent)
+        if noise is NotImplemented:
+            if hasattr(self.encoder_projection, "owner"):
+                from .ultra_native_regional import native_media_random
+                noise = native_media_random(self, latent)
+            else: noise = torch.randn_like(latent)
         noisy = alpha**0.5 * latent + (1.0 - alpha) ** 0.5 * noise
         predicted_noise = self._evolve(noisy + 0.1 * condition)
         diffusion_loss = F.mse_loss(predicted_noise, noise)
@@ -1090,20 +1178,40 @@ class TinyVideoImagination(nn.Module):
         embedding = F.normalize(
             self.encoder_projection(latent.mean(dim=(2, 3, 4))), dim=-1
         )
-        return {
+        regional = sensory_feedback_for(self)
+        if regional is not None: embedding = regional.sensory("video", latent, embedding, idea)
+        result = {
             "reconstruction": reconstructed,
             "embedding": embedding,
             "diffusion_loss": diffusion_loss,
             "loss": F.mse_loss(reconstructed, video) + 0.05 * diffusion_loss,
         }
+        if regional is not None: result["loss"] = result["loss"] + .1 * regional.sensory_loss(embedding, idea)
+        return result
 
-    def encode(self, video: torch.Tensor) -> torch.Tensor:
+    def encode(self, video: torch.Tensor, *, concept=None) -> torch.Tensor:
         """Map a bounded frame sequence directly into the shared idea space."""
 
         latent = self.encoder(video)
-        return F.normalize(
+        base = F.normalize(
             self.encoder_projection(latent.mean(dim=(2, 3, 4))), dim=-1
         )
+        regional = sensory_feedback_for(self)
+        return base if regional is None else regional.sensory("video", latent, base, concept)
+
+    def encode_live_sequence(self, video: torch.Tensor, *, concept=None) -> torch.Tensor:
+        """Ultra live motion uses real samples and this same region's dynamics.
+
+        Partial windows have their actual length. No first/last-frame copying
+        or temporal resize invents missing observations. Ordinary encode and
+        uploaded-video training retain their established behavior.
+        """
+        if video.ndim != 5 or video.shape[1] != 3 or video.shape[2] < 1:
+            raise ValueError("live motion needs a nonempty ordered RGB frame sequence")
+        latent = self._evolve(self.encoder(video))
+        base = F.normalize(self.encoder_projection(latent.mean(dim=(2, 3, 4))), dim=-1)
+        regional = sensory_feedback_for(self)
+        return base if regional is None else regional.sensory("video", latent, base, concept)
 
     def generate(
         self,
@@ -1128,6 +1236,10 @@ class TinyVideoImagination(nn.Module):
         preview_steps = _preview_steps(total_steps, maximum_previews)
         for index in range(total_steps):
             _check_cancelled(cancel_check)
+            regional = sensory_feedback_for(self)
+            if regional is not None:
+                base = F.normalize(self.encoder_projection(latent.mean(dim=(2, 3, 4))), dim=-1)
+                condition = self._condition(regional.sensory("video", latent, base, idea))
             timestep = 1.0 - index / float(total_steps)
             predicted_noise = self._evolve(
                 latent + (0.05 + 0.1 * timestep) * condition
@@ -1182,6 +1294,14 @@ class ModalityHub(nn.Module):
         self.imagination_selector = BitLinear(
             config.idea_dim, len(IMAGINATION_MODALITIES), bias=True
         )
+        if hasattr(self.image.encoder_projection, "owner"):
+            from .ultra_native_construction import current_ultra_native_construction
+            from .ultra_native_regional import UltraRegionalHeads
+            from .model import ACTION_KINDS
+            self.ultra_regional = UltraRegionalHeads(config.idea_dim, channels, ACTION_KINDS,
+                backend=current_ultra_native_construction())
+            for component in (self.vision, self.image, self.audio, self.video):
+                component.ultra_regional = self.ultra_regional
 
     def imagination_logits(self, idea: torch.Tensor) -> torch.Tensor:
         return self.imagination_selector(idea)
@@ -1192,10 +1312,10 @@ class ModalityHub(nn.Module):
         idea: torch.Tensor,
         enabled: Optional[Iterable[str]] = None,
     ) -> Tuple[str, Dict[str, float]]:
-        """Select media through the learned ternary route, masking unavailable packs."""
+        """Select media through this brain's learned ternary modality route."""
 
         logits = self.imagination_logits(idea).detach().float()[0]
-        enabled_set = set(enabled or IMAGINATION_MODALITIES)
+        enabled_set = set(IMAGINATION_MODALITIES if enabled is None else enabled)
         masked = logits.clone()
         for index, name in enumerate(IMAGINATION_MODALITIES):
             if name not in enabled_set:
@@ -1214,23 +1334,28 @@ class ModalityHub(nn.Module):
         self,
         modality: str,
         tensor: torch.Tensor,
+        *,
+        live_sequence: bool = False,
+        concept=None,
     ) -> torch.Tensor:
         """Encode live bounded sensory tensors into the shared neural space."""
 
         if modality == "image":
             if self.config.vision_enabled:
-                return self.vision(tensor)
+                return self.vision(tensor) if concept is None else self.vision(tensor, concept=concept)
             if self.config.image_enabled:
-                return self.image.encode(tensor)
+                return self.image.encode(tensor) if concept is None else self.image.encode(tensor, concept=concept)
             raise ValueError("image perception is disabled for this brain")
         if modality == "audio":
             if not self.config.audio_enabled:
                 raise ValueError("audio perception is disabled for this brain")
-            return self.audio.encode(tensor)
+            return self.audio.encode(tensor) if concept is None else self.audio.encode(tensor, concept=concept)
         if modality == "video":
             if not self.config.video_enabled:
                 raise ValueError("video perception is disabled for this brain")
-            return self.video.encode(tensor)
+            if concept is None:
+                return self.video.encode_live_sequence(tensor) if live_sequence else self.video.encode(tensor)
+            return self.video.encode_live_sequence(tensor, concept=concept) if live_sequence else self.video.encode(tensor, concept=concept)
         raise ValueError("perception modality must be image, audio, or video")
 
     @torch.no_grad()
@@ -1247,42 +1372,42 @@ class ModalityHub(nn.Module):
     ) -> torch.Tensor:
         _check_cancelled(cancel_check)
         self.eval()
-        generator = media_generator(idea.device, seed)
-        if modality == "image":
-            return self.image.generate(
-                idea,
-                generator,
-                preview_callback=preview_callback,
-                cancel_check=cancel_check,
-                maximum_previews=maximum_previews,
-            )
-        if modality == "audio":
-            return self.audio.generate(
-                idea,
-                generator,
-                preview_callback=preview_callback,
-                cancel_check=cancel_check,
-                maximum_previews=maximum_previews,
-            )
-        if modality == "video":
-            return self.video.generate(
-                idea,
-                generator,
-                preview_callback=preview_callback,
-                cancel_check=cancel_check,
-                maximum_previews=maximum_previews,
-            )
-        raise ValueError("modality must be image, audio, or video")
+        generator = media_generator(idea.device, seed, cancelled=lambda: _check_cancelled(cancel_check))
+        with media_generator_lifetime(generator):
+            if modality == "image":
+                return self.image.generate(
+                    idea,
+                    generator,
+                    preview_callback=preview_callback,
+                    cancel_check=cancel_check,
+                    maximum_previews=maximum_previews,
+                )
+            if modality == "audio":
+                return self.audio.generate(
+                    idea,
+                    generator,
+                    preview_callback=preview_callback,
+                    cancel_check=cancel_check,
+                    maximum_previews=maximum_previews,
+                )
+            if modality == "video":
+                return self.video.generate(
+                    idea,
+                    generator,
+                    preview_callback=preview_callback,
+                    cancel_check=cancel_check,
+                    maximum_previews=maximum_previews,
+                )
+            raise ValueError("modality must be image, audio, or video")
 
     @staticmethod
     def _scaled_metadata(
         plan: MediaOutputPlan,
         *,
         training_steps: int,
-        installed_pack_id: Optional[str],
         composition: str,
     ) -> Dict[str, Any]:
-        trained = training_steps > 0 or bool(installed_pack_id)
+        trained = training_steps > 0
         return {
             "format": "omni-scaled-media-output-1",
             "modality": plan.modality,
@@ -1295,7 +1420,7 @@ class ModalityHub(nn.Module):
             "trained": trained,
             "trainingEvidence": {
                 "steps": training_steps,
-                "installedPackId": installed_pack_id,
+                "owner": "same-brain-native-region",
             },
             "trainingState": (
                 "trained-unverified-quality"
@@ -1331,7 +1456,6 @@ class ModalityHub(nn.Module):
         *,
         seed: int = 0,
         training_steps: int = 0,
-        installed_pack_id: Optional[str] = None,
         preview_callback: Optional[ScaledPreviewCallback] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
         resource_watermark: Optional[MediaResourceWatermark] = None,
@@ -1349,7 +1473,7 @@ class ModalityHub(nn.Module):
         if isinstance(training_steps, bool) or int(training_steps) < 0:
             raise MediaPlanError("modality training steps cannot be negative")
         training_steps = int(training_steps)
-        trained = training_steps > 0 or bool(installed_pack_id)
+        trained = training_steps > 0
 
         def truthful_preview(
             progress: float,
@@ -1384,11 +1508,13 @@ class ModalityHub(nn.Module):
         )
         self.eval()
         canvas = None if canvas_factory is None else canvas_factory(plan, idea, cancel_check)
+        _check_cancelled(cancel_check)
         if canvas is not None:
             from .media_canvas_generation import generate_file_canvas
             tensor = generate_file_canvas(self, plan, idea, seed, canvas, scaled_preview, cancel_check, resource_watermark)
+            _check_cancelled(cancel_check)
             return ScaledMediaOutput(tensor=tensor, metadata={**self._scaled_metadata(plan,
-                training_steps=training_steps, installed_pack_id=installed_pack_id,
+                training_steps=training_steps,
                 composition="file-backed-native-overlap-activity"), "activityStorage": "file"})
         if plan.modality == "image":
             tensor = self._generate_scaled_image(
@@ -1426,7 +1552,6 @@ class ModalityHub(nn.Module):
             metadata=self._scaled_metadata(
                 plan,
                 training_steps=training_steps,
-                installed_pack_id=installed_pack_id,
                 composition=composition,
             ),
         )
@@ -1499,12 +1624,13 @@ class ModalityHub(nn.Module):
             y_position = top / float(max(1, plan.height - patch))
             x_position = left / float(max(1, plan.width - patch))
             positioned = _positioned_idea(idea, y_position, x_position)
-            generator = media_generator(idea.device, _derived_seed(seed, top, left))
-            tile = self.image.generate(
-                positioned,
-                generator,
-                cancel_check=cancel_check,
-            )
+            generator = media_generator(idea.device, _derived_seed(seed, top, left), cancelled=lambda: _check_cancelled(cancel_check))
+            with media_generator_lifetime(generator):
+                tile = self.image.generate(
+                    positioned,
+                    generator,
+                    cancel_check=cancel_check,
+                )
             region_height = min(patch, plan.height - top)
             region_width = min(patch, plan.width - left)
             region_weight = patch_weight[:region_height, :region_width]
@@ -1599,12 +1725,13 @@ class ModalityHub(nn.Module):
             positioned = _positioned_idea(idea, time_position)
             if carry is not None:
                 positioned = F.normalize(0.82 * positioned + 0.18 * carry, dim=-1)
-            generator = media_generator(idea.device, _derived_seed(seed, start))
-            chunk = self.audio.generate(
-                positioned,
-                generator,
-                cancel_check=cancel_check,
-            )
+            generator = media_generator(idea.device, _derived_seed(seed, start), cancelled=lambda: _check_cancelled(cancel_check))
+            with media_generator_lifetime(generator):
+                chunk = self.audio.generate(
+                    positioned,
+                    generator,
+                    cancel_check=cancel_check,
+                )
             carry = self.audio.encode(chunk.unsqueeze(1)).detach()
             length = min(chunk_samples, plan.total_samples - start)
             region_weight = chunk_weight[:length]
@@ -1735,12 +1862,13 @@ class ModalityHub(nn.Module):
                         0.84 * positioned + 0.16 * carry,
                         dim=-1,
                     )
-                generator = media_generator(idea.device, _derived_seed(seed, frame_start, top, left))
-                block = self.video.generate(
-                    positioned,
-                    generator,
-                    cancel_check=cancel_check,
-                )
+                generator = media_generator(idea.device, _derived_seed(seed, frame_start, top, left), cancelled=lambda: _check_cancelled(cancel_check))
+                with media_generator_lifetime(generator):
+                    block = self.video.generate(
+                        positioned,
+                        generator,
+                        cancel_check=cancel_check,
+                    )
                 window_embeddings.append(self.video.encode(block).detach())
                 frame_count = min(
                     window_frames,

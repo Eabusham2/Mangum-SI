@@ -19,13 +19,20 @@ it("selects the reviewed manual family ceiling independently of model geometry o
   expect(benchmark).not.toHaveBeenCalled();
 });
 
-it("matches the native worker Auto policy including unknown and measured drive speed", async () => {
+it("matches the measured-capacity Auto policy including unknown and measured drive speed", async () => {
   const { planner } = fixture();
-  for (const [speed, share] of [[0, 65], [50 * MIB, 75], [300 * MIB, 70], [GIB, 65]]) {
+  for (const [speed, share] of [[0, 60], [50 * MIB, 63], [300 * MIB, 62], [GIB, 60]]) {
     const value = await planner.reviewedRamEnvelope({ ...DEFAULT_CONFIG, systemRamMode: "auto", storageBytesPerSecond: speed! }, "personal");
     expect(value.systemRamSharePercent).toBe(share);
     expect(value.systemRamBudgetBytes).toBe(Math.floor(15 * GIB * share! / 100));
   }
+});
+
+it("does not substitute an architecture label for a missing physical RAM measurement", async () => {
+  const planner = new ResourcePlanner("/fixture", { readResources: async () => ({ totalMemoryBytes: 0,
+    availableMemoryBytes: 0, diskTotalBytes: 500 * GIB, diskFreeBytes: 300 * GIB }) });
+  await expect(planner.reviewedRamEnvelope({ ...DEFAULT_CONFIG, systemRamMode: "auto" }, "workstation"))
+    .rejects.toThrow(/RAM capacity measurement is unavailable/);
 });
 
 it("uses the explicit RAM-device override and rejects invalid review inputs", async () => {

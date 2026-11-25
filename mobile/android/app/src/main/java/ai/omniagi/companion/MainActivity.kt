@@ -23,6 +23,9 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.io.IOException
 import java.util.ArrayDeque
@@ -34,10 +37,17 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val main = Handler(Looper.getMainLooper())
-    private val queuedMessages = ArrayDeque<String>()
+    private data class QueuedMessage(val brainId: String, val text: String)
+    private val queuedMessages = ArrayDeque<QueuedMessage>()
 
     private lateinit var pairPanel: View
     private lateinit var chatPanel: View
+    private lateinit var connectionPanel: View
+    private lateinit var connectedSessionLabel: TextView
+    private lateinit var backButton: Button
+    private lateinit var returnToChatButton: Button
+    private var screen = CompanionScreen.PAIRING
+    private var nativeBackRegistration: Any? = null
     private lateinit var endpointInput: EditText
     private lateinit var codeInput: EditText
     private lateinit var pairButton: Button
@@ -55,6 +65,7 @@ class MainActivity : Activity() {
     private lateinit var messageInput: EditText
     private lateinit var sendButton: Button
     private lateinit var stopButton: Button
+    private lateinit var loadEarlierButton: Button
 
     @Volatile private var client: OmniGatewayClient? = null
     private var brains: List<BrainItem> = emptyList()
@@ -62,7 +73,16 @@ class MainActivity : Activity() {
     private var loadedBrainId: String? = null
     private var chatActive = false
     private var activeTurnId: String? = null
+    private var activeBrainId: String? = null
+    private var turnOutcome: String? = null
+    private var historyGeneration = 0L
+    private var historyLoading = false
+    private var historyRetryNeeded = false
+    private var hasOlderMessages = false
+    private var nextBeforeSequence: Long? = null
+    private val displayedMessageIds = mutableSetOf<String>()
     private var cancelRequested = false
+    private var stopAcknowledged = false
     private var currentBrainBubble: TextView? = null
     private var currentBrainText = StringBuilder()
     private var learningActive = false
@@ -76,12 +96,19 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         bindViews()
         configureUi()
+        if (Build.VERSION.SDK_INT >= 33) {
+            nativeBackRegistration = Api33Back.register(this) { handleCompanionBack() }
+        }
         restoreSession()
     }
 
     private fun bindViews() {
         pairPanel = findViewById(R.id.pairPanel)
         chatPanel = findViewById(R.id.chatPanel)
+        connectionPanel = findViewById(R.id.connectionPanel)
+        connectedSessionLabel = findViewById(R.id.connectedSessionLabel)
+        backButton = findViewById(R.id.backButton)
+        returnToChatButton = findViewById(R.id.returnToChatButton)
         endpointInput = findViewById(R.id.endpointInput)
         codeInput = findViewById(R.id.codeInput)
         pairButton = findViewById(R.id.pairButton)
@@ -99,14 +126,20 @@ class MainActivity : Activity() {
         messageInput = findViewById(R.id.messageInput)
         sendButton = findViewById(R.id.sendButton)
         stopButton = findViewById(R.id.stopButton)
+        loadEarlierButton = findViewById(R.id.loadEarlierButton)
     }
 
     private fun configureUi() {
+        backButton.setOnClickListener { handleCompanionBack() }
+        returnToChatButton.setOnClickListener { showChatPanel() }
         pairButton.setOnClickListener { pair() }
         disconnectButton.setOnClickListener { disconnectLocally() }
         sendButton.setOnClickListener { sendOrQueue() }
         stopButton.setOnClickListener { stopCurrentTurn() }
         attachButton.setOnClickListener { chooseExperience() }
+        loadEarlierButton.setOnClickListener {
+            if (historyRetryNeeded) selectedBrain?.let { loadHistory(it) } else loadEarlierHistory()
+        }
         messageInput.setOnEditorActionListener { _, actionId, event ->
             val send = actionId == EditorInfo.IME_ACTION_SEND ||
                 (event?.keyCode == android.view.KeyEvent.KEYCODE_ENTER && event.isCtrlPressed)
@@ -121,6 +154,10 @@ class MainActivity : Activity() {
                 id: Long,
             ) {
                 val brain = brains.getOrNull(position) ?: return
+                if ((chatActive || learningActive || queuedMessages.isNotEmpty()) && selectedBrain?.id != brain.id) {
+                    brains.indexOfFirst { it.id == selectedBrain?.id }.takeIf { it >= 0 }?.let { brainSpinner.setSelection(it) }
+                    return
+                }
                 selectedBrain = brain
                 identityLabel.text = "Same persistent brain · ${brain.name}"
                 if (loadedBrainId != brain.id) loadHistory(brain)
@@ -188,8 +225,10 @@ class MainActivity : Activity() {
         setStatus(if (restored) "Reconnecting to the same brain…" else "Loading your brain instances…")
         executor.execute {
             try {
+                if (restored) gateway.verifyProtocol()
                 val result = gateway.listBrains()
                 main.post {
+                    if (client !== gateway) return@post
                     brains = result
                     if (result.isEmpty()) {
                         setStatus("No ready brain exists in Studio yet.")
@@ -209,6 +248,7 @@ class MainActivity : Activity() {
                 }
             } catch (error: Exception) {
                 main.post {
+                    if (client !== gateway) return@post
                     if (error is GatewayException && error.status == 401) {
                         clearSession()
                         client = null
@@ -223,36 +263,97 @@ class MainActivity : Activity() {
 
     private fun loadHistory(brain: BrainItem) {
         val gateway = client ?: return
+        val generation = ++historyGeneration
         preferences.edit().putString("brainId", brain.id).apply()
         loadedBrainId = brain.id
         messageList.removeAllViews()
+        displayedMessageIds.clear()
+        historyLoading = true
+        historyRetryNeeded = false
+        hasOlderMessages = false
+        nextBeforeSequence = null
+        updateActivityControls()
         setStatus("Loading this brain's continuous conversation…")
         executor.execute {
             try {
-                val messages = gateway.listMessages(brain.id)
+                val page = gateway.messagePage(brain.id)
                 main.post {
-                    if (selectedBrain?.id != brain.id) return@post
+                    if (selectedBrain?.id != brain.id || client !== gateway || generation != historyGeneration) return@post
                     messageList.removeAllViews()
-                    messages.forEach { appendMessage(it.role, it.content, false) }
-                    setStatus("Ready · ${messages.size} persisted messages")
+                    page.messages.forEach { if (displayedMessageIds.add(it.id)) appendMessage(it.role, it.content, false) }
+                    hasOlderMessages = page.hasOlder
+                    nextBeforeSequence = page.nextBeforeSequence
+                    historyLoading = false
+                    updateActivityControls()
+                    setStatus("Ready · ${page.messages.size} persisted messages")
                     messageScroll.post { messageScroll.fullScroll(View.FOCUS_DOWN) }
                 }
             } catch (error: Exception) {
-                main.post { setStatus(friendlyError(error)) }
+                main.post {
+                    if (selectedBrain?.id != brain.id || client !== gateway || generation != historyGeneration) return@post
+                    historyLoading = false; historyRetryNeeded = true; updateActivityControls()
+                    setStatus(friendlyError(error))
+                }
             }
         }
     }
 
+    private fun loadEarlierHistory() {
+        if (historyLoading || chatActive || learningActive) return
+        val gateway = client ?: return
+        val brain = selectedBrain ?: return
+        val before = nextBeforeSequence ?: return
+        val generation = historyGeneration
+        historyLoading = true; updateActivityControls()
+        executor.execute {
+            try {
+                val page = gateway.messagePage(brain.id, before)
+                main.post {
+                    if (client !== gateway || selectedBrain?.id != brain.id || historyGeneration != generation || nextBeforeSequence != before) return@post
+                    val height = messageList.height; val scroll = messageScroll.scrollY
+                    var inserted = 0
+                    page.messages.forEach { message ->
+                        if (displayedMessageIds.add(message.id)) appendMessage(message.role, message.content, false, inserted++)
+                    }
+                    // Empty action-only ledger pages may still have an older cursor.
+                    hasOlderMessages = page.hasOlder; nextBeforeSequence = page.nextBeforeSequence
+                    historyLoading = false; updateActivityControls()
+                    messageScroll.post { messageScroll.scrollTo(0, scroll + (messageList.height - height)) }
+                }
+            } catch (error: Exception) {
+                main.post {
+                    if (client !== gateway || selectedBrain?.id != brain.id || historyGeneration != generation) return@post
+                    historyLoading = false; updateActivityControls(); setStatus(friendlyError(error))
+                }
+            }
+        }
+    }
+
+    private fun updateActivityControls() {
+        brainSpinner.isEnabled = !chatActive && !learningActive && queuedMessages.isEmpty()
+        sendButton.isEnabled = !historyLoading && selectedBrain?.readiness == "ready" && client != null
+        sendButton.text = if (chatActive) "Queue" else "Send"
+        loadEarlierButton.visibility = if (hasOlderMessages || historyRetryNeeded) View.VISIBLE else View.GONE
+        loadEarlierButton.isEnabled = !historyLoading && !chatActive && !learningActive
+        loadEarlierButton.text = if (historyRetryNeeded) "Retry conversation" else if (historyLoading) "Loading history…" else "Load earlier messages"
+    }
+
     private fun sendOrQueue() {
         val text = messageInput.text.toString().trim()
-        if (text.isBlank()) return
-        messageInput.text.clear()
+        val brain = selectedBrain ?: return
+        if (client == null || brain.readiness != "ready" || historyLoading) return
         if (chatActive) {
-            queuedMessages.addLast(text)
+            if (text.isBlank()) return
+            queuedMessages.addLast(QueuedMessage(activeBrainId ?: return, text))
+            messageInput.text.clear()
             setStatus("Queued ${queuedMessages.size} message${if (queuedMessages.size == 1) "" else "s"} · current turn continues")
             return
         }
-        startChat(text)
+        if (text.isNotBlank()) { queuedMessages.addLast(QueuedMessage(brain.id, text)); messageInput.text.clear() }
+        val next = queuedMessages.peekFirst() ?: return
+        if (next.brainId != brain.id) { setStatus("Choose the queued message's brain before continuing."); return }
+        queuedMessages.removeFirst()
+        startChat(next.text)
     }
 
     private fun startChat(text: String) {
@@ -266,9 +367,13 @@ class MainActivity : Activity() {
             return
         }
         chatActive = true
+        activeBrainId = brain.id
+        turnOutcome = null
         cancelRequested = false
+        stopAcknowledged = false
         val turnId = UUID.randomUUID().toString()
         activeTurnId = turnId
+        updateActivityControls()
         stopButton.isEnabled = true
         appendMessage("human", text, true)
         currentBrainText = StringBuilder()
@@ -278,12 +383,12 @@ class MainActivity : Activity() {
             var failure: Exception? = null
             try {
                 gateway.streamChat(brain.id, text, turnId) { frame ->
-                    main.post { consumeFrame(frame) }
+                    main.post { if (client === gateway && activeBrainId == brain.id && activeTurnId == turnId) consumeFrame(frame) }
                 }
             } catch (error: Exception) {
                 failure = error
             }
-            main.post { finishChat(failure) }
+            main.post { if (client === gateway && activeBrainId == brain.id && activeTurnId == turnId) finishChat(failure) }
         }
     }
 
@@ -295,24 +400,35 @@ class MainActivity : Activity() {
                 currentBrainBubble?.text = currentBrainText.toString()
                 if (follow) messageScroll.post { messageScroll.fullScroll(View.FOCUS_DOWN) }
             }
-            is ChatFrame.State -> setStatus(
-                frame.detail ?: when (frame.state) {
+            is ChatFrame.State -> {
+                if (frame.state in setOf("no-reply", "steered", "stopped", "cancelled", "suspended", "detached")) turnOutcome = frame.state
+                if (frame.state in setOf("stopped", "cancelled")) stopAcknowledged = true
+                setStatus(frame.detail ?: when (frame.state) {
                     "started" -> "Neural activity settling…"
                     "complete" -> "Turn committed to the same brain"
                     "cancelled" -> "Turn stopped"
+                    "no-reply" -> "Turn completed without a public reply"
+                    "suspended", "detached" -> "Turn preserved · continue in Studio"
                     else -> frame.state.replaceFirstChar { it.uppercase() }
-                },
-            )
-            is ChatFrame.Action -> setStatus("Brain action · ${frame.label}")
+                })
+            }
+            is ChatFrame.Action -> setStatus(if (frame.state == "approval-required") "Approval required · review in Studio" else "${frame.label} · ${frame.state}")
+            is ChatFrame.InputAccepted -> displayedMessageIds.add(frame.humanMessageId)
+            is ChatFrame.ReplyCommitted -> {
+                currentBrainText = StringBuilder(frame.content)
+                currentBrainBubble?.text = frame.content
+                setStatus(if (frame.pendingActions > 0) "Reply saved · actions continue" else "Reply saved")
+            }
+            is ChatFrame.Phase -> setStatus(frame.label)
             is ChatFrame.Preview -> {
                 val percent = frame.progress?.let { " · ${(it * 100).roundToInt()}%" }.orEmpty()
                 setStatus("${frame.label}$percent")
             }
             is ChatFrame.Result -> {
-                if (frame.content.isNotBlank()) {
-                    currentBrainText = StringBuilder(frame.content)
-                    currentBrainBubble?.text = frame.content
-                }
+                currentBrainText = StringBuilder(frame.content)
+                currentBrainBubble?.text = frame.content
+                frame.generationEnd?.let { turnOutcome = it }
+                if (frame.generationEnd in setOf("native-stop", "stopped", "cancelled")) stopAcknowledged = true
             }
             is ChatFrame.Failure -> {
                 setStatus(frame.message)
@@ -322,34 +438,56 @@ class MainActivity : Activity() {
     }
 
     private fun finishChat(error: Exception?) {
-        val wasCancelled = cancelRequested
+        val stopWasRequested = cancelRequested
+        val wasCancelled = stopAcknowledged || error is GatewayTurnException && error.cancelled
         chatActive = false
         activeTurnId = null
+        val completedBrainId = activeBrainId
+        activeBrainId = null
         stopButton.isEnabled = false
         currentBrainBubble = null
-        if (error != null && !wasCancelled) {
+        if (turnOutcome in setOf("suspended", "detached", "steered")) {
+            setStatus("Turn ${turnOutcome} · continue/review in Studio; queued messages were kept")
+        } else if (error != null && !wasCancelled) {
             setStatus(friendlyError(error))
             if (currentBrainText.isEmpty()) appendActivityCard("The turn did not complete: ${friendlyError(error)}")
         } else if (wasCancelled) {
-            setStatus("Turn stopped · retained committed neural changes only")
+            setStatus("Turn stopped · ${queuedMessages.size} queued message(s) kept. Send continues the queue.")
         } else {
-            setStatus("Ready${if (queuedMessages.isEmpty()) "" else " · opening queued message"}")
+            setStatus(if (stopWasRequested) "Turn completed before Stop was confirmed; queued messages were kept"
+                else if (turnOutcome == "no-reply") "Turn completed without a public reply" else "Ready${if (queuedMessages.isEmpty()) "" else " · opening queued message"}")
         }
         cancelRequested = false
-        val next = queuedMessages.pollFirst()
-        if (next != null) startChat(next)
+        updateActivityControls()
+        val next = queuedMessages.peekFirst()
+        if (error == null && !stopWasRequested && !wasCancelled && turnOutcome !in setOf("suspended", "detached", "native-stop", "stopped", "cancelled", "steered") &&
+            next != null && next.brainId == completedBrainId && selectedBrain?.id == completedBrainId) {
+            queuedMessages.removeFirst(); startChat(next.text)
+        }
     }
 
     private fun stopCurrentTurn() {
         val gateway = client ?: return
-        val brainId = selectedBrain?.id ?: return
+        val brainId = activeBrainId ?: return
         val turnId = activeTurnId ?: return
         cancelRequested = true
-        queuedMessages.clear()
-        setStatus("Stopping this turn…")
-        gateway.disconnectActiveChat()
+        stopButton.isEnabled = false
+        setStatus("Stop requested · awaiting Studio's turn acknowledgement…")
         executor.execute {
-            runCatching { gateway.cancel(brainId, turnId) }
+            try {
+                val requested = gateway.cancel(brainId, turnId)
+                main.post {
+                    if (client !== gateway || activeBrainId != brainId || activeTurnId != turnId) return@post
+                    setStatus(if (requested > 0) "Stop requested · waiting for the actual turn to settle"
+                        else "No active matching turn was found; waiting for its terminal receipt")
+                }
+            } catch (error: Exception) {
+                main.post {
+                    if (client !== gateway || activeBrainId != brainId || activeTurnId != turnId) return@post
+                    stopButton.isEnabled = true
+                    setStatus("Stop not confirmed: ${friendlyError(error)}")
+                }
+            }
         }
     }
 
@@ -358,19 +496,7 @@ class MainActivity : Activity() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
-            putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                arrayOf(
-                    "application/pdf",
-                    "text/*",
-                    "image/*",
-                    "audio/*",
-                    "video/*",
-                    "application/json",
-                    "application/zip",
-                    "application/octet-stream",
-                ),
-            )
+            // Preserve arbitrary provider MIME types, including .skill ZIPs.
         }
         startActivityForResult(intent, EXPERIENCE_REQUEST)
     }
@@ -394,6 +520,7 @@ class MainActivity : Activity() {
         val brain = selectedBrain ?: return
         val metadata = fileMetadata(uri)
         learningActive = true
+        updateActivityControls()
         attachButton.isEnabled = false
         learnProgress.visibility = View.VISIBLE
         learnProgress.progress = 0
@@ -413,20 +540,23 @@ class MainActivity : Activity() {
                         val progress = ((written.toDouble() / total.toDouble()) * 100).roundToInt()
                             .coerceIn(0, 100)
                         main.post {
+                            if (client !== gateway || selectedBrain?.id != brain.id || !learningActive) return@post
                             learnProgress.progress = progress
                             setStatus("Streaming ${metadata.name} · $progress%")
                         }
                     }
                 }
+                val receipt = OmniGatewayClient.experienceReceipt(result, metadata.name)
                 main.post {
-                    val learned = result.optJSONArray("results")?.length() ?: 0
-                    appendActivityCard("Learned ${metadata.name} through the full neural ingestion path · $learned source receipt${if (learned == 1) "" else "s"}")
-                    setStatus("Experience committed to parameters and synapses")
+                    if (client !== gateway || selectedBrain?.id != brain.id) return@post
+                    appendActivityCard(receipt.summary)
+                    setStatus(receipt.summary)
                     finishLearning()
                 }
             } catch (error: Exception) {
                 main.post {
-                    appendActivityCard("Learning paused: ${friendlyError(error)}")
+                    if (client !== gateway || selectedBrain?.id != brain.id) return@post
+                    appendActivityCard("Learning outcome not confirmed. Review Studio before retrying: ${friendlyError(error)}")
                     setStatus(friendlyError(error))
                     finishLearning()
                 }
@@ -436,6 +566,7 @@ class MainActivity : Activity() {
 
     private fun finishLearning() {
         learningActive = false
+        updateActivityControls()
         attachButton.isEnabled = true
         learnProgress.visibility = View.GONE
     }
@@ -468,7 +599,7 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun appendMessage(role: String, content: String, scroll: Boolean): TextView {
+    private fun appendMessage(role: String, content: String, scroll: Boolean, insertAt: Int? = null): TextView {
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (role == "human") Gravity.END else Gravity.START
@@ -507,7 +638,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        messageList.addView(wrapper)
+        if (insertAt == null) messageList.addView(wrapper) else messageList.addView(wrapper, insertAt)
         if (scroll) messageScroll.post { messageScroll.fullScroll(View.FOCUS_DOWN) }
         return bubble
     }
@@ -539,17 +670,71 @@ class MainActivity : Activity() {
     }
 
     private fun showPairPanel(message: String = "") {
+        screen = CompanionScreen.PAIRING
         pairPanel.visibility = View.VISIBLE
         chatPanel.visibility = View.GONE
+        connectionPanel.visibility = View.GONE
         connectionBadge.text = "OFFLINE"
         identityLabel.text = "Same persistent brain · companion disconnected"
         pairStatus.text = message
     }
 
     private fun showChatPanel() {
+        if (client == null) { showPairPanel(); return }
+        screen = CompanionScreen.CHAT
         pairPanel.visibility = View.GONE
+        connectionPanel.visibility = View.GONE
         chatPanel.visibility = View.VISIBLE
         connectionBadge.text = "PAIRED"
+    }
+
+    private fun showConnectionPanel() {
+        screen = CompanionScreen.CONNECTION
+        pairPanel.visibility = View.GONE
+        chatPanel.visibility = View.GONE
+        connectionPanel.visibility = View.VISIBLE
+        connectionBadge.text = "PAIRED"
+        connectedSessionLabel.text = "${selectedBrain?.name ?: "Studio"}\n${endpointInput.text}\n\nYour connection and ongoing work stay active."
+        returnToChatButton.requestFocus()
+    }
+
+    /** Shared by the visible button and committed native Back invocation.
+     * Dialogs, spinner popups and the file-picker activity retain their own
+     * native Back handling before this Activity receives an invocation.
+     */
+    private fun handleCompanionBack() {
+        val root = findViewById<View>(R.id.root)
+        val keyboardVisible = ViewCompat.getRootWindowInsets(root)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        when (companionBackTarget(screen, keyboardVisible)) {
+            CompanionBackTarget.HIDE_KEYBOARD -> WindowInsetsControllerCompat(window, root).hide(WindowInsetsCompat.Type.ime())
+            CompanionBackTarget.CONNECTION -> showConnectionPanel()
+            // Root Back backgrounds this single-activity companion, keeping
+            // its client, message views, draft, queue and running work alive.
+            CompanionBackTarget.BACKGROUND -> moveTaskToBack(true)
+        }
+    }
+
+    @Deprecated("Framework fallback only on API 26–32; newer Android uses OnBackInvokedDispatcher")
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) handleCompanionBack() else super.onBackPressed()
+    }
+
+    /** Isolate all API-33 symbols from class loading on older devices. Default
+     * priority leaves IME and native popup/drawer handling ahead of app routes.
+     */
+    @android.annotation.TargetApi(33)
+    private object Api33Back {
+        fun register(activity: Activity, onBack: () -> Unit): Any {
+            val callback = android.window.OnBackInvokedCallback { onBack() }
+            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback,
+            )
+            return callback
+        }
+
+        fun unregister(activity: Activity, callback: Any) {
+            activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback as android.window.OnBackInvokedCallback)
+        }
     }
 
     private fun disconnectLocally() {
@@ -559,8 +744,11 @@ class MainActivity : Activity() {
         brains = emptyList()
         selectedBrain = null
         loadedBrainId = null
+        historyGeneration++; historyLoading = false; historyRetryNeeded = false; hasOlderMessages = false; nextBeforeSequence = null
         queuedMessages.clear()
         chatActive = false
+        activeTurnId = null; activeBrainId = null; learningActive = false
+        updateActivityControls()
         showPairPanel("Local pairing removed. Revoke this device in Studio if it should never reconnect.")
     }
 
@@ -582,6 +770,7 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) nativeBackRegistration?.let { Api33Back.unregister(this, it) }
         client?.disconnectActiveChat()
         executor.shutdownNow()
         super.onDestroy()

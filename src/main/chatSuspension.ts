@@ -2,6 +2,7 @@ import { lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { ChatHostSuspensionReceipt } from "../shared/chatSuspension";
+import { isLocalNonEffectResumeFrontier } from "../shared/instanceLifecycle";
 import type { ChatInputAcceptedReceipt, ChatMessage } from "../shared/types";
 import { InstanceContinuationDetachedError } from "./instanceContinuationDetached";
 import { ConversationLedger } from "./conversationLedger";
@@ -15,7 +16,8 @@ export function chatHostSuspensionForDetach(error: unknown, expected: {
       (expected.inputReceipt.turnId !== expected.turnId || expected.inputReceipt.inputSha256 !== expected.inputSha256 || expected.inputReceipt.committed !== true)) throw new Error("Detached host input has inconsistent acceptance evidence.");
   const frontier = error.frontier;
   if (frontier && (frontier.turnId !== expected.turnId || frontier.inputSha256 !== expected.inputSha256 || frontier.exactSupportedResume !== true ||
-      frontier.phase !== "native-text-token-boundary" || !/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(frontier.checkpointId) ||
+      (frontier.phase !== "native-text-token-boundary" && (error.inheritedExecutionId !== undefined || !isLocalNonEffectResumeFrontier(frontier))) ||
+      !/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(frontier.checkpointId) ||
       ![frontier.lastStreamSequence, frontier.sampledTokens, frontier.publishedTokens].every(value => Number.isSafeInteger(value) && value >= 0) ||
       frontier.publishedTokens > frontier.sampledTokens)) throw new Error("Detached host frontier differs from this saved turn.");
   return { format: "omni-chat-host-suspension", version: 1, presentationOnly: true, brainId: expected.brainId, turnId: expected.turnId,

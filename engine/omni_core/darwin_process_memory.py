@@ -157,3 +157,7 @@ def family_rows(root_pid: int, *, max_process_rows: int) -> dict[int, tuple[int,
         # existing deliberate double counting across managed processes.
         result[pid] = (current.parent_pid, max(previous.rss_bytes, current.rss_bytes))
     return result
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
+_register_direct_native_helpers(globals())
+

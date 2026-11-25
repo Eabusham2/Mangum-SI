@@ -8,6 +8,7 @@ import type { ImaginationCaptureSettings, ImaginationCapturedFragment, Imaginati
 import { sqliteFilename } from "./sqliteFilename";
 
 export const IMAGINATION_WORKSPACE = "imagination/workspace.sqlite3";
+export const initialCaptureSettings = (): ImaginationCaptureSettings => ({ version: 1, revision: 1, bufferSeconds: 300, alwaysSave: false, dormant: false });
 export const captureHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const safeId = (value: string) => { if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value)) throw new Error("Invalid imagination capture identity."); return value; };
 const admitRead = (bytes: number) => { if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes * 8 > Math.min(freemem(), getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed)) throw new Error("Imagination metadata awaits transfer memory; nothing was truncated."); };
@@ -32,7 +33,7 @@ export class ImaginationCaptureStore {
       if (!present) {
         db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE recordings(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,request_id TEXT UNIQUE NOT NULL,body TEXT NOT NULL,sha TEXT NOT NULL); CREATE TABLE fragments(recording_id TEXT NOT NULL,fragment_index INTEGER NOT NULL,id TEXT NOT NULL,blob_sha TEXT NOT NULL,body TEXT NOT NULL,sha TEXT NOT NULL,PRIMARY KEY(recording_id,fragment_index),UNIQUE(recording_id,id)); CREATE TABLE events(sequence INTEGER PRIMARY KEY,id TEXT NOT NULL,body TEXT NOT NULL,sha TEXT NOT NULL,previous_sha TEXT NOT NULL,row_sha TEXT NOT NULL); CREATE TABLE live_window(id TEXT PRIMARY KEY,body TEXT NOT NULL,sha TEXT NOT NULL);");
         db.prepare("INSERT INTO meta VALUES('format','omni-imagination-capture-1')").run(); db.prepare("INSERT INTO meta VALUES('brainId',?)").run(brainId);
-        db.prepare("INSERT INTO meta VALUES('settings',?)").run(JSON.stringify({ version: 1, revision: 1, bufferSeconds: 300, alwaysSave: false, dormant: false }));
+        db.prepare("INSERT INTO meta VALUES('settings',?)").run(JSON.stringify(initialCaptureSettings()));
         db.prepare("INSERT INTO meta VALUES('eventHead',?)").run(JSON.stringify({ sequence: 0, sha: "0".repeat(64) }));
         db.prepare("INSERT INTO meta VALUES('windowHead',?)").run(captureHash([]));
       }

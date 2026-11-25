@@ -1,6 +1,8 @@
 /** Closed, authenticated regional execution dependencies; never another model. */
 import { lstat, readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
 import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { assertSafeArchivePath, streamFileSha256, type StreamingZipSource } from "./streamingZip";
@@ -8,6 +10,9 @@ import { nativeExecutionFiles } from "./executionCheckpointPortability";
 import { DatabaseSync } from "node:sqlite";
 import { validateConceptIdViewFile } from "./conceptIdViewFiles";
 import { sqliteFilename } from "./sqliteFilename";
+import { checkedUltraAliasReceipts, checkedUltraNativeResume } from "./ultraConnectedResume";
+import { wholeBrainCatalogCanonical } from "./wholeBrainCatalogPortability";
+import { canonicalNativeJsonValues, rewriteNativeJsonValues } from "./nativeJsonValues";
 
 const SHA = /^[a-f0-9]{64}$/, ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/, CHECKPOINT = /^[a-f0-9]{32}$/;
 const RUNTIME_FILES = ["brain.json", "core.safetensors", "plasticity.safetensors", "conversation.sqlite3", "state/replay.sqlite3", "state/working-memory.sqlite3"] as const;
@@ -56,7 +61,7 @@ export function connectedExecutionEntries(metadata: unknown): Record<string, any
   const entries = value.entries.map(object), seen = new Set<string>(), turns = new Set<string>();
   const required = ["id", "rootTurnId", "parentId", "regionPath", "sourceEnginePath", "sourceCheckpointId", "sourceManifestSha256", "sourceBindingId",
     "originalTurnId", "historyParentId", "historyHumanMessageId", "rootHumanMessageId", "status", "backend", "lineage"];
-  const allowed = new Set([...required, "completion", "resumeEnginePath", "resumeCheckpointId", "resumeManifestSha256", "minimumContextTokens", "publishedText", "workerStateSha256", "runtimeFiles"]);
+  const allowed = new Set([...required, "completion", "resumeEnginePath", "resumeCheckpointId", "resumeManifestSha256", "minimumContextTokens", "publishedText", "workerStateSha256", "runtimeFiles", "ultraNativeResume"]);
   for (const entry of entries) {
     if (required.some(key => !Object.hasOwn(entry, key)) || Object.keys(entry).some(key => !allowed.has(key)) ||
         !SHA.test(entry.id) || seen.has(entry.id) || turns.has(entry.rootTurnId) || !ID.test(entry.rootTurnId) || !ID.test(entry.parentId) || !ID.test(entry.originalTurnId) ||
@@ -72,6 +77,10 @@ export function connectedExecutionEntries(metadata: unknown): Record<string, any
       if (!CHECKPOINT.test(entry.resumeCheckpointId) || !SHA.test(entry.resumeManifestSha256)) throw new Error("Incomplete inherited re-suspension binding.");
     }
     if (["resumeCheckpointId", "resumeManifestSha256"].some(key => Object.hasOwn(entry, key)) && entry.resumeEnginePath === undefined) throw new Error("Inherited runtime owner is absent.");
+    if (entry.ultraNativeResume !== undefined) {
+      if (entry.resumeEnginePath === undefined || entry.runtimeFiles !== undefined) throw new Error("Native inherited resume cannot use a legacy runtime-file inventory.");
+      checkedUltraNativeResume(entry.ultraNativeResume, entry.parentId);
+    }
     if (entry.minimumContextTokens !== undefined && (!Number.isSafeInteger(entry.minimumContextTokens) || entry.minimumContextTokens < 0) ||
         entry.publishedText !== undefined && typeof entry.publishedText !== "string" ||
         entry.workerStateSha256 !== undefined && !SHA.test(entry.workerStateSha256)) throw new Error("Invalid inherited activity summary.");
@@ -90,6 +99,28 @@ export function connectedExecutionEntries(metadata: unknown): Record<string, any
     seen.add(entry.id); turns.add(entry.rootTurnId);
   }
   return entries;
+}
+
+/** A fresh agent has no authority to continue any of its parent's pending
+ * requests. Historical receipts and learned component topology remain exact. */
+export function connectedMetadataWithoutAgentTurn(metadata: Record<string, unknown>, executionId: string): Record<string, unknown> {
+  const entries = connectedExecutionEntries(metadata);
+  if (entries.filter(entry => entry.id === executionId && entry.status === "suspended").length !== 1) {
+    throw new Error("Native agent fork lost its inherited queue entry.");
+  }
+  return { ...metadata, connected_executions: { ...object(metadata.connected_executions),
+    entries: entries.filter(entry => entry.status === "complete" || entry.status === "stopped") } };
+}
+
+export function rewriteConnectedAgentChildQueue(text: string, executionId: string): string {
+  const metadata = object(JSON.parse(text));
+  const retained = new Set(connectedExecutionEntries(connectedMetadataWithoutAgentTurn(metadata, executionId)).map(entry => entry.id));
+  const entriesPath = ["connected_executions", "entries"];
+  const paths = connectedExecutionEntries(metadata).flatMap((entry, index) => retained.has(entry.id) ? [[...entriesPath, String(index)]] : []);
+  // Some opaque Python descriptors distinguish the lexemes 1.0 and 1.
+  const canonical = paths.length ? canonicalNativeJsonValues(text, paths) : new Map<string, string>();
+  const replacement = `[${paths.map(path => canonical.get(JSON.stringify(path))!).join(",")}]`;
+  return rewriteNativeJsonValues(text, new Map([[JSON.stringify(entriesPath), replacement]]));
 }
 
 async function registeredParentEngine(engine: string, regionId: string): Promise<string> {
@@ -123,6 +154,73 @@ async function resolveEngine(engine: string, entry: Record<string, any>, resumed
   return current;
 }
 
+/** Bind a new, root-authored native fork to the exact selected inherited CURRENT
+ * cursor; the ordinary (non-host action) Fork path does not use this route. */
+export async function requireInheritedAgentSpawnFrontier(engine: string, metadata: Record<string, unknown>, brainId: string,
+  boundary: Readonly<{ inheritedExecutionId: string; checkpointId: string; turnId: string; actionId: string }>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const entry = connectedExecutionEntries(metadata).find(row => row.id === boundary.inheritedExecutionId);
+  if (metadata.brain_id !== brainId || !entry || entry.status !== "suspended" || entry.rootTurnId !== boundary.turnId ||
+      entry.resumeCheckpointId !== boundary.checkpointId || typeof entry.resumeEnginePath !== "string") {
+    throw new Error("Native agent fork no longer owns the selected inherited Spawn frontier.");
+  }
+  const ultra = metadata.ultra_state !== undefined;
+  const proof = ultra ? checkedUltraNativeResume(entry.ultraNativeResume, entry.parentId) : undefined;
+  if (proof && proof.version !== 4) throw new Error("Inherited native Spawn needs its sealed effect outbox.");
+  const selected = async (resumed: boolean) => {
+    const logical: string = resumed ? entry.resumeEnginePath : entry.sourceEnginePath;
+    if (ultra && !logical.startsWith("engine/")) throw new Error("Inherited native Spawn escaped the root's owned engine closure.");
+    const runtime = ultra ? await inside(engine, logical.slice(7)) : await resolveEngine(engine, entry, resumed);
+    const archive = await nativeExecutionFiles(runtime, entry.parentId);
+    const checkpoint = resumed ? entry.resumeCheckpointId : entry.sourceCheckpointId;
+    const digest = resumed ? entry.resumeManifestSha256 : entry.sourceManifestSha256;
+    const manifest = archive.manifests.find(row => row.name === `.execution/${checkpoint}/m-${digest}.json`)?.value;
+    const binding = resumed && proof ? proof.bindingId : entry.sourceBindingId;
+    if (!manifest || archive.active?.checkpointId !== checkpoint || archive.active?.manifestSha256 !== digest ||
+        manifest.bindingId !== binding || manifest.frontier.turnId !== entry.originalTurnId || manifest.status !== "suspended") {
+      throw new Error("Inherited native Spawn lost its exact selected capsule.");
+    }
+    if (resumed && proof) {
+      const path = join(runtime, "brain.json"), saved = await json(path);
+      // Scope the check to the declared committed CURRENT, never a mutable
+      // working tree with a self-declared matching action ID.
+      if (wholeBrainCatalogCanonical(proof.currentParent) !== wholeBrainCatalogCanonical(saved.ultra_state) ||
+          await streamFileSha256(path) !== proof.currentMetadataSha256) {
+        throw new Error("Inherited native Spawn does not select the committed CURRENT parent.");
+      }
+    } else if (resumed) {
+      if (!entry.runtimeFiles) throw new Error("Inherited native Spawn needs its exact committed legacy runtime seal.");
+      for (const name of RUNTIME_FILES) {
+        const path = await inside(runtime, name), seal = entry.runtimeFiles[name];
+        await regular(path);
+        if ((await lstat(path)).size !== seal.bytes || await streamFileSha256(path) !== seal.sha256) {
+          throw new Error("Inherited Spawn CURRENT activity changed after its suspension seal.");
+        }
+      }
+    }
+    signal?.throwIfAborted();
+    return manifest;
+  };
+  const original = await selected(false), current = await selected(true);
+  if (proof) checkedUltraAliasReceipts(proof, current, original);
+  const originalIds = new Set<string>(original.worker.actions.map((action: Record<string, any>) => action.actionId ?? action.id));
+  const pending = (current.worker.actions as Record<string, any>[]).filter(action => action.bestWorkDeferredResult === true &&
+    current.worker.inbox?.awaiting?.includes(action.actionId));
+  if (pending.length !== 1 || !["selected-replay", "single-pass"].includes(current.phase)) {
+    throw new Error("Inherited native Spawn is not awaiting its real result.");
+  }
+  const action = pending[0]!, id = action.actionId, protocol = bestWorkDeferredAgentProtocol(action);
+  const mappedId = createHash("sha256").update(JSON.stringify(["inherited-new-effect-1", brainId, entry.id, id])).digest("hex").slice(0, 32);
+  if (!protocol || action.bestWorkInlineResult === true ||
+      typeof id !== "string" || !CHECKPOINT.test(id) || originalIds.has(id) || mappedId !== boundary.actionId ||
+      JSON.stringify(current.worker.inbox.expected?.[id]) !== JSON.stringify(protocol) || proof &&
+      (!proof.effectOutbox.some((row: Record<string, any>) => row.sourceActionId === id) || !proof.actionAliases.some((alias: Record<string, any>) =>
+        alias.sourceActionId === id && alias.rootActionId === mappedId && alias.rootBrainId === brainId &&
+        alias.rootTurnId === boundary.turnId && alias.rootExecutionId === entry.id))) {
+    throw new Error("Inherited native Spawn lost its exact root/action ownership.");
+  }
+}
+
 async function validateNativeOwner(engine: string, entry: Record<string, any>, resumed: boolean): Promise<Map<string, string>> {
   const execution = await nativeExecutionFiles(engine, entry.parentId), checkpoint = resumed ? entry.resumeCheckpointId : entry.sourceCheckpointId;
   const manifest = execution.manifests.find(value => value.name === `.execution/${checkpoint}/m-${resumed ? entry.resumeManifestSha256 : entry.sourceManifestSha256}.json`);
@@ -133,6 +231,7 @@ async function validateNativeOwner(engine: string, entry: Record<string, any>, r
 
 /** Returns engine-local aliases, keeping original regional identities intact. */
 export async function collectConnectedExecutionInputs(engine: string, metadata: unknown): Promise<Map<string, string>> {
+  if (object(metadata).ultra_state !== undefined && connectedExecutionEntries(metadata).length) throw new Error("Native connected execution needs its exact complete SOURCE/CURRENT inventory, not legacy runtime files.");
   const files = new Map<string, string>();
   for (const entry of connectedExecutionEntries(metadata)) {
     for (const resumed of entry.resumeEnginePath === undefined ? [false] : [false, true]) {
@@ -184,6 +283,7 @@ export async function collectConnectedExecutionInputs(engine: string, metadata: 
 /** Validate embedded private owners without unpacking or loading neural state. */
 export async function validateConnectedExecutionArchive(metadata: unknown, engine: string,
   lookup: (relative: string) => StreamingZipSource | undefined): Promise<void> {
+  if (object(metadata).ultra_state !== undefined && connectedExecutionEntries(metadata).length) throw new Error("Native connected execution archive needs its exact complete SOURCE/CURRENT validation.");
   const physical = (relative: string): string => {
     const source = lookup(relative); if (!source?.sourcePath) throw new Error(`Inherited private runtime is missing: ${relative}`); return source.sourcePath;
   };

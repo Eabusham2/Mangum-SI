@@ -10,6 +10,7 @@ Source: `hostClock.ts`, `clockStore.ts`, `clockService.ts`, `clockRuntime.ts`, `
 - `studio.stopwatch`: start/status/list/lap/laps/pause/resume/reset plus actual native output-rate history. Rates come from measured native token counts and elapsed time, never prose length or a decorative fixed multiplier.
 - `studio.schedule`: create/list/status/edit/pause/resume/cancel, paged occurrences and exact occurrence inspection, reviewed continuation, and typed event signals.
 - Trigger choices: relative timer, explicit-offset calendar instant, or a matching named event with an idempotent source-event ID.
+- [Event watches](event-triggers.md) let the model create tool/MCP, app-open/app-close and custom-topic triggers through the same schedule tools and management controls.
 - Delivery choices: a host notification, or the exact saved task through the ordinary chat controller. Task text is not augmented with a hidden behavioral prompt.
 - Optional fixed-duration repeats use a visible coalesce-or-skip missed-time policy. Coalesce produces one due occurrence rather than replaying an unbounded backlog; Skip waits for the next future interval.
 
@@ -51,7 +52,7 @@ Full merge projects clock state into the new owner. Proven identical ID/content 
 
 ## Tool teaching
 
-`host-clocks-scheduled-wakeups-1` is a separately versioned declared capability pack. It covers every offered clock/schedule action and explicit Load choice. All examples are marked project-authored declarations with `executedHostActions: false`; placeholders are not fake successful executions. Initial Build teaches it before first chat, and existing loaded native minds use the existing supplementary capability mechanism. Frozen origin-v3 records are not changed. No readiness quiz, hidden system prompt, foreign teacher or model training was run as part of these host tests.
+`host-clocks-scheduled-wakeups-4` is a separately versioned declared capability pack. It covers clock/schedule actions, typed event watches, source discovery, running-app metadata and explicit Load choice. All examples are marked project-authored declarations with `executedHostActions: false`; placeholders are not fake successful executions. Initial Build teaches it before first chat, and existing loaded native minds use the existing supplementary capability mechanism. Frozen origin-v3 records are not changed. No readiness quiz, hidden system prompt, foreign teacher or model training was run as part of these host tests.
 
 ## Recorded verification and boundaries
 
@@ -63,9 +64,13 @@ Scoped host fixtures, not trained-intelligence qualification:
 - One declared-pack case validates every example against the actual structural schema and confirms full action coverage, deterministic hash and a separate prior pack.
 - Latest combined run: **26 cases passed**, 2.61 seconds test execution (9.79 seconds including runner startup/collection).
 - After the small-store DELETE-journal refinement, the eight affected portability/tool cases passed again (2.73 seconds test execution). Node TypeScript and the repository whitespace check passed at this scoped handoff.
-- Root separately reports eight duration-presentation cases and [native-Electron synthetic UI interactions/visual checks](clock-ui-visual.md), including 320-pixel light layout, top/bottom scrolling, approval/error visibility and stopwatch controls. These are synthetic host receipts, not real model capability or notification delivery.
 
-Remaining distinct scope: packaged OS-specific notifications and power-event delivery, real resource-admitted native scheduled wake/continuation end-to-end, timezone-aware recurring local-time/RRULE calendars or external calendar providers, and the broader reusable-script/VM/market-stimulus automation system. Typed event signals are supported; this slice is not an arbitrary unattended script runner. Detailed hardware/sensor performance remains the resource-tool lane. No user-corpus training, API/provider call, CI, commit or release was performed here; the complete v2 goal remains open.
+At that verification checkpoint, remaining scope included packaged OS-specific notifications and power-event delivery, real resource-admitted native scheduled wake/continuation end-to-end, timezone-aware recurring local-time/RRULE calendars or external calendar providers, and the broader reusable-script/VM/market-stimulus automation system. Typed event signals are supported; this slice is not an arbitrary unattended script runner. Detailed hardware/sensor performance remains the resource-tool lane. No user-corpus training, API/provider call, CI, commit or release was performed in that checkpoint.
+
+Later additions provide native [Google, Outlook and iCloud/CalDAV connections](calendars.md)
+through their separate permissioned calendar tool. This does not change reminder
+timing or imply support for arbitrary recurring-calendar edits or wakeups while
+the app is closed.
 
 ## Independent action-file extension
 

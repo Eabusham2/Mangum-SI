@@ -455,6 +455,27 @@ describe("atomic neural chat commit reconciliation", () => {
     expect(request.mock.calls.map(([method]) => method)).toEqual(["load"]);
   });
 
+  it("recovers an exact already-committed quiet-wait identity on open and restart (host metadata only)", async () => {
+    const { repository, brain } = await fixture("Quiet wait synthetic receipt recovery");
+    const turnId = "quiet-wait-recovery", waitId = "saved-wait:1", base = noReplyEngineState(brain.id, turnId);
+    const state = { ...base,
+      messages: base.messages.map(message => message.role === "brain" ? { ...message, self_wait_id: waitId } : message),
+      traces: base.traces.map(trace => ({ ...trace, generation_decoder_stop_reason: "self-wait", self_wait_id: waitId })),
+      completed_chat_turns: base.completed_chat_turns.map(receipt => ({ ...receipt, selfWaitId: waitId })) };
+    const request = vi.fn(async () => { throw new Error("No actual worker/Load"); });
+    await writeFile(join(repository.brainDirectory(brain.id), "engine", "brain.json"), JSON.stringify(state), "utf8");
+    const service = new BrainService(repository, { request } as unknown as EngineSupervisor);
+    const recovered = await service.getReconciledBrain(brain.id);
+    expect(recovered.counters.inferenceCount).toBe(1);
+    expect((await repository.conversationPage(brain.id)).entries.find(entry => entry.message?.role === "brain")?.message)
+      .toMatchObject({ content: "", generationEnd: "no-reply", selfWaitId: waitId });
+    const restarted = new BrainService(repository, { request: vi.fn(async () => { throw new Error("No actual worker/Load"); }) } as unknown as EngineSupervisor);
+    await restarted.getReconciledBrain(brain.id);
+    const messages = (await repository.conversationPage(brain.id)).entries.flatMap(entry => entry.message ? [entry.message] : []);
+    expect(messages.find(message => message.role === "brain")).toMatchObject({ id: brainMessageId, content: "", selfWaitId: waitId });
+    expect(messages).toHaveLength(2); expect(request).not.toHaveBeenCalled();
+  });
+
   it("reconciles a no-reply split on open using its receipt without manufacturing a new response", async () => {
     const { repository, brain } = await fixture("No-reply split on open");
     await writeFile(join(repository.brainDirectory(brain.id), "engine", "brain.json"),
@@ -514,7 +535,7 @@ describe("atomic neural chat commit reconciliation", () => {
     const ipcSource = rawIpcSource.replace(/\r\n/g, "\n");
     const startupSource = rawStartupSource.replace(/\r\n/g, "\n");
     expect(ipcSource).toContain(
-      "handle(IPC.brain.get, (_event, id: string) =>\n    service.getReconciledBrain"
+      "handle(IPC.brain.get, async (_event, id: string) => {\n    const brain = await service.getReconciledBrain(requireId(id));"
     );
     expect(ipcSource).toContain(
       "await service.getReconciledBrain(brainId)"

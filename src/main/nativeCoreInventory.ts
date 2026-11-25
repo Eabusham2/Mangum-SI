@@ -1,6 +1,6 @@
 /** Pure constructor-layout arithmetic mirrored by omni_core/native_architecture.py. */
 import { createHash } from "node:crypto";
-import type { HardwareTier } from "../shared/types";
+import type { StandardHardwareTier as HardwareTier } from "../shared/types";
 
 export interface NativeArchitectureShape {
   dModel: number; layers: number; feedForward: number; nHeads: number;
@@ -30,7 +30,7 @@ export function packedLearningScratchBytes(rows: number, width: number): number 
 }
 
 export function nativeCoreInventory(shape: NativeArchitectureShape, routerStorageLayout?: "block-sparse-v1", inventoryVersion: 1 | 2 = NATIVE_INVENTORY_VERSION,
-  observeProjection?: (layout: { inputFeatures: number; outputFeatures: number; biasColumns: number; table: boolean }) => void) {
+  observeProjection?: (layout: { inputFeatures: number; outputFeatures: number; biasColumns: number; table: boolean; repeat: number }) => void) {
   if (inventoryVersion !== 1 && inventoryVersion !== 2) throw new Error("Unsupported native inventory version.");
   const weighted = inventoryVersion === 2;
   if (routerStorageLayout !== undefined && routerStorageLayout !== "block-sparse-v1") throw new Error("Unsupported native router storage layout.");
@@ -46,7 +46,7 @@ export function nativeCoreInventory(shape: NativeArchitectureShape, routerStorag
   function matrix(width: number, rows: number, bias = 0, table = false, repeat = 1) {
     // Trusted sizing consumer only. The optional observer does not add fields
     // to immutable v1/v2 inventories or change their original hashes/arithmetic.
-    observeProjection?.({ inputFeatures: width, outputFeatures: rows, biasColumns: bias, table });
+    observeProjection?.({ inputFeatures: width, outputFeatures: rows, biasColumns: bias, table, repeat });
     const parameters = width * rows + bias;
     const packed = rows * Math.ceil(width / 4) + Math.ceil(bias / 4);
     counts.logicalParameters += repeat * parameters;

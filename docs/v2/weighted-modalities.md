@@ -98,14 +98,14 @@ reader throughout actual production calls, and confirms no `Parameter`
 objects are retained in the hub. It is a small mechanism fixture, not a
 trained media-quality demonstration.
 
-Evidence lives in `engine/tests/test_weighted_modality_tables.py`,
+Evidence lives in `tests/engine/test_weighted_modality_tables.py`,
 `test_packed_modality_tables.py`, `test_audio_codec_token_protocol.py`, and the
 specific table-derivative case in `test_collective_derivative_normalization.py`.
 No user brain, full corpus, CI job, package, or release was used for this repair.
 
 ### Two-axis learning continuation, October 10
 
-All ten cases in `engine/tests/test_selected_modality_tiling.py` passed in the
+All ten cases in `tests/engine/test_selected_modality_tiling.py` passed in the
 24-case focused rollback/journal/tiling run (6.134 seconds). The Metal case ran
 on actual available hardware, and the two-rank case used a real Gloo process
 group. These cover duplicate raw sums across code tiles, exact deterministic
@@ -115,24 +115,14 @@ once-per-row resistance, untouched packed neighbors/padding, a mapped
 and invalid-input refusal, mixed full/tiled collective cancellation, late
 collective failure rollback, safe reload/unit migration, and rank agreement.
 
-`engine/tests/benchmark_selected_modality_tiling.py` compares five paired CPU
-updates of an 8,193-code/65-dimension table with five selected occurrences,
-including a repeated contact. Construction, source copies, and checksums are
-excluded from timing. Every result matched the actual native state of the
-full-width reference; the source remained unchanged. Results are preserved in
-`selected-modality-comparison.json`.
-
-| Update path | Median CPU time | Derivative tile bytes | Admitted learning peak |
-| --- | ---: | ---: | ---: |
-| Former full-width reference | 27.804 ms | 2,097,408 | Not bounded by the new budget |
-| Two-axis, normal 1 MiB budget | 8.037 ms | 16,384 | 400,032 bytes |
-| Two-axis, 32 KiB pressure budget | 31.765 ms | 1,024 | 27,072 bytes |
-
-The normal case was 3.46x faster in this small sparse-selection fixture. The
-pressure case was 14% slower than the reference while reducing its derivative
-tile by roughly 2,048x. This is a useful memory/speed trade-off, not an
-unconditional speedup or a whole-process RSS/whole-model throughput claim.
-Returned activities and audio logits still have their real output sizes.
+The opt-in
+[`benchmark_selected_modality_tiling.py`](../../tests/engine/benchmark_selected_modality_tiling.py)
+compares selected updates with the full-width reference under normal and
+pressure budgets. It checks exact learned state and source immutability, with
+construction and checksums outside the timing interval. Derivative tile bytes
+and admitted learning peak are separate from whole-process RSS; lower memory
+use is not a guarantee of faster execution. Returned activities and audio
+logits retain their actual output sizes.
 
 ## Remaining scope
 

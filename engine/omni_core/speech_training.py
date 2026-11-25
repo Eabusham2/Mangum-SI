@@ -59,12 +59,19 @@ def paired_speech_waveform_loss(codec, idea, target, actual_samples, *, seed):
     parameter_bytes = sum(value.numel() * value.element_size() for value in codec.parameters()) if hasattr(codec, "parameters") else 0
     # Three native diffusion steps retain attention/codec graphs for backward.
     # This is conservative physical admission, not a claimed allocator cap.
+    from .basic_media_learning import basic_speech_working_bytes
+    basic_bytes = basic_speech_working_bytes(codec, target)
     require_parser_resources("paired speech generator supervision", ram_bytes=(
         3 * target.shape[0] * heads * tokens * tokens * target.element_size() * 8
-        + target.numel() * target.element_size() * 64 + parameter_bytes * 4))
-    generator = torch.Generator(device=idea.device)
-    generator.manual_seed(int(seed) & 0x7FFFFFFF)
-    predicted = codec.generate(idea, generator)
+        + target.numel() * target.element_size() * 64 + parameter_bytes * 4
+        if basic_bytes is NotImplemented else basic_bytes))
+    from .basic_media_learning import basic_speech_generator
+    from .media_randomness import media_generator, media_generator_lifetime
+    generator = basic_speech_generator(codec)
+    if generator is NotImplemented:
+        generator = media_generator(idea.device, int(seed) & 0x7FFFFFFF)
+    with media_generator_lifetime(generator):
+        predicted = codec.generate(idea, generator)
     if predicted.shape != target.shape:
         raise RuntimeError("paired speech generator and waveform target shapes differ")
     return F.mse_loss(predicted[..., :actual_samples], target[..., :actual_samples])

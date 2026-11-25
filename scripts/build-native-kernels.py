@@ -96,6 +96,7 @@ def verify_library(path, environment):
         "assert library.omni_packed_kernel_abi()==1, 'packed kernel ABI mismatch'; "
         "[getattr(library,name) for name in "
         "('omni_weighted_ternary_forward_i8','omni_weighted_ternary_input_gradient_f32',"
+        "'omni_weighted_ternary_forward_i8_literal','omni_weighted_ternary_input_gradient_f32_literal',"
         "'omni_weighted_ternary_forward_f32','omni_weighted_ternary_forward_f64')]"
     )
     subprocess.run([sys.executable, "-I", "-c", probe, str(path)], env=environment, check=True, timeout=30)

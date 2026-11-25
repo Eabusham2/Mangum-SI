@@ -117,12 +117,24 @@ def parse_approved_sampling(value: Mapping[str, Any]) -> NativeSamplingInput:
         None if temperature is None else float(temperature), tuple(_text(item) for item in stops), digest, prompt_tokens, tuple(media))
 
 
-def _memory_view(memory, cancelled):
+def _memory_view(memory, cancelled, *, fresh_activity=False):
     """Shared authoritative stores, private derived readout/frontier owners."""
+    if getattr(memory, "_ultra_native_substrate", False):
+        from .ultra_private_recall import UltraPrivateRecallOwner
+        return UltraPrivateRecallOwner(memory, cancelled)
     view = copy.copy(memory)
     view._paged_recall_graph = None
     view._last_recall_paged_state = None
     view._paged_idle_selector = None
+    if fresh_activity:
+        view._recall_graph_cache = None
+        view._weighted_representation_cache = None
+        view._last_recall_audit = {}
+        view._last_recall_rounds = 0
+        view.attention_legacy_raw_active = False
+        view.attention_active_neuron_ids = set()
+        view.attention_recalled_assembly_ids = set()
+        view.attention_eligible_synapse_ids = set()
     guard = memory.growth_guard
     def private_admission(size):
         if cancelled():
@@ -134,6 +146,10 @@ def _memory_view(memory, cancelled):
 
 def _private_recall(memory, cue, slots):
     """Consume a readout vector, then release only its disposable frontier."""
+    if type(memory).__module__ == __package__ + ".ultra_private_recall":
+        from .ultra_private_recall import UltraPrivateRecallOwner
+        if type(memory) is UltraPrivateRecallOwner:
+            return memory.consume(cue, slots)
     try:
         return memory.recall_vector(cue, workspace_slots=slots, record_activity=False)[0]
     finally:
@@ -144,9 +160,17 @@ def _private_recall(memory, cue, slots):
 
 
 @contextmanager
-def private_sampling_activity(brain, *, cancelled=lambda: False):
+def private_sampling_activity(brain, *, cancelled=lambda: False, fresh_activity=False):
     """Swap small activity owners; never copy or rewrite learned weights."""
+    if getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
+        from .ultra_private_sampling import private_ultra_sampling_activity
+        with private_ultra_sampling_activity(brain, cancelled=cancelled, fresh_activity=fresh_activity) as private:
+            yield private
+        return
     from .connected_regions import NativeRegion
+    from .basic_learning import basic_domain_for_brain
+    from .basic_preview import basic_preview_activity
+    basic = basic_domain_for_brain(brain)
 
     roots = [getattr(brain, name) for name in ("decoder", "memory_bridge", "idea_adapter", "liquid", "router", "modalities")]
     modules = {id(module): module for root in roots for module in root.modules()}
@@ -154,12 +178,21 @@ def private_sampling_activity(brain, *, cancelled=lambda: False):
     owners = [brain, *(module for module in modules.values() if isinstance(module, NativeRegion))]
     controls = []
     for owner in owners:
+        if basic is not None:
+            # Basic's original DATA pointers are custody witnesses. Its real
+            # read actor supplies the disposable LIF overlay; never rebind
+            # those pointers through the generic legacy activity path.
+            continue
         if isinstance(getattr(owner, "liquid_state", None), torch.Tensor):
             controls.append((owner, "liquid_state", owner.liquid_state))
         population = getattr(getattr(owner, "router", None), "population", None)
         for name in ("membrane", "spike_count"):
             if isinstance(getattr(population, name, None), torch.Tensor):
                 controls.append((population, name, getattr(population, name)))
+        synapses = getattr(getattr(owner, "router", None), "synapses", None)
+        for name in ("pre_trace", "post_trace"):
+            if isinstance(getattr(synapses, name, None), torch.Tensor):
+                controls.append((synapses, name, getattr(synapses, name)))
     previous = [(module, "last_region_activity", module.last_region_activity)
                 for module in modules.values() if hasattr(module, "last_region_activity")]
     original_memory = brain.memory
@@ -167,7 +200,7 @@ def private_sampling_activity(brain, *, cancelled=lambda: False):
     connected = getattr(brain, "_connected_regions", None)
     if connected is not None:
         memories.update((id(memory), memory) for _name, memory in connected.iter_memories())
-    views = {key: _memory_view(memory, cancelled) for key, memory in memories.items()}
+    views = {key: _memory_view(memory, cancelled, fresh_activity=fresh_activity) for key, memory in memories.items()}
     absent = object()
     observers = [(store, getattr(store, "_recall_graph_observer", absent)) for memory in memories.values()
                  for store in (memory.neurons, memory.synapses)]
@@ -184,19 +217,28 @@ def private_sampling_activity(brain, *, cancelled=lambda: False):
             install_regional_views(nested)
 
     size = 16384 + len(modules) * 256 + len(views) * 2048 + sum(value.numel() * value.element_size() for _owner, _name, value in controls)
-    with brain.resource_policy.reserve_ram(size, "MCP private native activity owners"):
+    with brain.resource_policy.reserve_ram(size, "MCP private native activity owners"), \
+            (basic_preview_activity(brain, fresh_activity=fresh_activity) if basic is not None else nullcontext()):
         cpu_rng, python_rng = torch.random.get_rng_state(), random.getstate()
         cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
         mps_rng = torch.mps.get_rng_state() if brain.device.type == "mps" else None
         try:
             for owner, name, value in controls:
-                setattr(owner, name, value.detach().clone())
+                setattr(owner, name, torch.zeros_like(value) if fresh_activity else value.detach().clone())
             for root in roots:
                 root.eval()
-            brain.memory = views[id(original_memory)]
+            if basic is None:
+                brain.memory = views[id(original_memory)]
             install_regional_views(connected)
             with native_parameter_read_only():
-                yield
+                # Basic's temporal read takes an explicit private state and
+                # cannot replace the host's original activity owner.
+                if basic is not None:
+                    from types import SimpleNamespace
+                    yield SimpleNamespace(memory=views[id(original_memory)], liquid_state=(
+                        torch.zeros_like(brain.liquid_state) if fresh_activity else brain.liquid_state))
+                else:
+                    yield
         finally:
             def restore_observer(store, observer):
                 if observer is absent:
@@ -228,7 +270,7 @@ def private_sampling_activity(brain, *, cancelled=lambda: False):
 
 
 @torch.no_grad()
-def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled):
+def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled, fresh_activity=False):
     if request.brain_id != brain.brain_id:
         raise ValueError("MCP sampling cannot substitute another brain identity")
     if request.prompt_tokens > int(brain.config.max_seq_len):
@@ -250,7 +292,9 @@ def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled):
     # service another sampling request through the main turn's control tick.
     scope = pager.activate(cancelled) if pager is not None else nullcontext()
     with brain.resource_policy.reserve_ram(byte_count, "reviewed MCP native tokens and result"), \
-            private_sampling_activity(brain, cancelled=cancelled), scope:
+            private_sampling_activity(brain, cancelled=cancelled, fresh_activity=fresh_activity) as private, scope:
+        memory = private.memory if private is not None else brain.memory
+        liquid_state = getattr(private, "liquid_state", brain.liquid_state)
         tokens = [brain.tokenizer.bos_id]
         for role, text in request.messages:
             tokens.append(brain.tokenizer.human_id if role == "user" else brain.tokenizer.brain_id)
@@ -262,29 +306,29 @@ def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled):
         # Same learned VSA/graph, liquid, LIF and cortical owners as ordinary
         # generation; this read does not record usage, STDP, episodes or replay.
         with brain.resource_policy.reserve_ram(request.prompt_tokens * 192 + 8192, "native MCP explicit cue labels"):
-            labels = brain.memory.extract_concepts("\n".join(text for _role, text in request.messages))
-            dimensions = brain.memory.space.dimensions
+            labels = memory.extract_concepts("\n".join(text for _role, text in request.messages))
+            dimensions = memory.space.dimensions
             row_bytes = dimensions * 256 + 8192
-            records = getattr(brain.memory.neuron_vectors, "parallel_records", None)
+            records = getattr(memory.neuron_vectors, "parallel_records", None)
             if callable(records):
                 for label in labels:
                     key = hashlib.sha256(("semantic:" + label).encode("utf-8")).hexdigest()[:24]
-                    if key in brain.memory.neuron_vectors:
+                    if key in memory.neuron_vectors:
                         row_bytes = max(row_bytes, dimensions * 256 + len(records(key)) * 8 + 8192)
             cue_bytes = activity_reduction_scratch_bytes(dimensions, len(labels)) + row_bytes
             with brain.resource_policy.reserve_ram(cue_bytes, "native MCP bounded VSA reduction and weighted-row decoding"):
-                cue = (brain.memory.vector_for_labels(labels) if labels or any(text.strip() for _role, text in request.messages)
+                cue = (memory.vector_for_labels(labels) if labels or any(text.strip() for _role, text in request.messages)
                        else torch.zeros(dimensions))
             del labels
-        recalled = _private_recall(brain.memory, cue, brain.config.working_memory_slots)
+        recalled = _private_recall(memory, cue, brain.config.working_memory_slots)
         idea = brain._idea_model_vector(cue)
-        _state, liquid = brain.liquid(idea, state=brain.liquid_state, elapsed=1.0)
+        _state, liquid = brain.liquid(idea, state=liquid_state, elapsed=1.0)
         routed, _metrics = brain.router.route(idea, learn=False,
             steps=max(2, int(round(float(liquid["ponder_scale"].mean())))),
             threshold_offset=float(liquid["threshold_offset"].mean()))
         memory_bias = brain.idea_adapter(.65 * routed + .35 * brain._idea_model_vector(recalled))
         media_receipts = []
-        recurrent = brain.liquid_state
+        recurrent = liquid_state
         for block in request.media:
             receipt = {}
             windows = sensory_windows(brain, block, cancelled, receipt)
@@ -295,12 +339,13 @@ def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled):
                     # The existing same-brain sensory region is the encoder.
                     # No generated caption, source filename, or base64 byte is
                     # converted to hidden language tokens or a learned episode.
-                    embedding = brain.modalities.perception_embedding(block.kind, target)
+                    from .native_sensory_feedback import perceive_native
+                    embedding = perceive_native(brain, block.kind, target)
                     if embedding.ndim != 2 or embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                         raise ValueError("native MCP perception returned invalid shared sensory activity")
                     sensory = brain.memory_bridge.transpose_projection(embedding)[0].detach().cpu()
                     sensory = F.normalize(sensory, dim=0)
-                    recalled_sensory = _private_recall(brain.memory, sensory, brain.config.working_memory_slots)
+                    recalled_sensory = _private_recall(memory, sensory, brain.config.working_memory_slots)
                     recurrent, controls = brain.liquid(embedding, state=recurrent, elapsed=elapsed)
                     routed_sensory, _ = brain.router.route(embedding + recurrent, learn=False,
                         steps=max(2, int(round(float(controls["ponder_scale"].mean())))),
@@ -365,9 +410,12 @@ def _sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled):
             session.close()
 
 
-def sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled: Callable[[], bool] = lambda: False):
+def sample_native_mcp(brain, request: NativeSamplingInput, *, cancelled: Callable[[], bool] = lambda: False,
+                      fresh_activity=False):
+    if type(fresh_activity) is not bool:
+        raise TypeError("native sampling activity freshness must be explicit")
     try:
-        return _sample_native_mcp(brain, request, cancelled=cancelled)
+        return _sample_native_mcp(brain, request, cancelled=cancelled, fresh_activity=fresh_activity)
     except WorkingAttentionCancelled as error:
         if cancelled():
             raise NativeSamplingCancelled("MCP sampling owner was interrupted at a native tile boundary") from error

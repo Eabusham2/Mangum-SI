@@ -1,0 +1,11 @@
+{
+  "format": "omni-ultra-workstation-readiness",
+  "version": 1,
+  "hardwareTier": "ultra-workstation",
+  "publicAvailability": "available",
+  "requiredMechanisms": 23,
+  "acceptedMechanisms": 0,
+  "crossCuttingAccepted": false,
+  "acceptedSourceSha256": null,
+  "automaticRecommendation": false
+}

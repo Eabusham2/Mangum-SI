@@ -26,7 +26,7 @@ const roots: string[] = [], time = "2026-10-13T00:00:00.000Z";
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => { vi.restoreAllMocks(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 
-async function fixture(warm = false, permissionLevel: ToolPermissionRecord["level"] = "ask", folder = false) {
+async function fixture(warm = false, permissionLevel: ToolPermissionRecord["level"] = "ask", folder = false, media = false) {
   const temporary = await mkdtemp(join(tmpdir(), "omni-inherited-file-review-")); roots.push(temporary);
   const sourceBrainId = "source-parent", brainId = "destination-owner";
   const source = join(temporary, "source"), root = join(temporary, brainId);
@@ -40,7 +40,8 @@ async function fixture(warm = false, permissionLevel: ToolPermissionRecord["leve
       if (turnId) await sourceStore.bindToTurn(turnId, [handle!.id]);
       return handle!;
     }
-    const handle = await sourceStore.stageBytes(`source-${name}`, { data: Buffer.from(`original ${name} bytes`), displayName: `${name}.txt`, kind: "file", mimeType: "text/plain",
+    const handle = await sourceStore.stageBytes(`source-${name}`, { data: Buffer.from(`original ${name} bytes`), displayName: `${name}${media && name === "task" ? ".png" : ".txt"}`,
+      kind: media && name === "task" ? "image" : "file", mimeType: media && name === "task" ? "image/png" : "text/plain",
       source: { kind: "local-file", originalPath: `/private/original/${name}.txt`, selectedAt: time } });
     if (turnId) await sourceStore.bindToTurn(turnId, [handle.id]); return handle;
   };
@@ -97,6 +98,33 @@ async function fixture(warm = false, permissionLevel: ToolPermissionRecord["leve
 }
 
 describe("reviewed inherited task file adoption and retired custody reads", () => {
+  it("inspects only explicitly approved inherited media under Off without retagging its retired custody", async () => {
+    const f = await fixture(false, "off", false, true);
+    const repository = { get: async () => ({ id: f.brainId }), brainDirectory: () => f.root } as unknown as BrainRepository;
+    const facade = new TaskContinuationAttachments(repository, new TaskAttachmentService(repository), f.options.rootEpoch);
+    facade.setInheritedTaskFiles(f.files);
+    const service = { repository, listToolPermissions: f.options.permissions, authorizeInlineImagination: vi.fn(async () => undefined),
+      queueCompletedToolExecution: vi.fn(async () => undefined) } as unknown as BrainService;
+    const tools = new ToolExecutor(service, {} as RuntimeJobManager, undefined, { execute: vi.fn() });
+    vi.spyOn(tools as unknown as { audit(): Promise<void> }, "audit").mockResolvedValue(undefined);
+    tools.setTaskAttachmentService(facade);
+    const invocation = { brainId: f.brainId, toolId: "task.attachments", action: "inspect", arguments: { attachmentId: f.alias(f.file.id) } };
+    const context = { actionEventId: "media-action", chatTurnId: "root-task" };
+    await expect(tools.execute(invocation, undefined, "before-review", undefined, context)).resolves.toMatchObject({ state: "failed" });
+    const { review } = await f.approve();
+    const result = await tools.execute(invocation, undefined, "approved-media", undefined, context);
+    expect(result, result.error).toMatchObject({ state: "complete", output: { turnId: "root-task", actionEventId: "media-action",
+      attachment: { brainId: f.brainId, turnId: "source-task", attachmentId: f.alias(f.file.id), kind: "image" },
+      inheritedTask: { executionId: f.context.executionId, reviewSha256: review.reviewSha256, custody: "retired",
+        originalBinding: { brainId: f.sourceBrainId, turnId: "source-task", attachmentId: f.file.id } },
+      observation: { state: "pending-native-perception", parametersChanged: false, rawSourceTextInjected: false } } });
+    const database = new DatabaseSync(TaskAttachmentStore.databasePath(f.root), { readOnly: true });
+    try { expect(database.prepare("SELECT state,turn_id FROM attachments WHERE id=?").get(f.alias(f.file.id)))
+      .toEqual(expect.objectContaining({ state: "retired", turn_id: null })); } finally { database.close(); }
+    f.files.finish(f.brainId, "root-task");
+    await expect(tools.execute(invocation, undefined, "after-finish", undefined, context)).resolves.toMatchObject({ state: "failed" });
+  });
+
   it("reads only approved imported folder members through continuation and Off-policy fences", async () => {
     const f = await fixture(false, "off", true);
     const repository = { get: async () => ({ id: f.brainId }), brainDirectory: () => f.root } as unknown as BrainRepository;

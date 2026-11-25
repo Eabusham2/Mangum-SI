@@ -10,22 +10,67 @@ derived forward-index binding, not learned state or recovery authority.
 from __future__ import annotations
 
 import hashlib
+import gc
 import sqlite3
+import sys
 import tempfile
+from functools import partial
+from contextvars import ContextVar
 from pathlib import Path
 from collections.abc import Iterable
+from types import BuiltinFunctionType
 from typing import Callable, Optional
 
+from . import jsonl_span_runtime as _text_runtime
+from . import trusted_backend_extensions as _text_extensions
 from .paged_store_counts import row_count
 
 
 ALGORITHM = "sha256-patricia-id-set-v1"
 _EMPTY = hashlib.sha256(b"omni-forward-membership-empty-v1").hexdigest()
+_TEXT_READY = (sys.platform == "darwin" and sys.implementation.name == "cpython"
+               and sys.version_info[:3] == (3, 11, 9))
+_TEXT_PROFILE, _TEXT_TRACE = _text_runtime.PROFILE, _text_runtime.TRACE
+_text_profile, _text_trace = partial(_TEXT_PROFILE), partial(_TEXT_TRACE)
+_TEXT_OBSERVERS = _text_extensions.ordinary_native_observers_qualified
+_TEXT_OBSERVER_CODE = id(_TEXT_OBSERVERS.__code__)
+_TEXT_FORMAT, _TEXT_SHA = format, hashlib.sha256
+_TEXT_ISINSTANCE, _TEXT_ANY, _TEXT_LEN = isinstance, any, len
+_TEXT_TYPE, _TEXT_STR, _TEXT_TUPLE, _TEXT_INT, _TEXT_BYTES = type, str, tuple, int, bytes
+_TEXT_HEX = "0123456789abcdef"
+_text_delta_scope = ContextVar("omni_assembly_membership_delta_text", default=None)
+_text_delta = partial(_text_delta_scope.get)
+_set_text_delta = partial(_text_delta_scope.set)
+_reset_text_delta = partial(_text_delta_scope.reset)
+
+
+class _TextDelta:
+    __slots__ = ("active",)
+
+    def __init__(self):
+        self.active = True
+
+
+def _plain_text_ready():
+    return (_text_runtime.configured() and not gc.callbacks
+            and _text_extensions.ordinary_native_observers_qualified is _TEXT_OBSERVERS
+            and _text_runtime.matches(_TEXT_OBSERVERS, _TEXT_OBSERVER_CODE)
+            and _TEXT_OBSERVERS())
 
 
 def _key(identifier: str) -> str:
     if not isinstance(identifier, str) or not identifier:
         raise ValueError("assembly membership ID is invalid")
+    if (_TEXT_READY and (active := _text_delta()) is not None and active.active is True
+            and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+            and _text_profile() is None and _text_trace() is None
+            and _TEXT_TYPE(identifier) is _TEXT_STR and format is _TEXT_FORMAT
+            and int is _TEXT_INT and hashlib.sha256 is _TEXT_SHA
+            and _TEXT_TYPE(_TEXT_SHA) is BuiltinFunctionType and _plain_text_ready()):
+        digest = _TEXT_SHA(b"omni-forward-membership-key-v1\0" + identifier.encode("utf-8")).digest()
+        if _TEXT_TYPE(digest) is _TEXT_BYTES and _TEXT_LEN(digest) == 32:
+            return _TEXT_FORMAT(_TEXT_INT.from_bytes(digest, "big"), "0256b")
+        return "".join(format(value, "08b") for value in digest)
     return "".join(format(value, "08b") for value in hashlib.sha256(
         b"omni-forward-membership-key-v1\0" + identifier.encode("utf-8")
     ).digest())
@@ -50,13 +95,25 @@ def _node(connection: sqlite3.Connection, prefix: str) -> tuple:
         "SELECT prefix,assembly_id,left_prefix,right_prefix,count,sha256 "
         "FROM assembly_membership_nodes WHERE prefix=?", (prefix,),
     ).fetchone()
-    if row is None or (
-        not isinstance(row[0], str) or len(row[0]) > 256
-        or any(bit not in "01" for bit in row[0])
-        or type(row[4]) is not int or row[4] < 1
-        or not isinstance(row[5], str) or len(row[5]) != 64
-        or any(char not in "0123456789abcdef" for char in row[5])
-    ):
+    if (_TEXT_READY and (active := _text_delta()) is not None and active.active is True
+            and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+            and _text_profile() is None and _text_trace() is None
+            and _TEXT_TYPE(row) is _TEXT_TUPLE and _TEXT_LEN(row) == 6
+            and _TEXT_TYPE(row[0]) is _TEXT_STR and _TEXT_TYPE(row[4]) is _TEXT_INT
+            and _TEXT_TYPE(row[5]) is _TEXT_STR and isinstance is _TEXT_ISINSTANCE
+            and any is _TEXT_ANY and len is _TEXT_LEN and type is _TEXT_TYPE
+            and int is _TEXT_INT and str is _TEXT_STR and _plain_text_ready()):
+        invalid = (len(row[0]) > 256 or row[0].strip("01") or row[4] < 1
+                   or len(row[5]) != 64 or row[5].strip(_TEXT_HEX))
+    else:
+        invalid = row is None or (
+            not isinstance(row[0], str) or len(row[0]) > 256
+            or any(bit not in "01" for bit in row[0])
+            or type(row[4]) is not int or row[4] < 1
+            or not isinstance(row[5], str) or len(row[5]) != 64
+            or any(char not in "0123456789abcdef" for char in row[5])
+        )
+    if invalid:
         raise ValueError("assembly membership Merkle node is invalid")
     if row[1] is not None:
         if (
@@ -150,6 +207,21 @@ def _change(connection: sqlite3.Connection, root: str, identifier: str, delta: i
     return _attach(connection, path, replacement)
 
 
+def _change_with_text_scope(connection, root, identifier, delta):
+    try:
+        scope = _TextDelta()
+        token = _set_text_delta(scope)
+    except MemoryError:
+        return _change(connection, root, identifier, delta)
+    try:
+        return _change(connection, root, identifier, delta)
+    finally:
+        # An observer's copied Context must not re-authorize any subsequent
+        # read after this specific delta has finished or failed.
+        scope.active = False
+        _reset_text_delta(token)
+
+
 def _triggers() -> dict[str, str]:
     return {
         "paged_membership_insert":
@@ -229,7 +301,11 @@ def membership_checksum(
             raise ValueError("assembly membership checksum delta is malformed")
         if reserve_disk is not None:
             reserve_disk(8192 + 512 * len(identifier), "assembly membership Merkle delta")
-        root = _change(connection, root, identifier, delta)
+        if (_TEXT_READY and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+                and _text_profile() is None and _text_trace() is None and _plain_text_ready()):
+            root = _change_with_text_scope(connection, root, identifier, delta)
+        else:
+            root = _change(connection, root, identifier, delta)
         changed = True
     if changed:
         if reserve_disk is not None:

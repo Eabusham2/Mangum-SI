@@ -12,6 +12,7 @@ it("renders the universal attachment choices without selecting or learning", () 
   expect(html).toContain('aria-label="Attach"');
   expect(html).toContain("Files &amp; media");
   expect(html).toContain("Folder");
+  expect(html).toContain("Obsidian vault");
   expect(html.match(/<button/g)).toHaveLength(3);
   expect(html).not.toContain("Images</button>");
 });

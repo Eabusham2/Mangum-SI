@@ -1,335 +1,360 @@
 # Training and continual learning
 
-This document describes the stable `v1.1.0` training and recovery contract.
+Omni AGI Studio learns from conversation, selected sources and permitted tool
+experience. Use **Learn** when you want to teach from particular material, and
+**Training & Evolution** to manage longer tasks, inspect coverage and work with
+teachers.
 
-## Ground-up builds and native imports
+A new OmniCortex starts from scratch. Initial learning includes Studio's app and
+tool documentation plus your chosen sources. Text, images, audio and video teach
+regions of the same brain. The amount of material processed is separate from
+how well a brain can use it.
 
-Every new Studio Build is initialized from a recorded random seed into the
-project-owned OmniCortex architecture. It has no inherited language or world
-knowledge. Before Chat opens, it trains on the hash-described local
-tool/action curriculum and any initial resources the user explicitly selected,
-then must pass its learning and exact-ternary readiness checks. Early output
-can still be repetitive or incoherent; readiness is an integrity result, not a
-capability benchmark.
+## Choose how to provide material
 
-The current v3 curriculum has 68 unique source records: 35 structured actions,
-27 typed tool trajectories, and six negative no-action examples. Its split
-dataset ledger, derived training views, symbolic readiness probes, and receipt
-contract are independently SHA-256 bound. It admits zero synthetic modality
-and zero imagination-selector fixtures. Those parameter groups remain random
-and finite until selected or captured user media trains them; a native
-host-path or shell probe is evaluation-only and cannot enter optimizer loss.
-Older Starter, Blank, and external-foundation checkpoint formats are rejected,
-not migrated or offered as Build/Import choices. Native `.omni` imports retain
-their own verified ground-up tensors and immutable origin.
+| Your goal | Use |
+| --- | --- |
+| Give the current task a document, image, recording or folder | **Attach** in Conversation. |
+| Deliberately teach selected material | **Learn** in Conversation or **Training & Evolution**. |
+| Give a new brain a starting set of material | **Initial learning** during Build. |
+| Learn from generated lessons | An API teacher or **Learn with a local teacher**. |
+| Combine complete native brains | **Merge** on Home; see [merging](v2/full-merge.md). |
 
-The authoritative new-Build rules and exact hardware-profile counts are in
-[GROUND_UP_OMNICORTEX.md](GROUND_UP_OMNICORTEX.md).
+Attaching saves selected files for a task without starting a training job.
+Reading those attachments can still become ordinary experience. Source-learning
+records, saved files and learned neural state are different things: deleting a
+source file does not undo the learning it already produced.
 
-## Hardware profiles
+## Teach from files, text or websites
 
-Profiles change scale, not the meaning of a module:
+1. Open **Training & Evolution**.
+2. Paste into **Text to learn**, choose **Add source → Files & media** or
+   **Folder**, or enter **Web sources** one URL per line.
+3. Add an optional **Instructions or improvement goal**.
+4. Review web constraints if applicable, then choose **Learn**.
+5. Follow the task in **Tasks**. Open **Source coverage and saved scope** to
+   inspect processed records, rejections and source errors.
 
-| Profile | Typical machine | Text scale | Media baseline | Logical update target |
-| --- | --- | --- | --- | --- |
-| Micro | 4–8 GB RAM, CPU | Architecture/smoke scale | Tiny images, short low-rate audio, tiny clips | 8 rows/windows |
-| Personal | About 16 GB RAM | Small research model | Moderate latent sizes | 8 rows/windows |
-| GPU | NVIDIA/DirectML-capable PC | Larger local research model | Larger packs | 16 rows/windows |
-| Workstation | High-memory local host | Largest bundled baseline | Larger packs | 16 rows/windows |
+Studio prepares a complete file inventory before learning. Large folders may
+spend time discovering, hashing or decoding files before a learning percentage
+is available. **Stop preparation** stops that preparation. Files must remain
+readable and match the saved source identity when learning resumes.
 
-A native tier that cannot keep its minimum active state resident is not made
-feasible merely by waiting. The builder blocks an unsafe selection or asks for
-a smaller native tier/context; it never substitutes an external model. Replay
-and stability tensors remain CPU-resident between operations and are durably
-offloaded to safe-tensor checkpoints; only the active micro-batch moves to the
-selected CPU, CUDA, DirectML, or MPS device. The standalone ground-up trainer
-additionally supports `torchrun` DDP and large-CUDA FSDP as described below.
-DirectML and MPS remain single-device paths.
+Use sources you are entitled to read and retain. Review material from external
+providers before teaching it, especially when it contains personal information
+or generated claims.
 
-The target above is a logical optimizer-group target, not a promise to place
-that many rows in accelerator memory at once. In **Auto** mode the live resource
-planner considers at most four physical rows and chooses the largest safe
-physical size that exactly divides the target. Gradient accumulation is then
-the exact quotient, so a target of 16 uses `4 × 4`, `2 × 8`, or `1 × 16`
-without changing the logical cardinality. All profiles retain activation
-checkpointing. Manual mode remains bounded by its explicit safe-resource
-selection rather than this Auto divisor policy.
+For task controls, steering, questions and fact checking, see
+[learning tasks](v2/learning.md).
 
-## Experience lifecycle
+## Initial learning and starter materials
 
-Every valid input is treated as a whole experience. The mechanisms below can
-overlap, recur, or fade according to the live state; they are not a fixed
-pipeline and there is no manual consolidation step:
+During Build, combine your own sources with available starter selections.
+The same supported materials can be learned later in **Training & Evolution**,
+including those starter selections. Use **Paste text → Add text** during setup,
+or **Text to learn** afterward. **Folder / Obsidian vault** imports supported
+vault notes, Canvas/Base files and media as learning data, without linking the
+vault or changing About you. Hidden vault settings and plugins are not learned.
+Review **Source & license**, choose a size and select **Download & add selected**.
+You can select several collections and mix text, image, audio and video.
+Each collection accepts one size and source version at a time. Selecting its
+GitHub sample or original-source card replaces the other pending choice; remove
+an already added selection before switching. The datasets are fetched on demand
+so they do not enlarge the app installer.
 
-- bounded working activity keeps the current whole experience available;
-- fast temporal and episodic synapses record immediate relationships;
-- signed recurrent activation spreads through related distributed assemblies;
-- replay can carry selected activity into slower learned-weight updates; and
-- salience, timing, novelty, reuse, prediction error, interference, stability,
-  rehearsal, and decay continuously determine what strengthens or fades.
+**GitHub starter collections** provide compressed selections from the training
+library. Small contains the first 1,000 complete records; Medium contains the
+first 10,000. These are prefix samples, not randomized or quality-ranked subsets.
+Large, when offered, preserves the complete selected source files, which may be
+only part of the upstream dataset. The card lists available sizes, source terms,
+download size and unpacked size. Dataset cards and source attribution stay with
+the prepared material.
 
-The stored policy names `encode`, `consolidate`, `pretrain`, and `archive` select
-scheduling emphasis and source-retention behavior; they are compatibility/API
-identifiers, not four memory stages. Human Consolidation schedules automatic
-replay into slow weights. Synapses Only removes raw training material after
-feature conversion. Total Recall may retain exact source bytes with provenance,
-separately from neural learning.
+For complete original files, choose the **original shards** cards. Studio fetches
+these directly from Hugging Face at fixed source revisions and checks their
+file sizes and SHA-256 checksums:
 
-## Continual-learning protections
+| Collection | Small | Medium | Large |
+| --- | --- | --- | --- |
+| TinyStories | 1 training shard | 2 training shards | All 4 training shards plus validation |
+| UltraChat 200k | 1 SFT training shard | 2 SFT training shards | All 3 SFT training shards plus `test_sft` |
+| FineWeb-Edu | 1 shard | 4 shards | All 14 shards of the 10-billion-token sample |
+| The Pile uncopyrighted · shard 00 | — | — | The complete shard 00 |
 
-- A complete safe-tensor checkpoint remains readable while a candidate trains.
-- Candidate promotion records a durable phase and pre-candidate backup. If the
-  worker stops between the three atomic file replacements, the next load
-  conservatively restores the complete prior checkpoint before reading tensors.
-- Reservoir or latent replay reduces catastrophic forgetting.
-- Stable, frequently used synapses have lower plasticity.
-- Persistent squared-gradient importance and slow anchors add an EWC-like
-  stability penalty to language, dialogue, replay/slow-learning, and modality
-  updates.
-- Background corpus training forms padded physical micro-batches. Auto chooses
-  a physical divisor no larger than four and adjusts accumulation so their
-  product remains the configured logical target before one clipped optimizer
-  step. A short final group still trains every remaining row/window once.
-- Micro, Personal, GPU, and Workstation profiles checkpoint decoder-block
-  activations during training. Replay remains on CPU until used, and all
-  durable checkpoints are non-executable safe tensors.
-- Optimizer moments and step counters are persisted as typed safe tensors in
-  the same atomic mutable-state generation as parameters, slow anchors,
-  importance, replay state, and the ingestion cursor; pickle is never loaded.
-  Corpus ingestion normally publishes that generation every 512 committed
-  source records and at the final partial group, rather than writing the whole
-  mutable state after every optimizer step. This bounds crash replay while
-  avoiding per-step SSD writes.
-- Before the first successful mutation of a new ingestion transaction, an
-  allocator OOM restores RNG state and retries the complete logical group with
-  the next exact physical divisor (`4 → 2 → 1`). If necessary after physical
-  size 1, it can reduce the token window and emit more windows without skipping
-  source bytes. The first successful shape is hash-bound into the learning
-  schedule and frozen. A later OOM or any failure after slow-state mutation
-  fails closed and lets the worker restore the last atomic generation; it does
-  not silently rewrite a committed schedule.
-- Interrupted training candidates are marked `interrupted` and quarantined on
-  the next load; a killed-worker integration fixture verifies that stable model
-  parameters and counters survive.
-- The user can pause slow learning without erasing fast neural state.
+Learning a validation or test split means it can no longer serve as a held-out
+evaluation for that brain. GitHub samples overlap their original collections,
+so the selector keeps one version of each collection while allowing different
+collections to be combined.
 
-These mechanisms reduce forgetting; they cannot guarantee perfect retention.
+The collection downloads contain trainable records, not teacher weights or
+executable tools. The Python-Edu index in the source library contains repository
+names, paths and blob identifiers but no actual code, so it is not offered as a
+ready learning collection. Its referenced source code would need to be obtained
+first. Studio's app, tool and extension documentation is included separately in
+initial learning.
 
-## Distributed ground-up training
+### Download, unpack and remove selections
 
-`engine/distributed_train.py` is the production, non-interactive path for the
-next full-folder or rented-GPU run. It constructs only a randomly initialized
-`ground-up` OmniCortex whose foundation ID is `none`. The optional
-`--initial-ground-up` speed path may locate only a verified, pristine immutable
-`engine/origin` from the current curriculum; it never copies that brain's
-mutable checkpoint, prior user sources, conversation, replay, or installed
-packs. The command has no pretrained-model, reward-model, preference-label,
-external-teacher, or RLHF option.
+Follow the downloading, checking and unpacking status on the selected card.
+**Ready** means the files have been prepared and added to the pending source
+list; it does not mean the brain has learned them. Learning starts with
+**Create**. Use **Cancel preparation** to stop the current operation. Completed
+selections stay available, while a failed or cancelled selection can be retried.
 
-Rank zero first writes a canonical, source-free `DatasetManifest`. Its records
-are a batched SQLite ordinal index with an incremental content chain; neither
-manifest construction nor loading materializes a corpus-sized Python list or
-JSON document. Every valid record has one global ordinal. In each requested
-epoch ordinal `n` belongs only
-to rank `n % WORLD_SIZE`; the union of rank shards is exactly the manifest and
-has no padding duplicates. A fixed global record wave keeps optimizer
-boundaries unchanged across world sizes. Uneven tail gradients are weighted by
-the true global token-window count before DDP reduction. Deterministic
-per-record noise, rank-synchronized AMP overflow handling, `no_sync` gradient
-accumulation, and committed-wave cursors make restart and one-/multi-process
-results equivalent within normal floating reduction precision.
+For ZIP and Zstandard selections, allow room for both the compressed download
+and unpacked data during preparation. Studio checks free disk space before
+starting and while writing, while preserving its free-space reserve. A shortage
+appears on the material's card: free space or choose a smaller size, then retry.
+Original Parquet shards are already compressed and are read directly; they do
+not require a second, fully unpacked copy. Decoding and learning still need
+additional working space. None of these file sizes describes the brain's RAM
+allocation.
 
-DDP is the default when `WORLD_SIZE > 1`. `--strategy auto` selects FSDP only
-for CUDA model parameters at or above `--fsdp-min-parameter-bytes` (2 GiB by
-default); `--strategy fsdp` rejects CPU/MPS instead of pretending to shard.
-Linux CUDA uses NCCL. Windows CUDA uses Gloo because official Windows PyTorch
-wheels do not provide the same NCCL path. A launch without `torchrun` uses one
-CUDA device, one MPS device, or CPU.
+Remove unwanted selections before **Create**, or **Learn** after setup. Removing a starter selection
+deletes its app-owned prepared copy, not files you supplied, and does not undo
+previous learning. A failure to load the optional GitHub list does not prevent
+choosing the listed original sources; **Retry material list** refreshes the list.
 
-At each checkpoint, all ranks first finish the same optimizer wave. Rank zero
-then merges source-free dynamic-neural operations in strict `(epoch, ordinal)`
-order, so substrate dictionaries cannot acquire duplicate neuron, assembly, or
-synapse rows and STDP order does not depend on which rank finished first. The
-native safe-tensor/optimizer/substrate generation commits before the external
-cursor pointer. If a process dies in that interval, resume restores the
-previous pointer's exact `brain.json`; native recovery materializes its named
-generation and truncates an uncommitted replay suffix. Packed ternary export
-and output-directory promotion occur only on rank zero after the final gate.
+The builder's **Setup guide** explains the choices. Keep **Auto** resource
+planning unless you have a reason to tune it, and review the live fit before
+Create. Initialization and selected-source learning must finish before first
+chat. If they pause, use the displayed recovery action.
 
-Tool/action capability knowledge is not rehearsed only during creation. The
-reusable capability scheduler runs at start, at fixed committed-global-wave
-intervals, and immediately before final promotion. Only rank zero applies a
-scheduled event, then its neural action heads/metaplastic state are synchronized
-to every dense replica. Rehearsal optimizer inputs are the same hash-declared,
-platform-neutral action, tool, and negative records. Eight concise model-side
-probes cover files, native shell, web, the imagination action, agent fork,
-learning, evolution, and settings; the full receipt separately covers all 27
-bundled tool/action trajectories and six negative no-action examples. Native
-probe arguments are no-gradient evaluation data, never hidden rehearsal input.
-They use structural IDs/actions/JSON-schema fields—never tool-description or
-system prose—and record scores, confusion, selected IDs/actions, and argument
-validity. The scheduler does not train the imagination selector; selected media
-does. Final promotion fails on a route or confidence regression.
+## Supported sources
 
-The run directory exposes `distributed-status.json`, append-only aggregated
-resource/disk telemetry, per-rank cursors, recent rank failures, and the cancel
-sentinel path. A cancel is observed collectively before the next wave; the last
-published checkpoint remains resumable. Resume currently requires the same
-`WORLD_SIZE`, because silently remapping per-rank cursors would weaken the
-exact-once claim.
+The available decoder determines whether a particular file can be read.
 
-Final promotion writes a canonically sealed v2 receipt. It binds the dataset
-manifest and record-chain hashes, exhaustive final cursors, record/epoch high
-water, the final capability regression gate, media coverage, before/after
-parameter evidence, exact parameter accounting, sanitized per-rank resource
-measurements, the append-only telemetry-ledger hash, current ground-up
-curriculum and initialization receipts, and the verified packed-ternary content
-hash/count. The bounded receipt is also stored inside the aggregate distributed
-training-source entry in `brain.json`, so portable `.omni` export/import keeps
-the evidence even though the local `distributed-training.json` convenience
-file is not part of the portable container.
+| Material | Examples |
+| --- | --- |
+| Text and code | Plain text, Markdown, HTML, source files and repositories. |
+| Documents | PDF, EPUB, supported Office and OpenDocument files. |
+| Structured records | CSV, TSV, JSON, JSONL, SQLite, Parquet and Arrow IPC. |
+| Collections | ZIP/TAR archives, WebDataset shards, folders and supported dataset manifests. |
+| Dataset services | Supported Hugging Face dataset sources and local `data_files` manifests. |
+| Skills | `SKILL.md`, skill folders, ZIP and `.skill` packages with supporting files. |
+| Images | Common PNG, JPEG, WebP, GIF, BMP and TIFF files; additional formats depend on installed decoders. |
+| Audio and video | Common WAV, MP3, FLAC, MP4, WebM and MOV files; codec support varies. |
 
-### Local Linux CUDA
+Studio streams records rather than loading the whole collection into RAM.
+Malformed, encrypted, unsupported, missing or unreadable records are reported
+as rejections. They are not counted as learned. Archive paths and links must
+pass the source checks; scripts found in a dataset are read as material, not run.
+
+A structured dialogue record can supply human/brain message targets.
+System/developer persona fields are excluded from dialogue training.
+A metadata-only index needs its referenced content before it can be learned.
+
+For skills, include the references, templates and scripts that explain the
+skill. Use the **Folder** option for a complete directory, or upload its package.
+This teaches from the files; executable extensions are managed separately under
+Plugins. See [skill learning](v2/skill-learning.md) and
+[custom training formats](v2/executable-training-parsers.md).
+
+Some media needs an additional decoder runtime. Studio reports a missing
+decoder or malformed stream against the source. A TypeScript `.ts` file is read
+as code; use `.mts` or `.m2ts` for local MPEG transport-stream video to avoid
+that ambiguous extension.
+
+## Learn from the web
+
+Open **Web scope and dates** before starting a web task. You can:
+
+- Limit the task to **Only these sites**.
+- List **Exclude these sites**.
+- Set earliest and latest publication dates.
+- Supply per-site date overrides.
+- Choose whether to follow links and external links.
+- Keep **Respect robots.txt** enabled.
+
+Date bounds use available publication-date evidence. An unknown date is not
+filled in with the current date. Scope applies to redirects and newly followed
+links as well as the starting URL.
+
+A crawl retains its visited pages, pending links, failures and source records.
+It can continue until its allowed links are exhausted or you stop it. Pause and
+resume use the saved position. Repeated one-off uploads can be deduplicated;
+explicit dataset epochs intentionally revisit their valid records.
+
+You can ask in Conversation for web sources to be collected in quarantine.
+Quarantined sources are retained for review without new source learning from
+that task. This does not erase earlier learning from the same material.
+
+## Progress, pausing and recovery
+
+**Training log** shows saved stage and job events. **Older events** and
+**Newer events** move through its history. The task's phase explains whether
+Studio is preparing a source, learning, waiting or finishing saved work.
+
+Percentages reflect available progress. An estimated time may remain unknown
+until enough of a phase has completed. Review coverage at the end: a completed
+task can still contain rejected records.
+
+**Pause** stops at a supported boundary. **Resume** continues from the saved
+source position. **Stop** retains committed learning and the cursor; it is not
+an undo. If a task fails, read its error before retrying.
+
+Unload saves supported in-progress state and releases the running brain.
+Some operations must first reach a save point. After a restart, copy or import,
+a task may need explicit Load, matching source bytes and current permission
+before continuing. A copied provider job does not inherit a live login or an
+external process.
+
+## How ongoing learning uses experience
+
+Working context keeps current activity available while learning updates neural
+state over time. Timing, novelty, reuse, prediction error, interference and
+stability affect what strengthens or fades. These mechanisms can overlap and
+recur; they are not a fixed pipeline, and there is no manual consolidation step.
+
+At a technical level, fast temporal and episodic synapses record immediate
+relationships, while replay can carry selected activity into slower learned-weight
+updates. Stable connections are less plastic. Replay and stability measures help
+reduce forgetting, but do not guarantee perfect recall.
+
+Conversation history remains available as saved history. It is not all loaded
+into the current context. Ordinary human input, completed tool experience and
+corrections can contribute to learning. Be specific when correcting a mistake:
+include the corrected information and useful supporting material.
+
+## Teach with another model
+
+An external teacher generates lesson material for Omni to learn. It does not
+replace the brain's native state.
+
+Hosted teachers use your own provider key. Supported providers include OpenAI,
+Anthropic, Gemini and OpenRouter. Local Ollama uses an already running local
+server and installed model. Select a model explicitly; discovery lists may
+include models your account or chosen operation cannot use. See
+[teacher connections](v2/INTEGRATIONS.md) and
+[model selection](v2/api-teacher-model-discovery.md).
+
+For a local GGUF, open **Learn with a local teacher**, select a supported
+installed runtime and model, review the resource plan, and enter lesson prompts.
+Separate complete lessons with a line containing `---`. Start the reviewed job
+and inspect generated lessons and learning records separately.
+
+Pause, Resume and Stop preserve recorded progress. When a provider request or
+learning acknowledgement is uncertain, review the saved job before allowing
+another attempt. A retry may incur another charge or repeat an update.
+See [local teacher setup](v2/local-gguf-teacher.md).
+
+## Resource planning for training
+
+RAM must hold the active work; authorized storage can hold supported spill and
+persistent checkpoints. Large inputs are processed in smaller pieces, but the
+brain still needs enough RAM for its minimum active state. Lower the selected
+scale or context, reduce parallel work, or use a larger host if the fit is refused.
+
+In Auto corpus training, Studio chooses the largest safe physical size that
+exactly divides the target. A logical target of 16 can use `4 × 4`, `2 × 8`,
+or `1 × 16`: physical batch size times accumulation. This changes peak memory
+use without treating a small batch as the end of the dataset.
+
+Checkpoints retain learned state and the ingestion cursor together. Optimizer
+moments and step counters are persisted as typed safe tensors. Corpus ingestion
+normally publishes every 512 committed source records and at the final partial
+group. After an abrupt interruption, recovery uses the last published generation;
+a graceful Pause is preferable when possible.
+
+See [resource planning](RESOURCE_MEMORY_PLANNER.md) for operator details.
+To host the whole brain on a server, use
+[Execution host settings](v2/remote-hosting.md).
+
+## Advanced: standalone and distributed training
+
+The standalone trainer in `engine/distributed_train.py` is for operators running
+from the repository with the required Python and PyTorch environment. It creates
+a native ground-up brain and supports local and distributed jobs. Check available
+arguments with:
+
+```bash
+python3 engine/distributed_train.py train --help
+```
+
+The example paths below are placeholders. Use a readable dataset, a separate
+output directory and enough storage for the run. Never point two independent
+jobs at the same run directory.
+
+### Linux CUDA
 
 ```bash
 PYTHONPATH=engine python3 -m torch.distributed.run \
   --standalone --nproc-per-node=gpu \
   engine/distributed_train.py train \
-  --dataset /data/full-folder \
-  --output /brains/omni-rented-run \
-  --profile gpu --strategy auto --amp bf16 \
+  --dataset /data/my-dataset \
+  --output /brains/my-brain \
+  --run-dir /runs/my-brain \
+  --profile gpu --strategy auto --amp auto \
   --epochs 3 --global-batch-records 64 --micro-batch-records 2
 ```
 
-The equivalent convenience command is
+The convenience wrapper is
 `scripts/train-distributed.sh DATASET OUTPUT [options]`.
 
-### Multi-node rented Linux hosts
+### Multiple Linux hosts
 
-Use the same shared dataset/run path and rendezvous values on every node,
-changing only `--node-rank`:
+Use shared dataset and run paths. Launch once on each node with the same
+rendezvous settings, changing `--node-rank` for each node:
 
 ```bash
 PYTHONPATH=engine python3 -m torch.distributed.run \
   --nnodes=2 --nproc-per-node=8 --node-rank=0 \
   --rdzv-backend=c10d --rdzv-endpoint=10.0.0.10:29400 \
-  --rdzv-id=omni-ground-up-2026-09 \
-  --max-restarts=3 \
+  --rdzv-id=omni-training --max-restarts=3 \
   engine/distributed_train.py train \
-  --dataset /shared/full-folder \
-  --output /shared/brains/omni-rented-run \
-  --run-dir /shared/runs/omni-rented-run \
-  --profile workstation --strategy auto --amp bf16 --resume auto
+  --dataset /shared/my-dataset \
+  --output /shared/brains/my-brain \
+  --run-dir /shared/runs/my-brain \
+  --profile workstation --strategy auto --amp auto --resume auto
 ```
 
 ### Windows CUDA
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/train-distributed.ps1 `
-  -Dataset 'D:\data\full-folder' `
-  -Output 'D:\brains\omni-rented-run' `
+  -Dataset 'D:\data\my-dataset' `
+  -Output 'D:\brains\my-brain' `
   -Processes 2 `
-  --profile gpu --strategy ddp --amp fp16 --resume auto
+  --profile gpu --strategy ddp --amp auto --resume auto
 ```
 
-### Status, disk telemetry, cancellation, and resume
+Distributed data-parallel training uses NCCL on Linux CUDA and Gloo on Windows.
+FSDP requires CUDA. MPS and DirectML use single-device paths. The available
+hardware, runtime and operation determine usable routes.
+
+The global source inventory is divided among ranks. Media records are learned
+through rank zero's modality path; the media gradients are not themselves
+distributed across all GPUs.
+
+### Status, cancellation and resume
 
 ```bash
-python3 engine/distributed_train.py status --run-dir /shared/runs/omni-rented-run
-python3 engine/distributed_train.py cancel --run-dir /shared/runs/omni-rented-run
-python3 engine/distributed_train.py clear-cancel --run-dir /shared/runs/omni-rented-run
+python3 engine/distributed_train.py status --run-dir /runs/my-brain
+python3 engine/distributed_train.py cancel --run-dir /runs/my-brain
 ```
 
-Re-run the identical `torchrun ... train ... --resume required` command after a
-rank failure. `--max-restarts` can let TorchElastic do this automatically.
-Never point two independent jobs at one run directory.
+Cancellation is observed at a supported boundary and leaves the last published
+checkpoint available. To explicitly resume a cancelled run, clear its cancel
+request, then run the same training command with `--resume required`:
 
-Current verification deliberately uses tiny Parquet data and two CPU ranks; it
-does not perform the deferred full-folder native OmniCortex training run. The
-old Falcon-backed Nova run is excluded from native acceptance evidence.
-CUDA/FSDP is gated and implemented but still needs a rented Linux CUDA
-acceptance run. Text and
-typed structured rows drive the distributed dense objective. A monotonic
-rank-zero replay cursor reopens each newly committed image/audio/video record
-once and runs the existing real modality trainer before high-water publication;
-promotion fails unless decoder coverage is complete and the modality parameter
-checksum changes. This is transactional rank-zero modality training, not a
-claim that modality gradients themselves are sharded across GPUs.
+```bash
+python3 engine/distributed_train.py clear-cancel --run-dir /runs/my-brain
+```
 
-The source/runtime CLI is covered by the tests below. A fresh packaged-desktop
-rebuild is intentionally not triggered solely for this trainer change; packaged
-worker/app discovery remains an explicit proof item for the next normal release
-artifact run.
+Keep the original dataset, configuration and `WORLD_SIZE` when resuming.
+The run directory contains status, resource telemetry, per-rank source positions
+and failure records. Inspect those before restarting a failed job.
 
-## Conversation learning
+## When learning needs attention
 
-The current human turn and the explicitly reported, capacity-bounded ring of recent human/brain dialogue tokens are ordinary model input. Long-term sources are never silently pasted beside them. Parameter-only mode conditions activations with learned semantic state; working-memory mode additionally blends bounded recency-weighted recurrent vectors. The trace separately reports recent-dialogue expansion and confirms that hidden/long-term prompt expansion is absent. After the turn:
+| Situation | Next step |
+| --- | --- |
+| Preparation is slow | Check discovered-file and hashed-byte progress; archives and media can need substantial temporary space. |
+| A task is waiting | Answer its question or review its requested action, then check its status. |
+| Resource pause | Review the brain's allocation and active agents; resume after the current fit is accepted. |
+| Missing source after import | Select the exact matching source requested by the task. |
+| Unsupported media | Read the decoder error and supply a supported encoding or install the required runtime. |
+| Incorrect learned answer | Give a concrete correction and suitable evidence; review the actual result rather than only the source count. |
 
-- human text is eligible for self-supervised learning;
-- generated text receives a lower default replay weight to limit self-amplifying errors;
-- explicit corrections receive higher surprise, rehearsal, and slow-learning priority;
-- style, vocabulary, and slang can change through ordinary continuing prediction;
-- no hidden rule or persona string is inserted.
-
-## Web and dataset training
-
-Catalog and crawl jobs record URLs, hashes, timestamps, quarantine state, and
-declared licensing. Dataset traversal has no product-defined file, byte, row,
-or chunk ceiling: it writes a deterministic manifest, streams every regular
-file into an incremental SHA-256 snapshot, and records processed/rejected
-coverage. File size and modification identity are rechecked before learning,
-and the worker verifies the committed content hash while reading. Symbolic
-links, unreadable paths, changed downloads, malformed records, and unsupported
-binary data are explicit rejections rather than silent omissions. Rejection
-counts remain exhaustive; equivalent diagnostics are aggregated/sampled so a
-multi-million-row invalid shard cannot become a second in-memory dataset.
-Supported readers include
-PDF/text/source, CSV/TSV, JSON/JSONL, Parquet, Arrow IPC, SQLite, ZIP/TAR and
-WebDataset shards, EPUB/Office archives, and local Hugging Face-style
-`data_files` manifests. PyArrow handles columnar batches without loading an
-entire table. Rows with a typed `messages` field train human/brain dialogue
-targets while system/developer persona text is excluded. Metadata-only blob
-indexes are rejected until their referenced content payload is available.
-
-The web crawler uses a brain-local SQLite frontier. It follows the same site by
-default, automatically sizes concurrent fetching from the host's available
-processors, obeys `robots.txt` by default, and continues
-until stopped, an optional page/depth condition is reached, or its frontier is
-empty. Resume requeues in-flight pages and retains visited URLs, failures, and
-provenance. Per-URL learning receipts and aggregate modality/error coverage stay
-in SQLite across resumes; only a bounded recent diagnostic window is returned
-to the renderer, so an indefinite crawl does not accumulate an indefinite
-in-memory result list. Explicit dataset epochs revisit every valid record in the
-committed deterministic manifest/source snapshot even when its content was
-learned before that manifest, whereas a repeated one-off upload remains
-deduplicated. Fatal neural, resource, or worker failures preserve incomplete
-coverage and a resumable cursor rather than advancing it or claiming
-completion. Neither datasets nor crawls are concatenated into a prompt or
-in-memory corpus. The training engine does not execute code found in a dataset
-or repository unless the separate code tool is explicitly granted authority.
-
-Declarative build recipes always create a ground-up OmniCortex and may select
-the hardware tier, memory policy, modalities, and initial tool grant. Import
-accepts only exact-schema native ground-up OmniCortex packages; Blank, Starter,
-Falcon/foundation, hybrid, and other legacy checkpoints are rejected rather
-than offered through a separate compatibility flow. A recipe cannot contain
-commands.
-Modality packs carry only a model card, manifest, checksum ledger, and safe
-tensors; installation is namespace-, shape-, architecture-, and
-license-validated twice. See [CATALOG_FORMATS.md](CATALOG_FORMATS.md).
-
-## Media decoder coverage
-
-Image discovery includes PNG/JPEG/WebP/GIF/BMP/TIFF/AVIF/HEIF, JPEG 2000,
-JPEG XL, and common camera-raw extensions. Audio discovery includes WAV,
-MP3/FLAC/AAC/Opus/AIFF/WMA plus CAF, ALAC, AMR, AU, and Matroska audio.
-Video discovery includes MP4/WebM/MOV/Matroska/AVI/MPEG/WMV/FLV plus 3GP,
-Ogg video, MPEG transport-stream containers, and VOB. These are
-decoder-dependent inputs, not a promise that every codec variant is present on
-every operating system. Pillow or the installed image plugin decodes stills;
-FFmpeg/soundfile decode audio and video in bounded streams. A missing decoder,
-malformed stream, or ambiguous `.ts` file is reported as an attributable
-rejected record instead of being counted as learned. TypeScript `.ts` source
-keeps its source-code interpretation; MPEG transport streams should use `.mts`
-or `.m2ts` locally, while crawled `video/mp2t` responses are normalized to
-`.m2ts`.
+Return to the [user guide](v2/USER_GUIDE.md) or
+[documentation index](README.md).

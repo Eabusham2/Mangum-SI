@@ -137,7 +137,8 @@ const plugins: Pick<PluginsApi, "list" | "onEvent" | "installFile" | "installPac
   activate: unsupported("plugins.activate"), setEnabled: unsupported("plugins.setEnabled"), exportFile: unsupported("plugins.exportFile"),
   setInstanceAccess: unsupported("plugins.setInstanceAccess")
 };
-const bridge = { brain, chat, train, data, window: windowApi, trace: traceApi,
+const desktopUpdates = (window as Window & { __omniUpdateFixtureApi?: OmniApi["desktopUpdates"] }).__omniUpdateFixtureApi;
+const bridge = { brain, chat, train, data, window: windowApi, trace: traceApi, ...(desktopUpdates ? { desktopUpdates } : {}),
   catalog, tool, mcp, plugins, modality: { capabilities: unsupported("modality.capabilities"), onObservation: observations.subscribe } };
 Object.defineProperty(window, "omni", { value: bridge as unknown as OmniApi, configurable: false });
 
@@ -152,6 +153,11 @@ const controls: WholeAppCompositionControl = {
     row(humanMessage, "message");
     emit({ type: "chat-input-accepted", turnId: value.turnId, inputReceipt, humanMessage });
     emit({ type: "chat-state", state: "started", turnId: value.turnId });
+  },
+  cognition(progress) { emit({ type: "chat-cognition", turnId: current().turnId, progress }); },
+  completeGeneration() {
+    emit({ type: "chat-phase", turnId: current().turnId, phase: "reply-complete-learning",
+      replyComplete: true, turnCommitted: false, learning: true, saving: true });
   },
   openingText() { text("Synthetic opening before Ponder. 🧭 "); },
   async ponder() {

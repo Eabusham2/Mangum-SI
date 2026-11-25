@@ -10,7 +10,7 @@ Object.assign(window, { __deviceCalls: calls });
 const catalog = {
   deviceTopology: async (request?: { measure?: boolean; storageDirectories?: string[] }) => {
     calls.push({ kind: "topology", input: request });
-    const topology = deviceTopologyFixture(Boolean(request?.storageDirectories?.includes("/fixture/chosen")));
+    const topology = deviceTopologyFixture(Boolean(request?.storageDirectories?.includes("/fixture/chosen")), true);
     return { ...topology, measurementRequested: request?.measure ?? false };
   },
   selectSpillPools: async (brainId?: string) => { calls.push({ kind: "picker", input: brainId ?? null }); return { selectionId: "native-picker-only", directories: ["/fixture/chosen"] }; }

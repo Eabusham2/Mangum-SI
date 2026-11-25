@@ -17,8 +17,14 @@ from dataclasses import dataclass
 
 LIVE_SENSORY_CONTROL = "enqueue_live_observation"
 LIVE_OPERATIONS = frozenset({"start_observation", "observe_packet", "resolve_observation_control",
-                              "stop_observation", "cancel_observation"})
+                              "stop_observation", "cancel_observation", "weight_inspect"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def weight_inspection_session(request_id):
+    if type(request_id) not in (str, int) or isinstance(request_id, bool):
+        raise ValueError("Weight inspection requires its actual request identity")
+    return "weight-" + hashlib.sha256(str(request_id).encode()).hexdigest()
 
 
 def capture_permission_hash(permission):
@@ -82,7 +88,8 @@ class LiveSensoryInbox:
         operation, payload = params["operation"], params["payload"]
         if operation not in LIVE_OPERATIONS or not isinstance(payload, dict) or payload.get("brainId") != self.owner[0]:
             raise ValueError("invalid live capture operation owner")
-        session_id = payload.get("sessionId")
+        session_id = (weight_inspection_session(request.get("id"))
+            if operation == "weight_inspect" else payload.get("sessionId"))
         if not isinstance(session_id, str) or not _IDENTIFIER.fullmatch(session_id):
             raise ValueError("invalid capture session identity")
         # The immutable JSON is metadata/bytes only, never a tensor or callback.
@@ -120,6 +127,19 @@ class LiveSensoryInbox:
             if self.closed or not self.current() or not self.pending:
                 return None
             return self.pending.popleft()
+
+    def take_operation(self, operation):
+        """Writer-only selective service; unrelated capture order is retained."""
+        with self.lock:
+            if self.closed or not self.current(): return None
+            for index, item in enumerate(self.pending):
+                if item.operation == operation:
+                    del self.pending[index]
+                    return item
+            return None
+
+    def session_retired(self, session_id):
+        with self.lock: return session_id in self.retired_sessions
 
     def finish(self, item, *, result=None, error=None):
         with self.lock:

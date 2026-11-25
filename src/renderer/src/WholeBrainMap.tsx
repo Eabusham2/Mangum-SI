@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { WholeBrainGraphNode, WholeBrainGraphProjection, WholeBrainInspectionApi, WholeBrainInspectionPage, WholeBrainInspectionQuery } from "../../shared/wholeBrainInspection";
 import { projectWholeBrainInspection } from "../../shared/wholeBrainProjection";
 import { BrainMapSubstrateGraph, type BrainMapGraphEdge, type BrainMapGraphNode } from "./BrainMapSubstrateGraph";
@@ -24,11 +24,15 @@ export function wholeBrainDisplayGraph(graph: WholeBrainGraphProjection, activit
   const edges: BrainMapGraphEdge[] = graph.edges.map(edge => {
     const data = edge.data, observed = edge.kind === "router-contact" ? liveEdges.get(edge.recordId)?.transmissionEvent : undefined;
     const aggregate = edge.kind === "substrate-pathway-aggregate" && data && "effectiveWeights" in data ? data : undefined;
+    const contribution = edge.effectiveContribution ?? (edge.effectiveWeight === undefined ? undefined
+      : edge.sharedScale !== undefined ? edge.effectiveWeight * edge.sharedScale
+      : edge.strength !== undefined ? edge.effectiveWeight * edge.strength : undefined);
     return { id: edge.id, sourceId: edge.sourceId, targetId: edge.targetId,
     effectiveWeight: edge.effectiveWeight ?? 0, connectionStrength: edge.strength,
-    signedStrength: (edge.effectiveWeight ?? 0) * (edge.strength ?? 1),
-    ...(edge.effectiveWeight !== undefined && edge.strength !== undefined ? { effectiveContribution: edge.effectiveWeight * edge.strength } : {}),
-    stability: data && "stability" in data ? data.stability : Number.NaN, pathways: aggregate?.count ?? 1,
+    signedStrength: contribution ?? (edge.effectiveWeight ?? 0) * (edge.strength ?? 1),
+    ...(contribution !== undefined ? { effectiveContribution: contribution } : {}),
+    ...(edge.sharedScale !== undefined ? { sharedScale: edge.sharedScale } : {}),
+    stability: data && "stability" in data ? data.stability ?? Number.NaN : Number.NaN, pathways: aggregate?.count ?? 1,
     ...(aggregate ? { aggregate: true, aggregateSignCounts: aggregate.effectiveWeights } : {}),
     ...(data && "isRepeatedContact" in data ? { isRepeatedContact: data.isRepeatedContact } : {}),
     ...(data && "parallelOrdinal" in data ? { parallelOrdinal: data.parallelOrdinal } : data && "ordinal" in data ? { parallelOrdinal: data.ordinal } : {}),
@@ -78,10 +82,10 @@ export function wholeBrainMapNextQuery(page: WholeBrainInspectionPage | undefine
 const initialMapWindowQueries = () => ({ parameters: initialWholeBrainQueries[1]!, aggregates: initialWholeBrainQueries[2]!, ideas: initialWholeBrainQueries[3]! });
 
 export function WholeBrainMap(props: { brainId: string; api?: WholeBrainInspectionApi;
-  observeActivity?(brainId: string, query: RouterSpikeQuery): Promise<RouterSpikeActivity>; onBack(): void }) {
+  observeActivity?(brainId: string, query: RouterSpikeQuery): Promise<RouterSpikeActivity>; onBack(): void; before?: ReactNode; after?: ReactNode }) {
   return <WholeBrainMapOwner key={props.brainId} {...props} />;
 }
-function WholeBrainMapOwner({ brainId, api, observeActivity, onBack }: Parameters<typeof WholeBrainMap>[0]) {
+function WholeBrainMapOwner({ brainId, api, observeActivity, onBack, before, after }: Parameters<typeof WholeBrainMap>[0]) {
   const [activity, setActivity] = useState<RouterSpikeActivity>();
   const [overview, setOverview] = useState<WholeBrainInspectionPage>();
   const [page, setPage] = useState<WholeBrainInspectionPage>();
@@ -204,6 +208,7 @@ function WholeBrainMapOwner({ brainId, api, observeActivity, onBack }: Parameter
     : busy ? "Reading the brain…" : error || projected.error;
 
   return <section className="whole-brain-map" aria-label="Whole brain map">
+    {before}
     <header className="whole-brain-map__header">
       <button type="button" className="button" onClick={onBack}>Back to chat</button>
       <h1>Brain Map</h1>
@@ -235,5 +240,6 @@ function WholeBrainMapOwner({ brainId, api, observeActivity, onBack }: Parameter
       {nextArea ? <button type="button" className="button" disabled={busy}
         onClick={() => void read(nextArea)} aria-label="Next map area">→</button> : null}
     </div> : null}
+    {after}
   </section>;
 }

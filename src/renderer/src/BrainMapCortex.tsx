@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import type { CortexPage, CortexElement, CortexBoundary, CortexActivity, CortexQuery } from "@shared/cortexInspection";
+import type { CortexPage, CortexElement, CortexControlElement, CortexBoundary, CortexActivity, CortexQuery } from "@shared/cortexInspection";
 import { cortexActivityViewport, cortexInventoryLabel, cortexRecordLabel, cortexRequestKey } from "./cortexPresentation";
 import "./brainMapCortex.css";
 
@@ -39,7 +39,7 @@ export function BrainMapCortex({ brainId, updatedAt, onBack }: { brainId: string
     return () => { current = false; };
   }, [brainId, query, requestKey]);
   useEffect(() => {
-    if (!selected || !page || !window.omni?.brain.cortexActivity) return;
+    if (!selected || !page || selected.role === "ultra-neural" || selected.role === "ultra-memory" || !window.omni?.brain.cortexActivity) return;
     let current = true;
     let timer: number | undefined;
     const captureId = crypto.randomUUID();
@@ -77,7 +77,7 @@ export function BrainMapCortex({ brainId, updatedAt, onBack }: { brainId: string
     if ("module" in value) choose({ entity: "rows", moduleId: value.id });
     else if ("row" in value && !("column" in value) && selected) choose({ entity: "elements", moduleId: selected.id, row: value.row });
     else if ("tokenId" in value) {
-      choose({ entity: "modules", search: "decoder.embedding._packed_forward_weight" });
+      choose({ entity: "modules", search: page?.source === "committed-basic-native-cortex" ? "decoder.embedding.owner._basic_codes" : "decoder.embedding._packed_forward_weight" });
     }
   };
   return <div className="content-page cortex-viewer">
@@ -94,7 +94,7 @@ export function BrainMapCortex({ brainId, updatedAt, onBack }: { brainId: string
       </select>
       <input aria-label="Find cortical module" placeholder="Module path" value={query.search ?? ""} onChange={(event) => choose({ entity: "modules", search: event.target.value })} />
     </div>
-    <div className="cortex-viewer__summary"><span>{page?.moduleCount.toLocaleString() ?? "…"} packed tensor owners</span>
+    <div className="cortex-viewer__summary"><span>{page?.moduleCount.toLocaleString() ?? "…"} {page?.source === "committed-ultra-store2-cortex" ? "native contact/control fields" : "packed tensor owners"}</span>
       <span>{page ? cortexInventoryLabel(page) : "…"}</span>
       {page?.inventory?.repeatedContactPages ? <span>{page.inventory.repeatedContactPages.toLocaleString()} repeated-contact pages · {page.inventory.allocatedRepeatedContactSlots.toLocaleString()} allocated slots, not a live-contact count</span> : null}
       <span>{page ? (page.packedBytes + (page.connectionStateBytes ?? 0) + (page.structuralBytes ?? 0)).toLocaleString() : "…"} stored connection bytes</span>
@@ -103,7 +103,7 @@ export function BrainMapCortex({ brainId, updatedAt, onBack }: { brainId: string
     <div className="cortex-viewer__layout"><section className="surface">
       <div className="cortex-viewer__toolbar"><strong>{query.entity ?? "modules"}</strong>
         {selected ? <span>{selected.module} · {selected.field}</span> : null}
-        {selected ? <button onClick={() => choose({ entity: "links", moduleId: selected.id, row: query.row ?? 0 })}>Tensor-axis links</button> : null}
+        {selected && selected.field !== "control" ? <button onClick={() => choose({ entity: "links", moduleId: selected.id, row: query.row ?? 0 })}>Tensor-axis links</button> : null}
       </div>
       <div ref={scrollViewport} className="cortex-viewer__scroll" onScroll={(event) => setScroll(event.currentTarget.scrollTop)} role="list" aria-label="Virtualized cortical viewport" aria-busy={loading}>
         <div style={{ height: records.length * rowHeight, position: "relative" }}>
@@ -119,8 +119,10 @@ export function BrainMapCortex({ brainId, updatedAt, onBack }: { brainId: string
       <label>Go to {query.entity === "elements" ? "column" : "row/page offset"}<input type="number" min={0} aria-label="Exact cortical offset" onKeyDown={(event) => { if (event.key === "Enter") choose({ ...query, offset: Number(event.currentTarget.value), cursor: undefined }); }} /></label>
       </div>
       {query.entity === "elements" ? <div className="cortex-viewer__trits" aria-label="Exact selected ternary values">
-        {(records as CortexElement[]).map((element) => <span key={element.ordinal ?? element.column} data-trit={element.value} title={`input ${element.column} → output ${element.row}; strength ${element.strength ?? "unreported"}; resistance ${element.resistance ?? "unreported"}; contribution ${element.effectiveContribution ?? "unreported"}${element.isRepeatedContact ? `; repeated contact ${element.ordinal}` : ""}`}>
-          <small>{element.column}</small>{element.value > 0 ? "+1" : element.value}{element.strength !== undefined ? ` × ${element.strength}` : ""}</span>)}
+        {(records as Array<CortexElement | CortexControlElement>).map((element) => "code" in element
+          ? <span key={element.column} title={label(element)}><small>{element.circuitRole} · {element.column}</small>{element.code}<small>{element.controlFamily}</small></span>
+          : <span key={element.ordinal ?? element.column} data-trit={element.value} title={`input ${element.column} → output ${element.row}; ${element.sharedScale === undefined ? `strength ${element.strength ?? "unreported"}; resistance ${element.resistance ?? "unreported"}` : `shared FP16 scale ${element.sharedScale}`}; contribution ${element.effectiveContribution ?? "unreported"}${element.isRepeatedContact ? `; repeated contact ${element.ordinal}` : ""}`}>
+            <small>{element.column}</small>{element.value > 0 ? "+1" : element.value}{element.sharedScale !== undefined ? ` × ${element.sharedScale}` : element.strength !== undefined ? ` × ${element.strength}` : ""}</span>)}
       </div> : null}
       {query.entity === "boundaries" ? <p>{(records as CortexBoundary[]).filter((value) => value.kind.endsWith("boundary")).length} boundary markers on this page. Byte tokens address decoder embedding/output rows; that is not evidence those rows fired.</p> : null}
     </section><aside className="surface cortex-viewer__detail"><h2>{selected?.module ?? "Select a module"}</h2>

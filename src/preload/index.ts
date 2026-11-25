@@ -4,15 +4,45 @@ import type {
   BrainImportFailure,
   BrainStorageOperationEvent,
   ChatStreamEvent,
+  ChatResult,
   DatasetPreviewProgress,
   OmniApi,
   RuntimeJobEvent
 } from "../shared/types";
 import { IPC } from "../shared/ipc";
+import { WORKSPACE_COMMAND_CHANNEL, isWorkspaceCommand } from "../shared/workspaceTabs";
 import type { UserQuestionEvent } from "../shared/userQuestions";
+import { installLocationBridge } from "./locationBridge";
+import { REMOTE_HOST_CLIENT_ARGUMENT } from "../shared/remoteHosting";
+import { checkedChatOutputDesktopReceipt } from "../shared/chatOutputDesktop";
+import { DesktopChatStreamRouter } from "./chatStreamRouter";
 
-const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> =>
-  ipcRenderer.invoke(channel, ...args) as Promise<T>;
+const hostedRenderer = process.argv.includes(REMOTE_HOST_CLIENT_ARGUMENT);
+
+if (process.isMainFrame && !hostedRenderer) {
+  const disposeLocation = installLocationBridge(ipcRenderer, IPC.location, navigator.geolocation);
+  window.addEventListener("pagehide", disposeLocation, { once: true });
+}
+
+const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> => {
+  if (!hostedRenderer || (Object.values(IPC.remoteHosting) as string[]).includes(channel)) return ipcRenderer.invoke(channel, ...args) as Promise<T>;
+  if ((Object.values(IPC.window) as string[]).includes(channel)) return ipcRenderer.invoke(IPC.remoteHosting.window, channel, args) as Promise<T>;
+  return ipcRenderer.invoke(IPC.remoteHosting.invoke, channel, args) as Promise<T>;
+};
+const invokeChatResult = async (channel: string, ...args: unknown[]): Promise<ChatResult> => {
+  const value = await invoke<ChatResult | { format: string; version: number; result: ChatResult; receipt: unknown }>(channel, ...args);
+  if (value && "format" in value && value.format === "omni-desktop-chat-result") {
+    if (value.version !== 1 || !value.result || typeof value.result !== "object") throw new Error("Invalid native desktop chat result.");
+    const receipt = checkedChatOutputDesktopReceipt(value.receipt);
+    if (value.result.brain?.id !== receipt.brainId) throw new Error("Desktop chat copy belongs to another brain.");
+    return { ...value.result, desktopOutputCopy: receipt };
+  }
+  return value as ChatResult;
+};
+const chatStreamRouter = new DesktopChatStreamRouter(receipt => invoke(IPC.chat.acknowledgeOutputCopy, receipt));
+// Stay installed even when the last workspace tab closes: an already-admitted
+// late event then crosses an explicit no-presentation-use discard boundary.
+if (process.isMainFrame) ipcRenderer.on(IPC.chat.streamEvent, (_event: Electron.IpcRendererEvent, value: ChatStreamEvent) => chatStreamRouter.receive(value));
 
 const windowApi: OmniApi["window"] = {
   minimize: () => invoke(IPC.window.minimize),
@@ -89,6 +119,158 @@ const substrateApi: OmniApi["substrate"] = {
 };
 
 const api: OmniApi = {
+  sideChat: {
+    open: (id, question) => invoke(IPC.sideChat.open, id, question),
+    get: id => invoke(IPC.sideChat.get, id), current: id => invoke(IPC.sideChat.current, id),
+    send: (id, text) => invoke(IPC.sideChat.send, id, text), finish: (id, decision) => invoke(IPC.sideChat.finish, id, decision),
+    detach: (id, draft) => invoke(IPC.sideChat.detach, id, draft), dockBack: (id, draft) => invoke(IPC.sideChat.dockBack, id, draft),
+    dragWindow: (id, phase, draft) => invoke(IPC.sideChat.windowDrag, id, phase, draft),
+    dropWindow: (id, dropId, dock) => invoke(IPC.sideChat.windowDrop, id, dropId, dock),
+    onWindowDrag: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/sideChat").SideChatWindowDrag) => listener(value);
+      ipcRenderer.on(IPC.sideChat.windowDragEvent, handler); return () => ipcRenderer.removeListener(IPC.sideChat.windowDragEvent, handler);
+    },
+    onChange: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/sideChat").SideChatSnapshot) => listener(value);
+      ipcRenderer.on(IPC.sideChat.change, handler); return () => ipcRenderer.removeListener(IPC.sideChat.change, handler);
+    },
+    onCloseRequest: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, value: string) => listener(value);
+      ipcRenderer.on(IPC.sideChat.closeRequest, handler); return () => ipcRenderer.removeListener(IPC.sideChat.closeRequest, handler);
+    }
+  },
+  cliModels: {
+    status: (provider, executable) => invoke(IPC.cliModels.status, provider, executable),
+    login: request => invoke(IPC.cliModels.login, request), cancel: provider => invoke(IPC.cliModels.cancel, provider),
+    onProgress: listener => { const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/cliModels").CliModelLoginProgress) => listener(value);
+      ipcRenderer.on(IPC.cliModels.progress, handler); return () => ipcRenderer.removeListener(IPC.cliModels.progress, handler); }
+  },
+  externalAgents: {
+    start: (id, input) => invoke(IPC.externalAgents.start, id, input), send: (id, agent, input) => invoke(IPC.externalAgents.send, id, agent, input),
+    steer: (id, agent, input) => invoke(IPC.externalAgents.steer, id, agent, input), continue: (id, agent, input) => invoke(IPC.externalAgents.continue, id, agent, input),
+    approve: (id, agent, token) => invoke(IPC.externalAgents.approve, id, agent, token), cancel: (id, agent) => invoke(IPC.externalAgents.cancel, id, agent),
+    list: id => invoke(IPC.externalAgents.list, id), history: (id, agent) => invoke(IPC.externalAgents.history, id, agent),
+    onEvent: listener => { const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/externalAgents").ExternalAgentEvent) => listener(value);
+      ipcRenderer.on(IPC.externalAgents.event, handler); return () => ipcRenderer.removeListener(IPC.externalAgents.event, handler); }
+  },
+  teaching: { teach: request => invoke(IPC.teaching.teach, request) },
+  remoteHosting: {
+    context: () => invoke(IPC.remoteHosting.context),
+    list: () => invoke(IPC.remoteHosting.list),
+    save: request => invoke(IPC.remoteHosting.save, request),
+    remove: (id, revision) => invoke(IPC.remoteHosting.remove, id, revision),
+    check: id => invoke(IPC.remoteHosting.check, id),
+    open: request => invoke(IPC.remoteHosting.open, request),
+    onConnection: listener => {
+      const wrapped = (_event: Electron.IpcRendererEvent, state: { connected: boolean; hostName: string }) => listener(state);
+      ipcRenderer.on(IPC.remoteHosting.connection, wrapped);
+      return () => ipcRenderer.removeListener(IPC.remoteHosting.connection, wrapped);
+    }
+  },
+  pluginBackend: {
+    inspect: (brainId, pluginId, hash) => invoke(IPC.pluginBackend.inspect, brainId, pluginId, hash),
+    configure: request => invoke(IPC.pluginBackend.configure, request),
+    revoke: (brainId, pluginId, hash, revision) => invoke(IPC.pluginBackend.revoke, brainId, pluginId, hash, revision)
+  },
+  pluginApplication: {
+    inspect: (pluginId, hash) => invoke(IPC.pluginApplication.inspect, pluginId, hash),
+    configure: request => invoke(IPC.pluginApplication.configure, request),
+    invoke: request => invoke(IPC.pluginApplication.invoke, request),
+    reset: request => invoke(IPC.pluginApplication.reset, request),
+    revoke: (pluginId, hash, revision) => invoke(IPC.pluginApplication.revoke, pluginId, hash, revision)
+  },
+  calendars: {
+    list: () => invoke(IPC.calendars.list),
+    save: value => invoke(IPC.calendars.save, value),
+    connect: (id, revision) => invoke(IPC.calendars.connect, id, revision),
+    cancelConnect: id => invoke(IPC.calendars.cancelConnect, id),
+    disconnect: (id, revision) => invoke(IPC.calendars.disconnect, id, revision),
+    remove: (id, revision) => invoke(IPC.calendars.remove, id, revision)
+  },
+  ...(!hostedRenderer ? { desktopUpdates: {
+    get: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.get),
+    check: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.check),
+    download: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.download),
+    install: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.install),
+    setAutomatic: (enabled: boolean) => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.setAutomatic, enabled),
+    onChanged: (listener: (state: import("../shared/desktopUpdates").DesktopUpdateState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: import("../shared/desktopUpdates").DesktopUpdateState): void => listener(state);
+      ipcRenderer.on(IPC.desktopUpdates.changed, handler);
+      return () => { ipcRenderer.removeListener(IPC.desktopUpdates.changed, handler); };
+    }
+  } } : {}),
+  appSettings: {
+    get: () => invoke(IPC.appSettings.get),
+    initializeLegacy: seed => invoke(IPC.appSettings.initializeLegacy, seed),
+    update: request => invoke(IPC.appSettings.update, request),
+    onChanged: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, snapshot: import("../shared/appSettings").AppSettingsSnapshot): void => listener(snapshot);
+      ipcRenderer.on(IPC.appSettings.changed, handler);
+      return () => { ipcRenderer.removeListener(IPC.appSettings.changed, handler); };
+    },
+    onDomainChanged: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, event: import("../shared/appSettings").AppSettingsDomainChange): void => listener(event);
+      ipcRenderer.on(IPC.appSettings.domainChanged, handler);
+      return () => { ipcRenderer.removeListener(IPC.appSettings.domainChanged, handler); };
+    },
+    onInterfaceCommand: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/studioInterface").StudioInterfaceCommand) => listener(value);
+      ipcRenderer.on(IPC.appSettings.interfaceCommand, handler);
+      return () => { ipcRenderer.removeListener(IPC.appSettings.interfaceCommand, handler); };
+    }
+  },
+  userProfile: {
+    get: () => invoke(IPC.userProfile.get),
+    save: request => invoke(IPC.userProfile.save, request),
+    clear: request => invoke(IPC.userProfile.clear, request),
+    importObsidianVault: () => invoke(IPC.userProfile.importObsidianVault),
+    importAiExports: () => invoke(IPC.userProfile.importAiExports),
+    attachPersonalMaterial: request => invoke(IPC.userProfile.attachPersonalMaterial, request),
+    cancelPersonalMaterial: request => invoke(IPC.userProfile.cancelPersonalMaterial, request),
+    discardPersonalMaterial: request => invoke(IPC.userProfile.discardPersonalMaterial, request),
+    checkResources: request => invoke(IPC.userProfile.checkResources, request),
+    checkPersonalization: brainId => invoke(IPC.userProfile.checkPersonalization, brainId),
+    personalize: brainId => invoke(IPC.userProfile.personalize, brainId),
+    vaultStatus: brainId => brainId === undefined ? invoke(IPC.userProfile.vaultStatus) : invoke(IPC.userProfile.vaultStatus, brainId),
+    linkObsidianVault: () => invoke(IPC.userProfile.linkObsidianVault),
+    unlinkObsidianVault: () => invoke(IPC.userProfile.unlinkObsidianVault),
+    setVaultAccess: request => invoke(IPC.userProfile.setVaultAccess, request),
+    setVaultAutoSync: request => invoke(IPC.userProfile.setVaultAutoSync, request)
+  },
+  starterMaterials: {
+    catalog: () => invoke(IPC.starterMaterials.catalog),
+    attach: request => invoke(IPC.starterMaterials.attach, request),
+    cancel: requestId => invoke(IPC.starterMaterials.cancel, requestId),
+    onProgress: listener => {
+      const wrapped = (_event: Electron.IpcRendererEvent, progress: import("../shared/starterMaterials").StarterMaterialProgress): void => listener(progress);
+      ipcRenderer.on(IPC.starterMaterials.progress, wrapped);
+      return () => { ipcRenderer.removeListener(IPC.starterMaterials.progress, wrapped); };
+    }
+  },
+  workspaceTabs: {
+    onCommand: listener => {
+      const wrapped = (_event: Electron.IpcRendererEvent, command: unknown): void => {
+        if (isWorkspaceCommand(command)) listener(command);
+      };
+      ipcRenderer.on(WORKSPACE_COMMAND_CHANNEL, wrapped);
+      return () => { ipcRenderer.removeListener(WORKSPACE_COMMAND_CHANNEL, wrapped); };
+    }
+  },
+  modelCatalog: {
+    page: (scope, query) => invoke(IPC.modelCatalog.page, scope, query),
+    save: request => invoke(IPC.modelCatalog.save, request),
+    remove: request => invoke(IPC.modelCatalog.remove, request),
+    import: request => invoke(IPC.modelCatalog.import, request),
+    export: request => invoke(IPC.modelCatalog.export, request)
+  },
+  adobeDocuments: {
+    creativeCloud: {
+      availability: () => invoke(IPC.adobeDocuments.creativeCloudAvailability),
+      link: (id, revision) => invoke(IPC.adobeDocuments.creativeCloudLink, id, revision),
+      cancelLink: id => invoke(IPC.adobeDocuments.creativeCloudCancelLink, id),
+      disconnect: (id, revision) => invoke(IPC.adobeDocuments.creativeCloudDisconnect, id, revision)
+    }
+  },
   nativeOperationAuto: {
     prepare: request => invoke(IPC.nativeOperationAuto.prepare, request),
     arm: request => invoke(IPC.nativeOperationAuto.arm, request),
@@ -123,13 +305,18 @@ const api: OmniApi = {
     approveDestination: request => invoke(IPC.portable.approveDestination, request)
   },
   advice: {
+    globalSettings: () => invoke(IPC.advice.globalSettings), configureGlobal: input => invoke(IPC.advice.configureGlobal, input),
+    discoverGlobalModels: input => invoke(IPC.advice.discoverGlobalModels, input),
+    cancelGlobalModelDiscovery: input => invoke(IPC.advice.cancelGlobalModelDiscovery, input),
+    onSettingsChanged: listener => { const wrapped = () => listener(); ipcRenderer.on(IPC.advice.settingsChanged, wrapped);
+      return () => { ipcRenderer.removeListener(IPC.advice.settingsChanged, wrapped); }; },
     settings: id => invoke(IPC.advice.settings, id), configure: (id, input) => invoke(IPC.advice.configure, id, input),
     preview: (id, input) => invoke(IPC.advice.preview, id, input), start: (id, input) => invoke(IPC.advice.start, id, input),
     cancel: (id, requestId) => invoke(IPC.advice.cancel, id, requestId), history: (id, query) => invoke(IPC.advice.history, id, query),
     discoverModels: (id, input) => invoke(IPC.advice.discoverModels, id, input),
     cancelModelDiscovery: (id, input) => invoke(IPC.advice.cancelModelDiscovery, id, input),
     credentialStatus: () => invoke(IPC.advice.credentialStatus), saveCredential: input => invoke(IPC.advice.saveCredential, input),
-    removeCredential: provider => invoke(IPC.advice.removeCredential, provider),
+    removeCredential: (provider, endpoint) => endpoint === undefined ? invoke(IPC.advice.removeCredential, provider) : invoke(IPC.advice.removeCredential, provider, endpoint),
     onEvent: listener => { const wrapped = (_event: Electron.IpcRendererEvent, value: import("../shared/externalAdvice").ExternalAdviceEvent): void => listener(value);
       ipcRenderer.on(IPC.advice.event, wrapped); return () => { ipcRenderer.removeListener(IPC.advice.event, wrapped); }; }
   },
@@ -176,12 +363,13 @@ const api: OmniApi = {
     loadFit: (id) => invoke(IPC.brain.loadFit, id),
     load: (request) => invoke(IPC.brain.load, request),
     unload: (request) => invoke(IPC.brain.unload, request),
+    pauseTurn: (request) => invoke(IPC.brain.pauseTurn, request),
     setAutoLoad: (request) => invoke(IPC.brain.setAutoLoad, request),
     resumePresentation: (id) => invoke(IPC.brain.resumePresentation, id),
-    resumeTurn: (request) => invoke(IPC.brain.resumeTurn, request),
+    resumeTurn: (request) => invokeChatResult(IPC.brain.resumeTurn, request),
     stopSavedTurn: (request) => invoke(IPC.brain.stopSavedTurn, request),
     inheritedResumePresentation: (id, executionId) => invoke(IPC.brain.inheritedResumePresentation, id, executionId),
-    resumeInheritedTurn: (request) => invoke(IPC.brain.resumeInheritedTurn, request),
+    resumeInheritedTurn: (request) => invokeChatResult(IPC.brain.resumeInheritedTurn, request),
     prepareInheritedTaskFiles: request => invoke(IPC.brain.prepareInheritedTaskFiles, request),
     approveInheritedTaskFiles: request => invoke(IPC.brain.approveInheritedTaskFiles, request),
     revokeInheritedTaskFiles: request => invoke(IPC.brain.revokeInheritedTaskFiles, request),
@@ -197,7 +385,9 @@ const api: OmniApi = {
       invoke(IPC.brain.completeInitialization, id),
     retryInitialization: (id) =>
       invoke(IPC.brain.retryInitialization, id),
-    update: (id, config) => invoke(IPC.brain.update, id, config),
+    update: (id, config, scope) => scope === undefined
+      ? invoke(IPC.brain.update, id, config)
+      : invoke(IPC.brain.update, id, config, scope),
     setOnlineLearning: (id, enabled) => invoke(IPC.brain.setOnlineLearning, id, enabled),
     setActiveMode: (id, enabled) =>
       invoke(IPC.brain.setActiveMode, id, enabled),
@@ -206,6 +396,12 @@ const api: OmniApi = {
     fork: (id, name, operationId) =>
       invoke(IPC.brain.fork, id, name, operationId),
     startFullMerge: (request) => invoke(IPC.brain.startFullMerge, request),
+    workspaceControls: {
+      resourceStatus: (brainId, operationId) => invoke(IPC.brain.chatResourceStatus, brainId, operationId),
+      mergeReview: (brainId, reviewId) => invoke(IPC.brain.chatMergeReview, brainId, reviewId),
+      confirmMerge: (brainId, reviewId, request) => invoke(IPC.brain.chatMergeConfirm, brainId, reviewId, request),
+      mergeStatus: (brainId, reviewId) => invoke(IPC.brain.chatMergeStatus, brainId, reviewId)
+    },
     listFullMerges: () => invoke(IPC.brain.listFullMerges),
     fullMergeStatus: (id) => invoke(IPC.brain.fullMergeStatus, id),
     pauseFullMerge: (id) => invoke(IPC.brain.pauseFullMerge, id),
@@ -277,6 +473,13 @@ const api: OmniApi = {
       invoke(IPC.brain.journalPage, id, cursor, limit)
   },
   chat: {
+    steerBestWork: request => invoke(IPC.chat.steerBestWork, request),
+    onOutputRecovery: listener => {
+      const wrapped = (_event: Electron.IpcRendererEvent, notice: import("../shared/chatOutputDesktop").ChatOutputRecoveryNotice) => listener(notice);
+      ipcRenderer.on(IPC.chat.outputRecovery, wrapped);
+      return () => ipcRenderer.removeListener(IPC.chat.outputRecovery, wrapped);
+    },
+    acknowledgeOutputCopy: receipt => invoke(IPC.chat.acknowledgeOutputCopy, receipt),
     directions: {
       list: (brainId, query) => invoke(IPC.chat.directionsList, brainId, query),
       get: (brainId, id) => invoke(IPC.chat.directionsGet, brainId, id),
@@ -285,10 +488,10 @@ const api: OmniApi = {
       onEvent: listener => { const wrapped = (_event: Electron.IpcRendererEvent, value: import("../shared/steerDirections").SteerDirectionEvent): void => listener(value);
         ipcRenderer.on(IPC.chat.directionsEvent, wrapped); return () => { ipcRenderer.removeListener(IPC.chat.directionsEvent, wrapped); }; }
     },
-    sendAudio: (id, input, turnId, turnMetadata) => invoke(IPC.chat.sendAudio, id, input, turnId, turnMetadata),
+    sendAudio: (id, input, turnId, turnMetadata) => invokeChatResult(IPC.chat.sendAudio, id, input, turnId, turnMetadata),
     audioInputCapabilities: (id) => invoke(IPC.chat.audioInputCapabilities, id),
     send: (id, input, turnId, turnMetadata) =>
-      invoke(IPC.chat.send, id, input, turnId, turnMetadata),
+      invokeChatResult(IPC.chat.send, id, input, turnId, turnMetadata),
     attachments: {
       stage: request => invoke(IPC.chat.stageAttachments, request),
       stageDropped: (request, files) => {
@@ -307,12 +510,16 @@ const api: OmniApi = {
         : invoke(IPC.chat.listAttachments, brainId, state),
       forTurn: (brainId, turnId) => invoke(IPC.chat.attachmentsForTurn, brainId, turnId),
       byIds: (brainId, attachmentIds) => invoke(IPC.chat.attachmentsByIds, brainId, attachmentIds),
+      saveCopy: (brainId, attachmentId, contentSha256) => invoke(IPC.chat.saveAttachmentCopy, brainId, attachmentId, contentSha256),
+      outputForUser: (brainId, receipt) => invoke(IPC.chat.outputAttachmentForUser, brainId, receipt),
       remove: (brainId, attachmentId) =>
         invoke(IPC.chat.removeAttachment, brainId, attachmentId)
     },
     cancel: (id, turnId) => invoke(IPC.chat.cancel, id, turnId),
     cancelInlineAction: (id, turnId, actionEventId) =>
       invoke(IPC.chat.cancelInlineAction, id, turnId, actionEventId),
+    discardRetainedImagination: (id, turnId, neuralActionId) =>
+      invoke(IPC.chat.discardRetainedImagination, id, turnId, neuralActionId),
     recordDeliveryReceipt: (id, receipt) =>
       invoke(IPC.chat.recordDeliveryReceipt, id, receipt),
     approveAction: (request) => invoke(IPC.chat.approveAction, request),
@@ -327,12 +534,8 @@ const api: OmniApi = {
       ipcRenderer.on(IPC.chat.actionEvent, wrapped);
       return () => ipcRenderer.removeListener(IPC.chat.actionEvent, wrapped);
     },
-    onStream: (listener) => {
-      const wrapped = (_event: Electron.IpcRendererEvent, value: ChatStreamEvent): void =>
-        listener(value);
-      ipcRenderer.on(IPC.chat.streamEvent, wrapped);
-      return () => ipcRenderer.removeListener(IPC.chat.streamEvent, wrapped);
-    }
+    onStream: (listener, options) => chatStreamRouter.subscribe(listener, options),
+    attachIdleSpeech: (id) => invoke(IPC.chat.attachIdleSpeech, id)
   },
   questions: {
     request: request => invoke(IPC.questions.request, request),
@@ -380,9 +583,9 @@ const api: OmniApi = {
     }
   },
   teacher: {
-    status: () => invoke(IPC.teacher.status),
+    status: connection => connection === undefined ? invoke(IPC.teacher.status) : invoke(IPC.teacher.status, connection),
     saveCredential: (request) => invoke(IPC.teacher.saveCredential, request),
-    removeCredential: (provider) => invoke(IPC.teacher.removeCredential, provider),
+    removeCredential: (provider, endpoint) => endpoint === undefined ? invoke(IPC.teacher.removeCredential, provider) : invoke(IPC.teacher.removeCredential, provider, endpoint),
     discoverModels: (request) => invoke(IPC.teacher.discoverModels, request),
     cancelModelDiscovery: (request) => invoke(IPC.teacher.cancelModelDiscovery, request),
     start: (request) => invoke(IPC.teacher.start, request),
@@ -411,6 +614,11 @@ const api: OmniApi = {
     remove: (id, expectedRevision) => invoke(IPC.maps.remove, id, expectedRevision)
   },
   mcp: {
+    ...(!hostedRenderer ? {
+      searchLibrary: (request: import("../shared/mcpLibrary").McpLibraryQuery) => invoke<import("../shared/mcpLibrary").McpLibraryPage>(IPC.mcpLibrary.search, request),
+      suggestLibrary: (request: { query: string }) => invoke<import("../shared/mcpLibrary").McpLibrarySuggestions>(IPC.mcpLibrary.suggest, request),
+      stageLibrary: (request: { id: string }) => invoke<import("../shared/mcpLibrary").McpLibraryStageResult>(IPC.mcpLibrary.stage, request)
+    } : {}),
     tasks: {
       localPage: (brainId, after, limit) => invoke(IPC.mcp.tasksLocalPage, brainId, after, limit),
       stopWait: (brainId, taskRef) => invoke(IPC.mcp.tasksStopWait, brainId, taskRef)
@@ -420,7 +628,9 @@ const api: OmniApi = {
     diagnostics: { page: (brainId, serverId, afterSequence, limit) => invoke(IPC.mcp.diagnosticsPage, brainId, serverId, afterSequence, limit) },
     list: (brainId) => invoke(IPC.mcp.list, brainId),
     registry: (brainId) => invoke(IPC.mcp.registry, brainId),
+    catalog: () => invoke(IPC.mcp.catalog),
     configure: (request) => invoke(IPC.mcp.configure, request),
+    connectGoogleWorkspace: (brainId) => invoke(IPC.mcp.connectGoogleWorkspace, brainId),
     add: (request) => invoke(IPC.mcp.add, request),
     remove: (brainId, serverId) => invoke(IPC.mcp.remove, brainId, serverId),
     refresh: (brainId, serverId) => invoke(IPC.mcp.refresh, brainId, serverId),
@@ -465,6 +675,7 @@ const api: OmniApi = {
     }
   },
   data: {
+    stageBuildText: text => invoke(IPC.data.stageBuildText, text),
     selectBuildResources: (kind, selection) =>
       invoke(IPC.data.selectBuildResources, kind, selection),
     listBuildResources: () => invoke(IPC.data.listBuildResources),
@@ -660,6 +871,23 @@ const api: OmniApi = {
     merge: (sourceBrainId, targetBrainId, reviewToken) =>
       invoke(IPC.agent.merge, sourceBrainId, targetBrainId, reviewToken)
   },
+  agentForks: {
+    native: {
+      list: id => invoke(IPC.agentForks.nativeList, id), message: (id, child, input) => invoke(IPC.agentForks.nativeMessage, id, child, input),
+      queueMerge: (id, child, input) => invoke(IPC.agentForks.nativeMerge, id, child, input), status: (id, job) => invoke(IPC.agentForks.nativeStatus, id, job),
+      jobs: id => invoke(IPC.agentForks.nativeJobs, id), cancel: (id, job) => invoke(IPC.agentForks.nativeCancel, id, job),
+      onEvent: listener => { const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/nativeAgents").NativeAgentCoordinatorEvent) => listener(value);
+        ipcRenderer.on(IPC.agentForks.nativeEvent, handler); return () => ipcRenderer.removeListener(IPC.agentForks.nativeEvent, handler); }
+    },
+    configure: (brainId, request) => invoke(IPC.agentForks.configure, brainId, request),
+    status: brainId => invoke(IPC.agentForks.status, brainId),
+    resume: brainId => invoke(IPC.agentForks.resume, brainId),
+    onChange: listener => {
+      const wrapped = (_event: Electron.IpcRendererEvent, value: Parameters<typeof listener>[0]): void => listener(value);
+      ipcRenderer.on(IPC.agentForks.changed, wrapped);
+      return () => ipcRenderer.removeListener(IPC.agentForks.changed, wrapped);
+    }
+  },
   evolution: {
     start: (request) => invoke(IPC.evolution.start, request),
     stop: (brainId, runId) => invoke(IPC.evolution.stop, brainId, runId),
@@ -674,14 +902,10 @@ const api: OmniApi = {
     loadRecipeEntry: (id) => invoke(IPC.catalog.loadRecipeEntry, id),
     loadRecipeUrl: (request) => invoke(IPC.catalog.loadRecipeUrl, request),
     loadRecipeFile: () => invoke(IPC.catalog.loadRecipeFile),
-    installModalityPackUrl: (request) =>
-      invoke(IPC.catalog.installModalityPackUrl, request),
-    installModalityPackFile: (brainId) =>
-      invoke(IPC.catalog.installModalityPackFile, brainId),
-    listModalityPacks: (brainId) => invoke(IPC.catalog.listModalityPacks, brainId),
     hardwareProfile: () => invoke(IPC.catalog.hardwareProfile),
     deviceTopology: (request) => invoke(IPC.catalog.deviceTopology, request),
     selectSpillPools: (brainId) => invoke(IPC.catalog.selectSpillPools, brainId),
+    configureSpillPools: request => invoke(IPC.catalog.configureSpillPools, request),
     resourcePlan: (request) => invoke(IPC.catalog.resourcePlan, request)
   }
 };

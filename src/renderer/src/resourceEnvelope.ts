@@ -1,3 +1,4 @@
+import { reviewedResourceEnvelope } from "../../shared/resourceEnvelope";
 import type {
   BrainConfig,
   SystemRamMode,
@@ -82,25 +83,6 @@ export function configWithResourceEnvelope(
   systemRamMode: SystemRamMode,
   systemRamSharePercent: number
 ): BrainConfig {
-  return {
-    ...config,
-    // Learned latent-table geometry belongs to the saved architecture. This
-    // helper is for Device settings, not the separately preflighted new Build.
-    workingMemorySlots: config.workingMemorySlots,
-    contextWindowTokens: plan.context.selectedTokens,
-    workingMemoryMode: plan.mode,
-    extendedWorkingMemory: plan.mode === "extended",
-    memoryOffloadBytes: plan.resources.configuredMemorySpillBytes,
-    contextOffloadBudgetBytes: plan.context.evidence?.contextOffloadBudgetBytes ?? config.contextOffloadBudgetBytes ?? 0,
-    memoryResidentItems: Math.max(1, Math.min(config.workingMemorySlots, plan.offload.residentMemoryItems)),
-    memoryOffloadSlowdownPercent: plan.offload.estimatedSlowdownPercent,
-    systemRamMode,
-    systemRamSharePercent:
-      systemRamMode === "manual"
-        ? clampSystemRamSharePercent(systemRamSharePercent)
-        : 0,
-    storagePoolMode: plan.resources.storagePoolMode,
-    storagePoolBytes: plan.resources.sharedStoragePoolBytes,
-    storageBytesPerSecond: plan.offload.benchmark.storageBytesPerSecond
-  };
+  return reviewedResourceEnvelope(config, plan, systemRamMode,
+    clampSystemRamSharePercent(systemRamSharePercent));
 }

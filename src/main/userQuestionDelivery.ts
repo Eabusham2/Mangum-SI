@@ -24,6 +24,13 @@ export class UserQuestionDelivery {
     const existing = this.pending.get(key);
     if (existing) return existing;
     const task = (async () => {
+      if (question.deliveryPolicy === "native-unlearning-consent" && question.explicitResponseRequired === true) {
+        // This controls only the exact still-permissioned cleanup operation.
+        // Feeding its confirmation back to the model would recreate part of
+        // the operation history that the user may have chosen to remove.
+        await this.questions.acknowledge(question.brainId, question.id, resolution.id);
+        return;
+      }
       await this.sink.queueCompletedToolExecution({
         brainId: question.brainId, toolId: "studio.question", action: "ask",
         arguments: { prompt: question.prompt, mode: question.mode, options: question.options,

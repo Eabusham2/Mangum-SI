@@ -236,7 +236,8 @@ def encode_web_image(brain, selected, *, turn_id=None, cancelled=lambda: False):
                     for index, (tensor, elapsed) in enumerate(windows):
                         _check(brain, cancelled); source.verify_path()
                         with brain.resource_policy.reserve_ram(brain.config.image_size ** 2 * 128 + brain.config.idea_dim * 64 + dimensions * 64 + 131072, "same-brain selected image forward activity"):
-                            embedding = brain.modalities.perception_embedding("image", tensor)
+                            from .native_sensory_feedback import perceive_native
+                            embedding = perceive_native(brain, "image", tensor)
                             if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("selected image returned invalid same-brain sensory activity")
                             vector = brain._sensory_substrate_vector(embedding, "image", source.sha256)
@@ -338,6 +339,11 @@ def learn_selected_web_image_result(brain, *, evidence_id, execution_id, evidenc
     if merge_continuation is not None:
         raise ValueError("inherited selected-image authority is dormant; explicitly select the image under this identity")
     selected = selection_from_evidence(brain, evidence_path, evidence_sha256, evidence_id, execution_id)
+    if getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
+        from .ultra_action_outcome import bind_selected_image
+        bind_selected_image(brain, selected)
+    from .standard_action_outcome import bind_selected_image as bind_standard_selected_image
+    bind_standard_selected_image(brain, selected)
     with image_learning_source(brain, selected) as (path, kind):
         result = brain.ingest(path=str(path), name="web-image-" + evidence_id, kind=kind, policy="pretrain",
             expected_hash=selected["download"]["sha256"], allow_replay=False, epoch=0,

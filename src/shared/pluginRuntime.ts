@@ -1,12 +1,16 @@
 import type { ToolExecutionResult, ToolInvocation } from "./types";
 import type { PluginRuntimeMediaKind, PluginRuntimeMediaOutputDeclaration } from "./plugins";
 import type { HostActionOriginAuthority } from "./hostActionAuthority";
+import type { ToolIcon } from "./toolIcons";
 
 export const PLUGIN_RUNTIME_SCHEME = "omni-plugin-runtime" as const;
 export const PLUGIN_RUNTIME_REQUEST_CHANNEL = "omni:plugin-runtime:request" as const;
 export const PLUGIN_RUNTIME_DELIVERY_CHANNEL = "omni:plugin-runtime:delivery" as const;
 
-export type PluginRuntimeContributionKind = "style" | "menu" | "button" | "panel";
+export const PLUGIN_RUNTIME_STUDIO_SLOTS = ["chat.toolbar", "chat.before", "chat.after", "tools",
+  "training.before", "training.after", "map.before", "map.after", "settings.before", "settings.after"] as const;
+export type PluginRuntimeStudioSlot = typeof PLUGIN_RUNTIME_STUDIO_SLOTS[number];
+export type PluginRuntimeContributionKind = "style" | "menu" | "button" | "panel" | "interactive-panel";
 export interface PluginRuntimeModuleDefinition {
   id: string;
   title: string;
@@ -27,6 +31,8 @@ export interface PluginRuntimeContribution {
   title?: string;
   css?: string;
   html?: string;
+  /** Exact scripted panel from this same immutable package; no remote URL or script operand. */
+  panelId?: string;
   /** Name delivered back to this exact module; never an executable host command. */
   event?: string;
 }
@@ -43,7 +49,8 @@ export interface PluginRuntimeToolDefinition {
   id: string;
   title: string;
   description: string;
-  actions: Array<{ id: string; description: string; inputSchema: Record<string, unknown> }>;
+  icon?: ToolIcon;
+  actions: Array<{ id: string; description: string; icon?: ToolIcon; inputSchema: Record<string, unknown> }>;
 }
 export interface PluginRuntimeActivationRequest {
   brainId: string;

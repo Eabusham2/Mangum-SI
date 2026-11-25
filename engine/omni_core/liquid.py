@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .model import PackedAdaptiveBitLinear as BitLinear
+from .native_projection_construction import initialize_native_projection, construct_native_temporal_view
 
 
 class CfCCell(nn.Module):
@@ -15,6 +16,10 @@ class CfCCell(nn.Module):
     The learned time constant controls an analytic exponential interpolation,
     so a larger elapsed time advances state farther without an RNN unroll.
     """
+
+    def __new__(cls, *arguments, **keywords):
+        result = construct_native_temporal_view(cls, arguments, keywords)
+        return super().__new__(cls) if result is NotImplemented else result
 
     def __init__(self, input_size: int, hidden_size: int):
         super().__init__()
@@ -52,6 +57,10 @@ class CfCCell(nn.Module):
 class LTCCell(nn.Module):
     """Euler-solved liquid time-constant cell with bounded conductances."""
 
+    def __new__(cls, *arguments, **keywords):
+        result = construct_native_temporal_view(cls, arguments, keywords)
+        return super().__new__(cls) if result is NotImplemented else result
+
     def __init__(self, input_size: int, hidden_size: int, solver_steps: int = 3):
         super().__init__()
         self.input_size = input_size
@@ -66,10 +75,10 @@ class LTCCell(nn.Module):
         # conductances; softplus still makes the physical coefficients
         # strictly positive. A constant input supplies their shared gain.
         self.leak_logit = BitLinear(1, hidden_size, bias=False, scale=0.25)
-        if not self.leak_logit._native_loading_checkpoint:
+        if not initialize_native_projection(self.leak_logit, level=-1) and not self.leak_logit._native_loading_checkpoint:
             self.leak_logit.fill_ternary_(-1)
         self.capacitance_logit = BitLinear(1, hidden_size, bias=False, scale=0.25)
-        if not self.capacitance_logit._native_loading_checkpoint:
+        if not initialize_native_projection(self.capacitance_logit, level=0) and not self.capacitance_logit._native_loading_checkpoint:
             self.capacitance_logit.fill_ternary_(0)
 
     def forward(

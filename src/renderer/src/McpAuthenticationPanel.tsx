@@ -48,7 +48,8 @@ export function McpAuthenticationPanel({ brainId, server, onChanged }: {
         if (disposed || revision !== generation.current) return;
         setStatus(next);
         if (next.state === "authorized") {
-          setMessage("Signed in. Refresh the server to discover its available tools."); notify.current?.();
+          setMessage(server.googleWorkspace ? "Signed in to Google Workspace. Only the services you approved can connect."
+            : "Signed in. Refresh the server to discover its available tools."); notify.current?.();
         }
         if (next.state === "authorizing") timer = setTimeout(() => void poll(), 1000);
       } catch (error) {
@@ -60,7 +61,7 @@ export function McpAuthenticationPanel({ brainId, server, onChanged }: {
     };
     timer = setTimeout(() => void poll(), 1000);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [brainId, server.id, status.state]);
+  }, [brainId, server.id, server.googleWorkspace, status.state]);
 
   const run = async (operation: "start" | "stop" | "disconnect"): Promise<void> => {
     if (submitting.current || (operation === "start" && !validPort)) return;
@@ -89,12 +90,12 @@ export function McpAuthenticationPanel({ brainId, server, onChanged }: {
     }
   };
   if (server.transport !== "http") return null;
-  return <section className="mcp-authentication" aria-label={`${server.label} account sign-in`}>
+  return <section className="mcp-authentication" aria-label={server.googleWorkspace ? "Google Workspace account sign-in" : `${server.label} account sign-in`}>
     <div className="mcp-authentication__status" role="status" aria-live="polite">
       <span>{LABELS[status.state]}{status.persistence === "session" ? " · this session only" : ""}</span>
       {status.issuer ? <small>{status.issuer}</small> : null}
     </div>
-    <details>
+    {server.googleWorkspace ? <p>One sign-in for Gmail, Drive, Docs, Sheets, Slides and Calendar. Disconnecting signs out of all six services.</p> : <details>
       <summary>Client configuration · optional</summary>
       <div className="mcp-authentication__fields">
         <label>Registered client ID<input value={clientId} autoComplete="off" onChange={event => setClientId(event.target.value)} disabled={busy || status.state === "authorizing"} /></label>
@@ -103,11 +104,11 @@ export function McpAuthenticationPanel({ brainId, server, onChanged }: {
         <label>Registered loopback port<input type="number" inputMode="numeric" min={1024} max={65535} value={port} placeholder="Automatic" aria-invalid={!validPort} onChange={event => setPort(event.target.value)} disabled={busy || status.state === "authorizing"} /></label>
       </div>
       {!validPort ? <p className="mcp-authentication__message" role="alert">Use a port from 1024 to 65535, or leave it empty for an automatic port.</p> : null}
-    </details>
-    {status.scopes?.length ? <p className="mcp-authentication__scopes">Requested access: {status.scopes.join(", ")}</p> : null}
+    </details>}
+    {!server.googleWorkspace && status.scopes?.length ? <p className="mcp-authentication__scopes">Requested access: {status.scopes.join(", ")}</p> : null}
     <div className="mcp-authentication__actions">
       {status.state === "authorizing" ? <button className="button button--secondary" type="button" disabled={busy || !available} onClick={() => void run("stop")}>Stop sign-in</button>
-        : <button className="button button--secondary" type="button" disabled={busy || !validPort || !server.effectiveEnabled || !available} onClick={() => void run("start")}>{busy ? "Opening…" : status.state === "authorized" ? "Sign in again" : "Sign in"}</button>}
+        : <button className="button button--secondary" type="button" disabled={busy || !validPort || !server.effectiveEnabled || !available} onClick={() => void run("start")}>{busy ? "Opening…" : status.state === "authorized" ? "Sign in again" : server.googleWorkspace ? "Sign in with Google" : "Sign in"}</button>}
       {status.state === "authorized" ? <button className="button button--secondary" type="button" disabled={busy || !available} onClick={() => void run("disconnect")}>Disconnect account</button> : null}
     </div>
     {message || status.error ? <p className="mcp-authentication__message" role="status" aria-live="polite">{message || status.error}</p> : null}

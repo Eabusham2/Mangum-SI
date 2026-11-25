@@ -57,8 +57,7 @@ class WholeMediaOperationPolicy:
                 self._active, self._kind = True, identity["workKind"]
                 plan = self._plans.get(key)
             if plan is not None and plan["nativeState"] != identity["nativeState"]:
-                with self._lock: removed = self._plans.pop(key, None); self._revision += 1
-                if removed is not None: removed["lease"].release()
+                self._retire_stale_plan(key)
                 plan = None
             if plan is not None:
                 candidate = plan["public"]["candidate"]
@@ -161,11 +160,10 @@ class WholeMediaOperationPolicy:
             if pending["candidate"] == len(review["candidates"]):
                 pending["candidate"], pending["sample"] = 0, sample+1
             if pending["sample"] >= self._samples:
-                decision = select_complete_operation(self, self.ops.receipts(pending["job"]), selector=select_whole_path_candidate, identity=operation["identity"],
+                decision = select_complete_operation(self, self.ops.receipts(pending["job"]), selector=select_whole_path_candidate,
+                    issued=(pending["issued"], pending["count"]), identity=operation["identity"],
                     current_candidate=self.primitive(review["currentCandidate"]), minimum_samples=self._samples,
                     verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id)
-                if self.ops.receipt_head(pending["job"]) != (pending["issued"], pending["count"]):
-                    raise RuntimeError("complete media qualification receipt head changed")
                 current(); selected = review["currentCandidate"]
                 if decision["decision"] == "propose-at-quiescence":
                     proposed = next(value for value in review["candidates"] if value["planSha256"] == decision["proposedCandidate"]["planSha256"])

@@ -51,6 +51,27 @@ describe("inert exact evolution lineage portability", () => {
     await writeFile(join(directory, "archive.json"), text);
     const archive = await savedEvolutionArchive(value.root); expect(await readFile(archive!, "utf8")).toBe(text);
   });
+  it("preserves Nap measurements and verifies both saved proposal and evaluation bindings", async () => {
+    const value = await fixture();
+    const receipt = JSON.stringify({ format: "omni-nap-training-measurement", version: 1, candidateId: id,
+      benchmarkSha256: "b".repeat(64), proof: { fixture: "inert; not execution authority" },
+      candidateObjectiveLoss: 1, candidateCapabilityLoss: 1, candidateRetentionLoss: 1 });
+    await value.put(`evolution-baselines/${id}.nap.json`, receipt);
+    await value.put(`candidates/${id}/candidate.json`, JSON.stringify({ id, kind: "neural-evolution", napTrainingProofSha256: sha(receipt) }));
+    await value.put(`evolution-baselines/${id}.evaluation.json`, JSON.stringify({ candidateId: id, napTrainingProofSha256: sha(receipt) }));
+    const privateCopy = `candidates/${id}/nap/private/teacher-${"d".repeat(32)}/original/engine/brain.json`;
+    await value.put(privateCopy, '{"isolatedFixture":true}');
+    const files = await savedEvolutionContinuationFiles(value.engine);
+    expect(await readFile(files.get(`evolution-baselines/${id}.nap.json`)!, "utf8")).toBe(receipt);
+    expect(files.has(privateCopy)).toBe(true);
+    const missing = new Map(files); missing.delete(`evolution-baselines/${id}.nap.json`);
+    await expect(validateEvolutionContinuationFiles(missing)).rejects.toThrow("Nap training measurement");
+    await value.put(`evolution-baselines/${id}.evaluation.json`, JSON.stringify({ candidateId: id, napTrainingProofSha256: "c".repeat(64) }));
+    await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("Nap training measurement");
+    await value.put(`evolution-baselines/${id}.evaluation.json`, JSON.stringify({ candidateId: id, napTrainingProofSha256: sha(receipt) }));
+    await value.put(`evolution-baselines/${id}.nap.json`, receipt + " ");
+    await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("Nap training measurement");
+  });
   it("rejects links and live SQLite sidecars, with no setup or evaluation execution", async () => {
     const value = await fixture(), candidate = join(value.engine, "candidates", id);
     await writeFile(join(candidate, "stable", "state.sqlite3-wal"), "live state");
@@ -59,10 +80,33 @@ describe("inert exact evolution lineage portability", () => {
     await symlink(join(candidate, "stable", "brain.json"), join(candidate, "stable", "redirect.json"));
     await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("filesystem link");
   });
+  it("preserves private practice evidence and binds exact proposal/evaluation measurement bytes", async () => {
+    const value = await fixture();
+    const receipt = JSON.stringify({ format: "omni-autonomous-practice-training-measurement", version: 1, candidateId: id,
+      benchmarkSha256: "b".repeat(64), proof: { fixture: "inert test, not execution authority" } });
+    await value.put(`evolution-baselines/${id}.practice.json`, receipt);
+    await value.put(`candidates/${id}/candidate.json`, JSON.stringify({ id, kind: "neural-evolution", practiceTrainingProofSha256: sha(receipt) }));
+    await value.put(`evolution-baselines/${id}.evaluation.json`, JSON.stringify({ candidateId: id, practiceTrainingProofSha256: sha(receipt) }));
+    const attempt = `candidates/${id}/practice/discovery-${"d".repeat(32)}`;
+    for (const file of ["contract.json", "outcome.json", "events/00000001.json", "workspace/balances.json", "workspace/totals.csv"])
+      await value.put(`${attempt}/${file}`, file.endsWith(".csv") ? "fixture,value\n" : '{"fixture":true}');
+    const files = await savedEvolutionContinuationFiles(value.engine);
+    expect(files.has(`${attempt}/events/00000001.json`)).toBe(true);
+    const missing = new Map(files); missing.delete(`evolution-baselines/${id}.practice.json`);
+    await expect(validateEvolutionContinuationFiles(missing)).rejects.toThrow("practice training measurement");
+    await value.put(`evolution-baselines/${id}.practice.json`, receipt + " ");
+    await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("practice training measurement");
+    for (const unsafe of [`${attempt}/workspace/setup.py`, `${attempt}/workspace/../outside.json`, `${attempt}/hidden-verifier.json`,
+      `${attempt}/events/1.json`, `candidates/${id}/practice/arbitrary/outcome.json`]) expect(safeEvolutionContinuationPath(unsafe)).toBe(false);
+  });
   it("accepts exact documented continuation paths but never executable/traversal/source setup payloads", () => {
     expect(safeEvolutionContinuationPath(`candidates/${id}/model/engine/packed-ternary/shards/a.raw`)).toBe(true);
     expect(safeEvolutionContinuationPath(`evolution-baselines/${id}.paired-baseline.jsonl`)).toBe(true);
-    for (const path of [`candidates/${id}/model/engine/../outside`, `candidates/${id}/model/engine/setup.py`, "candidates/not-an-id/candidate.json", "arbitrary.py"]) {
+    expect(safeEvolutionContinuationPath(`evolution-baselines/${id}.nap.json`)).toBe(true);
+    for (const path of [`candidates/${id}/model/engine/../outside`, `candidates/${id}/model/engine/setup.py`,
+      `candidates/${id}/nap/private/teacher-${id}/original/engine/setup.py`,
+      `candidates/${id}/nap/private/teacher-${id}/arbitrary.txt`,
+      `candidates/${id}/nap/private/not-a-clone/original/brain.json`, "candidates/not-an-id/candidate.json", "arbitrary.py"]) {
       expect(safeEvolutionContinuationPath(path)).toBe(false);
     }
   });

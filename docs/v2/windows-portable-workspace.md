@@ -89,8 +89,8 @@ Resource review runs the existing planner against the actual saved context and
 working-memory requirements, without hidden Load or silently shrinking them.
 Approval rechecks the exact reviewed configuration and current fit, updates the
 destination-local logical shared pool and leaves source-drive selections
-discarded. It does not allocate or ship a padded 20 GB file. The normal 20 GiB
-free-space floor/write admission remains in force.
+discarded. It does not allocate or ship a padded reserve file. Actual physical
+write-space admission remains in force, without a fixed leftover-space floor.
 
 ## Publication, progress and recovery
 

@@ -87,6 +87,20 @@ describe("chat HTML artifact host", () => {
     await service.dispose();
   });
 
+  it("exposes draft submission only to an explicitly opted-in live artifact", async () => {
+    const directory = await root("html-host-draft"), brainRoot = join(directory, "brain-one");
+    const created = await new HtmlArtifactStore(brainRoot, "brain-one").create("draft-action", { ...content(), chatDraft: true });
+    const executor = { execute: vi.fn(), cancelAndWait: vi.fn(async () => 0), invalidateApproval: vi.fn(() => false) } as unknown as HtmlArtifactToolExecutor;
+    const service = new HtmlArtifactService(repository(directory), executor);
+    try {
+      const launch = await service.open(openRequest(created.artifact));
+      expect(launch).toMatchObject({ scriptEnabled: true, chatDraftEnabled: true });
+      const response = await service.document(launch.url);
+      expect(await response.text()).toContain("proposeChatDraft");
+      expect(executor.execute).not.toHaveBeenCalled();
+    } finally { await service.dispose(); }
+  });
+
   it("opens copied artifacts presentation-only until exact current-owner activation", async () => {
     const directory = await root("html-host-dormant"), source = join(directory, "source"), target = join(directory, "target");
     const created = await new HtmlArtifactStore(source, "source-brain").create("action-one", content());

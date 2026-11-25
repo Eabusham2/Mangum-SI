@@ -17,14 +17,21 @@ describe("truthful build and storage timing presentation", () => {
 
   it("keeps a 99 percent nonterminal phase estimating instead of claiming completion", () => {
     expect(buildProgressTimingPresentation({ phase: "readiness", progress: 0.999, elapsedMs: 65_000 }))
-      .toMatchObject({ percent: 99, elapsedText: "1m 05s elapsed", remainingText: "Estimating remaining time · Readiness", terminal: false });
+      .toMatchObject({ percent: 99.9, elapsedText: "1m 05s elapsed", remainingText: "Estimating remaining time · Readiness", terminal: false });
     expect(buildProgressTimingPresentation({ phase: "readiness", progress: 1, elapsedMs: 66_000, etaMs: 0 }))
-      .toMatchObject({ percent: 99, remainingText: "Estimating remaining time · Readiness", terminal: false });
+      .toMatchObject({ percent: 99.99, remainingText: "Estimating remaining time · Readiness", terminal: false });
   });
 
   it("shows 100 percent only for the durable complete phase", () => {
     expect(buildProgressTimingPresentation({ phase: "complete", progress: 1, elapsedMs: 70_000, terminal: true }))
       .toMatchObject({ percent: 100, remainingText: "Durably complete", terminal: true });
+  });
+
+  it("preserves measured fractional work without advancing the number with elapsed time", () => {
+    const input = { phase: "packing" as const, progress: 0.723456, elapsedMs: 4000 };
+    expect(buildProgressTimingPresentation(input).percent).toBe(72.35);
+    expect(buildProgressTimingPresentation({ ...input, sinceUpdateMs: 5000 }).percent).toBe(72.35);
+    expect(buildProgressTimingPresentation({ ...input, progress: 0.72 }).percent).toBe(72);
   });
 
   it("uses storage elapsed evidence and truthful unknown, paused, and terminal states", () => {

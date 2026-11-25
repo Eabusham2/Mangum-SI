@@ -10,7 +10,6 @@ import {
   rename,
   rm,
   stat,
-  statfs,
   writeFile,
 } from "node:fs/promises";
 import { createInterface } from "node:readline";
@@ -46,6 +45,8 @@ import type {
   TrainingCoverageError,
 } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
+import { prepareDatasetEntries } from "./datasetPreparationPool";
+import { DiskReservePauseError, requireDiskWrite } from "./diskSpace";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const STREAM_TEXT_CHARS = 256 * 1024;
@@ -55,7 +56,6 @@ const PROGRESS_POINTER_FORMAT = "omni-dataset-progress-pointer" as const;
 const PROGRESS_SCHEMA_VERSION = 1;
 const MAX_RECEIPT_WARNINGS = 64;
 const MAX_RECEIPT_TEXT = 4_096;
-const SQLITE_SNAPSHOT_RESERVE_BYTES = 1024 * 1024 * 1024;
 const PLUGIN_STREAM_FORMATS = new Set<DatasetFormat>([
   "text", "pdf", "csv", "tsv", "json", "jsonl", "parquet", "arrow",
   "sqlite", "archive", "huggingface", "image", "audio", "video"
@@ -108,6 +108,8 @@ interface DatasetProgressPointer {
 }
 
 export interface DatasetManifestStoreOptions {
+  /** Main-owned preference, not a manifest field or a model setting. */
+  readAccelerationEnabled?: () => Promise<boolean>;
   /** Fault-injection hook used by restart-safety tests. */
   compatibilityMaterializationHook?: (
     phase: "after-authoritative" | "after-cursor" | "after-coverage",
@@ -336,7 +338,7 @@ export function detectDatasetFormat(path: string): DatasetFormat {
   if (extension === ".parquet") return "parquet";
   if ([".arrow", ".feather", ".ipc"].includes(extension)) return "arrow";
   if ([".sqlite", ".sqlite3", ".db"].includes(extension)) return "sqlite";
-  if ([".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz"].includes(extension)) {
+  if ([".zip", ".skill", ".tar", ".tgz", ".gz", ".bz2", ".xz"].includes(extension)) {
     return extension === ".tar" || extension === ".tgz"
       ? "webdataset"
       : "archive";
@@ -345,6 +347,8 @@ export function detectDatasetFormat(path: string): DatasetFormat {
     [
       ".txt",
       ".md",
+      ".canvas",
+      ".base",
       ".mdx",
       ".rst",
       ".py",
@@ -371,6 +375,8 @@ export function detectDatasetFormat(path: string): DatasetFormat {
       ".yaml",
       ".yml",
       ".toml",
+      ".markdown", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1",
+      ".rb", ".r", ".lua", ".pl", ".ini", ".cfg", ".conf", ".svg", ".xml", ".tex",
     ].includes(extension)
   ) {
     return "text";
@@ -535,13 +541,16 @@ async function* walkRegularFiles(roots: string[]): AsyncGenerator<{
       (INTERNAL_DATASET_DIRECTORIES.has(
         basename(canonical).toLocaleLowerCase(),
       ) ||
-        basename(canonical).startsWith("."))
+        (basename(canonical).startsWith(".") && ![".claude", ".agents", ".codex"].includes(basename(canonical))))
     ) {
       continue;
     }
     let children: string[];
     try {
       children = await readdir(canonical);
+      // Discover only skills inside assistant namespaces, not account state,
+      // project transcripts, settings or other hidden runtime material.
+      if ([".claude", ".agents", ".codex"].includes(basename(canonical))) children = children.filter(name => name === "skills");
     } catch (error) {
       yield {
         path: canonical,
@@ -621,17 +630,8 @@ async function snapshotSqliteDatabase(
 }> {
   throwIfCancelled(signal);
   const sourceInfo = await stat(sourcePath);
-  const filesystem = await statfs(manifestDirectory);
-  const availableBytes = filesystem.bavail * filesystem.bsize;
   const estimatedSnapshotBytes = Math.max(64 * 1024, sourceInfo.size * 2);
-  if (
-    !Number.isSafeInteger(availableBytes) ||
-    availableBytes - SQLITE_SNAPSHOT_RESERVE_BYTES < estimatedSnapshotBytes
-  ) {
-    throw new Error(
-      "Insufficient disk reserve for an immutable SQLite training snapshot.",
-    );
-  }
+  await requireDiskWrite(manifestDirectory, { operationWriteBytes: estimatedSnapshotBytes });
   const snapshots = join(manifestDirectory, "snapshots");
   await mkdir(snapshots, { recursive: true });
   const temporary = join(snapshots, `.sqlite-${randomUUID()}.next`);
@@ -1266,6 +1266,10 @@ export class DatasetManifestStore {
     if (options.sourceMediaType !== undefined && !validSourceMediaType(options.sourceMediaType)) throw new Error("Dataset source MIME observation is invalid.");
     if (options.parserSourceName !== undefined && (typeof options.parserSourceName !== "string" || !options.parserSourceName || options.parserSourceName.length > 32_768 || options.parserSourceName.includes("\0"))) throw new Error("Dataset original parser source name is invalid.");
     if (options.parserSelection !== undefined && !validPluginTrainingFormatSelection(options.parserSelection)) throw new Error("Explicit dataset parser selection is invalid.");
+    const acceleration = this.options.readAccelerationEnabled
+      ? await this.options.readAccelerationEnabled().then(value => value === true, () => false)
+      : true;
+    throwIfCancelled(options.signal);
     const roots = [...new Set(inputPaths.map((value) => resolve(value)))].sort(
       comparePathNames,
     );
@@ -1310,8 +1314,8 @@ export class DatasetManifestStore {
       });
     };
     try {
-      for await (const entry of walkRegularFiles(roots)) {
-        throwIfCancelled(options.signal);
+      const prepared = prepareDatasetEntries(walkRegularFiles(roots), async (entry, index, signal) => {
+        throwIfCancelled(signal);
         discoveredFiles += 1;
         discoveredBytes += entry.bytes;
         const relativePath = entry.rootIsFile
@@ -1320,8 +1324,8 @@ export class DatasetManifestStore {
         let rejection = entry.rejection;
         let sourceMediaType: SourceMediaType | undefined;
         if (!rejection) {
-          try { sourceMediaType = options.sourceMediaType ?? await observeLocalSourceMediaType(entry.path, options.signal); }
-          catch (error) { throwIfCancelled(options.signal); rejection = `Could not observe selected source MIME: ${error instanceof Error ? error.message : String(error)}`; }
+          try { sourceMediaType = options.sourceMediaType ?? await observeLocalSourceMediaType(entry.path, signal); }
+          catch (error) { throwIfCancelled(signal); rejection = `Could not observe selected source MIME: ${error instanceof Error ? error.message : String(error)}`; }
         }
         const extensionFormat = detectDatasetFormat(entry.path);
         const detectedFormat = extensionFormat !== "unknown" ? extensionFormat : datasetFormatForMediaType(sourceMediaType?.value);
@@ -1355,7 +1359,7 @@ export class DatasetManifestStore {
               const snapshot = await snapshotSqliteDatabase(
                 entry.path,
                 directory,
-                options.signal,
+                signal,
               );
               committedPath = snapshot.path;
               committedBytes = snapshot.bytes;
@@ -1367,7 +1371,7 @@ export class DatasetManifestStore {
               hashedBytes += committedBytes;
             } else {
               contentSha256 = await hashFileWithProgress(entry.path, {
-                signal: options.signal,
+                signal,
                 onBytes: (bytes) => {
                   currentFileHashedBytes += bytes;
                   hashedBytes += bytes;
@@ -1392,8 +1396,11 @@ export class DatasetManifestStore {
               }
             }
           } catch (error) {
+            // Resource pressure is recoverable admission, not invalid input.
+            // Join other readers and keep this source uncommitted for retry.
+            if (error instanceof DiskReservePauseError) throw error;
             if (
-              options.signal?.aborted ||
+              signal.aborted ||
               (error instanceof Error && error.name === "AbortError")
             ) {
               throw previewCancelled();
@@ -1405,7 +1412,7 @@ export class DatasetManifestStore {
           hashedFiles += 1;
         }
         const record: DatasetManifestEntry = {
-          index: discoveredFiles - 1,
+          index,
           path: committedPath,
           ...(snapshotKind ? { sourcePath: entry.path, snapshotKind } : {}),
           relativePath: relativePath || basename(entry.path),
@@ -1419,6 +1426,10 @@ export class DatasetManifestStore {
           ...(pluginFormat && options.parserSourceName ? { parserSourceName: options.parserSourceName } : {}),
           ...(rejection ? { rejection } : {}),
         };
+        return { record, currentFile, committedBytes, rejection };
+      }, options.signal, acceleration);
+      for await (const { record, currentFile, committedBytes, rejection } of prepared) {
+        throwIfCancelled(options.signal);
         const line = `${JSON.stringify(record)}\n`;
         digest.update(line);
         await writeLine(output, line);

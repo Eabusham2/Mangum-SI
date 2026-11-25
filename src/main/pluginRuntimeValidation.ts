@@ -3,6 +3,8 @@ import Ajv, { type ValidateFunction } from "ajv";
 import Ajv2019 from "ajv/dist/2019.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import type { PluginRuntimeContribution, PluginRuntimeModuleDefinition, PluginRuntimeToolDefinition } from "../shared/pluginRuntime";
+import { PLUGIN_RUNTIME_STUDIO_SLOTS } from "../shared/pluginRuntime";
+import { normalizeToolIcon } from "../shared/toolIcons";
 
 export const RUNTIME_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 export const RUNTIME_LOCAL_ID = /^[a-z][a-z0-9-]{0,63}$/;
@@ -56,22 +58,26 @@ export function runtimeHtml(value: unknown): string {
 export function normalizePluginRuntimeModule(value: unknown): PluginRuntimeModuleDefinition {
   const row = runtimeObject(value); runtimeKeys(row, ["id", "title", "description", "script", "events", "ui", "dynamicTools"]);
   const ui = runtimeObject(row.ui); runtimeKeys(ui, ["kinds", "slots"]);
-  if (!Array.isArray(ui.kinds) || ui.kinds.some(kind => !["style", "menu", "button", "panel"].includes(String(kind))) || new Set(ui.kinds).size !== ui.kinds.length || typeof row.dynamicTools !== "boolean") throw new Error("Invalid runtime contribution/tool scope.");
+  if (!Array.isArray(ui.kinds) || ui.kinds.some(kind => !["style", "menu", "button", "panel", "interactive-panel"].includes(String(kind))) || new Set(ui.kinds).size !== ui.kinds.length || typeof row.dynamicTools !== "boolean") throw new Error("Invalid runtime contribution/tool scope.");
+  const slots = names(ui.slots);
+  if (slots.some(slot => !(PLUGIN_RUNTIME_STUDIO_SLOTS as readonly string[]).includes(slot))) throw new Error("This Studio version does not mount the requested add-on placement.");
   const script = text(row.script).replace(/\r\n?/g, "\n"); if (/<\/script\b/i.test(script)) throw new Error("Runtime script cannot terminate its CSP-bound element.");
   return { id: localId(row.id), title: text(row.title), description: text(row.description), script, events: names(row.events),
-    ui: { kinds: ui.kinds as PluginRuntimeModuleDefinition["ui"]["kinds"], slots: names(ui.slots) }, dynamicTools: row.dynamicTools };
+    ui: { kinds: ui.kinds as PluginRuntimeModuleDefinition["ui"]["kinds"], slots }, dynamicTools: row.dynamicTools };
 }
 export function runtimeModuleSha256(value: PluginRuntimeModuleDefinition): string {
   return runtimeHash(runtimeJson(value));
 }
 export function validateRuntimeTool(value: unknown): PluginRuntimeToolDefinition {
-  const row = runtimeObject(value); runtimeKeys(row, ["id", "title", "description", "actions"]);
+  const row = runtimeObject(value); runtimeKeys(row, ["id", "title", "description", "icon", "actions"]);
   if (!Array.isArray(row.actions) || !row.actions.length) throw new Error("Runtime tool must have typed actions.");
-  const actions = row.actions.map(value => { const action = runtimeObject(value); runtimeKeys(action, ["id", "description", "inputSchema"]);
+  const actions = row.actions.map(value => { const action = runtimeObject(value); runtimeKeys(action, ["id", "description", "icon", "inputSchema"]);
     const inputSchema = runtimeObject(action.inputSchema); runtimeJson(inputSchema);
-    return { id: runtimeId(action.id), description: text(action.description), inputSchema }; });
+    return { id: runtimeId(action.id), description: text(action.description), inputSchema,
+      ...(action.icon === undefined ? {} : { icon: normalizeToolIcon(action.icon) }) }; });
   if (new Set(actions.map(value => value.id)).size !== actions.length) throw new Error("Runtime tool has duplicate actions.");
-  return { id: localId(row.id), title: text(row.title), description: text(row.description), actions };
+  return { id: localId(row.id), title: text(row.title), description: text(row.description), actions,
+    ...(row.icon === undefined ? {} : { icon: normalizeToolIcon(row.icon) }) };
 }
 /** Same supported local JSON Schema dialects as MCP; no remote ref fetching,
  * mutation, coercion, defaults, or permission authority from a schema. */
@@ -86,11 +92,18 @@ export function compileRuntimeActionInput(schema: Record<string, unknown>): Vali
   try { const validate = compiler.compile(schema); if ((validate as { $async?: boolean }).$async) throw new Error("Async action schema is unsupported."); return validate; }
   catch { throw new Error("Runtime action schema is invalid, asynchronous, or has an unresolved local reference."); }
 }
-export function validateRuntimeContribution(value: unknown, module: PluginRuntimeModuleDefinition): PluginRuntimeContribution {
-  const row = runtimeObject(value); runtimeKeys(row, ["id", "kind", "slot", "title", "css", "html", "event"]);
+export function validateRuntimeContribution(value: unknown, module: PluginRuntimeModuleDefinition, panelIds: ReadonlySet<string> = new Set()): PluginRuntimeContribution {
+  const row = runtimeObject(value); runtimeKeys(row, ["id", "kind", "slot", "title", "css", "html", "event", "panelId"]);
   const kind = String(row.kind) as PluginRuntimeContribution["kind"], slot = runtimeId(row.slot);
   if (!module.ui.kinds.includes(kind) || !module.ui.slots.includes(slot)) throw new Error("Runtime UI contribution is outside its explicitly reviewed manifest scope.");
+  if (!(PLUGIN_RUNTIME_STUDIO_SLOTS as readonly string[]).includes(slot)) throw new Error("This Studio version does not mount the requested add-on placement.");
+  let panelId: string | undefined;
+  if (kind === "interactive-panel") {
+    panelId = localId(row.panelId);
+    if (!panelIds.has(panelId)) throw new Error("Interactive add-on UI must name a panel in its own reviewed immutable package.");
+    if (["html", "css", "event"].some(key => row[key] !== undefined)) throw new Error("Interactive panel code and callbacks belong to its reviewed panel declaration, not a UI contribution.");
+  } else if (row.panelId !== undefined) throw new Error("Only interactive-panel contributions may reference a scripted panel.");
   return { id: localId(row.id), kind, slot, ...(row.title === undefined ? {} : { title: text(row.title) }),
     ...(row.css === undefined ? {} : { css: runtimeCss(row.css) }), ...(row.html === undefined ? {} : { html: runtimeHtml(row.html) }),
-    ...(row.event === undefined ? {} : { event: runtimeId(row.event) }) };
+    ...(row.event === undefined ? {} : { event: runtimeId(row.event) }), ...(panelId ? { panelId } : {}) };
 }

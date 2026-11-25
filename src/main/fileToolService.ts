@@ -3,8 +3,8 @@ import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats, type Dir, type Dirent } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ChatTaskAttachmentReadResult } from "../shared/taskAttachments";
-import type { FileToolPage, FileToolSearchMatch, FileToolSearchPage, FileToolSource, TaskFileHandoff } from "../shared/fileTools";
+import type { ChatTaskAttachmentReadResult, ChatOutputAttachmentReceipt } from "../shared/taskAttachments";
+import type { FileEditPreview, FileToolPage, FileToolSearchMatch, FileToolSearchPage, FileToolSource, TaskFileHandoff } from "../shared/fileTools";
 import { withFileHandoffSnapshot } from "./fileToolHandoffCustody";
 
 const BLOCK = 64 * 1024, MAX_PAGE = 1024 * 1024, TTL = 5 * 60_000;
@@ -36,6 +36,8 @@ function absolute(value: unknown): string {
 export interface FileToolContext {
   /** Main-owned actual task relation, never accepted from tool arguments. */
   chatTurnId?: string;
+  /** Exact host action identity; several output files may belong to the same chat turn. */
+  actionId?: string;
   /** Stable main permission/package revisions, not an action/session lease. */
   policyRevision: string;
   assertCurrent(): Promise<void>;
@@ -47,6 +49,9 @@ export interface FileToolDependencies {
   assertTaskSource(brainId: string, turnId: string, source: FileToolSource, signal: AbortSignal): Promise<void>;
   checkResources(brainId: string, bytes: number, purpose: string): Promise<void>;
   reserveWrite(root: string, bytes: number): Promise<void>;
+  publishOutput?(brainId: string, turnId: string, requestId: string, input: {
+    path: string; displayName: string; contentSha256: string; bytes: number; originalPath?: string;
+  }, signal: AbortSignal, assertCurrent: () => Promise<void>): Promise<ChatOutputAttachmentReceipt>;
   now?(): number;
 }
 interface SourceReader {
@@ -71,6 +76,21 @@ interface SearchSession extends SessionBase {
   visited: number; scanned: number; list: boolean;
 }
 type Session = ReadSession | SearchSession;
+/** Only errors from actual source inspection qualify as optional-preview
+ * failures. Permission, cancellation and resource-admission errors are never
+ * reclassified merely because they happen to carry an errno. */
+class FileSourceObservationError extends Error {
+  constructor(message: string, readonly code?: string) { super(message); this.name = "FileSourceObservationError"; }
+}
+async function observeFileSource<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (["ENOENT", "EACCES", "EPERM", "EISDIR", "ELOOP", "ENOTDIR", "EBUSY"].includes(code ?? ""))
+      throw new FileSourceObservationError(error instanceof Error ? error.message : String(error), code);
+    throw error;
+  }
+}
 export class FileToolEffectError extends Error {
   constructor(message: string, readonly receipt: Record<string, unknown>) { super(message); this.name = "FileToolEffectError"; }
 }
@@ -98,24 +118,24 @@ export class FileToolService {
     await this.guard(brainId, signal, context);
   }
   private async checkedPath(path: string, root?: string): Promise<BigIntStats> {
-    const before = await lstat(path, { bigint: true });
-    if (before.isSymbolicLink()) throw new Error("File tools do not follow symbolic links/junctions.");
-    const physical = await realpath(path);
-    if (resolve(physical) !== resolve(path) || root && !inside(root, physical)) throw new Error("File path crossed its checked root or a symbolic ancestor.");
-    const after = await lstat(path, { bigint: true });
-    if (identity(before) !== identity(after)) throw new Error("File path changed while being resolved.");
+    const before = await observeFileSource(() => lstat(path, { bigint: true }));
+    if (before.isSymbolicLink()) throw new FileSourceObservationError("File tools do not follow symbolic links/junctions.");
+    const physical = await observeFileSource(() => realpath(path));
+    if (resolve(physical) !== resolve(path) || root && !inside(root, physical)) throw new FileSourceObservationError("File path crossed its checked root or a symbolic ancestor.");
+    const after = await observeFileSource(() => lstat(path, { bigint: true }));
+    if (identity(before) !== identity(after)) throw new FileSourceObservationError("File path changed while being resolved.");
     return after;
   }
   private async hostReader(brainId: string, path: string, signal: AbortSignal, context: FileToolContext, root?: string): Promise<SourceReader> {
     await this.check(brainId, BLOCK * 8, signal, context, "bounded file handle/read scratch");
     const before = await this.checkedPath(path, root);
-    if (!before.isFile()) throw new Error("Selected source is not a regular file.");
-    const file = await open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW));
+    if (!before.isFile()) throw new FileSourceObservationError("Selected source is not a regular file.");
+    const file = await observeFileSource(() => open(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW)));
     const expected = identity(before); let closed = false;
     const assert = async (active: AbortSignal, current: FileToolContext) => {
       active.throwIfAborted(); await this.guard(brainId, active, current);
-      if (closed || identity(await file.stat({ bigint: true })) !== expected || identity(await this.checkedPath(path, root)) !== expected)
-        throw new Error("Opened file bytes/identity changed; start a new checked read.");
+      if (closed || identity(await observeFileSource(() => file.stat({ bigint: true }))) !== expected || identity(await this.checkedPath(path, root)) !== expected)
+        throw new FileSourceObservationError("Opened file bytes/identity changed; start a new checked read.");
       await this.guard(brainId, active, current);
     };
     const close = async () => { if (!closed) { closed = true; await file.close(); } };
@@ -125,8 +145,8 @@ export class FileToolService {
         read: async (offset, bytes, active, current) => {
           await assert(active, current); await this.check(brainId, bytes * 8 + BLOCK, active, current, "bounded file page and encoding");
           const buffer = Buffer.alloc(Math.min(bytes, Number(before.size) - offset)); let returned = 0;
-          while (returned < buffer.length) { active.throwIfAborted(); const read = await file.read(buffer, returned, buffer.length - returned, offset + returned);
-            if (!read.bytesRead) throw new Error("File ended before its checked byte coverage."); returned += read.bytesRead; }
+          while (returned < buffer.length) { active.throwIfAborted(); const read = await observeFileSource(() => file.read(buffer, returned, buffer.length - returned, offset + returned));
+            if (!read.bytesRead) throw new FileSourceObservationError("File ended before its checked byte coverage."); returned += read.bytesRead; }
           await assert(active, current); return buffer;
         } };
     } catch (error) { await close(); throw error; }
@@ -396,15 +416,107 @@ export class FileToolService {
       await reader.assert(signal, context); return { sha256: hash.digest("hex"), bytes: offset };
     } finally { await reader.close(); }
   }
+  /** Prepares display-only evidence for a write already authorized by Main.
+   * The caller publishes it only AFTER its actual write succeeds. No handle is
+   * kept across rename, which also preserves Windows destination semantics. */
+  async captureWritePreview(brainId: string, rawPath: string, after: string, signal: AbortSignal, context: FileToolContext): Promise<{
+    preview: FileEditPreview; assertBeforePublish(): Promise<void>;
+  }> {
+    const path = absolute(rawPath), afterBytes = Buffer.byteLength(after, "utf8");
+    await this.check(brainId, BLOCK * 24, signal, context, "bounded file edit preview and encoding");
+    const preview: FileEditPreview = { format: "omni-file-edit-preview", version: 1, path,
+      before: { state: "unavailable", reason: "The previous file could not be previewed." },
+      after: { sha256: digest(after), bytes: afterBytes,
+        ...(afterBytes <= BLOCK ? { text: Buffer.from(after, "utf8").toString("utf8") }
+          : { reason: "The written file exceeds the 64 KiB text preview limit." }) },
+      consistency: "observed-before-write" };
+    let reader: SourceReader | undefined, observedIdentity: string | undefined;
+    try {
+      reader = await this.hostReader(brainId, path, signal, context);
+      const bytes = reader.source.bytes;
+      if (bytes > BLOCK) preview.before = { state: "unavailable", bytes, reason: "The previous file exceeds the 64 KiB text preview limit." };
+      else {
+        const raw = await reader.read(0, bytes, signal, context);
+        await reader.assert(signal, context);
+        if (!isUtf8(raw) || raw.includes(0)) preview.before = { state: "unavailable", bytes, reason: "The previous file is not previewable UTF-8 text." };
+        else {
+          observedIdentity = reader.source.identity;
+          preview.before = { state: "text", text: raw.toString("utf8"), bytes, sha256: digest(raw) };
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof FileSourceObservationError)) throw error;
+      preview.before = error.code === "ENOENT" ? { state: "absent", bytes: 0 }
+        : { state: "unavailable", reason: "The previous file was unreadable, changed, or was not a regular non-symbolic file." };
+    } finally { await reader?.close(); }
+    await this.guard(brainId, signal, context);
+    return { preview, assertBeforePublish: async () => {
+      await this.guard(brainId, signal, context);
+      if (preview.before.state === "text" || preview.before.state === "absent") {
+        let unchanged = false;
+        try {
+          const current = await this.checkedPath(path);
+          unchanged = preview.before.state === "text" && identity(current) === observedIdentity;
+        } catch (error) {
+          if (!(error instanceof FileSourceObservationError)) throw error;
+          unchanged = preview.before.state === "absent" && error.code === "ENOENT";
+        }
+        // Another writer must not make a stale snapshot look like an exact
+        // diff. This is optional presentation: do not change write semantics.
+        if (!unchanged) preview.before = { state: "unavailable", reason: "The file changed after the before-write preview was observed." };
+      }
+      await this.guard(brainId, signal, context);
+    } };
+  }
+  private async attachOutput(brainId: string, args: Record<string, unknown>, requestId: string, signal: AbortSignal, context: FileToolContext): Promise<ChatOutputAttachmentReceipt> {
+    if (!context.chatTurnId || !this.dependencies.publishOutput) throw new Error("Output files require the actual owning chat turn and retained attachment service.");
+    if (Object.keys(args).some(key => !["path", "attachmentId", "displayName"].includes(key))) throw new Error("Output attachment accepts only its selected source and optional display name.");
+    const reader = await this.reader(brainId, args, signal, context);
+    let temporary: string | undefined, output: FileHandle | undefined, published: ChatOutputAttachmentReceipt | undefined;
+    try {
+      const name = (args.displayName === undefined ? reader.source.displayName : string(args.displayName, "output display name", 512)).trim();
+      if (!name.trim() || name.includes("/") || name.includes("\\") || name === "." || name === "..") throw new Error("Output display name must be one file name, not a path.");
+      const root = resolve(await this.dependencies.root(brainId)), directory = join(root, "attachments", "output-staging");
+      await this.dependencies.reserveWrite(root, reader.source.bytes * 2 + BLOCK);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      if (resolve(await realpath(directory)) !== directory) throw new Error("Output staging has a symbolic ancestor.");
+      temporary = join(directory, `${randomUUID()}.next`); output = await open(temporary, "wx", 0o600);
+      const hash = createHash("sha256"); let offset = 0;
+      while (offset < reader.source.bytes) {
+        const bytes = await reader.read(offset, Math.min(BLOCK, reader.source.bytes - offset), signal, context);
+        hash.update(bytes); await output.writeFile(bytes); offset += bytes.length;
+      }
+      await reader.assert(signal, context); await output.sync(); await output.close(); output = undefined;
+      const contentSha256 = hash.digest("hex");
+      if (reader.source.contentSha256 && reader.source.contentSha256 !== contentSha256) throw new Error("Output copy differs from the selected retained file.");
+      await this.guard(brainId, signal, context);
+      published = await this.dependencies.publishOutput(brainId, context.chatTurnId, requestId,
+        { path: temporary, displayName: name, contentSha256, bytes: offset,
+          ...(reader.source.path ? { originalPath: reader.source.path } : {}) }, signal,
+        () => this.guard(brainId, signal, context));
+      await this.guard(brainId, signal, context);
+      return published;
+    } catch (error) {
+      if (published) throw new FileToolEffectError(error instanceof Error ? error.message : String(error), { ...published, attachmentPublished: true });
+      throw error;
+    } finally {
+      await output?.close().catch(() => undefined); await reader.close();
+      if (temporary) await unlink(temporary).catch(() => undefined);
+    }
+  }
+
   async execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string, signal: AbortSignal, context: FileToolContext): Promise<unknown> {
     await this.sweep(); await this.guard(brainId, signal, context);
-    if (action === "materialize-task") {
-      const key = canonical([brainId, context.chatTurnId, string(requestId, "requestId", 128)]), sha256 = digest(canonical(args)), existing = this.handoffs.get(key);
+    if (action === "materialize-task" || action === "attach") {
+      const operationId = action === "attach" ? context.actionId ?? requestId : requestId;
+      const key = canonical([brainId, context.chatTurnId, string(operationId, "requestId", 128)]), sha256 = digest(canonical([action, args])), existing = this.handoffs.get(key);
       if (existing) { if (existing.sha256 !== sha256) throw new Error("File handoff requestId has different operands."); const result = await existing.work; await this.guard(brainId, signal, context); return result; }
       const controller = new AbortController(), abort = () => controller.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true }); if (signal.aborted) abort();
       const work = (async () => { const root = await this.dependencies.root(brainId); await this.guard(brainId, controller.signal, context);
-        return withFileHandoffSnapshot(root, () => this.handoff(brainId, args, requestId, controller.signal, context), controller.signal); })();
+        return withFileHandoffSnapshot<unknown>(root, () => action === "attach"
+          ? this.attachOutput(brainId, args, operationId, controller.signal, context)
+          : this.handoff(brainId, args, requestId, controller.signal, context), controller.signal); })();
       this.handoffs.set(key, { brainId, requestId, controller, sha256, work });
       try { return await work; } finally { signal.removeEventListener("abort", abort); if (this.handoffs.get(key)?.work === work) this.handoffs.delete(key); }
     }

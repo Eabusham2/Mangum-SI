@@ -33,19 +33,9 @@ strength, repeat, graph or persistent activity metadata is rewritten.
   simultaneous tensor/list working set. Callers must additionally admit
   text/token/label storage, row decoding, repeated-contact metadata and other
   model work. It is not a total-process-RAM guarantee.
-- The paired CPU measurements are in `streamed-vsa-comparison.json`: three
-  pairs each for32/1,025/4,097labels. Small profiles were1.47x/1.17x as fast;
-  the largest was0.970x (about3% slower), not a universal speed improvement.
-  Its calculated retained-row-plus-stack payload fell from8,390,656bytes to an
-  81,920byte conservative reduction estimate. These are accounting values, not
-  measured RSS; row decoding and labels are outside that comparison.
-- All three measured cues happened to be bit-identical and packed state stayed
-  unchanged. General learned conversational quality, giant-context performance,
-  accelerator throughput and full-corpus training were not tested here.
 
-The first local test command used system Python, which lacks `jsonschema` and
-failed during import; no test ran. The existing `.venv/bin/python` was used
-without installing dependencies. The paged test initially called a nonexistent
-cleanup method; its assertion had passed, and the test-only cleanup was removed
-because this store scopes its own connections. Only that affected case was
-rerun. Earlier successful tests were not needlessly repeated.
+The opt-in
+[`benchmark_streamed_vsa_activity.py`](../../tests/engine/benchmark_streamed_vsa_activity.py)
+compares paired cue results, immutable packed state, reduction accounting and
+CPU timing. Row decoding and labels are outside its reduction-only accounting;
+results do not establish whole-process memory or trained conversational quality.

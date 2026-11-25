@@ -89,7 +89,7 @@ not a new full-merge, `.omni`, new-brain or recovery runtime qualification.
 
 ## Bounded evidence and limits
 
-- `engine/tests/test_ponder_episode_provenance.py`: 14 passing stdlib, AST and
+- `tests/engine/test_ponder_episode_provenance.py`: 14 passing stdlib, AST and
   inert-callback cases; no neural-library import or brain construction.
 - `tests/ponderEpisodeProvenance.test.ts`: 16 original focused cases passed;
   two subsequently added mid-generation approve/decline cases passed using the

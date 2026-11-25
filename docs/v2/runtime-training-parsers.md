@@ -194,12 +194,6 @@ serialized, including approval transitions. Parser completion occupies the
 preparation phase (fraction 0.25 in the current adapter), **not 100% native
 training**, comprehension, retention or completion of the overall Build.
 
-The separate [training-review-ui.md](training-review-ui.md) records root's actual
-Electron presentation check with synthetic transport: light and 360px dark
-content, independent Deny, expanded complete operands/IDs, bottom controls,
-visible focus and Tab/Return approval. It is not an actual parser/initial-training
-or real host-effect acceptance result.
-
 ## Source custody, publication and retry
 
 Main opens the manifest-owned regular source and reads through the verified open
@@ -262,11 +256,6 @@ reported runs; an affected case is not an additional distinct case.
 | Mixed typed media custody and native archive handoff | 6/6 focused source/fake-host cases across `pluginRuntimeMediaSpool.test.ts` and `pluginRuntimeMediaParser.test.ts`; mixed image/audio/video, exact cache reuse and zero-assets behavior, no neural worker |
 | Detached runtime-origin authority | 2/2 focused fake queued-context cases in `pluginRuntimeOriginAuthority.test.ts`; capability/revision/operand/Stop/abort and post-await revocation, no real detached effect |
 | Final source compiler/whitespace checks | Owner reported Node/Web TypeScript and scoped diff check clean; root also reported coordinated Node/Web compilation clean with picker/manager/main wiring |
-| Owned Electron JSONL parser | Approved affected retry passed in 2,039.119 ms app time: 8,193 source bytes (`10a7c283…df73`), 5 pushes/8 drains, 11,253 output bytes/5 genuine JSONL records (`85bb9c8b…d85b`), one synthetic exact Ask/review, zero brains/neural/provider/real effects and zero live WebContents. Package `7fdcf278…aa9`, module `b14f868b…a2f`; full source points and artifact hashes are in [runtime-parser-owned-electron-evidence.md](runtime-parser-owned-electron-evidence.md). The preserved original admission refusal remains failed. |
-
-The owned Electron retry predates the mixed-media and origin-authority source
-additions. It proves the retained JSONL path only at the recorded source/build
-hash point; it is not live evidence for the later media or detached-job code.
 
 The source owner confirmed the final guarded receipt semantics at freeze. Its
 focused fixtures are in `tests/pluginRuntimeStreamParser.test.ts` and

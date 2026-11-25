@@ -18,6 +18,7 @@ import type {
   ToolInvocation
 } from "../shared/types";
 import type { BrainRepository } from "./brainRepository";
+import { nativeEvolutionSelectionCustody, type VerifiedNativeEvolutionSelection } from "./ultraNativeEvolution";
 import type {
   EngineCancellationAcknowledgement,
   EngineRequestContext,
@@ -31,9 +32,20 @@ import {
   sourceImprovementEvidence
 } from "./evolutionPolicy";
 import { persistAuthorizedToolIntent } from "./toolIntentJournal";
+import { requireNapCompletionEvidence, validateNapRequest } from "../shared/nap";
+import { AUTONOMOUS_PRACTICE_BENCHMARK_DOMAINS, AUTONOMOUS_PRACTICE_REQUIRED_CHECKS,
+  requireAutonomousPracticeCompletionEvidence, validateAutonomousPracticeRequest } from "../shared/autonomousPractice";
+import { withBrainWrite } from "./brainWriteCoordinator";
 import { normalizeCompatibleArchitectureMutation } from "../shared/architectureMutation";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
-import { isNativeCandidateKind, validateNativeCandidateToolJob, type NativeCandidateToolJob } from "../shared/nativeCandidateTool";
+import { isNativeCandidateKind, nativeCandidateToolRequest, validateNativeCandidateToolJob, type NativeCandidateToolJob } from "../shared/nativeCandidateTool";
+
+function explicitNativeLearning(request?: Pick<EvolutionStartRequest, "nap" | "practice">): boolean {
+  return request?.nap === true || request?.practice === true;
+}
+function nativeLearningFlags(request?: Pick<EvolutionStartRequest, "nap" | "practice">): Record<string, true> {
+  return { ...(request?.nap === true ? { nap: true as const } : {}), ...(request?.practice === true ? { practice: true as const } : {}) };
+}
 
 /** Main-only live operation scope. Never archived, imported or model-supplied. */
 export interface AuthorizedNativeCandidateOperation {
@@ -41,6 +53,8 @@ export interface AuthorizedNativeCandidateOperation {
   onRunCreated?(runId: string, candidateId: string): void | Promise<void>;
   /** Stages the genuine outcome; delivery must occur after the outer writer releases. */
   deferReassessment?(event: RecursiveEvolutionReassessment): void | Promise<void>;
+  /** The exact native install must acquire its writer after the proposal's writer releases. */
+  deferInstallation?(install: () => Promise<EvolutionCandidateRecord>): void | Promise<void>;
 }
 /** Main-only delivery scope, never supplied in model data or archived as a grant. */
 export interface AuthorizedReassessmentContext {
@@ -61,7 +75,8 @@ export type EvolutionCandidateKind =
   | "neural"
   | "data"
   | "substrate"
-  | "architecture";
+  | "architecture"
+  | "weights";
 
 export interface EvolutionCandidateRoute {
   kind: EvolutionCandidateKind;
@@ -532,6 +547,11 @@ function workerState(status: string | undefined): EvolutionCandidateRecord["stat
 }
 
 export class EvolutionController {
+  private nativeEvolutionInstaller?: (selection: VerifiedNativeEvolutionSelection, operationId: string,
+    context: { signal: AbortSignal; authority?: HostActionOriginAuthority; assertCurrent(): Promise<void> }) => Promise<Record<string, unknown>>;
+  private readonly nativeInstallations = new Map<string, AbortController>();
+  private readonly nativePromotions = new Map<string, Promise<EvolutionCandidateRecord>>();
+  setNativeEvolutionInstaller(installer: NonNullable<EvolutionController["nativeEvolutionInstaller"]>): void { this.nativeEvolutionInstaller = installer; }
   private recursiveReassessmentHandler?: (event: RecursiveEvolutionReassessment, context?: AuthorizedReassessmentContext) => Promise<void>;
   private readonly trustedReassessmentParents = new Map<string, string>();
 
@@ -609,6 +629,7 @@ export class EvolutionController {
   }
   private readonly archiveLocks = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, string>();
+  private readonly queuedNativeLearningRuns = new Map<string, AbortController>();
   private readonly stoppingRuns = new Set<string>();
   private readonly stopOperations = new Map<string, Promise<EvolutionRunRecord>>();
 
@@ -660,6 +681,14 @@ export class EvolutionController {
           : "The supervised neural worker is unavailable."
       },
       {
+        kind: "weights",
+        available: Boolean(this.engine),
+        protocol: this.engine ? "brain.weights" : undefined,
+        reason: this.engine
+          ? "Direct logical connection edits on an isolated same-architecture candidate, with immutable evaluation and exact rollback."
+          : "The supervised neural worker is unavailable."
+      },
+      {
         kind: "architecture",
         available: Boolean(this.engine),
         protocol: this.engine ? "evolution.*" : undefined,
@@ -670,19 +699,20 @@ export class EvolutionController {
     ];
   }
 
-  private async permission(brainId: string): Promise<ToolPermissionLevel> {
+  private async permission(brainId: string, kind?: EvolutionCandidateKind): Promise<ToolPermissionLevel> {
     const brain = await this.repository.get(brainId);
     return (
-      brain.toolPermissions?.find((entry) => entry.toolId === "source.self-modify")
-        ?.level ?? "off"
+      brain.toolPermissions?.find((entry) => entry.toolId === (kind === "weights" ? "brain.weights" : "source.self-modify"))
+        ?.level ?? (kind === "weights" ? "auto" : "off")
     );
   }
 
   private async assertWorkerPermission(
     brainId: string,
-    action: "experiment" | "promote" | "reject" | "rollback"
+    action: "experiment" | "promote" | "reject" | "rollback",
+    kind?: EvolutionCandidateKind
   ): Promise<ToolPermissionLevel> {
-    const permission = await this.permission(brainId);
+    const permission = await this.permission(brainId, kind);
     if (permission === "off") {
       throw new Error("Recursive improvement is disabled for the current brain.");
     }
@@ -706,7 +736,8 @@ export class EvolutionController {
     params: Record<string, unknown> = {},
     timeoutMs = 120_000,
     requestId?: string,
-    authority?: HostActionOriginAuthority
+    authority?: HostActionOriginAuthority,
+    candidateKind?: EvolutionCandidateKind
   ): Promise<T> {
     if (!this.engine) {
       throw new Error("The supervised neural evolution worker is unavailable.");
@@ -716,15 +747,21 @@ export class EvolutionController {
       storagePath: this.repository.brainDirectory(brainId),
       ...params
     };
-    if (authority) {
-      authority.signal.throwIfAborted(); await authority.assertCurrent(); authority.signal.throwIfAborted();
+    if (authority || candidateKind === "weights" || params.nap === true || params.practice === true) {
+      const signal = authority?.signal ?? new AbortController().signal;
+      signal.throwIfAborted(); await authority?.assertCurrent(); signal.throwIfAborted();
       if (!this.engine.requestLoadedNativeCandidate) throw new Error("The loaded-only native candidate transport is unavailable; no worker will be started.");
       // Preserve the real committed reply even if revocation arrives afterward.
       // Every subsequent effect rechecks this same live, nonpersisted scope.
-      return this.engine.requestLoadedNativeCandidate<T>(method, requestParams, timeoutMs, authority.signal, {
-        requestId: requestId ?? randomUUID(), owner: "evolution", label: "Authorized native candidate", brainId,
+      return this.engine.requestLoadedNativeCandidate<T>(method, requestParams, timeoutMs, signal, {
+        requestId: requestId ?? randomUUID(), owner: "evolution", label: params.practice === true ? "Autonomous practice" : params.nap === true ? "Nap" : "Authorized native candidate", brainId,
         jobId: String(params.jobId ?? requestId ?? "native-candidate"),
-        beforeDispatch: async () => { authority.signal.throwIfAborted(); await authority.assertCurrent(); authority.signal.throwIfAborted(); }
+        beforeDispatch: async () => {
+          signal.throwIfAborted(); await authority?.assertCurrent();
+          if (candidateKind === "weights" || (params.nap === true || params.practice === true) && !["cancel", "evolution.list"].includes(method)) await this.assertWorkerPermission(brainId,
+            method === "evolution.promote" ? "promote" : method === "evolution.rollback" ? "rollback" : "experiment", candidateKind);
+          signal.throwIfAborted();
+        }
       });
     }
     // Older embedded/test transports do not expose request-id cancellation.
@@ -1019,6 +1056,10 @@ export class EvolutionController {
   }
 
   async start(request: EvolutionStartRequest): Promise<EvolutionRunRecord> {
+    if (request.candidateKind === "weights") {
+      const { brainId, ...operands } = request;
+      request = nativeCandidateToolRequest(brainId, operands);
+    }
     if (request.provenance?.source === "same-native-cortex-action" && request.parentCandidateId === undefined) {
       let parent = this.trustedReassessmentParents.get(request.brainId);
       if (!parent) {
@@ -1033,6 +1074,10 @@ export class EvolutionController {
 
   /** Same controller/evaluator as normal evolution, with an exact module lease. */
   async startAuthorized(request: EvolutionStartRequest, operation: AuthorizedNativeCandidateOperation): Promise<EvolutionRunRecord> {
+    if (request.candidateKind === "weights") {
+      const { brainId, ...operands } = request;
+      request = nativeCandidateToolRequest(brainId, operands);
+    }
     if (!isNativeCandidateKind(request.candidateKind) || request.sourceEdits !== undefined) throw new Error("Authorized native proposals cannot enter the Git source route.");
     await operation.authority.assertCurrent(); operation.authority.signal.throwIfAborted();
     return this.startWithPolicy(request, true, operation);
@@ -1043,6 +1088,8 @@ export class EvolutionController {
     allowAutomaticPromotion: boolean,
     operation?: AuthorizedNativeCandidateOperation
   ): Promise<EvolutionRunRecord> {
+    validateNapRequest(request);
+    validateAutonomousPracticeRequest(request);
     const sourceEdits = cleanSourceEdits(request.sourceEdits);
     const kind =
       request.candidateKind ??
@@ -1059,7 +1106,7 @@ export class EvolutionController {
     // archive. Per-operation checks remain in the existing source/worker
     // pipelines and promotion still uses the immutable evaluator policies.
     await operation?.authority.assertCurrent(); operation?.authority.signal.throwIfAborted();
-    await this.assertWorkerPermission(request.brainId, "experiment");
+    await this.assertWorkerPermission(request.brainId, "experiment", kind);
     return kind === "source"
       ? this.startSource(
           { ...request, sourceEdits },
@@ -1270,7 +1317,7 @@ export class EvolutionController {
 
   private async startWorker(
     request: EvolutionStartRequest,
-    kind: "neural" | "data" | "substrate" | "architecture",
+    kind: "neural" | "data" | "substrate" | "architecture" | "weights",
     allowAutomaticPromotion: boolean,
     operation?: AuthorizedNativeCandidateOperation
   ): Promise<EvolutionRunRecord> {
@@ -1300,7 +1347,7 @@ export class EvolutionController {
     }
     const latentReplay =
       request.latentReplay ??
-      (["neural", "substrate"].includes(kind) &&
+      (!explicitNativeLearning(request) && ["neural", "substrate"].includes(kind) &&
         texts.length === 0 &&
         sourceIds.length === 0);
     if (kind === "data" && texts.length === 0 && sourceIds.length === 0 && !latentReplay) {
@@ -1387,11 +1434,11 @@ export class EvolutionController {
         updatedAt: now,
         evaluations: [],
         evaluatorVersion: EVOLUTION_EVALUATOR_VERSION,
-        benchmarkDomains: [...WORKER_BENCHMARK_DOMAINS],
+        benchmarkDomains: [...(request.practice === true ? AUTONOMOUS_PRACTICE_BENCHMARK_DOMAINS : WORKER_BENCHMARK_DOMAINS)],
         workerProtocol: "evolution.*",
         workerSourceIds: sourceIds,
-        workerObjectives: objectives
-        ,continuationRequest: clone({ ...request, architectureChange, geometryHoldouts, epochs, latentReplay })
+        workerObjectives: objectives,
+        continuationRequest: clone(kind === "weights" ? request : { ...request, architectureChange, geometryHoldouts, epochs, latentReplay })
       };
       archive.runs.push(run);
       archive.candidates.push(candidate);
@@ -1402,25 +1449,42 @@ export class EvolutionController {
     let proposal: Record<string, unknown>;
     let policy: ToolPermissionLevel;
     this.activeRuns.set(ids.run, request.brainId);
+    const boundaryWait = explicitNativeLearning(request) && !operation ? new AbortController() : undefined;
+    if (boundaryWait) this.queuedNativeLearningRuns.set(ids.run, boundaryWait);
     try {
       await operation?.authority.assertCurrent(); operation?.authority.signal.throwIfAborted();
-      policy = await this.assertWorkerPermission(request.brainId, "experiment");
-      const permissionRecord = (await this.repository.get(request.brainId)).toolPermissions?.find((value) => value.toolId === "source.self-modify");
+      policy = await this.assertWorkerPermission(request.brainId, "experiment", kind);
+      const permissionToolId = kind === "weights" ? "brain.weights" : "source.self-modify";
+      const permissionRecord = (await this.repository.get(request.brainId)).toolPermissions?.find((value) => value.toolId === permissionToolId);
       await persistAuthorizedToolIntent(this.repository.brainDirectory(request.brainId), {
-        brainId: request.brainId, toolId: "source.self-modify", action: "experiment",
+        brainId: request.brainId, toolId: permissionToolId, action: "experiment",
         arguments: {
           candidateKind: kind, objective, texts, sourceIds, epochs,
           architectureChange, provenance,
+          ...(request.nap !== undefined ? { nap: request.nap } : {}),
+          ...(request.practice !== undefined ? { practice: request.practice } : {}),
+          ...(request.napDevelopment !== undefined ? { napDevelopment: clone(request.napDevelopment) } : {}),
+          ...(kind === "weights" ? { weightPatch: request.weightPatch } : {}),
           ...(geometryHoldouts ? { geometryHoldouts } : {}),
           neuralActionId: provenance.neuralActionId, chatTurnId: provenance.chatTurnId
         }
       }, { id: ids.run, requestId: ids.run, startedAt: now, permission: policy, permissionRevision: JSON.stringify(permissionRecord ?? { level: policy }) });
-      await this.assertWorkerPermission(request.brainId, "experiment");
+      await this.assertWorkerPermission(request.brainId, "experiment", kind);
       await operation?.authority.assertCurrent(); operation?.authority.signal.throwIfAborted();
       const recursiveParent = request.parentCandidateId
         ? (await this.loadArchive(request.brainId)).candidates.find((entry) => entry.id === request.parentCandidateId)
         : undefined;
-      proposal = await this.workerRequest<Record<string, unknown>>(
+      const propose = async () => {
+        if (boundaryWait) {
+          boundaryWait.signal.throwIfAborted();
+          this.queuedNativeLearningRuns.delete(ids.run);
+        }
+        if (explicitNativeLearning(request)) {
+          const current = await this.nativeToolRun(request.brainId, ids.run);
+          if (current?.state !== "experimenting") throw new Error("The native learning operation was stopped before the learning boundary.");
+          await this.assertWorkerPermission(request.brainId, "experiment", kind);
+        }
+        return this.workerRequest<Record<string, unknown>>(
         "evolution.propose",
         request.brainId,
         {
@@ -1430,8 +1494,12 @@ export class EvolutionController {
           epochs,
           learningRate: request.learningRate,
           latentReplay,
+          ...(request.nap !== undefined ? { nap: request.nap } : {}),
+          ...(request.practice !== undefined ? { practice: request.practice } : {}),
+          ...(request.napDevelopment !== undefined ? { napDevelopment: clone(request.napDevelopment) } : {}),
           objectives,
           architectureChange,
+          ...(kind === "weights" ? { weightPatch: request.weightPatch } : {}),
           ...(geometryHoldouts ? { geometryHoldouts } : {}),
           provenance: {
             ...provenance,
@@ -1440,13 +1508,22 @@ export class EvolutionController {
             hypothesis: initial.hypothesis,
             limitationEvidence: initial.limitations,
             route: kind
-          }
-          ,recursiveParentCandidateId: recursiveParent?.workerCandidateId
+          },
+          recursiveParentCandidateId: recursiveParent?.workerCandidateId
         },
         30 * 60_000,
         ids.run,
-        operation?.authority
-      );
+        operation?.authority,
+        kind
+        );
+      };
+      // Model-origin requests already own this writer through the native job
+      // service. Only direct UI requests join it here; nesting would deadlock.
+      proposal = explicitNativeLearning(request) && !operation
+        ? await withBrainWrite(this.repository, request.brainId, propose, boundaryWait?.signal)
+        : await propose();
+      if (request.nap === true) requireNapCompletionEvidence(proposal.nap, proposal.status === "rejected");
+      if (request.practice === true) requireAutonomousPracticeCompletionEvidence(proposal.practice, proposal.status === "rejected", proposal.practiceTrainingProofSha256);
     } catch (error) {
       const message = errorMessage(error);
       return this.mutateArchive(request.brainId, (archive) => {
@@ -1464,6 +1541,7 @@ export class EvolutionController {
         return run;
       });
     } finally {
+      if (boundaryWait) this.queuedNativeLearningRuns.delete(ids.run);
       if (this.activeRuns.get(ids.run) === request.brainId) {
         this.activeRuns.delete(ids.run);
       }
@@ -1496,7 +1574,11 @@ export class EvolutionController {
         isSha256(candidateParameterChecksum) &&
         isSha256(candidateStateChecksum) &&
         isSha256(candidateDiffSha256) &&
-        (kind !== "architecture" || candidateType === "architecture");
+        (request.practice !== true || candidateType === "neural" &&
+          recordValue(proposal.practice).sourceParameterSha256 === parentParameterChecksum &&
+          recordValue(proposal.practice).finalParameterSha256 === candidateParameterChecksum) &&
+        (kind !== "architecture" || candidateType === "architecture") &&
+        (kind !== "weights" || candidateType === "weights" && proposal.directPatchCompleted === true);
       if (!validIdentity || !["ready", "rejected"].includes(workerStatus ?? "")) {
         const error =
           "The worker evolution proposal did not return a complete candidate, baseline, benchmark, and state-checksum identity.";
@@ -1535,7 +1617,7 @@ export class EvolutionController {
       allowAutomaticPromotion &&
       proposedRun.state === "experimenting" &&
       (
-        (["neural", "data", "substrate"].includes(kind) &&
+        (["neural", "data", "substrate", "weights"].includes(kind) &&
           ["auto", "full"].includes(policy)) ||
         (kind === "architecture" && policy === "full")
       );
@@ -1544,7 +1626,7 @@ export class EvolutionController {
       await this.approve({
         brainId: request.brainId,
         candidateId: ids.candidate
-      }, operation?.authority, operation?.deferReassessment);
+      }, operation?.authority, operation?.deferReassessment, operation?.deferInstallation);
       const archive = await this.loadArchive(request.brainId);
       return (
         archive.runs.find((entry) => entry.id === proposedRun.id) ??
@@ -1564,7 +1646,8 @@ export class EvolutionController {
     try {
       listed = await this.workerRequest<Record<string, unknown>>(
         "evolution.list",
-        brainId
+        brainId,
+        workerCandidates.reduce<Record<string, true>>((flags, candidate) => ({ ...flags, ...nativeLearningFlags(candidate.continuationRequest) }), {})
       );
     } catch (error) {
       await this.mutateArchive(brainId, (current) => {
@@ -1634,6 +1717,8 @@ export class EvolutionController {
 
   private async stopRun(brainId: string, runId: string, authority?: HostActionOriginAuthority): Promise<EvolutionRunRecord> {
     await authority?.assertCurrent(); authority?.signal.throwIfAborted();
+    const nativePromotion = this.nativePromotions.get(`${brainId}\0${runId}`);
+    this.nativeInstallations.get(`${brainId}\0${runId}`)?.abort(new Error("Native evolution installation was stopped."));
     const stopping = await this.mutateArchive(brainId, (archive) => {
       const run = archive.runs.find((entry) => entry.id === runId);
       if (!run) throw new Error("The evolution run was not found.");
@@ -1664,9 +1749,39 @@ export class EvolutionController {
     try {
       const archive = await this.loadArchive(brainId);
       const candidates = archive.candidates.filter((candidate) => candidate.runId === runId);
+      if (nativePromotion) {
+        // The held replacement scope, not a newly loaded worker, owns this
+        // continuation. Wait for its real receipt/unwind before reporting Stop.
+        await nativePromotion.catch(() => undefined);
+        return this.mutateArchive(brainId, current => {
+          const run = current.runs.find(entry => entry.id === runId);
+          if (!run) throw new Error("The native installation run disappeared during Stop.");
+          if (["promoted", "rolled-back"].includes(run.state)) return run;
+          const affected = current.candidates.filter(entry => entry.runId === runId);
+          if (affected.some(entry => entry.workerSnapshot?.nativeInstallationCommitted === true)) {
+            throw new Error("Native replacement committed before Stop but its final receipt is unresolved; inspect the retained recovery point.");
+          }
+          run.state = "stopped"; run.error = undefined; run.updatedAt = new Date().toISOString();
+          for (const entry of affected) { entry.state = "stopped"; entry.error = undefined; entry.updatedAt = run.updatedAt; }
+          return run;
+        });
+      }
       const workerCandidates = candidates.filter(
         (candidate) => candidate.candidateKind !== "source"
       );
+      const boundaryWait = this.queuedNativeLearningRuns.get(runId);
+      if (boundaryWait) {
+        boundaryWait.abort(new Error("Queued native learning was stopped."));
+        return this.mutateArchive(brainId, current => {
+          const run = current.runs.find(entry => entry.id === runId);
+          if (!run) throw new Error("The queued native learning run disappeared during Stop.");
+          run.state = "stopped"; run.updatedAt = new Date().toISOString();
+          for (const candidate of current.candidates.filter(entry => entry.runId === runId)) {
+            candidate.state = "stopped"; candidate.updatedAt = run.updatedAt;
+          }
+          return run;
+        });
+      }
       const workerCandidateIds = workerCandidates
         .map((candidate) => candidate.workerCandidateId)
         .filter((value): value is string => Boolean(value));
@@ -1706,7 +1821,8 @@ export class EvolutionController {
             jobId: runId,
             kind: "neural-evolution-proposal",
             reason: "Stopped by operator.",
-            candidateIds: workerCandidateIds
+            candidateIds: workerCandidateIds,
+            ...workerCandidates.reduce<Record<string, true>>((flags, candidate) => ({ ...flags, ...nativeLearningFlags(candidate.continuationRequest) }), {})
           },
           30_000,
           `${runId}.cancel`,
@@ -1800,17 +1916,21 @@ export class EvolutionController {
   }
 
   async approve(request: EvolutionApprovalRequest, authority?: HostActionOriginAuthority,
-    deferReassessment?: AuthorizedNativeCandidateOperation["deferReassessment"]): Promise<EvolutionCandidateRecord> {
+    deferReassessment?: AuthorizedNativeCandidateOperation["deferReassessment"],
+    deferInstallation?: AuthorizedNativeCandidateOperation["deferInstallation"]): Promise<EvolutionCandidateRecord> {
     await authority?.assertCurrent(); authority?.signal.throwIfAborted();
     // A detached authorized operation already owns the loaded writer. Its exact
     // archive must not trigger an unscoped sync RPC (or revive an unloaded brain).
-    const candidates = authority ? (await this.loadArchive(request.brainId)).candidates : await this.listCandidates(request.brainId);
+    const saved = (await this.loadArchive(request.brainId)).candidates;
+    const savedCandidate = saved.find(entry => entry.id === request.candidateId);
+    const savedNative = savedCandidate?.workerSnapshot?.nativeFormat === "ultra26" || savedCandidate?.candidateKind === "weights" || explicitNativeLearning(savedCandidate?.continuationRequest);
+    const candidates = authority || savedNative ? saved : await this.listCandidates(request.brainId);
     const candidate = candidates.find(
       (entry) => entry.id === request.candidateId
     );
     if (!candidate) throw new Error("The evolution candidate was not found.");
     if (candidate.candidateKind !== "source") {
-      return this.approveWorker(request, candidate, authority, deferReassessment);
+      return this.approveWorker(request, candidate, authority, deferReassessment, deferInstallation);
     }
     if (!candidate.worktree) throw new Error("The evolution candidate has no isolated worktree.");
     if (!candidate.evaluatorSha256 || !candidate.proposalParentCommit) {
@@ -2036,7 +2156,8 @@ export class EvolutionController {
     request: EvolutionApprovalRequest,
     candidate: EvolutionCandidateRecord,
     authority?: HostActionOriginAuthority,
-    deferReassessment?: AuthorizedNativeCandidateOperation["deferReassessment"]
+    deferReassessment?: AuthorizedNativeCandidateOperation["deferReassessment"],
+    deferInstallation?: AuthorizedNativeCandidateOperation["deferInstallation"]
   ): Promise<EvolutionCandidateRecord> {
     if (!candidate.workerCandidateId) {
       throw new Error("The worker evolution candidate has no isolated overlay identity.");
@@ -2053,7 +2174,7 @@ export class EvolutionController {
       throw new Error(`The ${candidate.state} evolution candidate cannot be promoted.`);
     }
     await authority?.assertCurrent(); authority?.signal.throwIfAborted();
-    await this.assertWorkerPermission(request.brainId, "promote");
+    await this.assertWorkerPermission(request.brainId, "promote", candidate.candidateKind);
     const timeout =
       typeof request.timeoutMs === "number" &&
       Number.isFinite(request.timeoutMs) &&
@@ -2061,15 +2182,26 @@ export class EvolutionController {
         ? request.timeoutMs
         : 30 * 60_000;
     let evaluated: Record<string, unknown> = {};
+    const native = candidate.workerSnapshot?.nativeFormat === "ultra26";
     let evaluationError: string | undefined;
     try {
-      evaluated = await this.workerRequest(
+      if (native && candidate.workerStatus === "evaluated" && candidate.evaluations.some(value => value.passed)) {
+        const selected = await this.repository.prepareNativeEvolutionSelection(request.brainId, candidate.workerCandidateId, "promote");
+        evaluated = { ...structuredClone(nativeEvolutionSelectionCustody(selected).evaluation), status: "evaluated" };
+      } else if (native && !authority) {
+        if (!this.engine?.requestLoadedNativeCandidate) throw new Error("Native evaluation requires its actually loaded owner; explicitly Load first.");
+        evaluated = await this.engine.requestLoadedNativeCandidate("evolution.evaluate", { brainId: request.brainId,
+          storagePath: this.repository.brainDirectory(request.brainId), candidateId: candidate.workerCandidateId }, timeout,
+          new AbortController().signal, { requestId: `${candidate.runId}.evaluate`, owner: "evolution", brainId: request.brainId,
+            label: "Evaluate current native candidate", beforeDispatch: async () => { await this.assertWorkerPermission(request.brainId, "promote", candidate.candidateKind); } });
+      } else evaluated = await this.workerRequest(
         "evolution.evaluate",
         request.brainId,
-        { candidateId: candidate.workerCandidateId },
+        { candidateId: candidate.workerCandidateId, ...nativeLearningFlags(candidate.continuationRequest) },
         timeout,
         authority ? `${candidate.runId}.evaluate` : undefined,
-        authority
+        authority,
+        candidate.candidateKind
       );
     } catch (error) {
       evaluationError = errorMessage(error);
@@ -2081,7 +2213,8 @@ export class EvolutionController {
     const evaluationSha256 = outputString(evaluated, "evaluationSha256");
     const evaluatedCandidateId = outputString(evaluated, "candidateId");
     const failures = outputStringArray(evaluated, "failures");
-    const completeChecks = REQUIRED_WORKER_CHECKS.every(
+    const practice = candidate.continuationRequest?.practice === true;
+    const completeChecks = (practice ? AUTONOMOUS_PRACTICE_REQUIRED_CHECKS : REQUIRED_WORKER_CHECKS).every(
       (name) => checksByName.has(name) && checksByName.get(name) === true
     );
     const boundaryPassed =
@@ -2105,6 +2238,9 @@ export class EvolutionController {
         : undefined,
       evaluated.passed !== true ? "The neural candidate did not pass evaluation." : undefined,
       !completeChecks ? "Required neural evaluation checks were missing or failed." : undefined,
+      practice && (!isSha256(outputString(evaluated, "practiceTrainingProofSha256")) ||
+        evaluated.practiceTrainingProofSha256 !== candidate.workerSnapshot?.practiceTrainingProofSha256)
+        ? "Whole-task practice evaluation did not bind its exact completed training proof." : undefined,
       failures.length ? `Detected neural regressions: ${failures.join(", ")}.` : undefined
     ].filter((reason): reason is string => Boolean(reason));
     const evaluation: EvolutionEvaluationRecord = {
@@ -2115,7 +2251,7 @@ export class EvolutionController {
       evaluatorVersion: candidate.evaluatorVersion,
       evaluatorSha256: benchmarkSha256,
       boundaryPassed,
-      benchmarkDomains: [...WORKER_BENCHMARK_DOMAINS],
+      benchmarkDomains: [...(practice ? AUTONOMOUS_PRACTICE_BENCHMARK_DOMAINS : WORKER_BENCHMARK_DOMAINS)],
       checks,
       baselineChecks: [],
       regressions: failures,
@@ -2142,11 +2278,15 @@ export class EvolutionController {
     });
     if (!evaluation.passed) {
       try {
-        await this.assertWorkerPermission(request.brainId, "reject");
+        // The native evaluator already persisted its exact rejected receipt.
+        // Never start/load an unavailable owner merely to duplicate it.
+        if (native) throw new Error(evaluation.rejectionReason || "The protected native evaluation was rejected.");
+        await this.assertWorkerPermission(request.brainId, "reject", candidate.candidateKind);
         await this.workerRequest("evolution.reject", request.brainId, {
           candidateId: candidate.workerCandidateId,
+          ...nativeLearningFlags(candidate.continuationRequest),
           reason: evaluation.rejectionReason || "Neural evaluation failed."
-        }, 120_000, authority ? `${candidate.runId}.reject` : undefined, authority);
+        }, 120_000, authority ? `${candidate.runId}.reject` : undefined, authority, candidate.candidateKind);
       } catch (error) {
         await this.mutateArchive(request.brainId, (archive) => {
           const current = archive.candidates.find((entry) => entry.id === candidate.id);
@@ -2156,18 +2296,19 @@ export class EvolutionController {
         });
       }
       return (
-        (authority ? (await this.loadArchive(request.brainId)).candidates : await this.listCandidates(request.brainId)).find(
+        (authority || native || candidate.candidateKind === "weights" || explicitNativeLearning(candidate.continuationRequest) ? (await this.loadArchive(request.brainId)).candidates : await this.listCandidates(request.brainId)).find(
           (entry) => entry.id === candidate.id
         ) ?? candidate
       );
     }
 
+    const completePromotion = async (): Promise<EvolutionCandidateRecord> => {
     let promoted: Record<string, unknown>;
     try {
       // Only this trusted approve path constructs the promotion proof. Its
       // source permission is reread after evaluation, so a revoked grant
       // cannot be used from a stale candidate card.
-      const currentPermission = await this.assertWorkerPermission(request.brainId, "promote");
+      const currentPermission = await this.assertWorkerPermission(request.brainId, "promote", candidate.candidateKind);
       await authority?.assertCurrent(); authority?.signal.throwIfAborted();
       const architectureMutation = recordValue(candidate.workerSnapshot?.architectureMutation);
       const geometry = candidate.candidateKind === "architecture" &&
@@ -2188,14 +2329,19 @@ export class EvolutionController {
       if (geometry && !isSha256(evaluationSha256)) {
         throw new Error("The isolated geometry candidate lacks current permission or a sealed evaluation.");
       }
-      promoted = await this.workerRequest(
+      if (native) {
+        const selected = await this.repository.prepareNativeEvolutionSelection(request.brainId, candidate.workerCandidateId!, "promote");
+        promoted = await this.installNativeCandidate(request.brainId, candidate, selected, authority);
+      } else promoted = await this.workerRequest(
         "evolution.promote",
         request.brainId,
         { candidateId: candidate.workerCandidateId,
+          ...nativeLearningFlags(candidate.continuationRequest),
           ...(geometryAuthorization ? { geometryAuthorization } : {}) },
         timeout,
         authority ? `${candidate.runId}.promote` : undefined,
-        authority
+        authority,
+        candidate.candidateKind
       );
     } catch (error) {
       const message = errorMessage(error);
@@ -2203,8 +2349,12 @@ export class EvolutionController {
         const current = archive.candidates.find((entry) => entry.id === candidate.id);
         const run = archive.runs.find((entry) => entry.id === candidate.runId);
         if (!current || !run) throw new Error("The evolution archive changed unexpectedly.");
+        const committed = native && error && typeof error === "object" &&
+          (error as { nativeInstallationCommitted?: unknown }).nativeInstallationCommitted === true;
+        if (committed) current.workerSnapshot = { ...current.workerSnapshot, nativeInstallationCommitted: true };
+        if (native && !committed && ["stopping", "stopped"].includes(run.state)) return current;
         current.state = "failed";
-        current.error = message;
+        current.error = committed ? `Native replacement committed; receipt/reload recovery is required: ${message}` : message;
         current.updatedAt = new Date().toISOString();
         run.state = "failed";
         run.error = message;
@@ -2277,14 +2427,61 @@ export class EvolutionController {
       }
     }
     return (
-      (authority ? (await this.loadArchive(request.brainId)).candidates : await this.listCandidates(request.brainId)).find(
+      (authority || native || candidate.candidateKind === "weights" || explicitNativeLearning(candidate.continuationRequest) ? (await this.loadArchive(request.brainId)).candidates : await this.listCandidates(request.brainId)).find(
         (entry) => entry.id === updated.id
       ) ?? updated
     );
+    };
+    const performPromotion = (): Promise<EvolutionCandidateRecord> => {
+      if (!native) return completePromotion();
+      const key = `${request.brainId}\0${candidate.runId}`;
+      if (this.nativePromotions.has(key)) return Promise.reject(new Error("This native run already owns its replacement continuation."));
+      const pending = completePromotion(); this.nativePromotions.set(key, pending);
+      return pending.finally(() => { if (this.nativePromotions.get(key) === pending) this.nativePromotions.delete(key); });
+    };
+    if (native && deferInstallation) {
+      let claimed = false;
+      await deferInstallation(async () => {
+        if (claimed) throw new Error("The native replacement continuation was already consumed.");
+        claimed = true;
+        return performPromotion();
+      });
+      return (await this.loadArchive(request.brainId)).candidates.find(entry => entry.id === candidate.id) ?? candidate;
+    }
+    return performPromotion();
+  }
+
+  private async installNativeCandidate(brainId: string, candidate: EvolutionCandidateRecord,
+    selection: VerifiedNativeEvolutionSelection, authority?: HostActionOriginAuthority): Promise<Record<string, unknown>> {
+    if (!this.nativeEvolutionInstaller) throw new Error("The actual main-owned native installation service is unavailable.");
+    const key = `${brainId}\0${candidate.runId}`;
+    if (this.nativeInstallations.has(key)) throw new Error("This run already owns a native installation.");
+    const permissionToolId = candidate.candidateKind === "weights" ? "brain.weights" : "source.self-modify";
+    const permission = JSON.stringify((await this.repository.get(brainId)).toolPermissions?.find(value => value.toolId === permissionToolId));
+    const control = new AbortController(), signal = authority ? AbortSignal.any([control.signal, authority.signal]) : control.signal;
+    const assertCurrent = async (): Promise<void> => {
+      signal.throwIfAborted();
+      await this.assertWorkerPermission(brainId, selection.operation === "promote" ? "promote" : "rollback", candidate.candidateKind);
+      if (JSON.stringify((await this.repository.get(brainId)).toolPermissions?.find(value => value.toolId === permissionToolId)) !== permission) throw new Error("Native replacement permission revision changed.");
+      const archive = await this.loadArchive(brainId), current = archive.candidates.find(value => value.id === candidate.id),
+        run = archive.runs.find(value => value.id === candidate.runId);
+      if (!current || !run || current.workerCandidateId !== selection.candidateId || this.stoppingRuns.has(candidate.runId) ||
+          ["stopping", "stopped", "failed", "rejected", "rolled-back"].includes(run.state) ||
+          ["stopping", "stopped", "failed", "rejected", "rolled-back"].includes(current.state)) throw new Error("The exact native candidate operation was stopped or changed.");
+      signal.throwIfAborted();
+    };
+    this.nativeInstallations.set(key, control);
+    try {
+      await authority?.assertCurrent(); await assertCurrent();
+      return await this.nativeEvolutionInstaller(selection, `${candidate.runId}.native-${selection.operation}`, { signal, authority, assertCurrent });
+    } finally { if (this.nativeInstallations.get(key) === control) this.nativeInstallations.delete(key); }
   }
 
   async rollback(request: EvolutionRollbackRequest): Promise<EvolutionCandidateRecord> {
-    const candidate = (await this.listCandidates(request.brainId)).find(
+    const saved = (await this.loadArchive(request.brainId)).candidates;
+    const savedCandidate = saved.find(entry => entry.id === request.candidateId);
+    const native = savedCandidate?.workerSnapshot?.nativeFormat === "ultra26" || savedCandidate?.candidateKind === "weights" || explicitNativeLearning(savedCandidate?.continuationRequest);
+    const candidate = (native ? saved : await this.listCandidates(request.brainId)).find(
       (entry) => entry.id === request.candidateId
     );
     if (candidate && candidate.candidateKind !== "source") {
@@ -2337,11 +2534,15 @@ export class EvolutionController {
       throw new Error("The worker candidate has no neural promotion to roll back.");
     }
     if (candidate.state === "rolled-back") return candidate;
-    await this.assertWorkerPermission(request.brainId, "rollback");
-    const result = await this.workerRequest(
+    await this.assertWorkerPermission(request.brainId, "rollback", candidate.candidateKind);
+    const result = candidate.workerSnapshot?.nativeFormat === "ultra26"
+      ? await this.installNativeCandidate(request.brainId, candidate,
+        await this.repository.prepareNativeEvolutionSelection(request.brainId, candidate.workerCandidateId, "rollback"))
+      : await this.workerRequest(
       "evolution.rollback",
       request.brainId,
-      { candidateId: candidate.workerCandidateId }
+      { candidateId: candidate.workerCandidateId, ...nativeLearningFlags(candidate.continuationRequest) },
+      120_000, undefined, undefined, candidate.candidateKind
     );
     const candidateId = outputString(result, "candidateId");
     const stateBefore = outputString(result, "stateChecksumBefore");

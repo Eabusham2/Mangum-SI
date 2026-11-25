@@ -1,6 +1,7 @@
 """Versioned, auditable local curriculum metadata for ground-up builds.
 
-The current v3 contract admits only immutable, platform-neutral tool/action
+The current data revision 5 uses the unchanged v3 manifest wire contract and
+admits only immutable, platform-neutral tool/action
 records. Synthetic media and imagination-selector fixtures are explicitly
 empty: real user-selected or captured media is the first source allowed to
 train those parameter groups.
@@ -29,7 +30,18 @@ GROUND_UP_V3_CURRICULUM_SHA256 = (
 )
 GROUND_UP_V3_TRAINING_PROTOCOL_ID = "declared-tool-action-only-v2"
 
-GROUND_UP_CURRICULUM_ID = GROUND_UP_V3_CURRICULUM_ID
+GROUND_UP_V4_CURRICULUM_ID = "omni-local-capability-curriculum-4"
+GROUND_UP_V4_CURRICULUM_SHA256 = (
+    "0bca477744d4e56b93a12dcf5ccd84ec11d83004b1ecf9899e6718df4488bfda"
+)
+# Retiring navigation lessons changes data, not the training algorithm or wire
+# schemas. Historical identities below remain available for checkpoint checks.
+GROUND_UP_V4_TRAINING_PROTOCOL_ID = GROUND_UP_V3_TRAINING_PROTOCOL_ID
+GROUND_UP_V5_CURRICULUM_ID = "omni-local-capability-curriculum-5"
+GROUND_UP_V5_CURRICULUM_SHA256 = "1580d5513347e2f91ee289e0888d00513e58b19babeaa47681c5de8ea19f0b53"
+GROUND_UP_V5_TRAINING_PROTOCOL_ID = GROUND_UP_V4_TRAINING_PROTOCOL_ID
+GROUND_UP_TRAINING_PROTOCOL_ID = GROUND_UP_V5_TRAINING_PROTOCOL_ID
+GROUND_UP_CURRICULUM_ID = GROUND_UP_V5_CURRICULUM_ID
 
 
 class _ImmutableRecord(dict):
@@ -178,25 +190,27 @@ GROUND_UP_TOOL_NEGATIVE_EXAMPLES: Tuple[Mapping[str, Any], ...] = _freeze(
 )
 
 
-def _expected_action_kind(tool_id: str) -> str:
+def _expected_action_kind(tool_id: str, action: str = "") -> str:
     if tool_id == "modality.imagine":
         return "imagine"
     if tool_id == "agent.fork":
         return "agent"
     if tool_id == "source.self-modify":
         return "evolve"
+    if tool_id == "brain.weights" and action in {"propose", "assist", "unlearn"}:
+        return "evolve"
     return "tool"
 
 
 # These are derived views of already-counted source records.  They may train an
-# action head, but they do not add hidden utterances to the 68-record corpus.
+# action head, but they do not add hidden utterances to the source corpus.
 GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES: Tuple[
     Mapping[str, Any], ...
 ] = _freeze(
     [
         {
             "utterance": trajectory["utterance"],
-            "expectedKind": _expected_action_kind(str(trajectory["toolId"])),
+            "expectedKind": _expected_action_kind(str(trajectory["toolId"]), str(trajectory["action"])),
             "sourceToolId": trajectory["toolId"],
             "sourceAction": trajectory["action"],
         }
@@ -487,25 +501,25 @@ GROUND_UP_READINESS_PROBE_FIXTURES: Tuple[Mapping[str, Any], ...] = _freeze(
 # Fixed digests turn accidental edits to an existing curriculum version into an
 # import-time failure instead of silently assigning old provenance to new data.
 GROUND_UP_ACTION_EXAMPLES_SHA256 = (
-    "3fd2d943ec7d9d48cda4d2a79b9764f8aa941aadc85319ac1a4d8c244c177ec8"
+    "394d22d0ee5b8340f0a8b16a554c1871973b38a6bb346f84ebf8c45da5ddd229"
 )
 GROUND_UP_TOOL_TRAJECTORIES_SHA256 = (
-    "eb1eb1b217ea1086f4e8b0e6568518957e15ac8e2883cf2bc768d0b1ff3204c0"
+    "f94f56768683fdce5f267a24749e43a9f40733f77cda03c0718b72cb2a69b5a4"
 )
 GROUND_UP_TOOL_NEGATIVE_EXAMPLES_SHA256 = (
     "eb8ab55450b121c90c070da12a46432bdf319acc2cdf7096cb8cb2f98ba4c6d0"
 )
 GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES_SHA256 = (
-    "bed7523e4b9ff54f6a272152b6a8725a0b204f9d6a2dc0703968fea732a2c410"
+    "ba6db8151be95d4ae621a1e3d9dc0400c901f9f40d0730f235d0d5f252d29253"
 )
 GROUND_UP_ACTION_KIND_ANCHOR_VIEWS_SHA256 = (
-    "e4da8f7d50df8f2cd530fde4ac2b8d37c63aee73fe263a39cc1cd2701f5e9b9a"
+    "f92cdfe438aafbdffa5732b592005e82ed7fa6ef2908285d888e0dc0d6a6383a"
 )
 GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS_SHA256 = (
     "4ee76ce042f193f33c0830eda890961ae1d27119df7a597976cccdc0517f1252"
 )
 GROUND_UP_WHOLE_TOOL_CURRICULUM_SHA256 = (
-    "40df078138f5e328ff94361daef41aaa68938afb8ad099f6422c76d7b1c28cf0"
+    "13924d78d359dcedaf5f34661192078984d039cf3e206637d26c5c8998eda6f3"
 )
 GROUND_UP_EMPTY_FIXTURES_SHA256 = (
     "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -558,13 +572,16 @@ def _assert_frozen_record_hashes() -> None:
 _assert_frozen_record_hashes()
 
 
+# Historical v3 metadata, never optimizer inputs. Keep literal counts/digests
+# independent of today's lessons so authentic old checkpoints still validate
+# without retaining or replaying retired lesson content.
 GROUND_UP_V3_DATASET_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
     [
         {
             "id": "omni-local-action-examples-3",
             "kind": "structured-action",
-            "records": len(GROUND_UP_ACTION_EXAMPLES),
-            "sha256": GROUND_UP_ACTION_EXAMPLES_SHA256,
+            "records": 35,
+            "sha256": "3fd2d943ec7d9d48cda4d2a79b9764f8aa941aadc85319ac1a4d8c244c177ec8",
             "admitted": True,
             "license": PROJECT_DATA_LICENSE,
             "upstreamModel": None,
@@ -572,8 +589,8 @@ GROUND_UP_V3_DATASET_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
         {
             "id": "omni-local-system-tool-trajectories-3",
             "kind": "structured-tool-trajectory",
-            "records": len(GROUND_UP_TOOL_TRAJECTORIES),
-            "sha256": GROUND_UP_TOOL_TRAJECTORIES_SHA256,
+            "records": 27,
+            "sha256": "eb1eb1b217ea1086f4e8b0e6568518957e15ac8e2883cf2bc768d0b1ff3204c0",
             "admitted": True,
             "license": PROJECT_DATA_LICENSE,
             "upstreamModel": None,
@@ -581,8 +598,8 @@ GROUND_UP_V3_DATASET_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
         {
             "id": "omni-local-no-action-examples-3",
             "kind": "structured-no-action",
-            "records": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
-            "sha256": GROUND_UP_TOOL_NEGATIVE_EXAMPLES_SHA256,
+            "records": 6,
+            "sha256": "eb8ab55450b121c90c070da12a46432bdf319acc2cdf7096cb8cb2f98ba4c6d0",
             "admitted": True,
             "license": PROJECT_DATA_LICENSE,
             "upstreamModel": None,
@@ -591,7 +608,7 @@ GROUND_UP_V3_DATASET_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
             "id": "omni-local-synthetic-modality-fixtures-3",
             "kind": "synthetic-modality",
             "records": 0,
-            "sha256": GROUND_UP_MODALITY_TRAINING_FIXTURES_SHA256,
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
             "admitted": False,
             "license": PROJECT_DATA_LICENSE,
             "upstreamModel": None,
@@ -600,7 +617,7 @@ GROUND_UP_V3_DATASET_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
             "id": "omni-local-imagination-selector-fixtures-3",
             "kind": "synthetic-imagination-selector",
             "records": 0,
-            "sha256": GROUND_UP_IMAGINATION_SELECTOR_TRAINING_FIXTURES_SHA256,
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
             "admitted": False,
             "license": PROJECT_DATA_LICENSE,
             "upstreamModel": None,
@@ -613,8 +630,8 @@ GROUND_UP_V3_TRAINING_VIEW_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
         {
             "id": "omni-local-action-route-view-3",
             "kind": "derived-action-route-target",
-            "records": len(GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES),
-            "sha256": GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES_SHA256,
+            "records": 33,
+            "sha256": "bed7523e4b9ff54f6a272152b6a8725a0b204f9d6a2dc0703968fea732a2c410",
             "addsSourceRecords": False,
             "platformSpecific": False,
         },
@@ -622,15 +639,15 @@ GROUND_UP_V3_TRAINING_VIEW_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
             "id": "omni-local-whole-tool-view-3",
             "kind": "derived-whole-tool-text",
             "records": 1,
-            "sha256": GROUND_UP_WHOLE_TOOL_CURRICULUM_SHA256,
+            "sha256": "40df078138f5e328ff94361daef41aaa68938afb8ad099f6422c76d7b1c28cf0",
             "addsSourceRecords": False,
             "platformSpecific": False,
         },
         {
             "id": "omni-local-discriminative-action-anchor-view-3",
             "kind": "derived-discriminative-action-anchor",
-            "records": len(GROUND_UP_ACTION_KIND_ANCHOR_VIEWS),
-            "sha256": GROUND_UP_ACTION_KIND_ANCHOR_VIEWS_SHA256,
+            "records": 33,
+            "sha256": "e4da8f7d50df8f2cd530fde4ac2b8d37c63aee73fe263a39cc1cd2701f5e9b9a",
             "addsSourceRecords": False,
             "platformSpecific": False,
             "derivation": GROUND_UP_ACTION_KIND_ANCHOR_DERIVATION,
@@ -638,8 +655,8 @@ GROUND_UP_V3_TRAINING_VIEW_LEDGER: Tuple[Mapping[str, Any], ...] = _freeze(
         {
             "id": "omni-local-scalar-argument-anchor-view-3",
             "kind": "derived-scalar-argument-anchor",
-            "records": len(GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS),
-            "sha256": GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS_SHA256,
+            "records": 1,
+            "sha256": "4ee76ce042f193f33c0830eda890961ae1d27119df7a597976cccdc0517f1252",
             "addsSourceRecords": False,
             "platformSpecific": False,
             "derivation": GROUND_UP_ACTION_ARGUMENT_ANCHOR_DERIVATION,
@@ -672,9 +689,7 @@ for _ledger_value, _ledger_digest in (
         raise RuntimeError("a verified OmniCortex v3 ledger changed without a version bump")
 
 GROUND_UP_V3_SOURCE_RECORDS = (
-    len(GROUND_UP_ACTION_EXAMPLES)
-    + len(GROUND_UP_TOOL_TRAJECTORIES)
-    + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
+    sum(record["records"] for record in GROUND_UP_V3_DATASET_LEDGER)
 )
 
 
@@ -686,9 +701,9 @@ def _v3_receipt_contract_body() -> Dict[str, Any]:
         "trainingProtocol": GROUND_UP_V3_TRAINING_PROTOCOL_ID,
         "recordsExpected": GROUND_UP_V3_SOURCE_RECORDS,
         "recordGroupsExpected": {
-            "actionExamples": len(GROUND_UP_ACTION_EXAMPLES),
-            "toolTrajectories": len(GROUND_UP_TOOL_TRAJECTORIES),
-            "negativeToolExamples": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
+            "actionExamples": 35,
+            "toolTrajectories": 27,
+            "negativeToolExamples": 6,
             "syntheticModalityFixtures": 0,
             "imaginationSelectorFixtures": 0,
         },
@@ -696,9 +711,9 @@ def _v3_receipt_contract_body() -> Dict[str, Any]:
         "trainingViewLedgerSha256": GROUND_UP_V3_TRAINING_VIEW_LEDGER_SHA256,
         "readinessProbeSha256": GROUND_UP_READINESS_PROBE_FIXTURES_SHA256,
         "readinessExpected": {
-            "representativeProbes": len(GROUND_UP_READINESS_PROBE_FIXTURES),
-            "toolTrajectoryProbes": len(GROUND_UP_TOOL_TRAJECTORIES),
-            "negativeNoActionProbes": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
+            "representativeProbes": 8,
+            "toolTrajectoryProbes": 27,
+            "negativeNoActionProbes": 6,
             "trainingEligible": False,
         },
         "syntheticModalityTraining": False,
@@ -755,9 +770,9 @@ def _v3_manifest_body() -> Dict[str, Any]:
         "apiTeacher": False,
         "languageCorpusRecords": 0,
         "dialogueAnswerRecords": 0,
-        "actionExamples": len(GROUND_UP_ACTION_EXAMPLES),
-        "toolTrajectories": len(GROUND_UP_TOOL_TRAJECTORIES),
-        "negativeToolExamples": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
+        "actionExamples": 35,
+        "toolTrajectories": 27,
+        "negativeToolExamples": 6,
         "syntheticModalityFixtures": 0,
         "imaginationSelectorFixtures": 0,
         "sourceRecords": GROUND_UP_V3_SOURCE_RECORDS,
@@ -821,29 +836,203 @@ def _v3_manifest() -> Dict[str, Any]:
 
 
 _GROUND_UP_V3_MANIFEST = _freeze(_v3_manifest())
+
+
+def _revision_ledger(
+    historical: Tuple[Mapping[str, Any], ...],
+    values: Tuple[Tuple[int, str], ...],
+    revision: int = 4,
+) -> Tuple[Mapping[str, Any], ...]:
+    if len(historical) != len(values):
+        raise RuntimeError("a curriculum ledger revision is incomplete")
+    return _freeze([
+        {
+            **record,
+            "id": str(record["id"])[:-1] + str(revision),
+            "records": count,
+            "sha256": digest,
+        }
+        for record, (count, digest) in zip(historical, values)
+    ])
+
+
+# Exact historical v4 metadata, independent of today's optimizer records.
+GROUND_UP_V4_DATASET_LEDGER = _revision_ledger(
+    GROUND_UP_V3_DATASET_LEDGER,
+    (
+        (33, "fa11332bb9bc60e3c34559702ad872264929231b82aae93c5e6d76f34a404b55"),
+        (26, "ddd9ee8e721cee0b7d0988b4b82948408977a90db786e662fb854bda8ac02ea5"),
+        (6, "eb8ab55450b121c90c070da12a46432bdf319acc2cdf7096cb8cb2f98ba4c6d0"),
+        (0, GROUND_UP_MODALITY_TRAINING_FIXTURES_SHA256),
+        (0, GROUND_UP_IMAGINATION_SELECTOR_TRAINING_FIXTURES_SHA256),
+    ),
+)
+GROUND_UP_V4_TRAINING_VIEW_LEDGER = _revision_ledger(
+    GROUND_UP_V3_TRAINING_VIEW_LEDGER,
+    (
+        (32, "6e426a5410771c9484ae61645065e1a32f9adb87bc90a202fbab4f4b87b461b8"),
+        (1, "267983d6cbb11b348e32a315e4678aebc6fb28ab51d2346638afbdf55279eadb"),
+        (32, "bf117a77be8e84fce6af5d076adeb6a305c62ca1255d823e91caffebeeadead0"),
+        (1, "4ee76ce042f193f33c0830eda890961ae1d27119df7a597976cccdc0517f1252"),
+    ),
+)
+GROUND_UP_V4_DATASET_LEDGER_SHA256 = (
+    "23dd7e9818c22c137209fa78dd75d16407b7abf1dc8c4c182316e5d53ff831b6"
+)
+GROUND_UP_V4_TRAINING_VIEW_LEDGER_SHA256 = (
+    "5995b0516880373baf1f42666c72c08321acefe2450962e2a14dea786af42cd5"
+)
+GROUND_UP_V4_SOURCE_RECORDS = 65
+
+for _ledger_value, _ledger_digest in (
+    (GROUND_UP_V4_DATASET_LEDGER, GROUND_UP_V4_DATASET_LEDGER_SHA256),
+    (GROUND_UP_V4_TRAINING_VIEW_LEDGER, GROUND_UP_V4_TRAINING_VIEW_LEDGER_SHA256),
+):
+    if _canonical_sha256(_ledger_value) != _ledger_digest:
+        raise RuntimeError("a verified OmniCortex revision 4 ledger changed")
+
+
+def _v4_receipt_contract_body() -> Dict[str, Any]:
+    body = _v3_receipt_contract_body()
+    body.update({
+        "recordsExpected": GROUND_UP_V4_SOURCE_RECORDS,
+        "recordGroupsExpected": {
+            "actionExamples": 33,
+            "toolTrajectories": 26,
+            "negativeToolExamples": 6,
+            "syntheticModalityFixtures": 0,
+            "imaginationSelectorFixtures": 0,
+        },
+        "datasetLedgerSha256": GROUND_UP_V4_DATASET_LEDGER_SHA256,
+        "trainingViewLedgerSha256": GROUND_UP_V4_TRAINING_VIEW_LEDGER_SHA256,
+    })
+    body["readinessExpected"]["toolTrajectoryProbes"] = 26
+    return body
+
+
+GROUND_UP_V4_TRAINING_RECEIPT_CONTRACT_SHA256 = (
+    "ee29f9de10b7f6a1231d6d07b7f2a438821c50620a72974b1489221f04912104"
+)
+if _canonical_sha256(_v4_receipt_contract_body()) != GROUND_UP_V4_TRAINING_RECEIPT_CONTRACT_SHA256:
+    raise RuntimeError("the verified OmniCortex revision 4 receipt contract changed")
+
+
+def _v4_manifest_body() -> Dict[str, Any]:
+    body = _v3_manifest_body()
+    body.update({
+        "id": GROUND_UP_V4_CURRICULUM_ID,
+        "actionExamples": 33,
+        "toolTrajectories": 26,
+        "negativeToolExamples": 6,
+        "sourceRecords": GROUND_UP_V4_SOURCE_RECORDS,
+        "datasetLedgerSha256": GROUND_UP_V4_DATASET_LEDGER_SHA256,
+        "datasetLedger": GROUND_UP_V4_DATASET_LEDGER,
+        "trainingViewLedgerSha256": GROUND_UP_V4_TRAINING_VIEW_LEDGER_SHA256,
+        "trainingViewLedger": GROUND_UP_V4_TRAINING_VIEW_LEDGER,
+        "trainingReceiptContract": {
+            "format": "omni-ground-up-training-receipt",
+            "formatVersion": 2,
+            "sha256": GROUND_UP_V4_TRAINING_RECEIPT_CONTRACT_SHA256,
+        },
+    })
+    return body
+
+
+def _v4_manifest() -> Dict[str, Any]:
+    body = _v4_manifest_body()
+    identity = _canonical_sha256(body)
+    if identity != GROUND_UP_V4_CURRICULUM_SHA256:
+        raise RuntimeError("the verified OmniCortex revision 4 manifest changed")
+    return {**body, "sha256": identity}
+
+
+_GROUND_UP_V4_MANIFEST = _freeze(_v4_manifest())
+
+GROUND_UP_V5_DATASET_LEDGER = _revision_ledger(GROUND_UP_V4_DATASET_LEDGER, (
+    (len(GROUND_UP_ACTION_EXAMPLES), GROUND_UP_ACTION_EXAMPLES_SHA256),
+    (len(GROUND_UP_TOOL_TRAJECTORIES), GROUND_UP_TOOL_TRAJECTORIES_SHA256),
+    (len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES), GROUND_UP_TOOL_NEGATIVE_EXAMPLES_SHA256),
+    (0, GROUND_UP_MODALITY_TRAINING_FIXTURES_SHA256),
+    (0, GROUND_UP_IMAGINATION_SELECTOR_TRAINING_FIXTURES_SHA256),
+), revision=5)
+GROUND_UP_V5_TRAINING_VIEW_LEDGER = _revision_ledger(GROUND_UP_V4_TRAINING_VIEW_LEDGER, (
+    (len(GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES), GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES_SHA256),
+    (1, GROUND_UP_WHOLE_TOOL_CURRICULUM_SHA256),
+    (len(GROUND_UP_ACTION_KIND_ANCHOR_VIEWS), GROUND_UP_ACTION_KIND_ANCHOR_VIEWS_SHA256),
+    (len(GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS), GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS_SHA256),
+), revision=5)
+GROUND_UP_V5_DATASET_LEDGER_SHA256 = "8e60dd0f0b67e625273bcd440b365cec5d98828cf2a166b44fdf7970275ab80c"
+GROUND_UP_V5_TRAINING_VIEW_LEDGER_SHA256 = "9ec3d7c2e2929a5547768d481147427d8ef9eeb6d5d49c3165de2e83953a3df0"
+GROUND_UP_V5_TRAINING_RECEIPT_CONTRACT_SHA256 = "a34b1c39da6661ab313dbb0d3379b23ba91209f8e8cc8194ff21688698fec3a3"
+GROUND_UP_V5_SOURCE_RECORDS = len(GROUND_UP_ACTION_EXAMPLES) + len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
+GROUND_UP_SOURCE_RECORDS = GROUND_UP_V5_SOURCE_RECORDS
+for _ledger_value, _ledger_digest in (
+    (GROUND_UP_V5_DATASET_LEDGER, GROUND_UP_V5_DATASET_LEDGER_SHA256),
+    (GROUND_UP_V5_TRAINING_VIEW_LEDGER, GROUND_UP_V5_TRAINING_VIEW_LEDGER_SHA256),
+):
+    if _canonical_sha256(_ledger_value) != _ledger_digest:
+        raise RuntimeError("a verified OmniCortex revision 5 ledger changed")
+
+
+def _v5_receipt_contract_body() -> Dict[str, Any]:
+    body = _v4_receipt_contract_body()
+    body.update(recordsExpected=GROUND_UP_V5_SOURCE_RECORDS, recordGroupsExpected={
+        "actionExamples": len(GROUND_UP_ACTION_EXAMPLES), "toolTrajectories": len(GROUND_UP_TOOL_TRAJECTORIES),
+        "negativeToolExamples": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES), "syntheticModalityFixtures": 0, "imaginationSelectorFixtures": 0,
+    }, datasetLedgerSha256=GROUND_UP_V5_DATASET_LEDGER_SHA256, trainingViewLedgerSha256=GROUND_UP_V5_TRAINING_VIEW_LEDGER_SHA256)
+    body["readinessExpected"]["toolTrajectoryProbes"] = len(GROUND_UP_TOOL_TRAJECTORIES)
+    return body
+
+
+if _canonical_sha256(_v5_receipt_contract_body()) != GROUND_UP_V5_TRAINING_RECEIPT_CONTRACT_SHA256:
+    raise RuntimeError("the verified OmniCortex revision 5 receipt contract changed")
+
+
+def _v5_manifest() -> Dict[str, Any]:
+    body = _v4_manifest_body()
+    body.update(id=GROUND_UP_V5_CURRICULUM_ID, actionExamples=len(GROUND_UP_ACTION_EXAMPLES),
+        toolTrajectories=len(GROUND_UP_TOOL_TRAJECTORIES), negativeToolExamples=len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
+        sourceRecords=GROUND_UP_V5_SOURCE_RECORDS, datasetLedger=GROUND_UP_V5_DATASET_LEDGER,
+        datasetLedgerSha256=GROUND_UP_V5_DATASET_LEDGER_SHA256, trainingViewLedger=GROUND_UP_V5_TRAINING_VIEW_LEDGER,
+        trainingViewLedgerSha256=GROUND_UP_V5_TRAINING_VIEW_LEDGER_SHA256,
+        trainingReceiptContract={"format": "omni-ground-up-training-receipt", "formatVersion": 2,
+            "sha256": GROUND_UP_V5_TRAINING_RECEIPT_CONTRACT_SHA256})
+    identity = _canonical_sha256(body)
+    if identity != GROUND_UP_V5_CURRICULUM_SHA256:
+        raise RuntimeError("the verified OmniCortex revision 5 manifest changed")
+    return {**body, "sha256": identity}
+
+
+_GROUND_UP_V5_MANIFEST = _freeze(_v5_manifest())
 GROUND_UP_CURRICULUM_MANIFEST_SHA256S = frozenset(
-    {GROUND_UP_V3_CURRICULUM_SHA256}
+    {GROUND_UP_V3_CURRICULUM_SHA256, GROUND_UP_V4_CURRICULUM_SHA256, GROUND_UP_V5_CURRICULUM_SHA256}
 )
 
 
 def ground_up_curriculum_manifest() -> Dict[str, Any]:
-    """Return the current v3 manifest for every future new Build."""
+    """Return data revision 5 for every future new Build (wire schema 3)."""
 
-    return _json_clone(_GROUND_UP_V3_MANIFEST)
+    return _json_clone(_GROUND_UP_V5_MANIFEST)
 
 
 
 
 def current_ground_up_curriculum_manifest() -> Dict[str, Any]:
-    """Return the v3 contract required for every future new Build."""
+    """Return the current data contract, never a historical training payload."""
+
+    return ground_up_curriculum_manifest()
+
+
+def ground_up_v3_curriculum_manifest() -> Dict[str, Any]:
+    """Return exact historical v3 metadata without its retired lessons."""
 
     return _json_clone(_GROUND_UP_V3_MANIFEST)
 
 
-def ground_up_v3_curriculum_manifest() -> Dict[str, Any]:
-    """Explicit versioned spelling for the current v3 manifest."""
+def ground_up_v4_curriculum_manifest() -> Dict[str, Any]:
+    """Return exact historical revision 4 metadata with unchanged identity."""
 
-    return current_ground_up_curriculum_manifest()
+    return _json_clone(_GROUND_UP_V4_MANIFEST)
 
 
 def resolve_ground_up_curriculum_manifest(
@@ -852,10 +1041,10 @@ def resolve_ground_up_curriculum_manifest(
     """Resolve an exact supported static manifest from a hash or manifest.
 
     A dynamic training manifest may contain additional receipt fields. Every
-    static field of the current curriculum must still be identical.
+    static field of the selected supported curriculum must still be identical.
     """
 
-    manifests = (_GROUND_UP_V3_MANIFEST,)
+    manifests = (_GROUND_UP_V3_MANIFEST, _GROUND_UP_V4_MANIFEST, _GROUND_UP_V5_MANIFEST)
     if isinstance(value, str):
         for manifest in manifests:
             if value == manifest["sha256"]:
@@ -875,16 +1064,69 @@ def resolve_ground_up_curriculum_manifest(
     return None
 
 
-def current_ground_up_training_receipt_contract() -> Dict[str, Any]:
-    """Return the static v3 fields a runtime receipt must include verbatim."""
+def ground_up_training_receipt_contract(value: Any) -> Dict[str, Any]:
+    """Select a receipt contract by exact supported saved curriculum identity."""
 
-    curriculum = current_ground_up_curriculum_manifest()
+    curriculum = resolve_ground_up_curriculum_manifest(value)
+    if curriculum is None:
+        raise ValueError("unsupported ground-up curriculum receipt identity")
+    body = {GROUND_UP_V3_CURRICULUM_SHA256: _v3_receipt_contract_body,
+        GROUND_UP_V4_CURRICULUM_SHA256: _v4_receipt_contract_body,
+        GROUND_UP_V5_CURRICULUM_SHA256: _v5_receipt_contract_body}[curriculum["sha256"]]()
     return {
-        **_v3_receipt_contract_body(),
-        "contractSha256": GROUND_UP_V3_TRAINING_RECEIPT_CONTRACT_SHA256,
+        **body,
+        "contractSha256": curriculum["trainingReceiptContract"]["sha256"],
         "curriculumId": curriculum["id"],
         "curriculumSha256": curriculum["sha256"],
     }
+
+
+def ground_up_curriculum_revision(value: Any) -> int:
+    """Return the data revision, distinct from the manifest's wire format."""
+
+    curriculum = resolve_ground_up_curriculum_manifest(value)
+    if curriculum is None:
+        raise ValueError("unsupported ground-up curriculum revision")
+    return {GROUND_UP_V3_CURRICULUM_SHA256: 3, GROUND_UP_V4_CURRICULUM_SHA256: 4,
+        GROUND_UP_V5_CURRICULUM_SHA256: 5}[curriculum["sha256"]]
+
+
+def current_ground_up_training_receipt_contract() -> Dict[str, Any]:
+    """Return revision 5's static receipt fields for a future new Build."""
+
+    return ground_up_training_receipt_contract(GROUND_UP_V5_CURRICULUM_SHA256)
+
+
+def ground_up_rehearsal_source_metadata(origin: Any) -> Dict[str, Any]:
+    """Bind supplementary current lessons separately from an immutable origin.
+
+    Known historical brains can learn today's supported lessons without
+    claiming the retired source records were replayed or rewriting their birth
+    manifest. Unknown origins cannot acquire supported provenance this way.
+    """
+
+    historical = resolve_ground_up_curriculum_manifest(origin)
+    if historical is None:
+        raise ValueError("unsupported ground-up rehearsal origin")
+    current = current_ground_up_curriculum_manifest()
+    result = {
+        "curriculumId": current["id"],
+        "curriculumSha256": current["sha256"],
+        "trainingProtocol": GROUND_UP_TRAINING_PROTOCOL_ID,
+        "trainingDataSha256": _canonical_sha256({
+            "actions": GROUND_UP_ACTION_EXAMPLES,
+            "trajectories": GROUND_UP_TOOL_TRAJECTORIES,
+            "negatives": GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
+        }),
+        "recordsVisited": GROUND_UP_SOURCE_RECORDS,
+        "expectedRecords": GROUND_UP_SOURCE_RECORDS,
+    }
+    if historical["sha256"] != current["sha256"]:
+        result.update({
+            "originCurriculumId": historical["id"],
+            "originCurriculumSha256": historical["sha256"],
+        })
+    return result
 
 
 def seal_ground_up_v3_training_receipt(
@@ -900,7 +1142,7 @@ def seal_ground_up_v3_training_receipt(
 def validate_ground_up_v3_training_receipt(
     receipt: Any,
 ) -> Dict[str, Any]:
-    """Validate the self-contained portion of a v3 training receipt.
+    """Validate a schema-3 curriculum's receipt against its own data revision.
 
     The runtime must additionally bind the receipt's checksums and tensor names
     to the live model, origin, and packed shards.  This pure validator makes the
@@ -909,7 +1151,7 @@ def validate_ground_up_v3_training_receipt(
 
     if not isinstance(receipt, Mapping):
         raise ValueError("OmniCortex v3 training receipt must be an object")
-    expected = current_ground_up_training_receipt_contract()
+    expected = ground_up_training_receipt_contract(receipt.get("curriculumSha256"))
     if any(receipt.get(key) != value for key, value in expected.items()):
         raise ValueError("OmniCortex v3 training receipt contract does not match")
 
@@ -924,7 +1166,7 @@ def validate_ground_up_v3_training_receipt(
         return value
 
     if (
-        receipt.get("recordsVisited") != GROUND_UP_V3_SOURCE_RECORDS
+        receipt.get("recordsVisited") != expected["recordsExpected"]
         or receipt.get("completeCoverage") is not True
         or receipt.get("parametersChanged") is not True
         or receipt.get("substrateChanged") is not True
@@ -999,7 +1241,7 @@ def validate_ground_up_v3_training_receipt(
 def seal_ground_up_v3_training_manifest(
     manifest: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Seal the complete dynamic Build manifest after its receipt is final."""
+    """Seal wire schema 3 with the matching revision-specific nested receipt."""
 
     body = _json_clone(manifest)
     body.pop("contentSha256", None)
@@ -1010,7 +1252,12 @@ def seal_ground_up_v3_training_manifest(
         or not isinstance(body.get("trainingReceipt"), Mapping)
     ):
         raise ValueError("OmniCortex v3 training manifest contract does not match")
-    validate_ground_up_v3_training_receipt(body["trainingReceipt"])
+    receipt = validate_ground_up_v3_training_receipt(body["trainingReceipt"])
+    if (
+        receipt.get("curriculumId") != resolved["id"]
+        or receipt.get("curriculumSha256") != resolved["sha256"]
+    ):
+        raise ValueError("training receipt curriculum does not match its manifest")
     return {**body, "contentSha256": _canonical_sha256(body)}
 
 
@@ -1047,6 +1294,8 @@ __all__ = [
     "GROUND_UP_ACTION_ROUTE_TRAINING_FIXTURES_SHA256",
     "GROUND_UP_CURRICULUM_ID",
     "GROUND_UP_CURRICULUM_MANIFEST_SHA256S",
+    "GROUND_UP_SOURCE_RECORDS",
+    "GROUND_UP_TRAINING_PROTOCOL_ID",
     "GROUND_UP_EMPTY_FIXTURES_SHA256",
     "GROUND_UP_IMAGINATION_SELECTOR_TRAINING_FIXTURES",
     "GROUND_UP_IMAGINATION_SELECTOR_TRAINING_FIXTURES_SHA256",
@@ -1067,12 +1316,34 @@ __all__ = [
     "GROUND_UP_V3_TRAINING_RECEIPT_CONTRACT_SHA256",
     "GROUND_UP_V3_TRAINING_VIEW_LEDGER",
     "GROUND_UP_V3_TRAINING_VIEW_LEDGER_SHA256",
+    "GROUND_UP_V4_CURRICULUM_ID",
+    "GROUND_UP_V4_CURRICULUM_SHA256",
+    "GROUND_UP_V4_DATASET_LEDGER",
+    "GROUND_UP_V4_DATASET_LEDGER_SHA256",
+    "GROUND_UP_V4_SOURCE_RECORDS",
+    "GROUND_UP_V4_TRAINING_PROTOCOL_ID",
+    "GROUND_UP_V4_TRAINING_RECEIPT_CONTRACT_SHA256",
+    "GROUND_UP_V4_TRAINING_VIEW_LEDGER",
+    "GROUND_UP_V4_TRAINING_VIEW_LEDGER_SHA256",
+    "GROUND_UP_V5_CURRICULUM_ID",
+    "GROUND_UP_V5_CURRICULUM_SHA256",
+    "GROUND_UP_V5_DATASET_LEDGER",
+    "GROUND_UP_V5_DATASET_LEDGER_SHA256",
+    "GROUND_UP_V5_SOURCE_RECORDS",
+    "GROUND_UP_V5_TRAINING_PROTOCOL_ID",
+    "GROUND_UP_V5_TRAINING_RECEIPT_CONTRACT_SHA256",
+    "GROUND_UP_V5_TRAINING_VIEW_LEDGER",
+    "GROUND_UP_V5_TRAINING_VIEW_LEDGER_SHA256",
     "GROUND_UP_WHOLE_TOOL_CURRICULUM_SHA256",
     "GROUND_UP_WHOLE_TOOL_CURRICULUM_TEXT",
     "current_ground_up_curriculum_manifest",
     "current_ground_up_training_receipt_contract",
     "ground_up_curriculum_manifest",
+    "ground_up_curriculum_revision",
+    "ground_up_rehearsal_source_metadata",
+    "ground_up_training_receipt_contract",
     "ground_up_v3_curriculum_manifest",
+    "ground_up_v4_curriculum_manifest",
     "resolve_ground_up_curriculum_manifest",
     "seal_ground_up_v3_training_manifest",
     "seal_ground_up_v3_training_receipt",

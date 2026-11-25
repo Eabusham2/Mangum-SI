@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { attachmentMenuPosition } from "./attachmentMenuPosition";
 import { Icon, type IconName } from "./icons";
+import { useWorkspacePresentation } from "./WorkspaceDomScope";
 
 export type UniversalSourceSelection = "files" | "folder";
 
 /** One entry point for documents, datasets and media, with native folder selection. */
-export function UniversalSourcePicker({ label, icon = "file", disabled = false, active = true, onSelect }: {
+export function UniversalSourcePicker({ label, icon = "file", disabled = false, active: requestedActive = true, onSelect }: {
   label: string;
   icon?: IconName;
   disabled?: boolean;
   active?: boolean;
   onSelect: (selection: UniversalSourceSelection) => void;
 }) {
+  const presentation = useWorkspacePresentation();
+  const active = requestedActive && presentation.visible;
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -51,7 +54,7 @@ export function UniversalSourcePicker({ label, icon = "file", disabled = false, 
         <Icon name="file" size={16} /> Files &amp; media
       </button>
       <button type="button" onClick={() => choose("folder")} disabled={!active || disabled}>
-        <Icon name="archive" size={16} /> Folder
+        <Icon name="archive" size={16} /> Folder / Obsidian vault
       </button>
     </div>
   </div>;

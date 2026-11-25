@@ -26,6 +26,8 @@ from .packed_native_kernel import packed_forward_float
 from .router_spike_capture import retire_population_spike_capture
 from .operation_transfer_observation import observed_cpu_recurrence
 from .whole_path_scheduler import owned_memory_effect
+from .native_projection_construction import native_neural_activity
+from .native_core_paging import router_transmission_observation_enabled
 
 
 @dataclass(frozen=True)
@@ -56,11 +58,13 @@ class LIFPopulation(nn.Module):
         self.register_buffer("membrane", torch.zeros(neurons))
         self.register_buffer("spike_count", torch.zeros(neurons))
 
+    @native_neural_activity
     def reset(self) -> None:
         retire_population_spike_capture(self, "LIF-activity-reset")
         self.membrane.zero_()
         self.spike_count.zero_()
 
+    @native_neural_activity
     def step(
         self, current: torch.Tensor, threshold_offset: float = 0.0
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -82,6 +86,10 @@ class LIFPopulation(nn.Module):
         soft_spike = torch.sigmoid((current - threshold) * 8.0)
         surrogate = spikes + (soft_spike - soft_spike.detach())
         return surrogate, self.membrane.clone()
+
+    @native_neural_activity
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        return super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
 
 class STDPSynapses(nn.Module):
@@ -471,6 +479,8 @@ class STDPSynapses(nn.Module):
             vector = inputs.detach().reshape(-1).to(device="cpu").contiguous()
             output = torch.zeros(self.post_neurons, dtype=vector.dtype)
             observer = getattr(self, "_native_transmission_observer", None)
+            if observer is not None and not router_transmission_observation_enabled():
+                observer = None
             contact_observer = getattr(observer, "contact_snapshot", None)
             if contact_observer is None:
                 observer = None
@@ -498,8 +508,16 @@ class STDPSynapses(nn.Module):
                         region, signs, states = value
                     r0, r1, c0, c1 = region
                     input_slice = vector[c0:c1]
-                    contribution = packed_forward_float(input_slice.reshape(1, -1),
-                        signs, states, c1-c0, r1-r0)
+                    contribution = None
+                    routing_pager = getattr(self, "_router_state_pager", None)
+                    routing_policy = getattr(routing_pager, "resource_policy", None)
+                    if getattr(routing_policy, "_cooperative_projection_auto", False) is True:
+                        from .standard_measured_projection import maybe_standard_measured_projection
+                        contribution = maybe_standard_measured_projection(packed_forward_float,
+                            input_slice.reshape(1, -1), signs, states, c1-c0, r1-r0, self)
+                    if contribution is None:
+                        contribution = packed_forward_float(input_slice.reshape(1, -1),
+                            signs, states, c1-c0, r1-r0)
                     if observer is not None:
                         try:
                             contact_observer.record_packed_tile(
@@ -681,6 +699,11 @@ class STDPSynapses(nn.Module):
 class AssociativeSpikingRouter(nn.Module):
     """Maps idea activity through a plastic recurrent LIF population."""
 
+    def __new__(cls,*arguments,**keywords):
+        from .native_projection_construction import construct_native_router_view
+        result=construct_native_router_view(cls,arguments,keywords)
+        return super().__new__(cls)if result is NotImplemented else result
+
     def __init__(
         self,
         idea_dim: int,
@@ -702,6 +725,19 @@ class AssociativeSpikingRouter(nn.Module):
         self.input_projection = BitLinear(idea_dim, neurons, bias=True)
         self.output_projection = BitLinear(neurons, idea_dim, bias=True)
         self.population = LIFPopulation(neurons, leak=leak, threshold=threshold)
+        from .native_projection_construction import construct_native_recurrence
+        recurrence = construct_native_recurrence(STDPSynapses, (neurons, neurons), {
+            "learning_rate": learning_rate, "tau_pre": tau_pre, "tau_post": tau_post,
+            "a_plus": a_plus, "a_minus": a_minus, "metaplasticity_rate": metaplasticity_rate,
+        })
+        if recurrence is not NotImplemented:
+            self.synapses = recurrence
+            import threading
+            self.__dict__["_ultra_native_activity_lock"] = threading.RLock()
+            self.__dict__["_ultra_native_activity_key"] = recurrence.owner_id + ":router"
+            self.population.__dict__["_ultra_native_activity_lock"] = threading.RLock()
+            self.population.__dict__["_ultra_native_activity_key"] = recurrence.owner_id + ":population"
+            return
         self.synapses = STDPSynapses(
             neurons,
             neurons,
@@ -714,8 +750,11 @@ class AssociativeSpikingRouter(nn.Module):
         )
 
     @torch.no_grad()
+    @native_neural_activity
     def grow_neurons(self, add_neurons: int, *, region_sizes: Optional[Tuple[int, ...]] = None) -> int:
         """Preserve old trits/activity and add an initially dormant region."""
+        if getattr(self.synapses, "_ultra_native_recurrence", False):
+            raise RuntimeError("Ultra router growth needs its packed26 recurrence/projection resize adapter; legacy16 copying is forbidden")
         if isinstance(add_neurons, bool) or not isinstance(add_neurons, int) or add_neurons < 1:
             raise ValueError("router additions must be a positive integer")
         if not hasattr(self.synapses, "_sparse_state"):
@@ -773,7 +812,10 @@ class AssociativeSpikingRouter(nn.Module):
             old_synapses._sparse_state.release_all()
         return new_neurons
 
+    @native_neural_activity
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        if "_ultra_native_activity_lock" in self.__dict__:
+            raise RuntimeError("Ultra router restoration requires its joint projection/recurrence/activity snapshot")
         # Legacy saved routers mean every existing neuron is active. New
         # control buffers never discard or reset their old nonweight state.
         state_dict = dict(state_dict)
@@ -823,10 +865,12 @@ class AssociativeSpikingRouter(nn.Module):
     def _validate_packed(self) -> None:
         self.validate_bounded_state_load()
 
+    @native_neural_activity
     def reset_activity(self) -> None:
         self.population.reset()
         self.synapses.reset_activity()
 
+    @native_neural_activity
     @owned_memory_effect("router-LIF-STDP")
     def route(
         self,
@@ -879,6 +923,7 @@ class AssociativeSpikingRouter(nn.Module):
         return routed, metrics
 
     @torch.no_grad()
+    @native_neural_activity
     @owned_memory_effect("router-feedback-STDP")
     def apply_feedback(
         self, idea: torch.Tensor, direction: int

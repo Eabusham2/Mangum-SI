@@ -97,6 +97,10 @@ describe("plain chat action presentation", () => {
     expect(chatActionSearchActivity(action, "complete")).toBe(
       "Searched “liquid neural network stability”"
     );
+    expect(chatActionSearchActivity(action, "approval-required")).toBe(
+      "Search “liquid neural network stability”"
+    );
+    expect(chatActionSearchActivity({ ...action, toolId: "web.fetch", action: "fetch", arguments: { url: "https://example.test/" } }, "complete")).toBeNull();
   });
 
 });

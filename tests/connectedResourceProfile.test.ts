@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { connectedResourceProfile } from "../src/main/connectedResourceProfile";
+import { connectedBasicContextGeometry, connectedResourceProfile } from "../src/main/connectedResourceProfile";
+import { basicPackedOwnerPayload } from "../src/main/basicNativeArchitecture";
 import type { SavedTensorShape } from "../src/main/nativeCheckpointMemory";
 import { GIB, planWorkingMemory, ResourcePlanner } from "../src/main/resourcePlanner";
 
@@ -13,6 +14,119 @@ const canonical = (value: unknown): string => Array.isArray(value) ? `[${value.m
   : value && typeof value === "object" ? `{${Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, v]) => `${JSON.stringify(key)}:${canonical(v)}`).join(",")}}` : JSON.stringify(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const HASH = "1".repeat(64);
+
+// Deliberately incomplete geometry DATA, never a loadable brain/Source/MSS.
+// No learned payload, private RNG, birth receipt or model constructor exists.
+type BasicGeometryData = { config: Record<string, unknown>; connected_regions?: unknown; connected_layout?: unknown;
+  basicNativeDomain?: { format: string; version: number; ownerLayouts: Array<Record<string, unknown>> } };
+async function basicGeometryData(root: string, name: string,
+  children: Array<{ metadata: BasicGeometryData; layers: number }>): Promise<BasicGeometryData> {
+  const regions: Array<Record<string, unknown>> = [], rows: Array<Record<string, unknown>> = [];
+  for (const [index, child] of children.entries()) {
+    const enginePath = `merge/${name}-${index}/engine`, path = join(root, enginePath);
+    await mkdir(path, { recursive: true });
+    const text = canonical(child.metadata);
+    await writeFile(join(path, "brain.json"), text);
+    regions.push({ regionId: `region-${index}`, parentId: `parent-${index}`, enginePath, config: child.metadata.config,
+      metadataSha256: digest(text), coreSha256: HASH, plasticitySha256: HASH, generationSha256: HASH, neuralSha256: HASH });
+    rows.push({ regionId: `region-${index}`, layers: child.layers, experts: 0,
+      ...(child.metadata.connected_layout ? { nested: child.metadata.connected_layout } : {}) });
+  }
+  const body = { format: "omni-connected-native-regions", formatVersion: 1, regions,
+    parents: Array.from({ length: Math.max(2, regions.length) }, (_, index) => ({ parentId: `alias-${index}`,
+      regionId: regions[index % regions.length]!.regionId, generationSha256: HASH })) };
+  const sha256 = digest(canonical(body));
+  return { config: { d_model: children.reduce((sum, child) => sum + Number(child.metadata.config.d_model), 0),
+    native_architecture: { formatVersion: 7, architectureChoice: "basic", connectedDescriptorSha256: sha256 } },
+    connected_regions: { ...body, sha256 }, connected_layout: { format: "omni-connected-layout", formatVersion: 1, regions: rows },
+    basicNativeDomain: { format: "omni-basic-native-connected-domain-state", version: 1, ownerLayouts: [] } };
+}
+function basicGeometryHeaders(saved: BasicGeometryData,
+  leaves: Array<{ prefix: string; width: number; layers: number }>): Map<string, SavedTensorShape> {
+  const headers = new Map<string, SavedTensorShape>();
+  const add = (name: string, rows: number, columns: number): void => {
+    saved.basicNativeDomain!.ownerLayouts.push({ name, rows, columns, bias: false });
+    const layout = basicPackedOwnerPayload(rows, columns);
+    for (const [suffix, bytes] of [["_basic_codes", layout.weights.codeBytes], ["_basic_scales_le", layout.weights.scaleBytes]] as const)
+      headers.set(name + "." + suffix, { dtype: "U8", shape: [bytes], bytes });
+  };
+  for (const leaf of leaves) {
+    for (let index = 0; index < leaf.layers; index++) add(`${leaf.prefix}blocks.${index}.attention.qkv`, 3 * leaf.width, leaf.width);
+    add(`${leaf.prefix}global_workspace.latent_table.owner`, 4, leaf.width);
+  }
+  return headers;
+}
+
+it("prices NEW Basic7 nested geometry from each actual radix3 header without a fresh solo recipe", async () => {
+  const root = await fixture(), parent = join(root, "merge/top-0"); await mkdir(parent, { recursive: true });
+  const leaf = (width: number): BasicGeometryData => ({ config: { d_model: width, n_layers: 1, router_neurons: width,
+    native_architecture: { formatVersion: 6 } } });
+  const nested = await basicGeometryData(parent, "nested", [{ metadata: leaf(8), layers: 2 }, { metadata: leaf(12), layers: 1 }]);
+  nested.config.router_neurons = 20; nested.config.n_layers = 3;
+  const saved = await basicGeometryData(root, "top", [{ metadata: nested, layers: 3 }, { metadata: leaf(4), layers: 3 }]);
+  const headers = basicGeometryHeaders(saved, [
+    { prefix: "decoder.regions.0.decoder.regions.0.decoder.", width: 8, layers: 2 },
+    { prefix: "decoder.regions.0.decoder.regions.1.decoder.", width: 12, layers: 1 },
+    { prefix: "decoder.regions.1.decoder.", width: 4, layers: 3 }
+  ]);
+  let admissions = 0;
+  const geometry = await connectedBasicContextGeometry(join(root, "engine"), saved, headers,
+    { rootMetadataBytes: Buffer.from(canonical(saved)), admit: () => { admissions++; } });
+  expect(admissions).toBeGreaterThan(0);
+  expect(geometry.leaves.map(value => [value.width, value.layers])).toEqual([[8, 2], [12, 1], [4, 3]]);
+  expect(geometry.attentionLayers).toBe(6);
+  expect(geometry.kvBytesPerToken).toBe((8 * 2 + 12 + 4 * 3) * 8);
+  expect(geometry.workspaceStateBytes).toBe(4 * 4 * ((2 * 8 + 1) + (2 * 12 + 1) + (2 * 4 + 1)));
+});
+
+it("rejects NEW Basic7 geometry with stale provenance or legacy-shaped canonical headers", async () => {
+  const root = await fixture();
+  const saved = await basicGeometryData(root, "pair", [{ metadata: { config: { d_model: 8, n_layers: 1, router_neurons: 8,
+    native_architecture: { formatVersion: 6 } } }, layers: 2 }]);
+  const headers = basicGeometryHeaders(saved, [{ prefix: "decoder.regions.0.decoder.", width: 8, layers: 2 }]);
+  const options = { rootMetadataBytes: Buffer.from(canonical(saved)) };
+  const name = "decoder.regions.0.decoder.blocks.0.attention.qkv._basic_codes", original = headers.get(name)!;
+  headers.set(name, { ...original, shape: [24, 2] });
+  await expect(connectedBasicContextGeometry(join(root, "engine"), saved, headers, options)).rejects.toThrow(/radix3/);
+  headers.set(name, original);
+  await expect(connectedBasicContextGeometry(join(root, "engine"), saved, headers,
+    { rootMetadataBytes: Buffer.from('{"connected_regions":{}}') })).rejects.toThrow(/admitted metadata/);
+  await writeFile(join(root, "merge/pair-0/engine/brain.json"), '{"config":{"d_model":7}}');
+  await expect(connectedBasicContextGeometry(join(root, "engine"), saved, headers, options)).rejects.toThrow(/checksum/);
+});
+
+it("preserves NEW Basic7 Unicode code-point hash ordering and native float lexemes", async () => {
+  const pythonJson = (value: unknown): string => {
+    if (Array.isArray(value)) return "[" + value.map(pythonJson).join(",") + "]";
+    if (value && typeof value === "object") return "{" + Object.entries(value).sort(([a], [b]) => {
+      const left = Array.from(a, char => char.codePointAt(0)!), right = Array.from(b, char => char.codePointAt(0)!);
+      for (let index = 0; index < Math.min(left.length, right.length); index++) if (left[index] !== right[index]) return left[index]! - right[index]!;
+      return left.length - right.length;
+    }).map(([key, item]) => JSON.stringify(key) + ":" + (key === "probeFloat" ? "1.0" : pythonJson(item))).join(",") + "}";
+    return JSON.stringify(value);
+  };
+  const root = await fixture(), enginePath = "merge/unicode-0/engine";
+  const childConfig = { d_model: 8, n_layers: 1, router_neurons: 8, probeFloat: 1,
+    native_architecture: { formatVersion: 6, sizing: { "\u{10000}": "supplementary", "\ue000": "BMP" } } };
+  const original = pythonJson({ config: childConfig });
+  await mkdir(join(root, enginePath), { recursive: true });
+  await writeFile(join(root, enginePath, "brain.json"), original);
+  const body = { format: "omni-connected-native-regions", formatVersion: 1,
+    regions: [{ regionId: "region-0", parentId: "parent-0", enginePath, config: childConfig,
+      metadataSha256: digest(original), coreSha256: HASH, plasticitySha256: HASH, generationSha256: HASH, neuralSha256: HASH }],
+    parents: ["first", "second"].map(parentId => ({ parentId, regionId: "region-0", generationSha256: HASH })) };
+  const sha256 = digest(pythonJson(body));
+  const saved: BasicGeometryData = { config: { d_model: 8, native_architecture: { formatVersion: 7,
+    architectureChoice: "basic", connectedDescriptorSha256: sha256 } }, connected_regions: { ...body, sha256 },
+    connected_layout: { format: "omni-connected-layout", formatVersion: 1, regions: [{ regionId: "region-0", layers: 1, experts: 0 }] },
+    basicNativeDomain: { format: "omni-basic-native-connected-domain-state", version: 1, ownerLayouts: [] } };
+  const headers = basicGeometryHeaders(saved, [{ prefix: "decoder.regions.0.decoder.", width: 8, layers: 1 }]);
+  const raw = pythonJson(saved);
+  expect(raw).toContain('"probeFloat":1.0');
+  expect(raw.indexOf("\ue000")).toBeLessThan(raw.indexOf("\u{10000}"));
+  const geometry = await connectedBasicContextGeometry(join(root, "engine"), saved, headers, { rootMetadataBytes: Buffer.from(raw) });
+  expect(geometry.kvBytesPerToken).toBe(64);
+});
 const config = (width: number) => ({ d_model: width, n_layers: 1, router_neurons: width, working_memory_slots: 16, hardware_tier: "micro" });
 type Fixture = { config: ReturnType<typeof config>; connected_regions?: unknown; connected_layout?: unknown };
 async function connected(root: string, name: string, children: Array<{ metadata: Fixture; layers: number }>): Promise<Fixture> {

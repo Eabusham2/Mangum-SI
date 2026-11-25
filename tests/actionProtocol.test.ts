@@ -6,7 +6,8 @@ import {
 import {
   ChatActionController,
   confirmedArgumentTrainingFields,
-  type ActionChatService
+  type ActionChatService,
+  type ActionToolExecutor
 } from "../src/main/chatActionController";
 import type { NeuralChatStreamEvent } from "../src/main/brainService";
 import type { SteerDirectionsService } from "../src/main/steerDirections";
@@ -201,8 +202,8 @@ describe("structured chat actions", () => {
       normalizeStructuredAction(
         {
           kind: "tool",
-          toolId: "studio.ui",
-          action: "open-creativity",
+          toolId: "studio.settings",
+          action: "open-permissions",
           arguments: {}
         },
         "brain"
@@ -210,8 +211,8 @@ describe("structured chat actions", () => {
     ).toEqual({
       kind: "tool",
       source: "brain",
-      toolId: "studio.ui",
-      action: "open-creativity",
+      toolId: "studio.settings",
+      action: "open-permissions",
       arguments: {},
       confidence: undefined
     });
@@ -443,6 +444,7 @@ describe("structured chat actions", () => {
       "brain-approved-action",
       {
         eventId: pending!.id,
+        chatTurnId: expect.any(String),
         utterance: "Search for approval-bound evidence",
         toolId: "web.search",
         action: "search",
@@ -567,7 +569,7 @@ describe("structured chat actions", () => {
       expect.any(AbortSignal),
       expect.any(Function),
       expect.any(String),
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, expect.any(Function)
     );
     expect(tools.execute).toHaveBeenCalledTimes(2);
     expect(service.learnStructuredExperience).toHaveBeenCalledTimes(2);
@@ -1395,14 +1397,14 @@ describe("structured chat actions", () => {
 
     const result = await controller.idle("brain-organic", 15);
 
-    expect(service.idleCycle).toHaveBeenCalledWith("brain-organic", 15);
+    expect(service.idleCycle).toHaveBeenCalledWith("brain-organic", 15, expect.any(Function));
     expect(service.chat).not.toHaveBeenCalled();
     expect(tools.execute).toHaveBeenCalledWith({
       brainId: "brain-organic",
       toolId: "web.search",
       action: "search",
       arguments: { query: "unresolved ternary association" }
-    }, undefined, undefined, expect.any(Function));
+    }, undefined, expect.stringMatching(/^active-cycle-/), expect.any(Function));
     expect(result.actionEvents).toEqual([
       expect.objectContaining({
         state: "approval-required",
@@ -1451,6 +1453,52 @@ describe("structured chat actions", () => {
     expect(service.learnStructuredExperience).toHaveBeenCalledTimes(4);
   });
 
+  it("stops later optional choices while retaining a completed current effect exactly once", async () => {
+    const stop = new AbortController();
+    const service = { chat: vi.fn(), idleCycle: vi.fn().mockResolvedValue({ brainId: "active", ran: true,
+      actions: [1, 2].map(index => ({ kind: "tool", source: "organic", toolId: "web.search", action: "search", arguments: { query: `choice ${index}` } })) }),
+      queueCompletedActionEvidence: vi.fn().mockResolvedValue({}), learnStructuredExperience: vi.fn() };
+    const tools = { cancel: vi.fn(() => 0), execute: vi.fn<ActionToolExecutor["execute"]>(async (_invocation, _progress, _id, completed) => {
+      stop.abort();
+      const receipt: ToolExecutionResult = { id: "effect", toolId: "web.search", action: "search", state: "complete",
+        startedAt: "2026-10-22T01:00:00Z", finishedAt: "2026-10-22T01:00:01Z", output: { actual: "retained" } };
+      await completed?.(receipt);
+      return receipt;
+    }) };
+    const controller = new ChatActionController(service, tools, { start: vi.fn() });
+    const result = await controller.idle("active", 0, stop.signal);
+    expect(tools.execute).toHaveBeenCalledOnce();
+    expect(service.queueCompletedActionEvidence).toHaveBeenCalledOnce();
+    expect(service.learnStructuredExperience).not.toHaveBeenCalled();
+    expect(result.actionEvents).toHaveLength(1);
+    expect(result.actionEvents![0]).toMatchObject({ state: "complete", execution: { output: { actual: "retained" } } });
+  });
+
+  it("limits an organic Stop to its own cycle rather than a foreground request", async () => {
+    const service = { chat: vi.fn(), idleCycle: vi.fn().mockResolvedValue({ brainId: "active", ran: true,
+      actions: [{ kind: "stop", source: "organic", arguments: {} }] }) };
+    const tools = { cancel: vi.fn(() => 0), execute: vi.fn() };
+    await new ChatActionController(service, tools, { start: vi.fn() }).idle("active");
+    expect(tools.cancel).toHaveBeenCalledExactlyOnceWith("active", expect.stringMatching(/^active-cycle-/));
+    expect(tools.execute).not.toHaveBeenCalled();
+  });
+
+  it("can stop optional work waiting at an unload boundary without dispatching a tool", async () => {
+    const stop = new AbortController();
+    const service = { chat: vi.fn(), idleCycle: vi.fn().mockResolvedValue({ brainId: "active", ran: true,
+      actions: [{ kind: "tool", source: "organic", toolId: "web.search", action: "search", arguments: { query: "pending" } }] }),
+      waitUntilInstanceLoaded: vi.fn((_id: string, signal?: AbortSignal) => new Promise<void>((_resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      })) };
+    const tools = { cancel: vi.fn(() => 0), execute: vi.fn() };
+    const pending = new ChatActionController(service, tools, { start: vi.fn() }).idle("active", 0, stop.signal);
+    await vi.waitFor(() => expect(service.waitUntilInstanceLoaded).toHaveBeenCalledOnce());
+    stop.abort(new Error("optional work stopped"));
+    const result = await pending;
+    expect(tools.execute).not.toHaveBeenCalled();
+    expect(result.actionEvents![0]!.state).toBe("stopped");
+  });
+
   it("learns completed organic research evidence without turning it into a hidden prompt", async () => {
     const service = {
       chat: vi.fn(),
@@ -1494,12 +1542,12 @@ describe("structured chat actions", () => {
     );
   });
 
-  it("executes an organic creativity workspace capability as a visible action", async () => {
+  it("executes an organic permissions-view capability as a visible action", async () => {
     const organic = {
       kind: "tool" as const,
       source: "organic" as const,
-      toolId: "studio.ui",
-      action: "open-creativity",
+      toolId: "studio.settings",
+      action: "open-permissions",
       arguments: { assemblyIds: ["story-scene"], organic: true },
       confidence: 0.88
     };
@@ -1513,14 +1561,15 @@ describe("structured chat actions", () => {
     };
     const execution: ToolExecutionResult = {
       id: "organic-creativity",
-      toolId: "studio.ui",
-      action: "open-creativity",
+      toolId: "studio.settings",
+      action: "open-permissions",
       state: "complete",
       startedAt: new Date().toISOString(),
       finishedAt: new Date().toISOString(),
       output: {
-        workspace: "creativity",
-        view: "imagine",
+        workspace: "tools",
+        view: "permissions",
+        grantsChanged: false,
         local: true,
         reversible: true
       }
@@ -1540,25 +1589,25 @@ describe("structured chat actions", () => {
 
     expect(tools.execute).toHaveBeenCalledWith({
       brainId: "brain-organic-creativity",
-      toolId: "studio.ui",
-      action: "open-creativity",
+      toolId: "studio.settings",
+      action: "open-permissions",
       arguments: { assemblyIds: ["story-scene"], organic: true }
-    }, undefined, undefined, expect.any(Function));
+    }, undefined, expect.stringMatching(/^active-cycle-/), expect.any(Function));
     expect(result.actionEvents).toEqual([
       expect.objectContaining({
         state: "complete",
         action: expect.objectContaining({
           source: "organic",
-          toolId: "studio.ui",
-          action: "open-creativity"
+          toolId: "studio.settings",
+          action: "open-permissions"
         }),
         execution
       })
     ]);
     expect(events).toEqual([
-      { state: "proposed", toolId: "studio.ui" },
-      { state: "running", toolId: "studio.ui" },
-      { state: "complete", toolId: "studio.ui" }
+      { state: "proposed", toolId: "studio.settings" },
+      { state: "running", toolId: "studio.settings" },
+      { state: "complete", toolId: "studio.settings" }
     ]);
   });
 

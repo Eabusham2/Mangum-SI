@@ -109,7 +109,7 @@ verification scope.
 
 ## Focused evidence
 
-`engine/tests/test_native_representation_migration.py` covers original tensor
+`tests/engine/test_native_representation_migration.py` covers original tensor
 order across core and sparse/dense recurrence, child-owned buffers, additive
 defaults, source/live tampering, current pooled-contact reload ordering, source
 hash anchoring, cursor refusal, v2 replay/page bindings, real v3 joint rebinding,

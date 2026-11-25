@@ -25,7 +25,8 @@ from .speech_training import StreamingSpeechResampler
 IMAGE_MIMES = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 AUDIO_MIMES = {"audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/flac": "flac",
                "audio/x-flac": "flac", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp3": "mp3",
-               "audio/aac": "aac", "audio/mp4": "mov", "audio/x-m4a": "mov"}
+               "audio/aac": "aac", "audio/mp4": "mov", "audio/x-m4a": "mov", "audio/opus": "ogg",
+               "audio/webm": "matroska"}
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}\Z")
 _CHUNK = 64 * 1024  # Physical copy window, not an input-size limit.
 
@@ -191,7 +192,8 @@ def _signature(source, expected):
         expected == "flac" and header.startswith(b"fLaC") or expected == "ogg" and header.startswith(b"OggS") or
         expected == "mp3" and (header.startswith(b"ID3") or len(header) > 1 and header[0] == 255 and header[1] & 0xE0 == 0xE0 and header[1] & 6 != 0) or
         expected == "aac" and len(header) > 1 and header[0] == 255 and header[1] & 0xF6 == 0xF0 or
-        expected == "mov" and header[4:8] == b"ftyp")
+        expected == "mov" and header[4:8] == b"ftyp" or
+        expected == "matroska" and header.startswith(b"\x1aE\xdf\xa3"))
     if not image and not audio:
         raise ValueError("native MCP media MIME type does not match its container signature")
     if expected == "wav" and header[:4] == b"RIFF" and int.from_bytes(header[4:8], "little") + 8 > source.block.decoded_bytes:
@@ -332,7 +334,7 @@ def _ffmpeg_audio_windows(brain, source, receipt, cancelled, expected):
     with brain.resource_policy.reserve_ram(budget, "private MCP codec process and PCM window"), \
             brain._video_runtime_executable("decode-audio") as executable:
         arguments = [executable, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-max_alloc", str(budget),
-            "-protocol_whitelist", "file,pipe", "-format_whitelist", expected, "-f", expected]
+            "-protocol_whitelist", "file,pipe", "-format_whitelist", "matroska,webm" if expected == "matroska" else expected, "-f", expected]
         if expected == "mov":
             arguments.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
         arguments.extend(["-i", str(path), "-map", "0:a", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])

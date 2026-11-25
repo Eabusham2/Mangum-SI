@@ -19,6 +19,8 @@ import weakref
 from collections import OrderedDict
 
 from .whole_path_execution import WholePathRecorder, digest, select_whole_path_candidate
+from .native_speed_calibration import calibration_rounds, reservation_samples
+from .native_speed_profiles import prepare_speed_profile, record_speed_profile, speed_profile_selector
 from .operation_auto_registry import PERCEPTION_KINDS, CACHED_KINDS, MEDIA_KINDS, TRAINING_KINDS, PREFILL_KINDS, FORWARD_KINDS, PERCEPTION_STAGES, PRIVATE_OPERATION, coverage
 from .cached_whole_operation_auto import CachedWholeOperationPolicy
 from .media_whole_operation_auto import WholeMediaOperationPolicy
@@ -46,7 +48,19 @@ def bind_operation_auto(hub, controller): _HUBS[hub] = weakref.ref(controller)
 
 def measured_perception(method):
     @functools.wraps(method)
-    def wrapped(hub, modality, tensor):
+    def wrapped(hub, modality, tensor, *, live_sequence=False, concept=None):
+        if type(live_sequence) is not bool:
+            raise ValueError("live temporal perception selection must be an explicit boolean")
+        if concept is not None:
+            # Existing snapshot-only placement proofs did not read this
+            # retained interpretation or execute top-down spatial attention.
+            # Run the actual selected native path, not an old measured body.
+            return method(hub, modality, tensor, live_sequence=live_sequence, concept=concept)
+        if live_sequence:
+            # This executes the genuine temporal/liquid path, not the older
+            # snapshot encoder that existing Auto proofs measured. Reusing a
+            # snapshot qualification here would certify a different operation.
+            return method(hub, modality, tensor, live_sequence=True)
         reference = _HUBS.get(hub)
         controller = None if reference is None else reference()
         normal = lambda: method(hub, modality, tensor)
@@ -70,6 +84,8 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
         self._plans, self._last, self._revision = OrderedDict(), None, 0
         self._authority_revision, self._preparing = 0, None
         self._samples, self._closed, self._active, self._needs_release, self._committing = 3, False, False, False, False
+        self._cached_retirement = None
+        self._retiring_plans, self._releasing_plans = [], False
         self._supported = []
         self._cursor_secret = uuid.uuid4().bytes + uuid.uuid4().bytes
 
@@ -102,12 +118,34 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
         return self.status()
 
     def _release_all(self):
-        self.release_private_media()
         with self._lock:
-            plans = list(self._plans.values()); self._plans.clear(); self._last = None; self._revision += 1
-        for plan in plans: plan["lease"].release()
-        self.ops.retire_observations()
-        self._needs_release = False
+            if self._releasing_plans:
+                raise RuntimeError("Auto cleanup already owns the stopped serial boundary")
+            self._releasing_plans = True
+        settled = 0
+        try:
+            self._retire_cached_trials()
+            self.release_private_media()
+            with self._lock:
+                # Move the actual plans to private custody before invalidating
+                # their public authority. A failed ACK is not freed quota.
+                self._retiring_plans = [*self._retiring_plans, *self._plans.values()]
+                self._plans.clear(); self._last = None; self._revision += 1
+            for plan in self._retiring_plans:
+                plan["lease"].release()
+                settled += 1
+            self.ops.retire_observations()
+            self._needs_release = False
+        except BaseException as error:
+            self._needs_release = True
+            if self._retiring_plans:
+                try: error.retirement_owner = self
+                except BaseException: pass
+            raise
+        finally:
+            with self._lock:
+                if settled: del self._retiring_plans[:settled]
+                self._releasing_plans = False
 
     def prepare(self, *, topology=None, acknowledge_cuda=False):
         with self._lock:
@@ -190,7 +228,42 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
                 result["nextAfter"] = encoded + "." + hmac.new(self._cursor_secret, encoded.encode(), hashlib.sha256).hexdigest()
             return result
 
+    def _stage_plan_retirement(self, plan):
+        """Under the policy lock, hand off one exact lease before removing its slot."""
+        if self._releasing_plans:
+            raise RuntimeError("Auto cleanup already owns the stopped serial boundary")
+        self._retiring_plans.append(plan)
+        self._releasing_plans = True
+
+    def _release_staged_plan(self, plan):
+        # Release outside the policy lock. Stop stays flags-only, and a
+        # reentrant serial cleanup cannot consume this in-flight tail.
+        acknowledged = False
+        try:
+            plan["lease"].release()
+            acknowledged = True
+        except BaseException as error:
+            with self._lock: self._needs_release = True
+            try: error.retirement_owner = self
+            except BaseException: pass
+            raise
+        finally:
+            with self._lock:
+                if acknowledged: self._retiring_plans.pop()
+                self._releasing_plans = False
+
+    def _retire_stale_plan(self, key):
+        with self._lock:
+            removed = self._plans.get(key)
+            if removed is not None: self._stage_plan_retirement(removed)
+            self._plans.pop(key, None)
+            self._revision += 1
+        if removed is not None: self._release_staged_plan(removed)
+
     def _store_plan(self, key, operation, candidate, reference, issued, *, descriptor=None):
+        with self._lock:
+            if self._releasing_plans:
+                raise RuntimeError("Auto cleanup already owns the stopped serial boundary")
         public = {"id": digest([self.owner_session, key, issued, uuid.uuid4().hex]), "workKind": operation["identity"]["workKind"], "geometrySha256": operation["identity"]["geometrySha256"],
             "qualifiedNativeStateSha256": operation["identity"]["nativeState"]["bindingSha256"], "candidate": copy.deepcopy(candidate),
             "qualifiedSamples": self._samples, "qualificationWorkloads": 1, "numericGate": "exact-embedding-equality",
@@ -200,21 +273,40 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
         if descriptor is None: descriptor = self.ops.output_descriptor(reference)
         payload = {"public": public, "descriptor": descriptor, "nativeState": operation["identity"]["nativeState"], "issued": issued}
         size = len(json.dumps(payload, sort_keys=True, separators=(",", ":"))) * 4 + 2048
+        payload["lease"] = None  # Allocate the slot before an actual lease can be issued.
         while True:
             try: lease = self.ops.reserve_plan(size); break
+            except InterruptedError:
+                raise  # A real Stop is not cache pressure or an eviction request.
             except Exception:
                 with self._lock:
-                    removed = self._plans.popitem(last=False)[1] if self._plans else None
-                    if removed is not None: self._revision += 1
-                if removed is None: raise RuntimeError("derived Auto route metadata cannot fit the current RAM envelope")
-                removed["lease"].release()
-        try: lease.mark_allocated(size)
-        except BaseException:
-            lease.release(); raise
+                    if not self._plans: raise RuntimeError("derived Auto route metadata cannot fit the current RAM envelope")
+                    removed = next(iter(self._plans.values()))
+                    self._stage_plan_retirement(removed)
+                    self._plans.popitem(last=False); self._revision += 1
+                self._release_staged_plan(removed)
         payload["lease"] = lease
+        try: lease.mark_allocated(size)
+        except BaseException as operation_error:
+            # Actual callers hold their active serial operation during mark.
+            # Only a failed, unpublished candidate enters retirement here.
+            with self._lock: self._stage_plan_retirement(payload)
+            try: self._release_staged_plan(payload)
+            except BaseException as cleanup:
+                if isinstance(operation_error, InterruptedError) and operation_error is not cleanup:
+                    try:
+                        operation_error.cleanup_error = cleanup
+                        operation_error.retirement_owner = self
+                    except BaseException: pass
+                    raise operation_error from cleanup
+                raise
+            raise
         with self._lock:
-            old = self._plans.pop(key, None); self._plans[key] = payload; self._last = public; self._revision += 1
-        if old is not None: old["lease"].release()
+            old = self._plans.get(key)
+            if old is not None: self._stage_plan_retirement(old)
+            self._plans[key] = payload; self._plans.move_to_end(key)
+            self._last = public; self._revision += 1
+        if old is not None: self._release_staged_plan(old)
         return payload
 
     def consume(self, hub, modality, tensor, normal):
@@ -262,11 +354,12 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
                     with owned_operation_choice(self, identity, plan["public"]["candidate"]):
                         return selected.take()
             if plan is not None:
-                with self._lock: removed = self._plans.pop(key, None); self._revision += 1
-                if removed is not None: removed["lease"].release()
-            with self.ops.calibration_reservation(self._samples, len(review["candidates"])), self.ops.pure_scope(flags):
-                for sample in range(-1, self._samples):
-                    for index, candidate in enumerate(review["candidates"]):
+                self._retire_stale_plan(key)
+            profile = prepare_speed_profile(self.ops, operation, review, review["candidates"])
+            with self.ops.calibration_reservation(reservation_samples(self._samples), len(review["candidates"])), self.ops.pure_scope(flags):
+                for sample, ordered in calibration_rounds(review["candidates"], review["currentCandidate"], self._samples,
+                        preferred_plan_sha=None if profile is None else profile.preferred_plan_sha):
+                    for index, candidate, calibration in ordered:
                         current()
                         with self._lock: self._progress = {"candidate": index + 1, "candidates": len(review["candidates"]),
                             "sample": max(0, sample + 1), "samplesPerCandidate": self._samples, "stage": "warming" if sample < 0 else "measuring"}
@@ -287,6 +380,7 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
                                 status="cancelled" if failure and flags.is_set() else "failed" if failure else "completed",
                                 error=type(failure).__name__ if failure else None)
                         receipt["exactEmbeddingEquality"] = exact
+                        receipt["calibration"] = calibration
                         receipt["receiptSha256"] = digest({key: value for key, value in receipt.items() if key != "receiptSha256"})
                         self.ops.append_receipt(job, {"phase": "warmup" if sample < 0 else "measured", "operationId": self._operation, "observation": receipt})
                         if sample >= 0: issued, count = digest([issued, receipt["receiptSha256"]]), count + 1
@@ -298,10 +392,10 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
                             else: trial.close()
                         if failure is not None: raise failure
                 with self._lock: self._progress["stage"] = "selecting"
-                decision = select_complete_operation(self, self.ops.receipts(job), selector=select_whole_path_candidate, identity=identity,
+                decision = select_complete_operation(self, self.ops.receipts(job), selector=speed_profile_selector(profile, select_whole_path_candidate),
+                    issued=(issued, count), identity=identity,
                     current_candidate=self.primitive(review["currentCandidate"]), minimum_samples=self._samples,
                     verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id)
-                if self.ops.receipt_head(job) != (issued, count): raise RuntimeError("Auto qualification evidence custody differs")
                 current()
                 if decision["decision"] == "propose-at-quiescence":
                     candidate = next(value for value in review["candidates"] if value["planSha256"] == decision["proposedCandidate"]["planSha256"])
@@ -318,6 +412,10 @@ class OperationAutoPolicy(CachedWholeOperationPolicy, WholeMediaOperationPolicy,
                 # every subsequent frame of unchanged operator state/geometry.
                 self._store_plan(key, operation, review["currentCandidate"], selected, (issued, count))
                 candidate = review["currentCandidate"]
+            record_speed_profile(profile, decision, candidate)
+            # Metadata admission/release callbacks can invalidate the live
+            # source after selection. A stored hint grants no delivery right.
+            current()
             with self._lock:
                 if self._closed or self._cancel.is_set(): raise InterruptedError("perception result authority was stopped before delivery")
                 self._phase, self._reason = "active", "actual-perception-qualified-or-original-baseline-retained"

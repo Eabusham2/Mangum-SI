@@ -1,11 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { isNativeUnlearningAction, nativeUnlearningStatusLabel, type NativeUnlearningJob } from "../shared/nativeUnlearning";
+import { chatOutputCustodyFor } from "./chatOutputCustody";
+import { AgentParentOutputPending, isRetiredStoppedAgentAction, registerAgentParentActionContext } from "./agentOutputTransfer";
+import type { AgentParentOutputScope } from "./agentOutputTransfer";
+import { DesktopChatReplyCopies } from "./chatOutputDesktopSink";
 import type {
   ActionEvent,
   ApprovedChatActionRequest,
   ApprovedChatActionResult,
   ChatCancellationState,
   ChatQueueState,
+  ChatScheduledWake,
   ChatResult,
   ChatStreamEvent,
   ChatTurnMetadata,
@@ -24,14 +30,17 @@ import type {
   ConfirmedToolRouteOutcome,
   NeuralChatStreamEvent,
   StructuredNeuralExperience,
-  ToolRouteLearningResult
+  ToolRouteLearningResult,
+  ChatOutputPendingContinuation
 } from "./brainService";
 import { normalizeCompatibleArchitectureMutation } from "../shared/architectureMutation";
+import { nativeCandidateToolRequest } from "../shared/nativeCandidateTool";
 import { chatTurnKey } from "../shared/chatTurnKey";
 import { cleanGeometryHoldouts } from "./evolutionController";
 import { EngineRequestError } from "./engineSupervisor";
 import { inheritTemporarySteeringContext, type TemporarySteeringContext } from "./temporarySteeringContext";
-import type { ChatToolObservationReceipt } from "./chatToolObservation";
+import { isSelectedQueuedEvolution, liveNeuralObservationAction, type ChatToolObservationReceipt } from "./chatToolObservation";
+import { bestWorkDeferredAgentArguments, isBestWorkDeferredAgent, requireBestWorkDeferredDispatch, requireBestWorkDeferredEffect, type BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
 import { actualTerminalToolOutcome, type CompletedActionEvidenceJob } from "./completedActionEvidence";
 import { receivedChatInput } from "./chatInputReceipt";
 import type { AdmittedExperienceLearningReceipt } from "./admittedExperienceLearning";
@@ -39,6 +48,7 @@ import type { LearningTask } from "../shared/learning";
 import type { LearningExecutionContext, ToolExecutionContext } from "./learningExecutionContext";
 import type { NativeAppChatInput } from "../shared/chatInputProvenance";
 import type { NativeAudioInput } from "../shared/nativeAudioChat";
+import { VOICE_TRANSCRIPT_ACTION, VOICE_TRANSCRIPT_TOOL } from "../shared/voiceTranscript";
 import { expectedChatInputHash } from "./nativeAudioIdentity";
 import type { WarmTaskAttachmentTransfer } from "./taskContinuationScope";
 import type { SteerDirectionsService, SteerDirectionTracker } from "./steerDirections";
@@ -48,8 +58,13 @@ import type { ChatHostSuspensionReceipt } from "../shared/chatSuspension";
 import { validatePonderSelfReport, type PonderSelfReport, type PonderSelfReportDelta } from "../shared/ponderSelfReport";
 import { measuredPonderTrace, type NativePonderEpisodeFrame } from "../shared/ponderEpisode";
 import { PublicReplyAnchors } from "./publicReplyAnchors";
+import type { IdleSpeechStreamEvent } from "../shared/idleSpeechStream";
 
 export interface ActionChatService {
+  adoptAgentParentOutput?(result: ChatResult, scope: AgentParentOutputScope, event: ActionEvent): Promise<void>;
+  pendingChatOutputDisposition?(error: unknown, brainId: string, turnId: string): ChatOutputPendingContinuation | undefined;
+  holdChatOutputForPresentation?(result: ChatResult, cause: unknown): ChatOutputPendingContinuation;
+  chatOutputActionDisposition?(result: ChatResult, action: StructuredAction): Readonly<{ state: "original-live" | "review"; reason?: string }> | undefined;
   prioritizeAdmittedExperience?(brainId: string, turnId: string): Promise<AdmittedExperienceLearningReceipt>;
   onExperienceLearning?(listener: (receipt: AdmittedExperienceLearningReceipt) => void): () => void;
   requireInstanceLoaded?(brainId: string, turnId?: string): void;
@@ -69,18 +84,24 @@ export interface ActionChatService {
     resume?: import("../shared/instanceLifecycle").InstanceResumeFrontier,
     inheritedExecutionId?: string,
     appInput?: NativeAppChatInput,
-    nativeAudioInput?: NativeAudioInput
+    nativeAudioInput?: NativeAudioInput,
+    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>
   ): Promise<ChatResult>;
   instanceResumePresentation?(brainId: string): Promise<import("../shared/instanceLifecycleApi").InstanceResumeAttachment | null>;
   instanceInheritedResumePresentation?(brainId: string, executionId: string): Promise<import("../shared/instanceLifecycleApi").InstanceResumeAttachment>;
   resumeInheritedTurn?(brainId: string, executionId: string, signal?: AbortSignal,
-    onStream?: (event: NeuralChatStreamEvent) => void, toolObservationWaitMs?: number): Promise<ChatResult>;
+    onStream?: (event: NeuralChatStreamEvent) => void, toolObservationWaitMs?: number,
+    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>): Promise<ChatResult>;
   currentChatAttentionEpoch?(brainId: string): Promise<number>;
   observeChatActionResult?(brainId: string, turnId: string, event: ActionEvent,
     output: unknown): Promise<ChatToolObservationReceipt | undefined>;
+  settleChatActionWithoutResult?(brainId: string, turnId: string, actionId: string): Promise<boolean>;
+  retainBestWorkDeferredOutcome?(effect: BestWorkDeferredEffect, event: ActionEvent, output: unknown): Promise<void>;
+  recoverCompletedNativeEffect?(invocation: ToolInvocation, owner: { turnId: string; neuralActionId: string }): Promise<ToolExecutionResult | undefined>;
   queueCompletedActionEvidence?(brainId: string, event: ActionEvent, output: unknown,
     route?: CompletedActionEvidenceJob["route"], chatTurnId?: string): Promise<CompletedActionEvidenceJob>;
-  idleCycle?(brainId: string, minimumIdleSeconds?: number): Promise<IdleCycleResult>;
+  shouldLearnActionEvidence?(brainId: string, event: ActionEvent, chatTurnId?: string): Promise<boolean>;
+  idleCycle?(brainId: string, minimumIdleSeconds?: number, onIdleSpeech?: (event: IdleSpeechStreamEvent) => void): Promise<IdleCycleResult>;
   learnStructuredExperience?(
     brainId: string,
     experience: StructuredNeuralExperience,
@@ -100,9 +121,11 @@ export interface ActionChatService {
   }) => void): () => void;
   onCodecRuntimeSetup?(listener: (event: { brainId: string; turnId: string; actionId: string; message: string }) => void): () => void;
   steerChat?(brainId: string, turnId: string, successorTurnId: string): Promise<void>;
+  requestChatSelfWait?(brainId: string, turnId: string, waitId: string): Promise<{ requested: boolean; settling?: true }>;
 }
 
 export interface ActionToolExecutor {
+  agentParentOutputFor?(result: ToolExecutionResult): AgentParentOutputScope | undefined;
   invalidateApproval?(brainId: string, token: string): boolean;
   preferences?(): ToolRuntimePreferences;
   execute(
@@ -114,6 +137,7 @@ export interface ActionToolExecutor {
   ): Promise<ToolExecutionResult>;
   cancel(brainId: string, requestId?: string): number;
   hasPendingOrActive?(brainId: string): boolean;
+  waitForSettled?(brainId: string, signal: AbortSignal): Promise<void>;
 }
 
 export interface ActionEvolutionController {
@@ -314,16 +338,25 @@ interface ActiveTurn {
   resolveNeuralBoundary(): void;
   neuralCallStarted: boolean;
   neuralEnded: boolean;
+  replyCommitted?: boolean;
   outputClosed?: boolean;
+  /** Generation output closure is not permission/effect ownership closure. */
+  effectDispatchClosed: boolean;
+  selfWait?: { waitId: string; startedActionIds: ReadonlySet<string>; request?: Promise<{ requested: boolean; turnId?: string }> };
+  scheduledWake?: Readonly<ChatScheduledWake>;
+  agentOutputRetained: boolean;
   steerSuccessor?: string;
   earlySteeredYield?: boolean;
   neuralSteered?: boolean;
   input: string;
   nativeAudioInput?: NativeAudioInput;
+  voiceTranscriptEventId?: string;
   attentionEpoch?: number;
   temporarySteeringContext?: TemporarySteeringContext;
   observationOffers: Set<string>;
   approvalLearningActions: Set<string>;
+  inlineApprovalExpiries?: Set<() => void>;
+  inlineApprovalExpiriesClosed?: true;
   pendingDrain?: Promise<void>;
   inputAccepted?: import("../shared/types").ChatInputAcceptedReceipt;
 }
@@ -331,6 +364,15 @@ interface ActiveTurn {
 interface ActionOutcome {
   event: ActionEvent;
   output?: unknown;
+  awaitingApproval?: boolean;
+}
+
+interface PendingChatApproval {
+  event: ActionEvent;
+  expiresAt: number;
+  userUtterance?: string;
+  retireInlineExpiry?: () => void;
+  inlineExpirySettled?: true;
 }
 
 interface PonderReportAccumulator {
@@ -381,7 +423,58 @@ export function actionEventForTurnStream(event: ActionEvent): ActionEvent {
   };
 }
 
+// Only this invocation's newly constructed token can use the scalar path.
+// A public/direct publication or another stream event keeps its JSON copy.
+const ownedTokenEvents = new WeakSet<object>();
+const claimTokenEvent = WeakSet.prototype.delete.bind(ownedTokenEvents);
+const markTokenEvent = WeakSet.prototype.add.bind(ownedTokenEvents);
+const originalStreamGlobal = globalThis;
+const originalStreamJson = JSON;
+const originalStreamParse = JSON.parse;
+const originalStreamStringify = JSON.stringify;
+const streamOwnDescriptor = Object.getOwnPropertyDescriptor;
+const streamHasOwn = Object.hasOwn;
+const streamOwnKeys = Reflect.ownKeys;
+
+function markOwnedTokenEvent<T extends object>(value: T): T {
+  markTokenEvent(value);
+  return value;
+}
+
+function streamHasOwnValue(owner: object, key: string, expected: unknown): boolean {
+  const descriptor = streamOwnDescriptor(owner, key);
+  return descriptor !== undefined && streamHasOwn(descriptor, "value") && descriptor.value === expected;
+}
+
+function hasExactScalarWireValue(value: ChatStreamEvent): boolean {
+  if (!streamHasOwn(value, "type") || value.type !== "chat-token" || "toJSON" in value ||
+      !streamHasOwnValue(originalStreamGlobal, "JSON", originalStreamJson) ||
+      !streamHasOwnValue(originalStreamJson, "parse", originalStreamParse) ||
+      !streamHasOwnValue(originalStreamJson, "stringify", originalStreamStringify)) return false;
+  const keys = streamOwnKeys(value);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index];
+    if (typeof key !== "string") return false;
+    const field = (value as unknown as Record<string, unknown>)[key];
+    if (typeof field === "string" || typeof field === "boolean" || field === null) continue;
+    // Non-finite numbers and -0 change in JSON; undefined, symbols and
+    // object-valued fields also require the literal serialization.
+    if (typeof field !== "number" || field - field !== 0 || (field === 0 && 1 / field === -Infinity)) return false;
+  }
+  return true;
+}
+
+interface SelectedBestWorkHandoff {
+  permit: BestWorkDeferredEffect;
+  finish(): void;
+  approvedAttemptSettled?: Promise<void>;
+  admittedExecutionId?: string;
+  outputPending?: AgentParentOutputPending;
+}
+
 export class ChatActionController extends EventEmitter {
+  private readonly agentParentResults = new WeakMap<ActiveTurn, { result: ChatResult; core: NonNullable<ReturnType<typeof chatOutputCustodyFor>> }>();
+  private readonly bestWorkDeferredEffects = new WeakMap<ActionEvent, SelectedBestWorkHandoff>();
   private warmTaskAttachmentTransfer?: (request: WarmTaskAttachmentTransfer, signal: AbortSignal) => Promise<void>;
   /** Trusted composition only. Renderer metadata cannot create a file scope. */
   setWarmTaskAttachmentTransfer(transfer: NonNullable<ChatActionController["warmTaskAttachmentTransfer"]>): void {
@@ -413,10 +506,29 @@ export class ChatActionController extends EventEmitter {
     if (["complete", "failed", "stopped"].includes(task.state)) this.sourceLearningActions.delete(key);
   }
   private readonly activeTurns = new Map<string, ActiveTurn>();
-  private readonly pendingApprovedActions = new Map<
-    string,
-    { event: ActionEvent; expiresAt: number; userUtterance?: string }
-  >();
+  private nativeUnlearningActions?: Map<string, ActionEvent>;
+
+  /** Safe background progress only: never replace the original effect receipt
+   * or send the target/check outcome back through neural observation learning. */
+  observeNativeUnlearning(job: NativeUnlearningJob): void {
+    if (job.format !== "omni-native-unlearning-job" || job.version !== 1 || job.erasureProven !== false ||
+        job.persistentCopiesDeleted !== false || !Number.isSafeInteger(job.revision) || job.revision < 1) return;
+    const key = `${job.brainId}:${job.requestId}`, event = this.nativeUnlearningActions?.get(key);
+    if (!event || event.brainId !== job.brainId || event.action.toolId !== "brain.weights" || event.action.action !== "unlearn" ||
+        event.unlearningJob && event.unlearningJob.revision > job.revision) return;
+    event.unlearningJob = structuredClone(job);
+    event.statusLabel = nativeUnlearningStatusLabel(job);
+    event.updatedAt = job.updatedAt;
+    if (event.execution?.state === "complete") {
+      event.state = job.state === "complete" ? "complete" : job.state === "cancelled" ? "stopped"
+        : ["failed", "uncertain"].includes(job.state) ? "failed" : "running";
+    }
+    const turn = [...this.activeTurns.values()].find(value => value.brainId === event.brainId && value.actions.has(event.id));
+    this.publishAction(turn, event);
+    void this.service.recordConversationActions?.(event.brainId, [event]).catch(() => undefined);
+    if (event.execution && ["complete", "failed", "cancelled", "uncertain"].includes(job.state)) this.nativeUnlearningActions?.delete(key);
+  }
+  private readonly pendingApprovedActions = new Map<string, PendingChatApproval>();
   private readonly preCancelledTurns = new Map<
     string,
     { brainId: string; expiresAt: number }
@@ -444,7 +556,8 @@ export class ChatActionController extends EventEmitter {
     });
     service.addInstanceSuspendBoundary?.(async (brainId, report) => {
       while (this.tools.hasPendingOrActive?.(brainId) || [...this.activeTurns.values()].some((turn) => turn.brainId === brainId &&
-          [...turn.actions.values()].some((action) => action.state === "running" && !action.inlineGenerationOwned && action.action.kind !== "learn"))) {
+          [...turn.actions.values()].some((action) => action.state === "running" && !action.inlineGenerationOwned && action.action.kind !== "learn" &&
+            !(isNativeUnlearningAction(action.action) && action.execution?.state === "complete")))) {
         report({ kind: "external-effect", label: "Waiting for the current external action or approval to settle; it will not be replayed" });
         await new Promise<void>((resolve) => setTimeout(resolve, 100));
       }
@@ -471,6 +584,46 @@ export class ChatActionController extends EventEmitter {
   }
 
   /** Runs before service.chat takes the neural writer, for desktop, mobile and child agents. */
+  requireAgentParentActionContext(event: ActionEvent, context: import("./learningExecutionContext").ToolExecutionContext): void {
+    const turn = context.chatTurnId && this.activeTurns.get(chatTurnKey(event.brainId, context.chatTurnId));
+    if (!turn || turn.actions.get(event.id) !== event || context.actionEventId !== event.id || turn.controller.signal.aborted ||
+        (turn.effectDispatchClosed && !turn.selfWait?.startedActionIds.has(event.id)) ||
+        turn.steerSuccessor || turn.earlySteeredYield || event.cancellationRequested ||
+        event.action.toolId !== "agent.fork" || event.action.action !== "start")
+      throw new Error("Agent output is not the actual current Controller action/turn.");
+  }
+  agentParentResultForAction(event: ActionEvent, context: ToolExecutionContext): Readonly<{ result: ChatResult;
+    core: NonNullable<ReturnType<typeof chatOutputCustodyFor>> }> {
+    this.requireAgentParentActionContext(event, context);
+    const turn = this.activeTurns.get(chatTurnKey(event.brainId, context.chatTurnId!))!, held = this.agentParentResults.get(turn);
+    if (!held || chatOutputCustodyFor(held.result) !== held.core || held.core.delivery().brainId !== event.brainId ||
+        held.core.delivery().turnId !== turn.turnId) throw new Error("Deferred agent requires this turn's actual acknowledged parent result/Core.");
+    held.core.requireResult(held.result); return held;
+  }
+  publishAgentParentRecovery(event: ActionEvent, context: ToolExecutionContext, state: "held" | "resuming",
+    recoveryKind?: "best-work-agent-ram"): void {
+    const turn = context.chatTurnId && this.activeTurns.get(chatTurnKey(event.brainId, context.chatTurnId));
+    const permit = context.bestWorkDeferredEffect;
+    const checkpoint = permit && this.bestWorkDeferredEffects.get(event)?.permit === permit &&
+      permit.actionId === event.neuralActionId && permit.turnId === context.chatTurnId && permit.brainId === event.brainId;
+    if (!turn || turn.actions.get(event.id) !== event || context.actionEventId !== event.id ||
+        (!this.agentParentResults.has(turn) && !checkpoint) || recoveryKind && !checkpoint)
+      throw new Error("Agent recovery has another actual retained Controller action/turn.");
+    if (checkpoint) requireBestWorkDeferredDispatch(permit);
+    event.statusLabel = checkpoint ? (state === "held" ? "Agent work retained · waiting for available RAM" : "Retrying the same agent result transfer") :
+      state === "held" ? "Completed child outcome retained · awaiting resource recovery" : "Copying the same retained child outcome";
+    if (state === "held") turn.agentOutputRetained = true;
+    this.publishAction(turn, event);
+    this.publishStream(turn, { type: "chat-output-recovery", state, ...(recoveryKind ? { recoveryKind } : {}), notice: recoveryKind && state === "held"
+      ? "Review a higher RAM allocation for this turn. The original agent work is held and won’t be repeated."
+      : checkpoint
+      ? state === "held" ? "The original agent work is held until RAM is available. No child work will be repeated."
+        : "Retrying the original agent result transfer · no new generation."
+      : state === "held"
+      ? "Child outcome retained · review allocated RAM or retry after resources recover. No child work will be repeated."
+      : "Finishing the same retained child outcome · no new generation." });
+  }
+
   setCapabilityPreparation(prepare: (brainId: string, signal: AbortSignal) => Promise<readonly string[]>): void {
     this.prepareCapabilities = prepare;
   }
@@ -541,6 +694,58 @@ export class ChatActionController extends EventEmitter {
     );
   }
 
+  /** Wait for the actual controller/tool drain without polling or stopping a reply. */
+  async waitForQuiescent(brainId: string, signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted();
+      const turns = [...this.activeTurns.values()].filter(turn => turn.brainId === brainId);
+      if (!turns.length) {
+        if (this.tools.waitForSettled) await this.tools.waitForSettled(brainId, signal);
+        else if (this.tools.hasPendingOrActive?.(brainId)) throw new Error("The current tool owner cannot safely wait for its effects.");
+        if (![...this.activeTurns.values()].some(turn => turn.brainId === brainId)) break;
+        continue;
+      }
+      let abort!: () => void;
+      const stopped = new Promise<never>((_resolve, reject) => {
+        abort = () => reject(signal.reason ?? new DOMException("Settings wait stopped.", "AbortError"));
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      try { signal.throwIfAborted(); await Promise.race([Promise.all(turns.map(turn => turn.settled)), stopped]); }
+      finally { signal.removeEventListener("abort", abort); }
+    }
+    signal.throwIfAborted();
+    if (this.tools.hasPendingOrActive?.(brainId)) throw new Error("Resolve this brain's pending approvals before applying deferred app settings.");
+  }
+
+  /** Bind an already-saved wait to its actual originating turn, without Stop/Unload. */
+  async requestSelfWait(brainId: string, waitId: string, originTurnId?: string): Promise<{ requested: boolean; turnId?: string }> {
+    if (!waitId || waitId.trim() !== waitId || /[\0\r\n]/.test(waitId)) throw new Error("A quiet wait needs its saved identity.");
+    const candidates = [...this.activeTurns.values()].filter(turn => turn.brainId === brainId &&
+      (originTurnId === undefined ? !turn.neuralEnded && !turn.outputClosed : turn.turnId === originTurnId) &&
+      !turn.controller.signal.aborted && !turn.steerSuccessor && !turn.earlySteeredYield);
+    // Never associate an old tool result with a newer/queued conversation turn.
+    if (candidates.length !== 1 || !candidates[0]!.neuralCallStarted) return { requested: false };
+    const turn = candidates[0]!;
+    if (turn.selfWait) return turn.selfWait.waitId === waitId
+      ? turn.selfWait.request ?? { requested: true, turnId: turn.turnId } : { requested: false, turnId: turn.turnId };
+    if (!turn.neuralEnded && !turn.outputClosed && !this.service.requestChatSelfWait)
+      throw new Error("The current native turn cannot quietly yield in this runtime.");
+    const wait: NonNullable<ActiveTurn["selfWait"]> = { waitId,
+      startedActionIds: new Set([...turn.actions.values()].filter(event => event.state === "running").map(event => event.id)) };
+    turn.selfWait = wait;
+    turn.effectDispatchClosed = true;
+    this.closeInlineApprovalExpiries(turn);
+    wait.request = (async () => {
+      if (!turn.neuralEnded && !turn.outputClosed) {
+        const receipt = await this.service.requestChatSelfWait!(brainId, turn.turnId, waitId);
+        if (!receipt.requested && receipt.settling !== true && !turn.neuralEnded && !turn.outputClosed)
+          throw new Error("The active native turn did not acknowledge its saved quiet wait.");
+      }
+      return { requested: true, turnId: turn.turnId };
+    })();
+    return wait.request;
+  }
+
   private publish(event: ActionEvent): void {
     this.emit("event", JSON.parse(JSON.stringify(event)) as ActionEvent);
   }
@@ -550,13 +755,16 @@ export class ChatActionController extends EventEmitter {
     event:
       | Omit<Extract<ChatStreamEvent, { type: "chat-token" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-cognition" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
+      | Omit<Extract<ChatStreamEvent, { type: "chat-context" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-ponder-self-report" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-action" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "modality-preview" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-phase" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-reply-committed" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
+      | Omit<Extract<ChatStreamEvent, { type: "chat-output-recovery" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
       | Omit<Extract<ChatStreamEvent, { type: "chat-input-accepted" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
-      | Omit<Extract<ChatStreamEvent, { type: "chat-state" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">
+      | Omit<Extract<ChatStreamEvent, { type: "chat-state" }>, "id" | "brainId" | "turnId" | "sequence" | "createdAt">,
+    desktopCopies?: DesktopChatReplyCopies
   ): void {
     const value = {
       ...event,
@@ -566,7 +774,12 @@ export class ChatActionController extends EventEmitter {
       sequence: turn.nextSequence++,
       createdAt: new Date().toISOString()
     } as ChatStreamEvent;
-    this.emit("stream", JSON.parse(JSON.stringify(value)) as ChatStreamEvent);
+    if (desktopCopies) {
+      desktopCopies.bind(value);
+      this.emit("stream", value);
+    } else if (claimTokenEvent(event)) {
+      this.emit("stream", hasExactScalarWireValue(value) ? value : JSON.parse(JSON.stringify(value)) as ChatStreamEvent);
+    } else this.emit("stream", JSON.parse(JSON.stringify(value)) as ChatStreamEvent);
   }
 
   private publishAction(turn: ActiveTurn | undefined, event: ActionEvent): void {
@@ -581,32 +794,61 @@ export class ChatActionController extends EventEmitter {
   }
 
   private async offerLiveToolObservation(turn: ActiveTurn | undefined, event: ActionEvent, output: unknown): Promise<void> {
+    if (isNativeUnlearningAction(event.action)) return;
+    if (this.service.shouldLearnActionEvidence && !await this.service.shouldLearnActionEvidence(event.brainId, event,
+      event.chatTurnId ?? this.actionChatTurns?.get(event))) return;
     if (!turn || turn.neuralEnded || turn.outputClosed || turn.steerSuccessor || turn.controller.signal.aborted ||
-        event.action.kind !== "tool" || !actualTerminalToolOutcome(event.execution) || event.cancellationRequested || !event.neuralActionId) return;
+        !liveNeuralObservationAction(event.action) || !actualTerminalToolOutcome(event.execution) || event.cancellationRequested || !event.neuralActionId) return;
     const key = `${event.id}:${event.execution?.id ?? ""}`;
     if (turn.observationOffers.has(key)) return;
     turn.observationOffers.add(key);
+    const selected = this.bestWorkDeferredEffects.get(event), execution = event.execution;
     try {
       // Reader admission is not consumption. Neither it nor a late rejection
       // changes text, creates another conversation row, or executes a tool.
-      await this.service.observeChatActionResult?.(turn.brainId, turn.turnId, event, output);
+      const receipt = await this.service.observeChatActionResult?.(turn.brainId, turn.turnId, event, output);
+      if (selected && event.execution === execution && receipt?.brainId === turn.brainId && receipt.turnId === turn.turnId &&
+          (receipt.accepted || receipt.reason === "supported-turn-suspended" || receipt.reason === "supported-turn-suspending")) {
+        selected.admittedExecutionId = execution.id;
+      }
     } catch (error) {
       if (!actualTerminalToolOutcome(event.execution) || event.cancellationRequested) return;
       event.statusLabel = `${event.execution.state === "complete" ? "Action complete" : "Attempt failed"} · live observation not admitted; result retained for learning`;
       event.error = `Live result observation: ${error instanceof Error ? error.message : String(error)}`;
       event.updatedAt = new Date().toISOString();
       this.publishAction(turn, event);
+    } finally {
+      // A failed delivery may be retried by the same action's normal result
+      // drain. This does not grant permission to repeat the underlying tool.
+      if (selected && selected.admittedExecutionId !== execution.id) turn.observationOffers.delete(key);
     }
+  }
+
+  private async settleLiveActionWithoutResult(turn: ActiveTurn | undefined, event: ActionEvent): Promise<void> {
+    if (!turn || turn.brainId !== event.brainId || turn.actions.get(event.id) !== event || turn.neuralEnded ||
+        turn.outputClosed || turn.steerSuccessor || turn.controller.signal.aborted ||
+        !["failed", "stopped"].includes(event.state) || actualTerminalToolOutcome(event.execution) ||
+        !event.neuralActionId || !liveNeuralObservationAction(event.action)) return;
+    // A decline/undispatched failure is not a tool observation or learning
+    // receipt. It can only release the native wait for the existing action.
+    try { await this.service.settleChatActionWithoutResult?.(turn.brainId, turn.turnId, event.neuralActionId); }
+    catch { /* The exact reply can have finished or frozen while the action settled. */ }
   }
 
   private async retainCompletedEvidence(event: ActionEvent, output: unknown, utterance?: string,
     chatTurnId?: string): Promise<boolean> {
+    // Handled without neural ingestion: a forget request/verdict must not teach
+    // the just-forgotten target back through ordinary tool-result learning.
+    if (isNativeUnlearningAction(event.action) || event.action.toolId === VOICE_TRANSCRIPT_TOOL) return true;
+    if (this.service.shouldLearnActionEvidence && !await this.service.shouldLearnActionEvidence(event.brainId, event,
+      chatTurnId ?? event.chatTurnId ?? this.actionChatTurns?.get(event))) return true;
     if (!this.service.queueCompletedActionEvidence || !actualTerminalToolOutcome(event.execution)) return false;
     let pending = this.durableEvidence.get(event);
     if (!pending) {
       const route = event.execution.state === "complete" && utterance?.trim() && ["tool", "agent", "evolve"].includes(event.action.kind) && event.action.toolId && event.action.action
         ? { eventId: event.id, utterance, toolId: canonicalSystemToolId(event.action.toolId) ?? event.action.toolId,
-            action: event.action.action, arguments: confirmedArgumentTrainingFields(event.action) } : undefined;
+            action: event.action.action, arguments: confirmedArgumentTrainingFields(event.action),
+            ...((event.chatTurnId ?? this.actionChatTurns?.get(event)) ? { chatTurnId: event.chatTurnId ?? this.actionChatTurns?.get(event) } : {}) } : undefined;
       pending = this.service.queueCompletedActionEvidence(event.brainId, event, output, route, chatTurnId);
       this.durableEvidence.set(event, pending);
     }
@@ -625,31 +867,95 @@ export class ChatActionController extends EventEmitter {
   private prunePendingApprovedActions(): void {
     const now = Date.now();
     for (const [eventId, pending] of this.pendingApprovedActions) {
-      if (pending.expiresAt < now) this.pendingApprovedActions.delete(eventId);
+      // A timer owns the marked live wait's terminal disposition. Ordinary
+      // approval pruning must not silently delete its exact pending claim.
+      if (!pending.retireInlineExpiry && pending.expiresAt < now) this.pendingApprovedActions.delete(eventId);
     }
+  }
+
+  private forgetPendingApprovedAction(eventId: string): void {
+    this.pendingApprovedActions.get(eventId)?.retireInlineExpiry?.();
+    this.pendingApprovedActions.delete(eventId);
+  }
+
+  private closeInlineApprovalExpiries(turn: ActiveTurn): void {
+    turn.inlineApprovalExpiriesClosed = true;
+    for (const retire of turn.inlineApprovalExpiries ?? []) retire();
+  }
+
+  private armInlineApprovalExpiry(pending: PendingChatApproval): void {
+    const { event, expiresAt } = pending;
+    const { action, execution, brainId, id: eventId, chatTurnId, neuralActionId } = event;
+    if (action.source !== "brain" || action.bestWorkInlineResult !== true || action.bestWorkDeferredResult === true ||
+        !liveNeuralObservationAction(action) || !chatTurnId || !neuralActionId || action.actionId !== neuralActionId ||
+        execution?.state !== "approval-required" || !execution.approvalToken) return;
+    const token = execution.approvalToken, expiry = execution.approvalExpiresAt;
+    const key = chatTurnKey(brainId, chatTurnId);
+    const turn = this.activeTurns.get(key);
+    if (!turn) return;
+    const signal = turn.controller.signal;
+    const stillOwnsWait = (): boolean => this.activeTurns.get(key) === turn && turn.actions.get(eventId) === event &&
+      turn.neuralCallStarted && !turn.neuralEnded && !turn.outputClosed && !turn.effectDispatchClosed && !turn.steerSuccessor &&
+      !turn.inlineApprovalExpiriesClosed && !signal.aborted && !event.cancellationRequested &&
+      event.id === eventId && event.brainId === brainId && event.action === action && action.actionId === neuralActionId &&
+      event.neuralActionId === neuralActionId && event.chatTurnId === chatTurnId;
+    if (!stillOwnsWait()) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const retire = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", retire);
+      turn.inlineApprovalExpiries?.delete(retire);
+      delete pending.retireInlineExpiry;
+    };
+    const expire = (): void => {
+      if (!stillOwnsWait() || this.pendingApprovedActions.get(eventId) !== pending ||
+          event.state !== "approval-required" || event.execution !== execution ||
+          execution.state !== "approval-required" || execution.approvalToken !== token || execution.approvalExpiresAt !== expiry) {
+        retire();
+        return;
+      }
+      if (Date.now() < expiresAt) { schedule(); return; }
+      // Claim expiry synchronously, just like Approve/Decline claim the row.
+      // A consumed/replaced receipt is never authority to wake the decoder.
+      this.forgetPendingApprovedAction(eventId);
+      this.tools.invalidateApproval?.(brainId, token);
+      pending.inlineExpirySettled = true;
+      event.state = "stopped";
+      event.statusLabel = "Approval expired · no new action dispatched";
+      event.updatedAt = new Date().toISOString();
+      void this.settleLiveActionWithoutResult(turn, event);
+      this.publishAction(turn, event);
+    };
+    const schedule = (): void => {
+      timer = setTimeout(expire, Math.min(2_147_483_647, Math.max(0, expiresAt - Date.now())));
+    };
+    pending.retireInlineExpiry = retire;
+    (turn.inlineApprovalExpiries ??= new Set()).add(retire);
+    signal.addEventListener("abort", retire, { once: true });
+    schedule();
   }
 
   private rememberPendingApprovedAction(event: ActionEvent, userUtterance?: string): void {
     const execution = event.execution;
+    this.forgetPendingApprovedAction(event.id);
     if (
       event.state !== "approval-required" ||
       !execution?.approvalToken ||
       !execution.approvalExpiresAt
     ) {
-      this.pendingApprovedActions.delete(event.id);
       return;
     }
     const expiresAt = Date.parse(execution.approvalExpiresAt);
     if (!Number.isFinite(expiresAt)) {
-      this.pendingApprovedActions.delete(event.id);
       return;
     }
     this.prunePendingApprovedActions();
-    this.pendingApprovedActions.set(event.id, { event, expiresAt, userUtterance });
-    while (this.pendingApprovedActions.size > 256) {
-      const oldest = this.pendingApprovedActions.keys().next().value;
-      if (oldest === undefined) break;
-      this.pendingApprovedActions.delete(oldest);
+    const pending = { event, expiresAt, userUtterance };
+    this.pendingApprovedActions.set(event.id, pending);
+    this.armInlineApprovalExpiry(pending);
+    for (const [oldest, approval] of this.pendingApprovedActions) {
+      if (this.pendingApprovedActions.size <= 256) break;
+      if (!approval.retireInlineExpiry) this.pendingApprovedActions.delete(oldest);
     }
   }
 
@@ -659,6 +965,9 @@ export class ChatActionController extends EventEmitter {
     signal?: AbortSignal
   ): Promise<ToolRouteLearningResult | undefined> {
     const action = event.action;
+    if (isNativeUnlearningAction(action)) return undefined;
+    if (this.service.shouldLearnActionEvidence && !await this.service.shouldLearnActionEvidence(event.brainId, event,
+      event.chatTurnId ?? this.actionChatTurns?.get(event))) return undefined;
     if (
       event.state !== "complete" ||
       !["tool", "agent", "evolve"].includes(action.kind) ||
@@ -678,6 +987,7 @@ export class ChatActionController extends EventEmitter {
       event.brainId,
       {
         eventId: event.id,
+        ...((event.chatTurnId ?? this.actionChatTurns?.get(event)) ? { chatTurnId: event.chatTurnId ?? this.actionChatTurns?.get(event) } : {}),
         utterance: userUtterance,
         toolId,
         action: action.action,
@@ -692,14 +1002,21 @@ export class ChatActionController extends EventEmitter {
     onUpdate: (event: ActionEvent) => void = (value) => this.publish(value),
     requestId?: string,
     approvalToken?: string,
-    userUtterance?: string
+    userUtterance?: string,
+    optionalCycleSignal?: AbortSignal
   ): Promise<unknown> {
-    if (this.service.waitUntilInstanceLoaded) await this.service.waitUntilInstanceLoaded(event.brainId, requestId ? this.activeTurns.get(chatTurnKey(event.brainId, requestId))?.controller.signal : undefined, requestId);
+    optionalCycleSignal?.throwIfAborted();
+    if (this.service.waitUntilInstanceLoaded) await this.service.waitUntilInstanceLoaded(event.brainId,
+      optionalCycleSignal ?? (requestId ? this.activeTurns.get(chatTurnKey(event.brainId, requestId))?.controller.signal : undefined), requestId);
+    optionalCycleSignal?.throwIfAborted();
     event.state = "running";
     event.error = undefined;
     event.updatedAt = new Date().toISOString();
     onUpdate(event);
     const { action } = event;
+    if (action.toolId === "brain.weights" && action.action === "unlearn" &&
+        (!userUtterance?.trim() || action.source === "organic"))
+      throw new Error("Unlearning requires a current explicit user request; autonomous cycles cannot start it.");
     if (action.kind === "stop") {
       this.tools.cancel(event.brainId, requestId);
       event.state = "stopped";
@@ -775,7 +1092,28 @@ export class ChatActionController extends EventEmitter {
       event.updatedAt = new Date().toISOString();
       return { internal: true, kind: action.kind };
     }
-    if (action.kind === "evolve") {
+    let practiceArguments: Record<string, unknown> | undefined;
+    if (action.kind === "evolve" && action.arguments.practice !== undefined) {
+      if (typeof action.arguments.practice !== "boolean") throw new Error("practice must be boolean.");
+      if (action.arguments.practice) {
+        practiceArguments = { ...action.arguments };
+        for (const key of ["assemblyIds", "assemblyIdPage", "assemblyIdView", "conceptIds", "conceptIdView", "sourceTurnId", "organic",
+          "localPackEnabled", "trainedPackAvailable", "neuralRoute", "neuralActionId", "chatTurnId"])
+          delete practiceArguments[key];
+        if (event.neuralActionId) practiceArguments.provenance = {
+          source: "same-native-cortex-action", neuralActionId: event.neuralActionId, actionEventId: event.id,
+          ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}),
+          ...(practiceArguments.provenance === undefined ? {} : { declared: practiceArguments.provenance })
+        };
+        const { brainId: _owner, ...operands } = nativeCandidateToolRequest(event.brainId, practiceArguments);
+        practiceArguments = operands;
+        // A model-chosen action must leave the active reply's writer before
+        // practicing. The existing detached native service owns that boundary.
+        action.toolId = "source.self-modify";
+        action.action = "propose";
+      }
+    }
+    if (action.kind === "evolve" && action.toolId !== "brain.weights" && !practiceArguments) {
       const objective =
         typeof action.arguments.objective === "string"
           ? action.arguments.objective.trim()
@@ -881,6 +1219,20 @@ export class ChatActionController extends EventEmitter {
     const imagination =
       action.kind === "imagine" || action.toolId === "modality.imagine";
     if (imagination) this.imaginationObserver?.(event);
+    const weightArguments = action.toolId === "brain.weights" ? { ...action.arguments } : undefined;
+    const deferredAgentArguments = isBestWorkDeferredAgent(action) ? bestWorkDeferredAgentArguments(action) : undefined;
+    if (weightArguments) {
+      // These describe the neural action, not operands for the weight editor.
+      // Authority and native action identity travel in Main's execution context.
+      for (const key of ["assemblyIds", "conceptIds", "organic", "localPackEnabled", "trainedPackAvailable", "neuralRoute", "neuralActionId", "chatTurnId"])
+        delete weightArguments[key];
+      if (action.action !== "propose") delete weightArguments.recursive;
+      if (action.action === "propose" && event.neuralActionId) weightArguments.provenance = {
+        source: "same-native-cortex-action", neuralActionId: event.neuralActionId, actionEventId: event.id,
+        ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}),
+        ...(weightArguments.provenance === undefined ? {} : { declared: weightArguments.provenance })
+      };
+    }
     const invocation = {
       brainId: event.brainId,
       toolId: action.toolId,
@@ -889,7 +1241,7 @@ export class ChatActionController extends EventEmitter {
         imagination && event.neuralActionId
           ? { ...action.arguments, neuralActionId: event.neuralActionId,
               ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}) }
-          : action.arguments,
+          : deferredAgentArguments ?? practiceArguments ?? weightArguments ?? action.arguments,
       ...(approvalToken ? { approvalToken } : {})
     };
     const retainBeforeAudit = async (actual: ToolExecutionResult): Promise<void> => {
@@ -897,15 +1249,69 @@ export class ChatActionController extends EventEmitter {
       event.execution = actual;
       if (!event.cancellationRequested && (event as ActionEvent).state !== "stopped") event.state = actual.state;
       event.updatedAt = actual.finishedAt ?? new Date().toISOString();
-      await this.retainCompletedEvidence(event, actual.output, userUtterance, this.actionChatTurns.get(event));
+      const agentOutput = this.tools.agentParentOutputFor?.(actual);
+      agentOutput?.requireEvidence(event, actual.output);
+      if (bestWorkDeferredEffect) {
+        if (!actual.recoveredEffectReceipt) await this.service.retainBestWorkDeferredOutcome?.(bestWorkDeferredEffect, event, actual.output);
+      } else {
+        await this.retainCompletedEvidence(event, actual.output, userUtterance, this.actionChatTurns.get(event));
+      }
+      agentOutput?.requireEvidence(event, actual.output);
       const turn = [...this.activeTurns.values()].find(candidate => candidate.actions.get(event.id) === event);
       await this.offerLiveToolObservation(turn, event, actual.output);
+      agentOutput?.requireEvidence(event, actual.output);
       onUpdate(event);
     };
+    if (invocation.toolId === "brain.weights" && invocation.action === "unlearn") {
+      this.nativeUnlearningActions ??= new Map();
+      this.nativeUnlearningActions.set(`${event.brainId}:${event.id}`, event);
+    }
     const chatTurnId = this.actionChatTurns.get(event);
+    const voiceTurnKey = chatTurnId === undefined ? undefined : chatTurnKey(event.brainId, chatTurnId);
+    const voiceTurn = voiceTurnKey && invocation.toolId === VOICE_TRANSCRIPT_TOOL && invocation.action === VOICE_TRANSCRIPT_ACTION
+      ? this.activeTurns.get(voiceTurnKey) : undefined;
+    const currentVoiceTranscriptSource = voiceTurn?.nativeAudioInput && voiceTurnKey && event.neuralActionId && event.action.source === "brain" && event.action.kind === "tool"
+      ? () => {
+          const audio = voiceTurn.nativeAudioInput!, accepted = voiceTurn.inputAccepted?.nativeAudioInput;
+          voiceTurn.controller.signal.throwIfAborted();
+          if (!this.service.recordConversationActions || this.activeTurns.get(voiceTurnKey) !== voiceTurn || voiceTurn.actions.get(event.id) !== event ||
+            event.cancellationRequested || voiceTurn.steerSuccessor || voiceTurn.neuralSteered || !accepted ||
+            accepted.sourceBrainId !== event.brainId || accepted.sourceTurnId !== voiceTurn.turnId ||
+            accepted.inputSha256 !== audio.inputSha256 || accepted.utteranceId !== audio.capture.utteranceId) {
+            throw new Error("A voice transcript requires its current admitted native microphone utterance.");
+          }
+          if (voiceTurn.voiceTranscriptEventId && voiceTurn.voiceTranscriptEventId !== event.id)
+            throw new Error("This voice message already has a transcript.");
+          voiceTurn.voiceTranscriptEventId = event.id;
+          return { brainId: event.brainId, turnId: voiceTurn.turnId, utteranceId: accepted.utteranceId,
+            inputSha256: accepted.inputSha256 };
+        } : undefined;
+    const bestWorkDeferredEffect = this.bestWorkDeferredEffects.get(event)?.permit;
+    let awaitNativeCandidateReplyCommit: ToolExecutionContext["awaitNativeCandidateReplyCommit"];
+    if (isSelectedQueuedEvolution(action)) {
+      const owner = chatTurnId && this.activeTurns.get(chatTurnKey(event.brainId, chatTurnId));
+      if (!owner || owner.actions.get(event.id) !== event || !neuralActionCorrelation(event.neuralActionId))
+        throw new Error("This selected proposal has no exact live owning reply.");
+      awaitNativeCandidateReplyCommit = async signal => {
+        await waitForTurnNeuralBoundary(owner, AbortSignal.any([signal, owner.controller.signal]));
+        if (!owner.replyCommitted) throw new Error("The selected proposal cannot start without its original reply commit.");
+        if (owner.steerSuccessor || owner.neuralSteered) throw new Error("A newer direction superseded this selected proposal before it could start.");
+      };
+    }
+    if (isBestWorkDeferredAgent(action)) {
+      if (!bestWorkDeferredEffect || bestWorkDeferredEffect.brainId !== event.brainId ||
+          bestWorkDeferredEffect.turnId !== chatTurnId || bestWorkDeferredEffect.actionId !== event.neuralActionId)
+        throw new Error("This selected self-fork has no exact suspended parent handoff.");
+      requireBestWorkDeferredEffect(bestWorkDeferredEffect);
+    }
     const learning = chatTurnId ? await this.learningContextResolver?.(event.brainId, chatTurnId) : undefined;
-    const executionContext = learning || ["data.learn", "data.fact-check"].includes(invocation.toolId) || chatTurnId
-      ? { actionEventId: event.id, ...(chatTurnId ? { chatTurnId } : {}), ...(event.neuralActionId ? { nativeActionId: event.neuralActionId } : {}), ...(learning ? { learning } : {}) } : undefined;
+    const executionContext = learning || ["data.learn", "data.fact-check"].includes(invocation.toolId) || chatTurnId ||
+      invocation.toolId === "brain.weights" && invocation.action === "unlearn"
+      ? { actionEventId: event.id, ...(chatTurnId ? { chatTurnId } : {}), ...(event.neuralActionId ? { nativeActionId: event.neuralActionId } : {}),
+          ...(bestWorkDeferredEffect ? { bestWorkDeferredEffect } : {}), ...(awaitNativeCandidateReplyCommit ? { awaitNativeCandidateReplyCommit } : {}),
+          ...(learning ? { learning } : {}), ...(currentVoiceTranscriptSource ? { currentVoiceTranscriptSource } : {}) } : undefined;
+    if (invocation.toolId === "agent.fork" && invocation.action === "start" && invocation.arguments.backend !== "helper" && executionContext)
+      registerAgentParentActionContext(this, event, executionContext);
     const execution =
       imagination
         ? await this.tools.execute(invocation, (job) => {
@@ -943,6 +1349,9 @@ export class ChatActionController extends EventEmitter {
       }
     }
     this.rememberPendingApprovedAction(event, userUtterance);
+    if (event.unlearningJob) this.observeNativeUnlearning(event.unlearningJob);
+    else if (invocation.toolId === "brain.weights" && invocation.action === "unlearn" && execution.state !== "complete")
+      this.nativeUnlearningActions?.delete(`${event.brainId}:${event.id}`);
     return execution.output;
   }
 
@@ -954,12 +1363,15 @@ export class ChatActionController extends EventEmitter {
         pending.event.state !== "approval-required" || pending.event.execution?.approvalToken !== request.approvalToken) {
       throw new Error("This action's approval is unavailable or expired.");
     }
-    this.pendingApprovedActions.delete(request.actionEventId);
+    this.forgetPendingApprovedAction(request.actionEventId);
     this.tools.invalidateApproval?.(request.brainId, request.approvalToken);
     const event = pending.event;
     event.state = "stopped";
     event.statusLabel = "Declined by you · no new action dispatched";
     event.updatedAt = new Date().toISOString();
+    const turn = [...(this.activeTurns?.values() ?? [])].find(candidate => candidate.actions.get(event.id) === event);
+    await this.settleLiveActionWithoutResult(turn, event);
+    this.bestWorkDeferredEffects?.get(event)?.finish();
     await this.service.recordConversationActions?.(request.brainId, [event]);
     this.publish(event);
     return structuredClone(event);
@@ -984,27 +1396,65 @@ export class ChatActionController extends EventEmitter {
 
     // Claim the visible action before awaiting so double-clicks and replayed
     // IPC requests cannot execute or learn it twice.
-    this.pendingApprovedActions.delete(request.actionEventId);
+    this.forgetPendingApprovedAction(request.actionEventId);
     const event = pending.event;
+    const selected = this.bestWorkDeferredEffects?.get(event);
+    const owner = selected ? this.activeTurns.get(chatTurnKey(event.brainId, selected.permit.turnId)) : undefined;
+    let acknowledgeApprovedAttempt: (() => void) | undefined;
+    if (selected) selected.approvedAttemptSettled = new Promise<void>(resolve => { acknowledgeApprovedAttempt = resolve; });
     let output: unknown;
     try {
-      output = await this.executeAction(
-        event,
-        (value) => this.publish(value),
-        event.id,
-        request.approvalToken,
-        pending.userUtterance
-      );
-    } catch (error) {
-      event.state = "failed";
-      event.error = error instanceof Error ? error.message : String(error);
-      event.updatedAt = new Date().toISOString();
+      try {
+        output = await this.executeAction(
+          event,
+          (value) => owner ? this.publishAction(owner, value) : this.publish(value),
+          selected?.permit.turnId ?? event.id,
+          request.approvalToken,
+          pending.userUtterance
+        );
+      } catch (error) {
+        if (selected && isBestWorkDeferredAgent(event.action) && error instanceof AgentParentOutputPending) {
+          // The Ask was consumed, but the action isn't terminal. Reporting it
+          // as failed would settle the saved decoder cursor without its real
+          // result. Hand the same retained owner back to the waiting turn.
+          selected.outputPending = error;
+          if (event.execution?.state === "approval-required") event.execution = undefined;
+          event.state = "running";
+          event.statusLabel = "Selected result retained · copy needs recovery";
+          event.updatedAt = new Date().toISOString();
+          this.publishAction(owner, event);
+          throw error;
+        }
+        event.state = owner?.controller.signal.aborted ? "stopped" : "failed";
+        event.error = error instanceof Error ? error.message : String(error);
+        event.updatedAt = new Date().toISOString();
+      }
+
+      if (selected) {
+        // The parent still owns an exact, pre-result decoder cursor. Preserve
+        // the real receipt but defer action-result learning until chat commit.
+        await this.offerLiveToolObservation(owner, event, output);
+        await this.settleLiveActionWithoutResult(owner, event);
+        this.publishAction(owner, event);
+        return { actionEvent: event, learned: false };
+      }
+    } finally {
+      acknowledgeApprovedAttempt?.();
+      if (selected && event.state !== "approval-required") selected.finish();
     }
 
     let brain: ChatResult["brain"] | undefined;
     let learned = false;
     let learningError: string | undefined;
+    if (event.state === "failed" || event.state === "stopped") {
+      const owner = [...(this.activeTurns?.values() ?? [])].find(candidate => candidate.actions.get(event.id) === event);
+      await this.settleLiveActionWithoutResult(owner, event);
+    }
     if (event.state === "complete") {
+      if (isNativeUnlearningAction(event.action)) {
+        this.publish(event);
+        return { actionEvent: event, learned: false };
+      }
       const turn = [...this.activeTurns.values()].find((candidate) => candidate.brainId === event.brainId && candidate.actions.has(event.id));
       // The exact approved execution owns its result/learning. The earlier
       // approval-required memo outcome must not later learn undefined output
@@ -1070,9 +1520,14 @@ export class ChatActionController extends EventEmitter {
     turnMetadata?: ChatTurnMetadata,
     continuation?: import("../shared/instanceLifecycleApi").InstanceResumeAttachment,
     appInput?: NativeAppChatInput,
-    nativeAudioInput?: NativeAudioInput
+    nativeAudioInput?: NativeAudioInput,
+    scheduledWake?: ChatScheduledWake
   ): Promise<ChatResult> {
     const turnId = requestedTurnId?.trim() || randomUUID();
+    if (scheduledWake && (turnId !== `scheduled-${scheduledWake.occurrenceId}` ||
+        !/^[a-f0-9]{64}$/.test(scheduledWake.occurrenceId) || !scheduledWake.scheduleId || /[\0\r\n]/.test(scheduledWake.scheduleId) ||
+        scheduledWake.selfWaitId !== undefined && (!scheduledWake.selfWaitId || /[\0\r\n]/.test(scheduledWake.selfWaitId))))
+      throw new Error("A scheduled chat needs its actual saved occurrence and turn identity.");
     const turnKey = chatTurnKey(brainId, turnId);
     this.prunePreCancelledTurns();
     const preCancelled = this.preCancelledTurns.get(turnKey);
@@ -1109,8 +1564,9 @@ export class ChatActionController extends EventEmitter {
       settled,
       resolveSettled,
       actions: new Map(), neuralBoundary, resolveNeuralBoundary,
-      neuralCallStarted: false, neuralEnded: false, input, ...(nativeAudioInput ? { nativeAudioInput } : {}),
-      observationOffers: new Set(), approvalLearningActions: new Set()
+      neuralCallStarted: false, neuralEnded: false, effectDispatchClosed: false, agentOutputRetained: false, input, ...(nativeAudioInput ? { nativeAudioInput } : {}),
+      observationOffers: new Set(), approvalLearningActions: new Set(),
+      ...(scheduledWake ? { scheduledWake: Object.freeze({ ...scheduledWake }) } : {})
     };
     const abortFromCaller = (): void => controller.abort();
     signal?.addEventListener("abort", abortFromCaller, { once: true });
@@ -1120,9 +1576,10 @@ export class ChatActionController extends EventEmitter {
     // actual controller rather than missing it until dispatch preparation ends.
     this.activeTurns.set(turnKey, turn);
     const seen = new Set<string>((continuation?.priorActions ?? []).map(action =>
-      action.kind === "ponder" && neuralActionCorrelation(action.actionId) ? `native-ponder:${action.actionId}` : actionFingerprint(action)));
+      neuralActionCorrelation(action.actionId) ? `native-action:${action.actionId}` : actionFingerprint(action)));
     const events: ActionEvent[] = [];
     const workerActions = new Map<string, ActionEvent>();
+    const reviewedProposals = new WeakMap<StructuredAction, ActionEvent>();
     const activePonderEpisodes = new Set<string>();
     const finishedPonderEpisodes = new Map<string, string>();
     // Incremental UTF-8 digest plus UTF-16 display offset: no copied plaintext
@@ -1133,6 +1590,24 @@ export class ChatActionController extends EventEmitter {
     const executions: Array<() => Promise<ActionOutcome>> = [];
     const startedExecutions = new Set<() => Promise<ActionOutcome>>();
     let latestImagination: ActionEvent | undefined;
+    let retainedReplyAfterPressure = false;
+    const awaitOutputRecovery = async (error: unknown, result?: ChatResult): Promise<ChatOutputPendingContinuation | undefined> => {
+      const cap = this.service.pendingChatOutputDisposition?.(error, brainId, turnId) ??
+        (result && this.service.holdChatOutputForPresentation?.(result, error));
+      if (!cap) return undefined;
+      cap.require();
+      if (cap.brainId !== brainId || cap.turnId !== turnId) throw new Error("Retained reply recovery changed its original Controller invocation.");
+      this.closeInlineApprovalExpiries(turn);
+      retainedReplyAfterPressure = true;
+      this.publishStream(turn, { type: "chat-output-recovery", state: "held",
+        notice: "Reply retained · increase allocated RAM to finish saving or delivery. Stop does not delete the original reply." });
+      // This exact generated source survives Stop/caller detach. A stopped
+      // tool signal must not erase the invocation/action memoization or turn a
+      // later budget review into another input admission/generation.
+      await cap.waitForRecovery(); cap.require();
+      this.publishStream(turn, { type: "chat-output-recovery", state: "resuming", notice: "Finishing the retained reply · no new generation." });
+      return cap;
+    };
 
     const updateAction = (event: ActionEvent): void => {
       this.publishAction(turn, event);
@@ -1148,16 +1623,36 @@ export class ChatActionController extends EventEmitter {
         });
       }
     };
+    const deferredExecutions = new Map<string, { event: ActionEvent; execute(): Promise<ActionOutcome> }>();
     const queueAction = (
       action: StructuredAction,
       workerActionId?: string,
       operationalPonder = false,
-      measureReplyPrefix = false
+      measureReplyPrefix = false,
+      retainedDisposition?: Readonly<{ state: "review" | "withdrawn"; reason: string }>
     ): ActionEvent | undefined => {
+      if (retainedDisposition) {
+        const prior = reviewedProposals.get(action); if (prior) return prior;
+        const event = eventFor(brainId, action);
+        event.chatTurnId = turn.turnId;
+        event.state = retainedDisposition.state === "withdrawn" ? "stopped" : "proposed";
+        event.statusLabel = retainedDisposition.state === "withdrawn" ? "Stopped before dispatch · reply retained" : "Review required · original action identity unavailable";
+        event.error = retainedDisposition.reason;
+        reviewedProposals.set(action, event); events.push(event);
+        this.actionChatTurns.set(event, turn.turnId); turn.actions.set(event.id, event);
+        // Private source disposition is not a ToolExecutor Ask token or effect
+        // permission. Each original proposal remains visible, without operand
+        // deduplication erasing distinct entries whose native identity is lost.
+        this.publishAction(turn, event); return event;
+      }
       workerActionId ??= action.actionId;
-      if (workerActionId && workerActions.has(workerActionId)) return workerActions.get(workerActionId);
-      const fingerprint = action.kind === "ponder" && neuralActionCorrelation(workerActionId)
-        ? `native-ponder:${workerActionId}` : actionFingerprint(action);
+      if (workerActionId && workerActions.has(workerActionId)) {
+        const existing = workerActions.get(workerActionId)!;
+        if (actionFingerprint(existing.action) !== actionFingerprint(action)) throw new Error("Native action identity changed its original operands.");
+        return existing;
+      }
+      const fingerprint = neuralActionCorrelation(workerActionId)
+        ? `native-action:${workerActionId}` : actionFingerprint(action);
       if (seen.has(fingerprint)) {
         return workerActionId ? workerActions.get(workerActionId) : undefined;
       }
@@ -1191,6 +1686,11 @@ export class ChatActionController extends EventEmitter {
         // An inline cancellation must not be restarted as the later trusted
         // host action after the containing text turn commits.
         if (event.cancellationRequested || event.state === "stopped") return { event };
+        if (turn.selfWait) {
+          event.statusLabel = "Not dispatched while waiting";
+          this.publishAction(turn, event);
+          return { event };
+        }
         let output: unknown;
         try {
           controller.signal.throwIfAborted();
@@ -1202,17 +1702,27 @@ export class ChatActionController extends EventEmitter {
             input
           );
         } catch (error) {
+          if (error instanceof AgentParentOutputPending && isBestWorkDeferredAgent(event.action)) throw error;
           if (!event.cancellationRequested && (event as ActionEvent).state !== "stopped") {
             event.state = controller.signal.aborted ? "stopped" : "failed";
             event.error = error instanceof Error ? error.message : String(error);
             event.updatedAt = new Date().toISOString();
           }
         }
-        const retained = this.retainCompletedEvidence(event, output, input, turn.turnId);
+        const awaitingApproval = (event as ActionEvent).state === "approval-required";
+        const approval = awaitingApproval ? this.pendingApprovedActions.get(event.id) : undefined;
+        const retained = isBestWorkDeferredAgent(event.action) ? Promise.resolve(false) :
+          this.retainCompletedEvidence(event, output, input, turn.turnId);
         await this.offerLiveToolObservation(turn, event, output);
+        if (!approval?.inlineExpirySettled) await this.settleLiveActionWithoutResult(turn, event);
         await retained;
-        this.publishAction(turn, event);
-        return { event, output };
+        // The timer can retire this exact Ask while unrelated evidence
+        // checks await IO. The stopped update and no-result send are its own.
+        if (!approval?.inlineExpirySettled) this.publishAction(turn, event);
+        // The actual terminal Event owns a checkpoint batch's result.
+        // Do not keep a second body in the memoized execution on Stop.
+        return isBestWorkDeferredAgent(event.action) && event.action.action === "start"
+          ? { event, awaitingApproval } : { event, output, awaitingApproval };
       };
       let execution: Promise<ActionOutcome> | undefined;
       const execute = (): Promise<ActionOutcome> => {
@@ -1224,8 +1734,87 @@ export class ChatActionController extends EventEmitter {
       // durable pre-effect intent gate. Native brain mutations remain queued
       // on its write boundary; action-result learning below waits for commit.
       // Imagination retains its worker-owned progressive preview lifecycle.
-      if (workerActionId && (action.kind === "tool" || action.kind === "imagine")) void execute();
+      if (workerActionId && isBestWorkDeferredAgent(action)) deferredExecutions.set(workerActionId, { event, execute });
+      else if (!turn.selfWait && workerActionId && liveNeuralObservationAction(action)) void execute();
       return event;
+    };
+    const runBestWorkEffect = async (permit: BestWorkDeferredEffect): Promise<void> => {
+      requireBestWorkDeferredEffect(permit);
+      if (permit.brainId !== brainId || permit.turnId !== turnId || permit.inheritedExecutionId !== continuation?.inheritedExecutionId ||
+          turn.steerSuccessor || turn.effectDispatchClosed || turn.selfWait) throw new Error("Best Work action does not own this live reply.");
+      const selected = deferredExecutions.get(permit.actionId), event = selected?.event;
+      if (!selected && continuation) {
+        const previous = continuation.priorActions.find(action => action.actionId === permit.actionId);
+        if (!previous || !isBestWorkDeferredAgent(previous) || !this.service.recoverCompletedNativeEffect || !this.service.observeChatActionResult) {
+          throw new Error("The original selected self-fork action is not attached. It was not sent again.");
+        }
+        // The saved proposal is not authorization. Only a sealed old terminal
+        // receipt may wake this cursor when its original controller is gone.
+        const recovered = await this.service.recoverCompletedNativeEffect({ brainId, toolId: previous.toolId, action: previous.action,
+          arguments: bestWorkDeferredAgentArguments(previous) }, { turnId, neuralActionId: permit.actionId });
+        const provenance = recovered?.recoveredEffectReceipt;
+        if (!actualTerminalToolOutcome(recovered) || provenance?.originalBrainId !== brainId || !provenance.originalActionEventId)
+          throw new Error("The selected self-fork still awaits its original terminal receipt. It was not sent again.");
+        requireBestWorkDeferredEffect(permit);
+        const replayed: ActionEvent = { id: provenance.originalActionEventId, brainId, chatTurnId: turnId,
+          neuralActionId: permit.actionId, action: previous, state: recovered.state as "complete" | "failed",
+          createdAt: recovered.startedAt, updatedAt: recovered.finishedAt!, execution: recovered };
+        const observation = await this.service.observeChatActionResult(brainId, turnId, replayed, recovered.output);
+        if (!observation || !observation.accepted && observation.reason !== "supported-turn-suspended")
+          throw new Error("The original self-fork receipt could not enter its saved reply. It was not sent again.");
+        return;
+      }
+      if (!selected || !event || turn.actions.get(event.id) !== event ||
+          event.state !== "proposed" || this.bestWorkDeferredEffects.has(event))
+        throw new Error("The original selected self-fork action is not attached. It was not sent again.");
+      controller.signal.throwIfAborted();
+      let finish!: () => void;
+      const completed = new Promise<void>(resolve => { finish = resolve; });
+      const handoff: SelectedBestWorkHandoff = { permit, finish };
+      this.bestWorkDeferredEffects.set(event, handoff);
+      const requireAdmittedResult = (): void => {
+        if (handoff.outputPending) throw handoff.outputPending;
+        if (!controller.signal.aborted && !event.cancellationRequested && actualTerminalToolOutcome(event.execution) &&
+            handoff.admittedExecutionId !== event.execution.id)
+          throw new Error("The selected action's exact result was not admitted. Its checkpoint remains retained; the action was not dispatched again.");
+      };
+      try {
+        const outcome = await selected.execute();
+        if (!outcome.awaitingApproval) { requireAdmittedResult(); return; }
+        const approval = this.pendingApprovedActions.get(event.id);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let cancel!: () => void;
+        const stopped = new Promise<never>((_, reject) => {
+          cancel = () => reject(controller.signal.reason ?? new DOMException("Stopped", "AbortError"));
+          controller.signal.addEventListener("abort", cancel, { once: true });
+        });
+        try {
+          controller.signal.throwIfAborted();
+          const approvalState = await Promise.race([completed.then(() => "settled" as const), stopped, new Promise<"expired">(resolve => {
+            timer = setTimeout(() => resolve("expired"), Math.max(0, (approval?.expiresAt ?? Date.now()) - Date.now()));
+          })]);
+          if (approvalState === "expired" && (event as ActionEvent).state !== "approval-required") {
+            // Approval/decline may already have changed the card while its
+            // genuine receipt is still being retained. Never resume early.
+            await Promise.race([completed, stopped]);
+          } else if (approvalState === "expired") {
+            this.pendingApprovedActions.delete(event.id);
+            if (event.execution?.approvalToken) this.tools.invalidateApproval?.(brainId, event.execution.approvalToken);
+            event.state = "stopped";
+            event.statusLabel = "Approval expired · no self-fork dispatched";
+            event.updatedAt = new Date().toISOString();
+            await this.settleLiveActionWithoutResult(turn, event);
+            this.publishAction(turn, event);
+          }
+        } finally { if (timer !== undefined) clearTimeout(timer); controller.signal.removeEventListener("abort", cancel); }
+        requireAdmittedResult();
+      } catch (error) {
+        // Stop withdraws future work through the same turn ID. It must not
+        // retire the original permit/cursor while a claimed Ask attempt is
+        // still draining its already-issued effect or terminal receipt.
+        if (controller.signal.aborted) await handoff.approvedAttemptSettled;
+        throw handoff.outputPending ?? error;
+      } finally { this.bestWorkDeferredEffects.delete(event); }
     };
     const consumePonderEpisode = (frame: NativePonderEpisodeFrame): void => {
       if (frame.action.source !== "brain" || frame.action.kind !== "ponder" ||
@@ -1346,7 +1935,7 @@ export class ChatActionController extends EventEmitter {
           turn.runtimePhase = "running";
           turn.queue = undefined;
           if (wasQueued) {
-            this.publishStream(turn, { type: "chat-state", state: "started" });
+            this.publishStream(turn, { type: "chat-state", state: "started", ...(turn.scheduledWake ? { scheduledWake: turn.scheduledWake } : {}) });
           }
         } else if (
           (neural.state === "cancelled" || neural.state === "failed") &&
@@ -1381,6 +1970,10 @@ export class ChatActionController extends EventEmitter {
         return;
       }
       if (controller.signal.aborted) return;
+      if (neural.type === "chat-context") {
+        if (!turn.outputClosed) this.publishStream(turn, { type: "chat-context", context: neural.context });
+        return;
+      }
       if (neural.type === "chat-cognition") {
         if (!turn.outputClosed) this.publishStream(turn, { type: "chat-cognition", progress: neural.progress });
         return;
@@ -1391,14 +1984,19 @@ export class ChatActionController extends EventEmitter {
       }
       if (neural.type === "chat-token") {
         publicReplyAnchors.append(neural.delta);
-        this.publishStream(turn, { type: "chat-token", delta: neural.delta,
-          ...(neural.outputTokens !== undefined ? { outputTokens: neural.outputTokens } : {}),
-          ...(neural.outputElapsedMs !== undefined ? { outputElapsedMs: neural.outputElapsedMs } : {}),
-          ...(neural.tokensPerSecond !== undefined ? { tokensPerSecond: neural.tokensPerSecond } : {}) });
+        let event: object | undefined;
+        try {
+          // Keep the original receiver lookup ahead of the token field reads.
+          this.publishStream(turn, markOwnedTokenEvent(event = { type: "chat-token" as const, delta: neural.delta,
+            ...(neural.outputTokens !== undefined ? { outputTokens: neural.outputTokens } : {}),
+            ...(neural.outputElapsedMs !== undefined ? { outputElapsedMs: neural.outputElapsedMs } : {}),
+            ...(neural.tokensPerSecond !== undefined ? { tokensPerSecond: neural.tokensPerSecond } : {}) }));
+        } finally { if (event) claimTokenEvent(event); }
         return;
       }
       if (neural.type === "chat-phase") {
         turn.outputClosed = true;
+        this.closeInlineApprovalExpiries(turn);
         this.publishStream(turn, {
           type: "chat-phase",
           phase: neural.phase,
@@ -1481,6 +2079,7 @@ export class ChatActionController extends EventEmitter {
         });
         if (!warmHandoffPredecessor.neuralEnded) {
           warmHandoffPredecessor.steerSuccessor = turnId;
+          this.closeInlineApprovalExpiries(warmHandoffPredecessor);
           if (warmHandoffPredecessor.neuralCallStarted) {
             await this.service.steerChat?.(brainId, warmHandoffPredecessor.turnId, turnId);
           }
@@ -1515,6 +2114,7 @@ export class ChatActionController extends EventEmitter {
       this.publishStream(turn, {
         type: "chat-state",
         state: "started",
+        ...(turn.scheduledWake ? { scheduledWake: turn.scheduledWake } : {}),
         turnMetadata,
         ...(capabilityWarnings.length ? { notices: [...capabilityWarnings] } : {})
       });
@@ -1524,25 +2124,37 @@ export class ChatActionController extends EventEmitter {
       }
       turn.neuralCallStarted = true;
       if (continuation?.inheritedExecutionId && !this.service.resumeInheritedTurn) throw new Error("The inherited native execution adapter is unavailable.");
-      let result = continuation?.inheritedExecutionId ? await this.service.resumeInheritedTurn!(
-        brainId, continuation.inheritedExecutionId, controller.signal, consumeNeuralStream,
-        approvalSeconds === undefined ? undefined : approvalSeconds * 1_000
-      ) : await this.service.chat(
-        brainId,
-        input,
-        controller.signal,
-        consumeNeuralStream,
-        turnId,
-        undefined,
-        turn.temporarySteeringContext,
-        approvalSeconds === undefined ? undefined : approvalSeconds * 1_000,
-        continuation?.frontier,
-        undefined,
-        appInput,
-        nativeAudioInput
-      );
+      let result!: ChatResult, resumeOutput: ChatOutputPendingContinuation | undefined;
+      for (;;) {
+        try {
+          result = resumeOutput ? await resumeOutput.continue(undefined, consumeNeuralStream) : continuation?.inheritedExecutionId
+            ? await this.service.resumeInheritedTurn!(brainId, continuation.inheritedExecutionId, controller.signal, consumeNeuralStream,
+              approvalSeconds === undefined ? undefined : approvalSeconds * 1_000, runBestWorkEffect)
+            : await this.service.chat(brainId, input, controller.signal, consumeNeuralStream, turnId, undefined,
+              turn.temporarySteeringContext, approvalSeconds === undefined ? undefined : approvalSeconds * 1_000,
+              continuation?.frontier, undefined, appInput, nativeAudioInput, runBestWorkEffect);
+          break;
+        } catch (error) {
+          const held = await awaitOutputRecovery(error);
+          if (!held) throw error;
+          resumeOutput = held;
+        }
+      }
+      this.closeInlineApprovalExpiries(turn);
       if (capabilityWarnings.length) result.capabilityWarnings = [...capabilityWarnings];
-      for (const action of result.proposedActions ?? []) queueAction(action);
+      if (turn.selfWait && !result.selfWait && (result.generationEnd === undefined || result.generationEnd === "no-reply"))
+        result.selfWait = { waitId: turn.selfWait.waitId };
+      const agentParentCore = chatOutputCustodyFor(result);
+      if (agentParentCore) this.agentParentResults.set(turn, { result, core: agentParentCore });
+      for (const action of result.proposedActions ?? []) {
+        const disposition = this.service.chatOutputActionDisposition?.(result, action);
+        queueAction(action, undefined, false, false, retainedReplyAfterPressure && controller.signal.aborted &&
+          !workerActions.has(action.actionId ?? "") ? {
+            state: "withdrawn", reason: "Stopped before dispatch; the already-generated reply is retained unchanged."
+          } : disposition?.state === "review" ? {
+          state: "review", reason: disposition.reason ?? "The original native action identity could not be established; review it with a new explicit request. Nothing was dispatched."
+        } : undefined);
+      }
       if (activePonderEpisodes.size) throw new Error("Native reply ended with an unfinished Ponder invocation.");
       bindReplyAnchors(result);
 
@@ -1551,12 +2163,22 @@ export class ChatActionController extends EventEmitter {
       // learning must not keep the completed text owned by generation controls.
       turn.neuralSteered = result.generationEnd === "steered";
       directionTracker?.completed(result);
+      let desktopCopies: DesktopChatReplyCopies | undefined;
+      for (;;) {
+        try { desktopCopies = await DesktopChatReplyCopies.issue(this, result); break; }
+        catch (error) {
+          const held = await awaitOutputRecovery(error, result); if (!held) throw error;
+          if (await held.continue() !== result) throw new Error("Desktop recovery replaced the original privately retained result.");
+        }
+      }
       this.publishStream(turn, {
         type: "chat-reply-committed",
         humanMessage: result.humanMessage,
         brainMessage: result.brainMessage,
         pendingActions: executions.length
-      });
+      }, desktopCopies);
+      await desktopCopies?.emitted();
+      turn.replyCommitted = true;
       turn.neuralEnded = true;
       turn.resolveNeuralBoundary();
 
@@ -1564,9 +2186,16 @@ export class ChatActionController extends EventEmitter {
       // durable intent/permission gate. Await the same memoized execution once;
       // result learning and whole-brain auditing still use the committed turn.
       for (let index = 0; index < executions.length; index += 1) {
-        controller.signal.throwIfAborted();
-        const { event, output } = await executions[index]!();
+        if ((retainedReplyAfterPressure || turn.agentOutputRetained) && controller.signal.aborted && !startedExecutions.has(executions[index]!)) continue;
+        if (!((retainedReplyAfterPressure || turn.agentOutputRetained) && controller.signal.aborted)) controller.signal.throwIfAborted();
+        const { event, output: initialOutput } = await executions[index]!();
+        const output = isBestWorkDeferredAgent(event.action) ? event.execution?.output : initialOutput;
+        if ((retainedReplyAfterPressure || turn.agentOutputRetained) && controller.signal.aborted) {
+          if (actualTerminalToolOutcome(event.execution)) await this.retainCompletedEvidence(event, output, input, turn.turnId);
+          continue;
+        }
         if (event.state !== "complete") continue;
+        if (isNativeUnlearningAction(event.action) || event.action.toolId === VOICE_TRANSCRIPT_TOOL) continue;
         if (this.service.queueCompletedActionEvidence && event.execution?.state === "complete") {
           await this.retainCompletedEvidence(event, output, input, turn.turnId); continue;
         }
@@ -1610,9 +2239,7 @@ export class ChatActionController extends EventEmitter {
             controller.signal
           );
           if (learned?.brain) {
-            result = {
-              ...result,
-              brain: {
+            const nextBrain = {
                 ...learned.brain,
                 // Repository saves may return compact presentation mirrors;
                 // keep the authoritative visible turn/trace from the chat
@@ -1620,8 +2247,9 @@ export class ChatActionController extends EventEmitter {
                 // source ledger.
                 messages: result.brain.messages,
                 traces: result.brain.traces
-              }
             };
+            const custody = chatOutputCustodyFor(result);
+            result = custody ? await custody.replaceResultBrain(result, nextBrain) : { ...result, brain: nextBrain };
           }
         } catch (error) {
           if (controller.signal.aborted) throw error;
@@ -1641,19 +2269,39 @@ export class ChatActionController extends EventEmitter {
         });
       }
       retainPartialPonderReports();
-      result.actionEvents = events;
+      discardUnboundReplyAnchors();
+      for (const event of events) {
+        if (!event.execution) continue;
+        const agentOutput = this.tools.agentParentOutputFor?.(event.execution);
+        if (agentOutput) {
+          if (!this.service.adoptAgentParentOutput) throw agentOutput.pending(new Error("Actual parent Core adoption is unavailable."));
+          // The admitted presentation is cloned below. Authority comes from
+          // this original terminal Controller event, never from that clone.
+          await this.service.adoptAgentParentOutput(result, agentOutput, event);
+        }
+      }
       await recordActions();
-      result.turnMetadata = turnMetadata;
+      if (events.length || turnMetadata !== undefined) {
+        const presentation = { ...(events.length ? { actionEvents: events } : {}),
+          ...(turnMetadata !== undefined ? { turnMetadata } : {}) };
+        const custody = chatOutputCustodyFor(result);
+        result = custody ? await custody.replaceResultPresentation(result, presentation) : { ...result, ...presentation };
+      }
+      if (turn.selfWait && !result.selfWait && (result.generationEnd === undefined || result.generationEnd === "no-reply"))
+        result.selfWait = { waitId: turn.selfWait.waitId };
       this.publishStream(turn, { type: "chat-state", state: result.generationEnd === "steered" ? "steered" :
-        result.generationEnd === "native-stop" ? "stopped" : result.generationEnd === "no-reply" ? "no-reply" : "complete" });
+        result.generationEnd === "native-stop" ? "stopped" : result.generationEnd === "no-reply" ? "no-reply" : "complete",
+        ...(result.selfWait ? { selfWait: { ...result.selfWait } } : {}) });
       return result;
     } catch (error) {
+      this.closeInlineApprovalExpiries(turn);
       retainPartialPonderReports();
       const suspension = chatHostSuspensionForDetach(error, { brainId, turnId,
         inputSha256: expectedChatInputHash(nativeAudioInput ? "" : cleanChatInput(input), nativeAudioInput),
         ...(turn.inputAccepted ? { inputReceipt: turn.inputAccepted } : {}) });
       if (suspension) {
         directionTracker?.detached();
+        turn.effectDispatchClosed = true;
         turn.outputClosed = true; turn.neuralEnded = true; turn.resolveNeuralBoundary();
         let historyNotice: string | undefined;
         if (this.recordHostSuspension) try {
@@ -1669,7 +2317,8 @@ export class ChatActionController extends EventEmitter {
           for (const execution of executions) {
             if (!startedExecutions.has(execution)) continue;
             const { event, output } = await execution();
-            if (actualTerminalToolOutcome(event.execution)) await this.retainCompletedEvidence(event, output, input, turn.turnId);
+            if (actualTerminalToolOutcome(event.execution)) await this.retainCompletedEvidence(event,
+              isBestWorkDeferredAgent(event.action) ? event.execution.output : output, input, turn.turnId);
           }
           await recordActions();
         })().catch(() => undefined).finally(() => { this.activeTurns.delete(turnKey); turn.resolveSettled(); });
@@ -1694,7 +2343,8 @@ export class ChatActionController extends EventEmitter {
         turn.pendingDrain = (async () => {
           for (const execution of executions) {
             if (!startedExecutions.has(execution)) continue;
-            const { event, output } = await execution();
+            const { event, output: initialOutput } = await execution();
+            const output = isBestWorkDeferredAgent(event.action) ? event.execution?.output : initialOutput;
             if (actualTerminalToolOutcome(event.execution) && this.service.queueCompletedActionEvidence) {
               await this.retainCompletedEvidence(event, output, input, turn.turnId); continue;
             }
@@ -1730,8 +2380,10 @@ export class ChatActionController extends EventEmitter {
         for (const execution of executions) {
           if (!startedExecutions.has(execution)) continue;
           const { event, output } = await execution();
+          if (isRetiredStoppedAgentAction(event)) { this.publishAction(undefined, event); continue; }
           if (actualTerminalToolOutcome(event.execution)) {
-            await this.retainCompletedEvidence(event, output, input, turn.turnId);
+            await this.retainCompletedEvidence(event,
+              isBestWorkDeferredAgent(event.action) ? event.execution.output : output, input, turn.turnId);
             this.publishAction(undefined, event);
           }
         }
@@ -1741,12 +2393,21 @@ export class ChatActionController extends EventEmitter {
       });
       const cancellationFailed = cancelled && turn.runtimeCancellationFailed === true;
       const failureMessage = error instanceof Error ? error.message : String(error);
+      const retainedExecution = error instanceof AgentParentOutputPending ? error.scope.execution : undefined;
       // A worker/process failure can arrive after an organic inline preview
       // marked its action Running but before the deferred tool claim begins.
       // Finalize every unfinished visible action so recovery never leaves a
       // ghost "In progress" card attached to the abandoned turn.
       for (const event of events) {
         if (event.cancellationRequested) continue;
+        if (retainedExecution?.parentBrainId === brainId && retainedExecution.parentTurnId === turnId &&
+            retainedExecution.parentActionEventId === event.id && retainedExecution.parentNativeActionId === event.neuralActionId &&
+            isBestWorkDeferredAgent(event.action)) {
+          event.statusLabel = "Selected result retained · copy needs recovery";
+          event.updatedAt = new Date().toISOString();
+          this.publishAction(turn, event);
+          continue;
+        }
         if (!["proposed", "running"].includes(event.state)) continue;
         event.state = cancelled ? "stopped" : "failed";
         if (!cancelled) event.error = failureMessage;
@@ -1851,6 +2512,14 @@ export class ChatActionController extends EventEmitter {
     for (const cancelledTurnId of cancelledTurnIds) {
       cancelledTools += this.tools.cancel(brainId, cancelledTurnId);
     }
+    // The initial tool effect has already returned its queued receipt, so its
+    // background native job is identified by the actual action, not the ended
+    // turn's request ID. Its service still drains/cleans up under that owner.
+    for (const event of this.nativeUnlearningActions?.values() ?? []) {
+      if (event.brainId === brainId && (turnId === undefined ||
+          event.chatTurnId === turnId || this.actionChatTurns?.get(event) === turnId))
+        cancelledTools += this.tools.cancel(brainId, event.id);
+    }
     return cancelled + cancelledTools;
   }
 
@@ -1863,7 +2532,8 @@ export class ChatActionController extends EventEmitter {
 
   async idle(
     brainId: string,
-    minimumIdleSeconds = 45
+    minimumIdleSeconds = 45,
+    signal?: AbortSignal
   ): Promise<IdleCycleResult> {
     if (!this.service.idleCycle) {
       return {
@@ -1873,14 +2543,18 @@ export class ChatActionController extends EventEmitter {
         actions: []
       };
     }
-    const cycle = await this.service.idleCycle(brainId, minimumIdleSeconds);
+    const cycle = await this.service.idleCycle(brainId, minimumIdleSeconds, event => this.emit("stream", event));
     if (!cycle.ran || cycle.actions.length === 0) return cycle;
     const events: ActionEvent[] = [];
     const seen = new Set<string>();
+    const cycleRequestId = `active-cycle-${randomUUID()}`;
     // The worker transport is already byte-bounded. Preserve every distinct
     // neural choice from this cycle; each external action still traverses the
     // same visible permission, audit, and cancellation path used by chat.
     for (const candidate of cycle.actions) {
+      // A completed current effect still retains its receipt below; stopping
+      // optional activity prevents only later choices from being dispatched.
+      if (signal?.aborted) break;
       const action: StructuredAction = { ...candidate, source: "organic" };
       const fingerprint = actionFingerprint(action);
       if (seen.has(fingerprint)) continue;
@@ -1889,23 +2563,29 @@ export class ChatActionController extends EventEmitter {
       events.push(event);
       this.publish(event);
       try {
-        const output = await this.executeAction(event);
+        const output = await this.executeAction(event, undefined, cycleRequestId, undefined, undefined, signal);
         if (
           event.state === "complete" &&
-          !["talk", "ponder", "learn", "stop"].includes(event.action.kind) &&
-          this.service.learnStructuredExperience
+          !["talk", "ponder", "learn", "stop"].includes(event.action.kind)
         ) {
-          const experience = serializableToolExperience(event.action, output);
-          await this.service.learnStructuredExperience(brainId, {
-            content: experience,
-            name: `Organic ${event.action.toolId ?? event.action.kind} result`,
-            sourceLabel: "organic visible action evidence",
-            license: "Locally observed tool result"
-          });
+          if (this.service.queueCompletedActionEvidence) {
+            // Keep the current result even after Active-off/unload. The existing
+            // loaded-owner learning queue decides when it can be learned; never
+            // start a fresh neural request merely to finish this optional cycle.
+            await this.retainCompletedEvidence(event, output);
+          } else if (!signal?.aborted && this.service.learnStructuredExperience) {
+            const experience = serializableToolExperience(event.action, output);
+            await this.service.learnStructuredExperience(brainId, {
+              content: experience,
+              name: `Organic ${event.action.toolId ?? event.action.kind} result`,
+              sourceLabel: "organic visible action evidence",
+              license: "Locally observed tool result"
+            });
+          }
         }
       } catch (error) {
-        event.state = "failed";
-        event.error = error instanceof Error ? error.message : String(error);
+        event.state = signal?.aborted ? "stopped" : "failed";
+        event.error = signal?.aborted ? undefined : error instanceof Error ? error.message : String(error);
         event.updatedAt = new Date().toISOString();
       }
       this.publish(event);

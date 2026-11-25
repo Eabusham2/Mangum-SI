@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import type { EngineRequestContext, EngineSupervisor } from "./engineSupervisor";
 import type { DeviceResourceSettings, DeviceResourceTopology } from "../shared/deviceResources";
+import { defaultDeviceAllocationEnabled, deviceTensorTransportSupported } from "../shared/deviceResources";
 import type { CachedSystemDeviceTelemetry } from "../shared/systemStats";
 import { validateDeviceResourceTopology } from "./deviceResourcePlan";
 import type { SpillPoolAuthority, SpillPoolSelection } from "./spillPoolAuthority";
@@ -36,13 +37,17 @@ function samePhysicalInterface(previous: DeviceResourceTopology, current: Device
   // Mutable free/allocated bytes are deliberately excluded. Stable physical
   // identity may keep a prior rate while a verified interface/group change may not.
   return Boolean(old && fresh && old.kind === fresh.kind && old.backend === fresh.backend
-    && old.memoryGroupId === fresh.memoryGroupId && old.unifiedMemory === fresh.unifiedMemory);
+    && old.memoryGroupId === fresh.memoryGroupId && old.unifiedMemory === fresh.unifiedMemory
+    && old.executionDevice === fresh.executionDevice && old.filesystemDeviceId === fresh.filesystemDeviceId
+    && old.totalBytes === fresh.totalBytes);
 }
 
 /** Main-owned OS/worker observations. Renderer requests never supply capacity figures. */
 export class DeviceResourceService {
   private readonly snapshots = new Map<string, DeviceResourceTopology>();
   private readonly pending = new Map<string, Promise<DeviceResourceTopology>>();
+  private readonly autoCalibrations = new Map<string, Promise<DeviceResourceTopology>>();
+  private readonly calibrated = new Set<string>();
   constructor(private readonly engine: Pick<EngineSupervisor, "request"> & Partial<Pick<EngineSupervisor, "requestLoadedRegionalExecution">>, private readonly defaultPoolDirectory: string,
     private readonly dependencies: DeviceResourceServiceDependencies = {}) {}
 
@@ -66,6 +71,38 @@ export class DeviceResourceService {
 
   async topology(request: DeviceTopologyRequest = {}): Promise<DeviceResourceTopology> {
     return this.collectTopology(request);
+  }
+
+  /** Auto calibrates selected heterogeneous pools once; discovery stays allocation-free.
+   * Measurements are migration-cost evidence, never capacity or neural-speed grants. */
+  async topologyForAuto(settings: DeviceResourceSettings): Promise<DeviceResourceTopology> {
+    const request = { storageDirectories: settings.storageDirectories };
+    const observed = await this.collectTopology(request);
+    const selected = observed.devices.filter(device => {
+      const choice = settings.allocations.find(entry => entry.deviceId === device.id);
+      const enabled = choice?.enabled ?? defaultDeviceAllocationEnabled(device);
+      if (!enabled) return false;
+      if (device.kind === "storage") return settings.allowStorageSpill && !device.readOnly
+        && settings.storageDirectories.includes(device.poolDirectory ?? "");
+      return device.kind === "ram" || device.nativeComputeSupported || deviceTensorTransportSupported(device);
+    });
+    if (selected.length < 2) return observed;
+    const signature = JSON.stringify([settings.storageDirectories, selected.map(device => [device.id, device.kind, device.backend,
+      device.executionDevice, device.memoryGroupId, device.totalBytes, device.filesystemDeviceId]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
+    const pending = this.autoCalibrations.get(signature);
+    if (pending) return structuredClone(await pending);
+    // An explicit Measure can fill the same cache. Missing evidence never turns
+    // into a repeated benchmark on every slider edit or an invented fast tier.
+    if (this.calibrated.has(signature) || selected.every(device => device.measurement
+      && (device.kind !== "storage" || device.readMeasurement)) && selected.every(device => device.kind === "storage" || device.kind === "ram"
+        || observed.links.some(link => link.from === "ram:system" && link.to === device.id && link.measurement)
+        && observed.links.some(link => link.to === "ram:system" && link.from === device.id && link.measurement))) return observed;
+    const operation = this.collectTopology({ ...request, measure: true }, undefined, "auto-tiering", 512 * 1024, selected.map(device => device.id))
+      .catch(() => ({ ...observed, warnings: [...observed.warnings,
+        "Automatic tier calibration was unavailable. Existing limits and conservative placement remain in effect; Measure transfer rates retries it."] }));
+    this.autoCalibrations.set(signature, operation);
+    try { return structuredClone(await operation); }
+    finally { this.calibrated.add(signature); this.autoCalibrations.delete(signature); }
   }
 
   /** Exact existing pool-owner cache only. Never discover, refresh or start a worker. */
@@ -94,7 +131,8 @@ export class DeviceResourceService {
   }
 
   private async collectTopology(request: DeviceTopologyRequest,
-    loadedDispatch?: (params: Record<string, unknown>, timeout: number) => Promise<unknown>, ownerKey = "ordinary"): Promise<DeviceResourceTopology> {
+    loadedDispatch?: (params: Record<string, unknown>, timeout: number) => Promise<unknown>, ownerKey = "ordinary",
+    maximumProbeBytes = 32 * 1024 * 1024, probeDeviceIds?: string[]): Promise<DeviceResourceTopology> {
     if (!request || typeof request !== "object" || Array.isArray(request)
       || Object.keys(request).some((key) => !["measure", "storageDirectories"].includes(key))) throw new Error("Invalid device topology request.");
     if (request.measure !== undefined && typeof request.measure !== "boolean") throw new Error("Device measurement must be an explicit switch.");
@@ -110,13 +148,16 @@ export class DeviceResourceService {
     const key = JSON.stringify(directories);
     // An explicit measurement must never attach to an in-flight discovery
     // that promised no probes. Equal measurement requests still coalesce.
-    const pendingKey = `${ownerKey}:${request.measure === true ? "measure" : "discover"}:${key}`;
+    const probeKey = request.measure === true ? JSON.stringify([maximumProbeBytes,
+      probeDeviceIds ? [...probeDeviceIds].sort() : null]) : "";
+    const pendingKey = `${ownerKey}:${request.measure === true ? "measure" : "discover"}:${key}:${probeKey}`;
     const existing = this.pending.get(pendingKey);
     if (existing) return structuredClone(await existing);
     const operation = (async () => {
       const params = {
         measure: request.measure === true, storageDirectories: directories,
-        probeBudgetBytes: Math.max(0, Math.min(32 * 1024 * 1024, Math.floor(freemem() / 16)))
+        probeBudgetBytes: Math.max(0, Math.min(maximumProbeBytes, Math.floor(freemem() / 16))),
+        ...(probeDeviceIds ? { probeDeviceIds } : {})
       };
       const raw = loadedDispatch ? await loadedDispatch(params, request.measure ? 120_000 : 30_000)
         : await this.engine.request<unknown>("hardware_topology", params, request.measure ? 120_000 : 30_000, undefined, "background");
@@ -142,13 +183,26 @@ export class DeviceResourceService {
           if (device.kind === "storage") device.memoryGroupId = "darwin:storage-unverified";
         }
       }
+      // Authority reconciliation can yield while an explicit measurement finishes.
+      // Merge against the latest cache only after it, so an older discovery does
+      // not erase the calibration and then suppress Auto's next attempt.
+      await this.dependencies.spillAuthority?.observeVolumes(profile);
       const previous = this.snapshots.get(key);
-      if (!request.measure && previous) {
+      if (previous) {
+        // Auto probes only its selected interfaces. Preserve a different
+        // already-calibrated tier, but never conceal failure on a tier this
+        // request actually tried to measure. Explicit Measure still refreshes all.
+        const probed = request.measure && probeDeviceIds ? new Set(probeDeviceIds) : undefined;
+        const hostIds = new Set(profile.devices.filter(device => device.kind === "ram").map(device => device.id));
         for (const device of profile.devices) {
+          if (request.measure && (!probed || probed.has(device.id))) continue;
           const old = previous.devices.find((entry) => entry.id === device.id && entry.memoryGroupId === device.memoryGroupId);
           if (!device.measurement && old?.measurement && samePhysicalInterface(previous, profile, device.id)) device.measurement = old.measurement;
+          if (!device.readMeasurement && old?.readMeasurement && samePhysicalInterface(previous, profile, device.id)) device.readMeasurement = old.readMeasurement;
         }
         for (const link of profile.links) {
+          if (request.measure && (!probed || probed.has(link.from) && probed.has(link.to)
+            && (hostIds.has(link.from) || hostIds.has(link.to)))) continue;
           const old = previous.links.find((entry) => entry.from === link.from && entry.to === link.to);
           if (!link.measurement && old?.measurement && old.peerAccess === link.peerAccess
             && old.unavailableReason === link.unavailableReason
@@ -157,7 +211,6 @@ export class DeviceResourceService {
         }
       }
       const validated = validateDeviceResourceTopology(profile);
-      this.dependencies.spillAuthority?.observeVolumes(validated);
       this.snapshots.set(key, validated);
       return validated;
     })();

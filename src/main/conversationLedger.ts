@@ -11,6 +11,10 @@ import type {
   ThoughtTrace
 } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
+import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
+import { CHAT_CLEANED_PLACEHOLDER, codePointOffsets, type ChatCleanupMarker, type ChatCleanupReceipt,
+  type NativeUnlearningSourceSelection } from "../shared/unlearningSources";
+import { nativeCandidateArgumentsJson } from "../shared/nativeCandidateTool";
 
 const FORMAT = "omni-conversation-ledger";
 const ZERO_HASH = "0".repeat(64);
@@ -33,6 +37,48 @@ interface LedgerRow {
   previous_sha256: string;
   row_sha256: string;
 }
+
+export interface ConversationCleanupSource {
+  store: "host-message" | "host-action" | "host-trace";
+  id: string; logicalId: string; sha256: string; text: string; sequence: number;
+  mode: "spans" | "whole-record"; messageId?: string; turnId?: string;
+  pendingDelivery?: true;
+}
+export interface ConversationCleanupTokenCount {
+  format: "omni-native-unlearning-token-count"; version: 1; brainId: string; requestId: string; inputSha256: string;
+  tokenizerFingerprint: string; parameterChecksumBefore: string; parameterChecksumAfter: string;
+  blocks: Array<{ id: string; beforeTokens: number; afterTokens: number; removedTokens: number }>;
+  removedTokens: number; totalBeforeTokens: number; totalAfterTokens: number;
+  countingBasis: ChatCleanupMarker["countingBasis"]; learningPerformed: false; contextRetained: false;
+}
+export interface ConversationCleanupPlan {
+  brainId: string; operationId: string; tokenRequestId: string;
+  head: { headSequence: number; headSha256: string; suffixStartSequence: number };
+  blocks: Array<{ id: string; beforeText: string; afterText: typeof CHAT_CLEANED_PLACEHOLDER }>;
+}
+export interface PreparedConversationCleanup extends ConversationCleanupPlan {
+  selected: NativeUnlearningSourceSelection[];
+  removedTokens: number; replacedBlocks: number; removedMessages: number; tokenizerFingerprint: string;
+}
+interface CleanupDraft {
+  ledgerPath: string; rows: LedgerRow[];
+  changes: Map<number, { content: string; blocks: Array<{ id: string; start: number; end: number; kind: "span" | "suffix" }>; suffix: boolean }>;
+  suppressed: Set<number>; selected: NativeUnlearningSourceSelection[]; suffixTurns: Set<string>; extraLogicalIds: string[];
+}
+const cleanupDrafts = new WeakMap<ConversationCleanupPlan, CleanupDraft>();
+const preparedCleanups = new WeakMap<PreparedConversationCleanup, { draft: CleanupDraft; rows: LedgerRow[] }>();
+export class ConversationCleanupConflict extends Error {}
+/** Issued only inside the held SQLite transaction, before its first write. */
+export class ConversationCleanupHeadConflict extends ConversationCleanupConflict {}
+
+function logicalEntry(kind: LedgerRow["kind"], payload: Record<string, unknown>, fallback: string): string {
+  return typeof payload.id === "string" ? `${kind}:${payload.id}` : fallback;
+}
+function payloadTurn(payload: Record<string, unknown>): string | undefined {
+  const value = payload.turnId ?? payload.turn_id ?? payload.chatTurnId;
+  return typeof value === "string" && value ? value : undefined;
+}
+function pointLength(text: string): number { let count = 0; for (const _character of text) count++; return count; }
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -182,11 +228,24 @@ function idempotentProjectionDrift(
 }
 
 export class ConversationLedger {
+  static payloadSha256(value: unknown): string { return sha256(JSON.stringify(cleanOperationalPayload(value))); }
+  static logicalId(kind: LedgerRow["kind"], value: Record<string, unknown>, fallback: string): string { return logicalEntry(kind, value, fallback); }
   private constructor(
     readonly path: string,
     readonly brainId: string,
     private readonly database: DatabaseSync
   ) {}
+
+  /** Same presentation methods, but no migration/create/write during an
+   * already admitted original-output read of the current outer document. */
+  static forChatOutputRead(read: ChatOutputDocumentRead): ConversationLedger {
+    if (!(read instanceof ChatOutputDocumentRead)) throw new Error("Conversation hydration needs its actual admitted output read.");
+    read.requireAdmitted();
+    const database = read.database("conversation"), brainId = read.source.target.brainId;
+    if (database.prepare("SELECT value FROM meta WHERE key='brainId'").get()?.value !== brainId)
+      throw new Error("Current chat conversation belongs to another saved instance.");
+    return new ConversationLedger(join(read.source.brainDirectory, "conversation", "ledger.sqlite3"), brainId, database);
+  }
 
   static async open(brainDirectory: string, brainId: string): Promise<ConversationLedger> {
     if (!SAFE_ID.test(brainId)) throw new Error("Invalid conversation ledger brain id.");
@@ -216,6 +275,15 @@ export class ConversationLedger {
         ON entries(kind, sequence DESC);
       CREATE INDEX IF NOT EXISTS entries_created_sequence
         ON entries(created_at, sequence);
+      CREATE TABLE IF NOT EXISTS cleanup_redactions (
+        logical_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, replacement_sha256 TEXT
+      );
+      CREATE TABLE IF NOT EXISTS cleanup_turns (
+        turn_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cleanup_operations (
+        operation_id TEXT PRIMARY KEY, receipt_json TEXT NOT NULL
+      );
     `);
     const stored = database.prepare("SELECT value FROM meta WHERE key='brainId'").get() as
       { value?: string } | undefined;
@@ -363,7 +431,13 @@ export class ConversationLedger {
   }
 
   append(entries: Appendable[]): ConversationLedgerSummary {
-    if (!entries.length) return this.summary();
+    this.appendRows(entries);
+    return this.summary();
+  }
+
+  /** Same durable append, for callers that verify/report the completed ledger separately. */
+  appendRows(entries: Appendable[]): void {
+    if (!entries.length) return;
     const last = this.database.prepare(
       "SELECT sequence,row_sha256 FROM entries ORDER BY sequence DESC LIMIT 1"
     ).get() as { sequence?: number; row_sha256?: string } | undefined;
@@ -388,6 +462,13 @@ export class ConversationLedger {
     this.database.exec("BEGIN IMMEDIATE");
     try {
       for (const entry of entries) {
+        const incoming = entry.value as unknown as Record<string, unknown>;
+        // A later action revision has a different entry_key. Fence its stable
+        // logical identity/turn instead of permitting forgotten operands to
+        // reappear through progress updates or legacy document backfill.
+        if (this.database.prepare("SELECT 1 FROM cleanup_redactions WHERE logical_id=?")
+          .get(logicalEntry(entry.kind, incoming, entryKey(entry))) || payloadTurn(incoming) &&
+          this.database.prepare("SELECT 1 FROM cleanup_turns WHERE turn_id=?").get(payloadTurn(incoming)!)) continue;
         if (entry.kind === "action" && entry.value.replyAnchor) {
           const anchor = entry.value.replyAnchor;
           if (!anchor.messageId || anchor.turnId !== entry.value.chatTurnId ||
@@ -468,10 +549,15 @@ export class ConversationLedger {
       this.database.exec("ROLLBACK");
       throw error;
     }
-    return this.summary();
   }
 
   backfill(messages: ChatMessage[], traces: ThoughtTrace[]): ConversationLedgerSummary {
+    this.backfillRows(messages, traces);
+    return this.summary();
+  }
+
+  /** Same chronological insert, for callers that report the settled ledger separately. */
+  backfillRows(messages: ChatMessage[], traces: ThoughtTrace[]): void {
     const combined = [
       ...messages.map((value, index) => ({
         entry: { kind: "message" as const, value },
@@ -493,7 +579,7 @@ export class ConversationLedger {
         left.sourceIndex - right.sourceIndex ||
         left.entry.value.id.localeCompare(right.entry.value.id);
     });
-    return this.append(combined.map((item) => item.entry));
+    this.appendRows(combined.map((item) => item.entry));
   }
 
   summary(): ConversationLedgerSummary {
@@ -505,9 +591,6 @@ export class ConversationLedger {
         MAX(attention_epoch) attention_epoch
       FROM entries
     `).get() as Record<string, number | null>;
-    const head = this.database.prepare(
-      "SELECT sequence,row_sha256 FROM entries ORDER BY sequence DESC LIMIT 1"
-    ).get() as { sequence?: number; row_sha256?: string } | undefined;
     return {
       format: FORMAT,
       formatVersion: 1,
@@ -515,10 +598,16 @@ export class ConversationLedger {
       messageCount: Number(counts.messages ?? 0),
       actionCount: Number(counts.actions ?? 0),
       traceCount: Number(counts.traces ?? 0),
-      headSequence: Number(head?.sequence ?? 0),
-      headSha256: head?.row_sha256 ?? ZERO_HASH,
+      ...this.readHead(),
       attentionEpoch: Number(counts.attention_epoch ?? 0)
     };
+  }
+
+  private readHead(): Pick<ConversationLedgerSummary, "headSequence" | "headSha256"> {
+    const head = this.database.prepare(
+      "SELECT sequence,row_sha256 FROM entries ORDER BY sequence DESC LIMIT 1"
+    ).get() as { sequence?: number; row_sha256?: string } | undefined;
+    return { headSequence: Number(head?.sequence ?? 0), headSha256: head?.row_sha256 ?? ZERO_HASH };
   }
 
   private presentRow(row: LedgerRow): ConversationLedgerEntry {
@@ -556,22 +645,21 @@ export class ConversationLedger {
     rows.reverse();
     const entries = rows.map((row) => this.presentRow(row));
     const first = entries[0]?.sequence;
-    const older = first === undefined
-      ? 0
-      : Number((this.database.prepare(`
-          SELECT COUNT(*) count FROM entries
-          WHERE sequence < ? AND kind IN ('message','action')
-        `).get(first) as { count: number }).count);
-    const summary = this.summary();
+    const older = first !== undefined && this.database.prepare(`
+      SELECT 1 FROM entries WHERE sequence < ? AND kind IN ('message','action') LIMIT 1
+    `).get(first) !== undefined;
+    const total = this.database.prepare(`
+      SELECT COUNT(*) count FROM entries WHERE kind IN ('message','action')
+    `).get() as { count: number };
+    const head = this.readHead();
     return {
       brainId: this.brainId,
       entries,
-      totalEntries: summary.messageCount + summary.actionCount,
-      hasOlder: older > 0,
+      totalEntries: Number(total.count),
+      hasOlder: older,
       ...(beforeSequence !== undefined ? { beforeSequence } : {}),
-      ...(older > 0 && first !== undefined ? { nextBeforeSequence: first } : {}),
-      headSequence: summary.headSequence,
-      headSha256: summary.headSha256
+      ...(older && first !== undefined ? { nextBeforeSequence: first } : {}),
+      ...head
     };
   }
 
@@ -610,8 +698,7 @@ export class ConversationLedger {
       hasOlder: entries.length === limit,
       ...(beforeSequence !== undefined ? { beforeSequence } : {}),
       ...(entries[0] ? { nextBeforeSequence: entries[0].sequence } : {}),
-      headSequence: this.summary().headSequence,
-      headSha256: this.summary().headSha256
+      ...this.readHead()
     };
   }
 
@@ -621,6 +708,282 @@ export class ConversationLedger {
       "SELECT * FROM entries ORDER BY sequence DESC LIMIT ?"
     ).all(limit) as unknown as LedgerRow[];
     return rows.reverse().map((row) => this.presentRow(row));
+  }
+
+  /** Full, pageable exact source inventory. Paging never truncates a record or
+   * caps how much history the caller may visit. No deletion authority here. */
+  cleanupInventory(beforeSequence?: number, limitValue = 80): {
+    head: { headSequence: number; headSha256: string }; records: ConversationCleanupSource[]; nextBeforeSequence?: number;
+  } {
+    const before = beforeSequence ?? Number.MAX_SAFE_INTEGER, limit = Math.max(1, Math.min(200, Math.floor(limitValue)));
+    if (!Number.isSafeInteger(before) || before < 1) throw new Error("Cleanup source cursor is invalid.");
+    const rows = this.database.prepare("SELECT * FROM entries WHERE sequence<? ORDER BY sequence DESC LIMIT ?")
+      .all(before, limit) as unknown as LedgerRow[];
+    const records = rows.reverse().map(row => {
+      this.presentRow(row);
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const text = row.kind === "message" ? payload.content : row.payload_json;
+      if (typeof text !== "string") throw new Error("Cleanup source has no exact text projection.");
+      return { store: `host-${row.kind}` as ConversationCleanupSource["store"], id: row.entry_key,
+        logicalId: logicalEntry(row.kind, payload, row.entry_key), sha256: row.payload_sha256, text, sequence: row.sequence,
+        mode: row.kind === "message" ? "spans" as const : "whole-record" as const,
+        ...(row.kind === "message" && typeof payload.id === "string" ? { messageId: payload.id } : {}),
+        ...((payload.deliveryReceipt as ChatMessage["deliveryReceipt"])?.presentationOnly &&
+          ["pending", "queued"].includes((payload.deliveryReceipt as NonNullable<ChatMessage["deliveryReceipt"]>).state) ? { pendingDelivery: true as const } : {}),
+        ...(payloadTurn(payload) ? { turnId: payloadTurn(payload) } : {}) };
+    });
+    // The inventory exposes the live head, not ledger-wide counts. A full
+    // census repeats this query at every page but still verifies each row.
+    return { head: this.readHead(), records,
+      ...(rows.length ? { nextBeforeSequence: rows[0]!.sequence } : {}) };
+  }
+
+  cleanupMemoryBytes(): number {
+    const row = this.database.prepare("SELECT COUNT(*) count,COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) bytes FROM entries")
+      .get() as { count: number; bytes: number };
+    return Number(row.bytes) * 16 + Number(row.count) * 4096 + 131_072;
+  }
+
+  cleanupRequestAnchor(requestTurnId: string): { id: string; messageId: string; sha256: string; sequence: number } {
+    if (!SAFE_ID.test(requestTurnId)) throw new Error("Invalid actual cleanup request turn.");
+    const rows = this.database.prepare("SELECT * FROM entries WHERE kind='message' AND json_extract(payload_json,'$.role')='human' " +
+      "AND COALESCE(json_extract(payload_json,'$.turnId'),json_extract(payload_json,'$.turn_id'))=? " +
+      "AND COALESCE(json_extract(payload_json,'$.deliveryReceipt.presentationOnly'),0)<>1 LIMIT 2")
+      .all(requestTurnId) as unknown as LedgerRow[];
+    if (rows.length !== 1) throw new Error("The actual deletion request has no unique committed human message anchor.");
+    const row = rows[0]!; this.presentRow(row); const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    if (typeof payload.id !== "string") throw new Error("The original human message has no stable source identity.");
+    return { id: row.entry_key, messageId: payload.id, sha256: row.payload_sha256, sequence: row.sequence };
+  }
+
+  /** Create an opaque, exact writer plan. The suffix anchor is an actual
+   * canonical human row resolved from the main-owned request turn, never a
+   * model-selected sequence. Private raw removed text is not persisted. */
+  planCleanup(operationId: string, selected: readonly NativeUnlearningSourceSelection[], requestTurnId: string,
+    extraLogicalIds: string[] = []): ConversationCleanupPlan {
+    if (!SAFE_ID.test(operationId) || !SAFE_ID.test(requestTurnId) || extraLogicalIds.some(value => !/^(?:message|action|trace):[^\0]+$/.test(value)))
+      throw new Error("Chat cleanup needs its actual operation/request identities.");
+    const head = this.integrity(), rows = this.database.prepare("SELECT * FROM entries ORDER BY sequence").all() as unknown as LedgerRow[];
+    const payloads = new Map(rows.map(row => [row.sequence, JSON.parse(row.payload_json) as Record<string, unknown>]));
+    // Match mergeChatMessagesForPresentation's canonical-over-delivery rule.
+    // Receipt revisions are physical duplicate sources, not extra visible
+    // utterances and therefore not extra removed-text tokenizer charges.
+    const canonicalTurns = new Set<string>(), canonicalIdentities = new Set<string>(), latestReceipts = new Map<string, LedgerRow>();
+    const receiptPriority: Record<string, number> = { queued: 0, pending: 1, steered: 2, suspended: 3, detached: 3, stopped: 3, cancelled: 3, failed: 3 };
+    for (const row of rows) if (row.kind === "message") {
+      const payload = payloads.get(row.sequence)!, receipt = payload.deliveryReceipt as ChatMessage["deliveryReceipt"];
+      if (payload.role === "human" && receipt?.presentationOnly !== true) {
+        if (payloadTurn(payload)) canonicalTurns.add(payloadTurn(payload)!);
+        canonicalIdentities.add(`${String(payload.createdAt)}\0${String(payload.content)}`);
+      }
+      if (receipt?.presentationOnly) {
+        const previous = latestReceipts.get(receipt.turnId), previousReceipt = previous ? payloads.get(previous.sequence)!.deliveryReceipt as NonNullable<ChatMessage["deliveryReceipt"]> : undefined;
+        if (!previousReceipt || receiptPriority[receipt.state]! > receiptPriority[previousReceipt.state]! ||
+            receiptPriority[receipt.state] === receiptPriority[previousReceipt.state] && Date.parse(receipt.updatedAt) >= Date.parse(previousReceipt.updatedAt))
+          latestReceipts.set(receipt.turnId, row);
+      }
+    }
+    const visibleMessages = new Set(rows.filter(row => {
+      if (row.kind !== "message") return false;
+      const payload = payloads.get(row.sequence)!, receipt = payload.deliveryReceipt as ChatMessage["deliveryReceipt"];
+      return !receipt?.presentationOnly || latestReceipts.get(receipt.turnId) === row && !canonicalTurns.has(receipt.turnId) &&
+        !canonicalIdentities.has(`${String(payload.createdAt)}\0${String(payload.content)}`);
+    }).map(row => row.sequence));
+    const protectedDrafts = new Set(rows.filter(row => {
+      if (row.kind !== "message") return false;
+      const payload = payloads.get(row.sequence)!, receipt = payload.deliveryReceipt as ChatMessage["deliveryReceipt"];
+      return receipt?.presentationOnly && ["queued", "pending"].includes(receipt.state) && receipt.turnId !== requestTurnId && !canonicalTurns.has(receipt.turnId);
+    }).map(row => row.sequence));
+    const anchors = rows.filter(row => row.kind === "message" && payloads.get(row.sequence)!.role === "human" &&
+      payloadTurn(payloads.get(row.sequence)!) === requestTurnId &&
+      !(payloads.get(row.sequence)!.deliveryReceipt as { presentationOnly?: boolean } | undefined)?.presentationOnly);
+    if (anchors.length !== 1) throw new Error("The actual deletion request has no unique committed human message anchor.");
+    const anchor = anchors[0]!, byKey = new Map(rows.map(row => [row.entry_key, row]));
+    const picked = new Map<string, NativeUnlearningSourceSelection>(), pickedActions = new Set<string>();
+    for (const source of selected) {
+      if (!["host-message", "host-action", "host-trace"].includes(source.store)) continue;
+      const row = byKey.get(source.id), payload = row ? payloads.get(row.sequence)! : undefined;
+      if (!row || source.store !== `host-${row.kind}` || source.sha256 !== row.payload_sha256 ||
+          source.logicalId !== logicalEntry(row.kind, payload!, row.entry_key) || picked.has(source.id))
+        throw new ConversationCleanupConflict("A selected chat source changed before cleanup.");
+      if (row.kind !== "message" && (source.suppress !== true || source.spans !== undefined))
+        throw new Error("Nonmessage chat cleanup requires an explicit whole-record selection.");
+      if (row.kind === "message" && (!source.spans?.length || source.suppress)) throw new Error("Message cleanup requires exact selected content spans.");
+      picked.set(source.id, structuredClone(source));
+      if (row.kind === "action") pickedActions.add(source.logicalId);
+    }
+    const blocks: ConversationCleanupPlan["blocks"] = [], changes: CleanupDraft["changes"] = new Map(), suppressed = new Set<number>(),
+      chosen: NativeUnlearningSourceSelection[] = [], suffixTurns = new Set<string>();
+    const selectedHumanTurns = new Set([...picked.values()].filter(source => source.store === "host-message")
+      .map(source => byKey.get(source.id)!).filter(row => payloads.get(row.sequence)!.role === "human" &&
+        !(payloads.get(row.sequence)!.deliveryReceipt as ChatMessage["deliveryReceipt"])?.presentationOnly)
+      .flatMap(row => payloadTurn(payloads.get(row.sequence)!) ?? []));
+    const blockId = (key: string): string => sha256(`${operationId}\0${key}`);
+    const markerLength = pointLength(CHAT_CLEANED_PLACEHOLDER);
+    let fullGroup: { id: string; block: ConversationCleanupPlan["blocks"][number] } | undefined;
+    for (const row of rows) {
+      const payload = payloads.get(row.sequence)!, logicalId = logicalEntry(row.kind, payload, row.entry_key);
+      if (protectedDrafts.has(row.sequence)) { fullGroup = undefined; continue; }
+      if (row.sequence >= anchor.sequence) {
+        const groupId = blockId("request-suffix"), turn = payloadTurn(payload); if (turn) suffixTurns.add(turn);
+        if (row === anchor) {
+          const text = rows.filter(item => item.sequence >= anchor.sequence && visibleMessages.has(item.sequence) && !protectedDrafts.has(item.sequence))
+            .map(item => String(payloads.get(item.sequence)!.content)).join("\n");
+          blocks.push({ id: groupId, beforeText: text, afterText: CHAT_CLEANED_PLACEHOLDER });
+          changes.set(row.sequence, { content: CHAT_CLEANED_PLACEHOLDER,
+            blocks: [{ id: groupId, start: 0, end: markerLength, kind: "suffix" }], suffix: true });
+        } else suppressed.add(row.sequence);
+        chosen.push({ store: `host-${row.kind}` as NativeUnlearningSourceSelection["store"], id: row.entry_key, logicalId,
+          sha256: row.payload_sha256, collapseGroupId: groupId, ...(turn ? { turnId: turn } : {}),
+          ...(row.kind === "message" && String(payload.content).length ? { spans: [{ start: 0, end: pointLength(String(payload.content)),
+            textSha256: sha256(String(payload.content)), placeholder: row === anchor }] } : { suppress: true }) });
+        continue;
+      }
+      const turn = payloadTurn(payload), receipt = payload.deliveryReceipt as ChatMessage["deliveryReceipt"];
+      if (row.kind === "message" && receipt?.presentationOnly && !visibleMessages.has(row.sequence) &&
+          (turn === requestTurnId || picked.has(row.entry_key) || turn && selectedHumanTurns.has(turn))) {
+        // Remove hidden delivery copies too, without converting them into
+        // new canonical bubbles or counting the same human content twice.
+        suppressed.add(row.sequence); const text = String(payload.content), group = turn === requestTurnId ? blockId("request-suffix") : undefined;
+        if (turn === requestTurnId) suffixTurns.add(turn);
+        chosen.push({ store: "host-message", id: row.entry_key, logicalId, sha256: row.payload_sha256,
+          ...(turn ? { turnId: turn } : {}), ...(group ? { collapseGroupId: group } : {}),
+          ...(text.length ? { spans: [{ start: 0, end: pointLength(text), textSha256: sha256(text), placeholder: false }] } : { suppress: true }) });
+        continue;
+      }
+      let source = picked.get(row.entry_key);
+      if (!source && row.kind === "action" && pickedActions.has(logicalId))
+        source = { store: "host-action", id: row.entry_key, logicalId, sha256: row.payload_sha256, suppress: true,
+          ...(payloadTurn(payload) ? { turnId: payloadTurn(payload) } : {}) };
+      if (row.kind !== "message") {
+        if (source) { suppressed.add(row.sequence); chosen.push(source); }
+        if (row.kind === "action" && !source) fullGroup = undefined;
+        continue;
+      }
+      if (!source) { fullGroup = undefined; continue; }
+      const text = String(payload.content), originalSpans = source.spans!, offsets = codePointOffsets(text, originalSpans);
+      for (let index = 0; index < offsets.length; index++) if (sha256(text.slice(offsets[index]!.start, offsets[index]!.end)) !== originalSpans[index]!.textSha256)
+        throw new ConversationCleanupConflict("A selected content span changed before cleanup.");
+      const merged: Array<{ start: number; end: number }> = [];
+      for (const span of originalSpans) {
+        const last = merged.at(-1); if (last?.end === span.start) last.end = span.end; else merged.push({ start: span.start, end: span.end });
+      }
+      const full = merged.length === 1 && merged[0]!.start === 0 && merged[0]!.end === pointLength(text);
+      if (full && fullGroup) {
+        fullGroup.block.beforeText += "\n" + text; suppressed.add(row.sequence);
+        chosen.push({ ...source, collapseGroupId: fullGroup.id, spans: originalSpans.map(span => ({ ...span, placeholder: false })) });
+        continue;
+      }
+      const mergedOffsets = codePointOffsets(text, merged); let content = "", previousOffset = 0, removedBefore = 0;
+      const markers: Array<{ id: string; start: number; end: number; kind: "span" }> = [];
+      for (let index = 0; index < merged.length; index++) {
+        const span = merged[index]!, offset = mergedOffsets[index]!, id = blockId(`${row.entry_key}:${span.start}:${span.end}`);
+        content += text.slice(previousOffset, offset.start) + CHAT_CLEANED_PLACEHOLDER; previousOffset = offset.end;
+        const start = span.start - removedBefore + index * markerLength;
+        markers.push({ id, start, end: start + markerLength, kind: "span" });
+        blocks.push({ id, beforeText: text.slice(offset.start, offset.end), afterText: CHAT_CLEANED_PLACEHOLDER });
+        removedBefore += span.end - span.start;
+      }
+      content += text.slice(previousOffset); changes.set(row.sequence, { content, blocks: markers, suffix: false });
+      chosen.push({ ...source, ...(full ? { collapseGroupId: markers[0]!.id } : {}) });
+      fullGroup = full ? { id: markers[0]!.id, block: blocks.at(-1)! } : undefined;
+    }
+    for (const block of blocks) Object.freeze(block); Object.freeze(blocks);
+    const plan: ConversationCleanupPlan = { brainId: this.brainId, operationId,
+      tokenRequestId: blockId(`token-count:${head.headSha256}:${sha256(nativeCandidateArgumentsJson({ blocks }))}`),
+      head: { headSequence: head.headSequence, headSha256: head.headSha256, suffixStartSequence: anchor.sequence }, blocks };
+    Object.freeze(plan.head); Object.freeze(plan);
+    cleanupDrafts.set(plan, { ledgerPath: this.path, rows, changes, suppressed, selected: chosen, suffixTurns, extraLogicalIds: [...extraLogicalIds] });
+    return plan;
+  }
+
+  finalizeCleanup(plan: ConversationCleanupPlan, tokenCount: ConversationCleanupTokenCount): PreparedConversationCleanup {
+    const draft = cleanupDrafts.get(plan);
+    const expectedInput = nativeCandidateArgumentsJson({ brainId: this.brainId, requestId: tokenCount.requestId, blocks: plan.blocks });
+    if (!draft || draft.ledgerPath !== this.path || plan.brainId !== this.brainId || tokenCount.requestId !== plan.tokenRequestId || tokenCount.format !== "omni-native-unlearning-token-count" ||
+        tokenCount.version !== 1 || tokenCount.brainId !== this.brainId || tokenCount.inputSha256 !== sha256(expectedInput) ||
+        !/^[a-f0-9]{64}$/.test(tokenCount.tokenizerFingerprint) || !/^[a-f0-9]{64}$/.test(tokenCount.parameterChecksumBefore) ||
+        tokenCount.parameterChecksumAfter !== tokenCount.parameterChecksumBefore || tokenCount.learningPerformed !== false || tokenCount.contextRetained !== false ||
+        tokenCount.countingBasis !== "sum-native-encode-removed-text-no-special-tokens" || tokenCount.blocks.length !== plan.blocks.length)
+      throw new Error("Chat cleanup lacks exact unchanged-parameter native tokenizer evidence for this private plan.");
+    const counts = new Map<string, number>(); let total = 0, afterTotal = 0;
+    for (let index = 0; index < plan.blocks.length; index++) {
+      const actual = tokenCount.blocks[index]!, expected = plan.blocks[index]!;
+      if (actual.id !== expected.id || counts.has(actual.id) || !Number.isSafeInteger(actual.beforeTokens) || actual.beforeTokens < 0 ||
+          !Number.isSafeInteger(actual.afterTokens) || actual.afterTokens < 0 || actual.removedTokens !== actual.beforeTokens)
+        throw new Error("Native removed-token counts differ from the exact cleanup blocks.");
+      counts.set(actual.id, actual.removedTokens); total += actual.removedTokens; afterTotal += actual.afterTokens;
+    }
+    if (!Number.isSafeInteger(total) || tokenCount.removedTokens !== total || tokenCount.totalBeforeTokens !== total || tokenCount.totalAfterTokens !== afterTotal)
+      throw new Error("Native removed-token totals are inconsistent.");
+    const selected = structuredClone(draft.selected), replacements = new Map<string, string>();
+    const rows = draft.rows.filter(row => !draft.suppressed.has(row.sequence)).map(row => {
+      const change = draft.changes.get(row.sequence); if (!change) return { ...row };
+      const original = JSON.parse(row.payload_json) as ChatMessage;
+      // A cleanup marker is a presentation projection, never a forged native
+      // input receipt or a retained link to forgotten media/self-report bytes.
+      const payload: ChatMessage = { id: original.id, role: original.role, content: change.content, createdAt: original.createdAt,
+        ...(original.turnId === undefined ? {} : { turnId: original.turnId }),
+        ...(original.attentionEpoch === undefined ? {} : { attentionEpoch: original.attentionEpoch }),
+        ...(original.status === undefined ? {} : { status: original.status }),
+        ...(!change.suffix && original.deliveryReceipt?.presentationOnly ? { deliveryReceipt: {
+          schemaVersion: 1, presentationOnly: true, turnId: original.deliveryReceipt.turnId,
+          state: original.deliveryReceipt.state, updatedAt: original.deliveryReceipt.updatedAt
+        } } : {}),
+        chatCleanup: { format: "omni-chat-cleanup-marker", version: 1, operationId: plan.operationId,
+          blocks: change.blocks.map(block => ({ ...block, removedTokens: counts.get(block.id)!, placeholder: CHAT_CLEANED_PLACEHOLDER })),
+          tokenizerFingerprint: tokenCount.tokenizerFingerprint, countingBasis: tokenCount.countingBasis, presentationOnly: true } };
+      const payloadJson = JSON.stringify(payload), payloadSha256 = sha256(payloadJson);
+      replacements.set(row.entry_key, payloadSha256); return { ...row, payload_json: payloadJson, payload_sha256: payloadSha256 };
+    });
+    for (const source of selected) if (replacements.has(source.id)) source.replacementSha256 = replacements.get(source.id)!;
+    const prepared: PreparedConversationCleanup = { ...plan, selected, removedTokens: total, replacedBlocks: plan.blocks.length,
+      removedMessages: draft.rows.filter(row => row.kind === "message" && (draft.suppressed.has(row.sequence) || draft.changes.get(row.sequence)?.content === CHAT_CLEANED_PLACEHOLDER)).length,
+      tokenizerFingerprint: tokenCount.tokenizerFingerprint };
+    preparedCleanups.set(prepared, { draft, rows }); return prepared;
+  }
+
+  commitCleanup(prepared: PreparedConversationCleanup, fence: { revision: number; selectionSha256: string }): ChatCleanupReceipt {
+    const binding = preparedCleanups.get(prepared);
+    if (!binding || binding.draft.ledgerPath !== this.path || prepared.brainId !== this.brainId ||
+        !Number.isSafeInteger(fence.revision) || fence.revision < 1 || !/^[a-f0-9]{64}$/.test(fence.selectionSha256))
+      throw new Error("Chat cleanup requires its actual prepared writer plan and durable source fence.");
+    const receipt: ChatCleanupReceipt = { format: "omni-chat-cleanup-receipt", version: 1, brainId: this.brainId, operationId: prepared.operationId,
+      removedTokens: prepared.removedTokens, replacedBlocks: prepared.replacedBlocks, removedMessages: prepared.removedMessages,
+      tokenizerFingerprint: prepared.tokenizerFingerprint, countingBasis: "sum-native-encode-removed-text-no-special-tokens",
+      sourceFenceRevision: fence.revision, selectionSha256: fence.selectionSha256, committed: true };
+    this.database.exec("PRAGMA secure_delete=ON; BEGIN IMMEDIATE");
+    try {
+      const current = this.integrity();
+      if (current.headSequence !== prepared.head.headSequence || current.headSha256 !== prepared.head.headSha256)
+        throw new ConversationCleanupHeadConflict("Chat changed while native token counting was in progress; recapture the cleanup cutoff.");
+      this.database.exec("DELETE FROM entries");
+      const insert = this.database.prepare("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)"); let previous = ZERO_HASH, sequence = 0;
+      for (const row of binding.rows) {
+        const base = { ...row, sequence: ++sequence, previous_sha256: previous }, rowSha256 = rowHash(base);
+        insert.run(base.sequence, base.entry_key, base.kind, base.created_at, base.attention_epoch,
+          base.payload_json, base.payload_sha256, base.previous_sha256, rowSha256); previous = rowSha256;
+      }
+      const redact = this.database.prepare("INSERT OR REPLACE INTO cleanup_redactions VALUES(?,?,?)");
+      for (const source of prepared.selected) redact.run(source.logicalId, prepared.operationId, source.replacementSha256 ?? null);
+      for (const logicalId of binding.draft.extraLogicalIds) redact.run(logicalId, prepared.operationId, null);
+      for (const turnId of binding.draft.suffixTurns) this.database.prepare("INSERT OR REPLACE INTO cleanup_turns VALUES(?,?)").run(turnId, prepared.operationId);
+      this.database.prepare("INSERT INTO cleanup_operations VALUES(?,?)").run(prepared.operationId, JSON.stringify(receipt));
+      this.database.exec("COMMIT");
+    } catch (error) { this.database.exec("ROLLBACK"); throw error; }
+    preparedCleanups.delete(prepared); cleanupDrafts.delete(prepared); this.integrity();
+    return receipt;
+  }
+
+  cleanupReceipt(operationId: string): ChatCleanupReceipt | undefined {
+    if (!SAFE_ID.test(operationId)) throw new Error("Invalid chat cleanup operation.");
+    const row = this.database.prepare("SELECT receipt_json FROM cleanup_operations WHERE operation_id=?").get(operationId) as { receipt_json: string } | undefined;
+    if (!row) return undefined;
+    const receipt = JSON.parse(row.receipt_json) as ChatCleanupReceipt;
+    if (receipt.format !== "omni-chat-cleanup-receipt" || receipt.version !== 1 || receipt.brainId !== this.brainId || receipt.operationId !== operationId ||
+        receipt.committed !== true || !/^[a-f0-9]{64}$/.test(receipt.selectionSha256) || !Number.isSafeInteger(receipt.sourceFenceRevision) ||
+        receipt.sourceFenceRevision < 1) throw new Error("Committed chat cleanup evidence is invalid.");
+    return receipt;
   }
 
   integrity(): ConversationLedgerSummary {

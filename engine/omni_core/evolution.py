@@ -173,10 +173,106 @@ def _benchmark_payload(manifest: Mapping[str, Any]) -> Dict[str, Any]:
     # additionally bind complete metadata/context/lineage against tampering.
     if "parentMetadataSha256" in manifest:
         payload["parentMetadataSha256"] = manifest["parentMetadataSha256"]
-    for key in ("geometryRetentionPolicy", "geometryMigration", "geometryHoldouts"):
+    for key in ("geometryRetentionPolicy", "geometryMigration", "geometryHoldouts", "weightPatchSha256", "weightPatchAdmission",
+                "napBefore", "napRecipe", "napDevelopmentSha256", "napHoldoutBenchmarkSha256",
+                "practiceManifest", "practiceBefore", "practiceHoldouts"):
         if key in manifest:
             payload[key] = manifest[key]
     return payload
+
+
+def _nap_candidate(record: Mapping[str, Any], baseline: Mapping[str, Any]) -> bool:
+    """Do not let an edited proposal silently demote a Nap to legacy training."""
+    requested = "napBefore" in baseline or any(key in record for key in ("napRequested", "nap", "napTrainingProofSha256"))
+    if requested and (record.get("napRequested") is not True or "napBefore" not in baseline
+        or record.get("nap") != record.get("training", {}).get("nap")):
+        raise ValueError("Nap candidate lost its protected method identity")
+    return requested
+
+
+def _nap_non_regression(value: float, baseline: float) -> bool:
+    return math.isfinite(value) and math.isfinite(baseline) and value <= baseline + 1e-12
+
+
+PRACTICE_CHECKS = ("practiceCompleted", "practiceUnchangedNonTargets", "practiceHeldOut", "practiceSourcesIndependent",
+    "practicePolicyBound", "practicePreservedSuccesses", "practiceStrictImprovement")
+
+
+def _practice_candidate(record: Mapping[str, Any], baseline: Mapping[str, Any]) -> bool:
+    requested = "practiceBefore" in baseline or any(key in record for key in ("practiceRequested", "practice", "practiceTrainingProofSha256"))
+    if requested and (record.get("practiceRequested") is not True or "practiceBefore" not in baseline
+            or "practiceManifest" not in baseline or record.get("practice") != record.get("training", {}).get("practice")
+            or "napBefore" in baseline or record.get("napRequested") is True):
+        raise ValueError("Autonomous practice lost its separate protected candidate identity")
+    return requested
+
+
+def _practice_request(*, practice, nap, nap_development, texts, source_ids, epochs, latent_replay,
+        architecture_change, weight_patch, geometry_holdouts):
+    if type(practice) is not bool: raise ValueError("practice must be boolean")
+    if practice and (nap or nap_development is not None or texts or source_ids or type(epochs) is not int or epochs != 1
+            or latent_replay or architecture_change is not None or weight_patch is not None or geometry_holdouts is not None):
+        raise ValueError("Autonomous practice uses its own frozen generated tasks; it cannot combine another training, Nap, patch or holdout request")
+
+
+def _practice_evaluation_receipt(prepared, value):
+    from .autonomous_practice import validate_prepared
+    from .autonomous_practice_tasks import create_practice_contract
+    validate_prepared(prepared)
+    def digest(item): return type(item) is str and len(item) == 64 and all(char in "0123456789abcdef" for char in item)
+    if (type(value) is not dict or value.get("complete") is not True or value.get("manifestSha256") != prepared["manifestSha256"]
+            or not digest(value.get("policySha256")) or type(value.get("episodes")) is not list
+            or len(value["episodes"]) != len(prepared["holdoutTasks"])):
+        raise ValueError("Practice evaluation omitted its frozen independently generated whole-task contracts")
+    train_fixtures = {create_practice_contract(row["seed"], family=row["family"]).fixture_sha256 for row in prepared["trainingTasks"]}
+    attempts, fixtures = set(), set()
+    for task, episode in zip(prepared["holdoutTasks"], value["episodes"]):
+        contract = create_practice_contract(task["seed"], family=task["family"])
+        if (type(episode) is not dict or episode.get("task") != task or episode.get("contractSha256") != contract.digest
+                or episode.get("fixtureSha256") != contract.fixture_sha256 or episode.get("verifierSha256") != contract.verifier_sha256
+                or episode.get("policyBound") is not True or episode.get("policySha256") != value["policySha256"]
+                or type(episode.get("strictSuccess")) is not bool or type(episode.get("passedChecks")) is not int
+                or type(episode.get("totalChecks")) is not int or not 0 <= episode["passedChecks"] <= episode["totalChecks"]
+                or episode["totalChecks"] < 1 or episode["strictSuccess"] and episode["passedChecks"] != episode["totalChecks"]
+                or type(episode.get("samplingSeed")) is not int or not 0 <= episode["samplingSeed"] < (1 << 63)
+                or episode["samplingSeed"] != int(_json_sha256([contract.digest, "holdout"])[:13], 16)
+                or type(episode.get("attemptId")) is not str or not episode["attemptId"] or episode["attemptId"] in attempts
+                or type(episode.get("attemptPath")) is not str or not episode["attemptPath"].startswith("practice/holdout-")
+                or len(episode["attemptPath"][len("practice/holdout-"):]) != 32
+                or any(char not in "0123456789abcdef" for char in episode["attemptPath"][len("practice/holdout-"):])
+                or episode.get("terminalReason") not in {"actor-finish", "task-turn-budget"}
+                or episode["strictSuccess"] and episode["terminalReason"] != "actor-finish"
+                or not digest(episode.get("trajectorySha256")) or not digest(episode.get("outputSha256"))):
+            raise ValueError("Practice evaluation lost actual policy-bound whole-task verification evidence")
+        if contract.fixture_sha256 in train_fixtures or contract.fixture_sha256 in fixtures:
+            raise ValueError("Practice held-out fixtures overlap training or another held-out case")
+        attempts.add(episode["attemptId"]); fixtures.add(contract.fixture_sha256)
+    if type(value.get("strictSuccesses")) is not int or value["strictSuccesses"] != sum(row["strictSuccess"] for row in value["episodes"]):
+        raise ValueError("Practice strict-success count differs from its actual verified tasks")
+    return value
+
+
+def _practice_evaluation_checks(prepared, baseline, candidate):
+    before, after = _practice_evaluation_receipt(prepared, baseline), _practice_evaluation_receipt(prepared, candidate)
+    if (any(left["samplingSeed"] != right["samplingSeed"] for left, right in zip(before["episodes"], after["episodes"]))
+            or {row["attemptId"] for row in before["episodes"]} & {row["attemptId"] for row in after["episodes"]}):
+        raise ValueError("Practice comparison did not independently replay the same frozen tasks and sampling seeds")
+    return {"practiceHeldOut": True, "practiceSourcesIndependent": True, "practicePolicyBound": True,
+        "practicePreservedSuccesses": all(not left["strictSuccess"] or right["strictSuccess"]
+            for left, right in zip(before["episodes"], after["episodes"])),
+        "practiceStrictImprovement": after["strictSuccesses"] > before["strictSuccesses"]}
+
+
+def _practice_evaluation_metrics(candidate, directory, prepared, *, cancel_check=None):
+    from .autonomous_practice import evaluate_practice
+    from .autonomous_practice_proof import verify_practice_evaluation_files
+    before = candidate.parameter_checksum()
+    value = _practice_evaluation_receipt(prepared, evaluate_practice(candidate, directory, prepared, cancelled=cancel_check))
+    verify_practice_evaluation_files(prepared, value, evidence_directory=directory,
+        resource_policy=candidate.resource_policy, cancelled=cancel_check)
+    if candidate.parameter_checksum() != before:
+        raise ValueError("Practice whole-task evaluation altered learned native parameters")
+    return value
 
 
 def _validate_json(value: Any, label: str) -> Any:
@@ -322,9 +418,12 @@ def measured_process_comparison(*, passed, wall_seconds, statistics=None, parent
 
 
 def _bundle_checksum(engine_path: Path) -> str:
+    from .basic_evolution_checkpoint import is_basic_checkpoint, basic_bundle_checksum, evolution_tensor_files
+    if is_basic_checkpoint(engine_path):
+        return basic_bundle_checksum(engine_path)
     digest = hashlib.sha256()
-    for filename, prefix in (("core.safetensors", "core:"), ("plasticity.safetensors", "plasticity:")):
-        reader = BoundedTensorFile(engine_path / filename)
+    for tensor_path, prefix in evolution_tensor_files(engine_path):
+        reader = BoundedTensorFile(tensor_path)
         for key, spec in reader.specs.items():
             digest.update((prefix + key).encode("utf-8"))
             digest.update(str(spec.shape).encode("ascii"))
@@ -356,13 +455,16 @@ def _substrate_content_checksum(engine_path: Path) -> str:
 
 
 def _architecture_signature(engine_path: Path) -> Dict[str, Any]:
+    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
     metadata = read_json(engine_path / "brain.json")
+    basic = is_basic_checkpoint(engine_path)
     tensors = {
         prefix + name: spec
-        for filename, prefix in (("core.safetensors", "core:"), ("plasticity.safetensors", "plasticity:"))
-        for name, spec in file_tensor_inventory(engine_path / filename).items()
+        for tensor_path, prefix in evolution_tensor_files(engine_path)
+        for name, spec in file_tensor_inventory(tensor_path).items()
     }
     return {
+        **({"nativeFormat": "basic-ternary", "nativeArchitecture": metadata["config"]["native_architecture"]} if basic else {}),
         "fixedTensors": {
             name: {
                 "shape": tensor["shape"],
@@ -384,7 +486,7 @@ def _architecture_signature(engine_path: Path) -> Dict[str, Any]:
         },
         "tensorInventory": {name: {"shape": tensor["shape"], "dtype": tensor["dtype"]} for name, tensor in sorted(tensors.items())},
         "expertCount": int(metadata.get("expert_count", 0)),
-        "expertFormat": "ternary-residual-expert-v1",
+        "expertFormat": "basic-native-regions-v1" if basic else "ternary-residual-expert-v1",
         "layers": int(metadata.get("config", {}).get("n_layers", 0)),
         "routerNeurons": int(metadata.get("config", {}).get("router_neurons", 0)),
         "expertRoutingBaselineCount": int(metadata.get("config", {}).get("expert_routing_baseline_count", -1)),
@@ -416,6 +518,10 @@ def _architecture_compatible(
     mutation: Optional[Mapping[str, Any]],
     geometry_inventory: Optional[Mapping[str, Any]] = None,
 ) -> bool:
+    if baseline.get("nativeFormat") == "basic-ternary" or candidate.get("nativeFormat") == "basic-ternary":
+        # Direct edits preserve the complete Basic6/7 declaration and tensor
+        # layout. No implicit conversion or geometry migration is admitted.
+        return mutation is None and baseline == candidate
     if mutation is not None and mutation.get("mutation") in {"resize-width", "repartition-heads"}:
         try:
             before_geometry = {key: baseline["headGeometry"][key] for key in ("d_model", "d_ff", "n_heads", "idea_dim")}
@@ -509,7 +615,13 @@ def _architecture_compatible(
 
 
 def _tensor_resources(engine_path: Path) -> Dict[str, int]:
-    specs = [spec for filename in ("core.safetensors", "plasticity.safetensors") for spec in BoundedTensorFile(engine_path / filename).specs.values()]
+    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
+    tensor_files = evolution_tensor_files(engine_path)
+    specs = [spec for path, _prefix in tensor_files for spec in BoundedTensorFile(path).specs.values()]
+    if is_basic_checkpoint(engine_path):
+        return {"tensorCount": len(specs), "elementCount": sum(spec.numel for spec in specs),
+            "tensorBytes": sum(spec.byte_count for spec in specs),
+            "checkpointBytes": snapshot_required_bytes(engine_path), "substrateShardFiles": 0, "substrateShardBytes": 0}
     shard_count, shard_bytes = 0, 0
     if (engine_path / "substrate").is_dir():
         for path in (engine_path / "substrate").rglob("*"):
@@ -531,10 +643,14 @@ def _tensor_resources(engine_path: Path) -> Dict[str, int]:
 
 
 def _diff_checksum(baseline_path: Path, candidate_path: Path) -> Tuple[str, float]:
+    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
+    if is_basic_checkpoint(baseline_path) != is_basic_checkpoint(candidate_path):
+        raise ValueError("Evolution cannot compare a Basic checkpoint with another weight format")
     digest = hashlib.sha256()
     squared_norm = 0.0
-    for filename, prefix in (("core.safetensors", "core:"), ("plasticity.safetensors", "plasticity:")):
-        left_reader, right_reader = BoundedTensorFile(baseline_path / filename), BoundedTensorFile(candidate_path / filename)
+    for (left_path, prefix), (right_path, other_prefix) in zip(evolution_tensor_files(baseline_path), evolution_tensor_files(candidate_path)):
+        if prefix != other_prefix: raise ValueError("Evolution tensor role order changed")
+        left_reader, right_reader = BoundedTensorFile(left_path), BoundedTensorFile(right_path)
         for key in sorted(set(left_reader.specs).union(right_reader.specs)):
             left, right = left_reader.specs.get(key), right_reader.specs.get(key)
             digest.update((prefix + key).encode("utf-8"))
@@ -610,13 +726,20 @@ class NeuralEvolutionManager:
     def _model_path(self, candidate_dir: Path) -> Path:
         model = candidate_dir / "model"
         engine = model / "engine"
-        for filename in ("brain.json", "core.safetensors", "plasticity.safetensors"):
-            if not (engine / filename).is_file():
-                raise ValueError("candidate model is missing %s" % filename)
+        from .basic_evolution_checkpoint import evolution_tensor_files
+        if not (engine / "brain.json").is_file(): raise ValueError("candidate model is missing brain.json")
+        for path, _prefix in evolution_tensor_files(engine):
+            if not path.is_file(): raise ValueError("candidate model is missing its selected neural role")
         return model
 
     def _admit_isolated_load(self, engine_path: Path) -> int:
-        resident = isolated_checkpoint_resident_bytes(engine_path)
+        from .basic_evolution_checkpoint import is_basic_checkpoint, evolution_tensor_files
+        if is_basic_checkpoint(engine_path):
+            nonweight = sum(spec.byte_count for path, _prefix in evolution_tensor_files(engine_path)
+                for spec in BoundedTensorFile(path).specs.values() if spec.dtype != torch.uint8)
+            resident = 2 * nonweight + 4 * (engine_path / "brain.json").stat().st_size + 2 * 1024 * 1024
+        else:
+            resident = isolated_checkpoint_resident_bytes(engine_path)
         reading = self.brain.resource_policy.status(estimated_ram_bytes=resident)
         if reading.get("memoryPressure"):
             self.brain.core_pager.cool_to_budget(max(0, int(self.brain.core_pager.status()["cpuHeapBytes"]) - resident))
@@ -680,12 +803,14 @@ class NeuralEvolutionManager:
 
     @staticmethod
     def _latent_anchors(brain: Any, texts: Sequence[str], path: Path, candidate_id: str) -> RetentionAnchorFile:
+        from .unlearning_replay import learning_replay
+        eligible_replay = learning_replay(brain)
         def rows():
-            yield from brain.replay
+            yield from eligible_replay
             for text in texts:
                 yield brain._idea_model_vector(brain.memory.vector_for_text(text))
         return save_retention_anchors(
-            path, rows(), count=len(brain.replay) + len(texts),
+            path, rows(), count=len(eligible_replay) + len(texts),
             width=int(brain.config.idea_dim), candidate_id=candidate_id,
             policy=getattr(brain, "resource_policy", None),
         )
@@ -838,9 +963,112 @@ class NeuralEvolutionManager:
                 "integrity", "architectureCompatible",
                 "resources", "ternaryCoverage", "objectiveNonRegression", "capabilityRetention", "neuralRetention", "changed"))):
             raise ValueError("native evaluation/promotion gates are incomplete or were altered")
-        if any(evaluation.get("checks", {}).get(key) is not True for key in ("heldOutToken", "heldOutModality", "heldOutTool", "heldOutResources", "statisticallySupportedImprovement")):
+        practice = any(key in record for key in ("practiceRequested", "practice", "practiceTrainingProofSha256"))
+        if practice and (record.get("practiceRequested") is not True or evaluation.get("practiceTrainingProofSha256") != record.get("practiceTrainingProofSha256")
+                or any(evaluation.get("checks", {}).get(key) is not True for key in PRACTICE_CHECKS)
+                or any(value is not True for value in evaluation.get("checks", {}).values())):
+            raise ValueError("autonomous practice lacks its exact completed whole-task preservation/improvement proof")
+        if not practice and any(evaluation.get("checks", {}).get(key) is not True for key in ("heldOutToken", "heldOutModality", "heldOutTool", "heldOutResources", "statisticallySupportedImprovement")):
             raise ValueError("native evaluation lacks statistically supported held-out benefit and preservation")
         return evaluation
+
+    def _seal_practice_training(self, candidate_id, candidate, signature, training, baseline,
+            *, state_checksum, metadata_sha256, metrics):
+        from .autonomous_practice_proof import seal_practice_training
+        proof = seal_practice_training(candidate, signature, training, baseline["practiceBefore"],
+            candidate_id=candidate_id, state_checksum=state_checksum, metadata_sha256=metadata_sha256,
+            evidence_directory=self.candidates_path / candidate_id)
+        value = {"format": "omni-autonomous-practice-training-measurement", "version": 1,
+            "candidateId": candidate_id, "benchmarkSha256": baseline["benchmarkSha256"], "proof": proof,
+            "candidateObjectiveLoss": metrics["objectiveLoss"], "candidateCapabilityLoss": metrics["capabilityLoss"],
+            "candidateRetentionLoss": metrics["retentionLoss"]}
+        path = self.baselines_path / (candidate_id + ".practice.json")
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import _write_json
+            _write_json(self.brain, path, value, "Ultra protected autonomous practice training proof")
+        else:
+            atomic_write_json(path, value)
+        return _file_sha256(path)
+
+    def _load_practice_training(self, candidate_id, record, baseline, *, state_checksum,
+            metadata_sha256, candidate=None, signature=None, evaluation=None):
+        if not _practice_candidate(record, baseline):
+            raise ValueError("Practice verification requires its independently protected candidate identity")
+        path = self.baselines_path / (candidate_id + ".practice.json")
+        expected = record.get("practiceTrainingProofSha256")
+        if not path.is_file() or _file_sha256(path) != expected:
+            raise ValueError("Practice candidate lost its independently recorded native training proof")
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import _read_json
+            value = _read_json(self.brain, path, expected)
+        else:
+            value = read_json(path)
+        if (value.get("format") != "omni-autonomous-practice-training-measurement"
+                or type(value.get("version")) is not int or value["version"] != 1 or value.get("candidateId") != candidate_id
+                or value.get("benchmarkSha256") != baseline["benchmarkSha256"]
+                or any(type(value.get(key)) not in (int, float) or not math.isfinite(value[key])
+                       for key in ("candidateObjectiveLoss", "candidateCapabilityLoss", "candidateRetentionLoss"))):
+            raise ValueError("Practice training measurement identity or actual losses changed")
+        if evaluation is not None and (evaluation.get("practiceTrainingProofSha256") != expected
+                or any(evaluation.get("checks", {}).get(key) is not True for key in PRACTICE_CHECKS)):
+            raise ValueError("Practice promotion requires the exact independently evaluated native/whole-task proof")
+        from .autonomous_practice_proof import verify_practice_training, verify_practice_proof_bindings
+        bindings = dict(candidate_id=candidate_id, state_checksum=state_checksum, metadata_sha256=metadata_sha256,
+            evidence_directory=self.candidates_path / candidate_id)
+        if candidate is None:
+            verify_practice_proof_bindings(record["training"], baseline["practiceBefore"], value["proof"],
+                resource_policy=self.brain.resource_policy, **bindings)
+        else:
+            verify_practice_training(candidate, signature, record["training"], baseline["practiceBefore"], value["proof"], **bindings)
+        return value
+
+    def _seal_nap_training(self, candidate_id, candidate, signature, training, baseline,
+            *, state_checksum, metadata_sha256, metrics):
+        from .nap_evolution_proof import seal_nap_training
+        proof = seal_nap_training(candidate, signature, training, baseline["napBefore"],
+            candidate_id=candidate_id, state_checksum=state_checksum, metadata_sha256=metadata_sha256)
+        value = {"format": "omni-nap-training-measurement", "version": 1, "candidateId": candidate_id,
+            "benchmarkSha256": baseline["benchmarkSha256"], "proof": proof,
+            "candidateObjectiveLoss": metrics["objectiveLoss"],
+            "candidateCapabilityLoss": metrics["capabilityLoss"],
+            "candidateRetentionLoss": metrics["retentionLoss"]}
+        path = self.baselines_path / (candidate_id + ".nap.json")
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import _write_json
+            _write_json(self.brain, path, value, "Ultra protected Nap training measurement")
+        else:
+            atomic_write_json(path, value)
+        return _file_sha256(path)
+
+    def _load_nap_training(self, candidate_id, record, baseline, *, state_checksum,
+            metadata_sha256, candidate=None, signature=None, evaluation=None):
+        if not _nap_candidate(record, baseline):
+            raise ValueError("Nap verification requires its explicit protected candidate")
+        path = self.baselines_path / (candidate_id + ".nap.json")
+        expected_sha = record.get("napTrainingProofSha256")
+        if not path.is_file() or _file_sha256(path) != expected_sha:
+            raise ValueError("Nap candidate lost its independently recorded completed-method proof")
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import _read_json
+            value = _read_json(self.brain, path, expected_sha)
+        else:
+            value = read_json(path)
+        if (value.get("format") != "omni-nap-training-measurement" or type(value.get("version")) is not int
+            or value["version"] != 1 or value.get("candidateId") != candidate_id
+            or value.get("benchmarkSha256") != baseline["benchmarkSha256"]
+            or any(type(value.get(key)) not in (float, int) or not math.isfinite(value[key])
+                for key in ("candidateObjectiveLoss", "candidateCapabilityLoss", "candidateRetentionLoss"))):
+            raise ValueError("Nap training measurement identity or actual measured losses changed")
+        if evaluation is not None and (evaluation.get("napTrainingProofSha256") != expected_sha
+            or evaluation.get("checks", {}).get("napCompleted") is not True):
+            raise ValueError("Nap publication requires the exact independently evaluated training proof")
+        from .nap_evolution_proof import verify_nap_proof_bindings, verify_nap_training
+        bindings = dict(candidate_id=candidate_id, state_checksum=state_checksum, metadata_sha256=metadata_sha256)
+        if candidate is None:
+            verify_nap_proof_bindings(record["training"], baseline["napBefore"], value["proof"], **bindings)
+        else:
+            verify_nap_training(candidate, signature, record["training"], baseline["napBefore"], value["proof"], **bindings)
+        return value
 
     def _load_geometry_evaluation(self, candidate_id, record):
         evaluation = self._load_native_evaluation(candidate_id, record)
@@ -850,6 +1078,37 @@ class NeuralEvolutionManager:
 
     def _verify_native_promotion_evidence(self, candidate_id, candidate_dir, record, baseline):
         evaluation = self._load_native_evaluation(candidate_id, record)
+        if _practice_candidate(record, baseline):
+            if (evaluation.get("benchmarkSha256") != baseline["benchmarkSha256"]
+                    or evaluation.get("candidateStateChecksum") != record.get("candidateStateChecksum")
+                    or evaluation.get("candidateMetadataSha256") != record.get("candidateMetadataSha256")):
+                raise ValueError("Practice evaluation lost its exact baseline/candidate checkpoint binding")
+            checks = _practice_evaluation_checks(baseline["practiceManifest"], baseline["practiceHoldouts"], evaluation.get("practiceHoldouts"))
+            if checks != evaluation.get("practiceChecks") or not all(checks.values()):
+                raise ValueError("Practice promotion lacks independently verified whole-task improvement and preservation")
+            from .autonomous_practice_proof import verify_practice_evaluation_files
+            for result in (baseline["practiceHoldouts"], evaluation["practiceHoldouts"]):
+                verify_practice_evaluation_files(baseline["practiceManifest"], result, evidence_directory=candidate_dir,
+                    resource_policy=self.brain.resource_policy)
+            if ("geometryHoldouts" in baseline) != ("geometryHoldouts" in evaluation):
+                raise ValueError("Practice promotion omitted or substituted existing registered retention data")
+            if "geometryHoldouts" in baseline:
+                registered = load_registered_geometry_holdouts(self._model_path(candidate_dir) / "engine")
+                if registered["benchmarkSha256"] != baseline["geometryHoldouts"]["benchmarkSha256"]:
+                    raise ValueError("Practice registered retention benchmark changed before promotion")
+                observed = paired_improvement_statistics(
+                    self.baselines_path / (candidate_id + ".paired-baseline.jsonl"),
+                    self.baselines_path / (candidate_id + ".paired-candidate.jsonl"),
+                    baseline["geometryHoldouts"]["pairedScores"], evaluation["geometryHoldouts"]["pairedScores"], objectives=baseline["objectives"])
+                retention = _geometry_holdout_checks(baseline["geometryHoldouts"], evaluation["geometryHoldouts"], statistics=observed)
+                retention.pop("statisticallySupportedImprovement")
+                if (observed != evaluation.get("pairedStatistics") or not all(retention.values())
+                        or evaluation.get("checks", {}).get("practiceRegisteredHoldoutsPreserved") is not True
+                        or any(evaluation.get("checks", {}).get(key) is not value for key, value in retention.items())):
+                    raise ValueError("Practice promotion lost preserved registered task/token/modality evidence")
+            self._load_practice_training(candidate_id, record, baseline, state_checksum=record["candidateStateChecksum"],
+                metadata_sha256=record["candidateMetadataSha256"], evaluation=evaluation)
+            return evaluation
         if ("geometryHoldouts" not in baseline or "geometryHoldouts" not in evaluation
             or evaluation.get("benchmarkSha256") != baseline["benchmarkSha256"]
             or evaluation.get("candidateStateChecksum") != record.get("candidateStateChecksum")
@@ -870,6 +1129,47 @@ class NeuralEvolutionManager:
         return evaluation
 
     def propose(
+        self, *, texts=None, source_ids=None, epochs=1, learning_rate=None,
+        latent_replay=False, objectives=None, provenance=None, architecture_change=None,
+        progress=None, cancel_check=None, geometry_holdouts=None,
+        recursive_parent_candidate_id=None, weight_patch=None, nap=False, nap_development=None, practice=False,
+    ) -> Dict[str, Any]:
+        """Nap is explicit; ordinary evolution imports no Nap implementation."""
+        if type(nap) is not bool:
+            raise ValueError("nap must be boolean")
+        if nap_development is not None and not nap:
+            raise ValueError("Nap practice checks require an explicit Nap operation")
+        _practice_request(practice=practice, nap=nap, nap_development=nap_development, texts=texts, source_ids=source_ids,
+            epochs=epochs, latent_replay=latent_replay, architecture_change=architecture_change, weight_patch=weight_patch,
+            geometry_holdouts=geometry_holdouts)
+        options = dict(texts=texts, source_ids=source_ids, epochs=epochs, learning_rate=learning_rate,
+            latent_replay=latent_replay, objectives=objectives, provenance=provenance,
+            architecture_change=architecture_change, progress=progress, cancel_check=cancel_check,
+            geometry_holdouts=geometry_holdouts, recursive_parent_candidate_id=recursive_parent_candidate_id,
+            weight_patch=weight_patch)
+        if practice:
+            from .autonomous_practice import prepare_practice
+            assert_architecture_quiescent(self.brain)
+            return self._propose_impl(**options, practice_prepared=prepare_practice(self.brain, cancelled=cancel_check))
+        if not nap:
+            return self._propose_impl(**options)
+        from .nap import validate_request, prepare_nap, close_prepared_nap, NapRecipe
+        validate_request(nap=nap, nap_development=nap_development,
+            architecture_change=architecture_change, weight_patch=weight_patch, latent_replay=latent_replay)
+        assert_architecture_quiescent(self.brain)
+        if geometry_holdouts is not None:
+            register_geometry_holdouts(self.brain, geometry_holdouts, cancelled=cancel_check)
+        load_registered_geometry_holdouts(self.engine_path, cancelled=cancel_check)
+        prepared = prepare_nap(self.brain, texts=texts, source_ids=source_ids,
+            development=nap_development, cancelled=cancel_check)
+        try:
+            prepared["napRecipe"] = NapRecipe().validate().evidence()
+            options["geometry_holdouts"] = None
+            return self._propose_impl(**options, nap_prepared=prepared)
+        finally:
+            close_prepared_nap(prepared)
+
+    def _propose_impl(
         self,
         *,
         texts: Optional[Sequence[str]] = None,
@@ -884,26 +1184,47 @@ class NeuralEvolutionManager:
         cancel_check: Optional[Any] = None,
         geometry_holdouts: Optional[Mapping[str, Any]] = None,
         recursive_parent_candidate_id: Optional[str] = None,
+        weight_patch: Optional[Mapping[str, Any]] = None,
+        nap_prepared=None,
+        practice_prepared=None,
     ) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import propose
+            return propose(self, texts=texts, source_ids=source_ids, epochs=epochs, learning_rate=learning_rate,
+                latent_replay=latent_replay, objectives=objectives, provenance=provenance,
+                architecture_change=architecture_change, progress=progress, cancel_check=cancel_check,
+                geometry_holdouts=geometry_holdouts, recursive_parent_candidate_id=recursive_parent_candidate_id,
+                weight_patch=weight_patch, nap_prepared=nap_prepared, practice_prepared=practice_prepared)
         proposal_started = time.monotonic()
         assert_architecture_quiescent(self.brain)
+        weight_admission = weight_admission_record = None
+        if weight_patch is not None:
+            from .weight_space import validate_weight_patch, admit_weight_patch, weight_patch_admission_record
+            weight_patch = validate_weight_patch(weight_patch, self.brain.brain_id, detach=False)
+            if architecture_change is not None or latent_replay or learning_rate is not None:
+                raise ValueError("Direct weight editing cannot silently combine architecture changes, replay or training")
+            weight_admission = admit_weight_patch(self.brain, weight_patch, cancelled=cancel_check)
+            weight_admission_record = weight_patch_admission_record(weight_admission)
         architecture_mutation = _normalize_architecture_change(
             architecture_change
         )
+        if architecture_mutation is not None and "regionPath" in architecture_mutation:
+            raise ValueError("qualified region geometry requires an actual connected Ultra private candidate")
         geometry_change = architecture_mutation is not None and architecture_mutation_policy(architecture_mutation)["geometryChanges"]
         if geometry_holdouts is not None:
             register_geometry_holdouts(self.brain, geometry_holdouts, cancelled=cancel_check)
-        # The legacy field name is retained for saved-instance compatibility;
-        # real heldouts and statistical benefit are required for EVERY native
-        # candidate, including unchanged-geometry replay and compatible growth.
-        load_registered_geometry_holdouts(self.engine_path, cancelled=cancel_check)
+        # Ordinary/Nap candidates retain their registered geometry benchmark.
+        # Autonomous practice instead freezes independent generated whole-task
+        # contracts and must pass its separate protected evaluator below.
+        if practice_prepared is None or getattr(self.brain, "geometry_holdout_registration", None) is not None:
+            load_registered_geometry_holdouts(self.engine_path, cancelled=cancel_check)
         candidate_type = (
-            "architecture" if architecture_mutation is not None else "neural"
+            "weights" if weight_patch is not None else "architecture" if architecture_mutation is not None else "neural"
         )
         epochs = int(epochs)
         if epochs < 1:
             raise ValueError("epochs must be positive")
-        clean_texts = [
+        clean_texts = list(nap_prepared["texts"]) if nap_prepared is not None else [
             text.replace("\x00", "")
             for text in (texts or [])
             if isinstance(text, str) and text.strip()
@@ -927,7 +1248,11 @@ class NeuralEvolutionManager:
         # Save first so the parent checksum and rollback point describe the
         # complete live neural state, including fast synapses and replay.
         self.brain.save()
+        from .basic_evolution_checkpoint import is_basic_checkpoint
+        basic_native_candidate = (weight_patch is not None or nap_prepared is not None or practice_prepared is not None) and is_basic_checkpoint(self.engine_path)
         parent_parameter_checksum = self.brain.parameter_checksum()
+        if weight_admission_record is not None and parent_parameter_checksum != weight_admission_record["appliedParentParameterChecksum"]:
+            raise ValueError("Current native parent changed after inspected-page admission")
         parent_state_checksum = _bundle_checksum(self.engine_path)
         parent_metadata_sha256 = _file_sha256(self.engine_path / "brain.json")
         candidate_id, candidate_dir = self.brain._begin_candidate(
@@ -935,8 +1260,9 @@ class NeuralEvolutionManager:
         )
         self.brain._record_candidate(
             candidate_dir,
-            status="training",
+            status="editing" if weight_patch is not None else "training",
             candidateType=candidate_type,
+            **({"nativeFormat": "basic-ternary"} if basic_native_candidate else {}),
             parentParameterChecksum=parent_parameter_checksum,
             parentStateChecksum=parent_state_checksum,
             parentMetadataSha256=parent_metadata_sha256,
@@ -946,6 +1272,8 @@ class NeuralEvolutionManager:
             epochs=epochs,
             learningRate=learning_rate,
             latentReplay=bool(latent_replay),
+            **({"napRequested": True} if nap_prepared is not None else {}),
+            **({"practiceRequested": True} if practice_prepared is not None else {}),
             recursiveParentCandidateId=recursive_parent_candidate_id,
             architectureCandidate={
                 "supported": architecture_mutation is not None,
@@ -953,6 +1281,8 @@ class NeuralEvolutionManager:
                 "reason": (
                     architecture_mutation["compatibilityBoundary"]
                     if architecture_mutation is not None
+                    else "Only declared native Nap A/B and route capacity may be added; original owner geometry is preserved."
+                    if nap_prepared is not None
                     else (
                         "No architecture mutation requested; all architecture "
                         "shapes must match the immutable baseline."
@@ -985,7 +1315,7 @@ class NeuralEvolutionManager:
                 if isinstance(source, Mapping)
             }
             unavailable_sources: List[str] = []
-            for source_id in selected_sources:
+            for source_id in (() if nap_prepared is not None else selected_sources):
                 source = source_lookup.get(source_id)
                 retained = source.get("raw_text") if source else None
                 if isinstance(retained, str) and retained.strip():
@@ -1005,6 +1335,9 @@ class NeuralEvolutionManager:
                 not clean_texts
                 and not latent_replay
                 and architecture_mutation is None
+                and weight_patch is None
+                and nap_prepared is None
+                and practice_prepared is None
             ):
                 raise ValueError(
                     "candidate requires texts, retained sourceIds, or latentReplay"
@@ -1064,12 +1397,31 @@ class NeuralEvolutionManager:
                 "anchorTensorSha256": anchor_sha,
                 "provenanceSha256": _json_sha256(safe_provenance),
             }
+            if nap_prepared is not None:
+                baseline_manifest.update(napRecipe=nap_prepared["napRecipe"],
+                    napDevelopmentSha256=nap_prepared["development"]["developmentSha256"],
+                    napHoldoutBenchmarkSha256=nap_prepared["holdoutBenchmarkSha256"])
             if geometry_retention is not None:
                 baseline_manifest["geometryRetentionPolicy"] = geometry_retention
-            baseline_manifest["geometryHoldouts"] = _geometry_holdout_metrics(candidate, baseline_manifest["objectiveTextFingerprints"], cancel_check=cancel_check,
-                score_path=self.baselines_path / (candidate_id + ".paired-baseline.jsonl"))
+            if weight_patch is not None:
+                from .weight_space import patch_sha256
+                baseline_manifest["weightPatch"] = weight_patch
+                baseline_manifest["weightPatchSha256"] = patch_sha256(weight_patch)
+                baseline_manifest["weightPatchAdmission"] = weight_admission_record
+            if practice_prepared is not None:
+                from .autonomous_practice_proof import capture_practice_baseline
+                baseline_manifest["practiceManifest"] = _validate_json(practice_prepared, "frozen autonomous practice manifest")
+                baseline_manifest["practiceHoldouts"] = _practice_evaluation_metrics(candidate, candidate_dir, practice_prepared, cancel_check=cancel_check)
+                baseline_manifest["practiceBefore"] = capture_practice_baseline(candidate, architecture, practice_prepared)
+            if practice_prepared is None or getattr(candidate, "geometry_holdout_registration", None) is not None:
+                baseline_manifest["geometryHoldouts"] = _geometry_holdout_metrics(candidate, baseline_manifest["objectiveTextFingerprints"], cancel_check=cancel_check,
+                    score_path=self.baselines_path / (candidate_id + ".paired-baseline.jsonl"))
             if candidate.parameter_checksum() != parent_parameter_checksum:
                 raise ValueError("native baseline evaluator mutated authoritative neural parameters")
+            if nap_prepared is not None:
+                from .nap_evolution_proof import capture_nap_baseline
+                baseline_manifest["napBefore"] = capture_nap_baseline(candidate, architecture, nap_prepared,
+                    recipe=nap_prepared["napRecipe"])
             baseline_manifest["benchmarkSha256"] = _json_sha256(_benchmark_payload(baseline_manifest))
             atomic_write_json(baseline_manifest_path, baseline_manifest)
             baseline_manifest_sha = _file_sha256(baseline_manifest_path)
@@ -1159,7 +1511,21 @@ class NeuralEvolutionManager:
                         0.2,
                         "Compatible native architecture inserted with old-state byte proof",
                     )
-            if clean_texts:
+            weight_patch_receipt = None
+            if practice_prepared is not None:
+                from .autonomous_practice import run_practice
+                training = run_practice(candidate, candidate_dir, practice_prepared,
+                    learning_rate=learning_rate, progress=progress, cancelled=cancel_check)
+            elif nap_prepared is not None:
+                from .nap import run_nap
+                training = run_nap(candidate, candidate_dir, nap_prepared,
+                    learning_rate=learning_rate, progress=progress, cancelled=cancel_check)
+            elif weight_patch is not None:
+                from .weight_space import apply_weight_patch
+                weight_patch_receipt = apply_weight_patch(candidate, weight_patch, cancelled=cancel_check, admission=weight_admission)
+                training = {"mode": "direct-weight-edit", "trainingPerformed": False, "steps": 0,
+                    "promoted": False, "reason": "Direct patch completed; evaluation is still required"}
+            elif clean_texts:
                 def scaled_progress(
                     value: float,
                     message: str,
@@ -1245,12 +1611,35 @@ class NeuralEvolutionManager:
             ]
             changed = candidate_state_checksum != parent_state_checksum
             training_promoted = bool(training.get("promoted", False))
+            if weight_patch_receipt is not None:
+                training_promoted = weight_patch_receipt["completed"] and weight_patch_receipt["changedContacts"] > 0
+                changed = candidate_parameter_checksum != parent_parameter_checksum
             if geometry_change:
                 training_promoted = _geometry_training_complete(training, epochs=epochs,
                     fingerprints=baseline_manifest["objectiveTextFingerprints"], latent_replay=bool(latent_replay),
                     insertion_parameter_checksum=baseline_manifest["geometryMigration"]["insertionParameterChecksum"],
                     candidate_parameter_checksum=candidate_parameter_checksum)
             training_measurement_sha = None
+            nap_measurement_sha = None
+            practice_measurement_sha = None
+            if practice_prepared is not None:
+                changed = candidate_parameter_checksum != parent_parameter_checksum
+                if training.get("practice", {}).get("completed") is True:
+                    practice_measurement_sha = self._seal_practice_training(candidate_id, candidate,
+                        _architecture_signature(model_engine), training, baseline_manifest,
+                        state_checksum=candidate_state_checksum, metadata_sha256=candidate_metadata_sha256,
+                        metrics={"objectiveLoss": final_objective, "capabilityLoss": final_capability, "retentionLoss": final_retention})
+                training_promoted = training_promoted and practice_measurement_sha is not None
+            if nap_prepared is not None:
+                changed = candidate_parameter_checksum != parent_parameter_checksum
+                if training.get("nap", {}).get("completed") is True:
+                    nap_measurement_sha = self._seal_nap_training(candidate_id, candidate,
+                        _architecture_signature(model_engine), training, baseline_manifest,
+                        state_checksum=candidate_state_checksum, metadata_sha256=candidate_metadata_sha256,
+                        metrics={"objectiveLoss": final_objective, "capabilityLoss": final_capability,
+                            "retentionLoss": final_retention})
+                else:
+                    training_promoted = False
             if geometry_change and training_promoted:
                 measurement = {"format": "omni-isolated-geometry-trained-measurement", "formatVersion": 1,
                     "candidateId": candidate_id, "benchmarkSha256": baseline_manifest["benchmarkSha256"],
@@ -1267,7 +1656,9 @@ class NeuralEvolutionManager:
             rejection = ""
             if not training_promoted:
                 rejection = str(
-                    training.get("rejection") or ("geometry candidate did not complete the requested native learning/parameter update"
+                    training.get("rejection") or (training.get("practice", {}).get("reason") if practice_prepared is not None else None)
+                    or (training.get("nap", {}).get("reason") if nap_prepared is not None else None)
+                    or ("geometry candidate did not complete the requested native learning/parameter update"
                         if geometry_change else "isolated training did not pass")
                 )
             elif not changed:
@@ -1287,6 +1678,11 @@ class NeuralEvolutionManager:
                 candidateDeltaNorm=diff_norm,
                 candidateDeltaNormBasis="encoded-checkpoint-state-diff-not-learning-magnitude",
                 training=training,
+                **({"nap": training["nap"]} if nap_prepared is not None else {}),
+                **({"napTrainingProofSha256": nap_measurement_sha} if nap_measurement_sha is not None else {}),
+                **({"practice": training["practice"]} if practice_prepared is not None else {}),
+                **({"practiceTrainingProofSha256": practice_measurement_sha} if practice_measurement_sha is not None else {}),
+                **({"weightPatchReceipt": weight_patch_receipt} if weight_patch_receipt is not None else {}),
                 proposalWallSeconds=time.monotonic() - proposal_started,
                 **({"geometryTrainingMeasurementSha256": training_measurement_sha} if geometry_change else {}),
                 preliminaryMetrics={
@@ -1300,11 +1696,12 @@ class NeuralEvolutionManager:
                 resources=resources,
                 architectureMutation=architecture_result,
                 unsafeTensorFiles=unsafe_files,
-                modelFiles={
+                modelFiles=({"metadata": "model/engine/brain.json", "nativeState": "Root-selected immutable MSS roles"}
+                    if basic_native_candidate else {
                     "metadata": "model/engine/brain.json",
                     "core": "model/engine/core.safetensors",
                     "plasticity": "model/engine/plasticity.safetensors",
-                },
+                }),
                 completedAt=_iso_now(),
             )
             result = read_json(candidate_dir / "candidate.json")
@@ -1347,7 +1744,10 @@ class NeuralEvolutionManager:
             finally:
                 candidate_rng.__exit__(None, None, None)
 
-    def evaluate(self, candidate_id: str) -> Dict[str, Any]:
+    def evaluate(self, candidate_id: str, *, cancel_check=None) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import evaluate
+            return evaluate(self, candidate_id, cancel_check=cancel_check)
         evaluation_started = time.monotonic()
         candidate_dir, record = self._record(candidate_id)
         if record.get("status") not in {"ready", "evaluated"}:
@@ -1356,6 +1756,8 @@ class NeuralEvolutionManager:
                 % record.get("status")
             )
         baseline, anchors = self._load_baseline(candidate_id, record)
+        nap_candidate = _nap_candidate(record, baseline)
+        practice_candidate = _practice_candidate(record, baseline)
         architecture_mutation = baseline.get("architectureMutation")
         geometry_change = architecture_mutation is not None and architecture_mutation_policy(architecture_mutation)["geometryChanges"]
         model_path = self._model_path(candidate_dir)
@@ -1375,6 +1777,16 @@ class NeuralEvolutionManager:
             if record.get("candidateMetadataSha256") is not None:
                 integrity_passed = integrity_passed and _file_sha256(model_engine / "brain.json") == record["candidateMetadataSha256"]
             candidate_architecture = _architecture_signature(model_engine)
+            nap_training = None
+            practice_training = None
+            if nap_candidate:
+                nap_training = self._load_nap_training(candidate_id, record, baseline,
+                    state_checksum=state_checksum, metadata_sha256=_file_sha256(model_engine / "brain.json"),
+                    candidate=candidate, signature=candidate_architecture)
+            if practice_candidate:
+                practice_training = self._load_practice_training(candidate_id, record, baseline,
+                    state_checksum=state_checksum, metadata_sha256=_file_sha256(model_engine / "brain.json"),
+                    candidate=candidate, signature=candidate_architecture)
             geometry_manifest, geometry_training = None, None
             if geometry_change:
                 geometry_manifest = self._load_geometry_migration(candidate_dir, record, baseline)
@@ -1383,17 +1795,25 @@ class NeuralEvolutionManager:
                 if (descriptor["sha256"] != geometry_manifest["candidateArchitectureSha256"]
                     or candidate.parameter_checksum() != geometry_training["candidateParameterChecksum"]):
                     raise ValueError("geometry trained neural/architecture identity changed before evaluation")
-            if "geometryHoldouts" not in baseline:
+            if "geometryHoldouts" not in baseline and not practice_candidate:
                 raise ValueError("archived native candidate lacks protected paired baseline evidence; propose a new candidate")
-            geometry_holdouts = _geometry_holdout_metrics(candidate, baseline["objectiveTextFingerprints"],
-                expected_benchmark_sha256=baseline["geometryHoldouts"]["benchmarkSha256"],
-                score_path=self.baselines_path / (candidate_id + ".paired-candidate.jsonl"))
-            paired_statistics = paired_improvement_statistics(
-                self.baselines_path / (candidate_id + ".paired-baseline.jsonl"),
-                self.baselines_path / (candidate_id + ".paired-candidate.jsonl"),
-                baseline["geometryHoldouts"]["pairedScores"], geometry_holdouts["pairedScores"],
-                objectives=baseline["objectives"])
-            architecture_passed = _architecture_compatible(
+            geometry_holdouts = paired_statistics = practice_holdouts = practice_checks = None
+            if "geometryHoldouts" in baseline:
+                geometry_holdouts = _geometry_holdout_metrics(candidate, baseline["objectiveTextFingerprints"],
+                    expected_benchmark_sha256=baseline["geometryHoldouts"]["benchmarkSha256"],
+                    score_path=self.baselines_path / (candidate_id + ".paired-candidate.jsonl"))
+                paired_statistics = paired_improvement_statistics(
+                    self.baselines_path / (candidate_id + ".paired-baseline.jsonl"),
+                    self.baselines_path / (candidate_id + ".paired-candidate.jsonl"),
+                    baseline["geometryHoldouts"]["pairedScores"], geometry_holdouts["pairedScores"],
+                    objectives=baseline["objectives"])
+            if practice_candidate:
+                from .autonomous_practice_proof import verify_practice_evaluation_files
+                verify_practice_evaluation_files(baseline["practiceManifest"], baseline["practiceHoldouts"],
+                    evidence_directory=candidate_dir, resource_policy=candidate.resource_policy, cancelled=cancel_check)
+                practice_holdouts = _practice_evaluation_metrics(candidate, candidate_dir, baseline["practiceManifest"], cancel_check=cancel_check)
+                practice_checks = _practice_evaluation_checks(baseline["practiceManifest"], baseline["practiceHoldouts"], practice_holdouts)
+            architecture_passed = practice_training is not None if practice_candidate else nap_training is not None if nap_candidate else _architecture_compatible(
                 baseline["architecture"],
                 candidate_architecture,
                 architecture_mutation,
@@ -1433,6 +1853,8 @@ class NeuralEvolutionManager:
             preliminary = record.get("preliminaryMetrics", {})
             baseline_objective = float(baseline["baselineObjectiveLoss"])
             objective_loss = float(
+                practice_training["candidateObjectiveLoss"] if practice_training is not None else
+                nap_training["candidateObjectiveLoss"] if nap_training is not None else
                 geometry_training["candidateObjectiveLoss"] if geometry_training is not None else preliminary.get("candidateObjectiveLoss", math.inf)
             )
             objective_passed = (
@@ -1449,7 +1871,21 @@ class NeuralEvolutionManager:
                 and retention_loss
                 <= float(baseline["baselineRetentionLoss"]) * 1.10 + 1e-6
             )
+            if nap_candidate:
+                objective_passed = _nap_non_regression(objective_loss, baseline_objective)
+                capability_passed = _nap_non_regression(capability_loss, float(baseline["baselineCapabilityLoss"]))
+                retention_passed = _nap_non_regression(retention_loss, float(baseline["baselineRetentionLoss"]))
+                if candidate.parameter_checksum() != record["candidateParameterChecksum"]:
+                    raise ValueError("Nap evaluation altered authoritative learned parameters")
+            if practice_candidate:
+                objective_passed = math.isfinite(objective_loss) and objective_loss <= baseline_objective + 1e-12
+                capability_passed = math.isfinite(capability_loss) and capability_loss <= float(baseline["baselineCapabilityLoss"]) + 1e-12
+                retention_passed = math.isfinite(retention_loss) and retention_loss <= float(baseline["baselineRetentionLoss"]) + 1e-12
+                if candidate.parameter_checksum() != record["candidateParameterChecksum"]:
+                    raise ValueError("Practice evaluation altered authoritative learned parameters")
             changed = state_checksum != baseline["parentStateChecksum"]
+            if nap_candidate or practice_candidate:
+                changed = candidate.parameter_checksum() != baseline["parentParameterChecksum"]
             checks = {
                 "integrity": integrity_passed,
                 "architectureCompatible": architecture_passed,
@@ -1460,10 +1896,23 @@ class NeuralEvolutionManager:
                 "neuralRetention": retention_passed,
                 "changed": changed,
             }
+            if "weightPatch" in baseline:
+                from .weight_space import valid_patch_receipt
+                checks["directPatchCompleted"] = valid_patch_receipt(record, baseline, candidate.parameter_checksum())
+            if nap_candidate:
+                checks["napCompleted"] = nap_training is not None
+            if practice_candidate:
+                checks.update(practiceCompleted=practice_training is not None, practiceUnchangedNonTargets=practice_training is not None)
+                checks.update(practice_checks)
             if geometry_change:
                 checks["geometryMigrationVerified"] = geometry_manifest is not None
                 checks["trainingCompleted"] = geometry_training is not None
-            checks.update(_geometry_holdout_checks(baseline["geometryHoldouts"], geometry_holdouts, statistics=paired_statistics))
+            if geometry_holdouts is not None:
+                geometry_checks = _geometry_holdout_checks(baseline["geometryHoldouts"], geometry_holdouts, statistics=paired_statistics)
+                if practice_candidate:
+                    geometry_checks.pop("statisticallySupportedImprovement")
+                    checks["practiceRegisteredHoldoutsPreserved"] = all(geometry_checks.values())
+                checks.update(geometry_checks)
             passed = all(checks.values())
             failures = [name for name, value in checks.items() if not value]
             metrics = {
@@ -1502,11 +1951,18 @@ class NeuralEvolutionManager:
                 ),
                 "architecture": candidate_architecture,
                 "candidateDeltaNormBasis": record.get("candidateDeltaNormBasis", "legacy-checkpoint-state-diff"),
-                "geometryHoldouts": geometry_holdouts,
-                "pairedStatistics": paired_statistics,
+                **({"geometryHoldouts": geometry_holdouts, "pairedStatistics": paired_statistics} if geometry_holdouts is not None else {}),
                 "candidateStateChecksum": state_checksum,
                 "candidateMetadataSha256": _file_sha256(model_engine / "brain.json"),
             }
+            if nap_candidate:
+                evaluation["napTrainingProofSha256"] = record["napTrainingProofSha256"]
+            if practice_candidate:
+                evaluation.update(practiceTrainingProofSha256=record["practiceTrainingProofSha256"],
+                    practiceHoldouts=practice_holdouts, practiceChecks=practice_checks,
+                    practiceRetentionCoverage={"basis": "fixed-generated-whole-task-families-and-unchanged-non-target-owners",
+                        "registeredHoldoutsAlsoUsed": geometry_holdouts is not None, "generalOldToolRetentionEstablished": False,
+                        "statisticalConfidenceEstablished": False})
             if geometry_change:
                 evaluation.update(functionPreserved=False, geometryRetentionPolicy=baseline["geometryRetentionPolicy"],
                     geometryManifestSha256=baseline["geometryMigration"]["manifestSha256"],
@@ -1519,7 +1975,11 @@ class NeuralEvolutionManager:
                 parent_process = parent_evaluation.get("processMeasurement")
             evaluation["processMeasurement"] = measured_process_comparison(passed=passed,
                 wall_seconds=float(record.get("proposalWallSeconds", 0.)) + time.monotonic() - evaluation_started,
-                statistics=paired_statistics, parent=parent_process)
+                statistics=None if practice_candidate else paired_statistics, parent=parent_process)
+            if practice_candidate:
+                evaluation["processMeasurement"].update(practiceBasis="paired-frozen-whole-task-contracts",
+                    strictSuccessGain=practice_holdouts["strictSuccesses"] - baseline["practiceHoldouts"]["strictSuccesses"],
+                    statisticalConfidenceEstablished=False)
             evaluation["evaluationSha256"] = _json_sha256(evaluation)
             evaluation_path = self.baselines_path / (candidate_id + ".evaluation.json")
             atomic_write_json(evaluation_path, evaluation)
@@ -1608,6 +2068,9 @@ class NeuralEvolutionManager:
         }
 
     def promote(self, candidate_id: str, *, geometry_authorization: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import UltraNativeEvolutionIncomplete
+            raise UltraNativeEvolutionIncomplete("native promotion requires main's permission-checked complete snapshot installation; no live engine file was replaced")
         assert_architecture_quiescent(self.brain)
         candidate_dir, record = self._record(candidate_id)
         if record.get("status") == "ready":
@@ -1652,6 +2115,9 @@ class NeuralEvolutionManager:
             )
             raise ValueError("candidate baseline is stale; live brain has changed")
         model_engine = self._model_path(candidate_dir) / "engine"
+        from .unlearning_fence import require_snapshot_source_fence
+        model_metadata = read_json(model_engine / "brain.json")
+        require_snapshot_source_fence(self.brain.brain_id, model_metadata, model_engine)
         candidate_state_checksum = _bundle_checksum(model_engine)
         if candidate_state_checksum != record.get("candidateStateChecksum"):
             raise ValueError("candidate checkpoint failed checksum verification")
@@ -1659,6 +2125,13 @@ class NeuralEvolutionManager:
             raise ValueError("candidate metadata/context/lineage failed checksum verification")
         if _architecture_signature(model_engine) != evaluation.get("architecture"):
             raise ValueError("candidate architecture changed after immutable evaluation")
+        if _nap_candidate(record, baseline):
+            self._load_nap_training(candidate_id, record, baseline,
+                state_checksum=candidate_state_checksum, metadata_sha256=_file_sha256(model_engine / "brain.json"),
+                evaluation=evaluation)
+        if _practice_candidate(record, baseline):
+            self._load_practice_training(candidate_id, record, baseline,
+                state_checksum=candidate_state_checksum, metadata_sha256=_file_sha256(model_engine / "brain.json"), evaluation=evaluation)
         self.brain._record_candidate(
             candidate_dir,
             status="promoting",
@@ -1667,14 +2140,18 @@ class NeuralEvolutionManager:
             rollbackPoint="stable/",
         )
         try:
-            for filename in ("core.safetensors", "plasticity.safetensors"):
-                _copy_atomic(model_engine / filename, self.engine_path / filename)
-            copy_substrate_snapshot(model_engine, self.engine_path)
-            copy_mutable_state_snapshot(model_engine, self.engine_path)
-            _copy_atomic(
-                model_engine / "brain.json",
-                self.engine_path / "brain.json",
-            )
+            from .basic_evolution_checkpoint import is_basic_checkpoint, install_basic_checkpoint
+            if is_basic_checkpoint(model_engine):
+                install_basic_checkpoint(model_engine, self.engine_path, policy=self.brain.resource_policy)
+            else:
+                for filename in ("core.safetensors", "plasticity.safetensors"):
+                    _copy_atomic(model_engine / filename, self.engine_path / filename)
+                copy_substrate_snapshot(model_engine, self.engine_path)
+                copy_mutable_state_snapshot(model_engine, self.engine_path)
+                _copy_atomic(
+                    model_engine / "brain.json",
+                    self.engine_path / "brain.json",
+                )
             promoted_checksum = _bundle_checksum(self.engine_path)
             if promoted_checksum != candidate_state_checksum:
                 raise RuntimeError("promoted checkpoint checksum mismatch")
@@ -1731,6 +2208,9 @@ class NeuralEvolutionManager:
         }
 
     def rollback(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_ultra_native_host") is not None:
+            from .ultra_native_evolution import UltraNativeEvolutionIncomplete
+            raise UltraNativeEvolutionIncomplete("native rollback requires main's exact complete snapshot recovery path; no legacy16 files were accessed")
         assert_architecture_quiescent(self.brain)
         candidate_dir, record = self._record(candidate_id)
         if record.get("status") != "promoted":

@@ -27,6 +27,26 @@ export interface FileToolPage {
   nextCursor?: string;
   nextOffset?: number;
 }
+
+/** Historical UI evidence captured by Main, never a live file-access grant.
+ * Text sides are complete and at most 64 KiB each; omitted text is not a diff.
+ * The before side is observed shortly before writing, not an atomic filesystem
+ * compare-and-swap or a promise that another writer cannot race publication. */
+export interface FileEditPreview {
+  format: "omni-file-edit-preview";
+  version: 1;
+  path: string;
+  before: {
+    state: "text" | "absent" | "unavailable";
+    text?: string;
+    reason?: string;
+    sha256?: string;
+    bytes?: number;
+  };
+  after: { text?: string; sha256: string; bytes: number; reason?: string };
+  consistency: "observed-before-write";
+}
+
 export interface FileToolSearchMatch {
   path?: string;
   attachmentId?: string;

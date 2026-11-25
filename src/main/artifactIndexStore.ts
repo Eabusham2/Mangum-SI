@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import { open as openFile } from "node:fs/promises";
-import { access, mkdir, readFile, rename, rm } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "./sqliteFilename";
@@ -57,6 +58,48 @@ interface ArtifactLedgerSummary {
   totalArtifacts: number;
   headSequence: number;
   headSha256: string;
+}
+
+/** Exact committed row DATA, not a media lease or native execution grant. */
+export interface CommittedArtifactRow {
+  brainId: string;
+  artifact: PersistedGeneratedArtifact;
+  sequence: number;
+  payloadJson: string;
+  payloadSha256: string;
+  previousSha256: string;
+  rowSha256: string;
+}
+
+function committedRow(database: DatabaseSync, brainId: string, id: string): CommittedArtifactRow | undefined {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid committed artifact identity.");
+  const framing = database.prepare("SELECT length(CAST(payload_json AS BLOB)) AS bytes FROM artifacts WHERE artifact_id=?")
+    .get(id) as { bytes?: number } | undefined;
+  if (!framing) return undefined;
+  // Native rows have bounded scalar metadata, never a media body. Check before
+  // asking SQLite to materialize a corrupted or unrelated oversized payload.
+  if (!Number.isSafeInteger(framing.bytes) || Number(framing.bytes) < 1 || Number(framing.bytes) > 16384)
+    throw new Error("Committed artifact proof metadata is outside its bounded schema.");
+  const row = database.prepare(`SELECT sequence,artifact_id,payload_json,payload_sha256,previous_sha256,row_sha256
+    FROM artifacts WHERE artifact_id=?`).get(id) as unknown as ArtifactRow | undefined;
+  if (!row) return undefined;
+  const summary = parseSummary(database);
+  if (!Number.isSafeInteger(row.sequence) || row.sequence < 1 || row.sequence > summary.headSequence)
+    throw new Error("Committed artifact row has no actual ledger position.");
+  // Authenticate membership from the actual committed head using scalar rows
+  // only. A locally valid non-head payload is not itself proof of publication.
+  let sequence = summary.headSequence, expected = summary.headSha256;
+  const suffix = database.prepare(`SELECT sequence,artifact_id,payload_sha256,previous_sha256,row_sha256
+    FROM artifacts WHERE sequence>=? ORDER BY sequence DESC`).iterate(row.sequence);
+  for (const value of suffix) {
+    const next = value as unknown as Omit<ArtifactRow, "payload_json">;
+    if (next.sequence !== sequence || next.row_sha256 !== expected || rowHash(next) !== next.row_sha256)
+      throw new Error("Committed artifact row is not in its actual ledger hash chain.");
+    sequence -= 1; expected = next.previous_sha256;
+  }
+  if (sequence !== row.sequence - 1) throw new Error("Committed artifact row is missing from its actual ledger suffix.");
+  return { brainId, artifact: presentRow(row), sequence: row.sequence, payloadJson: row.payload_json,
+    payloadSha256: row.payload_sha256, previousSha256: row.previous_sha256, rowSha256: row.row_sha256 };
 }
 
 function sha256(value: string): string {
@@ -333,6 +376,38 @@ export class ArtifactIndexStore {
       (await pathExists(this.legacyPath(directory)));
   }
 
+  /** No migration, directory creation or journal change is allowed for a delivery proof. */
+  static async readCommitted(directory: string, brainId: string, id: string): Promise<CommittedArtifactRow | undefined> {
+    if (!SAFE_ID.test(brainId)) throw new Error("Invalid generated artifact brain id.");
+    const folder = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined; throw error;
+    });
+    if (!folder) return undefined;
+    if (!folder.isDirectory() || folder.isSymbolicLink()) throw new Error("Artifact proof directory is unsafe.");
+    const path = this.databasePath(directory);
+    const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined; throw error;
+    });
+    if (!info) return undefined;
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error("Artifact proof ledger is unsafe.");
+    const identity = (value: typeof info): string =>
+      [value.dev, value.ino, value.mode, value.size, value.mtimeNs, value.ctimeNs].join(":");
+    const file = await openFile(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let database: DatabaseSync | undefined;
+    try {
+      if (identity(await file.stat({ bigint: true })) !== identity(info)) throw new Error("Artifact proof ledger changed before its read.");
+      database = new DatabaseSync(sqliteFilename(path), { readOnly: true });
+      database.exec("PRAGMA mmap_size=0; PRAGMA cache_size=-256; BEGIN");
+      const meta = readMeta(database);
+      if (meta.get("format") !== ARTIFACT_LEDGER_FORMAT || meta.get("formatVersion") !== String(ARTIFACT_LEDGER_VERSION)
+          || meta.get("brainId") !== brainId) throw new Error("Artifact proof has another ledger owner.");
+      const row = committedRow(database, brainId, id), after = await file.stat({ bigint: true }), named = await lstat(path, { bigint: true });
+      if (named.isSymbolicLink() || identity(after) !== identity(info) || identity(named) !== identity(info))
+        throw new Error("Artifact proof ledger changed during its actual readonly publication proof.");
+      return row;
+    } finally { try { database?.close(); } finally { await file.close(); } }
+  }
+
   static async openExisting(
     directory: string,
     brainId: string
@@ -441,6 +516,10 @@ export class ArtifactIndexStore {
 
   close(): void {
     this.database.close();
+  }
+
+  committed(id: string): CommittedArtifactRow | undefined {
+    return committedRow(this.database, this.brainId, id);
   }
 
   append(values: PersistedGeneratedArtifact[]): ArtifactLedgerSummary {

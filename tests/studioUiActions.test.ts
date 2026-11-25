@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { studioUiDestination } from "../src/renderer/src/studioUiActions";
 import type { ActionEvent } from "../src/shared/types";
+import { studioInterfaceCommandForBrain } from "../src/shared/studioInterface";
 
 function event(overrides: Partial<ActionEvent> = {}): ActionEvent {
   const now = new Date(0).toISOString();
@@ -36,6 +37,16 @@ function event(overrides: Partial<ActionEvent> = {}): ActionEvent {
 }
 
 describe("typed studio UI actions", () => {
+  it("ignores background-brain, unbound, and malformed app commands", () => {
+    const open = { kind: "open", brainId: "brain-1", destination: "connected-apps" };
+    expect(studioInterfaceCommandForBrain(open, "brain-1")).toEqual(open);
+    expect(studioInterfaceCommandForBrain(open, "brain-2")).toBeUndefined();
+    expect(studioInterfaceCommandForBrain(open)).toBeUndefined();
+    expect(studioInterfaceCommandForBrain({ ...open, destination: "file:///tmp" }, "brain-1")).toBeUndefined();
+    expect(studioInterfaceCommandForBrain({ ...open, sendChat: true }, "brain-1")).toBeUndefined();
+    expect(studioInterfaceCommandForBrain({ kind: "notice", brainId: "brain-1", text: " Review this setting. " }, "brain-1"))
+      .toEqual({ kind: "notice", brainId: "brain-1", text: "Review this setting." });
+  });
   it("routes a completed, trusted creativity capability without reading prose", () => {
     expect(studioUiDestination(event())).toBe("imagine");
     expect(studioUiDestination(event({

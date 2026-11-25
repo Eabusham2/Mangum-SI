@@ -54,10 +54,44 @@ def media_resource_pause(brain, value):
         brain.resource_pause = value
 
 
+def inherited_media_storage(owner, byte_count, role):
+    """Only the actual inherited issuer may retain a storage constructor."""
+    scope = _SCOPE.get()
+    if scope is None: return None
+    from .ultra_inherited_imagination_job import _ArtifactEffects, _EFFECTS
+    if type(scope) is not _ArtifactEffects or scope not in _EFFECTS: return None
+    return scope.register_storage(owner, byte_count, role)
+
+
+def close_inherited_media_storage(owner):
+    value = owner.__dict__.get("_inherited_storage")
+    if value is None: return False
+    from .ultra_inherited_imagination_job import require_native_media_storage_registration
+    return require_native_media_storage_registration(value).retain_close(owner)
+
+
+def require_inherited_media_storage_write(owner):
+    """Original live producer + fresh local drive selection, not DATA flags."""
+    value = owner.__dict__.get("_inherited_storage")
+    if value is None: return
+    from .ultra_inherited_imagination_job import require_native_media_storage_registration
+    require_native_media_storage_registration(value).require_write(owner)
+
+
+def retain_inherited_media_artifact(brain, path):
+    """Stop keeps only this actual original producer's private output bytes."""
+    scope = _SCOPE.get()
+    if scope is None: return False
+    from .ultra_inherited_imagination_job import _ArtifactEffects, _EFFECTS
+    if type(scope) is not _ArtifactEffects or scope not in _EFFECTS or scope.brain() is not brain: return False
+    scope.require_storage_context()
+    return scope.owns_pending_artifact(path)
+
+
 @contextmanager
 def media_payload_write(path, byte_count):
     scope = _SCOPE.get()
     if scope is None or not scope.private:
-        yield
+        yield None
     else:
-        with scope.payload_write(path, byte_count): yield
+        with scope.payload_write(path, byte_count) as writer: yield writer

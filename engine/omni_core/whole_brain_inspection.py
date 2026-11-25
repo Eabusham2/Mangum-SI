@@ -175,7 +175,7 @@ def _selected_cortex_owner_anchors(engine, pointer, selected_module, *, admit, c
     from .whole_brain_catalog import _address
     from .whole_brain_catalog_index import catalog_index
     role, tensor_key = selected_module.get("role"), selected_module.get("id")
-    if role not in ("core", "plasticity") or not isinstance(tensor_key, str):
+    if role not in ("core", "plasticity", "ultra-neural", "ultra-memory") or not isinstance(tensor_key, str):
         raise ValueError("selected cortical matrix has no exact source role/key")
     binding_id = _address("inspection", pointer["brainId"], [role, tensor_key])
     with catalog_index(engine, pointer["index"], admit=admit, cancelled=cancelled) as index:
@@ -183,7 +183,10 @@ def _selected_cortex_owner_anchors(engine, pointer, selected_module, *, admit, c
         if binding is None:
             return [], "selected cortical field has no current registered-owner inspection binding"
         if (binding.get("kind") != "inspection" or binding.get("role") != role
-                or binding.get("moduleId") != tensor_key or binding.get("tensorKey") != tensor_key):
+                or binding.get("moduleId") != tensor_key or role in ("core", "plasticity") and binding.get("tensorKey") != tensor_key
+                or role in ("ultra-neural", "ultra-memory") and (binding.get("nativeOwnerId") != selected_module.get("nativeOwnerId")
+                    or binding.get("sourceKind") != selected_module.get("sourceKind") or binding.get("sourceComponent") != selected_module.get("sourceComponent")
+                    or binding.get("sourceManifestSha256") != selected_module.get("sourceManifestSha256"))):
             raise ValueError("selected cortical field differs from its actual saved registry binding")
         owner = index.get(binding["ownerId"])
         if owner is None or owner.get("kind") != "owner":
@@ -293,28 +296,43 @@ def query_whole_brain(engine, brain_id, query=None, *, admit, cancelled=None, co
             if cortex_query is None:
                 from .cortical_inspection import query_committed_cortex
                 cortex_query = query_committed_cortex
-            source = cortex_query(engine, brain_id, delegated)
+            with inspection_resources(source_admit, cancelled):
+                source = cortex_query(engine, brain_id, delegated)
             anchors, reason = _selected_cortex_owner_anchors(engine, pointer, source.get("selectedModule"),
                 admit=admit, cancelled=cancelled, page_size=size)
             response["anchors"].extend(anchors)
             if reason:
                 unavailable.append(reason)
         else:
-            if substrate_query is None:
-                from .substrate_inspection import query_persisted_substrate
-                substrate_query = query_persisted_substrate
-            if region_path:
-                descriptor = _regional_source(engine, metadata, selected, assert_current)
+            native = binding.get("nativeSource") is not None
+            if binding.get("basicSource") is not None:
+                if region_path: raise ValueError("Basic plain memory cannot impersonate another regional substrate")
+                from .basic_cortical_inspection import query_basic_substrate
                 with inspection_resources(source_admit, cancelled):
-                    source = substrate_query(descriptor.engine_directory, descriptor.brain_id, delegated, _committed_source=descriptor)
-                    descriptor.resolve(descriptor.engine_directory, descriptor.brain_id)
-                    source, response["sparseAliases"] = _actual_sparse_endpoints(source, descriptor.engine_directory, descriptor.brain_id,
-                        descriptor=descriptor, admit=source_admit, cancelled=cancelled, factories=_sparse_anchor_factories)
+                    source = query_basic_substrate(engine, brain_id, delegated, metadata=metadata)
+                response["sparseAliases"] = source.pop("sparseAliases", [])
+            elif native:
+                if region_path: raise ValueError("Ultra root memory cannot impersonate a legacy connected-parent source")
+                from .ultra_substrate_inspection import query_ultra_substrate
+                with inspection_resources(source_admit, cancelled):
+                    source = query_ultra_substrate(engine, brain_id, delegated, metadata=metadata)
+                response["sparseAliases"] = source.pop("sparseAliases", [])
             else:
-                with inspection_resources(source_admit, cancelled):
-                    source = substrate_query(engine, brain_id, delegated)
-                    source, response["sparseAliases"] = _actual_sparse_endpoints(source, engine, brain_id,
-                        admit=source_admit, cancelled=cancelled, factories=_sparse_anchor_factories)
+                if substrate_query is None:
+                    from .substrate_inspection import query_persisted_substrate
+                    substrate_query = query_persisted_substrate
+                if region_path:
+                    descriptor = _regional_source(engine, metadata, selected, assert_current)
+                    with inspection_resources(source_admit, cancelled):
+                        source = substrate_query(descriptor.engine_directory, descriptor.brain_id, delegated, _committed_source=descriptor)
+                        descriptor.resolve(descriptor.engine_directory, descriptor.brain_id)
+                        source, response["sparseAliases"] = _actual_sparse_endpoints(source, descriptor.engine_directory, descriptor.brain_id,
+                            descriptor=descriptor, admit=source_admit, cancelled=cancelled, factories=_sparse_anchor_factories)
+                else:
+                    with inspection_resources(source_admit, cancelled):
+                        source = substrate_query(engine, brain_id, delegated)
+                        source, response["sparseAliases"] = _actual_sparse_endpoints(source, engine, brain_id,
+                            admit=source_admit, cancelled=cancelled, factories=_sparse_anchor_factories)
         response[entity] = source
         response["hasMore"] = source["hasMore"]
         if source["hasMore"]:

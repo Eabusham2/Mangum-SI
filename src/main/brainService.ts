@@ -1,4 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
+import { nativeEvolutionSelectionCustody, validateNativeEvolutionRuntimeSelection,
+  type VerifiedNativeEvolutionSelection } from "./ultraNativeEvolution";
+import { transferNativeEvolutionAuthority, type NativeEvolutionAuthorityTransfer } from "./nativeEvolutionAuthority";
+import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
+import { weightSpaceActionSchemas } from "../shared/weightSpace";
+import { isNativeUnlearningAction } from "../shared/nativeUnlearning";
+import { ConversationLedger } from "./conversationLedger";
+import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
+import { collectUltraStateFiles } from "./ultraStatePortability";
+import { readUltraInspectionSource, type UltraInspectionSourceProof } from "./ultraInspectionSource";
+import { prepareUltraFullMerge, requirePreparedUltraFullMerge } from "./ultraFullMergeHost";
+import { requireFullMergeAssemblyArchitecture, requireLiveFullMergeArchitecture } from "./fullMergeArchitecture";
+import { validateUltraConnectedNativeArchitectureDescriptor } from "./ultraConnectedArchitecture";
+import { ultraPointer } from "./executionCheckpointPortability";
+import { wholeBrainCatalogCanonical, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
+import { basicCheckpointSource, checkedBasicCheckpointBinding, type BasicNeuralCheckpointReceipt } from "./basicCheckpoint";
+import type { UltraCatalogStatePointer } from "../shared/wholeBrainInspection";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { nativeContextMeasurement, type NativeContextMeasurement } from "../shared/liveContextTelemetry";
+import { acceptOwnedContext, ownedContextObservation } from "./liveContextOwner";
 import { lookup } from "node:dns/promises";
 import { createReadStream, existsSync } from "node:fs";
 import { normalizeConceptIdView } from "../shared/conceptIdView";
@@ -7,6 +27,7 @@ import { completedInheritedTurn, type InheritedInputAlias } from "./inheritedCha
 import { chatInputCapacity, cleanChatInput } from "../shared/chatInput";
 import { checkedChatInputProvenance, type ChatInputProvenance, type NativeAppChatInput } from "../shared/chatInputProvenance";
 import { normalizeCognitionProgress } from "../shared/cognition";
+import type { BestWorkSteeringRequest } from "../shared/bestWorkSteering";
 import { measuredPonderTrace, type NativePonderEpisodeFrame } from "../shared/ponderEpisode";
 import { normalizePublicReplyTextBinding } from "./publicReplyAnchors";
 import { normalizePonderSelfReportDelta, validatePonderSelfReport,
@@ -17,9 +38,11 @@ import { apiTeacherMediaFiles, checkedApiTeacherMediaCoverage, validateApiTeache
 import type { ApiTeacherMediaLesson, ApiTeacherMediaCoverage, ApiTeacherMediaKind } from "../shared/apiTeacherMedia";
 import type { TemporarySteeringContext } from "./temporarySteeringContext";
 import { createChatToolObservation, type ChatToolObservation, type ChatToolObservationReceipt } from "./chatToolObservation";
+import { bestWorkDeferredAgentArguments, isBestWorkDeferredAgent, issueBestWorkDeferredEffect,
+  requireBestWorkDeferredDispatch, requireBestWorkDeferredEffect, retireBestWorkDeferredEffect, type BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
 import { readWebImageActionEvidence } from "./webImageService";
 import type { WebImageSelection } from "../shared/webImages";
-import { CompletedActionEvidenceStore, actionEvidenceFileHash, validateActionEvidenceReceipt,
+import { CompletedActionEvidenceStore, actualTerminalToolOutcome, actionEvidenceFileHash, validateActionEvidenceReceipt,
   type CompletedActionEvidenceJob, type CompletedActionEvidenceReceipt } from "./completedActionEvidence";
 import { receivedChatInput, receivedChatInputFromLedger } from "./chatInputReceipt";
 import { expectedChatInputHash, observedChatInputHash, nativeAudioMessageSource, verifiedNativeAudioInput, verifiedNativeAudioReceipt } from "./nativeAudioIdentity";
@@ -44,23 +67,30 @@ import { availableParallelism, freemem } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { EventEmitter } from "node:events";
+import { TrainingEventRecorder } from "./trainingEventRecorder";
 import { cleanupCancelledInlineStage } from "./inlineCancellationCleanup";
-import { InstanceLifecycleController } from "./instanceLifecycleController";
+import { InstanceLifecycleController, type InstanceRuntimeReplacement } from "./instanceLifecycleController";
 import { InstanceContinuationDetachedError } from "./instanceContinuationDetached";
 import type { NativeTurnStatus } from "./nativeTurnStatus";
-import type { InstanceLifecycleState, InstanceResumeFrontier } from "../shared/instanceLifecycle";
+import { isLocalNonEffectResumeFrontier, type InstanceLifecycleState, type InstanceResumeFrontier } from "../shared/instanceLifecycle";
 import type { InstanceLoadFit, InstanceResumeAttachment, NativeInstanceStatus, NativeInheritedPresentation } from "../shared/instanceLifecycleApi";
 import { savedRuntimeShape } from "./savedRuntimeShape";
 import { getHeapStatistics } from "node:v8";
 import { DatabaseSync } from "node:sqlite";
 import toolCatalog from "../../tools/catalog.json";
-import { describeRegisteredTools } from "./toolDescriptions";
+import { describeRegisteredTools, registeredActionTitles, registeredToolIcon, registeredActionIcons } from "./toolDescriptions";
+import { triggerScheduleActionSchemas } from "../shared/triggerToolSchemas";
+import { MODEL_TOOL_ACTIONS, modelToolActionSchemas } from "../shared/modelToolAuthoring";
+import { STUDIO_CONFIGURE_ACTIONS, studioSettingsActionSchemas } from "../shared/studioSettings";
+import { adobeToolSchemas } from "./adobeCapabilityPack";
+import { PROCESS_MEMORY_WORKSPACE_ACTIONS, processMemoryWorkspaceSchemas } from "../shared/processMemoryWorkspace";
 import type {
   ActionEvent,
   AgentMergeFilePreview,
   AgentMergePreview,
   AgentMergeSubstratePreview,
   BrainConfig,
+  ArchitectureChoice,
   BrainDocument,
   BrainRuntimeCard,
   BrainSnapshotSummary,
@@ -83,7 +113,6 @@ import type {
   FreshAttentionResult,
   HardwareTier,
   IdleCycleResult,
-  InstalledModalityPack,
   ImportUrlRequest,
   IngestWebRequest,
   IngestResult,
@@ -125,38 +154,48 @@ import type { RouterSpikeActivity, RouterSpikeQuery } from "../shared/routerActi
 import { checkedRouterSpikeActivity, validateRouterSpikeQuery } from "./routerSpikeProtocol";
 import { INLINE_MEDIA_DATA_URL_CHARACTER_LIMIT } from "../shared/mediaTransport";
 import { recordNeuralChat } from "./presentationChat";
-import {
-  listInstalledPacks,
-  recordInstalledPack,
-  removeStagedPack,
-  stageModalityPack,
-  validateBuildRecipe
-} from "./catalogInstaller";
-import { BrainRepository, DEFAULT_TOOL_PERMISSIONS, assertNativeOmniEngineState } from "./brainRepository";
+import { validateBuildRecipe } from "./catalogInstaller";
+import { BrainRepository, DEFAULT_TOOL_PERMISSIONS, assertNativeOmniEngineState, type NativeEvolutionInstallationWriter } from "./brainRepository";
 import { FullBrainMergeCoordinator } from "./fullBrainMerge";
 import type { FullMergeProgress, FullMergeStartRequest, FullMergePendingIngestion, FullMergeResumeIngestionRequest } from "../shared/fullMerge";
 import { adoptFullMergeHostState, fullMergeHistory, mergeCanonical, sealFullMergeParent, validateFullMergeReview, verifyConnectedNativeOrigin } from "./fullMergeHost";
 import { adoptFullMergeActionEvidence } from "./fullMergeActionEvidence";
 import { adoptFullMergeLearningWorkspace } from "./fullMergeLearningWorkspace";
 import { adoptFullMergeMcpApps } from "./fullMergeMcpApps";
-import type { SharedRamSelection, SharedResourceRegistry } from "./sharedResourceRegistry";
+import type { HostReceiveMemoryReading, HostReceiveRamLease, HostResultStorageLease, SharedRamSelection, SharedResourceRegistry, ChatOutputRamReview,
+  AgentParentOutputEpochCarry, CheckpointAgentRamCarry, CheckpointAgentRamWorkerReview } from "./sharedResourceRegistry";
+import type { BestWorkCheckpointRamAuthority, BestWorkCheckpointRamQuery } from "../shared/bestWorkCheckpointRam";
+import type { BrainResourceUpdateScope } from "../shared/types";
+import { ChatOutputReceiveExpectation, issueChatOutputReceiveExpectation, issueMainChatResultCustody, chatResultCopyForecast, chatOutputCustodyFor,
+  type MainChatResultCustody, type ChatOutputConfigurationApplyPermit, type ChatOutputRamAuthority, type ChatOutputReviewHold } from "./chatOutputCustody";
+import { ChatOutputReceiveSource } from "./chatOutputReceive";
+import { issueChatOutputDocumentRead, type ChatOutputDocumentRead } from "./chatOutputDocumentRead";
+import { captureChatOutputProjection } from "./chatOutputProjectionGuard";
+import { retryNonDesktopChatOutputCleanup } from "./chatOutputNonDesktop";
+import { requireAgentParentExecution, type AgentParentExecution } from "./toolExecutor";
+import { requireAgentParentOutputScope, type AgentParentOutputEnvironment, type AgentParentOutputScope } from "./agentOutputTransfer";
 import { withBrainWrite } from "./brainWriteCoordinator";
 import { acquireCrawlSourceLease, releaseCrawlSourceLease, type CrawlSourceLease } from "./crawlSourceLease";
 import { decideWebSource, guardLeasedWebSource, makeWebLearningPolicy, normalizeLearningUrl, publicationFromHtml,
   webUrlWithinScope, WebScopeExclusion, type WebCrawlControl, type WebIngestContext } from "./webLearningPolicy";
 import type { WebLearningPolicy, WebSourceProvenance } from "../shared/learning";
 import { admittedExperienceLearning, type AdmittedExperienceLearningReceipt } from "./admittedExperienceLearning";
-import { declaredLearningCapabilityPack, type DeclaredCapabilityPack } from "./learningCapabilityPack";
-import { declaredClockCapabilityPack } from "./clockCapabilityPack";
-import { declaredAutomationCapabilityPack } from "./automationCapabilityPack";
-import { declaredMapCapabilityPack } from "./mapCapabilityPack";
-import { declaredMapBasemapCapabilityPack } from "./mapBasemapCapabilityPack";
-import { declaredAssemblyCapabilityPack } from "./assemblyCapabilityPack";
-import { declaredEnvironmentCapabilityPack } from "./environmentCapabilityPack";
-import { declaredClipboardCapabilityPack } from "./clipboardCapabilityPack";
-import { declaredWebImageCapabilityPack } from "./webImageCapabilityPack";
-import { declaredFileCapabilityPack } from "./fileCapabilityPack";
-import { declaredTeacherStatsCapabilityPack } from "./teacherStatsCapabilityPack";
+import type { DeclaredCapabilityPack } from "./learningCapabilityPack";
+import { initialCapabilityCurriculumPacks } from "./initialCapabilityCurriculum";
+import type { PersonalizedBuildMaterialService } from "./personalizedBuildMaterial";
+import { personalizedBuildChoice, exactInitialLearningBytes, INITIAL_WEB_CRAWL_RESERVE_BYTES } from "../shared/buildLearningMaterial";
+import { assertResourceConfiguration, requireOutputRamOnlyConfiguration, resourceConfigurationHash,
+  type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
+import type { ChatOutputDelivery } from "../shared/chatOutputDelivery";
+import { chatWorkspaceToolSchemas } from "../shared/chatWorkspaceControls";
+import { declaredLocationCapabilityPack } from "./locationCapabilityPack";
+import { VOICE_TRANSCRIPT_ACTION, VOICE_TRANSCRIPT_TOOL, voiceTranscriptActionSchema } from "../shared/voiceTranscript";
+import { linkedVaultActionSchemas } from "./linkedVaultCapabilityPack";
+import { normalizeTeachFactRequest, checkedTeachFactReceipt } from "./teachFactContract";
+import type { TeachFactRequest, TeachFactResult } from "../shared/teaching";
+import { calendarActionSchemas } from "./calendarCapabilityPack";
+import { UTILITY_ACTION_INPUT_SCHEMAS } from "../shared/utility";
+import { CALENDAR_ACTIONS } from "../shared/calendar";
 import {
   declaredDocumentationCurriculumPack,
   type DocumentationCurriculumPack,
@@ -167,6 +206,7 @@ import { validPluginTrainingFormatSelection, type PluginParserExecutionProvenanc
 import { normalizeSourceMediaType } from "../shared/sourceMediaType";
 import { observeLocalSourceMediaType } from "./sourceMediaType";
 import type { ChatTaskAttachmentHandle, ChatTaskAttachmentResolved } from "../shared/taskAttachments";
+import { scopeTaskAttachmentSchema } from "./taskAttachmentSchemas";
 import type { TaskAttachmentService } from "./taskAttachmentService";
 import type { TaskContinuationAttachments, TaskAttachmentVisibleReference } from "./taskContinuationAttachments";
 import { verifiedTaskContinuationResume } from "./taskContinuationResume";
@@ -179,15 +219,27 @@ import {
   ENGINE_REQUEST_NO_DEADLINE,
   EngineRequestError,
   EngineSupervisor,
+  InheritedImaginationFileClaim,
+  InheritedImaginationContinuationClaim,
   type EngineActivityTransition,
   type EngineEvent
 } from "./engineSupervisor";
+import { NativeImaginationPublication } from "./nativeImaginationPublication";
+import { receivedNativeImagination, nativeImaginationReceiveForCleanup, retryNativeImaginationReceiveRetirements } from "./nativeImaginationReceive";
+import { checkedIdleSpeechSteer, checkedIdleHandoffReceipt, IdleSpeechOwnerUnavailableError,
+  type IdleSpeechSteer, type IdleHandoffReceipt } from "./idleSpeechHandoff";
+import { IdleSpeechStreamRelay, IdleSpeechSubscriptionOwner } from "./idleSpeechStream";
+import { checkedIdleOutputDelivery, pendingIdleOutputDelivery, sameIdleOutputDelivery, type IdleOutputDelivery } from "./idleOutputDelivery";
+import type { IdleSpeechStreamEvent } from "../shared/idleSpeechStream";
 import { normalizeStructuredAction, parseModelActions } from "./actionProtocol";
 import { ResourcePlanner } from "./resourcePlanner";
+import { runtimeRamAdmission } from "./runtimeRamAdmission";
+import { requireNewBrainBuildHeadroom } from "./newBrainBuildHeadroom";
 import { calculateDiskSpaceReport, requireDiskWrite } from "./diskSpace";
 import type { InitialFoundationPlan } from "./buildInitializationPlan";
 import type { MediaArtifactRegistry } from "./mediaArtifactRegistry";
 import type { BrainStorageOperationHooks } from "./brainStorageOperations";
+import { downloadNativeBrainBundle } from "./nativeBrainUrlImport";
 import {
   MergeEvidencePlan,
   MergeEvidencePlanBuilder,
@@ -241,21 +293,42 @@ const CRAWL_MEMORY_RESERVE_MINIMUM = 64 * 1024 * 1024;
 const CRAWL_DISK_RESERVE_MINIMUM = 512 * 1024 * 1024;
 const CRAWL_DIAGNOSTIC_WINDOW = 32;
 const CRAWL_USER_AGENT = "OmniAGIStudio/1.0 (+local research crawler)";
+const declaredCatalogActions = (id: string): string[] => Object.keys(toolCatalog.tools.find(tool => tool.id === id)?.actions ?? {});
 const TOOL_ACTIONS: Readonly<Record<string, readonly string[]>> = {
+  "integration.calendar": CALENDAR_ACTIONS,
+  "utility.calculate": ["evaluate"],
+  "utility.convert": ["list", "units", "time", "duration"],
+  "system.location": ["capabilities", "current"],
+  "maps.search": ["connections", "search", "reverse"],
+  "maps.display": ["show", "basemaps", "basemap"],
+  "user.info": ["get"],
+  "user.vault": ["status", "read", "write"],
+  "studio.resources": ["inspect", "review", "apply", "status", "cancel"],
+  "studio.merge": ["parents", "prepare", "status"],
+  ...Object.fromEntries(adobeToolSchemas().map(schema => [schema.id, schema.actions])),
   "system.time": ["now"],
   "system.stats": ["snapshot"],
+  "system.apps": ["list"],
   "studio.stopwatch": ["start", "status", "list", "laps", "lap", "pause", "resume", "reset", "performance"],
-  "studio.schedule": ["create", "status", "list", "occurrences", "occurrence", "edit", "pause", "resume", "resume-occurrence", "cancel", "signal"],
+  "studio.schedule": ["create", "wait", "watch", "watch-update", "watch-sources", "status", "list", "occurrences", "occurrence", "edit", "pause", "resume", "resume-occurrence", "cancel", "signal"],
+  "studio.tools": MODEL_TOOL_ACTIONS,
+  "studio.artifact": declaredCatalogActions("studio.artifact"),
+  "brain.substrate": declaredCatalogActions("brain.substrate"),
+  "studio.configure": STUDIO_CONFIGURE_ACTIONS,
+  "studio.activity": ["status", "set"],
+  "studio.side-chat": ["open"],
+  [VOICE_TRANSCRIPT_TOOL]: [VOICE_TRANSCRIPT_ACTION],
   "studio.automation": ["list", "status", "export", "runs", "steps", "current-step", "save", "activate", "disable", "run", "pause", "resume", "stop", "approve", "review"],
   "data.learn": ["start", "status", "pause", "resume", "stop", "steer"],
   "data.distill-api": ["providers", "discover-models", "start", "list", "status", "pause", "resume", "stop", "resolve-uncertain"],
   "data.distill-local": ["selections", "plan", "start", "list", "status", "items", "pause", "resume", "stop"],
   "data.fact-check": ["start", "status", "record", "pause", "resume", "stop", "steer"],
-  "system.files": ["list", "read", "write"],
+  "system.files": declaredCatalogActions("system.files"),
+  "task.attachments": ["list", "read", "inspect"],
   "studio.clipboard": ["capabilities", "read", "write", "clear"],
   "system.clipboard": ["capabilities", "read", "write", "clear"],
-  "system.memory": ["capabilities", "attach", "regions", "read", "write", "detach"],
-  "system.shell": ["run"],
+  "system.memory": ["capabilities", "attach", "regions", "read", "write", "detach", ...PROCESS_MEMORY_WORKSPACE_ACTIONS],
+  "system.shell": ["run", "capabilities"],
   "code.execute": ["run"],
   "runtime.sandbox": ["capabilities", "create", "list", "status", "load", "run", "stop"],
   "runtime.vm": ["capabilities", "create", "list", "status", "load", "run", "stop"],
@@ -267,8 +340,9 @@ const TOOL_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   "device.observe": ["configure", "snapshot"],
   "modality.imagine": ["generate"],
   "brain.history": ["read", "search"],
-  "agent.fork": ["start"],
-  "source.self-modify": ["propose", "diff", "test", "promote", "rollback"]
+  "brain.weights": ["inspect", "propose", "assist", "native-status", "native-stop", "unlearn", "unlearn-status", "unlearn-stop"],
+  "agent.fork": ["start", "spawn", "list", "status", "read", "wait", "send", "send-parent", "inbox", "steer", "continue", "stop", "merge", "merge-status", "native-jobs"],
+  "source.self-modify": declaredCatalogActions("source.self-modify")
 };
 
 type CatalogActionInput = { input?: Record<string, string> };
@@ -312,9 +386,33 @@ const CATALOG_ACTION_INPUT_SCHEMAS = new Map<string, Record<string, Record<strin
     )
   ])
 );
+// Adobe's operation unions/ranges/revisions are closed structured schemas,
+// not lossy catalog shorthand. Share the exact declaration with its curriculum.
+for (const schema of adobeToolSchemas()) {
+  if (schema.actionInputSchemas) CATALOG_ACTION_INPUT_SCHEMAS.set(schema.id, schema.actionInputSchemas);
+}
+for (const [tool, schemas] of Object.entries(chatWorkspaceToolSchemas())) CATALOG_ACTION_INPUT_SCHEMAS.set(tool, schemas);
+CATALOG_ACTION_INPUT_SCHEMAS.set("integration.calendar", calendarActionSchemas());
+CATALOG_ACTION_INPUT_SCHEMAS.set("studio.schedule", {
+  ...CATALOG_ACTION_INPUT_SCHEMAS.get("studio.schedule"), ...triggerScheduleActionSchemas()
+});
+CATALOG_ACTION_INPUT_SCHEMAS.set("studio.tools", modelToolActionSchemas());
+CATALOG_ACTION_INPUT_SCHEMAS.set("studio.configure", studioSettingsActionSchemas());
+CATALOG_ACTION_INPUT_SCHEMAS.set("user.vault", linkedVaultActionSchemas());
+CATALOG_ACTION_INPUT_SCHEMAS.set(VOICE_TRANSCRIPT_TOOL, { [VOICE_TRANSCRIPT_ACTION]: voiceTranscriptActionSchema });
+CATALOG_ACTION_INPUT_SCHEMAS.set("brain.weights", weightSpaceActionSchemas());
+for (const [tool, schemas] of Object.entries(UTILITY_ACTION_INPUT_SCHEMAS)) CATALOG_ACTION_INPUT_SCHEMAS.set(tool, schemas);
+for (const schema of declaredLocationCapabilityPack().schemas) {
+  if (schema.actionInputSchemas) CATALOG_ACTION_INPUT_SCHEMAS.set(schema.id, schema.actionInputSchemas);
+}
+CATALOG_ACTION_INPUT_SCHEMAS.set("system.memory", {
+  ...CATALOG_ACTION_INPUT_SCHEMAS.get("system.memory"), ...processMemoryWorkspaceSchemas()
+});
 const evolutionInput = CATALOG_ACTION_INPUT_SCHEMAS.get("source.self-modify")?.propose;
 if (evolutionInput) {
   const properties = evolutionInput.properties as Record<string, Record<string, unknown>>;
+  properties.nap = { type: "boolean", description: "Run Nap to update this brain's existing native core parameters with fast/slower accumulated-gradient schedules only during this operation. It adds no Nap memory layers or another model, does not change ordinary learning schedules, and does not reset or recycle learned groups. Use candidateKind neural; not latentReplay, a persistent mode, or a source/weight patch. Existing evaluation and permissions still apply." };
+  properties.practice = { type: "boolean", description: "Choose autonomous whole-task practice on this brain's existing parameters, without a critic. Use candidateKind neural. The private executor handles generated JSON/CSV/file tasks under deterministic verification, not host shell commands, arbitrary code, network, or user files. No training text or user-selected holdouts are needed; independent checks and existing source.self-modify permissions/RCC still govern evaluation and promotion. Do not combine with Nap, latentReplay, architecture changes, or source/weight patches." };
   properties.sourceEdits = {
     type: "array", items: {
       type: "object", additionalProperties: false,
@@ -329,7 +427,10 @@ if (evolutionInput) {
       addExperts: { type: "integer", minimum: 1 }, addLayers: { type: "integer", minimum: 1 },
       addNeurons: { type: "integer", minimum: 1 }, addRegions: { type: "integer", minimum: 1 },
       neuronsPerRegion: { type: "integer", minimum: 1 },
-      dModel: { type: "integer", minimum: 1 }, feedForward: { type: "integer", minimum: 1 }, nHeads: { type: "integer", minimum: 1 }
+      dModel: { type: "integer", minimum: 1 }, feedForward: { type: "integer", minimum: 1 }, nHeads: { type: "integer", minimum: 1 },
+      regionPath: { type: "array", minItems: 1, maxItems: 128,
+        items: { type: "string", minLength: 1, maxLength: 4096 },
+        description: "Only width/head changes for a connected Ultra brain: exact nested region IDs selecting one existing leaf. Omit for a single brain; never a filesystem path. Dimensions target that leaf, not a guessed aggregate." }
     }
   };
   const countedHoldout = { type: "object", additionalProperties: false,
@@ -367,11 +468,6 @@ const LOCAL_STUDIO_SCHEMAS = [
     actionInputSchemas: CATALOG_ACTION_INPUT_SCHEMAS.get("studio.question")!
   },
   {
-    id: "studio.ui",
-    actions: ["open-creativity"] as const,
-    grant: "auto" as const
-  },
-  {
     id: "studio.settings",
     actions: ["inspect-access", "open-permissions"] as const,
     grant: "auto" as const
@@ -407,6 +503,7 @@ function effectiveToolPermissions(
     )
   );
   return [...defaults, ...custom]
+    .filter((record) => record.toolId !== "studio.ui")
     .map((record) => ({ ...record }))
     .sort((left, right) =>
       left.label.localeCompare(right.label) ||
@@ -417,6 +514,10 @@ function effectiveToolPermissions(
 export interface ExternalToolSchema {
   id: string;
   actions: readonly string[];
+  /** Display metadata only; deliberately excluded by enabledToolSchemas. */
+  actionTitles?: Record<string, string>;
+  icon?: import("../shared/toolIcons").ToolIcon;
+  actionIcons?: Record<string, import("../shared/toolIcons").ToolIcon>;
   inputSchema?: Record<string, unknown>;
   actionInputSchemas?: Record<string, Record<string, unknown>>;
 }
@@ -432,7 +533,7 @@ function enabledToolSchemas(
   actionInputSchemas?: Record<string, Record<string, unknown>>;
 }> {
   const permissionBearing = effectiveToolPermissions(brain.toolPermissions)
-    .filter((permission) => permission.level !== "off")
+    .filter((permission) => permission.level !== "off" && permission.toolId !== "studio.ui")
     .flatMap((permission) => {
       const external = externalSchemas.get(permission.toolId);
       const actions = TOOL_ACTIONS[permission.toolId] ?? external?.actions;
@@ -457,12 +558,14 @@ function enabledToolSchemas(
 }
 
 interface WorkerChatResult {
+  chatDelivery?: unknown;
   publicTextBinding?: unknown;
   suspended?: boolean;
   brainId?: string;
   turnId?: string;
   inputSha256?: string;
   resume?: InstanceResumeFrontier;
+  bestWorkEffectActionId?: string;
   text?: string;
   response?: string;
   content?: string;
@@ -490,6 +593,7 @@ interface WorkerChatResult {
     attention_epoch?: number;
     generation_stop_reason?: string;
     generation_decoder_stop_reason?: string;
+    self_wait_id?: string;
     generation_no_reply_reason?: string | null;
     public_reply_text_binding?: unknown;
     generated_token_count?: number;
@@ -537,6 +641,7 @@ interface WorkerChatReceiptResult {
   idempotentCompletion?: boolean;
   generationEnd?: ChatGenerationEnd;
   noReply?: boolean;
+  selfWaitId?: string;
 }
 
 export function chatSlowReplayDelayMs(priority: number): number {
@@ -564,6 +669,7 @@ interface ValidatedWorkerChatPresentation {
 }
 
 export type NeuralChatStreamEvent =
+  | { type: "chat-context"; sequence: number; context: NativeContextMeasurement }
   | { type: "chat-cognition"; sequence: number; progress: import("../shared/cognition").CognitionProgress }
   | { type: "chat-ponder-self-report"; sequence: number; report: import("../shared/ponderSelfReport").PonderSelfReportDelta }
   | ({ type: "chat-ponder-episode"; sequence: number } & NativePonderEpisodeFrame)
@@ -647,7 +753,7 @@ function objectRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-export interface NeuralCheckpointReceipt {
+export interface LegacyNeuralCheckpointReceipt {
   format: "omni-neural-checkpoint";
   formatVersion: 1;
   brainId: string;
@@ -662,6 +768,26 @@ export interface NeuralCheckpointReceipt {
   packedContentSha256: string;
   snapshotCreated: false;
 }
+export interface NativeNeuralCheckpointReceipt {
+  format: "omni-neural-checkpoint"; formatVersion: 2; brainId: string; operationId: string; committed: true; createdAt: string;
+  parameterChecksum: string; metadataSha256: string; snapshotCreated: false;
+  nativeState: { format: "omni-ultra-neural-checkpoint-binding"; version: 1;
+    completeParent: { format: "omni-ultra-complete-brain-state"; version: 1; pointer: UltraCatalogStatePointer; metadataSha256: string };
+    neural: UltraCatalogStatePointer; memory: UltraCatalogStatePointer };
+  reusedCommittedParent: boolean; newGenerationCreated: boolean;
+}
+export type NeuralCheckpointReceipt = LegacyNeuralCheckpointReceipt | NativeNeuralCheckpointReceipt | BasicNeuralCheckpointReceipt;
+
+function checkedNativeCheckpointBinding(value: unknown, brainId: string): NativeNeuralCheckpointReceipt["nativeState"] {
+  const row = objectRecord(value), parent = objectRecord(row?.completeParent);
+  if (!row || Object.keys(row).sort().join(",") !== "completeParent,format,memory,neural,version" ||
+      row.format !== "omni-ultra-neural-checkpoint-binding" || row.version !== 1 || !parent ||
+      Object.keys(parent).sort().join(",") !== "format,metadataSha256,pointer,version" || parent.format !== "omni-ultra-complete-brain-state" || parent.version !== 1 ||
+      typeof parent.metadataSha256 !== "string" || !/^[a-f0-9]{64}$/.test(parent.metadataSha256) ||
+      ultraPointer(parent.pointer).owner !== "brain-ultra-complete:" + sha256(brainId)) throw new Error("The native checkpoint lacks its exact complete parent binding.");
+  ultraPointer(row.neural); ultraPointer(row.memory);
+  return structuredClone(row) as unknown as NativeNeuralCheckpointReceipt["nativeState"];
+}
 
 export function requireNeuralCheckpointReceipt(
   value: unknown,
@@ -669,6 +795,22 @@ export function requireNeuralCheckpointReceipt(
   operationId: string
 ): NeuralCheckpointReceipt {
   const receipt = objectRecord(value);
+  if (receipt?.formatVersion === 3) {
+    if (Object.keys(receipt).sort().join(",") !== "basicState,brainId,committed,createdAt,format,formatVersion,metadataSha256,newGenerationCreated,operationId,parameterChecksum,reusedCommittedParent,snapshotCreated" ||
+        receipt.format !== "omni-neural-checkpoint" || receipt.brainId !== brainId || receipt.operationId !== operationId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(operationId) ||
+        receipt.committed !== true || receipt.snapshotCreated !== false || typeof receipt.createdAt !== "string" || !Number.isFinite(Date.parse(receipt.createdAt)) ||
+        typeof receipt.reusedCommittedParent !== "boolean" || typeof receipt.newGenerationCreated !== "boolean" || receipt.reusedCommittedParent === receipt.newGenerationCreated ||
+        [receipt.parameterChecksum, receipt.metadataSha256].some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))) throw new Error("The neural worker did not acknowledge its actual Basic MSS checkpoint.");
+    return { ...receipt, basicState: checkedBasicCheckpointBinding(receipt.basicState) } as unknown as BasicNeuralCheckpointReceipt;
+  }
+  if (receipt?.formatVersion === 2) {
+    if (Object.keys(receipt).sort().join(",") !== "brainId,committed,createdAt,format,formatVersion,metadataSha256,nativeState,newGenerationCreated,operationId,parameterChecksum,reusedCommittedParent,snapshotCreated" ||
+        receipt.format !== "omni-neural-checkpoint" || receipt.brainId !== brainId || receipt.operationId !== operationId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(operationId) ||
+        receipt.committed !== true || receipt.snapshotCreated !== false || typeof receipt.createdAt !== "string" || !Number.isFinite(Date.parse(receipt.createdAt)) ||
+        typeof receipt.reusedCommittedParent !== "boolean" || typeof receipt.newGenerationCreated !== "boolean" || receipt.reusedCommittedParent === receipt.newGenerationCreated ||
+        [receipt.parameterChecksum, receipt.metadataSha256].some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))) throw new Error("The neural worker did not acknowledge a complete native checkpoint.");
+    return { ...receipt, nativeState: checkedNativeCheckpointBinding(receipt.nativeState, brainId) } as unknown as NativeNeuralCheckpointReceipt;
+  }
   const hashes = [
     "parameterChecksum",
     "metadataSha256",
@@ -695,13 +837,41 @@ export function requireNeuralCheckpointReceipt(
   ) {
     throw new Error("The neural worker did not acknowledge a complete checkpoint.");
   }
-  return receipt as unknown as NeuralCheckpointReceipt;
+  return receipt as unknown as LegacyNeuralCheckpointReceipt;
+}
+
+async function nativeCheckpointSource(engineDirectory: string, brainId: string, options: WholeBrainCatalogReadOptions): Promise<UltraInspectionSourceProof> {
+  // One full immutable child-closure verification; the second reader is
+  // metadata-only and must see that exact same authoritative parent.
+  const archive = await collectUltraStateFiles(engineDirectory, brainId, options);
+  const proof = await readUltraInspectionSource(engineDirectory, brainId, undefined, options);
+  if (archive.metadataSha256 !== proof.metadataSha256 || wholeBrainCatalogCanonical(archive.parent) !== wholeBrainCatalogCanonical(proof.metadata.ultra_state)) throw new Error("The native checkpoint changed during complete source verification.");
+  return proof;
+}
+function nativeCheckpointBinding(proof: UltraInspectionSourceProof): NativeNeuralCheckpointReceipt["nativeState"] {
+  const source = objectRecord(proof.binding.nativeSource)!;
+  return { format: "omni-ultra-neural-checkpoint-binding", version: 1,
+    completeParent: structuredClone(proof.metadata.ultra_state) as NativeNeuralCheckpointReceipt["nativeState"]["completeParent"],
+    neural: structuredClone(source.neural) as UltraCatalogStatePointer, memory: structuredClone(source.memory) as UltraCatalogStatePointer };
 }
 
 async function verifyNeuralCheckpointFiles(
   engineDirectory: string,
-  receipt: NeuralCheckpointReceipt
+  receipt: NeuralCheckpointReceipt,
+  options: WholeBrainCatalogReadOptions = {}
 ): Promise<void> {
+  if (receipt.formatVersion === 3) {
+    const proof = await basicCheckpointSource(engineDirectory, receipt.brainId, options);
+    if (proof.metadataSha256 !== receipt.metadataSha256 || proof.parameterChecksum !== receipt.parameterChecksum ||
+        wholeBrainCatalogCanonical(proof.basicState) !== wholeBrainCatalogCanonical(receipt.basicState)) throw new Error("The acknowledged Basic checkpoint differs from its actual selected MSS files.");
+    return;
+  }
+  if (receipt.formatVersion === 2) {
+    const proof = await nativeCheckpointSource(engineDirectory, receipt.brainId, options);
+    if (proof.metadataSha256 !== receipt.metadataSha256 || proof.hostBinding.parameterChecksum !== receipt.parameterChecksum ||
+        wholeBrainCatalogCanonical(nativeCheckpointBinding(proof)) !== wholeBrainCatalogCanonical(receipt.nativeState)) throw new Error("The acknowledged native checkpoint does not match its committed files.");
+    return;
+  }
   const [metadataBytes, packedBytes] = await Promise.all([
     readFile(join(engineDirectory, "brain.json")),
     readFile(join(engineDirectory, "packed-ternary", "manifest.json"))
@@ -776,28 +946,18 @@ export async function persistedModalityCapabilities(
     if (!metadata || metadata.brain_id !== brainId) return unavailable();
     const config = objectRecord(metadata.config) ?? {};
     const rawTier = String(config.hardware_tier ?? "");
-    const hardwareTier = ["micro", "personal", "gpu", "workstation"].includes(rawTier)
+    const hardwareTier = ["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(rawTier)
       ? rawTier as HardwareTier
       : "personal";
     const training = objectRecord(metadata.modality_training) ?? {};
-    const installed = new Set<string>();
-    if (Array.isArray(metadata.installed_modality_packs)) {
-      for (const value of metadata.installed_modality_packs) {
-        const pack = objectRecord(value);
-        if (!Array.isArray(pack?.modalities)) continue;
-        for (const modality of pack.modalities) {
-          if (["vision", "image", "audio", "video"].includes(String(modality))) {
-            installed.add(String(modality));
-          }
-        }
-      }
-    }
+    // Historical imported-pack provenance remains in saved metadata, but it
+    // cannot establish this brain's own learned modality readiness.
     const trained = (modality: "vision" | "image" | "audio" | "video"): boolean =>
       (
         typeof training[modality] === "number" &&
         Number.isFinite(training[modality]) &&
         Number(training[modality]) > 0
-      ) || installed.has(modality);
+      );
     const enabled = (modality: "vision" | "image" | "audio" | "video"): boolean =>
       config[`${modality}_enabled`] === true;
     const imagePerception =
@@ -1330,7 +1490,7 @@ export function normalizeModalityPreview(
   ].includes(String(record.stage))
     ? record.stage as ModalityPreview["stage"]
     : undefined;
-  const hardwareTier = ["micro", "personal", "gpu", "workstation"].includes(
+  const hardwareTier = ["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(
     String(record.hardwareTier)
   )
     ? record.hardwareTier as ModalityPreview["hardwareTier"]
@@ -1471,6 +1631,11 @@ export function normalizeChatEngineEvent(
     return undefined;
   }
   const data = objectRecord(event.data);
+  if (event.type === "chat-context") {
+    if (!inputOwner || event.brainId !== brainId || event.streamId !== inputOwner.turnId) return undefined;
+    const context = nativeContextMeasurement(data, brainId, inputOwner.turnId, sequence);
+    return context ? { type: "chat-context", sequence, context } : undefined;
+  }
   if (event.type === "chat-ponder-episode") {
     const action = normalizeStructuredAction(data?.action, "brain");
     const actionId = data?.actionId;
@@ -1593,6 +1758,11 @@ interface WorkerIngestResult {
 
 interface WorkerFeedbackResult {
   direction?: "up" | "down";
+  localEligibility?: {
+    creditRule?: string;
+    historicalBackpropagation?: false;
+    recordedCalls?: number;
+  };
   stdp?: {
     stdp_update?: number;
     plasticity_events?: number;
@@ -1609,6 +1779,19 @@ interface WorkerFeedbackResult {
 interface WorkerIdleCycleResult
   extends Omit<IdleCycleResult, "actions" | "actionEvents"> {
   actions?: unknown;
+  idleHandoff?: unknown;
+  idleDelivery?: unknown;
+}
+
+interface MainIdleFlight {
+  requestId: string;
+  controller: AbortController;
+  settled: Promise<void>;
+  control?: IdleSpeechSteer;
+  handoff?: Promise<void>;
+  receipt?: IdleHandoffReceipt;
+  error?: unknown;
+  delivery?: IdleOutputDelivery;
 }
 
 interface WorkerTrainingCoverage extends Partial<TrainingCoverage> {
@@ -1626,6 +1809,8 @@ export interface StructuredNeuralExperience {
 
 export interface ConfirmedToolRouteOutcome {
   eventId: string;
+  /** Main-owned original turn, never a generated argument or reconstructed grant. */
+  chatTurnId?: string;
   utterance: string;
   toolId: string;
   action: string;
@@ -2263,10 +2448,23 @@ function mergeCountRecord(
   return result;
 }
 
+function normalizeAgentMergeContext(value: unknown): import("../shared/types").AgentMergeRetainedContext | undefined {
+  const row = objectRecord(value);
+  const counts = mergeCountRecord(row, ["sourceTokens", "targetTokens", "duplicateTokens", "addedTokens"]);
+  if (!row || row.version !== 1 || !counts ||
+    typeof row.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.sourceSha256) ||
+    typeof row.targetSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.targetSha256) ||
+    counts.sourceTokens !== counts.duplicateTokens! + counts.addedTokens!) return undefined;
+  return { version: 1, sourceSha256: row.sourceSha256, targetSha256: row.targetSha256,
+    sourceTokens: counts.sourceTokens!, targetTokens: counts.targetTokens!,
+    duplicateTokens: counts.duplicateTokens!, addedTokens: counts.addedTokens! };
+}
+
 function normalizeMergeSubstratePreview(
   value: unknown,
   sourceBrainId: string,
-  targetBrainId: string
+  targetBrainId: string,
+  includeRetainedContext = false
 ): AgentMergeSubstratePreview | undefined {
   const record = objectRecord(value);
   if (
@@ -2279,6 +2477,8 @@ function normalizeMergeSubstratePreview(
   ) {
     return undefined;
   }
+  const retainedContext = normalizeAgentMergeContext(record.retainedContext);
+  if (includeRetainedContext ? !retainedContext : record.retainedContext !== undefined) return undefined;
   const shaFields = [
     "digest",
     "sourceStateSha256",
@@ -2324,6 +2524,7 @@ function normalizeMergeSubstratePreview(
     schemaVersion: 1,
     engineSchemaVersion: 1,
     digest: hashes.digest!,
+    ...(retainedContext ? { retainedContext } : {}),
     sourceStateSha256: hashes.sourceStateSha256!,
     targetStateSha256: hashes.targetStateSha256!,
     sourceParameterSha256: hashes.sourceParameterSha256!,
@@ -2734,6 +2935,16 @@ function generationPresentationEnd(human: Record<string, unknown>, assistant: Re
   return disposition;
 }
 
+function committedSelfWaitId(assistant: Record<string, unknown>, trace: Record<string, unknown>, receiptId: unknown): string | undefined {
+  const id = assistant.self_wait_id;
+  if (id === undefined && trace.self_wait_id === undefined && receiptId === undefined &&
+      trace.generation_decoder_stop_reason !== "self-wait") return undefined;
+  if (typeof id !== "string" || !id || id.trim() !== id || /[\0\r\n]/.test(id) ||
+      trace.self_wait_id !== id || receiptId !== id || trace.generation_decoder_stop_reason !== "self-wait")
+    throw new Error("Quiet-wait completion is not bound to its saved native turn receipt.");
+  return id;
+}
+
 function committedPonderSelfReports(value: unknown): PonderSelfReport[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new Error("Committed Ponder self-reports are invalid.");
@@ -2809,6 +3020,7 @@ function validateCommittedChatReceipt(
   if (JSON.stringify(ponderSelfReports) !== JSON.stringify(tracePonderSelfReports))
     throw new Error("Committed Ponder self-reports differ between message and trace custody.");
   const generationEnd = generationPresentationEnd(human, assistant, rawTrace, value.generationEnd);
+  const selfWaitId = committedSelfWaitId(assistant, rawTrace, value.selfWaitId);
   if ((value.noReply === true) !== (generationEnd === "no-reply")) {
     throw new Error("Committed no-reply flag is not bound to its durable receipt.");
   }
@@ -2916,6 +3128,7 @@ function validateCommittedChatReceipt(
       status: "complete",
       attentionEpoch: epoch,
       ...(ponderSelfReports.length ? { ponderSelfReports } : {}),
+      ...(selfWaitId ? { selfWaitId } : {}),
       ...(generationEnd ? { generationEnd } : {})
     },
     trace: {
@@ -2940,6 +3153,7 @@ function validateCommittedChatReceipt(
       attention_epoch: epoch,
       generation_stop_reason: typeof rawTrace.generation_stop_reason === "string" ? rawTrace.generation_stop_reason : undefined,
       generation_decoder_stop_reason: typeof rawTrace.generation_decoder_stop_reason === "string" ? rawTrace.generation_decoder_stop_reason : undefined,
+      ...(selfWaitId ? { self_wait_id: selfWaitId } : {}),
       generation_no_reply_reason: typeof rawTrace.generation_no_reply_reason === "string" ? rawTrace.generation_no_reply_reason : undefined,
       public_reply_text_binding: normalizePublicReplyTextBinding(rawTrace.public_reply_text_binding),
       generated_token_count: finiteOptional("generated_token_count"),
@@ -3009,6 +3223,7 @@ export function validateWorkerChatPresentation(
     throw new Error("Inherited input no longer matches its already-adopted root history row.");
   }
   const generationEnd = generationPresentationEnd(human, assistant, trace, receipt.generationEnd);
+  const selfWaitId = committedSelfWaitId(assistant, trace, receipt.selfWaitId);
   const ponderSelfReports = committedPonderSelfReports(assistant.ponder_self_reports ?? assistant.ponderSelfReports);
   const tracePonderSelfReports = committedPonderSelfReports(trace.ponder_self_reports ?? trace.ponderSelfReports);
   if (JSON.stringify(ponderSelfReports) !== JSON.stringify(tracePonderSelfReports))
@@ -3114,6 +3329,7 @@ export function validateWorkerChatPresentation(
       status: "complete",
       attentionEpoch: epoch,
       ...(ponderSelfReports.length ? { ponderSelfReports } : {}),
+      ...(selfWaitId ? { selfWaitId } : {}),
       ...(generationEnd ? { generationEnd } : {})
     },
     inferenceCount
@@ -3126,6 +3342,7 @@ function applyWorkerTracePresentation(
 ): void {
   result.humanMessage.runtime = "adaptive-core";
   result.brainMessage.runtime = "adaptive-core";
+  if (result.brainMessage.selfWaitId) result.selfWait = { waitId: result.brainMessage.selfWaitId };
   result.trace.runtime = "adaptive-core";
   if (!trace) return;
   if (trace.id) {
@@ -3227,6 +3444,7 @@ function mergeCommittedChatPresentation(
       existingBrain.content !== brainMessage.content ||
       existingBrain.createdAt !== brainMessage.createdAt ||
       JSON.stringify(existingBrain.ponderSelfReports ?? []) !== JSON.stringify(brainMessage.ponderSelfReports ?? []) ||
+      existingBrain.selfWaitId !== brainMessage.selfWaitId ||
       (brainMessage.generationEnd === "no-reply" && existingBrain.generationEnd !== "no-reply") ||
       existingBrain.traceId !== workerTrace.id ||
       existingTrace?.input !== humanMessage.content ||
@@ -3458,6 +3676,7 @@ function persistedChatReceipt(
       ? { attentionEpoch: value.attention_epoch ?? value.attentionEpoch }
       : {}),
     ...(value.generation_end !== undefined ? { generation_end: value.generation_end } : {}),
+    ...(value.self_wait_id !== undefined ? { self_wait_id: value.self_wait_id } : {}),
     ...(value.input_accepted_before_reply === true ? { input_accepted_before_reply: true } : {}),
     ...((value.ponder_self_reports ?? value.ponderSelfReports) === undefined ? {} :
       { ponder_self_reports: value.ponder_self_reports ?? value.ponderSelfReports }),
@@ -3485,6 +3704,7 @@ function persistedChatReceipt(
     mutableStateGeneration: String(mutableState?.activeGeneration ?? ""),
     idempotentCompletion: true,
     ...(receipt.generationEnd !== undefined ? { generationEnd: receipt.generationEnd as ChatGenerationEnd } : {}),
+    ...(receipt.selfWaitId !== undefined ? { selfWaitId: receipt.selfWaitId as string } : {}),
     noReply: receipt.generationEnd === "no-reply"
   };
 }
@@ -4254,22 +4474,703 @@ type ChatParameterLearningRuntime = Pick<
   | "pauseReason"
 >>;
 
+interface LiveChatTurnOwner {
+  brainId: string; turnId: string; inputSha256: string; chatDispatched: boolean;
+  ultraNative?: boolean; outputEnded: boolean; steerSuccessor?: string;
+  contextMeasurement?: NativeContextMeasurement; inheritedExecutionId?: string; inputSignal?: AbortSignal;
+  detached?: InstanceContinuationDetachedError; detach(error: InstanceContinuationDetachedError): void;
+  acknowledgeComposerPause?: () => void;
+  selectedActionFrontiers?: Set<BestWorkDeferredEffect>;
+  checkpointAgentOutputs?: Set<AgentParentOutputScope>;
+  settled: Promise<void>; settleOutput?(): void;
+}
+interface CheckpointAgentRamWait {
+  readonly scope: AgentParentOutputScope;
+  readonly owner: LiveChatTurnOwner;
+  readonly effect: BestWorkDeferredEffect;
+  readonly settled: Promise<void>;
+  resolve(): void;
+}
+type CheckpointAgentRamGuard = (scopes: readonly AgentParentOutputScope[]) => void;
+interface CheckpointAgentRamHandoff {
+  readonly wait: CheckpointAgentRamWait;
+  readonly scopes: readonly AgentParentOutputScope[];
+  readonly carry: CheckpointAgentRamCarry;
+  readonly query: BestWorkCheckpointRamQuery;
+  readonly authority: BestWorkCheckpointRamAuthority;
+  readonly previousConfig: BrainConfig;
+  readonly requestedConfig: BrainConfig;
+  readonly requireOwner: () => void;
+  selection?: SharedRamSelection;
+  workerReview?: CheckpointAgentRamWorkerReview;
+  rollbackRequested?: boolean;
+  workerApplied?: boolean;
+  registryAccepted?: boolean;
+}
+interface PendingChatOutput {
+  turnKey: string; owner: LiveChatTurnOwner; expectation: ChatOutputReceiveExpectation;
+  projection: { input: string; taskAttachments: ChatTaskAttachmentHandle[]; appInput?: NativeAppChatInput;
+    nativeAudioInput?: NativeAudioInput; provenance?: BrainDocument["provenance"] };
+  phase: "working" | "held" | "core" | "finished";
+  source?: ChatOutputReceiveSource; storage?: HostResultStorageLease; documentRead?: ChatOutputDocumentRead;
+  projectionLease?: HostReceiveRamLease; raw?: WorkerChatResult; core?: MainChatResultCustody; result?: ChatResult;
+  attempt?: Promise<ChatResult>; continuation?: ChatOutputPendingContinuation;
+  denialVersion: number; recoveryVersion: number;
+  waiters: Set<{ resolve(): void; reject(error: Error): void }>;
+  stream?: (event: NeuralChatStreamEvent) => void;
+  forwardEvent?: (event: EngineEvent) => void;
+  failedCopyCleanup?: boolean;
+  rawGuard?: { require(): void };
+  lifecycleCompleted?: boolean;
+  headerRefresh?: { reviewed: ReviewedOutputConfiguration; saved: Pick<BrainDocument, "id" | "config" | "name" | "updatedAt"> };
+}
+const outputContinuationKey = {}, outputContinuations = new WeakMap<ChatOutputPendingContinuation, { service: BrainService; pending: PendingChatOutput }>();
+
+/** Actual retained Main invocation. JSON/RPC error fields cannot issue it. */
+export class ChatOutputPendingContinuation {
+  readonly brainId: string;
+  readonly turnId: string;
+  constructor(key: object, service: BrainService, pending: PendingChatOutput) {
+    if (key !== outputContinuationKey) throw new Error("Retained output continuation has no actual Service issuer.");
+    this.brainId = pending.owner.brainId; this.turnId = pending.owner.turnId;
+    outputContinuations.set(this, { service, pending });
+    for (const field of ["brainId", "turnId"]) Object.defineProperty(this, field, { writable: false, configurable: false });
+  }
+  require(): void { const binding = outputContinuations.get(this); if (!binding) throw new Error("Retained output has no issued continuation."); binding.service.requireChatOutputContinuation(this); }
+  continue(signal?: AbortSignal, onStream?: (event: NeuralChatStreamEvent) => void): Promise<ChatResult> {
+    this.require(); return outputContinuations.get(this)!.service.continueChatOutput(this, signal, onStream);
+  }
+  waitForRecovery(signal?: AbortSignal): Promise<void> {
+    this.require(); return outputContinuations.get(this)!.service.waitForChatOutputRecovery(this, signal);
+  }
+}
+
+interface ReviewedOutputConfiguration {
+  expectation: ChatOutputReceiveExpectation;
+  workerConfig: BrainConfig;
+  desiredConfig: BrainConfig;
+  savedConfig: BrainConfig;
+  workerApplied?: boolean;
+  ramAuthority?: ChatOutputRamAuthority;
+  ramReview?: ChatOutputRamReview;
+  ramApplied?: boolean;
+  acceptedRamEpoch?: number;
+  mainOnlyRam?: boolean;
+  agentReview?: AgentParentOutputReviewStage;
+  handoff?: { previousEpoch: number; selection: SharedRamSelection; previousConfig: BrainConfig;
+    previous?: ReviewedOutputConfiguration; mainAccepted?: boolean; kind?: "increase" | "restoration" };
+}
+interface AgentParentOutputReviewStage {
+  expectation: ChatOutputReceiveExpectation;
+  brainId: string;
+  previousEpoch: number;
+  scopes: readonly AgentParentOutputScope[];
+  carries: Map<AgentParentOutputScope, AgentParentOutputEpochCarry>;
+  phase: "preparing" | "prepared" | "accepted" | "cancelling" | "settled";
+  previous?: AgentParentOutputReviewStage;
+  coreReview?: { core: MainChatResultCustody; hold: ChatOutputReviewHold; pending: PendingChatOutput };
+  releaseMode?: "complete" | "restore-previous";
+  settled: Promise<void>;
+  resolve(): void;
+}
+
 export class BrainService {
+  private chatOutputSourceMemoryReading?: (brainId: string) => Promise<HostReceiveMemoryReading>;
+  /** Actual Main-global collector for the separately admitted source proof. */
+  setChatOutputSourceMemoryReading(provider: (brainId: string) => Promise<HostReceiveMemoryReading>): void {
+    this.chatOutputSourceMemoryReading = provider;
+  }
+  /** Main-only exact active/retained tool context. This never Loads, selects a
+   * runtime, creates a grant, or accepts a JSON owner/path/epoch. */
+  agentParentOutputEnvironment(execution: AgentParentExecution): AgentParentOutputEnvironment {
+    requireAgentParentExecution(execution);
+    const checkpoint = execution.executor.agentParentContext(execution).bestWorkDeferredEffect;
+    if (checkpoint) this.requireAgentCheckpointOutputOwner(execution, checkpoint, true);
+    const expectation = this.pendingChatOutputExpectations.get(execution.parentBrainId);
+    if (expectation && this.agentParentOutputReviewStages.has(expectation))
+      throw new Error("New agent preparation waits for its actual parent RAM review to settle.");
+    const registry = this.sharedResources, measure = this.chatOutputSourceMemoryReading,
+      workerPid = this.engine.pidForBrain(execution.parentBrainId), runtimeEpoch = registry?.activeRuntimeEpoch(execution.parentBrainId);
+    if (execution.service !== this || !registry || !measure || !Number.isSafeInteger(workerPid) || workerPid! < 1 || workerPid === process.pid ||
+        !Number.isSafeInteger(runtimeEpoch)) throw new Error("Agent parent output awaits its existing Main/Worker RAM owner and collector.");
+    registry.requireSynchronized();
+    return Object.freeze({ registry, parentDirectory: this.repository.brainDirectory(execution.parentBrainId), workerPid: workerPid!,
+      runtimeEpoch: runtimeEpoch!, mainSession: registry.inventorySession, measure: () => measure(execution.parentBrainId) });
+  }
+  requireAgentParentOutputEnvironment(execution: AgentParentExecution, environment: AgentParentOutputEnvironment,
+    scope?: AgentParentOutputScope): void {
+    if (scope) {
+      requireAgentParentOutputScope(scope);
+      if (scope.execution !== execution) throw new Error("Agent allocation belongs to another actual retained execution.");
+      execution.executor.requireAgentParentOutputCustody(execution, scope);
+      const binding = this.agentParentOutputBindings.get(scope);
+      if (binding && !binding.retiring) this.requireAgentParentOutputBinding(scope, binding.result, binding.core);
+      else if (scope.parentCheckpoint && !binding) {
+        const checkpoint = this.agentCheckpointOutputBindings.get(scope);
+        if (!checkpoint || checkpoint.effect !== scope.parentCheckpoint ||
+            this.requireAgentCheckpointOutputOwner(execution, checkpoint.effect) !== checkpoint.owner)
+          throw new Error("Agent copy lost its exact retained parent checkpoint binding.");
+      } else throw new Error("Agent copy has no actual retained parent Service binding.");
+    } else requireAgentParentExecution(execution);
+    if (execution.service !== this || environment.registry !== this.sharedResources ||
+        environment.parentDirectory !== this.repository.brainDirectory(execution.parentBrainId) ||
+        environment.workerPid !== this.engine.pidForBrain(execution.parentBrainId) ||
+        environment.runtimeEpoch !== this.sharedResources.activeRuntimeEpoch(execution.parentBrainId) ||
+        environment.mainSession !== this.sharedResources.inventorySession)
+      throw new Error("Agent parent output changed its actual selected runtime, path, process or RAM epoch.");
+    this.sharedResources.requireSynchronized();
+  }
+  private readonly agentCheckpointOutputBindings = new WeakMap<AgentParentOutputScope,
+    { owner: LiveChatTurnOwner; effect: BestWorkDeferredEffect }>();
+  private readonly checkpointAgentRamWaits = new Map<string, CheckpointAgentRamWait>();
+  private readonly checkpointAgentRamGuards = new WeakMap<CheckpointAgentRamGuard,
+    { wait: CheckpointAgentRamWait; scopes: readonly AgentParentOutputScope[] }>();
+  private readonly checkpointAgentRamHandoffs = new Map<string, CheckpointAgentRamHandoff>();
+  private readonly checkpointStartWorkerSources = new WeakMap<BestWorkDeferredEffect, BestWorkCheckpointRamAuthority>();
+  /** Only a separately loaded Worker with the Main RAM registry and actual
+   * receive measurement can qualify a Start before its parent Core exists. */
+  bestWorkCheckpointStartAvailable(): boolean {
+    return this.engine.independentBrainWorkers && Boolean(this.sharedResources && this.chatOutputSourceMemoryReading);
+  }
+  private checkpointAgentRamQuery(effect: BestWorkDeferredEffect): BestWorkCheckpointRamQuery {
+    return Object.freeze({ format: "omni-best-work-checkpoint-ram-source", version: 1, brainId: effect.brainId,
+      storagePath: this.repository.brainDirectory(effect.brainId), source: Object.freeze({ kind: "selected-start",
+        turnId: effect.turnId, checkpointId: effect.checkpointId, actionId: effect.actionId,
+        inheritedExecutionId: effect.inheritedExecutionId ?? null }) });
+  }
+  private requireCheckpointStartWorkerSource(effect: BestWorkDeferredEffect, authority: BestWorkCheckpointRamAuthority): void {
+    const registry = this.sharedResources;
+    if (!registry || authority.brainId !== effect.brainId || authority.workerPid !== this.engine.pidForBrain(effect.brainId) ||
+        authority.epoch !== registry.activeRuntimeEpoch(effect.brainId) || authority.mainPid !== process.pid ||
+        authority.mainSession !== registry.inventorySession ||
+        authority.budget !== registry.status().activeRuntimeBudgets.find(row => row.brainId === effect.brainId)?.budgetBytes)
+      throw new Error("Selected native Start has no exact loaded Worker RAM proof. No child was created.");
+  }
+  async waitForCheckpointAgentRamReview(scope: AgentParentOutputScope, held: () => void): Promise<void> {
+    requireAgentParentOutputScope(scope);
+    const binding = this.agentCheckpointOutputBindings.get(scope);
+    if (!binding || scope.parentCheckpoint !== binding.effect || this.agentParentOutputBindings.has(scope) ||
+        this.requireAgentCheckpointOutputOwner(scope.execution, binding.effect) !== binding.owner)
+      throw new Error("RAM review has no exact held Best Work checkpoint.");
+    const id = binding.owner.brainId;
+    const previous = this.checkpointAgentRamWaits.get(id);
+    if (previous) {
+      if (previous.scope === scope && previous.owner === binding.owner) return previous.settled;
+      throw new Error("Another selected agent batch already owns this RAM review.");
+    }
+    scope.require();
+    let resolve!: () => void;
+    const settled = new Promise<void>(done => { resolve = done; });
+    const wait: CheckpointAgentRamWait = { ...binding, scope, settled, resolve };
+    this.checkpointAgentRamWaits.set(id, wait);
+    try { held(); await settled; }
+    finally { if (this.checkpointAgentRamWaits.get(id) === wait) this.checkpointAgentRamWaits.delete(id); }
+  }
+  private requireCheckpointAgentRamWait(wait: CheckpointAgentRamWait): void {
+    const id = wait.owner.brainId, binding = this.agentCheckpointOutputBindings.get(wait.scope);
+    if (this.checkpointAgentRamWaits.get(id) !== wait || binding?.owner !== wait.owner || binding.effect !== wait.effect ||
+        wait.scope.parentCheckpoint !== wait.effect || !wait.owner.checkpointAgentOutputs?.has(wait.scope) ||
+        wait.owner.chatDispatched || wait.owner.outputEnded || !this.instanceLifecycle.isLoaded(id) ||
+        this.requireAgentCheckpointOutputOwner(wait.scope.execution, wait.effect) !== wait.owner ||
+        this.engine.pidForBrain(id) !== wait.scope.environment.workerPid)
+      throw new Error("Best Work RAM review lost its exact loaded parent, checkpoint or Worker.");
+  }
+  requireCheckpointAgentRamReviewGuard(requireReview: CheckpointAgentRamGuard, scopes: readonly AgentParentOutputScope[]): void {
+    const guard = this.checkpointAgentRamGuards.get(requireReview), exact = guard?.wait.owner.checkpointAgentOutputs;
+    if (!guard || !exact || exact.size !== scopes.length || guard.scopes.length !== scopes.length ||
+        scopes.some((scope, index) => guard.scopes[index] !== scope || !exact.has(scope)))
+      throw new Error("Best Work RAM review has another actual held scope cohort.");
+    this.requireCheckpointAgentRamWait(guard.wait);
+  }
+  private readonly sealedBestWorkTerminal = new WeakMap<BestWorkDeferredEffect,
+    { event: ActionEvent; result: NonNullable<ActionEvent["execution"]>; evidence: CompletedActionEvidenceJob }>();
+  private readonly stoppedAgentCheckpointOutputs = new Map<AgentParentOutputScope, LiveChatTurnOwner>();
+  private requireAgentCheckpointOutputOwner(execution: AgentParentExecution, effect: BestWorkDeferredEffect,
+    requireDispatchPhase = false): LiveChatTurnOwner {
+    requireBestWorkDeferredDispatch(effect);
+    if (requireDispatchPhase) requireBestWorkDeferredEffect(effect);
+    const owner = this.liveChatTurns.get(chatTurnKey(execution.parentBrainId, execution.parentTurnId));
+    if (execution.service !== this || !owner?.selectedActionFrontiers?.has(effect) || owner.detached ||
+        owner.inheritedExecutionId !== effect.inheritedExecutionId || execution.parentBrainId !== effect.brainId ||
+        execution.parentTurnId !== effect.turnId || execution.parentNativeActionId !== effect.actionId ||
+        requireDispatchPhase && (owner.chatDispatched || owner.outputEnded || owner.inputSignal?.aborted))
+      throw new Error("Agent batch does not own the original held parent checkpoint.");
+    return owner;
+  }
+  bindAgentCheckpointOutput(scope: AgentParentOutputScope, effect: BestWorkDeferredEffect): void {
+    requireAgentParentOutputScope(scope);
+    if (scope.parentCheckpoint !== effect || this.agentCheckpointOutputBindings.has(scope))
+      throw new Error("Agent batch checkpoint custody cannot be reconstructed or replaced.");
+    const owner = this.requireAgentCheckpointOutputOwner(scope.execution, effect, true);
+    this.agentCheckpointOutputBindings.set(scope, { owner, effect });
+    (owner.checkpointAgentOutputs ??= new Set()).add(scope);
+  }
+  discardUnallocatedCheckpointOutput(scope: AgentParentOutputScope): void {
+    const effect = scope.requireUnallocatedCheckpointPreparation();
+    const binding = this.agentCheckpointOutputBindings.get(scope);
+    if (scope.execution.service !== this || binding && binding.effect !== effect || this.agentParentOutputBindings.has(scope))
+      throw new Error("Cannot discard a different or committed checkpoint batch.");
+    binding?.owner.checkpointAgentOutputs?.delete(scope);
+    this.agentCheckpointOutputBindings.delete(scope);
+  }
+  requireStoppedAgentCheckpointOutput(scope: AgentParentOutputScope): Readonly<{
+    event: ActionEvent; result: NonNullable<ActionEvent["execution"]>;
+  }> {
+    requireAgentParentOutputScope(scope);
+    const owner = this.stoppedAgentCheckpointOutputs.get(scope), binding = this.agentCheckpointOutputBindings.get(scope);
+    const terminal = binding && this.sealedBestWorkTerminal.get(binding.effect);
+    if (!owner || !binding || binding.owner !== owner || scope.parentCheckpoint !== binding.effect ||
+        scope.execution.service !== this || !owner.inputSignal?.aborted || owner.detached ||
+        this.agentParentOutputBindings.has(scope))
+      throw new Error("Stopped agent output has no exact acknowledged checkpoint owner.");
+    if (!terminal) throw new Error("Stopped agent output awaits its sealed terminal receipt.");
+    if (terminal.evidence.executionId !== scope.execution.executionId || terminal.event.id !== scope.execution.parentActionEventId ||
+        terminal.event.execution !== terminal.result)
+      throw new Error("Stopped agent output changed its original terminal receipt.");
+    return terminal;
+  }
+  private async retryStoppedAgentCheckpointOutputs(brainId: string): Promise<void> {
+    for (const [scope, owner] of this.stoppedAgentCheckpointOutputs) {
+      if (owner.brainId !== brainId) continue;
+      const binding = this.agentCheckpointOutputBindings.get(scope);
+      await scope.retireStoppedCheckpointOutput();
+      if (binding) this.sealedBestWorkTerminal.delete(binding.effect);
+      owner.checkpointAgentOutputs?.delete(scope);
+      this.agentCheckpointOutputBindings.delete(scope);
+      this.stoppedAgentCheckpointOutputs.delete(scope);
+    }
+  }
+  private readonly agentParentOutputBindings = new WeakMap<AgentParentOutputScope, {
+    pending: PendingChatOutput; result: ChatResult; core: MainChatResultCustody; retiring?: boolean;
+  }>();
+  private readonly retiringAgentParentOutputBindings = new WeakMap<AgentParentOutputScope, {
+    pending: PendingChatOutput; result: ChatResult; core: MainChatResultCustody; retiring?: boolean;
+  }>();
+  private readonly retiredAgentParentOutputBindings = new WeakSet<AgentParentOutputScope>();
+  private readonly agentParentOutputsByExpectation = new Map<ChatOutputReceiveExpectation, Set<AgentParentOutputScope>>();
+  private readonly agentParentOutputReviewStages = new Map<ChatOutputReceiveExpectation, AgentParentOutputReviewStage>();
+  /** No Scope or allocation exists yet. Only a genuine original dispatch can
+   * wait here; ordinary preparation has no extra asynchronous boundary. */
+  agentParentOutputPreparationBarrier(execution: AgentParentExecution, signal?: AbortSignal): Promise<void> | undefined {
+    requireAgentParentExecution(execution); signal?.throwIfAborted();
+    const checkpoint = execution.executor.agentParentContext(execution).bestWorkDeferredEffect;
+    if (checkpoint) {
+      this.requireAgentCheckpointOutputOwner(execution, checkpoint, true);
+      if (!this.bestWorkCheckpointStartAvailable()) return undefined;
+      const authority = this.checkpointStartWorkerSources.get(checkpoint);
+      if (authority) { this.requireCheckpointStartWorkerSource(checkpoint, authority); return undefined; }
+      const workerPid = this.engine.pidForBrain(checkpoint.brainId);
+      if (workerPid === undefined) throw new Error("Selected native Start requires its existing Worker; no child was created.");
+      const requireCurrent = () => { signal?.throwIfAborted(); this.requireAgentCheckpointOutputOwner(execution, checkpoint, true); };
+      return this.engine.queryBestWorkCheckpointRamSource(this.checkpointAgentRamQuery(checkpoint), workerPid, requireCurrent).then(source => {
+        requireCurrent(); this.requireCheckpointStartWorkerSource(checkpoint, source);
+        this.checkpointStartWorkerSources.set(checkpoint, source);
+      });
+    }
+    const pending = this.pendingChatOutputs.get(execution.parentBrainId);
+    if (!pending?.core || !pending.result || pending.owner.turnId !== execution.parentTurnId || execution.service !== this)
+      throw new Error("Agent preparation has no actual returned parent Service/Core.");
+    this.requirePendingChatOutput(pending);
+    const stage = this.agentParentOutputReviewStages.get(pending.expectation);
+    if (!stage) return undefined;
+    if (!signal) return stage.settled;
+    return new Promise<void>((resolve, reject) => {
+      let finished = false;
+      const complete = (error?: unknown) => {
+        if (finished) return; finished = true; signal.removeEventListener("abort", aborted);
+        error === undefined ? resolve() : reject(error);
+      };
+      const aborted = () => complete(signal.reason ?? new Error("Agent preparation was stopped before creating a Scope."));
+      signal.addEventListener("abort", aborted, { once: true });
+      void stage.settled.then(() => complete(), complete);
+      if (signal.aborted) aborted();
+    });
+  }
+  /** Existing completed outcomes wait on the real review, not on permission
+   * to start another child. Stop cannot erase this already-owned data. */
+  agentParentOutputReviewBarrier(scope: AgentParentOutputScope): Promise<void> | undefined {
+    requireAgentParentOutputScope(scope);
+    const binding = this.agentParentOutputBindings.get(scope);
+    if (!binding || binding.retiring || scope.execution.service !== this)
+      throw new Error("Agent review wait lost its original retained Service binding.");
+    this.requirePendingChatOutput(binding.pending);
+    scope.requireParentRecovery(this, binding.result, binding.core);
+    return this.agentParentOutputReviewStages.get(binding.pending.expectation)?.settled;
+  }
+  private beginAgentParentOutputReview(expectation: ChatOutputReceiveExpectation): AgentParentOutputReviewStage {
+    const recovery = expectation.requireBudgetRecovery(), registry = this.sharedResources;
+    const previous = this.agentParentOutputReviewStages.get(expectation);
+    if (!registry || previous && (previous.phase !== "accepted" || previous.releaseMode !== undefined))
+      throw new Error("The original parent RAM review still owns its unsettled transition.");
+    const previousEpoch = registry.activeRuntimeEpoch(recovery.brainId);
+    if (!Number.isSafeInteger(previousEpoch)) throw new Error("Parent RAM review lost its actual selected epoch.");
+    let resolve!: () => void;
+    const settled = new Promise<void>(done => { resolve = done; });
+    const stage: AgentParentOutputReviewStage = { expectation, brainId: recovery.brainId, previousEpoch: previousEpoch!,
+      scopes: Object.freeze([...(this.agentParentOutputsByExpectation.get(expectation) ?? [])]), carries: new Map(),
+      phase: "preparing", previous, settled, resolve };
+    const core = this.actualCoreForOutputBudget(expectation);
+    if (core) {
+      const pending = this.pendingChatOutputs.get(recovery.brainId);
+      if (!pending || pending.core !== core || pending.expectation !== expectation)
+        throw new Error("Reply review lost its exact retained Core/Service owner.");
+      stage.coreReview = { core, hold: core.holdReviewedOutput(expectation), pending };
+    }
+    // Freeze new Scope creation BEFORE expectation cleanup/admission yields.
+    this.agentParentOutputReviewStages.set(expectation, stage);
+    return stage;
+  }
+  private prepareAgentParentOutputReview(stage: AgentParentOutputReviewStage): void {
+    const registry = this.sharedResources;
+    if (!registry || this.agentParentOutputReviewStages.get(stage.expectation) !== stage || stage.phase !== "preparing")
+      throw new Error("Agent RAM staging lost its actual original review.");
+    for (const scope of stage.scopes) {
+      const binding = this.agentParentOutputBindings.get(scope);
+      if (!binding || binding.pending.expectation !== stage.expectation || binding.retiring)
+        throw new Error("Agent RAM staging changed its registered parent producer cohort.");
+      const carry = registry.prepareAgentParentOutputEpochCarry(scope, stage.expectation);
+      stage.carries.set(scope, carry); // Own the private candidate before its Scope ACK.
+      scope.stageEpochCarry(carry);
+    }
+    stage.phase = "prepared";
+  }
+  private acceptAgentParentOutputReview(stage: AgentParentOutputReviewStage | undefined): void {
+    if (!stage || stage.phase === "accepted") return;
+    if (this.agentParentOutputReviewStages.get(stage.expectation) !== stage || stage.phase !== "prepared")
+      throw new Error("Agent RAM acceptance has another actual staged cohort.");
+    for (const [scope, carry] of stage.carries) scope.acceptEpochCarry(carry);
+    stage.phase = "accepted";
+  }
+  private async releaseAgentParentOutputReview(stage: AgentParentOutputReviewStage, restorePrevious = false): Promise<void> {
+    const mode = restorePrevious ? "restore-previous" : "complete";
+    if (stage.releaseMode !== undefined && stage.releaseMode !== mode)
+      throw new Error("Reply review cleanup cannot change its exact retained release fate.");
+    stage.releaseMode = mode;
+    const stages = [stage];
+    if (!restorePrevious) for (let previous = stage.previous; previous; previous = previous.previous) stages.push(previous);
+    // Keep the stage/barriers and each actual hold through the last fallible
+    // release ACK. The Core may finish only after the real header obligation
+    // settled; its existing finish callback rejoins this actual brain writer.
+    for (const value of stages) if (value.coreReview) {
+      const { core, hold, pending } = value.coreReview;
+      await this.inChatOutputWriter(pending, () => core.releaseReviewedOutput(hold));
+    }
+    if (this.agentParentOutputReviewStages.get(stage.expectation) === stage) {
+      if (restorePrevious && stage.previous) this.agentParentOutputReviewStages.set(stage.expectation, stage.previous);
+      else this.agentParentOutputReviewStages.delete(stage.expectation);
+    }
+    stage.phase = "settled"; stage.resolve();
+    if (!restorePrevious) {
+      let previous = stage.previous;
+      while (previous) { previous.phase = "settled"; previous.resolve(); previous = previous.previous; }
+    }
+    stage.previous = undefined;
+  }
+  private async cancelAgentParentOutputReview(stage: AgentParentOutputReviewStage): Promise<void> {
+    if (stage.releaseMode !== undefined) { await this.releaseAgentParentOutputReview(stage, true); return; }
+    if (stage.phase === "accepted" || stage.phase === "settled")
+      throw new Error("An accepted parent RAM choice cannot be cancelled as an unstarted review.");
+    stage.phase = "cancelling";
+    if (stage.expectation.hasReviewedBudgetHandoff(stage.previousEpoch))
+      stage.expectation.cancelReviewedBudgetIncrease(stage.previousEpoch);
+    for (const [scope, carry] of stage.carries) scope.cancelEpochCarry(carry);
+    await this.releaseAgentParentOutputReview(stage, true);
+  }
+  private async completeAgentParentOutputReview(expectation: ChatOutputReceiveExpectation): Promise<void> {
+    const stage = this.agentParentOutputReviewStages.get(expectation);
+    if (!stage || stage.phase !== "accepted") return;
+    if (stage.releaseMode !== undefined) { await this.releaseAgentParentOutputReview(stage); return; }
+    const pending = this.pendingChatOutputs.get(stage.brainId);
+    if (!pending || pending.expectation !== expectation || pending.headerRefresh)
+      throw new Error("Parent RAM review still owns its original pending header/publication.");
+    await this.releaseAgentParentOutputReview(stage);
+  }
+  private async settleAgentParentOutputReviewPreparation(brainId: string): Promise<void> {
+    // A true final completion can clear the Service's live expectation before
+    // its review-release ACK is observed. Only these retained private release
+    // tickets may drain after that point; absence of a live turn is not a new
+    // source, epoch or allocation capability.
+    for (const retained of [...this.agentParentOutputReviewStages.values()]) {
+      if (retained.brainId === brainId && retained.releaseMode !== undefined)
+        await this.releaseAgentParentOutputReview(retained, retained.releaseMode === "restore-previous");
+    }
+    const expectation = this.pendingChatOutputExpectations.get(brainId);
+    const stage = expectation ? this.agentParentOutputReviewStages.get(expectation) : undefined;
+    if (!stage || stage.phase === "accepted" || stage.phase === "settled" ||
+        this.reviewedOutputConfigurations.get(brainId)?.handoff) return;
+    // The original brain writer has unwound without selecting/saving a RAM
+    // change. Only its exact retained preparation/cancellation can settle.
+    await this.cancelAgentParentOutputReview(stage);
+  }
+  /** Bind the real returned parent before the first agent-copy allocation.
+   * A result-shaped object or even a separately issued Core is insufficient:
+   * this Service must still own that exact original pending reply. */
+  bindAgentParentOutput(scope: AgentParentOutputScope, result: ChatResult, core: MainChatResultCustody): ChatOutputReceiveExpectation {
+    requireAgentParentOutputScope(scope);
+    if (scope.execution.service !== this || this.retiredAgentParentOutputBindings.has(scope) ||
+        this.retiringAgentParentOutputBindings.has(scope)) throw new Error("Agent output has another or retired parent Service owner.");
+    const pending = this.pendingForChatOutputResult(result);
+    if (!pending || pending.core !== core || chatOutputCustodyFor(result) !== core ||
+        pending.owner.brainId !== scope.execution.parentBrainId || pending.owner.turnId !== scope.execution.parentTurnId)
+      throw new Error("Agent output requires this Service's actual retained parent result/Core.");
+    this.requirePendingChatOutput(pending);
+    if (scope.parentCheckpoint) {
+      const checkpoint = this.agentCheckpointOutputBindings.get(scope);
+      if (!checkpoint || checkpoint.effect !== scope.parentCheckpoint || checkpoint.owner !== pending.owner)
+        throw new Error("Agent batch can attach only to the committed result of its original held checkpoint.");
+    }
+    scope.requireParentRecovery(this, result, core);
+    core.requireBudgetResult(result, pending.expectation);
+    const prior = this.agentParentOutputBindings.get(scope);
+    if (prior && (prior.pending !== pending || prior.result !== result || prior.core !== core || prior.retiring))
+      throw new Error("Agent output cannot replace its original parent recovery binding.");
+    if (!prior) this.agentParentOutputBindings.set(scope, { pending, result, core });
+    let scopes = this.agentParentOutputsByExpectation.get(pending.expectation);
+    if (!scopes) { scopes = new Set(); this.agentParentOutputsByExpectation.set(pending.expectation, scopes); }
+    scopes.add(scope);
+    core.attachAgentParentOutput(scope);
+    return pending.expectation;
+  }
+  requireAgentParentOutputBinding(scope: AgentParentOutputScope, result: ChatResult, core: MainChatResultCustody): void {
+    requireAgentParentOutputScope(scope);
+    const binding = this.agentParentOutputBindings.get(scope);
+    if (!binding || binding.retiring || binding.result !== result || binding.core !== core ||
+        binding.pending.core !== core || scope.execution.service !== this ||
+        !this.agentParentOutputsByExpectation.get(binding.pending.expectation)?.has(scope))
+      throw new Error("Agent attachment lost its exact original Service registration.");
+    this.requirePendingChatOutput(binding.pending);
+    scope.requireParentRecovery(this, result, core);
+    core.requireBudgetResult(result, binding.pending.expectation);
+  }
+  /** Preserve the original action frame through the existing real RAM review
+   * and recovery notification. This grants no new child work or Worker RPC. */
+  holdAgentParentOutput(scope: AgentParentOutputScope, cause: unknown): ChatOutputPendingContinuation {
+    requireAgentParentOutputScope(scope);
+    const binding = this.agentParentOutputBindings.get(scope);
+    if (!binding || binding.retiring || scope.execution.service !== this ||
+        !this.agentParentOutputsByExpectation.get(binding.pending.expectation)?.has(scope))
+      throw new Error("Agent recovery lost its actual retained parent binding.");
+    this.requirePendingChatOutput(binding.pending);
+    scope.requireParentRecovery(this, binding.result, binding.core);
+    return this.holdChatOutputForPresentation(binding.result, cause);
+  }
+  /** A fixed cleanup receipt, only after the real Core's no-future-copy slot.
+   * Lost deletion ACKs retry these same references without old epoch/source
+   * checks or a new allocation, and retire all rich binding references. */
+  retireAgentParentOutputBinding(scope: AgentParentOutputScope): void {
+    requireAgentParentOutputScope(scope);
+    if (scope.execution.service !== this) throw new Error("Agent retirement has another actual Service.");
+    const binding = this.retiringAgentParentOutputBindings.get(scope) ?? this.agentParentOutputBindings.get(scope);
+    if (!binding) {
+      if (this.retiredAgentParentOutputBindings.has(scope)) return;
+      throw new Error("Agent retirement has no actual retained Service binding.");
+    }
+    if (!binding.retiring) {
+      scope.requireParentRecovery(this, binding.result, binding.core);
+      binding.core.requireAgentParentOutputRetirement(scope);
+      binding.retiring = true;
+    }
+    // Retain the exact cleanup record BEFORE either live registration is
+    // removed, including a failure after a real WeakMap/Set mutation.
+    this.retiringAgentParentOutputBindings.set(scope, binding);
+    this.agentParentOutputBindings.delete(scope);
+    this.agentCheckpointOutputBindings.get(scope)?.owner.checkpointAgentOutputs?.delete(scope);
+    this.agentCheckpointOutputBindings.delete(scope);
+    const scopes = this.agentParentOutputsByExpectation.get(binding.pending.expectation);
+    scopes?.delete(scope);
+    if (scopes?.size === 0) this.agentParentOutputsByExpectation.delete(binding.pending.expectation);
+    this.retiredAgentParentOutputBindings.add(scope);
+    this.retiringAgentParentOutputBindings.delete(scope);
+  }
+  /** Actual parent Core adopts already-held rows only after its real terminal
+   * action graph is assembled; no new reservation or release occurs here. */
+  async adoptAgentParentOutput(result: ChatResult, scope: AgentParentOutputScope, event?: ActionEvent): Promise<void> {
+    requireAgentParentOutputScope(scope);
+    if (scope.execution.service !== this) throw new Error("Agent output belongs to another actual parent service.");
+    const core = chatOutputCustodyFor(result);
+    if (!core) throw new Error("Agent output cannot leave its retained tool owner without the actual parent Core.");
+    if (event) scope.retainTerminalAdoption(core, result, event);
+    core.adoptAgentParentOutput(scope, result);
+    // A real terminal consumer may already have closed while this producer
+    // fence was held. Propagate its exact cleanup result to the same caller;
+    // never hide an unfinished retirement in an unowned background promise.
+    await core.completeAgentParentOutputAdoption(scope, result);
+  }
+  private readonly pendingChatOutputExpectations = new Map<string, ChatOutputReceiveExpectation>();
+  private readonly pendingChatOutputs = new Map<string, PendingChatOutput>();
+  private readonly chatOutputPendingErrors = new WeakMap<Error, ChatOutputPendingContinuation>();
+  private readonly chatOutputResultOwners = new WeakMap<ChatResult, PendingChatOutput>();
+  private readonly chatOutputActionOwners = new WeakMap<StructuredAction, { pending: PendingChatOutput;
+    guard: { require(): void }; disposition: Readonly<{ state: "original-live" | "review"; reason?: string }> }>();
+  private readonly chatOutputWriterScope = new AsyncLocalStorage<{ pending: PendingChatOutput; active: boolean }>();
+  private readonly reviewedOutputConfigurations = new Map<string, ReviewedOutputConfiguration>();
+  /** Main-only actual expectation; never reconstructed from an IPC error. */
+  chatOutputBudgetRecovery(brainId: string): ChatOutputReceiveExpectation | undefined {
+    const expectation = this.pendingChatOutputExpectations.get(brainId);
+    if (!expectation) return undefined;
+    expectation.requireBudgetRecovery();
+    return expectation;
+  }
+  /** Complete only an exact previously issued selection/save transition. A
+   * failed save never resets a live reply, policy or allocation token. */
+  private async settleReviewedOutputConfigurationHandoff(brainId: string): Promise<void> {
+    const pending = this.reviewedOutputConfigurations.get(brainId), handoff = pending?.handoff;
+    if (!pending || !handoff) return;
+    const registry = this.sharedResources;
+    if (!registry || this.pendingChatOutputExpectations.get(brainId) !== pending.expectation)
+      throw new Error("Reviewed reply RAM selection retains its original output owner.");
+    if (handoff.selection.owner !== brainId || handoff.selection.previousOwner?.epoch !== handoff.previousEpoch)
+      throw new Error("Reviewed reply RAM selection retains a different previous resource epoch.");
+    const current = await this.repository.get(brainId), actual = resourceConfigurationHash(current.config);
+    if (actual === resourceConfigurationHash(pending.savedConfig)) {
+      handoff.kind ??= "increase";
+      if (handoff.kind !== "increase") throw new Error("Reviewed RAM save changed its actual already-selected restoration fate.");
+      if (!pending.mainOnlyRam && !pending.ramApplied) {
+        if (!pending.ramAuthority) throw new Error("Reviewed RAM increase retains its original Worker source handshake.");
+        pending.ramReview ??= registry.createOutputRamReview(pending.ramAuthority, handoff.selection, "increase", pending.savedConfig.systemRamSharePercent);
+        registry.publishOutputRamReview(pending.ramReview);
+        await this.engine.applyChatOutputRamReview(pending.expectation, pending.ramReview, new AbortController().signal);
+        pending.ramApplied = true;
+        // Later full-config rollback must preserve this already-accepted RAM
+        // choice; it must not undo the original same-policy scalar adoption.
+        pending.workerConfig = { ...pending.workerConfig, systemRamMode: pending.savedConfig.systemRamMode,
+          systemRamSharePercent: pending.savedConfig.systemRamSharePercent,
+          deviceResources: pending.workerConfig.deviceResources && pending.savedConfig.deviceResources ? {
+            ...pending.workerConfig.deviceResources, allocations: pending.workerConfig.deviceResources.allocations.map(value =>
+              value.deviceId === "ram:system" ? pending.savedConfig.deviceResources!.allocations.find(entry => entry.deviceId === "ram:system")! : value)
+          } : pending.workerConfig.deviceResources };
+      }
+      if (!handoff.mainAccepted) {
+        pending.expectation.acceptReviewedBudgetEpoch(handoff.previousEpoch, handoff.selection.epoch);
+        handoff.mainAccepted = true; pending.acceptedRamEpoch = handoff.selection.epoch;
+      }
+      this.acceptAgentParentOutputReview(pending.agentReview);
+      if (pending.ramReview) registry.retireOutputRamReview(pending.ramReview);
+      pending.handoff = undefined;
+      // Same reply, newly saved RAM/header choice. Its actual Core admits
+      // this presentation copy separately. Its private pending obligation
+      // must not trap another explicit higher RAM review behind the same
+      // denied copy, or roll the already accepted RAM choice back.
+      await this.refreshPendingOutputConfiguration(pending.expectation, current);
+      await this.retryNonDesktopOutputAfterAcceptedReview(pending.expectation);
+      await this.completeAgentParentOutputReview(pending.expectation);
+      this.notifyChatOutputRecoveryIfHeld(pending.expectation);
+      return;
+    }
+    if (actual !== resourceConfigurationHash(handoff.previousConfig))
+      throw new Error("Reviewed reply RAM selection awaits its exact saved configuration commit.");
+    if (pending.ramApplied && handoff.kind === "increase")
+      throw new Error("An accepted RAM choice has an unexpectedly changed saved configuration; its exact source and review remain retained.");
+    registry.rollbackSelection(handoff.selection);
+    await registry.refreshPendingRuntimeSelections(); registry.requireSynchronized();
+    const restored = registry.requireRestoredRuntimeSelection(handoff.selection);
+    if (restored <= handoff.selection.epoch)
+      throw new Error("Reviewed reply RAM rollback retains its exact unsettled epoch.");
+    handoff.kind ??= "restoration";
+    if (handoff.kind !== "restoration") throw new Error("RAM review has an uncertain earlier increase fate; it cannot assume a rollback.");
+    if (!pending.mainOnlyRam && !pending.ramApplied) {
+      if (!pending.ramAuthority) throw new Error("RAM rollback retains its exact original Worker source handshake.");
+      pending.ramReview ??= registry.createOutputRamReview(pending.ramAuthority, handoff.selection, "restoration",
+        handoff.previousConfig.systemRamMode === "manual" ? handoff.previousConfig.systemRamSharePercent : 0);
+      registry.publishOutputRamReview(pending.ramReview);
+      await this.engine.applyChatOutputRamReview(pending.expectation, pending.ramReview, new AbortController().signal);
+      pending.ramApplied = true;
+    }
+    if (!handoff.mainAccepted) {
+      pending.expectation.acceptReviewedBudgetEpoch(handoff.previousEpoch, restored); handoff.mainAccepted = true; pending.acceptedRamEpoch = restored;
+    }
+    this.acceptAgentParentOutputReview(pending.agentReview);
+    if (pending.ramReview) registry.retireOutputRamReview(pending.ramReview);
+    if (handoff.previous) {
+      // The old saved RAM choice is restored through a NEW real epoch. Its
+      // retained header obligation follows that factual restoration receipt.
+      handoff.previous.acceptedRamEpoch = restored;
+      this.reviewedOutputConfigurations.set(brainId, handoff.previous);
+      await this.refreshPendingOutputConfiguration(pending.expectation, current);
+    }
+    else this.reviewedOutputConfigurations.delete(brainId);
+    await this.completeAgentParentOutputReview(pending.expectation);
+    this.notifyChatOutputRecoveryIfHeld(pending.expectation);
+  }
+  /** Called only by the actual durable-host-receipt/no-more-copy path. This
+   * applies reviewed settings, never another neural turn or source delivery. */
+  async applyReviewedOutputConfiguration(brainId: string, delivery: Readonly<ChatOutputDelivery>, permit?: ChatOutputConfigurationApplyPermit): Promise<void> {
+    return withBrainWrite(this.repository, brainId, () => this.applyReviewedOutputConfigurationUnlocked(brainId, delivery, permit));
+  }
+  /** Only an existing same-class brain writer may call this inner boundary. */
+  private async applyReviewedOutputConfigurationUnlocked(brainId: string, delivery: Readonly<ChatOutputDelivery>, permit?: ChatOutputConfigurationApplyPermit): Promise<void> {
+    await this.settleReviewedOutputConfigurationHandoff(brainId);
+    const pending = this.reviewedOutputConfigurations.get(brainId);
+    if (!pending) return;
+    if (this.pendingChatOutputExpectations.get(brainId) !== pending.expectation)
+      throw new Error("Reviewed reply settings lost their actual output owner.");
+    pending.expectation.requireConfigurationApplication(delivery, permit);
+    const current = await this.repository.get(brainId);
+    const actual = resourceConfigurationHash(current.config);
+    if (actual === resourceConfigurationHash(pending.desiredConfig) && pending.workerApplied) {
+      this.reviewedOutputConfigurations.delete(brainId); return;
+    }
+    if (actual !== resourceConfigurationHash(pending.savedConfig))
+      throw new Error("Reviewed reply settings changed before their deferred worker application.");
+    await this.persistReviewedOutputConfiguration(brainId, current, pending);
+  }
+  /** Transaction body below the real output-receipt/copy permit boundary. */
+  private async persistReviewedOutputConfiguration(brainId: string, current: BrainDocument, pending: ReviewedOutputConfiguration): Promise<void> {
+    if (pending.workerApplied && resourceConfigurationHash(current.config) === resourceConfigurationHash(pending.desiredConfig)) {
+      if (this.reviewedOutputConfigurations.get(brainId) === pending) this.reviewedOutputConfigurations.delete(brainId);
+      return;
+    }
+    const storagePath = this.repository.brainDirectory(brainId);
+    await this.engine.request("update_config", { brainId, config: pending.desiredConfig, storagePath }, 300_000);
+    pending.workerApplied = true;
+    try { await this.repository.save({ ...current, config: pending.desiredConfig }); }
+    catch (error) {
+      // A save error may be a lost acknowledgement AFTER atomic publication.
+      // Do not roll a confirmed worker update back against a committed file.
+      let actual: string;
+      try { actual = resourceConfigurationHash((await this.repository.get(brainId)).config); }
+      catch (recoveryError) {
+        if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true, recoveryError });
+        throw error;
+      }
+      if (actual !== resourceConfigurationHash(pending.desiredConfig)) {
+        if (actual === resourceConfigurationHash(pending.savedConfig)) {
+          // Set unknown BEFORE the fallible rollback. A missing ACK is not
+          // evidence that either version became the live worker policy.
+          pending.workerApplied = false;
+          try { await this.engine.request("update_config", { brainId, config: pending.workerConfig, storagePath }, 300_000); }
+          catch (recoveryError) {
+            if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true, recoveryError });
+          }
+        } else if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true });
+        throw error;
+      }
+    }
+    if (this.reviewedOutputConfigurations.get(brainId) === pending) this.reviewedOutputConfigurations.delete(brainId);
+  }
   readonly instanceLifecycle: InstanceLifecycleController;
-  private readonly instanceSuspendBoundaries = new Set<(brainId: string, report: (waiting: InstanceLifecycleState["waitingFor"]) => void) => Promise<void>>();
+  private readonly nativeEvolutionReplacements = new Map<string, {
+    token: InstanceRuntimeReplacement; selection: VerifiedNativeEvolutionSelection; pid: number; epoch: number;
+    released: boolean; writer?: NativeEvolutionInstallationWriter; requireCurrent(): Promise<void>; boundary?: Record<string, unknown>;
+  }>();
+  private readonly instanceSuspendBoundaries = new Set<(brainId: string, report: (waiting: InstanceLifecycleState["waitingFor"]) => void, replacement?: InstanceRuntimeReplacement) => Promise<void>>();
   private readonly instanceUnloadBoundaries = new Set<(brainId: string) => void>();
   private readonly instanceDetachBoundaries = new Set<(brainId: string) => Promise<void>>();
-  private readonly instanceRecoveryBoundaries = new Set<(brainId: string) => Promise<void>>();
+  private readonly instanceRecoveryBoundaries = new Set<(brainId: string, replacement?: InstanceRuntimeReplacement) => Promise<void>>();
   private readonly runtimeShutdownHolds = new Set<object>();
   private runtimeAdmissionGuard?: () => void;
+  private instanceExecutionGuard?: (brainId: string) => void;
+  /** Installation-owned family pressure gate; not a portable model permission. */
+  setInstanceExecutionGuard(guard: (brainId: string) => void): void { this.instanceExecutionGuard = guard; }
   private nativeAudioAdmissionGuard?: (brainId: string, input: NativeAudioInput) => Promise<void>;
 
   setNativeAudioAdmissionGuard(guard: (brainId: string, input: NativeAudioInput) => Promise<void>): void { this.nativeAudioAdmissionGuard = guard; }
   private readonly suspendedTurnWaiters = new Map<string, () => void>();
   private readonly suspendedObservations = new Map<string, Map<string, ChatToolObservation>>();
+  private readonly suspendedActionSettlements = new Map<string, Set<string>>();
 
   onInstanceLifecycle(listener: (state: InstanceLifecycleState) => void): () => void { return this.instanceLifecycle.onChange(listener); }
-  addInstanceSuspendBoundary(boundary: (brainId: string, report: (waiting: InstanceLifecycleState["waitingFor"]) => void) => Promise<void>): () => void {
+  addInstanceSuspendBoundary(boundary: (brainId: string, report: (waiting: InstanceLifecycleState["waitingFor"]) => void, replacement?: InstanceRuntimeReplacement) => Promise<void>): () => void {
     this.instanceSuspendBoundaries.add(boundary); return () => { this.instanceSuspendBoundaries.delete(boundary); };
   }
   addInstanceUnloadBoundary(boundary: (brainId: string) => void): () => void {
@@ -4278,11 +5179,12 @@ export class BrainService {
   addInstanceDetachBoundary(boundary: (brainId: string) => Promise<void>): () => void {
     this.instanceDetachBoundaries.add(boundary); return () => { this.instanceDetachBoundaries.delete(boundary); };
   }
-  addInstanceRecoveryBoundary(boundary: (brainId: string) => Promise<void>): () => void {
+  addInstanceRecoveryBoundary(boundary: (brainId: string, replacement?: InstanceRuntimeReplacement) => Promise<void>): () => void {
     this.instanceRecoveryBoundaries.add(boundary); return () => { this.instanceRecoveryBoundaries.delete(boundary); };
   }
   beginRuntimeShutdown(): () => void {
     const owner = {}; this.runtimeShutdownHolds.add(owner);
+    for (const brainId of this.nativeEvolutionReplacements.keys()) this.instanceLifecycle.invalidateRuntimeReplacement(brainId);
     return () => { this.runtimeShutdownHolds.delete(owner); };
   }
   /** Main-owned destination admission; never restored from a brain export. */
@@ -4307,20 +5209,40 @@ export class BrainService {
     await Promise.all(owned.map((turn) => turn.settled));
     for (const boundary of this.instanceDetachBoundaries) await boundary(brainId);
   }
-  requireInstanceLoaded(brainId: string, turnId?: string): void { this.requireRuntimeAdmissionOpen(); this.instanceLifecycle.requireLoaded(brainId, turnId); }
+  requireInstanceLoaded(brainId: string, turnId?: string): void { this.requireRuntimeAdmissionOpen(); this.instanceExecutionGuard?.(brainId); this.instanceLifecycle.requireLoaded(brainId, turnId); }
   waitUntilInstanceLoaded(brainId: string, signal?: AbortSignal, turnId?: string): Promise<void> { return this.instanceLifecycle.waitUntilLoaded(brainId, signal, turnId); }
   instanceStatus(brainId: string): Promise<InstanceLifecycleState> { return this.instanceLifecycle.status(brainId); }
   instanceLoadFit(brainId: string): Promise<InstanceLoadFit> { return this.instanceLifecycle.fit(brainId); }
-  loadInstance(brainId: string, expectedCheckpointId?: string): Promise<InstanceLifecycleState> { this.requireRuntimeAdmissionOpen(); return this.instanceLifecycle.load(brainId, expectedCheckpointId); }
+  loadInstance(brainId: string, expectedCheckpointId?: string): Promise<InstanceLifecycleState> { this.requireRuntimeAdmissionOpen(); this.instanceExecutionGuard?.(brainId); return this.instanceLifecycle.load(brainId, expectedCheckpointId); }
   unloadInstance(brainId: string): Promise<InstanceLifecycleState> { return this.instanceLifecycle.unload(brainId); }
-  setInstanceAutoLoad(brainId: string, enabled: boolean): Promise<InstanceLifecycleState> { return this.instanceLifecycle.setAutoLoad(brainId, enabled); }
+  async pauseInstanceTurn(brainId: string, turnId: string): Promise<boolean> {
+    const owner = this.liveChatTurns.get(chatTurnKey(brainId, turnId));
+    if (!owner?.chatDispatched || owner.outputEnded || owner.steerSuccessor || owner.inputSignal?.aborted ||
+        owner.acknowledgeComposerPause || !this.instanceLifecycle.isLoaded(brainId)) return false;
+    let acknowledge!: () => void;
+    const saved = new Promise<boolean>(resolve => { acknowledge = () => resolve(true); });
+    owner.acknowledgeComposerPause = acknowledge;
+    try {
+      const receipt = await this.engine.suspendChat(brainId, turnId);
+      if (!receipt.requested) return false;
+      return await Promise.race([saved, owner.settled.then(() => false)]);
+    } finally {
+      if (owner.acknowledgeComposerPause === acknowledge) owner.acknowledgeComposerPause = undefined;
+    }
+  }
+  instanceAutoLoadPreferences(brainId: string): Promise<{ brainId: string; enabled: boolean; revision: number }> { return this.instanceLifecycle.autoLoadPreferences(brainId); }
+  setInstanceAutoLoad(brainId: string, enabled: boolean, guard?: import("./instanceLifecycleController").InstanceAutoLoadGuard): Promise<InstanceLifecycleState> {
+    return this.instanceLifecycle.setAutoLoad(brainId, enabled, guard);
+  }
   async instanceResumePresentation(brainId: string): Promise<InstanceResumeAttachment | null> {
     const native = await this.inspectNativeInstance(brainId);
     if (!native.resume) return null;
     const audio = objectRecord(native.presentation?.inputReceipt)?.nativeAudioInput;
     const nativeAudioInput = audio === undefined ? undefined : verifiedNativeAudioReceipt(audio).input;
     if (!native.presentation || typeof native.presentation.input !== "string" || typeof native.presentation.publishedText !== "string" ||
-        expectedChatInputHash(native.presentation.input, nativeAudioInput) !== native.resume.inputSha256 || native.resume.exactSupportedResume !== true) {
+        expectedChatInputHash(native.presentation.input, nativeAudioInput) !== native.resume.inputSha256 || native.resume.exactSupportedResume !== true ||
+        (native.resume.phase !== "native-text-token-boundary" && !isLocalNonEffectResumeFrontier(native.resume)) ||
+        (native.resume.phase === "native-private-search-boundary" && native.presentation.publishedText !== "")) {
       throw new Error("The saved turn presentation is not bound to its native continuation.");
     }
     return { brainId, frontier: native.resume, input: native.presentation.input, publishedText: native.presentation.publishedText,
@@ -4456,7 +5378,8 @@ export class BrainService {
       attentionEpoch: Number(human.attention_epoch ?? 0), inputSha256: observedChatInputHash(input, human.native_audio_input ?? human.nativeAudioInput) };
   }
   async resumeInheritedTurn(brainId: string, executionId: string, signal?: AbortSignal,
-    onStream?: (event: NeuralChatStreamEvent) => void, toolObservationWaitMs?: number): Promise<ChatResult> {
+    onStream?: (event: NeuralChatStreamEvent) => void, toolObservationWaitMs?: number,
+    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>): Promise<ChatResult> {
     signal?.throwIfAborted();
     const metadata = await committedEngineMetadata(this.repository.brainDirectory(brainId));
     const completed = completedInheritedTurn(metadata, brainId, executionId);
@@ -4470,7 +5393,7 @@ export class BrainService {
     }
     const attachment = await this.instanceInheritedResumePresentation(brainId, executionId);
     return this.chat(brainId, attachment.input, signal, onStream, attachment.frontier.turnId,
-      undefined, undefined, toolObservationWaitMs, attachment.frontier, executionId);
+      undefined, undefined, toolObservationWaitMs, attachment.frontier, executionId, undefined, undefined, onBestWorkEffect);
   }
   async stopSavedTurn(request: { brainId: string; turnId: string; checkpointId?: string; executionId?: string }): Promise<InstanceLifecycleState> {
     const { brainId, turnId, checkpointId, executionId } = request;
@@ -4478,6 +5401,7 @@ export class BrainService {
         checkpointId && !/^[a-f0-9]{32}$/.test(checkpointId) || executionId && !/^[a-f0-9]{64}$/.test(executionId)) {
       throw new Error("Stop needs one exact saved turn and checkpoint identity.");
     }
+    this.instanceLifecycle.invalidateRuntimeReplacement(brainId);
     if (this.liveChatTurns.has(chatTurnKey(brainId, turnId))) throw new Error("Use the active chat's Stop control for this attached turn.");
     return withBrainWrite(this.repository, brainId, async () => {
       const native = await this.inspectNativeInstance(brainId);
@@ -4521,7 +5445,7 @@ export class BrainService {
     this.engine.holdInstanceDispatch?.(brainId);
     // Stop scheduling optional work. In-flight work retains its promise and
     // finishes at its own safe boundary; no cancellation authority is used.
-    for (const timers of [this.chatSlowLearningTimers, this.actionEvidenceRetries]) {
+    for (const timers of [this.chatSlowLearningTimers, this.actionEvidenceRetries, this.nativeImaginationAckRetries]) {
       const timer = timers.get(brainId); if (timer) { clearTimeout(timer); timers.delete(brainId); }
     }
     for (const turn of this.liveChatTurns.values()) {
@@ -4535,23 +5459,60 @@ export class BrainService {
         if (acknowledgement.requested) await boundary;
       } finally { this.suspendedTurnWaiters.delete(key); }
     }
-    for (const boundary of this.instanceSuspendBoundaries) await boundary(brainId, report);
-    await Promise.all([this.chatSlowLearning.get(brainId), this.actionEvidenceDrains.get(brainId)].filter(Boolean));
-    const result = await withBrainWrite(this.repository, brainId, async () => {
+    const replacement = this.nativeEvolutionReplacements.get(brainId);
+    const ownsReplacement = replacement?.writer && this.repository.nativeEvolutionWriterHeld(replacement.writer, brainId);
+    if (ownsReplacement) await replacement.requireCurrent();
+    for (const boundary of this.instanceSuspendBoundaries) await boundary(brainId, report, ownsReplacement ? replacement.token : undefined);
+    await Promise.all([this.chatSlowLearning.get(brainId), this.actionEvidenceDrains.get(brainId),
+      this.nativeImaginationAcknowledgements.get(brainId)].filter(Boolean));
+    const suspend = async (): Promise<NativeInstanceStatus> => {
+      if (ownsReplacement) await replacement.requireCurrent();
       const native = await this.inspectNativeInstance(brainId);
+      const expected = ownsReplacement ? nativeEvolutionSelectionCustody(replacement.selection) : undefined;
       return this.engine.request<NativeInstanceStatus>("suspend_instance", { brainId, storagePath: this.repository.brainDirectory(brainId),
+        ...(expected ? { nativeEvolutionBoundary: { format: "omni-ultra-evolution-suspend-request", version: 1,
+          brainId, candidateId: replacement!.selection.candidateId, operation: replacement!.selection.operation,
+          operationId: replacement!.token.operationId, beforeStateChecksum: expected.beforeStateChecksum,
+          beforeParameterChecksum: expected.beforeParameterChecksum, priorMetadataSha256: expected.currentMetadataSha256 } } : {}),
         pendingInheritedObservations: (native.inheritedExecutions?.entries ?? []).filter(entry => ["queued", "suspended"].includes(entry.status))
           .map(entry => ({ executionId: entry.id, observations: [...(this.suspendedObservations.get(chatTurnKey(brainId, entry.turnId))?.values() ?? [])] }))
           .filter(entry => entry.observations.length > 0),
         ...(native.resume ? { expectedCheckpointId: native.resume.checkpointId,
           pendingObservations: [...(this.suspendedObservations.get(chatTurnKey(brainId, native.resume.turnId))?.values() ?? [])] } : {}) }, ENGINE_REQUEST_NO_DEADLINE);
-    });
+    };
+    const result = ownsReplacement ? await this.repository.runNativeEvolutionWriter(replacement.writer!, brainId, suspend)
+      : await withBrainWrite(this.repository, brainId, suspend);
     if (result.unloaded === true && !result.learnedRuntimeResident) {
+      const replacement = this.nativeEvolutionReplacements.get(brainId);
+      if (replacement) {
+        let current = true;
+        try { this.instanceLifecycle.requireRuntimeReplacement(replacement.token); } catch { current = false; }
+        if (current) {
+          const expected = nativeEvolutionSelectionCustody(replacement.selection);
+          const boundary = objectRecord((result as NativeInstanceStatus & { nativeEvolutionBoundary?: unknown }).nativeEvolutionBoundary);
+          if (this.engine.pidForBrain(brainId) !== replacement.pid || this.sharedResources?.activeRuntimeEpoch(brainId) !== replacement.epoch ||
+              !boundary || boundary.format !== "omni-ultra-evolution-suspend-boundary" || boundary.version !== 1 ||
+              boundary.brainId !== brainId || boundary.operationId !== replacement.token.operationId ||
+              boundary.candidateId !== replacement.selection.candidateId || boundary.operation !== replacement.selection.operation ||
+              boundary.beforeStateChecksum !== expected.beforeStateChecksum || boundary.beforeParameterChecksum !== expected.beforeParameterChecksum ||
+              boundary.priorMetadataSha256 !== expected.currentMetadataSha256 || typeof boundary.savedMetadataSha256 !== "string" ||
+              !/^[a-f0-9]{64}$/.test(boundary.savedMetadataSha256)) {
+            throw new Error("Native replacement did not receive its exact pre-pause source/owner/epoch acknowledgement; no model will be restarted.");
+          }
+          this.instanceLifecycle.acknowledgeReplacementRelease(replacement.token, result);
+          replacement.released = true; replacement.boundary = boundary;
+        }
+      }
+      // Closing a view never reaches here. Explicit Unload first preserves the
+      // native frontier, then retires only this brain's now-empty worker.
+      if (this.engine.independentBrainWorkers) await this.engine.stopBrain(brainId);
+      this.sharedResources?.releaseActiveRuntime(brainId);
       for (const boundary of this.instanceUnloadBoundaries) boundary(brainId);
     }
     return result;
   }
   private fullMergeCoordinator?: FullBrainMergeCoordinator;
+  private readonly fullMergeReviewGuard = new AsyncLocalStorage<() => Promise<void>>();
   private readonly fullMergeOperations = new Map<string, Promise<FullMergeProgress>>();
   private readonly fullMergeSignals = new Map<string, AbortController>();
   private readonly fullMergeCancelling = new Set<string>();
@@ -4582,6 +5543,9 @@ export class BrainService {
     if (this.fullMergeCoordinator) return this.fullMergeCoordinator;
     this.fullMergeCoordinator = new FullBrainMergeCoordinator(this.repository.root, {
       withParentsFrozen: async (ids, action, signal, existingSeals) => {
+        await this.fullMergeReviewGuard.getStore()?.();
+        await requireLiveFullMergeArchitecture(this.repository.root, ids, undefined,
+          { signal, admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) });
         const previouslyPaused = new Set(ids.filter((id) => this.pausedChatLearning.has(id)));
         for (const id of ids) {
           this.pausedChatLearning.add(id);
@@ -4589,7 +5553,7 @@ export class BrainService {
           if (timer) { clearTimeout(timer); this.chatSlowLearningTimers.delete(id); }
         }
         try {
-          await this.engine.claimForeground?.();
+          await Promise.all(ids.map(id => this.engine.claimForeground?.(id)));
           await Promise.all(ids.flatMap((id) => [this.chatSlowLearning.get(id), this.actionEvidenceDrains.get(id)])
             .filter((operation): operation is Promise<void> => Boolean(operation)).map((operation) => operation.catch(() => undefined)));
           for (const id of ids) {
@@ -4619,6 +5583,9 @@ export class BrainService {
                 : await this.repository.get(id);
               if (brain.readiness.state !== "ready") throw new Error("Finish or resume the parent's initial learning before merging.");
             }
+            await this.fullMergeReviewGuard.getStore()?.();
+            await requireLiveFullMergeArchitecture(this.repository.root, ids, undefined,
+              { signal, admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) });
             return action();
           }, signal);
         } finally {
@@ -4647,45 +5614,77 @@ export class BrainService {
       admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose),
       assemble: async (input) => {
         validateFullMergeReview(input.request as FullMergeStartRequest);
+        await requireFullMergeAssemblyArchitecture(input);
         if (!this.fullMergeAccessInitializer) throw new Error("The destination-local access registry is unavailable.");
         // Install an explicit disabled MCP record before publication. Neither
         // prior-instance defaults nor parent credentials can bind this identity.
         await this.fullMergeAccessInitializer(input.targetBrainId);
         if (input.request.spillPoolSelectionId) this.claimSpillPoolSelection(input.request.spillPoolSelectionId,
           input.targetBrainId, input.request.config.deviceResources?.storageDirectories ?? []);
-        if (this.resourcePlanner) {
+        const ultra = input.request.hardwareTier === "ultra-workstation";
+        if (ultra && (!this.resourcePlanner || !this.sharedResources)) throw new Error("Native26 merge needs the actual main resource planner and shared per-brain resource owner.");
+        const prepared = ultra ? await prepareUltraFullMerge(input, this.resourcePlanner!) : undefined;
+        const effectiveConfig = prepared?.config ?? input.request.config;
+        let resourceSelection: SharedRamSelection | undefined;
+        if (prepared) {
+          this.engine.prepareBrainOwner(input.targetBrainId);
+          resourceSelection = await this.admitRuntimePlan(input.targetBrainId, effectiveConfig, prepared.plan);
+        } else if (this.resourcePlanner) {
           const config = input.request.config;
           const envelope = await this.resourcePlanner.reviewedRamEnvelope(config, input.request.hardwareTier);
           // This selects only the reviewed RAM envelope. A generic stack's
           // estimated fit is not evidence about the connected regional graph;
           // native construction admits its actual owners and backing bytes.
-          this.sharedResources?.selectActiveRuntime(input.targetBrainId, config.storagePoolBytes, envelope.systemRamBudgetBytes);
+          this.engine.prepareBrainOwner(input.targetBrainId);
+          if (this.engine.independentBrainWorkers) {
+            await this.sharedResources?.admitRuntime(input.targetBrainId, config.storagePoolBytes, envelope.systemRamBudgetBytes, {
+              mode: envelope.systemRamMode, physicalCeilingBytes: envelope.safeRamPoolBytes,
+              availableRamBytes: envelope.availableSafeRamBytes, minimumAdditionalBytes: 0,
+              // Native connected assembly admits the exact region set. A
+              // generic dense-model estimate is not a proof about that graph.
+              minimumBudgetBytes: 0, demandBytes: envelope.systemRamBudgetBytes
+            });
+          } else this.sharedResources?.selectActiveRuntime(input.targetBrainId, config.storagePoolBytes, envelope.systemRamBudgetBytes);
         }
-        const parents = [];
-        for (const parent of input.parents) {
+        const parents = prepared ? [...prepared.parents] : [];
+        if (!prepared) for (const parent of input.parents) {
           const root = await input.materializeParent(parent.brainId);
           parents.push({ brainId: parent.brainId, generationSha256: parent.generationSha256,
             enginePath: relative(input.targetDirectory, join(root, "engine")).split(sep).join("/") });
         }
-        const receipt = objectRecord(await this.engine.request<unknown>("full_merge_assemble", {
-          brainId: input.targetBrainId, storagePath: input.targetDirectory, parents,
-          config: { ...input.request.config, hardwareTier: input.request.hardwareTier }, streamId: input.request.operationId
-        }, ENGINE_REQUEST_NO_DEADLINE, input.signal, "foreground", {
-          requestId: input.request.operationId, owner: "system", brainId: input.targetBrainId, label: "Assembling complete native parents"
-        }));
-        if (receipt?.format !== "omni-full-native-assembly" || receipt.formatVersion !== 1 || receipt.brainId !== input.targetBrainId ||
-          !/^[a-f0-9]{64}$/.test(String(receipt.descriptorSha256)) || objectRecord(receipt.origin)?.initialCurriculumRerun !== false) {
-          throw new Error("The native worker did not acknowledge the assembled merged origin.");
+        try {
+          if (prepared) await requirePreparedUltraFullMerge(input, prepared);
+          const receipt = objectRecord(await this.engine.request<unknown>("full_merge_assemble", {
+            brainId: input.targetBrainId, storagePath: input.targetDirectory, parents,
+            config: { ...effectiveConfig, hardwareTier: input.request.hardwareTier }, streamId: input.request.operationId
+          }, ENGINE_REQUEST_NO_DEADLINE, input.signal, "foreground", {
+            requestId: input.request.operationId, owner: "system", brainId: input.targetBrainId, label: "Assembling complete native parents"
+          }));
+          if (receipt?.format !== "omni-full-native-assembly" || receipt.formatVersion !== 1 || receipt.brainId !== input.targetBrainId ||
+            !/^[a-f0-9]{64}$/.test(String(receipt.descriptorSha256)) || objectRecord(receipt.origin)?.initialCurriculumRerun !== false) {
+            throw new Error("The native worker did not acknowledge the assembled merged origin.");
+          }
+          if (prepared && (receipt.nativeFormat !== "ultra26" || validateUltraConnectedNativeArchitectureDescriptor(receipt.nativeArchitecture).sha256 !== effectiveConfig.nativeArchitecture?.sha256)) {
+            throw new Error("The native worker assembled a different preserved native26 source/descriptor boundary.");
+          }
+          await adoptFullMergeHostState(input, (sha) => join(this.repository.root, ".blobs", sha));
+          await adoptFullMergeActionEvidence(input);
+          await adoptFullMergeLearningWorkspace(input);
+          await adoptFullMergeMcpApps(input);
+          await this.repository.createMergedDocument(input, prepared?.config);
+          await this.fullMergePluginInitializer?.(
+            input.targetBrainId,
+            input.parents.map((parent) => parent.brainId)
+          );
+        } catch (error) {
+          if (resourceSelection) {
+            // An incomplete native attempt retains its source/target evidence.
+            // Its allocation cannot be withdrawn before that owner stops.
+            if (this.engine.independentBrainWorkers) await this.engine.stopBrain(input.targetBrainId);
+            this.sharedResources?.rollbackSelection(resourceSelection);
+          }
+          throw error;
         }
-        await adoptFullMergeHostState(input, (sha) => join(this.repository.root, ".blobs", sha));
-        await adoptFullMergeActionEvidence(input);
-        await adoptFullMergeLearningWorkspace(input);
-        await adoptFullMergeMcpApps(input);
-        await this.repository.createMergedDocument(input);
-        await this.fullMergePluginInitializer?.(
-          input.targetBrainId,
-          input.parents.map((parent) => parent.brainId)
-        );
       },
       verify: async (input) => {
         const receipt = objectRecord(await this.engine.request<unknown>("full_merge_verify", {
@@ -4693,10 +5692,11 @@ export class BrainService {
         }, ENGINE_REQUEST_NO_DEADLINE, input.signal, "foreground", {
           requestId: randomUUID(), owner: "system", brainId: input.targetBrainId, label: "Reloading and verifying the merged native instance"
         }));
-        const marker = await verifyConnectedNativeOrigin(join(input.targetDirectory, "engine"), input.targetBrainId);
+        const marker = await verifyConnectedNativeOrigin(join(input.targetDirectory, "engine"), input.targetBrainId, { signal: input.signal, admit: input.admit });
         if (receipt?.brainId !== input.targetBrainId || receipt.verified !== true || receipt.descriptorSha256 !== marker.descriptorSha256) {
           throw new Error("The native merge reload did not verify the same connected origin.");
         }
+        if (input.request.hardwareTier === "ultra-workstation" && receipt.nativeFormat !== "ultra26") throw new Error("The native merge verifier returned a legacy rather than native26 acknowledgment.");
       },
       onProgress: (progress) => {
         for (const listener of this.fullMergeListeners) { try { listener(structuredClone(progress)); } catch { /* UI listeners cannot undo a commit. */ } }
@@ -4721,9 +5721,10 @@ export class BrainService {
     return promise;
   }
 
-  startFullMerge(request: FullMergeStartRequest): Promise<FullMergeProgress> {
+  startFullMerge(request: FullMergeStartRequest, reviewedParents?: () => Promise<void>): Promise<FullMergeProgress> {
     validateFullMergeReview(request);
-    return this.runFullMerge(request.operationId, (signal) => this.fullMerges().start(request, signal));
+    const start = () => this.runFullMerge(request.operationId, (signal) => this.fullMerges().start(request, signal));
+    return reviewedParents ? this.fullMergeReviewGuard.run(reviewedParents, start) : start();
   }
   resumeFullMerge(operationId: string): Promise<FullMergeProgress> {
     return this.runFullMerge(operationId, (signal) => this.fullMerges().resume(operationId, signal));
@@ -4741,6 +5742,11 @@ export class BrainService {
     this.fullMergeCancelling.add(operationId);
     try {
       await this.pauseFullMerge(operationId);
+      const paused = await this.fullMerges().status(operationId);
+      if (paused.state === "complete") throw new Error("A completed merged brain cannot be cancelled; its saved result is preserved.");
+      // The unpublished destination is the only mutable worker involved here.
+      // Confirm its reader has stopped before removing any of its backing files.
+      if (this.engine.independentBrainWorkers) await this.engine.stopBrain(paused.targetBrainId);
       await this.fullMerges().cancel(operationId);
       const result = await this.fullMerges().status(operationId);
       await this.fullMergePluginRemover?.(result.targetBrainId).catch((error) =>
@@ -4771,7 +5777,7 @@ export class BrainService {
   async resumeFullMergeIngestion(request: FullMergeResumeIngestionRequest, sourcePath: string, jobId: string,
     signal?: AbortSignal, onProgress?: (progress: number, message: string) => void): Promise<unknown> {
     if (!/^[a-f0-9]{64}$/.test(request.pendingId) || !request.sourceName || request.sourceName.includes("\0")) throw new Error("Invalid retained source selection.");
-    await this.engine.claimForeground?.();
+    await this.engine.claimForeground?.(request.brainId);
     return withBrainWrite(this.repository, request.brainId, async () => {
       await this.preflightStart(request.brainId);
       const brain = await this.repository.get(request.brainId);
@@ -4806,7 +5812,16 @@ export class BrainService {
   private readonly actionEvidenceStores = new Map<string, CompletedActionEvidenceStore>();
   private readonly actionEvidenceDrains = new Map<string, Promise<void>>();
   private readonly actionEvidenceRetries = new Map<string, NodeJS.Timeout>();
+  private readonly nativeImaginationAcknowledgements = new Map<string, Promise<void>>();
+  private readonly nativeImaginationAckRetries = new Map<string, NodeJS.Timeout>();
+  private readonly nativeImaginationAckWakes = new Map<string, number>();
+  private readonly nativeImaginationPending = new Set<string>();
   private completedActionLearningOwner?: string;
+  private readonly completedActionLearningOwners = new Set<string>();
+  private readonly runtimeWorkerEpochs = new Map<string, number>();
+  private ownsCompletedActionLearning(brainId: string): boolean {
+    return this.engine.independentBrainWorkers ? this.completedActionLearningOwners.has(brainId) : this.completedActionLearningOwner === brainId;
+  }
   private webImageObservationValidator?: (brainId: string, turnId: string, value: unknown, signal?: AbortSignal) => Promise<WebImageSelection>;
   setWebImageObservationValidator(validate: NonNullable<BrainService["webImageObservationValidator"]>): void { this.webImageObservationValidator = validate; }
   readonly datasets: DatasetManifestStore;
@@ -5001,7 +6016,8 @@ export class BrainService {
     const brain = await this.repository.get(brainId);
     if (brain.readiness.state !== "initializing" || !plan || plan.phase !== "initial-learning" || plan.tasks.some(task => task.state !== "complete"))
       throw new Error("Initial tool teaching requires this Build's completed, owned initial-learning plan.");
-    const pack = declaredLearningCapabilityPack();
+    const [pack, ...supplements] = initialCapabilityCurriculumPacks();
+    if (!pack) throw new Error("Initial tool teaching has no declared source packs.");
     // Explicit Build recovery, not a generic allow_load bypass. Existing
     // committed origins are loaded idempotently; their curriculum is frozen.
     await this.resumeFoundation(brainId, plan.foundation);
@@ -5013,16 +6029,9 @@ export class BrainService {
     };
     const signal = new AbortController().signal;
     const receipt = await this.commitSupplementaryCapabilities(brainId, pack, signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredClockCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredAutomationCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredMapCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredMapBasemapCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredAssemblyCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredEnvironmentCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredClipboardCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredWebImageCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredFileCapabilityPack(), signal, authorize);
-    await this.commitSupplementaryCapabilities(brainId, declaredTeacherStatsCapabilityPack(), signal, authorize);
+    for (const supplement of supplements) {
+      await this.commitSupplementaryCapabilities(brainId, supplement, signal, authorize);
+    }
     return receipt;
   }
 
@@ -5080,14 +6089,11 @@ export class BrainService {
   }
   private readonly chatSlowLearningFailures = new Map<string, number>();
   private readonly pausedChatLearning = new Set<string>();
-  private readonly liveChatTurns = new Map<string, {
-    brainId: string; turnId: string; inputSha256: string; chatDispatched: boolean;
-    outputEnded: boolean; steerSuccessor?: string;
-    inheritedExecutionId?: string; inputSignal?: AbortSignal;
-    detached?: InstanceContinuationDetachedError;
-    detach(error: InstanceContinuationDetachedError): void;
-    settled: Promise<void>;
-  }>();
+  private readonly idleFlights = new Map<string, MainIdleFlight>();
+  private readonly pendingIdleDeliveries = new Map<string, { target: IdleOutputDelivery; control?: IdleSpeechSteer;
+    projected: boolean; workerReceipted?: boolean; receiveCleanupPending?: boolean;
+    completionState?: "complete" | "steered"; relay?: IdleSpeechStreamRelay }>();
+  private readonly liveChatTurns = new Map<string, LiveChatTurnOwner>();
   private readonly inlineCancellationOwners = new Map<string, {
     brainId: string; turnId: string; actionId: string; pid?: number;
   }>();
@@ -5107,6 +6113,13 @@ export class BrainService {
   private readonly chatParameterLearningRuntime =
     new Map<string, ChatParameterLearningRuntime>();
   private spillSelectionClaimer?: (selectionId: string, brainId: string, paths: readonly string[]) => void;
+  private personalizedBuildMaterials?: PersonalizedBuildMaterialService;
+  private readonly buildPersistenceAttempts = new WeakSet<CreateBrainRequest>();
+
+  setPersonalizedBuildMaterials(service: PersonalizedBuildMaterialService): void {
+    this.personalizedBuildMaterials = service;
+  }
+  hasBuildPersistenceStarted(request: CreateBrainRequest): boolean { return this.buildPersistenceAttempts.has(request); }
 
   setSpillSelectionClaimer(handler: (selectionId: string, brainId: string, paths: readonly string[]) => void): void {
     this.spillSelectionClaimer = handler;
@@ -5125,6 +6138,73 @@ export class BrainService {
   }) => void): () => void {
     this.toolPermissionListeners.add(listener);
     return () => this.toolPermissionListeners.delete(listener);
+  }
+
+  private nativeUnlearningChatBoundary?: { waitUntilIdle(brainId: string, signal?: AbortSignal): Promise<void>; isActive(brainId: string): boolean };
+  private readonly nativeUnlearningSourcePauses = new Map<string, number>();
+  /** Scheduling stops synchronously at queued-job admission. Existing native
+   * work drains outside Main's writer before source census/fence publication. */
+  pauseNativeUnlearningSources(brainId: string): { drained: Promise<void>; release(): void } {
+    this.nativeUnlearningSourcePauses.set(brainId, (this.nativeUnlearningSourcePauses.get(brainId) ?? 0) + 1);
+    for (const timers of [this.chatSlowLearningTimers, this.actionEvidenceRetries]) {
+      const timer = timers.get(brainId); if (timer) { clearTimeout(timer); timers.delete(brainId); }
+    }
+    this.engine.cancelBackgroundRequest?.(brainId, "consolidate_chat_learning");
+    this.engine.cancelBackgroundRequest?.(brainId, "learn_action_result");
+    this.engine.cancelBackgroundRequest?.(brainId, "learn_tool_route_outcome");
+    const drained = Promise.allSettled([this.chatSlowLearning.get(brainId), this.actionEvidenceDrains.get(brainId)].filter(Boolean)).then(() => undefined);
+    let released = false;
+    return { drained, release: () => {
+      if (released) return; released = true;
+      const count = this.nativeUnlearningSourcePauses.get(brainId) ?? 0;
+      if (count <= 1) this.nativeUnlearningSourcePauses.delete(brainId); else this.nativeUnlearningSourcePauses.set(brainId, count - 1);
+      // The durable fence, not this ephemeral pause, decides which old source
+      // may ever be replayed. Do not restart pre-forget jobs here.
+    } };
+  }
+  retireNativeUnlearningSourceReferences(brainId: string, turns: ReadonlySet<string>): void {
+    for (const turnId of turns) {
+      const key = chatTurnKey(brainId, turnId);
+      this.suspendedObservations.delete(key); this.suspendedActionSettlements.delete(key);
+    }
+    const preferred = this.preferredExperienceLearning.get(brainId);
+    if (preferred) for (const [id, receipt] of preferred) if (turns.has(receipt.turnId)) preferred.delete(id);
+  }
+  /** Main composition only. Waiting always occurs outside the brain writer;
+   * a candidate must acquire that same writer before a check may finish. */
+  setNativeUnlearningChatBoundary(boundary: NonNullable<BrainService["nativeUnlearningChatBoundary"]>): void {
+    this.nativeUnlearningChatBoundary = boundary;
+  }
+  /** Queued/presentation-only later user input must stay outside the cleanup
+   * suffix too, before it creates any persistent chat delivery row. */
+  async waitForNativeUnlearningChatBoundary(brainId: string, signal?: AbortSignal): Promise<void> {
+    await this.nativeUnlearningChatBoundary?.waitUntilIdle(brainId, signal);
+  }
+  /** The initiating reply must finish its real output/desktop-copy custody
+   * before its canonical history can be cleaned. Never wait while holding a
+   * writer needed by that original completion. */
+  async waitNativeUnlearningOriginOutput(brainId: string, turnId: string | undefined, signal?: AbortSignal): Promise<void> {
+    if (!turnId) throw new Error("Source cleanup needs its actual initiating chat turn.");
+    const finished = new Set<LiveChatTurnOwner>();
+    for (;;) {
+      signal?.throwIfAborted();
+      const owners = new Set([...this.liveChatTurns.values()].filter(owner => owner.brainId === brainId && owner.chatDispatched && !finished.has(owner)));
+      const pending = this.pendingChatOutputs.get(brainId);
+      if (pending && !finished.has(pending.owner) && (pending.core || pending.owner.chatDispatched)) owners.add(pending.owner);
+      // Never wait for a queued/not-dispatched successor: it is deliberately
+      // held by the unlearning gate that this operation itself must release.
+      if (!owners.size) return;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (error?: unknown): void => { if (settled) return; settled = true; signal?.removeEventListener("abort", abort);
+          if (error !== undefined) reject(error); else resolve(); };
+        const abort = (): void => finish(signal?.reason ?? new Error("The source cleanup's original-output wait was stopped."));
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) { abort(); return; }
+        void Promise.all([...owners].map(owner => owner.settled)).then(() => finish(), finish);
+      });
+      for (const owner of owners) finished.add(owner);
+    }
   }
 
   private publishToolPermissionChanged(event: {
@@ -5155,27 +6235,66 @@ export class BrainService {
     readonly engine: EngineSupervisor,
     readonly resourcePlanner?: ResourcePlanner,
     readonly mediaArtifacts?: MediaArtifactRegistry,
-    readonly sharedResources?: SharedResourceRegistry
+    readonly sharedResources?: SharedResourceRegistry,
+    readAccelerationEnabled?: () => Promise<boolean>
   ) {
+    this.repository.configureUltraPortability({ request: (method, params, timeoutMs, signal) =>
+      this.engine.request(method, params, timeoutMs, signal) });
     this.datasets = new DatasetManifestStore(
       (brainId) => this.repository.brainDirectory(brainId),
       {
+        readAccelerationEnabled,
         resolvePluginTrainingFormat: (brainId, path, mediaType, selection) =>
           this.pluginTrainingFormats?.resolveTrainingFormat(brainId, path, mediaType, selection) ?? Promise.resolve(undefined)
       }
     );
     this.instanceLifecycle = new InstanceLifecycleController(repository.root, {
       inspect: (id) => this.inspectNativeInstance(id), fit: (id, native) => this.fitInstance(id, native),
-      load: (id) => withBrainWrite(this.repository, id, async () => {
+      load: (id) => {
+        const replacement = this.nativeEvolutionReplacements.get(id);
+        const ownsReplacement = replacement?.writer && this.repository.nativeEvolutionWriterHeld(replacement.writer, id);
+        const load = async (): Promise<void> => {
+        if (ownsReplacement) {
+          await replacement.requireCurrent();
+          if (this.instanceLifecycle.runtimeReplacementPhase(replacement.token) !== "reloading") throw new Error("Native replacement has not entered its exact Load continuation.");
+        }
         const brain = await this.repository.get(id); await this.preflightStart(id);
+        await this.repository.assertUnlearningSnapshotAllowed(id);
+        if (ownsReplacement) await replacement.requireCurrent();
         await this.engine.request("load", { brainId: id, config: brain.config, storagePath: this.repository.brainDirectory(id) },
           await foregroundLoadTimeoutMs(this.repository.brainDirectory(id)));
-      }),
+        };
+        return ownsReplacement ? this.repository.runNativeEvolutionWriter(replacement.writer!, id, load)
+          : withBrainWrite(this.repository, id, load);
+      },
       suspend: (id, report) => this.suspendInstanceRuntime(id, report),
       releaseDispatch: (id) => this.engine.releaseInstanceDispatch?.(id),
       resumeBackground: (id) => { if (![...this.liveChatTurns.values()].some((turn) => turn.brainId === id)) this.selectCompletedActionLearningOwner(id); }
     });
-    this.engine.on?.("worker-closed", () => this.instanceLifecycle.workerClosed());
+    this.engine.on?.("worker-started", (event: { brainId?: string; pid?: number }) => {
+      if (!event.brainId || !Number.isSafeInteger(event.pid)) return;
+      const epoch = this.sharedResources?.activeRuntimeEpoch(event.brainId);
+      if (epoch !== undefined) this.runtimeWorkerEpochs.set(`${event.brainId}:${event.pid}`, epoch);
+      this.resumeNativeImaginationPublications(event.brainId, true);
+    });
+    this.engine.on?.("activity", (event: { brainId?: string; state?: string }) => {
+      if (!this.engine.independentBrainWorkers || !event.brainId || event.state !== "running") return;
+      const pid = this.engine.pidForBrain(event.brainId), epoch = this.sharedResources?.activeRuntimeEpoch(event.brainId);
+      // A warm worker can accept a newly reviewed cap without restarting.
+      // Capture it at actual dispatch, not during an unrelated preflight.
+      if (pid !== undefined && epoch !== undefined) this.runtimeWorkerEpochs.set(`${event.brainId}:${pid}`, epoch);
+    });
+    this.engine.on?.("worker-closed", (event: { brainId?: string; pid?: number }) => {
+      if (!this.engine.independentBrainWorkers) { this.instanceLifecycle.workerClosed(); return; }
+      if (!event.brainId) return; // Metadata inspection is not a resident brain.
+      const replacement = this.engine.pidForBrain(event.brainId);
+      if (replacement !== undefined && replacement !== event.pid) return;
+      this.instanceLifecycle.workerClosed(event.brainId);
+      const key = `${event.brainId}:${event.pid}`, epoch = this.runtimeWorkerEpochs.get(key);
+      this.runtimeWorkerEpochs.delete(key);
+      // An old process cannot revoke a newer same-brain admission/config save.
+      if (epoch !== undefined) this.sharedResources?.releaseActiveRuntime(event.brainId, epoch);
+    });
   }
 
   registerExternalToolSchemas(schemas: readonly ExternalToolSchema[]): void {
@@ -5185,9 +6304,13 @@ export class BrainService {
       if (actions.length === 0 || actions.some((action) => action.length > 128)) {
         throw new Error("External tool schema contains invalid actions.");
       }
+      const actionTitles = registeredActionTitles(actions, schema.actionTitles);
+      const icon = registeredToolIcon(schema.icon), actionIcons = registeredActionIcons(actions, schema.actionIcons);
       this.externalToolSchemas.set(id, {
         id,
         actions,
+        ...(actionTitles ? { actionTitles } : {}),
+        ...(icon ? { icon } : {}), ...(actionIcons ? { actionIcons } : {}),
         ...(schema.inputSchema ? { inputSchema: structuredClone(schema.inputSchema) } : {}),
         ...(schema.actionInputSchemas ? { actionInputSchemas: Object.fromEntries(Object.entries(schema.actionInputSchemas).map(([action, value]) => {
           if (!actions.includes(action) || !value || typeof value !== "object" || Array.isArray(value)) throw new Error("External action schema does not match its declared action.");
@@ -5219,7 +6342,7 @@ export class BrainService {
     preserveFailure = false,
     retryDelayMs?: number
   ): void {
-    if (!this.instanceLifecycle.canRun(brainId) || this.pausedChatLearning.has(brainId) || this.backgroundLearningSuspendedForLaunch) {
+    if (!this.instanceLifecycle.canRun(brainId) || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId) || this.backgroundLearningSuspendedForLaunch) {
       this.updateChatParameterLearningRuntime(brainId, { state: "paused" });
       return;
     }
@@ -5249,8 +6372,8 @@ export class BrainService {
    */
   resumePendingChatLearning(brainId: string): void {
     if (!this.instanceLifecycle.canRun(brainId)) return;
-    if (brainId !== this.completedActionLearningOwner) return; // dormant library enumeration is not neural ownership
-    if (this.pausedChatLearning.has(brainId) || this.backgroundLearningSuspendedForLaunch) {
+    if (!this.ownsCompletedActionLearning(brainId)) return; // dormant library enumeration is not neural ownership
+    if (this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId) || this.backgroundLearningSuspendedForLaunch) {
       this.updateChatParameterLearningRuntime(brainId, { state: "paused" });
       return;
     }
@@ -5267,7 +6390,7 @@ export class BrainService {
       let retryDelayMs: number | undefined;
       try {
         const brain = await this.repository.get(brainId);
-        if (!brain.config.onlineLearning || this.pausedChatLearning.has(brainId)) {
+        if (!brain.config.onlineLearning || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) {
           this.updateChatParameterLearningRuntime(brainId, { state: "paused" });
           return;
         }
@@ -5294,7 +6417,7 @@ export class BrainService {
         // replay. Failed preflight keeps the durable job pending and reports
         // its reason; the bounded retry resumes when resources recover.
         await this.preflightStart(brainId, { selectActiveRuntime: false });
-        if (!this.instanceLifecycle.canRun(brainId) || brainId !== this.completedActionLearningOwner || this.pausedChatLearning.has(brainId)) return;
+        if (!this.instanceLifecycle.canRun(brainId) || !this.ownsCompletedActionLearning(brainId) || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) return;
         this.updateChatParameterLearningRuntime(brainId, {
           state: "running",
           startedAt: new Date().toISOString(),
@@ -5408,7 +6531,7 @@ export class BrainService {
         if (this.chatSlowLearning.get(brainId) === operation) {
           this.chatSlowLearning.delete(brainId);
         }
-        if (this.pausedChatLearning.has(brainId)) {
+        if (this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) {
           this.updateChatParameterLearningRuntime(brainId, { state: "paused" });
         } else if (retryPriority !== undefined) {
           this.schedulePendingChatLearning(
@@ -5449,17 +6572,56 @@ export class BrainService {
     }
     return store;
   }
+  /** Exact existing queue owner for main-only consented source cleanup. */
+  nativeUnlearningEvidenceStore(brainId: string): CompletedActionEvidenceStore { return this.actionEvidenceStore(brainId); }
+  async shouldLearnActionEvidence(brainId: string, event: ActionEvent, chatTurnId?: string): Promise<boolean> {
+    if (event.brainId !== brainId || event.chatTurnId && chatTurnId && event.chatTurnId !== chatTurnId) return false;
+    return this.repository.automaticLearningSourceAllowed(brainId, "host-action", `action:${event.id}`,
+      ConversationLedger.payloadSha256(event), event.chatTurnId ?? chatTurnId);
+  }
 
   async queueCompletedActionEvidence(brainId: string, event: ActionEvent, output: unknown,
     route?: CompletedActionEvidenceJob["route"], chatTurnId?: string): Promise<CompletedActionEvidenceJob> {
-    const job = await this.actionEvidenceStore(brainId).stage(event, output, route, chatTurnId);
+    const job = await this.actionEvidenceStore(brainId).stage(this.exactBestWorkEvidenceEvent(event), output, route, chatTurnId);
+    if (job.nativeImagination?.state === "pending") {
+      this.nativeImaginationPending.add(brainId); this.resumeNativeImaginationPublications(brainId);
+    }
     this.resumeCompletedActionLearning(brainId);
     return job;
   }
 
+  private exactBestWorkEvidenceEvent(event: ActionEvent): ActionEvent {
+    return isBestWorkDeferredAgent(event.action)
+      ? { ...event, action: { ...event.action, arguments: bestWorkDeferredAgentArguments(event.action) } } : event;
+  }
+
+  async retainBestWorkDeferredOutcome(effect: BestWorkDeferredEffect, event: ActionEvent, output: unknown): Promise<void> {
+    requireBestWorkDeferredDispatch(effect);
+    if (!isBestWorkDeferredAgent(event.action) || event.brainId !== effect.brainId || event.chatTurnId !== effect.turnId ||
+        event.neuralActionId !== effect.actionId) throw new Error("Best Work outcome does not own its selected action continuation.");
+    if (!await this.shouldLearnActionEvidence(effect.brainId, event, effect.turnId)) return;
+    requireBestWorkDeferredDispatch(effect);
+    // The immutable effect receipt can survive a Main restart; do not schedule
+    // learning while the pre-result decoder still owns the parent checkpoint.
+    const original = event.execution;
+    const evidence = await this.actionEvidenceStore(effect.brainId).stage(this.exactBestWorkEvidenceEvent(event), output, undefined, effect.turnId);
+    if (event.action.action === "start" && actualTerminalToolOutcome(original) && event.execution === original &&
+        evidence.brainId === effect.brainId && evidence.executionId === original.id &&
+        evidence.provenance.originBrainId === effect.brainId && evidence.provenance.actionEventId === event.id &&
+        evidence.provenance.chatTurnId === effect.turnId && evidence.provenance.neuralActionId === effect.actionId) {
+      requireBestWorkDeferredDispatch(effect);
+      this.sealedBestWorkTerminal.set(effect, Object.freeze({ event, result: original, evidence }));
+    }
+  }
+
   async queueCompletedToolExecution(invocation: import("../shared/types").ToolInvocation,
     execution: import("../shared/types").ToolExecutionResult, chatTurnId?: string, actionEventId?: string): Promise<void> {
-    await this.actionEvidenceStore(invocation.brainId).stageTool(invocation, execution, chatTurnId, actionEventId);
+    if (isNativeUnlearningAction(invocation)) return;
+    if (!await this.repository.automaticLearningTurnAllowed(invocation.brainId, chatTurnId)) return;
+    const job = await this.actionEvidenceStore(invocation.brainId).stageTool(invocation, execution, chatTurnId, actionEventId);
+    if (job.nativeImagination?.state === "pending") {
+      this.nativeImaginationPending.add(invocation.brainId); this.resumeNativeImaginationPublications(invocation.brainId);
+    }
     this.resumeCompletedActionLearning(invocation.brainId);
   }
   recoverCompletedNativeEffect(invocation: import("../shared/types").ToolInvocation,
@@ -5467,9 +6629,70 @@ export class BrainService {
     return this.actionEvidenceStore(invocation.brainId).recoverNativeEffect(invocation, owner);
   }
 
+  /** Durable jobs own these non-learning retirements. The promise is retained
+   * separately and NEVER awaited from a live tool result/active chat callback.
+   * Its Supervisor request waits on the actual same-owner serial boundary. */
+  private resumeNativeImaginationPublications(brainId: string, recover = false): void {
+    if (!recover && !this.nativeImaginationPending.has(brainId)) return;
+    const wake = (this.nativeImaginationAckWakes.get(brainId) ?? 0) + 1;
+    this.nativeImaginationAckWakes.set(brainId, wake);
+    if (this.nativeImaginationAcknowledgements.has(brainId)) return;
+    const pid = this.engine.pidForBrain?.(brainId);
+    if (!Number.isSafeInteger(pid) || Number(pid) < 1) return; // Never create/start/load a worker for an ACK.
+    const oldTimer = this.nativeImaginationAckRetries.get(brainId);
+    if (oldTimer) { clearTimeout(oldTimer); this.nativeImaginationAckRetries.delete(brainId); }
+    const operation = (async () => {
+      let retry = false;
+      const store = this.actionEvidenceStore(brainId);
+      const withRead = <T>(job: CompletedActionEvidenceJob, read: () => Promise<T>): Promise<T> =>
+        this.engine.withInheritedImaginationPublicationRead({ brainId, evidenceId: job.evidenceId,
+          evidenceSha256: job.evidenceSha256, ...(job.nativeImagination ? { delivery: job.nativeImagination.delivery } : {}) }, read);
+      try {
+        await retryNativeImaginationReceiveRetirements();
+        const pending = await store.pendingNativePublications(withRead);
+        if (!pending.length) this.nativeImaginationPending.delete(brainId);
+        else this.nativeImaginationPending.add(brainId);
+        for (const job of pending) {
+          try {
+            // Actual immutable evidence, original authorization/claim and host
+            // artifact/index are checked before issuing this private witness.
+            const publication = await withRead(job, () => NativeImaginationPublication.capture(store, job.evidenceId));
+            await this.engine.acknowledgeInheritedImagination(publication, new AbortController().signal);
+          } catch (error) {
+            retry = true;
+            try {
+              await store.noteNativePublicationAttempt(job.evidenceId, job.nativeImagination!.delivery, false,
+                error instanceof Error ? error.message : String(error));
+            } catch (retention) { console.warn("Native artifact acknowledgement remains durably pending:", retention); }
+          }
+        }
+      } catch (error) {
+        retry = true;
+        console.warn("Native artifact publication acknowledgements remain pending:", error);
+      } finally {
+        this.nativeImaginationAcknowledgements.delete(brainId); // This private map never replaces an in-flight owner.
+        const changed = this.nativeImaginationAckWakes.get(brainId) !== wake;
+        if (!retry && !changed) this.nativeImaginationPending.delete(brainId);
+        if (retry || changed) {
+          const timer = setTimeout(() => {
+            if (this.nativeImaginationAckRetries.get(brainId) !== timer) return;
+            this.nativeImaginationAckRetries.delete(brainId);
+            this.resumeNativeImaginationPublications(brainId);
+          }, changed && !retry ? 0 : 15000);
+          timer.unref?.(); this.nativeImaginationAckRetries.set(brainId, timer);
+        }
+      }
+    })();
+    this.nativeImaginationAcknowledgements.set(brainId, operation);
+  }
+  requestNativeImaginationCopyRetirement(brainId: string): void {
+    this.nativeImaginationPending.add(brainId);
+    this.resumeNativeImaginationPublications(brainId);
+  }
+
   resumeCompletedActionLearning(brainId: string): void {
     if (!this.instanceLifecycle.canRun(brainId)) return;
-    if (brainId !== this.completedActionLearningOwner || this.backgroundLearningSuspendedForLaunch || this.pausedChatLearning.has(brainId)) return;
+    if (!this.ownsCompletedActionLearning(brainId) || this.backgroundLearningSuspendedForLaunch || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) return;
     if (this.actionEvidenceDrains.has(brainId)) return;
     const timer = this.actionEvidenceRetries.get(brainId);
     if (timer) { clearTimeout(timer); this.actionEvidenceRetries.delete(brainId); }
@@ -5479,14 +6702,19 @@ export class BrainService {
         const owner = await this.repository.get(brainId); // never resurrect a removed owner through a retry timer
         if (!owner.config.onlineLearning) return;
         for (const job of await store.pending()) {
-          if (!this.instanceLifecycle.canRun(brainId) || brainId !== this.completedActionLearningOwner || this.pausedChatLearning.has(brainId)) break;
+          if (!this.instanceLifecycle.canRun(brainId) || !this.ownsCompletedActionLearning(brainId) || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) break;
+          const turnId = typeof job.provenance.chatTurnId === "string" ? job.provenance.chatTurnId : undefined;
+          if (!await this.repository.automaticLearningSourceAllowed(brainId, "host-evidence", job.evidenceId, job.evidenceSha256, turnId)) continue;
           job.attempts += 1; job.updatedAt = new Date().toISOString();
           await store.save(job);
           try {
             if (!job.receipt) {
               if (await actionEvidenceFileHash(store.evidencePath(job.evidenceId)) !== job.evidenceSha256) throw new Error("Completed evidence file changed before neural learning.");
               const receipt = await withBrainWrite(this.repository, brainId, async () => {
-                if (brainId !== this.completedActionLearningOwner || this.pausedChatLearning.has(brainId)) throw new Error("Evidence owner yielded to another selected identity.");
+                if (!this.instanceLifecycle.canRun(brainId) || !this.ownsCompletedActionLearning(brainId) || this.pausedChatLearning.has(brainId) ||
+                    this.nativeUnlearningSourcePauses.has(brainId)) throw new Error("This evidence owner's background learning is paused.");
+                if (!await this.repository.automaticLearningSourceAllowed(brainId, "host-evidence", job.evidenceId, job.evidenceSha256, turnId))
+                  throw new Error("This exact completed source is excluded from automatic learning.");
                 await this.preflightStart(brainId, { selectActiveRuntime: false });
                 let selectedImage: WebImageSelection | undefined;
                 if (job.provenance.toolId === "web.fetch" && job.provenance.action === "inspect-image" && job.provenance.executionState === "complete") {
@@ -5511,8 +6739,9 @@ export class BrainService {
               await store.save(job); // native committed receipt survives route retry/lost host ACK
             }
             if (job.route && !job.routeComplete) {
-              if (brainId !== this.completedActionLearningOwner || this.pausedChatLearning.has(brainId)) throw new Error("Tool-route evidence remains pending for its selected identity.");
-              await this.learnToolRouteOutcome(brainId, job.route, undefined, "background"); // actual event ID is native-idempotent
+              if (!this.ownsCompletedActionLearning(brainId) || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) throw new Error("Tool-route evidence remains pending for its exact identity.");
+              const chatTurnId = job.route.chatTurnId ?? (typeof job.provenance.chatTurnId === "string" ? job.provenance.chatTurnId : undefined);
+              await this.learnToolRouteOutcome(brainId, { ...job.route, ...(chatTurnId ? { chatTurnId } : {}) }, undefined, "background"); // actual event ID is native-idempotent
               job.routeComplete = true;
             }
             job.state = "complete"; job.error = undefined; job.updatedAt = new Date().toISOString();
@@ -5525,7 +6754,7 @@ export class BrainService {
       } catch {
         // Retry learning, never the external effect, with its original immutable
         // evidence/transaction identity. No interrupted turn AbortSignal escapes.
-        if (brainId !== this.completedActionLearningOwner || !await lstat(join(this.repository.brainDirectory(brainId), "engine")).catch(() => undefined)) return;
+        if (!this.ownsCompletedActionLearning(brainId) || this.nativeUnlearningSourcePauses.has(brainId) || !await lstat(join(this.repository.brainDirectory(brainId), "engine")).catch(() => undefined)) return;
         const retry = setTimeout(() => { this.actionEvidenceRetries.delete(brainId); this.resumeCompletedActionLearning(brainId); }, 15_000);
         retry.unref?.(); this.actionEvidenceRetries.set(brainId, retry);
       }
@@ -5534,6 +6763,13 @@ export class BrainService {
   }
 
   selectCompletedActionLearningOwner(brainId: string): void {
+    this.resumeNativeImaginationPublications(brainId);
+    if (this.engine.independentBrainWorkers) {
+      this.completedActionLearningOwners.add(brainId);
+      this.resumeCompletedActionLearning(brainId);
+      this.resumePendingChatLearning(brainId);
+      return;
+    }
     const previous = this.completedActionLearningOwner;
     if (previous && previous !== brainId) {
       const timer = this.actionEvidenceRetries.get(previous);
@@ -5549,19 +6785,20 @@ export class BrainService {
     this.resumePendingChatLearning(brainId);
   }
 
-  neuralToolSchemas(brain: BrainDocument): Array<{
+  neuralToolSchemas(brain: BrainDocument, nativeVoiceTurn = false): Array<{
     id: string;
     actions: readonly string[];
     grant: ToolPermissionLevel;
     inputSchema?: Record<string, unknown>;
     actionInputSchemas?: Record<string, Record<string, unknown>>;
   }> {
-    return enabledToolSchemas(brain, this.externalToolSchemas);
+    return enabledToolSchemas(brain, this.externalToolSchemas)
+      .filter(schema => nativeVoiceTurn || schema.id !== VOICE_TRANSCRIPT_TOOL);
   }
 
   async planWorkingMemory(
     request: WorkingMemoryPlanRequest,
-    options: { hardwareTier?: HardwareTier; brainId?: string } = {}
+    options: { hardwareTier?: HardwareTier; brainId?: string; architectureChoice?: ArchitectureChoice } = {}
   ): Promise<WorkingMemoryResourcePlan> {
     if (!this.resourcePlanner) {
       throw new Error("The live device resource planner is unavailable.");
@@ -5570,8 +6807,16 @@ export class BrainService {
     const brain = scopedBrainId
       ? await this.repository.get(scopedBrainId)
       : undefined;
-    const saved = brain ? await savedRuntimeShape(this.repository.brainDirectory(brain.id), brain.id, brain.config) : undefined;
-    return this.resourcePlanner.plan({ ...request, ...(scopedBrainId ? { brainId: scopedBrainId } : {}) }, {
+    const saved = brain ? await savedRuntimeShape(this.repository.brainDirectory(brain.id), brain.id, brain.config,
+      { admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) }) : undefined;
+    if (request.personalized !== undefined && typeof request.personalized !== "boolean") throw new Error("Invalid personalized Build choice.");
+    if (!brain && request.personalized === true && !this.personalizedBuildMaterials)
+      throw new Error("Personalized initial learning is unavailable in this runtime.");
+    const facts = !brain && request.personalized === true ? await this.personalizedBuildMaterials!.estimate(true) : undefined;
+    const plan = await this.resourcePlanner.plan({ ...request, ...(facts ? {
+      trainingSourceBytes: exactInitialLearningBytes(request.trainingSourceBytes ?? 0, facts.bytes)
+    } : {}), ...(scopedBrainId ? { brainId: scopedBrainId } : {}) }, {
+      architectureChoice: options.architectureChoice,
       hardwareTier: brain ? undefined : options.hardwareTier,
       config: brain ? { ...brain.config, ...saved } : undefined,
       brainDirectory: brain
@@ -5579,6 +6824,10 @@ export class BrainService {
         : undefined,
       ...(brain ? { admissionScope: "existing-runtime", enforceContextFloor: false } : {})
     });
+    if (!brain && request.personalized !== undefined) plan.personalization = {
+      enabled: request.personalized, sourceBytes: facts?.bytes ?? 0, ...(facts ? { profileRevision: facts.revision } : {})
+    };
+    return plan;
   }
 
   async preflightStart(
@@ -5586,6 +6835,9 @@ export class BrainService {
     options: { selectActiveRuntime?: boolean } = {}
   ): Promise<WorkingMemoryResourcePlan | undefined> {
     this.requireRuntimeAdmissionOpen();
+    this.instanceExecutionGuard?.(brainId);
+    await this.retryStoppedAgentCheckpointOutputs(brainId);
+    await this.sharedResources?.refreshPendingRuntimeSelections();
     this.sharedResources?.requireSynchronized();
     if (!this.resourcePlanner) return undefined;
     const brain = await this.repository.get(brainId);
@@ -5615,12 +6867,227 @@ export class BrainService {
       throw new Error(`This mind cannot start safely: ${plan.blockers.join(" ")}`);
     }
     if (options.selectActiveRuntime !== false) {
-      this.sharedResources?.selectActiveRuntime(
-        brain.id, brain.config.storagePoolBytes, plan.resources.systemRamBudgetBytes
-      );
+      // Output custody pins the originally issued RAM epoch. Inspection or a
+      // background preflight cannot replace it outside explicit RAM review.
+      const requireCurrent = (): void => {
+        if (this.pendingChatOutputExpectations.has(brainId))
+          throw new Error("The pending reply retains its runtime selection; receive it or explicitly review more RAM before starting other work.");
+        if ([...this.liveChatTurns.values()].some(turn => turn.brainId === brainId && turn.checkpointAgentOutputs?.size))
+          throw new Error("The held Best Work batch retains its runtime selection. Finish or review that exact turn first.");
+      };
+      requireCurrent();
+      await this.admitRuntimePlan(brain.id, brain.config, plan, false, undefined, requireCurrent);
       this.selectCompletedActionLearningOwner(brain.id);
     }
     return plan;
+  }
+
+  private async admitRuntimePlan(brainId: string, config: BrainConfig, plan: WorkingMemoryResourcePlan,
+    preserveExistingDevices = false, selected?: (selection: SharedRamSelection) => void,
+    requireCurrent?: () => void, checkpointCarry?: CheckpointAgentRamCarry): Promise<SharedRamSelection | undefined> {
+    if (!this.sharedResources) return undefined;
+    let selection: SharedRamSelection;
+    const admission = runtimeRamAdmission(plan);
+    if (!this.engine.independentBrainWorkers) {
+      selection = this.sharedResources.selectActiveRuntime(brainId, config.storagePoolBytes, admission.maximumBytes, requireCurrent, checkpointCarry);
+    } else {
+      this.engine.prepareBrainOwner(brainId); // Identity only; no worker/RPC/model load.
+      selection = await this.sharedResources.admitRuntime(brainId, config.storagePoolBytes, admission.maximumBytes, {
+        mode: admission.mode, physicalCeilingBytes: plan.resources.safeRamPoolBytes,
+        availableRamBytes: plan.resources.availableSafeRamBytes, minimumAdditionalBytes: admission.minimumBytes,
+        minimumBudgetBytes: admission.minimumBytes, demandBytes: admission.demandBytes
+      }, requireCurrent, checkpointCarry);
+    }
+    selected?.(selection);
+    const ultra = String(config.nativeArchitecture?.hardwareTier ?? plan.nativeArchitecture?.hardwareTier ?? plan.architecture?.hardwareTier ?? "") === "ultra-workstation";
+    if (preserveExistingDevices || ultra || plan.deviceResources !== undefined) {
+      try {
+        if (preserveExistingDevices) {
+          if (ultra && !selection.previousDevices?.length) throw new Error("Reply RAM recovery requires its existing Ultra device declarations.");
+          if (selection.previousDevices?.length) this.sharedResources.declareActiveRuntimeDevices(selection, selection.previousDevices.map(row => ({
+            deviceId: row.device_id, executionDevice: row.execution_device, memoryGroupId: row.memory_group_id,
+            ceilingBytes: row.ceiling, sharedWithRam: row.shared_with_ram === 1
+          })));
+        } else {
+          if (!this.resourcePlanner) throw new Error("Device admission requires its main-owned resource planner.");
+          this.sharedResources.declareActiveRuntimeDevices(selection, this.resourcePlanner.runtimeDeviceDeclarations(plan));
+        }
+      } catch (error) {
+        this.sharedResources.rollbackSelection(selection);
+        throw error;
+      }
+    }
+    return selection;
+  }
+
+  private async increasePendingOutputRam(current: BrainDocument, savedConfig: BrainConfig, desiredConfig: BrainConfig,
+    plan: WorkingMemoryResourcePlan, expectation: ChatOutputReceiveExpectation, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
+    const registry = this.sharedResources;
+    if (!registry) throw new Error("Reply RAM recovery awaits its actual shared resource registry.");
+    if (resourceConfigurationHash(savedConfig) === resourceConfigurationHash(current.config))
+      throw new Error("Choose a larger RAM allocation explicitly; the pending reply does not automatically raise its ceiling.");
+    const oldBudget = registry.status().activeRuntimeBudgets.find(row => row.brainId === current.id)?.budgetBytes;
+    if (oldBudget === undefined || plan.resources.systemRamBudgetBytes <= oldBudget)
+      throw new Error("The pending reply requires an explicitly larger RAM ceiling; its original state has been retained.");
+    const actualCore = this.actualCoreForOutputBudget(expectation);
+    const mainOnlyRam = actualCore ? !actualCore.outputBudgetNeedsWorker(expectation) : false;
+    if (mainOnlyRam) actualCore!.requireMainOnlyBudgetRecovery(expectation);
+    const agentReview = this.beginAgentParentOutputReview(expectation);
+    let ramAuthority: ChatOutputRamAuthority | undefined;
+    let previousEpoch: number;
+    try {
+      ramAuthority = mainOnlyRam ? undefined : await this.engine.queryChatOutputRamSource(expectation, new AbortController().signal);
+      previousEpoch = await expectation.prepareReviewedBudgetIncrease();
+      if (previousEpoch !== agentReview.previousEpoch) throw new Error("Parent RAM review changed its original selected epoch.");
+      this.prepareAgentParentOutputReview(agentReview);
+    } catch (error) {
+      try { await this.cancelAgentParentOutputReview(agentReview); }
+      catch (cleanupError) {
+        if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true,
+          retirementOwner: agentReview, cleanupError });
+      }
+      throw error;
+    }
+    let selection: SharedRamSelection | undefined;
+    const previous = this.reviewedOutputConfigurations.get(current.id);
+    const pending: ReviewedOutputConfiguration = { expectation, workerConfig: previous?.workerConfig ?? current.config,
+      desiredConfig, savedConfig, mainOnlyRam, ramAuthority, agentReview };
+    try {
+      await assertResourceConfiguration(current.config, guard); await guard?.applying?.();
+      await assertResourceConfiguration(current.config, guard);
+      selection = await this.admitRuntimePlan(current.id, { ...savedConfig, storagePoolBytes: current.config.storagePoolBytes }, plan, true,
+        value => {
+          selection = value;
+          pending.handoff = { previousEpoch, selection: value, previousConfig: current.config, previous, mainAccepted: false, kind: undefined };
+          // Own the issued epoch BEFORE any fallible device publication or
+          // rollback. An uncertain restore must remain retryable, not local.
+          this.reviewedOutputConfigurations.set(current.id, pending);
+        });
+      await assertResourceConfiguration(current.config, guard);
+      if (!selection || selection.previousOwner?.epoch !== previousEpoch || selection.selectedBytes <= oldBudget)
+        throw new Error("Reviewed reply RAM increase did not preserve its actual previous owner/grant.");
+      const saved = await this.repository.save({ ...current, config: savedConfig });
+      await this.settleReviewedOutputConfigurationHandoff(current.id);
+      // Closing the final real review can synchronously finish the Core and
+      // apply its retained full settings. Do not return the earlier RAM-only
+      // document over that newer actual commit.
+      return this.pendingChatOutputs.has(current.id) ? saved : this.repository.get(current.id);
+    } catch (error) {
+      if (this.reviewedOutputConfigurations.get(current.id)?.handoff) {
+        // Includes a lost atomic-save acknowledgement: read the actual saved
+        // hash and either accept that exact grant or restore the prior epoch.
+        try { await this.settleReviewedOutputConfigurationHandoff(current.id); }
+        catch (recoveryError) {
+          if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true, recoveryError });
+        }
+      } else if (pending.acceptedRamEpoch !== undefined) {
+        // A later notification/presentation fault cannot roll an actually
+        // accepted, saved RAM choice back against the same live Worker.
+        if (error instanceof Error) Object.assign(error, { recoverable: true, replyConfigurationPending: true });
+      } else if (selection) {
+        registry.rollbackSelection(selection); await registry.refreshPendingRuntimeSelections(); registry.requireSynchronized();
+        const restored = registry.requireRestoredRuntimeSelection(selection);
+        expectation.acceptReviewedBudgetEpoch(previousEpoch, restored);
+        this.acceptAgentParentOutputReview(agentReview);
+        if (previous?.acceptedRamEpoch !== undefined) previous.acceptedRamEpoch = restored;
+        const output = this.pendingChatOutputs.get(current.id);
+        if (!output?.headerRefresh) await this.completeAgentParentOutputReview(expectation);
+        this.notifyChatOutputRecoveryIfHeld(expectation);
+      } else await this.cancelAgentParentOutputReview(agentReview);
+      throw error;
+    }
+  }
+
+  private async settleCheckpointAgentRamHandoff(handoff: CheckpointAgentRamHandoff): Promise<BrainDocument | undefined> {
+    const registry = this.sharedResources, id = handoff.wait.owner.brainId, selection = handoff.selection;
+    handoff.requireOwner();
+    if (!registry || !selection || this.checkpointAgentRamHandoffs.get(id) !== handoff)
+      throw new Error("Best Work RAM handoff lost its exact issued selection.");
+    const actual = await this.repository.get(id), hash = resourceConfigurationHash(actual.config);
+    let kind: "increase" | "restoration", epoch: number, ramPercent: number;
+    if (hash === resourceConfigurationHash(handoff.requestedConfig) && !handoff.rollbackRequested) {
+      kind = "increase"; epoch = selection.epoch; ramPercent = actual.config.systemRamSharePercent;
+    } else if (hash === resourceConfigurationHash(handoff.previousConfig) && !handoff.registryAccepted &&
+      (!handoff.workerReview || handoff.workerReview.body.kind === "restoration")) {
+      kind = "restoration";
+      if (!handoff.rollbackRequested) { handoff.rollbackRequested = true; registry.rollbackSelection(selection); }
+      await registry.refreshPendingRuntimeSelections(); registry.requireSynchronized();
+      epoch = registry.requireRestoredRuntimeSelection(selection);
+      ramPercent = actual.config.systemRamMode === "manual" ? actual.config.systemRamSharePercent : 0;
+    } else throw new Error("Best Work RAM handoff found a different saved resource configuration; the batch remains held.");
+    handoff.requireOwner();
+    if (!handoff.workerApplied) {
+      const review = handoff.workerReview ??= registry.createCheckpointAgentRamWorkerReview(handoff.carry, selection,
+        handoff.query, handoff.authority, kind, ramPercent);
+      if (review.body.newEpoch !== epoch || review.body.kind !== kind) throw new Error("Best Work RAM review cannot change its signed original choice.");
+      registry.publishCheckpointAgentRamWorkerReview(review);
+      await this.engine.applyBestWorkCheckpointRamReview(handoff.query, review.token, review.body, handoff.requireOwner);
+      handoff.workerApplied = true;
+    }
+    if (!handoff.registryAccepted) {
+      registry.acceptCheckpointAgentRamCarry(handoff.carry, selection, epoch);
+      handoff.registryAccepted = true;
+    }
+    if (handoff.workerReview) registry.retireCheckpointAgentRamWorkerReview(handoff.workerReview);
+    this.checkpointAgentRamHandoffs.delete(id);
+    if (kind === "increase") {
+      handoff.wait.resolve();
+      return actual;
+    }
+    // Neither the user nor the Worker accepted a larger ceiling. Restore the
+    // exact cohort but keep its action held for another explicit review.
+    return undefined;
+  }
+
+  private async increaseCheckpointAgentRam(current: BrainDocument, requested: BrainConfig, plan: WorkingMemoryResourcePlan,
+    wait: CheckpointAgentRamWait, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
+    this.requireCheckpointAgentRamWait(wait);
+    const registry = this.sharedResources, id = current.id;
+    const oldBudget = registry?.status().activeRuntimeBudgets.find(row => row.brainId === id)?.budgetBytes;
+    if (!registry || oldBudget === undefined || requested.systemRamMode !== "manual" ||
+        plan.resources.systemRamBudgetBytes <= oldBudget || resourceConfigurationHash(requested) === resourceConfigurationHash(current.config))
+      throw new Error("Choose an explicitly larger RAM allocation for this exact held Best Work turn.");
+    const scopes = Object.freeze([...(wait.owner.checkpointAgentOutputs ?? [])]);
+    const requireReview: CheckpointAgentRamGuard = cohort => this.requireCheckpointAgentRamReviewGuard(requireReview, cohort);
+    this.checkpointAgentRamGuards.set(requireReview, { wait, scopes });
+    const requireOwner = () => this.requireCheckpointAgentRamReviewGuard(requireReview, scopes);
+    const query = this.checkpointAgentRamQuery(wait.effect);
+    const authority = await this.engine.queryBestWorkCheckpointRamSource(query, wait.scope.environment.workerPid, requireOwner);
+    if (authority.epoch !== wait.scope.environment.runtimeEpoch || authority.budget !== oldBudget ||
+        authority.mainPid !== process.pid || authority.mainSession !== registry.inventorySession)
+      throw new Error("Best Work RAM source changed its original Worker, budget or allocation epoch.");
+    requireOwner();
+    const carry = registry.prepareCheckpointAgentRamCarry(scopes, requireReview);
+    const handoff: CheckpointAgentRamHandoff = { wait, scopes, carry, query, authority,
+      previousConfig: current.config, requestedConfig: requested, requireOwner };
+    this.checkpointAgentRamHandoffs.set(id, handoff);
+    try {
+      await assertResourceConfiguration(current.config, guard); await guard?.applying?.();
+      await assertResourceConfiguration(current.config, guard);
+      const selected = await this.admitRuntimePlan(id, requested, plan, true, value => { handoff.selection = value; }, requireOwner, carry);
+      if (!selected || selected !== handoff.selection || selected.previousOwner?.epoch !== authority.epoch || selected.selectedBytes <= oldBudget)
+        throw new Error("The reviewed Best Work allocation did not actually increase its original budget.");
+      requireOwner();
+      await this.repository.save({ ...current, config: requested });
+    } catch (error) {
+      if (!handoff.selection) {
+        registry.cancelCheckpointAgentRamCarry(carry);
+        this.checkpointAgentRamHandoffs.delete(id);
+      } else {
+        // A lost save ACK must be reconciled against the actual document, not
+        // guessed from an exception or replaced by another RAM selection.
+        try {
+          const completed = await this.settleCheckpointAgentRamHandoff(handoff);
+          if (completed) return completed;
+        } catch (settlementError) {
+          if (error instanceof Error) Object.assign(error, { recoverable: true, settlementError });
+        }
+      }
+      throw error;
+    }
+    const completed = await this.settleCheckpointAgentRamHandoff(handoff);
+    if (!completed) throw new Error("The original RAM ceiling was restored; the selected agent batch remains held.");
+    return completed;
   }
 
   /**
@@ -5628,9 +7095,28 @@ export class BrainService {
    * The worker is updated before the desktop commit so a rejected policy can
    * never become the configuration restored on the next app launch.
    */
-  async updateConfig(brainId: string, config: BrainConfig): Promise<BrainDocument> {
+  async updateConfig(brainId: string, config: BrainConfig, guard?: ResourceConfigurationGuard,
+    scope?: BrainResourceUpdateScope): Promise<BrainDocument> {
+    await this.sharedResources?.refreshPendingRuntimeSelections();
     return withBrainWrite(this.repository, brainId, async () => {
+      await this.settleReviewedOutputConfigurationHandoff(brainId);
+      await this.settleAgentParentOutputReviewPreparation(brainId);
       const current = await this.repository.get(brainId);
+      await assertResourceConfiguration(current.config, guard);
+      const pendingOutput = this.chatOutputBudgetRecovery(brainId);
+      const checkpointWait = this.checkpointAgentRamWaits.get(brainId);
+      if (scope && (!checkpointWait || checkpointWait.owner.turnId !== scope.bestWorkRamTurnId || pendingOutput))
+        throw new Error("This Best Work RAM request does not match the currently held turn.");
+      if (!scope && !pendingOutput && [...this.liveChatTurns.values()].some(turn => turn.brainId === brainId && turn.checkpointAgentOutputs?.size))
+        throw new Error("Only a scoped RAM increase for the held Best Work turn can change its runtime selection.");
+      if (scope && this.checkpointAgentRamHandoffs.has(brainId)) {
+        const pending = this.checkpointAgentRamHandoffs.get(brainId)!;
+        if (resourceConfigurationHash(config) !== resourceConfigurationHash(pending.requestedConfig))
+          throw new Error("Finish the previously reviewed Best Work RAM choice before changing it again.");
+        const completed = await this.settleCheckpointAgentRamHandoff(pending);
+        if (completed) return completed;
+        throw new Error("The original RAM ceiling was restored; review the held turn again.");
+      }
       const native = await this.inspectNativeInstance(brainId);
       const runtimeLoaded = this.instanceLifecycle.isLoaded(brainId);
       if (typeof config !== "object" || config === null || Array.isArray(config)) {
@@ -5671,14 +7157,18 @@ export class BrainService {
 
       let resolvedConfig = this.repository.prepareConfig({
         ...config,
-        ...await savedRuntimeShape(this.repository.brainDirectory(brainId), brainId, current.config),
-        // Active Mode has its own single-owner transaction. A broad device
-        // settings save must never acquire or release that process lease.
+        ...await savedRuntimeShape(this.repository.brainDirectory(brainId), brainId, current.config,
+          { admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) }),
+        // Active Mode has its own owner-scoped action. A broad device settings
+        // save must never change its eligibility.
         idleCognition: current.config.idleCognition,
         systemRamSharePercent:
           config.systemRamMode === "manual" ? config.systemRamSharePercent : 0
       });
+      const reviewedRamConfig = resolvedConfig;
+      if (pendingOutput || checkpointWait) requireOutputRamOnlyConfiguration(current.config, reviewedRamConfig);
       let selectedRamBudget: number | undefined;
+      let selectedRuntimePlan: WorkingMemoryResourcePlan | undefined;
       if (this.resourcePlanner) {
         const plan = await this.resourcePlanner.plan(
           {
@@ -5708,6 +7198,7 @@ export class BrainService {
           throw new Error(`These device settings are not safe: ${plan.blockers.join(" ")}`);
         }
         selectedRamBudget = plan.resources.systemRamBudgetBytes;
+        selectedRuntimePlan = plan;
         resolvedConfig = this.repository.prepareConfig({
           ...resolvedConfig,
           contextWindowTokens: plan.context.selectedTokens,
@@ -5726,16 +7217,30 @@ export class BrainService {
         });
       }
 
+      if (scope && checkpointWait) {
+        if (!runtimeLoaded || !selectedRuntimePlan) throw new Error("Best Work RAM recovery needs its existing loaded runtime and verified resource plan.");
+        return this.increaseCheckpointAgentRam(current, reviewedRamConfig, selectedRuntimePlan, checkpointWait, guard);
+      }
+      if (pendingOutput) {
+        if (!runtimeLoaded || !selectedRuntimePlan) throw new Error("Reply RAM recovery requires its existing loaded runtime and verified resource plan.");
+        return this.increasePendingOutputRam(current, reviewedRamConfig, resolvedConfig, selectedRuntimePlan, pendingOutput, guard);
+      }
+
       const storagePath = this.repository.brainDirectory(brainId);
       this.sharedResources?.observeSaved(current.id, current.config.storagePoolBytes);
       this.sharedResources?.requireSynchronized();
       let resourceSelection: SharedRamSelection | undefined;
-      if (runtimeLoaded && selectedRamBudget !== undefined) {
-        resourceSelection = this.sharedResources?.selectActiveRuntime(
-          brainId, current.config.storagePoolBytes, selectedRamBudget
-        );
+      await assertResourceConfiguration(current.config, guard);
+      if (runtimeLoaded && selectedRamBudget !== undefined && selectedRuntimePlan) {
+        // RAM review must not publish an uncommitted larger disk-pool grant.
+        // The existing durable repository observer owns that separate change.
+        resourceSelection = await this.admitRuntimePlan(brainId,
+          { ...resolvedConfig, storagePoolBytes: current.config.storagePoolBytes }, selectedRuntimePlan);
       }
       try {
+        await assertResourceConfiguration(current.config, guard);
+        await guard?.applying?.();
+        await assertResourceConfiguration(current.config, guard);
         if (runtimeLoaded) await this.engine.request(
           "update_config",
           { brainId, config: resolvedConfig, storagePath },
@@ -5767,7 +7272,7 @@ export class BrainService {
         }
         throw error;
       }
-    });
+    }, guard?.signal);
   }
 
   /**
@@ -5775,7 +7280,7 @@ export class BrainService {
    * waiting for a serial worker update. Fast per-turn synaptic learning is a
    * separate mechanism and remains active. Pending slow jobs are never removed.
    */
-  async setOnlineLearning(brainId: string, enabled: boolean): Promise<BrainDocument> {
+  async setOnlineLearning(brainId: string, enabled: boolean, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
     if (typeof enabled !== "boolean") {
       throw new Error("Background training must be enabled or disabled.");
     }
@@ -5784,7 +7289,9 @@ export class BrainService {
     }
     return withBrainWrite(this.repository, brainId, async () => {
       const brain = await this.repository.get(brainId);
+      await assertResourceConfiguration(brain.config, guard);
       if (brain.config.onlineLearning === enabled) return brain;
+      await guard?.applying?.(); await assertResourceConfiguration(brain.config, guard);
       const updated = await this.repository.save({
         ...brain,
         config: { ...brain.config, onlineLearning: enabled }
@@ -5815,7 +7322,7 @@ export class BrainService {
         queueMicrotask(() => this.selectCompletedActionLearningOwner(brainId));
       }
       return updated;
-    });
+    }, guard?.signal);
   }
 
   async create(
@@ -5827,6 +7334,13 @@ export class BrainService {
     ) => Promise<void>
   ): Promise<BrainDocument> {
     this.requireRuntimeAdmissionOpen();
+    const personalized = personalizedBuildChoice(request);
+    if (personalized && !this.personalizedBuildMaterials) throw new Error("Personalized initial learning requires the current desktop runtime.");
+    const personalMaterial = await this.personalizedBuildMaterials?.validatePrepared({ personalized, initialResources: request.initialResources });
+    const initialSourceBytes = this.personalizedBuildMaterials
+      ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(request.initialResources),
+        (request.initialResources ?? []).filter(source => source.kind === "web").length * INITIAL_WEB_CRAWL_RESERVE_BYTES)
+      : request.workingMemory?.trainingSourceBytes;
     const supplied = request as unknown as Record<string, unknown>;
     if (["origin", "starterUrl", "foundationModelId", "foundationRiskAcknowledged"]
       .some((field) => Object.hasOwn(supplied, field))) {
@@ -5834,10 +7348,11 @@ export class BrainService {
     }
     if (
       request.hardwareTier &&
-      !["micro", "personal", "gpu", "workstation"].includes(request.hardwareTier)
+      !["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(request.hardwareTier)
     ) {
       throw new Error("Invalid hardware tier.");
     }
+    if (request.hardwareTier === "ultra-workstation") requireUltraWorkstationReady();
     const modalities = [...new Set(request.modalities ?? [])];
     if (modalities.some((value) => !["vision", "image", "audio", "video"].includes(value))) {
       throw new Error("Invalid modality selection.");
@@ -5885,6 +7400,7 @@ export class BrainService {
     const memoryPlan = await this.resourcePlanner.plan(
       {
         mode: memoryMode,
+        architectureChoice: request.workingMemory?.architectureChoice,
         deviceResources: request.config.deviceResources,
         spillPoolSelectionId: request.spillPoolSelectionId,
         requestedItems: request.workingMemory?.requestedItems,
@@ -5906,16 +7422,23 @@ export class BrainService {
           (request.config.storagePoolMode === "manual"
             ? String(request.config.storagePoolBytes)
             : undefined),
-        trainingSourceBytes: request.workingMemory?.trainingSourceBytes
+        trainingSourceBytes: initialSourceBytes
       },
-      { hardwareTier: resolvedTier, enforceContextFloor: true }
+      { hardwareTier: resolvedTier, architectureChoice: request.config.architectureChoice, enforceContextFloor: true }
     );
     if (!memoryPlan.allowed) {
       throw new Error(`This mind cannot be built safely: ${memoryPlan.blockers.join(" ")}`);
     }
+    requireNewBrainBuildHeadroom(memoryPlan);
     const resolvedConfig: BrainConfig = {
       ...request.config,
+      personalized,
+      ...(resolvedTier === "ultra-workstation" && request.config.bestWorkEnabled === undefined ? { bestWorkEnabled: true } : {}),
       nativeArchitecture: memoryPlan.nativeArchitecture,
+      ...(memoryPlan.nativeArchitecture?.formatVersion === 6 || memoryPlan.nativeArchitecture?.formatVersion === 7 ? { architectureChoice: "basic" as const }
+        : memoryPlan.nativeArchitecture?.formatVersion === 5 ? { architectureChoice: "standard" as const }
+          : memoryPlan.nativeArchitecture?.formatVersion === 3 || memoryPlan.nativeArchitecture?.formatVersion === 4
+            ? { architectureChoice: "ultra" as const } : {}),
       // New stable instances have one non-configurable adaptive-retention
       // lifecycle: temporary working activity, durable neural learning, and
       // provenance without a routine verbatim source archive.
@@ -5958,20 +7481,25 @@ export class BrainService {
     // Persist the gate before the directory becomes visible. The engine may
     // spend minutes materializing the new neural state, during which the idle
     // scheduler must never mistake this partial mind for ready.
+    this.buildPersistenceAttempts.add(request);
     let brain = await this.repository.create(resolvedConfig, {
       initializing: true,
       recovery
     });
+    // Bind source custody immediately after persistence, before any later
+    // permission/worker step can fail. Recovery retains this exact snapshot.
+    if (personalMaterial) await this.personalizedBuildMaterials!.claim(personalMaterial.selectionId, brain.id);
     if (request.spillPoolSelectionId !== undefined) {
       this.claimSpillPoolSelection(request.spillPoolSelectionId, brain.id, brain.config.deviceResources?.storageDirectories ?? []);
     }
-    if (request.initialToolPermissions) {
+    if (request.initialToolPermissions || !personalized) {
       const selected = new Map(
-        request.initialToolPermissions.map((permission) => [
+        (request.initialToolPermissions ?? []).map((permission) => [
           canonicalToolPermissionId(normalizeToolId(permission.toolId)),
           permission.level
         ])
       );
+      if (!personalized) selected.set("user.info", "off");
       for (const [toolId, level] of selected) {
         await this.setToolPermission(
           brain.id,
@@ -6023,11 +7551,7 @@ export class BrainService {
     // Initial materialization is a worker admission too. Select the approved
     // ceiling before its first RPC, rather than waiting for the next chat or
     // resume preflight to establish the shared policy.
-    const resourceSelection = this.sharedResources?.selectActiveRuntime(
-      brain.id,
-      brain.config.storagePoolBytes,
-      memoryPlan.resources.systemRamBudgetBytes
-    );
+    const resourceSelection = await this.admitRuntimePlan(brain.id, brain.config, memoryPlan);
     try {
       const workerSummary = onBuildEvent
         ? await this.engine.requestStream("create", createParams, onBuildEvent, 300_000)
@@ -6040,7 +7564,12 @@ export class BrainService {
       await this.repository.deduplicateImmutableOrigin(brain.id);
       return brain;
     } catch (error) {
-      if (resourceSelection) this.sharedResources?.rollbackSelection(resourceSelection);
+      if (resourceSelection) {
+        // Failed construction can still have a live process. Never withdraw
+        // its cap until that exact owner has actually stopped.
+        if (this.engine.independentBrainWorkers) await this.engine.stopBrain(brain.id);
+        this.sharedResources?.rollbackSelection(resourceSelection);
+      }
       throw error;
     }
   }
@@ -6102,7 +7631,7 @@ export class BrainService {
   }
 
   async queryCortex(brainId: string, query: CortexQuery = {}, signal?: AbortSignal): Promise<CortexPage> {
-    await this.preflightStart(brainId);
+    await this.preflightStart(brainId, { selectActiveRuntime: false });
     await this.repository.get(brainId);
     if (query.entity !== undefined && !["modules", "rows", "elements", "links", "boundaries"].includes(query.entity)) {
       throw new Error("Invalid cortical inspection entity.");
@@ -6151,8 +7680,8 @@ export class BrainService {
     query: SubstrateQuery = {},
     signal?: AbortSignal
   ): Promise<SubstratePage> {
-    await this.engine.claimForeground?.();
-    await this.preflightStart(brainId);
+    await this.engine.claimForeground?.(brainId);
+    await this.preflightStart(brainId, { selectActiveRuntime: false });
     const brain = await this.repository.get(brainId);
     const brainDirectory = this.repository.brainDirectory(brainId);
     const entity = query.entity ?? "overview";
@@ -6269,10 +7798,43 @@ export class BrainService {
     operation?: BrainStorageOperationHooks
   ): Promise<NeuralCheckpointReceipt> {
     const brain = await this.repository.get(brainId);
+    const native = brain.config.nativeArchitecture?.formatVersion === 3 || brain.config.nativeArchitecture?.formatVersion === 4;
+    const basic = brain.config.nativeArchitecture?.formatVersion === 6 || brain.config.nativeArchitecture?.formatVersion === 7;
+    const engineDirectory = join(this.repository.brainDirectory(brainId), "engine");
+    const options: WholeBrainCatalogReadOptions = { signal: operation?.signal,
+      admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) };
     await operation?.checkpoint({
       phase: "checkpointing",
-      label: "Committing current neural state and packed inference manifest"
+      label: native || basic ? "Preserving the complete native brain checkpoint" : "Committing current neural state and packed inference manifest"
     });
+    if (native || basic) {
+      if (typeof this.engine.instanceStatus !== "function") throw new Error("Native checkpoint residency is unavailable; no brain was loaded or saved.");
+      operation?.signal?.throwIfAborted();
+      const status = await this.engine.instanceStatus(brainId, this.repository.brainDirectory(brainId));
+      if (status.brainId !== brainId || typeof status.learnedRuntimeResident !== "boolean") throw new Error("Native checkpoint residency belongs to another brain.");
+      if (!status.learnedRuntimeResident) {
+        if (basic) {
+          const proof = await basicCheckpointSource(engineDirectory, brainId, options);
+          const after = await this.engine.instanceStatus(brainId, this.repository.brainDirectory(brainId));
+          if (after.brainId !== brainId || after.learnedRuntimeResident !== false) throw new Error("The Basic parent became resident during its original saved-source selection.");
+          const receipt = requireNeuralCheckpointReceipt({ format: "omni-neural-checkpoint", formatVersion: 3, brainId, operationId,
+            committed: true, createdAt: new Date().toISOString(), ...proof, reusedCommittedParent: true,
+            newGenerationCreated: false, snapshotCreated: false }, brainId, operationId);
+          await operation?.checkpoint({ phase: "checkpointed", label: "Validated saved Basic MSS parent; the brain remains unloaded" });
+          return receipt;
+        }
+        const proof = await nativeCheckpointSource(engineDirectory, brainId, options);
+        const after = await this.engine.instanceStatus(brainId, this.repository.brainDirectory(brainId));
+        if (after.brainId !== brainId || after.learnedRuntimeResident !== false) throw new Error("The native brain became resident while capturing its saved parent; retry without discarding live state.");
+        operation?.signal?.throwIfAborted();
+        const receipt = requireNeuralCheckpointReceipt({ format: "omni-neural-checkpoint", formatVersion: 2, brainId, operationId,
+          committed: true, createdAt: new Date().toISOString(), parameterChecksum: proof.hostBinding.parameterChecksum,
+          metadataSha256: proof.metadataSha256, nativeState: nativeCheckpointBinding(proof), reusedCommittedParent: true,
+          newGenerationCreated: false, snapshotCreated: false }, brainId, operationId);
+        await operation?.checkpoint({ phase: "checkpointed", label: "Validated saved native parent; the brain remains unloaded" });
+        return receipt;
+      }
+    }
     const value = await this.engine.request<unknown>(
       "checkpoint",
       {
@@ -6296,9 +7858,12 @@ export class BrainService {
       brainId,
       operationId
     );
+    if (native && receipt.formatVersion !== 2) throw new Error("The native worker returned a legacy packed checkpoint; no native recovery point was published.");
+    if (basic && receipt.formatVersion !== 3) throw new Error("The Basic worker did not return its actual unified MSS checkpoint.");
     await verifyNeuralCheckpointFiles(
-      join(this.repository.brainDirectory(brainId), "engine"),
-      receipt
+      engineDirectory,
+      receipt,
+      options
     );
     await operation?.checkpoint({
       phase: "checkpointed",
@@ -6316,7 +7881,7 @@ export class BrainService {
     // Preempt optional background work before waiting for the same-brain write
     // lock; the lock then covers checkpoint acknowledgement through the final
     // repository metadata commit so no chat/learning turn can interleave.
-    await this.engine.claimForeground?.();
+    await this.engine.claimForeground?.(brainId);
     return this.repository.snapshot(
       brainId,
       label,
@@ -6331,13 +7896,101 @@ export class BrainService {
     );
   }
 
+  /** Exact native evolution source; UI/worker objects cannot issue this scope. */
+  async installNativeEvolutionSelection(selection: VerifiedNativeEvolutionSelection, operationId: string,
+    context: { signal?: AbortSignal; authority?: HostActionOriginAuthority; assertCurrent(): Promise<void> }): Promise<Record<string, unknown>> {
+    const custody = nativeEvolutionSelectionCustody(selection), brainId = selection.brainId;
+    this.requireRuntimeAdmissionOpen(); this.instanceExecutionGuard?.(brainId);
+    const token = await this.instanceLifecycle.beginRuntimeReplacement(brainId, operationId);
+    const signal = context.signal ?? new AbortController().signal;
+    let installed = false;
+    let authority: NativeEvolutionAuthorityTransfer | undefined;
+    const requireOperation = async (): Promise<void> => {
+      signal.throwIfAborted(); this.requireRuntimeAdmissionOpen(); await context.assertCurrent(); signal.throwIfAborted();
+      await authority?.assertCurrent();
+      this.instanceLifecycle.requireRuntimeReplacement(token);
+      const owner = this.nativeEvolutionReplacements.get(brainId);
+      if (owner && !owner.released && (this.engine.pidForBrain(brainId) !== owner.pid ||
+          this.sharedResources?.activeRuntimeEpoch(brainId) !== owner.epoch)) throw new Error("Native replacement lost its actual supervisor/RCC owner before release.");
+    };
+    try {
+      if (context.authority) authority = await transferNativeEvolutionAuthority(context.authority, this.instanceLifecycle, token);
+      await requireOperation();
+      const before = await this.inspectNativeInstance(brainId);
+      if (before.resume || before.inheritedExecutions?.pending || [...this.liveChatTurns.values()].some(turn => turn.brainId === brainId)) {
+        throw new Error("Finish or explicitly Stop the retained native turn before installing changed learned state; no turn is detached or rebound.");
+      }
+      if (this.instanceLifecycle.runtimeReplacementWasLoaded(token)) {
+        const pid = this.engine.pidForBrain(brainId), epoch = this.sharedResources?.activeRuntimeEpoch(brainId);
+        if (!Number.isSafeInteger(pid) || Number(pid) < 1 || epoch === undefined ||
+            this.runtimeWorkerEpochs.get(`${brainId}:${pid}`) !== epoch || !this.engine.requestLoadedNativeCandidate) {
+          throw new Error("Native replacement needs an actual supported supervisor identity and RCC admission epoch; no local/remote owner is fabricated.");
+        }
+        this.nativeEvolutionReplacements.set(brainId, { token, selection, pid: pid!, epoch, released: false, requireCurrent: requireOperation });
+        const runtime = await this.engine.requestLoadedNativeCandidate<Record<string, unknown>>(
+          selection.operation === "promote" ? "evolution.promote" : "evolution.rollback",
+          { brainId, storagePath: custody.brainDirectory, candidateId: selection.candidateId, prepareNativeInstallation: true, operationId },
+          ENGINE_REQUEST_NO_DEADLINE, signal, { requestId: `${operationId}.prepare`, owner: "evolution", brainId,
+            label: "Prepare exact native replacement", beforeDispatch: requireOperation });
+        validateNativeEvolutionRuntimeSelection(selection, runtime, operationId);
+      } else if (before.learnedRuntimeResident) throw new Error("An unadmitted runtime acquired this unloaded native selection.");
+      await requireOperation();
+      const hooks: BrainStorageOperationHooks = { signal,
+        checkDisk: async (path, bytes) => { await requireOperation(); return requireDiskWrite(path, { operationWriteBytes: bytes }); },
+        checkpoint: async () => { await requireOperation(); } };
+      return await this.repository.withNativeEvolutionInstallation(selection, operationId, async writer => {
+      const owner = this.nativeEvolutionReplacements.get(brainId);
+      if (owner) owner.writer = writer;
+      await requireOperation();
+      const snapshot = await this.repository.snapshotNativeEvolution(selection, hooks, writer);
+      await requireOperation();
+      await this.engine.claimForeground?.(brainId);
+      await this.instanceLifecycle.suspendRuntimeReplacement(token);
+      await requireOperation();
+      if (owner) {
+        if (!owner.released || !owner.boundary) throw new Error("Native replacement did not retain its actual suspend release receipt.");
+        await this.repository.bindNativeEvolutionSuspension(writer, owner.boundary, hooks);
+      }
+      await this.detachInstanceHostContinuations(brainId);
+      for (const boundary of this.instanceRecoveryBoundaries) await boundary(brainId, token);
+      const verifyUnloaded = async (): Promise<void> => {
+        await requireOperation();
+        if ((await this.inspectNativeInstance(brainId)).learnedRuntimeResident) throw new Error("The selected native replacement reacquired a runtime during installation.");
+      };
+      await this.repository.restoreSnapshot(brainId, snapshot.id, hooks, verifyUnloaded, writer);
+      installed = true;
+      // The durable commit is acknowledged before optional reload. Failure or
+      // Stop during reload cannot masquerade as an uncommitted installation.
+      const result = await this.repository.recordNativeEvolutionInstallation(selection, snapshot.id, operationId, undefined, writer);
+      let state: InstanceLifecycleState;
+      try {
+        await requireOperation();
+        state = await this.instanceLifecycle.reloadRuntimeReplacement(token);
+      } catch (error) {
+        state = await this.instanceLifecycle.status(brainId);
+        return { ...result, installed: true, learnedRuntimeResident: state.learnedRuntimeResident,
+          runtimeReloaded: false, lifecycle: state, reloadDeferred: error instanceof Error ? error.message : String(error) };
+      }
+      return { ...result, installed: true, runtimeReloaded: this.instanceLifecycle.runtimeReplacementWasLoaded(token) && state.phase === "loaded",
+        learnedRuntimeResident: state.learnedRuntimeResident, lifecycle: state };
+      }, signal);
+    } catch (error) {
+      if (installed && error && typeof error === "object") Object.assign(error, { nativeInstallationCommitted: true, brainId, operationId });
+      throw error;
+    } finally {
+      authority?.close();
+      this.nativeEvolutionReplacements.delete(brainId);
+      this.instanceLifecycle.endRuntimeReplacement(token);
+    }
+  }
+
   async restoreRecoveryPoint(
     brainId: string,
     snapshotId: string,
     operationId: string,
     operation?: BrainStorageOperationHooks
   ): Promise<BrainDocument> {
-    await this.engine.claimForeground?.();
+    await this.engine.claimForeground?.(brainId);
     const unloaded = await this.unloadInstance(brainId);
     if (unloaded.learnedRuntimeResident || !["unloaded", "suspended"].includes(unloaded.phase)) {
       throw new Error("Recovery waits for an acknowledged native unload; its current turn has not been discarded.");
@@ -6373,11 +8026,14 @@ export class BrainService {
       throw new Error("This mind is still completing its initial learning.");
     }
     const brainDirectory = this.repository.brainDirectory(brainId);
-    const snapshot = await persistedWorkspaceSnapshot(brainDirectory, brainId);
+    const saved = await persistedWorkspaceSnapshot(brainDirectory, brainId);
+    const contextObservation = this.instanceLifecycle.isLoaded(brainId)
+      ? ownedContextObservation(brainId, this.liveChatTurns.values()) : undefined;
+    const snapshot: WorkspaceSnapshot = { ...saved, ...(contextObservation ? { contextObservation } : {}) };
     const pendingCompletedResults = await this.actionEvidenceStore(brainId).pendingCount();
     const completedActionResults = { pending: pendingCompletedResults,
       state: this.actionEvidenceDrains.has(brainId) ? "running" as const : pendingCompletedResults === 0 ? "idle" as const :
-        brainId === this.completedActionLearningOwner && brain.config.onlineLearning && !this.backgroundLearningSuspendedForLaunch
+        this.ownsCompletedActionLearning(brainId) && brain.config.onlineLearning && !this.backgroundLearningSuspendedForLaunch
           ? "pending" as const : "dormant" as const };
     const runtime = this.chatParameterLearningRuntime.get(brainId);
     if (!runtime && brain.config.onlineLearning && !this.backgroundLearningSuspendedForLaunch && snapshot.learning) {
@@ -6430,8 +8086,9 @@ export class BrainService {
     brainId: string,
     operationId: string = randomUUID()
   ): Promise<FreshAttentionResult> {
+    for (const owner of this.liveChatTurns.values()) if (owner.brainId === brainId) owner.contextMeasurement = undefined;
     this.requireInstanceLoaded(brainId);
-    await this.engine.claimForeground?.();
+    await this.engine.claimForeground?.(brainId);
     return withBrainWrite(this.repository, brainId, async () => {
       await this.preflightStart(brainId);
       const brain = await this.repository.get(brainId);
@@ -6521,6 +8178,303 @@ export class BrainService {
     return Number(epoch);
   }
 
+  requireChatOutputContinuation(cap: ChatOutputPendingContinuation): void {
+    const binding = outputContinuations.get(cap), pending = binding?.pending;
+    if (!binding || binding.service !== this || !pending || pending.phase === "finished" ||
+        this.pendingChatOutputs.get(cap.brainId) !== pending || this.liveChatTurns.get(pending.turnKey) !== pending.owner ||
+        this.pendingChatOutputExpectations.get(cap.brainId) !== pending.expectation || pending.owner.detached)
+      throw new Error("Retained reply no longer has its exact original Main invocation.");
+  }
+  pendingChatOutputDisposition(error: unknown, brainId: string, turnId: string): ChatOutputPendingContinuation | undefined {
+    const cap = error instanceof Error ? this.chatOutputPendingErrors.get(error) : undefined;
+    if (!cap || cap.brainId !== brainId || cap.turnId !== turnId) return undefined;
+    cap.require(); return cap;
+  }
+  private holdChatOutput(pending: PendingChatOutput, cause: unknown): Error {
+    pending.phase = "held"; pending.denialVersion = pending.recoveryVersion;
+    const cap = pending.continuation ??= new ChatOutputPendingContinuation(outputContinuationKey, this, pending);
+    const error = new Error(`The original reply is retained: ${cause instanceof Error ? cause.message.slice(0, 512) : String(cause).slice(0, 512)}`);
+    this.chatOutputPendingErrors.set(error, cap); return error;
+  }
+  waitForChatOutputRecovery(cap: ChatOutputPendingContinuation, signal?: AbortSignal): Promise<void> {
+    cap.require(); signal?.throwIfAborted();
+    const pending = outputContinuations.get(cap)!.pending;
+    if (pending.recoveryVersion > pending.denialVersion) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        pending.waiters.delete(waiter); signal?.removeEventListener("abort", aborted);
+        if (error) reject(error); else resolve();
+      };
+      const waiter = { resolve: () => finish(), reject: (error: Error) => finish(error) };
+      const aborted = () => finish(signal?.reason instanceof Error ? signal.reason : new Error("This caller left the retained-output recovery wait."));
+      pending.waiters.add(waiter); signal?.addEventListener("abort", aborted, { once: true });
+      if (signal?.aborted) aborted();
+    });
+  }
+  /** Only actual reviewed selection acceptance or explicit same-owner Retry
+   * calls this. No poll/timer/serialized allocation flag advances it. */
+  notifyChatOutputRecovery(expectation: ChatOutputReceiveExpectation): void {
+    const pending = [...this.pendingChatOutputs.values()].find(entry => entry.expectation === expectation);
+    if (!pending || pending.phase !== "held" || !pending.continuation) throw new Error("No exact held reply owns this recovery event.");
+    pending.continuation.require();
+    if (!expectation.retainedResume() && !expectation.retainedDeliveryTarget())
+      throw new Error("Reply recovery has no original retained finisher/result source.");
+    pending.recoveryVersion++;
+    for (const waiter of [...pending.waiters]) waiter.resolve();
+  }
+  /** Allocation review may be proactive, before any output waiter exists.
+   * Absence is a no-op, never a recovered-result or mutation capability. */
+  notifyChatOutputRecoveryIfHeld(expectation: ChatOutputReceiveExpectation): void {
+    for (const pending of this.pendingChatOutputs.values()) {
+      if (pending.expectation !== expectation) continue;
+      if (pending.phase === "held" && pending.continuation) this.notifyChatOutputRecovery(expectation);
+      return;
+    }
+  }
+  async continueChatOutput(cap: ChatOutputPendingContinuation, signal?: AbortSignal,
+    onStream?: (event: NeuralChatStreamEvent) => void): Promise<ChatResult> {
+    cap.require(); signal?.throwIfAborted();
+    const pending = outputContinuations.get(cap)!.pending;
+    if (pending.attempt) return pending.attempt;
+    pending.stream = onStream ?? pending.stream;
+    const attempt = withBrainWrite(this.repository, cap.brainId,
+      () => this.inChatOutputWriter(pending, () => this.retryPendingChatOutput(pending, signal)), signal);
+    pending.attempt = attempt;
+    // A direct call through this actual capability is the explicit same-owner
+    // Retry event. Publish it only after installing the single-flight attempt.
+    if (pending.phase === "held") {
+      pending.recoveryVersion++;
+      for (const waiter of [...pending.waiters]) waiter.resolve();
+    }
+    try { return await attempt; } finally { if (pending.attempt === attempt) pending.attempt = undefined; }
+  }
+
+  /** Only an actual Core/result pair may retain an already-returned reply.
+   * A renderer error or shaped delivery record cannot issue this capability. */
+  holdChatOutputForPresentation(result: ChatResult, cause: unknown): ChatOutputPendingContinuation {
+    const pending = this.pendingForChatOutputResult(result);
+    if (!pending?.core) throw new Error("This result has no original retained Main reply custodian.");
+    this.requirePendingChatOutput(pending); pending.core.requireBudgetResult(result, pending.expectation);
+    this.holdChatOutput(pending, cause); return pending.continuation!;
+  }
+  actualCoreForOutputBudget(expectation: ChatOutputReceiveExpectation): MainChatResultCustody | undefined {
+    let pending: PendingChatOutput | undefined;
+    for (const entry of this.pendingChatOutputs.values()) if (entry.expectation === expectation) { pending = entry; break; }
+    if (!pending || pending.expectation !== expectation || !pending.core || !pending.result) return undefined;
+    this.requirePendingChatOutput(pending); pending.core.requireBudgetResult(pending.result, expectation); return pending.core;
+  }
+  /** The exact accepted review is retained separately from the irreversible
+   * epoch handoff. A denied header copy cannot block a later larger review,
+   * and continuation cannot publish the old settings in the meantime. */
+  async refreshPendingOutputConfiguration(expectation: ChatOutputReceiveExpectation, actualSavedBrain: BrainDocument): Promise<void> {
+    const pending = this.pendingChatOutputs.get(actualSavedBrain.id);
+    if (!pending || pending.expectation !== expectation || !pending.core || !pending.result) return;
+    const reviewed = this.reviewedOutputConfigurations.get(actualSavedBrain.id);
+    this.requirePendingChatOutput(pending);
+    if (!reviewed || reviewed.expectation !== expectation || reviewed.acceptedRamEpoch === undefined ||
+        this.sharedResources?.activeRuntimeEpoch(actualSavedBrain.id) !== reviewed.acceptedRamEpoch ||
+        resourceConfigurationHash(actualSavedBrain.config) !== resourceConfigurationHash(reviewed.savedConfig))
+      throw new Error("Reply header refresh requires its actual accepted saved RAM review.");
+    pending.headerRefresh = { reviewed, saved: Object.freeze({ id: actualSavedBrain.id, config: actualSavedBrain.config,
+      name: actualSavedBrain.name, updatedAt: actualSavedBrain.updatedAt }) };
+    await this.refreshPendingChatOutputHeader(pending);
+  }
+  private async refreshPendingChatOutputHeader(pending: PendingChatOutput): Promise<void> {
+    const refresh = pending.headerRefresh;
+    if (!refresh || !pending.core || !pending.result) return;
+    const current = () => {
+      this.requirePendingChatOutput(pending);
+      if (pending.headerRefresh !== refresh || this.reviewedOutputConfigurations.get(pending.owner.brainId) !== refresh.reviewed ||
+          refresh.reviewed.expectation !== pending.expectation || refresh.reviewed.acceptedRamEpoch === undefined ||
+          this.sharedResources?.activeRuntimeEpoch(pending.owner.brainId) !== refresh.reviewed.acceptedRamEpoch ||
+          resourceConfigurationHash(refresh.saved.config) !== resourceConfigurationHash(refresh.reviewed.savedConfig))
+        throw new Error("Reply header copy changed its actual accepted review/source epoch.");
+    };
+    current();
+    await pending.core.refreshKnownResultConfiguration(pending.result, pending.expectation, refresh.saved, current);
+    if (pending.headerRefresh === refresh) pending.headerRefresh = undefined;
+  }
+  /** Called only by the actual accepted reviewed-RAM writer. This finite pass
+   * can retire exact failed non-desktop copies, never issue another delivery,
+   * retry inference, or forgive an unrelated owner/epoch's allocation. */
+  private async retryNonDesktopOutputAfterAcceptedReview(expectation: ChatOutputReceiveExpectation): Promise<void> {
+    let pending: PendingChatOutput | undefined;
+    for (const entry of this.pendingChatOutputs.values()) if (entry.expectation === expectation) { pending = entry; break; }
+    if (!pending || !pending.core) return;
+    const core = pending.core;
+    const reviewed = this.reviewedOutputConfigurations.get(pending.owner.brainId);
+    this.requirePendingChatOutput(pending);
+    if (!reviewed || reviewed.expectation !== expectation || reviewed.acceptedRamEpoch === undefined ||
+        this.sharedResources?.activeRuntimeEpoch(pending.owner.brainId) !== reviewed.acceptedRamEpoch)
+      throw new Error("Non-desktop cleanup awaits its actual accepted reply RAM review.");
+    const actual = pending;
+    await this.inChatOutputWriter(actual, () => retryNonDesktopChatOutputCleanup(actual.owner.brainId, core));
+  }
+  chatOutputActionDisposition(result: ChatResult, action: StructuredAction): Readonly<{ state: "original-live" | "review"; reason?: string }> | undefined {
+    const pending = this.pendingForChatOutputResult(result), binding = this.chatOutputActionOwners.get(action);
+    if (!pending) return undefined;
+    this.requirePendingChatOutput(pending); pending.core?.requireResult(result);
+    if (!pending.core || !binding || binding.pending !== pending)
+      throw new Error("Retained reply action is not its original projected proposal.");
+    binding.guard.require(); return binding.disposition;
+  }
+  private pendingForChatOutputResult(result: ChatResult): PendingChatOutput | undefined {
+    const direct = this.chatOutputResultOwners.get(result);
+    if (direct) return direct;
+    const actualCore = chatOutputCustodyFor(result);
+    if (!actualCore) return undefined;
+    for (const pending of this.pendingChatOutputs.values()) if (pending.core === actualCore) return pending;
+    return undefined;
+  }
+  private requirePendingChatOutput(pending: PendingChatOutput): void {
+    const id = pending.owner.brainId;
+    if (pending.phase === "finished" || this.pendingChatOutputs.get(id) !== pending ||
+        this.liveChatTurns.get(pending.turnKey) !== pending.owner || pending.owner.detached ||
+        this.pendingChatOutputExpectations.get(id) !== pending.expectation)
+      throw new Error("Reply delivery lost its actual original Main turn owner.");
+  }
+  private async inChatOutputWriter<T>(pending: PendingChatOutput, operation: () => Promise<T>): Promise<T> {
+    const scope = { pending, active: true };
+    try { return await this.chatOutputWriterScope.run(scope, operation); }
+    finally { scope.active = false; }
+  }
+  private hasRetainedChatOutput(pending: PendingChatOutput): boolean {
+    this.requirePendingChatOutput(pending);
+    if (pending.core || pending.expectation.retainedDeliveryTarget()) return true;
+    try { return Boolean(pending.expectation.retainedResume()); }
+    catch { return false; } // No originally dispatched/live child is not a resume grant.
+  }
+  private forgetWorkingChatOutput(pending: PendingChatOutput): void {
+    if (pending.source || pending.core || pending.storage || pending.documentRead || pending.projectionLease)
+      throw new Error("An allocated reply cannot be forgotten as an unstarted output.");
+    pending.expectation.requireNoUnfinishedSavedOrigin();
+    pending.phase = "finished";
+    if (this.pendingChatOutputs.get(pending.owner.brainId) === pending) this.pendingChatOutputs.delete(pending.owner.brainId);
+    if (this.pendingChatOutputExpectations.get(pending.owner.brainId) === pending.expectation)
+      this.pendingChatOutputExpectations.delete(pending.owner.brainId);
+  }
+  /** Invoked only AFTER the private rich projection/request frame unwinds.
+   * Worker output remains unreceipted and its original immutable body survives. */
+  private async cleanupFailedChatOutputCopy(pending: PendingChatOutput): Promise<void> {
+    this.requirePendingChatOutput(pending);
+    if (pending.core) return;
+    pending.failedCopyCleanup = true;
+    await pending.documentRead?.close(); pending.documentRead = undefined;
+    await pending.projectionLease?.endAllocationPhase(); pending.projectionLease = undefined;
+    if (pending.source) {
+      await this.sharedResources!.retireFailedHostResultStorage(pending.source);
+      await this.engine.retireFailedChatOutputReceive(pending.source.target);
+    } else {
+      const target = pending.expectation.retainedDeliveryTarget();
+      if (target) await this.engine.retireFailedChatOutputReceive(target);
+    }
+    await pending.expectation.retryCleanup();
+    pending.raw = undefined; pending.rawGuard = undefined; pending.source = undefined;
+    pending.storage = undefined; pending.result = undefined; pending.failedCopyCleanup = false;
+  }
+  private async finishPendingChatOutput(pending: PendingChatOutput, raw: WorkerChatResult): Promise<ChatResult> {
+    this.requirePendingChatOutput(pending);
+    const id = pending.owner.brainId, registry = this.sharedResources, reading = this.chatOutputSourceMemoryReading;
+    if (!registry || !reading) throw new Error("Original reply delivery requires the actual Main RAM/storage authorities.");
+    const source = this.engine.chatOutputReceiveSource(id, raw);
+    pending.source = source; pending.raw = raw; pending.rawGuard = captureChatOutputProjection(raw);
+    const current = () => { this.requirePendingChatOutput(pending); source.requireResult(raw); pending.rawGuard!.require(); };
+    current();
+    pending.storage = await registry.reserveHostResultStorage(source);
+    await pending.storage.publish(); pending.storage.requirePublished(source); current();
+    const pid = this.engine.pidForBrain(id);
+    if (!Number.isSafeInteger(pid) || pid === process.pid) throw new Error("Reply projection lost its actual loaded Worker.");
+    // Keep this issued owner even when its first quota/FD operation fails.
+    const read = pending.documentRead = issueChatOutputDocumentRead(source, this.repository.toolPermissionStore,
+      registry, pid!, () => reading(id), current);
+    await read.prepare();
+    const brain = await this.repository.readForChatOutput(read, pending.projection.provenance);
+    current();
+    const graph = captureChatOutputProjection({ brain, raw, attachments: pending.projection.taskAttachments });
+    const beforeCopy = () => { current(); read.requireAdmitted(); graph.require(); };
+    pending.projectionLease = await registry.reserveHostReceive(id, pid!, 0, graph.forecastBytes, () => reading(id), beforeCopy);
+    beforeCopy();
+    // Keep selected document/SQLite guards through the LAST copy-admission
+    // callback; release readonly transactions before the intended writer save.
+    await read.closeSources(); current(); graph.require();
+    const result = await this.projectChatOutput(brain, raw, pending.owner.turnId, pending.projection,
+      pending.owner.inheritedExecutionId, pending);
+    current(); source.requireReplyProjection(result.brainMessage.id, result.brainMessage.content, result.trace.id);
+    const core = issueMainChatResultCustody({ source, rawWorkerResult: raw, result, storage: pending.storage,
+      expectation: pending.expectation, engine: this.engine, registry, memoryReading: () => reading(id),
+      finished: async (actualCore, permit) => {
+        if (pending.core !== actualCore) throw new Error("Reply completion has another actual Core owner.");
+        const finish = async () => {
+          this.requirePendingChatOutput(pending);
+          await pending.documentRead?.close(); pending.documentRead = undefined;
+          await pending.projectionLease?.endAllocationPhase(); pending.projectionLease = undefined;
+          await this.applyReviewedOutputConfigurationUnlocked(id, source.target, permit);
+          // Finish fallible task-scope retirement while both actual maps are
+          // still retained. A lost cleanup ACK must remain retryable by Core.
+          pending.owner.settleOutput?.();
+          pending.phase = "finished";
+          this.pendingChatOutputs.delete(id); this.pendingChatOutputExpectations.delete(id);
+          pending.raw = undefined; pending.rawGuard = undefined; pending.result = undefined;
+          pending.source = undefined; pending.storage = undefined;
+          for (const waiter of pending.waiters) waiter.resolve();
+        };
+        const scope = this.chatOutputWriterScope.getStore();
+        if (scope?.active && scope.pending === pending) await finish();
+        else await withBrainWrite(this.repository, id, finish);
+      } });
+    pending.core = core; pending.result = result; pending.phase = "core";
+    this.chatOutputResultOwners.set(result, pending);
+    // Indexed original body (including every proposal argument) and the actual
+    // desktop projection are durable before the Worker may retire its body.
+    await core.acknowledgeWorker(); await this.completeChatOutputLifecycle(pending); return result;
+  }
+  private async completeChatOutputLifecycle(pending: PendingChatOutput): Promise<void> {
+    this.requirePendingChatOutput(pending);
+    if (pending.lifecycleCompleted) return;
+    if (pending.owner.inheritedExecutionId) await this.instanceLifecycle.status(pending.owner.brainId);
+    this.instanceLifecycle.completed(pending.owner.brainId); pending.lifecycleCompleted = true;
+  }
+  private async retryPendingChatOutput(pending: PendingChatOutput, signal?: AbortSignal): Promise<ChatResult> {
+    this.requirePendingChatOutput(pending); signal?.throwIfAborted();
+    try {
+      if (pending.core && pending.result) {
+        const result = pending.result;
+        await this.refreshPendingChatOutputHeader(pending);
+        await pending.core.acknowledgeWorker(); await this.completeChatOutputLifecycle(pending);
+        await this.completeAgentParentOutputReview(pending.expectation);
+        // Releasing a real review can now finish an already-closed Core and
+        // clear its Service fields. Return only the original captured result;
+        // never resurrect that retired pending record as a live Core.
+        if (pending.phase !== "finished") pending.phase = "core";
+        return result;
+      }
+      await this.cleanupFailedChatOutputCopy(pending);
+      const source = pending.expectation.retainedResume(), target = pending.expectation.retainedDeliveryTarget();
+      const deliverySignal = signal ?? new AbortController().signal;
+      if (!source && !target) throw new Error("Reply retry has no actual retained finisher or sealed delivery target.");
+      const listener = (event: EngineEvent) => pending.forwardEvent?.(event);
+      this.engine.on("event", listener);
+      let raw: WorkerChatResult;
+      try {
+        raw = await (source ? this.engine.requestChatOutputResume(pending.expectation, deliverySignal) :
+          this.engine.requestChatOutputDelivery(target!, this.repository.brainDirectory(pending.owner.brainId), deliverySignal,
+            pending.expectation)) as WorkerChatResult;
+      } finally { this.engine.off("event", listener); }
+      return await this.finishPendingChatOutput(pending, raw);
+    } catch (error) {
+      // A final review release can finish the real Core before losing its
+      // return ACK. Its private release ticket remains separately retryable;
+      // do not mask that error with a live-pending check or resurrect custody.
+      if (pending.phase === "finished") throw error;
+      if (!pending.core) {
+        try { await this.cleanupFailedChatOutputCopy(pending); }
+        catch (cleanupError) { throw this.holdChatOutput(pending, cleanupError); }
+      }
+      if (this.hasRetainedChatOutput(pending)) throw this.holdChatOutput(pending, error);
+      throw error;
+    }
+  }
+
   async chat(
     id: string,
     input: string,
@@ -6533,8 +8487,10 @@ export class BrainService {
     initialResume?: InstanceResumeFrontier,
     inheritedExecutionId?: string,
     appInput?: NativeAppChatInput,
-    nativeAudioInput?: NativeAudioInput
+    nativeAudioInput?: NativeAudioInput,
+    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>
   ): Promise<ChatResult> {
+    await this.nativeUnlearningChatBoundary?.waitUntilIdle(id, signal);
     if (input === "" && initialResume && nativeAudioInput === undefined) {
       this.requireInstanceLoaded(id, initialResume.turnId);
       const retained = inheritedExecutionId
@@ -6547,27 +8503,40 @@ export class BrainService {
     nativeAudioInput = nativeAudioInput === undefined ? undefined : verifiedNativeAudioInput(nativeAudioInput);
     const message = nativeAudioInput ? input === "" ? "" : (() => { throw new Error("Native audio cannot contain a transcript substitute."); })() : cleanMessage(input);
     const inputSha256 = expectedChatInputHash(message, nativeAudioInput);
+    const retainedOutput = this.pendingChatOutputs.get(id);
+    if (retainedOutput) {
+      this.requirePendingChatOutput(retainedOutput);
+      if (retainedOutput.owner.turnId === turnId && retainedOutput.owner.inputSha256 === inputSha256)
+        throw this.holdChatOutput(retainedOutput, new Error("Continue this original retained output instead of sending its input again."));
+      throw new Error("The previous original reply still owns its delivery/copy boundary; finish or review it before another input.");
+    }
     if (nativeAudioInput && (appInput || !initialResume && (nativeAudioInput.attachment.turnId !== turnId || nativeAudioInput.attachment.brainId !== id))) throw new Error("Native audio input belongs to another turn or source.");
     if (appInput && (checkedChatInputProvenance(appInput.provenance).inputSha256 !== sha256(message) || initialResume || inheritedExecutionId)) throw new Error("App task proof does not match this original input boundary.");
     signal?.throwIfAborted();
     const sizingBrain = await this.repository.get(id);
     if (sizingBrain.readiness.state !== "ready") throw new Error("This mind is still completing its initial learning and cannot chat yet.");
     this.requireInstanceLoaded(id, initialResume?.turnId);
+    let taskScopeValidation: { activeLocalScopeOnly: true } | undefined;
     if (initialResume) {
       const current = inheritedExecutionId ? await this.instanceInheritedResumePresentation(id, inheritedExecutionId) : await this.instanceResumePresentation(id);
       if (!current || current.frontier.checkpointId !== initialResume.checkpointId || current.frontier.turnId !== turnId ||
           current.input !== message || current.frontier.inputSha256 !== inputSha256) throw new Error("The original saved turn changed before reattachment.");
       if (inheritedExecutionId && this.taskAttachmentService?.activateInheritedResume) {
         await this.taskAttachmentService.activateInheritedResume(await this.taskFileContextFromInherited(id, inheritedExecutionId, current));
-      } else if (this.taskAttachmentService?.activateRetained && await this.taskAttachmentService.hasContinuationScope?.(id, turnId)) {
-        // Scope activation is AFTER exact native frontier/current-owner verification, never a Load click or renderer turn ID.
-        const inherited = inheritedExecutionId ? await this.engine.inheritedExecutionPresentation(id, this.repository.brainDirectory(id), inheritedExecutionId) : undefined;
-        const native = inherited ? undefined : await this.inspectNativeInstance(id);
-        await this.taskAttachmentService.activateRetained(verifiedTaskContinuationResume({ brainId: id,
-          frontier: initialResume, input: message, inputSha256, inheritedExecutionId }, inherited ?? native!));
+      } else if (await this.taskAttachmentService?.hasContinuationScope?.(id, turnId)) {
+        if (!inheritedExecutionId && isLocalNonEffectResumeFrontier(current.frontier)) {
+          if (!this.taskAttachmentService?.validateCurrentInput) throw new Error("The original active local task file scope is unavailable.");
+          taskScopeValidation = { activeLocalScopeOnly: true };
+        } else if (this.taskAttachmentService?.activateRetained) {
+          // Scope activation is AFTER exact native frontier/current-owner verification, never a Load click or renderer turn ID.
+          const inherited = inheritedExecutionId ? await this.engine.inheritedExecutionPresentation(id, this.repository.brainDirectory(id), inheritedExecutionId) : undefined;
+          const native = inherited ? undefined : await this.inspectNativeInstance(id);
+          await this.taskAttachmentService.activateRetained(verifiedTaskContinuationResume({ brainId: id,
+            frontier: initialResume, input: message, inputSha256, inheritedExecutionId }, inherited ?? native!));
+        }
       }
     }
-    await this.taskAttachmentService?.validateCurrentInput?.(id, turnId, inputSha256, signal);
+    await this.taskAttachmentService?.validateCurrentInput?.(id, turnId, inputSha256, signal, taskScopeValidation);
     const inputCapacity = chatInputCapacity(message, sizingBrain.config.contextWindowTokens);
     if (!inputCapacity.fits) {
       // Recover an already committed exact turn without admitting it again.
@@ -6594,22 +8563,44 @@ export class BrainService {
     const detached = new Promise<never>((_resolve, reject) => { rejectDetached = reject; });
     void detached.catch(() => undefined); // The native boundary may be reached before its host wait is installed.
     const settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
-    const ownership = { brainId: id, turnId, inputSha256, inheritedExecutionId, inputSignal: signal,
+    const ownership: LiveChatTurnOwner = { brainId: id, turnId, inputSha256, inheritedExecutionId, inputSignal: signal,
+      ultraNative: sizingBrain.config.nativeArchitecture?.hardwareTier === "ultra-workstation",
       chatDispatched: false, outputEnded: false, settled,
-      detach(error: InstanceContinuationDetachedError) { this.detached = error; rejectDetached(error); } } as {
-      brainId: string; turnId: string; inputSha256: string; chatDispatched: boolean;
-      outputEnded: boolean; steerSuccessor?: string;
-      inheritedExecutionId?: string; inputSignal?: AbortSignal;
-      detached?: InstanceContinuationDetachedError; detach(error: InstanceContinuationDetachedError): void; settled: Promise<void>;
-    };
+      detach(error: InstanceContinuationDetachedError) { this.detached = error; rejectDetached(error); } };
     this.liveChatTurns.set(turnKey, ownership);
+    let outputSettled = false;
+    ownership.settleOutput = () => {
+      if (outputSettled) return;
+      this.taskAttachmentService?.finishInheritedExecution?.(id, turnId);
+      this.suspendedTurnWaiters.get(turnKey)?.(); this.suspendedObservations.delete(turnKey);
+      this.suspendedActionSettlements.delete(turnKey);
+      const resumeBackground = this.instanceLifecycle.canRun(id) && ![...this.liveChatTurns.values()].some(turn => turn !== ownership && turn.brainId === id);
+      outputSettled = true;
+      if (this.liveChatTurns.get(turnKey) === ownership) this.liveChatTurns.delete(turnKey);
+      resolveSettled();
+      if (resumeBackground) {
+        try { this.selectCompletedActionLearningOwner(id); }
+        catch (error) { console.warn("Optional completed-action learning remains unscheduled:", error); }
+      }
+    };
     let minimumInferenceCount: number | undefined;
     let neuralRequestStarted = false;
     let resume = initialResume;
+    let selectedEffectActionId: string | undefined;
+    const dispatchedBestWorkEffects = new Set<string>();
+    const refreshInheritedFrontier = async (dispatch: boolean, composerPaused = false) => {
+      const current = await this.inspectNativeInstance(id);
+      if (!current.inheritedExecutions) throw new Error("The inherited pause has no durable root queue receipt.");
+      if (dispatch && inheritedExecutionId) {
+        this.instanceLifecycle.noteBestWorkInheritedActionFrontier(id, inheritedExecutionId, turnId, current.inheritedExecutions);
+      } else this.instanceLifecycle.noteInheritedFrontier(id, current.inheritedExecutions, composerPaused);
+    };
     try {
-      await this.engine.claimForeground?.();
+      if (!initialResume) await this.settleIdleForHuman(id, turnId, inputSha256, signal);
+      await this.engine.claimForeground?.(id);
       signal?.throwIfAborted();
       while (true) {
+        await this.nativeUnlearningChatBoundary?.waitUntilIdle(id, signal);
         const waitController = new AbortController();
         const abortWait = (): void => waitController.abort(signal?.reason);
         signal?.addEventListener("abort", abortWait, { once: true });
@@ -6620,29 +8611,85 @@ export class BrainService {
           waitController.abort(new Error("This host attachment left its Load wait."));
         }
         if (ownership.detached) throw ownership.detached;
+        if (selectedEffectActionId !== undefined && resume) {
+          const actionId = selectedEffectActionId, frontier = resume;
+          selectedEffectActionId = undefined;
+          if (!onBestWorkEffect || dispatchedBestWorkEffects.has(actionId)) {
+            if (inheritedExecutionId) await refreshInheritedFrontier(false);
+            else this.instanceLifecycle.noteFrontier(id, frontier);
+            throw new Error("The selected action is retained but its original result is not available. It was not dispatched again.");
+          }
+          const requireCurrent = () => {
+            signal?.throwIfAborted();
+            if (this.liveChatTurns.get(turnKey) !== ownership || ownership.detached || ownership.chatDispatched ||
+                ownership.steerSuccessor || ownership.outputEnded || !this.instanceLifecycle.canRun(id, turnId))
+              throw new Error("The selected Best Work action no longer owns the original live reply.");
+          };
+          const permit = issueBestWorkDeferredEffect({ brainId: id, turnId, actionId, checkpointId: frontier.checkpointId,
+            ...(inheritedExecutionId ? { inheritedExecutionId } : {}) }, requireCurrent);
+          (ownership.selectedActionFrontiers ??= new Set()).add(permit);
+          dispatchedBestWorkEffects.add(actionId);
+          try { requireCurrent(); await onBestWorkEffect(permit); }
+          catch (error) {
+            if (!signal?.aborted && !ownership.detached) {
+              if (inheritedExecutionId) await refreshInheritedFrontier(false);
+              else this.instanceLifecycle.noteFrontier(id, frontier);
+            }
+            throw error;
+          } finally { retireBestWorkDeferredEffect(permit); }
+          continue;  // Recheck Load, Stop, and writer admission before resuming.
+        }
         const result = await withBrainWrite(this.repository, id, async () => {
+          if (this.nativeUnlearningChatBoundary?.isActive(id)) return { unlearningHeld: true as const };
           if (!this.instanceLifecycle.isLoaded(id)) return { hostPaused: true as const };
           minimumInferenceCount ??= (await this.repository.get(id)).counters.inferenceCount;
           return this.chatUnlocked(id, message, signal, onStream, turnId, responseTokenBudget,
-            () => { neuralRequestStarted = true; }, temporarySteeringContext, toolObservationWaitMs, resume, inheritedExecutionId, appInput, nativeAudioInput);
+            () => { neuralRequestStarted = true; }, temporarySteeringContext, toolObservationWaitMs, resume, inheritedExecutionId, appInput, nativeAudioInput,
+            onBestWorkEffect !== undefined);
         }, signal);
-        if ("hostPaused" in result) continue;
+        if ("hostPaused" in result || "unlearningHeld" in result) continue;
         if (!("suspended" in result)) {
-          if (inheritedExecutionId) await this.instanceLifecycle.status(id);
-          this.instanceLifecycle.completed(id); return result;
+          const output = this.pendingChatOutputs.get(id);
+          if (output?.owner !== ownership || !output.lifecycleCompleted) {
+            if (inheritedExecutionId) await this.instanceLifecycle.status(id);
+            this.instanceLifecycle.completed(id);
+          }
+          return result;
         }
         resume = result.resume;
         ownership.chatDispatched = false;
-        if (inheritedExecutionId) {
-          const current = await this.inspectNativeInstance(id);
-          if (!current.inheritedExecutions) throw new Error("The inherited pause has no durable root queue receipt.");
-          this.instanceLifecycle.noteInheritedFrontier(id, current.inheritedExecutions);
-        } else this.instanceLifecycle.noteFrontier(id, resume);
+        const composerPause = ownership.acknowledgeComposerPause;
+        selectedEffectActionId = result.bestWorkEffectActionId;
+        if (selectedEffectActionId && !composerPause && this.instanceLifecycle.isLoaded(id)) {
+          if (inheritedExecutionId) await refreshInheritedFrontier(true);
+          else this.instanceLifecycle.noteBestWorkActionFrontier(id, resume);
+          continue;
+        }
+        if (inheritedExecutionId) await refreshInheritedFrontier(false, Boolean(composerPause));
+        else this.instanceLifecycle.noteFrontier(id, resume, Boolean(composerPause));
+        composerPause?.();
         this.suspendedTurnWaiters.get(turnKey)?.();
         // No brain writer or neural reservation is held during this wait.
         // Load wakes this same turn; Stop alone may abort the original signal.
       }
     } catch (error) {
+      const output = this.pendingChatOutputs.get(id);
+      if (output?.owner === ownership) {
+        if (this.hasRetainedChatOutput(output)) {
+          if (!output.core) {
+            try { await withBrainWrite(this.repository, id, () => this.cleanupFailedChatOutputCopy(output)); }
+            catch (cleanupError) { throw this.holdChatOutput(output, cleanupError); }
+          }
+          // No Stop/tombstone/reconciliation/new turn may replace this exact
+          // already-generated finisher/result merely because its caller left.
+          throw this.holdChatOutput(output, error);
+        }
+        await output.expectation.retryCleanup(); this.forgetWorkingChatOutput(output);
+        // A managed output without an issued retained source has unknown
+        // delivery fate. Legacy receipt reconstruction cannot recover all
+        // original proposal arguments, so it is not a full-result substitute.
+        throw error;
+      }
       if (ownership.detached) throw ownership.detached; // No Stop, tombstone, replay, or old-state reconciliation.
       if (signal?.aborted && resume && !ownership.chatDispatched) {
         try {
@@ -6653,12 +8700,22 @@ export class BrainService {
               (inheritedExecutionId ? stopped.executionId !== inheritedExecutionId : stopped.checkpointId !== resume.checkpointId)) {
             throw new Error("Stop did not acknowledge this exact suspended turn.");
           }
+          // This actual native ACK ends decoder ownership, not the tools by
+          // itself. Each registered batch must prove its own sealed receipt.
+          for (const scope of ownership.checkpointAgentOutputs ?? [])
+            this.stoppedAgentCheckpointOutputs.set(scope, ownership);
           if (inheritedExecutionId) await this.instanceLifecycle.status(id);
           this.instanceLifecycle.completed(id);
           onStream?.({ type: "runtime-activity", state: "cancelled", cancellation: { phase: "running", unrelatedActivityContinues: false, workerTerminationAcknowledged: false } });
         } catch (stopError) {
           onStream?.({ type: "runtime-activity", state: "failed", cancellation: { phase: "running", unrelatedActivityContinues: false, workerTerminationAcknowledged: false } });
           throw stopError; // A missing tombstone is never a successful Stop.
+        }
+        try { await this.retryStoppedAgentCheckpointOutputs(id); }
+        catch (cleanupError) {
+          // Stop has already succeeded. Keep the exact cleanup owners for a
+          // subsequent admission rather than retrying or reopening the turn.
+          console.warn("Stopped checkpoint agent output still owns cleanup:", cleanupError instanceof Error ? cleanupError.message : String(cleanupError));
         }
       }
       if (minimumInferenceCount !== undefined && neuralRequestStarted) {
@@ -6690,12 +8747,7 @@ export class BrainService {
       }
       throw error;
     } finally {
-      this.suspendedTurnWaiters.get(turnKey)?.();
-      this.suspendedObservations.delete(turnKey);
-      if (this.liveChatTurns.get(turnKey) === ownership) this.liveChatTurns.delete(turnKey);
-      this.taskAttachmentService?.finishInheritedExecution?.(id, turnId);
-      resolveSettled();
-      if (this.instanceLifecycle.canRun(id) && ![...this.liveChatTurns.values()].some((turn) => turn.brainId === id)) this.selectCompletedActionLearningOwner(id);
+      if (this.pendingChatOutputs.get(id)?.owner !== ownership) ownership.settleOutput();
     }
   }
 
@@ -6710,8 +8762,124 @@ export class BrainService {
     if (!result.requested || !result.warm) throw new Error("The worker did not admit the exact warm steering direction.");
   }
 
+  /** Direction input for an active private search, not a new user turn. */
+  async steerBestWork(request: BestWorkSteeringRequest): Promise<boolean> {
+    const { brainId, turnId } = request, owner = this.liveChatTurns.get(chatTurnKey(brainId, turnId));
+    if (!owner || owner.brainId !== brainId || owner.outputEnded || !owner.chatDispatched || owner.steerSuccessor ||
+        owner.inputSignal?.aborted) return false;
+    return this.engine.steerBestWork(request);
+  }
+
+  /** Reader control only: a saved self-wait must not acquire another brain writer. */
+  async requestChatSelfWait(brainId: string, turnId: string, waitId: string): Promise<{ requested: boolean; settling?: true }> {
+    const owner = this.liveChatTurns.get(chatTurnKey(brainId, turnId));
+    if (!owner || owner.brainId !== brainId || owner.outputEnded || !owner.chatDispatched || owner.steerSuccessor ||
+        owner.inputSignal?.aborted) return { requested: false };
+    return this.engine.requestChatSelfWait(brainId, turnId, waitId);
+  }
+
+  /** Let the same resident brain commit idle work before admitting a human. */
+  private async settleIdleForHuman(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal): Promise<void> {
+    if (this.pendingIdleDeliveries?.has(brainId)) {
+      // Receive/confirm only the original committed output before permitting a
+      // new human mutation. This path cannot start fresh idle cognition.
+      await this.idleCycle(brainId, 0);
+    }
+    const flight = this.idleFlights.get(brainId);
+    if (flight) {
+      flight.handoff ??= (async () => {
+        flight.control = checkedIdleSpeechSteer({ format: "omni-idle-speech-steer", version: 1, brainId,
+          controlId: randomUUID().replace(/-/g, ""), successorTurnId: turnId, inputSha256,
+          target: { kind: "active-request", requestId: flight.requestId } });
+        try { await this.engine.steerIdleSpeech(flight.control); }
+        catch (error) {
+          if (!(error instanceof IdleSpeechOwnerUnavailableError)) throw error;
+          // It may still be queued or have just settled. Ordinary cooperative
+          // preemption is safe here; any saved speech is handled below instead
+          // of treating a missing active request as a completed handoff.
+          flight.controller.abort(new BackgroundRequestDeferredError("idle_cycle"));
+          await this.engine.claimForeground?.(brainId);
+        }
+        await flight.settled;
+        if (flight.error !== undefined) throw flight.error;
+      })();
+      await flight.handoff;
+    }
+    signal?.throwIfAborted();
+    // A saved idle cursor is a separate exact source, even when no main idle
+    // RPC remains attached. Resume only to its steering boundary, never start
+    // cognition again or implicitly Load a brain.
+    await withBrainWrite(this.repository, brainId, async () => {
+      this.requireInstanceLoaded(brainId);
+      const storagePath = this.repository.brainDirectory(brainId);
+      const metadata = await committedEngineMetadata(storagePath);
+      if (!metadata) return;
+      if (metadata.brain_id !== brainId) throw new Error("Idle handoff metadata belongs to another brain.");
+      const selected = [metadata.ultra_idle_speech, metadata.idle_speech].filter(value => value != null);
+      if (!selected.length) {
+        if (flight?.receipt) return; // already verified/projected under the original idle writer
+        const sameDelivery = (row: unknown): boolean => {
+          const record = objectRecord(row), handoff = objectRecord(record?.handoff);
+          const control = objectRecord(handoff?.control ?? record?.control);
+          return control?.brainId === brainId && control.successorTurnId === turnId && control.inputSha256 === inputSha256;
+        };
+        const saved = [metadata.completed_idle_speech, metadata.completed_idle_handoffs].some(rows => Array.isArray(rows) && rows.some(sameDelivery));
+        if (saved) {
+          const recovered = await this.engine.idleSpeechHandoffStatus({ brainId, successorTurnId: turnId, inputSha256 }, storagePath);
+          if (!recovered.found) throw new Error("The selected idle handoff lost its committed original delivery receipt.");
+          await this.verifyIdleHandoff(brainId, recovered.receipt, true);
+        }
+        return;
+      }
+      if (selected.length !== 1) throw new Error("Idle handoff has conflicting saved source frontiers.");
+      const row = objectRecord(selected[0]), source = objectRecord(row?.source);
+      if (!row || row.format !== "omni-native-idle-speech-checkpoint" || row.version !== 1 ||
+          row.brainId !== brainId || row.status !== "suspended" || row.phase !== "idle-speech" ||
+          row.promptFree !== true || row.promptTokenCount !== 0) throw new Error("Idle handoff has no exact saved source.");
+      const control = checkedIdleSpeechSteer({ format: "omni-idle-speech-steer", version: 1, brainId,
+        controlId: randomUUID().replace(/-/g, ""), successorTurnId: turnId, inputSha256,
+        target: { kind: "paused-job", jobId: row.jobId, traceId: source?.traceId,
+          checkpointId: row.checkpointId, bindingId: row.bindingId } });
+      const receipt = await this.engine.handoffSavedIdleSpeech(control, storagePath, signal ?? new AbortController().signal,
+        { requestId: `idle-handoff-${control.controlId}`, brainId, owner: "idle", label: "Finish idle speech for a human message",
+          beforeDispatch: () => { this.requireInstanceLoaded(brainId); signal?.throwIfAborted(); } });
+      await this.verifyIdleHandoff(brainId, checkedIdleHandoffReceipt(receipt, control), true);
+    }, signal);
+  }
+
+  private async verifyIdleHandoff(brainId: string, receipt: IdleHandoffReceipt, projectPrefix = false): Promise<void> {
+    const storagePath = this.repository.brainDirectory(brainId), metadata = await committedEngineMetadata(storagePath);
+    if (!metadata || metadata.brain_id !== brainId || metadata.ultra_idle_speech != null || metadata.idle_speech != null ||
+        await hashFile(join(storagePath, "engine", "brain.json")) !== receipt.parentMetadataSha256) {
+      throw new Error("Idle handoff did not select its actual committed parent.");
+    }
+    if (receipt.format === "omni-idle-speech-handoff" && receipt.prefixMessageId !== null) {
+      const prefix = committedLedgerPayload(storagePath, brainId, "message", receipt.prefixMessageId);
+      if (!prefix || prefix.role !== "brain" || typeof prefix.content !== "string" ||
+          Buffer.byteLength(prefix.content, "utf8") !== receipt.publishedUtf8Bytes || sha256(prefix.content) !== receipt.prefixSha256 ||
+          (prefix.traceId ?? prefix.trace_id) !== receipt.traceId) {
+        throw new Error("Idle handoff did not preserve its exact published speech prefix.");
+      }
+      if (projectPrefix) {
+        const createdAt = prefix.created_at ?? prefix.createdAt, epoch = prefix.attention_epoch ?? prefix.attentionEpoch;
+        if (prefix.id !== receipt.prefixMessageId || prefix.idle_job_id !== receipt.jobId || typeof createdAt !== "string" ||
+            !Number.isFinite(Date.parse(createdAt)) || epoch !== undefined && (!Number.isSafeInteger(epoch) || Number(epoch) < 0)) {
+          throw new Error("Idle handoff prefix has no exact original presentation identity.");
+        }
+        const brain = await this.repository.get(brainId);
+        brain.messages.push({ id: receipt.prefixMessageId, role: "brain", content: prefix.content,
+          createdAt, traceId: receipt.traceId, runtime: "adaptive-core", status: "complete", generationEnd: "steered",
+          ...(epoch === undefined ? {} : { attentionEpoch: Number(epoch) }) });
+        brain.journal = [...(brain.journal ?? []), { id: `idle-speech:${receipt.jobId}`, createdAt, kind: "reflection",
+          summary: "Spoke from prompt-free idle cognition.", detail: `trace=${receipt.traceId}; hidden-behavioral-prompt=false` }];
+        await this.repository.save(brain);
+      }
+    }
+  }
+
   async observeChatActionResult(brainId: string, turnId: string, event: ActionEvent,
     output: unknown): Promise<ChatToolObservationReceipt | undefined> {
+    if (isNativeUnlearningAction(event.action)) return undefined;
     const owner = this.liveChatTurns.get(chatTurnKey(brainId, turnId));
     if (!owner || owner.brainId !== brainId || owner.outputEnded || owner.steerSuccessor) return undefined;
     if (event.action.toolId === "web.fetch" && event.action.action === "inspect-image" && event.execution?.state === "complete") {
@@ -6737,6 +8905,16 @@ export class BrainService {
     return receipt;
   }
 
+  async settleChatActionWithoutResult(brainId: string, turnId: string, actionId: string): Promise<boolean> {
+    const key = chatTurnKey(brainId, turnId), owner = this.liveChatTurns.get(key);
+    if (!owner || owner.brainId !== brainId || owner.outputEnded || owner.steerSuccessor || !/^[a-f0-9]{32}$/.test(actionId)) return false;
+    if (owner.chatDispatched && await this.engine.settleChatActionWithoutResult(brainId, turnId, actionId)) return true;
+    if (this.liveChatTurns.get(key) !== owner || owner.outputEnded || owner.steerSuccessor) return false;
+    const pending = this.suspendedActionSettlements.get(key) ?? new Set<string>();
+    pending.add(actionId); this.suspendedActionSettlements.set(key, pending);
+    return true;
+  }
+
   async authorizeInlineImagination(invocation: import("../shared/types").ToolInvocation,
     executionId: string, requestId: string, intentPath: string): Promise<void> {
     const args = invocation.arguments;
@@ -6760,7 +8938,7 @@ export class BrainService {
     requested: boolean; acknowledged: boolean;
   }> {
     const key = `${brainId}:${turnId}:${actionId}`;
-    this.inlineCancellationOwners.set(key, { brainId, turnId, actionId, pid: this.engine.pid });
+    this.inlineCancellationOwners.set(key, { brainId, turnId, actionId, pid: this.engine.pidForBrain(brainId) });
     try {
       const result = await this.engine.cancelInlineGeneration(brainId, turnId, actionId);
       if (!result.requested) this.inlineCancellationOwners.delete(key);
@@ -6939,8 +9117,9 @@ export class BrainService {
     resume?: InstanceResumeFrontier,
     inheritedExecutionId?: string,
     appInput?: NativeAppChatInput,
-    nativeAudioInput?: NativeAudioInput
-  ): Promise<ChatResult | { suspended: true; resume: InstanceResumeFrontier }> {
+    nativeAudioInput?: NativeAudioInput,
+    bestWorkDeferredHandoff = false,
+  ): Promise<ChatResult | { suspended: true; resume: InstanceResumeFrontier; bestWorkEffectActionId?: string }> {
     signal?.throwIfAborted();
     this.chatSteerAdmissionBoundary(id, turnId);
     if (
@@ -6959,7 +9138,15 @@ export class BrainService {
         "This mind is still completing its initial learning and cannot chat yet."
       );
     }
-    await this.preflightStart(id);
+    const contextOwner = this.liveChatTurns.get(chatTurnKey(id, turnId));
+    const checkpointOutputs = resume ? contextOwner?.checkpointAgentOutputs : undefined;
+    if (checkpointOutputs?.size) {
+      // The same parked reply already owns a selected RAM epoch and exact
+      // agent results on it. Recheck fit, but do not replace that admission.
+      for (const scope of checkpointOutputs) scope.require();
+      await this.preflightStart(id, { selectActiveRuntime: false });
+      for (const scope of checkpointOutputs) scope.require();
+    } else await this.preflightStart(id);
     if (nativeAudioInput && !resume) {
       if (!this.nativeAudioAdmissionGuard) throw new Error("Native audio input admission is unavailable.");
       const metadata = await committedEngineMetadata(this.repository.brainDirectory(id));
@@ -6986,32 +9173,71 @@ export class BrainService {
       ? await this.taskAttachmentService.listForTurn(id, turnId)
       : [];
     const taskAttachmentHandles = await this.taskAttachmentHandles(id, turnId);
-    const toolSchemas = this.neuralToolSchemas(brain).filter((schema) =>
+    const toolSchemas = this.neuralToolSchemas(brain, Boolean(nativeAudioInput)).filter((schema) =>
       schema.id !== "task.attachments" || taskAttachments.length > 0
-    );
+    ).map(schema => schema.id === "task.attachments" ? scopeTaskAttachmentSchema(schema, taskAttachments) : schema);
     // A current explicit saved-copy review is narrower than global file
     // permission. Publish only this task's exact retained IDs, never an ambient
     // attachment/host-files grant or old parent's permission.
     if (taskAttachments.length && !toolSchemas.some(schema => schema.id === "task.attachments") &&
         await this.taskAttachmentService?.reviewedAccess?.(id, turnId, "list", {}, signal)) {
-      toolSchemas.push({ id: "task.attachments", actions: ["list", "read"], grant: "auto",
+      const mediaIds = taskAttachments.filter(file => ["image", "audio", "video"].includes(file.kind)).map(file => file.attachmentId);
+      toolSchemas.push({ id: "task.attachments", actions: ["list", "read", ...(mediaIds.length ? ["inspect"] : [])], grant: "auto",
         actionInputSchemas: {
           list: { type: "object", properties: {}, additionalProperties: false },
           read: { type: "object", properties: {
             attachmentId: { type: "string", enum: taskAttachments.map(file => file.attachmentId) },
             entryPath: { type: "string" },
             offset: { type: "integer", minimum: 0 }, maxBytes: { type: "integer", minimum: 1, maximum: 1024 * 1024 }
-          }, required: ["attachmentId"], additionalProperties: false }
+          }, required: ["attachmentId"], additionalProperties: false },
+          ...(mediaIds.length ? { inspect: { type: "object", properties: {
+            attachmentId: { type: "string", enum: mediaIds }
+          }, required: ["attachmentId"], additionalProperties: false } } : {})
         } });
     }
     const brainDirectory = this.repository.brainDirectory(id);
+    const originalMethod = inheritedExecutionId ? "resume_inherited_chat" : resume ? "resume_chat" : "chat";
+    let pending: PendingChatOutput | undefined;
+    if (this.sharedResources && this.chatOutputSourceMemoryReading && contextOwner) {
+      if (this.pendingChatOutputs.has(id) || this.pendingChatOutputExpectations.has(id))
+        throw new Error("Another original reply still owns this brain's output boundary.");
+      const expectation = issueChatOutputReceiveExpectation({ owners: this.liveChatTurns,
+        ownerKey: chatTurnKey(id, turnId), owner: contextOwner, originalMethod, brainDirectory,
+        registry: this.sharedResources, memoryReading: () => this.chatOutputSourceMemoryReading!(id) });
+      pending = { turnKey: chatTurnKey(id, turnId), owner: contextOwner, expectation,
+        projection: { input: message, taskAttachments: taskAttachmentHandles, appInput, nativeAudioInput, provenance: brain.provenance },
+        phase: "working", denialVersion: 0, recoveryVersion: 0, waiters: new Set(), stream: onStream };
+      this.pendingChatOutputs.set(id, pending); this.pendingChatOutputExpectations.set(id, expectation);
+    }
+    const forwardEvent = (event: EngineEvent): void => {
+      if (event.brainId !== id || event.streamId !== turnId) return;
+      const normalized = normalizeChatEngineEvent(event, id, { turnId, input: message,
+        ...(appInput ? { inputProvenance: appInput.provenance } : {}), ...(nativeAudioInput ? { nativeAudioInput } : {}) });
+      if (!normalized) return;
+      if (normalized.type === "chat-context" && !acceptOwnedContext(
+        this.liveChatTurns.get(chatTurnKey(id, turnId)), contextOwner, normalized.context)) return;
+      if (normalized.type === "chat-input-accepted" && taskAttachmentHandles.length) {
+        normalized.humanMessage = this.taskAttachmentMessage(normalized.humanMessage, taskAttachmentHandles);
+        normalized.inputReceipt = normalized.humanMessage.inputReceipt ?? normalized.inputReceipt;
+      }
+      if (normalized.type === "chat-phase") {
+        const ownership = this.liveChatTurns.get(chatTurnKey(id, turnId));
+        if (ownership) ownership.outputEnded = true;
+      }
+      if (normalized.type === "modality-preview" && this.mediaArtifacts) {
+        const leased = this.mediaArtifacts.leasePreview(id, `action:${id}:${normalized.actionId ?? turnId}`, normalized.preview);
+        if (!leased) return; normalized.preview = leased;
+      }
+      (pending ? pending.stream : onStream)?.(normalized);
+    };
+    if (pending) pending.forwardEvent = forwardEvent;
     const onRuntimeActivity = (transition: EngineActivityTransition): void => {
       if (["chat", "resume_chat", "resume_inherited_chat"].includes(transition.method) && transition.state === "running") {
         const ownership = this.liveChatTurns.get(chatTurnKey(id, turnId));
         if (ownership) ownership.chatDispatched = true;
       }
       const normalized = neuralChatRuntimeActivity(transition);
-      if (normalized) onStream?.(normalized);
+      if (normalized) (pending ? pending.stream : onStream)?.(normalized);
     };
     const activityContext = {
       requestId: turnId,
@@ -7024,16 +9250,22 @@ export class BrainService {
     signal?.throwIfAborted();
     this.chatSteerAdmissionBoundary(id, turnId);
     onNeuralRequestStarted?.();
+    const bestWorkDeferredStart = bestWorkDeferredHandoff && this.bestWorkCheckpointStartAvailable();
     const workerResult = await this.engine.requestStream<WorkerChatResult>(
-      inheritedExecutionId ? "resume_inherited_chat" : resume ? "resume_chat" : "chat",
+      originalMethod,
       resume ? { brainId: id, storagePath: brainDirectory, ...(inheritedExecutionId ? { executionId: inheritedExecutionId } : { checkpointId: resume.checkpointId }), toolSchemas,
-        pendingObservations: [...(this.suspendedObservations.get(chatTurnKey(id, turnId))?.values() ?? [])] } : {
+        ...(bestWorkDeferredHandoff ? { bestWorkDeferredHandoff: true } : {}),
+        ...(bestWorkDeferredStart ? { bestWorkDeferredStart: true } : {}),
+        pendingObservations: [...(this.suspendedObservations.get(chatTurnKey(id, turnId))?.values() ?? [])],
+        pendingNoResultActions: [...(this.suspendedActionSettlements.get(chatTurnKey(id, turnId)) ?? [])] } : {
         brainId: id,
         input: message,
         toolSchemas,
         config: brain.config,
         onlineLearning: brain.config.onlineLearning,
         storagePath: brainDirectory,
+        ...(bestWorkDeferredHandoff ? { bestWorkDeferredHandoff: true } : {}),
+        ...(bestWorkDeferredStart ? { bestWorkDeferredStart: true } : {}),
         ...(taskAttachments.length ? { taskAttachments } : {}),
         ...(appInput ? { appInput } : {}),
         ...(nativeAudioInput ? { nativeAudioInput } : {}),
@@ -7043,28 +9275,7 @@ export class BrainService {
           ? {}
           : { maxNewTokens: responseTokenBudget })
       },
-      (event) => {
-        const normalized = normalizeChatEngineEvent(event, id, { turnId, input: message, ...(appInput ? { inputProvenance: appInput.provenance } : {}), ...(nativeAudioInput ? { nativeAudioInput } : {}) });
-        if (!normalized) return;
-        if (normalized.type === "chat-input-accepted" && taskAttachmentHandles.length) {
-          normalized.humanMessage = this.taskAttachmentMessage(normalized.humanMessage, taskAttachmentHandles);
-          normalized.inputReceipt = normalized.humanMessage.inputReceipt ?? normalized.inputReceipt;
-        }
-        if (normalized.type === "chat-phase") {
-          const ownership = this.liveChatTurns.get(chatTurnKey(id, turnId));
-          if (ownership) ownership.outputEnded = true;
-        }
-        if (normalized.type === "modality-preview" && this.mediaArtifacts) {
-          const leased = this.mediaArtifacts.leasePreview(
-            id,
-            `action:${id}:${normalized.actionId ?? turnId}`,
-            normalized.preview
-          );
-          if (!leased) return;
-          normalized.preview = leased;
-        }
-        onStream?.(normalized);
-      },
+      forwardEvent,
       // A response can be visible before online learning and an atomic save
       // finish. Do not discard that valid work because a large local brain
       // crosses an arbitrary wall clock; Cancel still aborts this exact turn.
@@ -7072,20 +9283,39 @@ export class BrainService {
       signal,
       turnId,
       "foreground",
-      { ...activityContext, beforeDispatch: () => this.chatSteerAdmissionBoundary(id, turnId) }
+      { ...activityContext, ...(pending ? { chatOutputReceive: pending.expectation } : {}),
+        beforeDispatch: () => this.chatSteerAdmissionBoundary(id, turnId) }
     );
     if (workerResult.suspended === true) {
       const frontier = workerResult.resume;
       if (workerResult.turnCommitted !== false || workerResult.brainId !== id || workerResult.turnId !== turnId ||
           workerResult.inputSha256 !== inputSha256 || !frontier || frontier.turnId !== turnId ||
           frontier.inputSha256 !== inputSha256 || frontier.exactSupportedResume !== true ||
-          frontier.phase !== "native-text-token-boundary" || !frontier.checkpointId ||
+          (frontier.phase !== "native-text-token-boundary" && (inheritedExecutionId !== undefined || !isLocalNonEffectResumeFrontier(frontier))) || !frontier.checkpointId ||
           [frontier.lastStreamSequence, frontier.sampledTokens, frontier.publishedTokens].some((value) => !Number.isSafeInteger(value) || value < 0)) {
         throw new Error("The worker did not provide an exact owned suspension frontier.");
       }
-      return { suspended: true, resume: frontier };
+      const actionId = workerResult.bestWorkEffectActionId;
+      if (actionId !== undefined && (!bestWorkDeferredHandoff || frontier.phase !== "native-text-token-boundary" ||
+          typeof actionId !== "string" || !/^[a-f0-9]{32}$/.test(actionId)))
+        throw new Error("Invalid native Best Work handoff identity.");
+      if (pending) { await pending.expectation.retryCleanup(); this.forgetWorkingChatOutput(pending); }
+      return { suspended: true, resume: frontier, ...(actionId === undefined ? {} : { bestWorkEffectActionId: actionId }) };
     }
+    if (workerResult.chatDelivery !== undefined) {
+      if (!pending) throw new Error("The committed reply has no original Main output expectation.");
+      return this.inChatOutputWriter(pending, () => this.finishPendingChatOutput(pending, workerResult));
+    }
+    if (pending) throw new Error("The managed Worker completion has no original admitted output body; legacy receipt recovery cannot replace it.");
     signal?.throwIfAborted();
+    return this.projectChatOutput(brain, workerResult, turnId,
+      { input: message, taskAttachments: taskAttachmentHandles, appInput, nativeAudioInput }, inheritedExecutionId);
+  }
+
+  private async projectChatOutput(brain: BrainDocument, workerResult: WorkerChatResult, turnId: string,
+    projection: PendingChatOutput["projection"], inheritedExecutionId?: string, pending?: PendingChatOutput): Promise<ChatResult> {
+    const id = brain.id, message = projection.input, taskAttachmentHandles = projection.taskAttachments;
+    const { appInput, nativeAudioInput } = projection, inputSha256 = expectedChatInputHash(message, nativeAudioInput);
     const noReply = workerResult.noReply === true;
     if (noReply && [workerResult.text, workerResult.response, workerResult.content]
       .some((candidate) => candidate !== undefined && candidate !== "")) {
@@ -7105,7 +9335,11 @@ export class BrainService {
         response: generated,
         ...(appInput ? { inputProvenance: appInput.provenance } : {}),
         ...(nativeAudioInput ? { nativeAudioInput } : {}),
-        ...(inheritedExecutionId ? { inheritedInputAlias: await this.inheritedInputAlias(id, inheritedExecutionId, turnId, message) } : {})
+        ...(inheritedExecutionId ? { inheritedInputAlias: pending
+          // The admitted receive proof already authenticated this exact alias
+          // against the selected ROOT parent + indexed historical human row.
+          ? workerResult.inheritedInputAlias as InheritedInputAlias
+          : await this.inheritedInputAlias(id, inheritedExecutionId, turnId, message) } : {})
       }
     );
     if (inheritedExecutionId && !authoritativePresentation) throw new Error("The inherited turn has no exact root-owned completion receipt.");
@@ -7136,7 +9370,8 @@ export class BrainService {
         authoritativePresentation.inferenceCount
       );
     }
-    result.proposedActions = parseModelActions("", workerResult?.actions);
+    result.proposedActions = pending ? this.projectRetainedChatActions(pending, workerResult.actions)
+      : parseModelActions("", workerResult?.actions);
     result.publicTextBinding = normalizePublicReplyTextBinding(workerResult.publicTextBinding ?? workerResult.trace?.public_reply_text_binding);
     if (workerResult.steered === true) result.generationEnd = "steered";
     if (workerResult.nativeStopped === true) result.generationEnd = "native-stop";
@@ -7190,18 +9425,128 @@ export class BrainService {
     return result;
   }
 
+  private projectRetainedChatActions(pending: PendingChatOutput, raw: unknown): StructuredAction[] {
+    const actions: StructuredAction[] = [];
+    const add = (value: unknown): void => {
+      const action = normalizeStructuredAction(value, "brain");
+      if (!action) throw new Error("An original proposal needs review because its typed action is invalid; its complete source is retained.");
+      const disposition = Object.freeze(action.actionId ? { state: "original-live" as const }
+        : { state: "review" as const, reason: "Review required · original native identity unavailable" });
+      this.chatOutputActionOwners.set(action, { pending, guard: captureChatOutputProjection(action), disposition });
+      actions.push(action);
+    };
+    // Do not operand-deduplicate two genuine, different native action IDs.
+    if (Array.isArray(raw)) for (const value of raw) add(value);
+    else if (raw !== undefined) add(raw);
+    return actions;
+  }
+
+  async attachIdleSpeechPresentation(brainId: string, subscription: IdleSpeechSubscriptionOwner,
+    publish?: (event: IdleSpeechStreamEvent) => void): Promise<{ requested: boolean }> {
+    if (subscription.constructor !== IdleSpeechSubscriptionOwner) throw new Error("Idle presentation requires an actual renderer subscription.");
+    subscription.require(brainId);
+    const flight = this.idleFlights.get(brainId);
+    if (!flight) {
+      if (!publish || !this.instanceLifecycle?.canRun(brainId)) return { requested: false };
+      const requestId = `idle-display-${randomUUID()}`;
+      const relay = new IdleSpeechStreamRelay(brainId, requestId, value => {
+        subscription.require(brainId); publish(value);
+      });
+      let sourceError: Error | undefined;
+      const onEvent = (event: EngineEvent): void => {
+        try { subscription.require(brainId); relay.consume(event); }
+        catch (error) { sourceError ??= error instanceof Error ? error : new Error(String(error)); }
+      };
+      this.engine.on("event", onEvent);
+      try {
+        const result = await this.engine.requestSavedIdleSpeechPresentation(brainId, this.repository.brainDirectory(brainId), requestId, subscription.signal);
+        subscription.require(brainId);
+        if (sourceError) throw sourceError;
+        relay.requireSavedProjection(result.found);
+        if (result.found) relay.finish("paused", true);
+        return { requested: result.found };
+      } catch (error) {
+        try { subscription.require(brainId); relay.finish("failed"); } catch { /* Stale subscription gets no projection. */ }
+        throw error;
+      } finally { this.engine.off("event", onEvent); }
+    }
+    if (flight.controller.signal.aborted) return { requested: false };
+    try {
+      const result = await this.engine.requestIdleSpeechPresentation(brainId, flight.requestId);
+      subscription.require(brainId);
+      return result;
+    } catch (error) {
+      if (error instanceof IdleSpeechOwnerUnavailableError) return { requested: false };
+      throw error;
+    }
+  }
+
   async idleCycle(
     brainId: string,
-    minimumIdleSeconds = 45
+    minimumIdleSeconds = 45,
+    onIdleSpeech?: (event: IdleSpeechStreamEvent) => void
   ): Promise<IdleCycleResult> {
-    return withBrainWrite(this.repository, brainId, () =>
-      this.idleCycleUnlocked(brainId, minimumIdleSeconds)
-    );
+    if (this.nativeUnlearningChatBoundary?.isActive(brainId)) return { brainId, ran: false, reason: "foreground-work", actions: [] };
+    let settle!: () => void;
+    const flight: MainIdleFlight = { requestId: `idle-${randomUUID()}`, controller: new AbortController(),
+      settled: new Promise<void>(resolve => { settle = resolve; }) };
+    if (this.idleFlights.has(brainId)) throw new Error("This brain already has an attached idle pass.");
+    // Register before joining the writer queue: a human arriving in that gap
+    // must be able to yield this not-yet-dispatched pass instead of deadlocking
+    // behind its future unbounded speech RPC.
+    this.idleFlights.set(brainId, flight);
+    try {
+      const result = await withBrainWrite(this.repository, brainId, async () => {
+        if (this.nativeUnlearningChatBoundary?.isActive(brainId)) return { brainId, ran: false, reason: "foreground-work" as const, actions: [] };
+        const previous = this.pendingIdleDeliveries.get(brainId);
+        if (previous?.receiveCleanupPending) {
+          // A failed projection has already unwound its private full-result
+          // frame. Retire only that actual receive holder before fetching the
+          // same immutable Worker body under a fresh allocation.
+          await this.engine.retireFailedIdleOutputReceive(previous.target);
+          previous.receiveCleanupPending = false;
+        }
+        let value: IdleCycleResult;
+        try { value = await this.idleCycleUnlocked(brainId, minimumIdleSeconds, flight, onIdleSpeech); }
+        catch (error) {
+          const pending = this.pendingIdleDeliveries.get(brainId);
+          if (pending && !pending.projected) {
+            pending.receiveCleanupPending = true;
+            try {
+              // No host receipt: the exact Worker result remains pending.
+              // false means admission never produced a completed holder, not
+              // that a different receive allocation has been authorized.
+              await this.engine.retireFailedIdleOutputReceive(pending.target);
+              pending.receiveCleanupPending = false;
+            } catch (cleanup) {
+              throw new AggregateError([error, cleanup], "The original idle output is retained while its previous receive allocation awaits cleanup.");
+            }
+          }
+          throw error;
+        }
+        if (flight.delivery) {
+          // The private full-result frame has returned. Keep this same writer
+          // through actual receive retirement so another lifecycle/settings
+          // change cannot detach its allocation in the intervening gap.
+          await this.engine.endIdleOutputReceive(flight.delivery);
+          const pending = this.pendingIdleDeliveries.get(brainId);
+          if (!pending?.workerReceipted || !sameIdleOutputDelivery(pending.target, flight.delivery))
+            throw new Error("Idle receive retirement lost its actual main/worker projection receipt.");
+          this.pendingIdleDeliveries.delete(brainId);
+        }
+        return value;
+      });
+      return result;
+    }
+    catch (error) { flight.error = error; throw error; }
+    finally { if (this.idleFlights.get(brainId) === flight) this.idleFlights.delete(brainId); settle(); }
   }
 
   private async idleCycleUnlocked(
     brainId: string,
-    minimumIdleSeconds: number
+    minimumIdleSeconds: number,
+    flight: MainIdleFlight,
+    onIdleSpeech?: (event: IdleSpeechStreamEvent) => void
   ): Promise<IdleCycleResult> {
     const brain = await this.repository.get(brainId);
     if (brain.readiness.state !== "ready") {
@@ -7213,7 +9558,17 @@ export class BrainService {
       };
     }
     if (!this.instanceLifecycle.canRun(brainId)) return { brainId, ran: false, reason: "instance-unloaded", actions: [] };
-    await this.preflightStart(brainId);
+    const pendingDelivery = this.pendingIdleDeliveries?.get(brainId);
+    if (pendingDelivery?.projected) {
+      if (!pendingDelivery.workerReceipted) {
+        await this.engine.acknowledgeIdleOutputDelivery(pendingDelivery.target, this.repository.brainDirectory(brainId), new AbortController().signal);
+        pendingDelivery.workerReceipted = true;
+      }
+      flight.delivery = pendingDelivery.target;
+      pendingDelivery.relay?.finish(pendingDelivery.completionState ?? "complete", true);
+      return { brainId, ran: false, actions: [] };
+    }
+    if (!pendingDelivery) await this.preflightStart(brainId);
     if (
       !Number.isFinite(minimumIdleSeconds) ||
       minimumIdleSeconds < 0 ||
@@ -7222,8 +9577,22 @@ export class BrainService {
       throw new Error("Invalid idle cognition interval.");
     }
     let worker: WorkerIdleCycleResult;
+    if (flight.controller.signal.aborted) return { brainId, ran: false, reason: "foreground-work", actions: [] };
+    const relay = new IdleSpeechStreamRelay(brainId, flight.requestId, onIdleSpeech);
+    let streamError: Error | undefined;
+    const onEvent = (event: EngineEvent): void => {
+      try { relay.consume(event); }
+      catch (error) {
+        streamError ??= error instanceof Error ? error : new Error(String(error));
+        // Request the existing preserved safe boundary; never replace/kill the
+        // resident worker because a display reconstruction was rejected.
+        flight.controller.abort(streamError);
+      }
+    };
+    this.engine.on?.("event", onEvent);
     try {
-      worker = await this.engine.request<WorkerIdleCycleResult>(
+      worker = pendingDelivery ? await this.engine.requestIdleOutputDelivery(pendingDelivery.target,
+        this.repository.brainDirectory(brainId), flight.controller.signal) as WorkerIdleCycleResult : await this.engine.request<WorkerIdleCycleResult>(
         "idle_cycle",
         {
           brainId,
@@ -7236,11 +9605,31 @@ export class BrainService {
         // foreground work. Its wall-clock age must not create a worker-restart
         // loop while a large local checkpoint is healthy and still computing.
         ENGINE_REQUEST_NO_DEADLINE,
-        undefined,
-        "background"
+        flight.controller.signal,
+        "background",
+        { requestId: flight.requestId, brainId, owner: "idle", label: "Prompt-free idle cognition",
+          beforeDispatch: () => { if (flight.controller.signal.aborted) throw new BackgroundRequestDeferredError("idle_cycle"); } }
       );
+      if (worker.idleDelivery !== undefined) {
+        const target = checkedIdleOutputDelivery(worker.idleDelivery, brainId);
+        if (pendingDelivery ? !sameIdleOutputDelivery(target, pendingDelivery.target) : target.originalRequestId !== flight.requestId)
+          throw new Error("Idle output delivery has another actual original flight.");
+        this.pendingIdleDeliveries.set(brainId, { target, control: pendingDelivery?.control ?? flight.control, projected: false,
+          relay: pendingDelivery?.relay ?? relay });
+        if (pendingDelivery?.control) flight.control = pendingDelivery.control;
+      } else if (pendingDelivery) throw new Error("Idle result retry omitted its original delivery target.");
+      if (streamError) throw streamError;
     } catch (error) {
-      if (error instanceof BackgroundRequestDeferredError) {
+      relay.finish("failed");
+      const delivery = pendingIdleOutputDelivery(error, brainId);
+      if (delivery && pendingDelivery && !sameIdleOutputDelivery(delivery, pendingDelivery.target))
+        throw new Error("Idle recovery refused a changed original delivery target.");
+      if (delivery) this.pendingIdleDeliveries.set(brainId, { target: delivery,
+        control: pendingDelivery?.control ?? flight.control, projected: pendingDelivery?.projected ?? false,
+        relay: pendingDelivery?.relay ?? relay });
+      if (error instanceof BackgroundRequestDeferredError ||
+          flight.controller.signal.reason instanceof BackgroundRequestDeferredError && error instanceof Error &&
+          error.constructor === Error && error.message === 'Worker request "idle_cycle" was cancelled.') {
         return {
           brainId,
           ran: false,
@@ -7249,30 +9638,82 @@ export class BrainService {
         };
       }
       throw error;
+    } finally { this.engine.off?.("event", onEvent); }
+    if (worker.idleDelivery !== undefined) {
+      const delivery = checkedIdleOutputDelivery(worker.idleDelivery, brainId);
+      const source = worker.trace?.idleSpeech;
+      if (worker.ran !== true || !source || source.jobId !== delivery.jobId || source.promptFree !== true ||
+          source.cognitionRepeated !== false || !Array.isArray(worker.actions) || worker.actions.length > 1 ||
+          worker.actions.some(value => {
+            const action = objectRecord(value), args = objectRecord(action?.arguments);
+            return action?.kind !== "talk" || typeof args?.message !== "string" || args.idleJobId !== delivery.jobId;
+          })) throw new Error("Idle result delivery cannot replay external effects or omit original speech.");
     }
-    const actions: StructuredAction[] = parseModelActions(
+    if (worker.idleHandoff !== undefined) {
+      if (!flight.control) throw new Error("Idle handoff has no matching main-owned human direction.");
+      flight.receipt = checkedIdleHandoffReceipt(worker.idleHandoff, flight.control);
+      await this.verifyIdleHandoff(brainId, flight.receipt, true);
+    }
+    let actions: StructuredAction[] = parseModelActions(
       "",
       worker.actions
     ).map((action) => ({ ...action, source: "organic" }));
+    if (worker.idleDelivery !== undefined && actions.some(action => action.kind !== "talk"))
+      throw new Error("Idle result delivery cannot replay external effects.");
+    if (flight.receipt?.format === "omni-idle-speech-handoff") {
+      const receipt = flight.receipt;
+      for (const action of actions.filter(action => action.kind === "talk")) {
+        const content = action.arguments.message;
+        if (action.arguments.idleJobId !== receipt.jobId || typeof content !== "string" ||
+            Buffer.byteLength(content, "utf8") !== receipt.publishedUtf8Bytes || sha256(content) !== receipt.prefixSha256) {
+          throw new Error("Idle handoff talk projection differs from its committed original prefix.");
+        }
+      }
+      // The authenticated ledger prefix is already projected byte-for-byte.
+      // Do not append/trim it again or dispatch a duplicate talk action.
+      actions = actions.filter(action => action.kind !== "talk");
+    }
     if (worker.ran) {
       const spontaneous = actions.find((action) => action.kind === "talk");
       const rawSpontaneous = spontaneous?.arguments.message;
       if (typeof rawSpontaneous === "string") {
-        const content = cleanMessage(rawSpontaneous);
-        brain.messages.push({
-          id: randomUUID(),
+        const source = worker.trace?.idleSpeech;
+        const content = source ? rawSpontaneous : cleanMessage(rawSpontaneous);
+        const proposedJob = spontaneous?.arguments.idleJobId;
+        if (source !== undefined || proposedJob !== undefined) {
+          if (!source || Object.keys(source).sort().join(",") !== "cognitionRepeated,generatedTokens,jobId,promptFree,stopReason" ||
+              !/^[a-f0-9]{32}$/.test(source.jobId) || proposedJob !== source.jobId ||
+              source.promptFree !== true || source.cognitionRepeated !== false ||
+              !Number.isSafeInteger(source.generatedTokens) || source.generatedTokens < 1 ||
+              !["learned-boundary", "native-action-stop"].includes(source.stopReason) ||
+              !worker.trace || !/^[a-f0-9]{32}$/.test(worker.trace.id) ||
+              !Number.isFinite(Date.parse(worker.trace.createdAt))) {
+            throw new Error("Idle speech delivery lost its exact original job/trace boundary.");
+          }
+        }
+        // The existing append-only ledgers deduplicate by their indexed IDs.
+        // Retries reuse exact job/time/payload, never scan operational history
+        // or mint a second conversation message after a lost acknowledgement.
+        const createdAt = source ? worker.trace!.createdAt : new Date().toISOString();
+        const row: ChatMessage = {
+          id: source?.jobId ?? randomUUID(),
           role: "brain",
           content,
-          createdAt: new Date().toISOString(),
+          createdAt,
           traceId: worker.trace?.id,
           runtime: "adaptive-core",
           status: "complete"
-        });
-        brain.journal = [
+        };
+        const existing = source ? brain.messages.filter(value => value.id === source.jobId) : [];
+        if (existing.length && (existing.length !== 1 || existing[0]!.content !== row.content || existing[0]!.createdAt !== row.createdAt ||
+            existing[0]!.traceId !== row.traceId || existing[0]!.role !== "brain"))
+          throw new Error("Idle retry differs from its already-projected original job.");
+        if (!existing.length) brain.messages.push(row);
+        if (!source || !(brain.journal ?? []).some(value => value.id === `idle-speech:${source.jobId}`)) brain.journal = [
           ...(brain.journal ?? []),
           {
-            id: randomUUID(),
-            createdAt: new Date().toISOString(),
+            id: source ? `idle-speech:${source.jobId}` : randomUUID(),
+            createdAt,
             kind: "reflection",
             summary: "Spoke from prompt-free idle cognition.",
             detail:
@@ -7289,8 +9730,29 @@ export class BrainService {
       }
       await this.repository.save(brain);
     }
+    if (worker.idleDelivery !== undefined) {
+      const delivery = this.pendingIdleDeliveries.get(brainId);
+      if (!delivery) throw new Error("Idle delivery lost its actual main projection custody.");
+      delivery.completionState = flight.receipt?.format === "omni-idle-speech-handoff" ? "steered" : "complete";
+      delivery.projected = true;
+      await this.engine.acknowledgeIdleOutputDelivery(delivery.target, this.repository.brainDirectory(brainId), new AbortController().signal);
+      delivery.workerReceipted = true;
+      flight.delivery = delivery.target;
+      if (delivery.relay && delivery.relay !== relay) delivery.relay.finish(delivery.completionState, true);
+      // The original speech is already in its indexed conversation row.
+      actions = [];
+    }
+    relay.finish(worker.ran ? flight.receipt?.format === "omni-idle-speech-handoff" ? "steered" : "complete" : "paused",
+      worker.idleSpeech?.durable);
+    if (worker.idleDelivery !== undefined) {
+      // Rich original metadata remains in its source/committed ledgers. The
+      // receive phase may now end after this frame: do not send an unbounded
+      // runtime card/trace onward through Ponder, IPC or a later action result.
+      return { brainId, ran: worker.ran === true, actions: [] };
+    }
+    const { idleHandoff: _mainHandoff, idleDelivery: _mainDelivery, ...publicWorker } = worker;
     return {
-      ...worker,
+      ...publicWorker,
       brainId,
       ran: worker.ran === true,
       actions
@@ -7351,11 +9813,14 @@ export class BrainService {
         id: randomUUID(),
         createdAt: new Date().toISOString(),
         kind: "learning",
-        summary: `Integrated ${request.direction} feedback through neural STDP.`,
+        summary: worker.localEligibility
+          ? `Integrated ${request.direction} feedback through recorded earlier-activity local plasticity.`
+          : `Integrated ${request.direction} feedback through neural STDP.`,
         detail:
           `trace=${message.traceId ?? "none"}; ` +
-          `synapses=${worker.synapseChecksumBefore?.slice(0, 12) ?? "unknown"}→` +
-          `${worker.synapseChecksumAfter?.slice(0, 12) ?? "unknown"}; ` +
+          (worker.localEligibility
+            ? `parameters=${worker.parameterChecksumBefore?.slice(0, 12) ?? "unknown"}→${worker.parameterChecksumAfter?.slice(0, 12) ?? "unknown"}; approximate-local-eligibility; historical-bptt=false; `
+            : `synapses=${worker.synapseChecksumBefore?.slice(0, 12) ?? "unknown"}→${worker.synapseChecksumAfter?.slice(0, 12) ?? "unknown"}; `) +
           "reward-model=false; rlhf=false"
       }
     ];
@@ -7406,10 +9871,16 @@ export class BrainService {
     signal?: AbortSignal,
     priority: "foreground" | "background" = "foreground"
   ): Promise<ToolRouteLearningResult> {
+    if (isNativeUnlearningAction(outcome)) return { processed: false, applied: false, duplicate: false, ready: false, steps: 0,
+      reason: "Unlearning requests and private verification evidence are excluded from automatic result learning." };
     return withBrainWrite(this.repository, brainId, async () => {
+      if (priority === "background" && this.nativeUnlearningSourcePauses.has(brainId))
+        throw new Error("Automatic route learning waits for the selected brain's unlearning source boundary.");
       if (!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(outcome.eventId)) {
         throw new Error("The confirmed tool event ID is invalid.");
       }
+      if (outcome.chatTurnId !== undefined && (typeof outcome.chatTurnId !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(outcome.chatTurnId))) throw new Error("The confirmed tool-route turn is invalid.");
       const utterance = outcome.utterance.replace(/\0/g, "").trim();
       const toolId = outcome.toolId.trim();
       const action = outcome.action.trim();
@@ -7424,7 +9895,7 @@ export class BrainService {
       ) {
         throw new Error("Confirmed tool arguments must be a typed object.");
       }
-      if (priority === "background" && brainId !== this.completedActionLearningOwner) throw new Error("Tool-route evidence remains dormant for this identity.");
+      if (priority === "background" && !this.ownsCompletedActionLearning(brainId)) throw new Error("Tool-route evidence remains dormant for this identity.");
       await this.preflightStart(brainId, { selectActiveRuntime: priority !== "background" });
       signal?.throwIfAborted();
       const worker = await this.engine.request<{
@@ -7437,6 +9908,7 @@ export class BrainService {
           brainId,
           storagePath: this.repository.brainDirectory(brainId),
           eventId: outcome.eventId,
+          ...(outcome.chatTurnId ? { chatTurnId: outcome.chatTurnId } : {}),
           utterance,
           toolId,
           action,
@@ -7542,6 +10014,41 @@ export class BrainService {
     }, signal);
   }
 
+  /** Explicit short-fact command. One native commit owns both exact current
+   * context and ordinary weight learning; no synthetic chat turn or Load. */
+  async teachFact(value: TeachFactRequest): Promise<TeachFactResult> {
+    const request = normalizeTeachFactRequest(value);
+    this.requireInstanceLoaded(request.brainId);
+    return withBrainWrite(this.repository, request.brainId, async () => {
+      this.requireInstanceLoaded(request.brainId);
+      if (this.pendingChatOutputs.has(request.brainId)) throw new Error("Finish or recover the retained reply before teaching a fact. Your fact can be retried afterward.");
+      let brain = await this.repository.get(request.brainId);
+      if (brain.readiness.state !== "ready") throw new Error("Finish initial learning before using Teach.");
+      const worker = await this.engine.teachFact({ ...request, storagePath: this.repository.brainDirectory(request.brainId) },
+        undefined, () => this.requireInstanceLoaded(request.brainId)) as WorkerIngestResult & { teachFactReceipt?: unknown };
+      const receipt = checkedTeachFactReceipt(worker.teachFactReceipt, request);
+      // The native commit already happened. Persist its host receipt even if
+      // the originating UI closes; replay of the same request must not learn twice.
+      brain = await this.repository.get(request.brainId);
+      synchronizeWorkerSummary(brain, worker);
+      const sourceId = `teach-${sha256(`${request.brainId}\0${request.requestId}`).slice(0, 48)}`;
+      if (!brain.trainingSources.some(source => source.id === sourceId)) {
+        const source: TrainingSource = { id: sourceId, name: "Taught fact", kind: "text",
+          bytes: Buffer.byteLength(request.text, "utf8"), contentHash: receipt.contentSha256, rawTextRetained: false,
+          importedAt: new Date().toISOString(), learnedIdeas: coverageCount(worker.source?.learned_ideas, 0),
+          learnedConcepts: coverageCount(worker.source?.learned_concepts, 0),
+          learnedSynapses: coverageCount(worker.source?.synaptic_update_events ?? worker.source?.plasticity_events, 0),
+          learnedParameterSteps: receipt.learning.parameterSteps, parametersChanged: workerParametersChanged(worker) };
+        brain.trainingSources.push(source);
+        brain.journal = [...(brain.journal ?? []), { id: sourceId, createdAt: source.importedAt, kind: "learning",
+          summary: "Taught a short fact into current context and neural weights.",
+          detail: `requestId=${request.requestId}; contentHash=${receipt.contentSha256}; characters=${receipt.characters}; tokens=${receipt.tokenCount}` }];
+      }
+      brain = await this.repository.save(brain);
+      return { brain, receipt };
+    });
+  }
+
   /**
    * Trusted background integration learning for an identity that is already
    * Load'ed. The second lifecycle check runs under the neural writer so an
@@ -7551,7 +10058,8 @@ export class BrainService {
     brainId: string,
     experience: StructuredNeuralExperience,
     signal?: AbortSignal,
-    beforeAdmission?: () => Promise<void>
+    beforeAdmission?: () => Promise<void>,
+    options?: { policy: "encode" }
   ): Promise<IngestResult> {
     this.requireInstanceLoaded(brainId);
     return withBrainWrite(this.repository, brainId, async () => {
@@ -7559,7 +10067,7 @@ export class BrainService {
       signal?.throwIfAborted();
       await beforeAdmission?.();
       signal?.throwIfAborted(); this.requireInstanceLoaded(brainId);
-      return this.learnStructuredExperienceUnlocked(brainId, experience, signal, { loadedOnly: true, beforeAdmission });
+      return this.learnStructuredExperienceUnlocked(brainId, experience, signal, { loadedOnly: true, beforeAdmission, policy: options?.policy });
     }, signal);
   }
 
@@ -7567,13 +10075,14 @@ export class BrainService {
     brainId: string,
     experience: StructuredNeuralExperience,
     signal?: AbortSignal,
-    admission?: { loadedOnly: true; beforeAdmission?: () => Promise<void> }
+    admission?: { loadedOnly: true; beforeAdmission?: () => Promise<void>; policy?: "encode" }
   ): Promise<IngestResult> {
     if (admission?.loadedOnly) this.requireInstanceLoaded(brainId);
     else await this.preflightStart(brainId);
     signal?.throwIfAborted();
+    const policy = admission?.policy ?? "pretrain";
     const content = experience.content.replace(/\0/g, "").trim();
-    if (!content || Buffer.byteLength(content) > 64 * 1024 * 1024) {
+    if (!content || (policy !== "encode" && Buffer.byteLength(content) > 64 * 1024 * 1024)) {
       throw new Error("Structured neural experience is empty or too large for one transaction.");
     }
     const contentHash = sha256(content);
@@ -7600,7 +10109,7 @@ export class BrainService {
         text: content,
         name: experience.name.slice(0, 500),
         kind: "text",
-        policy: "pretrain",
+        policy,
         contentHash,
         storagePath: this.repository.brainDirectory(brainId)
       },
@@ -7627,7 +10136,7 @@ export class BrainService {
       importedAt: new Date().toISOString(),
       rawTextRetained: false,
       contentHash,
-      policy: "pretrain",
+      policy,
       provenanceUrl: experience.provenanceUrl,
       license: experience.license,
       licenseUrl: experience.licenseUrl
@@ -8149,7 +10658,7 @@ export class BrainService {
           onProgress: (value, message, detail) => onWorkerProgress(value, message, { pluginParser: detail }) });
         if (prepared.provenance.inputMediaType !== entry.sourceMediaType?.value) throw new Error("Prepared parser MIME provenance differs from the exact selected source.");
       }
-      await this.engine.claimForeground?.();
+      await this.engine.claimForeground?.(brainId);
       const result = await withBrainWrite(this.repository, brainId, () =>
         this.ingestOnePathUnlocked(
           brainId,
@@ -9568,67 +12077,25 @@ export class BrainService {
 
   async importUrl(
     request: ImportUrlRequest,
-    options: { initializing?: boolean } = {}
+    options: { initializing?: boolean } = {},
+    operation?: BrainStorageOperationHooks
   ): Promise<BrainDocument> {
-    const downloaded = await this.downloadCatalogArtifactToFile(request);
+    const downloaded = await this.downloadCatalogArtifactToFile(request, operation);
     try {
-      return await this.repository.importBundle(downloaded.path, options);
+      operation?.signal.throwIfAborted();
+      return await this.repository.importBundle(downloaded.path, options, operation);
     } finally {
       await rm(downloaded.temporaryDirectory, { recursive: true, force: true });
     }
   }
 
   private async downloadCatalogArtifactToFile(
-    request: ImportUrlRequest
+    request: ImportUrlRequest,
+    operation?: BrainStorageOperationHooks
   ): Promise<{ path: string; finalUrl: URL; temporaryDirectory: string }> {
-    const url = new URL(request.url);
-    const expected = request.expectedSha256?.trim().toLocaleLowerCase();
-    if (expected && !/^[a-f0-9]{64}$/.test(expected)) {
-      throw new Error("Expected SHA-256 must be 64 hexadecimal characters.");
-    }
     await this.repository.initialize();
-    const controller = new AbortController();
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
-    const refreshIdleTimeout = (): void => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(
-        () => controller.abort(new Error("Catalog download stalled.")),
-        120_000
-      );
-      idleTimer.unref?.();
-    };
-    refreshIdleTimeout();
-    try {
-      const response = await safeFetch(url, {
-        signal: controller.signal,
-        headers: { Accept: "application/octet-stream, application/zip;q=0.9" }
-      });
-      if (!response.ok) throw new Error(`Catalog download failed with HTTP ${response.status}.`);
-      const finalUrl = new URL(response.url);
-      await assertSafeRemoteUrl(finalUrl);
-      const temporaryDirectory = await mkdtemp(
-        join(this.repository.root, ".catalog-download-")
-      );
-      const path = join(temporaryDirectory, "checkpoint.omni");
-      try {
-        await streamResponseToFile(
-          response,
-          path,
-          temporaryDirectory,
-          refreshIdleTimeout
-        );
-        const actual = await hashFile(path);
-        if (expected && actual !== expected) {
-          throw new Error("Catalog bundle checksum verification failed.");
-        }
-        return { path, finalUrl, temporaryDirectory };
-      } catch (error) {
-        await rm(temporaryDirectory, { recursive: true, force: true });
-        throw error;
-      }
-    } finally {
-      if (idleTimer) clearTimeout(idleTimer);
-    }
+    return downloadNativeBrainBundle(request, { root: this.repository.root, fetch: safeFetch,
+      validateFinalUrl: assertSafeRemoteUrl, operation });
   }
 
   private async downloadCatalogArtifact(
@@ -9661,53 +12128,16 @@ export class BrainService {
     return this.loadRecipeBuffer(data, finalUrl.toString());
   }
 
-  async installModalityPackBuffer(
-    brainId: string,
-    contents: Buffer,
-    sourceLabel: string
-  ): Promise<InstalledModalityPack> {
-    await this.repository.get(brainId);
-    const directory = this.repository.brainDirectory(brainId);
-    const staged = await stageModalityPack(directory, contents, sourceLabel);
-    try {
-      await this.engine.request<Record<string, unknown>>(
-        "install_modality_pack",
-        {
-          brainId,
-          storagePath: directory,
-          packPath: staged.packPath,
-          manifest: staged.manifest
-        },
-        300_000
-      );
-      await recordInstalledPack(directory, staged.result);
-      return staged.result;
-    } catch (error) {
-      await removeStagedPack(staged.stagingDirectory);
-      throw error;
-    }
-  }
-
-  async installModalityPackUrl(
-    brainId: string,
-    request: ImportUrlRequest
-  ): Promise<InstalledModalityPack> {
-    const { data, finalUrl } = await this.downloadCatalogArtifact(request);
-    return this.installModalityPackBuffer(
-      brainId,
-      data,
-      basename(finalUrl.pathname) || "modality.omnipack"
-    );
-  }
-
-  async listModalityPacks(brainId: string): Promise<InstalledModalityPack[]> {
-    await this.repository.get(brainId);
-    return listInstalledPacks(this.repository.brainDirectory(brainId));
-  }
-
   async listToolPermissions(brainId: string): Promise<ToolPermissionRecord[]> {
     const snapshot = await this.repository.toolPermissionSnapshot(brainId);
     return effectiveToolPermissions(snapshot.records);
+  }
+
+  /** Resolve only actual main-owned tier state, never generated operands. */
+  async ultraNativeToolTimingEnabled(brainId: string, turnId?: string): Promise<boolean> {
+    const active = turnId ? this.liveChatTurns.get(chatTurnKey(brainId, turnId)) : undefined;
+    if (active?.ultraNative !== undefined) return active.ultraNative;
+    return (await this.repository.get(brainId, false)).config.nativeArchitecture?.hardwareTier === "ultra-workstation";
   }
 
   async describeTools(brainId: string): Promise<import("../shared/toolDescriptions").ToolDescriptionPage> {
@@ -9908,8 +12338,11 @@ export class BrainService {
   private async loadStoredMergePlan(
     sourceBrainId: string,
     targetBrainId: string,
-    reviewToken: string
+    reviewToken: string,
+    includeRetainedContext: boolean
   ): Promise<MergePlan | undefined> {
+    this.requireInstanceLoaded(targetBrainId);
+    await this.preflightStart(targetBrainId);
     const evidence = await MergeEvidencePlan.openExisting(
       this.mergeEvidenceDirectory(targetBrainId),
       reviewToken
@@ -9929,6 +12362,7 @@ export class BrainService {
       descriptor.sourceBrainId !== sourceBrainId ||
       descriptor.targetBrainId !== targetBrainId ||
       descriptor.preview.reviewToken !== reviewToken ||
+      Boolean(descriptor.substrate.retainedContext) !== includeRetainedContext ||
       evidenceSummary.evidenceCount !== descriptor.newEvidence ||
       evidenceSummary.sourceBrainId !== sourceBrainId ||
       evidenceSummary.targetBrainId !== targetBrainId
@@ -9952,12 +12386,14 @@ export class BrainService {
           targetBrainId,
           targetStoragePath: this.repository.brainDirectory(targetBrainId),
           sourceBrainId,
-          sourceStoragePath: this.repository.brainDirectory(sourceBrainId)
+          sourceStoragePath: this.repository.brainDirectory(sourceBrainId),
+          ...(includeRetainedContext ? { includeRetainedContext } : {})
         },
-        600_000
+        600_000, undefined, "foreground", { requestId: `merge-preview-${randomUUID()}`, brainId: targetBrainId, owner: "system", label: "Reviewing owned fork overlay" }
       ),
       sourceBrainId,
-      targetBrainId
+      targetBrainId,
+      includeRetainedContext
     );
     if (!substrate || substrate.digest !== descriptor.substrate.digest) {
       throw new Error("The merge preview is stale. Review the branch overlay again.");
@@ -9976,9 +12412,12 @@ export class BrainService {
 
   private async buildMergePlan(
     sourceBrainId: string,
-    targetBrainId: string
+    targetBrainId: string,
+    includeRetainedContext = false
   ): Promise<MergePlan> {
     if (sourceBrainId === targetBrainId) throw new Error("A brain cannot merge into itself.");
+    this.requireInstanceLoaded(targetBrainId);
+    await this.preflightStart(targetBrainId);
     const [source, target] = await Promise.all([
       this.repository.get(sourceBrainId),
       this.repository.get(targetBrainId)
@@ -9990,12 +12429,14 @@ export class BrainService {
           targetBrainId,
           targetStoragePath: this.repository.brainDirectory(targetBrainId),
           sourceBrainId,
-          sourceStoragePath: this.repository.brainDirectory(sourceBrainId)
+          sourceStoragePath: this.repository.brainDirectory(sourceBrainId),
+          ...(includeRetainedContext ? { includeRetainedContext } : {})
         },
-        600_000
+        600_000, undefined, "foreground", { requestId: `merge-preview-${randomUUID()}`, brainId: targetBrainId, owner: "system", label: "Reviewing owned fork overlay" }
       ),
       sourceBrainId,
-      targetBrainId
+      targetBrainId,
+      includeRetainedContext
     );
     if (!substrate) {
       throw new Error(
@@ -10268,8 +12709,9 @@ export class BrainService {
         .reduce((sum, file) => sum + file.bytes, 0),
       files: publicFiles,
       conflicts: boundedConflicts,
-      note:
-        "Merge copies reviewed ideas, evidence, content-addressed files, and neural replay overlays. It never averages complete model weights."
+      note: substrate.retainedContext
+        ? `Merge includes ${substrate.retainedContext.addedTokens} new retained context tokens, alongside reviewed learned overlays. Existing parent context is kept.`
+        : "Merge copies reviewed ideas, evidence, content-addressed files, and neural replay overlays. It never averages complete model weights."
     };
     const storedDescriptor: StoredMergePlanDescriptor = {
       schemaVersion: 1,
@@ -10301,18 +12743,30 @@ export class BrainService {
     };
   }
 
-  async previewMerge(sourceBrainId: string, targetBrainId: string): Promise<AgentMergePreview> {
-    return (await this.buildMergePlan(sourceBrainId, targetBrainId)).preview;
+  async previewMerge(sourceBrainId: string, targetBrainId: string, assertCurrent?: () => Promise<void>, includeRetainedContext = false): Promise<AgentMergePreview> {
+    this.requireInstanceLoaded(targetBrainId);
+    await this.engine.claimForeground?.(targetBrainId);
+    await assertCurrent?.();
+    return withBrainWrite(this.repository, [sourceBrainId, targetBrainId], async () => {
+      await assertCurrent?.();
+      return (await this.buildMergePlan(sourceBrainId, targetBrainId, includeRetainedContext)).preview;
+    });
   }
 
   async merge(
     sourceBrainId: string,
     targetBrainId: string,
-    reviewToken: string
+    reviewToken: string,
+    assertCurrent?: () => Promise<void>,
+    includeRetainedContext = false
   ): Promise<BrainDocument> {
-    return withBrainWrite(this.repository, [sourceBrainId, targetBrainId], () =>
-      this.mergeUnlocked(sourceBrainId, targetBrainId, reviewToken)
-    );
+    this.requireInstanceLoaded(targetBrainId);
+    await this.engine.claimForeground?.(targetBrainId);
+    await assertCurrent?.();
+    return withBrainWrite(this.repository, [sourceBrainId, targetBrainId], async () => {
+      await assertCurrent?.();
+      return this.mergeUnlocked(sourceBrainId, targetBrainId, reviewToken, includeRetainedContext);
+    });
   }
 
   private async applyMergeEvidence(plan: MergePlan): Promise<void> {
@@ -10415,14 +12869,15 @@ export class BrainService {
   private async mergeUnlocked(
     sourceBrainId: string,
     targetBrainId: string,
-    reviewToken: string
+    reviewToken: string,
+    includeRetainedContext: boolean
   ): Promise<BrainDocument> {
     if (!/^[a-f0-9]{64}$/.test(reviewToken)) {
       throw new Error("A valid merge review token is required.");
     }
     const plan =
-      await this.loadStoredMergePlan(sourceBrainId, targetBrainId, reviewToken) ??
-      await this.buildMergePlan(sourceBrainId, targetBrainId);
+      await this.loadStoredMergePlan(sourceBrainId, targetBrainId, reviewToken, includeRetainedContext) ??
+      await this.buildMergePlan(sourceBrainId, targetBrainId, includeRetainedContext);
     if (plan.preview.reviewToken !== reviewToken) {
       throw new Error("The merge preview is stale. Review the branch overlay again.");
     }
@@ -10470,15 +12925,17 @@ export class BrainService {
         targetStoragePath: this.repository.brainDirectory(targetBrainId),
         sourceBrainId,
         sourceStoragePath: this.repository.brainDirectory(sourceBrainId),
-        expectedPreviewDigest: plan.substrate.digest
+        expectedPreviewDigest: plan.substrate.digest,
+        ...(includeRetainedContext ? { includeRetainedContext } : {})
       },
-      600_000
+      600_000, undefined, "foreground", { requestId: `merge-overlay-${randomUUID()}`, brainId: targetBrainId, owner: "system", label: "Applying reviewed fork overlay" }
       )
     );
     if (
       !mergedOverlay ||
       mergedOverlay.weightsAveraged !== false ||
-      mergedOverlay.reviewedDigest !== plan.substrate.digest
+      mergedOverlay.reviewedDigest !== plan.substrate.digest ||
+      includeRetainedContext && JSON.stringify(normalizeAgentMergeContext(mergedOverlay.retainedContext)) !== JSON.stringify(plan.substrate.retainedContext)
     ) {
       throw new Error(
         "The authoritative worker did not confirm the exact reviewed overlay digest."
@@ -10517,6 +12974,7 @@ export class BrainService {
           targetStateSha256: plan.substrate.targetStateSha256,
           mergedAt,
           strategy: "ideas-evidence-files-replay-overlay",
+          ...(plan.substrate.retainedContext ? { retainedContext: plan.substrate.retainedContext } : {}),
           wholeModelWeightsAveraged: false,
           evidence: {
             count: plan.newEvidence,
@@ -10563,7 +13021,7 @@ export class BrainService {
 
   async runtimeHealth(id: string): Promise<RuntimeHealth> {
     const brain = await this.repository.get(id);
-    const health = await this.engine.health();
+    const health = await this.engine.healthForBrain(id);
     return {
       runtime: brain.config.runtime,
       ready: health.ready,
@@ -10574,6 +13032,7 @@ export class BrainService {
 }
 
 export class RuntimeJobManager extends EventEmitter {
+  private readonly trainingLog: TrainingEventRecorder;
   private readonly jobs = new Map<string, JobRecord>();
   private readonly observationSessions = new Map<string, LiveObservationRecord>();
   private readonly initializingBrains = new Set<string>();
@@ -10590,6 +13049,12 @@ export class RuntimeJobManager extends EventEmitter {
     private readonly mediaArtifacts?: MediaArtifactRegistry
   ) {
     super();
+    this.trainingLog = new TrainingEventRecorder(typeof service.repository?.appendJournalProjection === "function"
+      ? (brainId, entries) => service.repository.appendJournalProjection(brainId, entries) : undefined, (brainId, warning) => {
+        const latest = [...this.jobs.values()].filter(job => job.brainId === brainId && ["training", "ingestion", "crawl"].includes(job.kind))
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
+        if (latest) this.emit("event", { job: { ...latest, trainingLogWarning: warning } } satisfies RuntimeJobEvent);
+      });
     engine.on("event", (event: EngineEvent) => this.consumeEngineEvent(event));
     engine.on("activity", (event: EngineActivityTransition) =>
       this.consumeEngineActivity(event)
@@ -10598,6 +13063,7 @@ export class RuntimeJobManager extends EventEmitter {
       const active = this.list(brainId).filter((job) => ["running", "cancelling"].includes(job.state));
       if (active.length) report({ kind: "checkpoint", label: "Waiting for the current learning/media job's supported checkpoint boundary" });
       await Promise.all(active.map((job) => this.jobOperations.get(job.id)).filter(Boolean));
+      await this.trainingLog.flush();
       for (const record of this.observationSessions.values()) {
         if (record.session.brainId !== brainId || !["active", "stopping"].includes(record.session.state)) continue;
         const source = record.session.permission.source;
@@ -10616,7 +13082,7 @@ export class RuntimeJobManager extends EventEmitter {
     return [...this.jobs.values()]
       .filter((job) => !brainId || job.brainId === brainId)
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
-      .map((job) => ({ ...job }));
+      .map((job) => ({ ...job, ...(this.trainingLog.warning(job.brainId) ? { trainingLogWarning: this.trainingLog.warning(job.brainId) } : {}) }));
   }
 
   resumeFullMergeIngestion(request: FullMergeResumeIngestionRequest, sourcePath: string): RuntimeJob {
@@ -10672,7 +13138,7 @@ export class RuntimeJobManager extends EventEmitter {
     ]);
     const current = this.jobs.get(jobId);
     if (!current) throw new Error("The runtime job was not found.");
-    if (terminal.has(current.state)) return { ...current };
+    if (terminal.has(current.state)) { await this.trainingLog.flush(); return { ...current }; }
     if (signal?.aborted) {
       await this.cancel(jobId);
       throw new Error("Runtime job was cancelled.");
@@ -10988,9 +13454,27 @@ export class RuntimeJobManager extends EventEmitter {
       `Generating ${normalizedRequest.modality}`
     );
     this.launch(job, async () => {
-      await this.service.preflightStart(normalizedRequest.brainId);
+      const retainedSelection = typeof normalizedRequest.neuralActionId === "string";
+      if (retainedSelection) await this.service.preflightStart(normalizedRequest.brainId, { selectActiveRuntime: false });
+      else await this.service.preflightStart(normalizedRequest.brainId);
       const signal = this.cancellationControllers.get(job.id)?.signal;
-      const inlineClaimRequired = await this.engine.awaitInlineArtifact(normalizedRequest as unknown as Record<string, unknown>, signal);
+      const storagePath = this.service.repository.brainDirectory(normalizedRequest.brainId);
+      let inlineClaimRequired = await this.engine.awaitInlineArtifact({ ...normalizedRequest, storagePath }, signal);
+      if (inlineClaimRequired instanceof InheritedImaginationContinuationClaim) {
+        // The existing loaded owner and resource epoch remain in force. The
+        // Worker verifies the current Parent/family and original permission;
+        // this status expectation is not an effect or neural Source grant.
+        if (!signal) throw new Error("Retained native media has no original cancellable job owner.");
+        inlineClaimRequired = await this.engine.continueInheritedImaginationClaim(inlineClaimRequired, signal);
+      }
+      if (inlineClaimRequired instanceof InheritedImaginationFileClaim) {
+        // The original neural thread already committed this artifact. A
+        // file-only control/read does not queue another generation behind its
+        // own active chat, and missing custody never falls back to generation.
+        return this.engine.claimInheritedImaginationArtifact(inlineClaimRequired, { ...normalizedRequest,
+          jobId: job.id, storagePath: this.service.repository.brainDirectory(normalizedRequest.brainId) }, signal);
+      }
+      if (retainedSelection) await this.service.preflightStart(normalizedRequest.brainId);
       const captureOrigin = this.mediaArtifacts?.captureOrigin(`job:${job.brainId}:${job.id}`);
       const spontaneousOutput = captureOrigin?.kind === "spontaneous" ? objectRecord(await this.engine.request("authorize_spontaneous_output", {
         brainId: job.brainId, jobId: job.id, origin: captureOrigin
@@ -11128,11 +13612,9 @@ export class RuntimeJobManager extends EventEmitter {
     this.service.requireInstanceLoaded?.(brain.id);
     const sessionId = randomUUID();
     const baseToolSchemas = this.service.neuralToolSchemas(brain);
-    const studioSchema = baseToolSchemas.find((schema) => schema.id === "studio.ui");
     const sessionToolSchemas = [
       ...baseToolSchemas
         .filter((schema) => schema.id !== "studio.ui" && schema.id !== "device.observe"),
-      ...(studioSchema ? [studioSchema] : []),
       {
         id: "device.observe",
         actions: ["configure", "snapshot"],
@@ -11207,7 +13689,7 @@ export class RuntimeJobManager extends EventEmitter {
       pending: new Set(),
       controls: new Map(),
       controlBurstFrames: new Map(),
-      workerPid: this.engine.pid
+      workerPid: this.engine.pidForBrain(brain.id)
     });
     this.publishObservation({
       type: "started",
@@ -11223,7 +13705,7 @@ export class RuntimeJobManager extends EventEmitter {
     if (!record || record.session.brainId !== request.brainId || record.session.state !== "active" ||
         record.session.permission.granted !== true || record.session.permission.scope !== "session" ||
         !["microphone", "mixed"].includes(record.session.permission.source) || !record.session.modalities.includes("audio") ||
-        record.workerPid !== this.engine.pid || !Number.isSafeInteger(request.bytes) || request.bytes < 1 || request.bytes > record.session.maxPacketBytes) {
+        record.workerPid !== this.engine.pidForBrain(request.brainId) || !Number.isSafeInteger(request.bytes) || request.bytes < 1 || request.bytes > record.session.maxPacketBytes) {
       throw new Error("Native audio requires this mind's current active microphone capture lease and source/resource byte envelope.");
     }
     if (request.contentSha256) {
@@ -11679,7 +14161,7 @@ export class RuntimeJobManager extends EventEmitter {
     mimeType: string,
     settings: Record<string, unknown>
   ): Promise<LiveObservationPacketResult> {
-    if (record.workerPid !== this.engine.pid || record.session.state !== "active") {
+    if (record.workerPid !== this.engine.pidForBrain(record.session.brainId) || record.session.state !== "active") {
       return { session: cloneObservationSession(record.session), accepted: false, reason: "session-stopped" };
     }
     const expectedHash = createHash("sha256").update(bytes).digest("hex");
@@ -11747,7 +14229,7 @@ export class RuntimeJobManager extends EventEmitter {
       rawPerception.rawTilesStored === false &&
       rawPerception.tileSelection === "uniform-resource-scaled" &&
       rawPerception.tileBinding === "ternary-position-vsa" &&
-      rawPerception.spatialTileEncoder === "same-brain-ternary-image-pack"
+      ["same-brain-ternary-image-region", "same-brain-ternary-image-pack"].includes(String(rawPerception.spatialTileEncoder))
       ? {
           sourceWidth: finiteObservationNumber(rawPerception.sourceWidth),
           sourceHeight: finiteObservationNumber(rawPerception.sourceHeight),
@@ -11761,7 +14243,7 @@ export class RuntimeJobManager extends EventEmitter {
           tileGridColumns: finiteObservationNumber(rawPerception.tileGridColumns),
           tileSelection: "uniform-resource-scaled" as const,
           tileBinding: "ternary-position-vsa" as const,
-          spatialTileEncoder: "same-brain-ternary-image-pack" as const,
+          spatialTileEncoder: "same-brain-ternary-image-region" as const,
           temporalFrames: finiteObservationNumber(rawPerception.temporalFrames),
           rawTilesStored: false as const
         }
@@ -11942,7 +14424,7 @@ export class RuntimeJobManager extends EventEmitter {
     record.session.updatedAt = new Date().toISOString();
     // Retire the native session before awaiting packets: the control lane can
     // release queued bytes even while the exact reply is still generating.
-    const ownsWorker = (): boolean => record.workerPid !== undefined && record.workerPid === this.engine.pid;
+    const ownsWorker = (): boolean => record.workerPid !== undefined && record.workerPid === this.engine.pidForBrain(record.session.brainId);
     if (ownsWorker()) await this.engine.requestLiveObservation(cancelled ? "cancel_observation" : "stop_observation", {
       sessionId, brainId: record.session.brainId,
       retireOnly: true,
@@ -12047,6 +14529,7 @@ export class RuntimeJobManager extends EventEmitter {
 
   private async run(job: JobRecord, operation: () => Promise<unknown>): Promise<void> {
     if (job.cancelled) return;
+    let outputForCleanup: unknown;
     try {
       if (!this.initializingBrains.has(job.brainId) && this.service.waitUntilInstanceLoaded) {
         const label = job.label;
@@ -12064,12 +14547,23 @@ export class RuntimeJobManager extends EventEmitter {
       if (job.phase !== "preparing-neural-substrate") job.progress = Math.max(job.progress, 0.01);
       job.updatedAt = new Date().toISOString(); this.publish(job);
       let output = await operation();
-      if (job.cancelled) return;
+      outputForCleanup = output;
+      if (job.cancelled) {
+        await receivedNativeImagination(output)?.abandonUnusedReceive();
+        return;
+      }
       if (
         this.mediaArtifacts &&
         ["image", "audio", "video"].includes(job.kind)
       ) {
         output = await this.mediaArtifacts.completeJob(job.brainId, job.id, output);
+      }
+      // Stop can arrive while the final artifact is being verified/published.
+      // Its durable file may exist, but this cancelled job must not emit a
+      // playable completion or replace the cancellation acknowledgement.
+      if (job.cancelled) {
+        await receivedNativeImagination(outputForCleanup)?.abandonUnusedReceive();
+        return;
       }
       const incompleteReason = incompleteIngestionReason(job, output);
       if (incompleteReason) {
@@ -12084,16 +14578,25 @@ export class RuntimeJobManager extends EventEmitter {
         job.output = output;
       }
     } catch (error) {
+      let cleanupError: unknown;
+      const receive = nativeImaginationReceiveForCleanup(outputForCleanup);
+      if (receive) {
+        try { await receive.abandonUnusedReceive(); }
+        catch (cleanup) { cleanupError = cleanup; this.service.requestNativeImaginationCopyRetirement(job.brainId); }
+      }
       if (job.cancelled) return;
       this.mediaArtifacts?.cancelJob(job.brainId, job.id);
       job.state = "failed";
       job.error = error instanceof Error ? error.message : String(error);
+      if (cleanupError) job.error += `; exact Main receive cleanup retained: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+      if (receive) job.output = outputForCleanup; // Actual generated bytes remain owned by the native file holder.
     } finally {
       this.cancellationControllers.delete(job.id);
       this.preparationOnlyJobs.delete(job.id);
     }
     job.updatedAt = new Date().toISOString();
     this.publish(job);
+    await this.trainingLog.flush();
   }
 
   private consumeEngineEvent(event: EngineEvent): void {
@@ -12185,7 +14688,9 @@ export class RuntimeJobManager extends EventEmitter {
   }
 
   private publish(job: JobRecord): void {
-    const event: RuntimeJobEvent = { job: { ...job } };
+    this.trainingLog.observe(job);
+    const event: RuntimeJobEvent = { job: { ...job,
+      ...(this.trainingLog.warning(job.brainId) ? { trainingLogWarning: this.trainingLog.warning(job.brainId) } : {}) } };
     this.emit("event", event);
   }
 }

@@ -31,6 +31,12 @@ export function declaredHtmlArtifactCapabilityPack(): DeclaredCapabilityPack {
         title: "Reviewed file viewer", html: "<button id=\"read\">Read selected file</button><pre id=\"output\"></pre>",
         script: "document.querySelector('#read').addEventListener('click',async()=>{const value=await omniArtifact.call('system.files','read',{path:'selected-file.txt'});document.querySelector('#output').textContent=String(value?.content??'');});",
         tools: [{ toolId: "system.files", actions: ["read"] }], height: 420
+      } },
+    { utterance: "Make an interactive chat card where I can pick a trip or type my own idea and send the choice to you.",
+      kind: "tool", toolId: "studio.artifact", action: "create", arguments: {
+        title: "Choose a trip", chatDraft: true, tools: [], height: 250,
+        html: '<button id="weekend">Weekend trip</button><input id="idea" aria-label="Your trip idea"><button id="submit">Use my idea</button>',
+        script: "document.querySelector('#weekend').onclick=()=>omniArtifact.proposeChatDraft('Plan a weekend trip.');document.querySelector('#submit').onclick=()=>{const idea=document.querySelector('#idea').value.trim();if(idea)omniArtifact.proposeChatDraft('Help me plan this trip: '+idea);};"
       } }
   ];
   const body = { format: "omni-declared-capability-pack", version: 1, id: "durable-chat-html-artifacts-1",

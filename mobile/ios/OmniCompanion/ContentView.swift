@@ -6,11 +6,49 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if model.isPaired { ChatView() }
+            if model.isPaired { PairedNavigationView() }
             else { PairView() }
         }
         .tint(.indigo)
         .animation(.easeInOut(duration: 0.22), value: model.isPaired)
+    }
+}
+
+private enum CompanionDestination: Hashable { case chat }
+
+/** Navigation owns only the visible route. The shared view model continues
+ * its existing chat, learning, queue and pairing tasks when chat is popped.
+ */
+private struct PairedNavigationView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @State private var path: [CompanionDestination] = [.chat]
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Label("Connected to Studio", systemImage: "desktopcomputer")
+                        .font(.title2.bold())
+                    Text(model.selectedBrainName).font(.headline)
+                    Text(model.endpointText).font(.footnote).foregroundStyle(.secondary)
+                    Text(model.status).font(.footnote).foregroundStyle(.secondary)
+                    Button {
+                        path.append(.chat)
+                    } label: {
+                        Text("Return to chat").frame(maxWidth: .infinity).padding(.vertical, 7)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("returnToChatButton")
+                }
+                .padding(22)
+                .frame(maxWidth: 620, alignment: .leading)
+            }
+            .background(AdaptiveBackground())
+            .navigationTitle("Connection")
+            .navigationDestination(for: CompanionDestination.self) { destination in
+                switch destination { case .chat: ChatView() }
+            }
+        }
     }
 }
 
@@ -84,12 +122,20 @@ private struct PairView: View {
 private struct ChatView: View {
     @EnvironmentObject private var model: CompanionViewModel
     @State private var showImporter = false
+    @State private var followedTail: DisplayMessage?
 
     var body: some View {
-        NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 12) {
+                        if model.hasOlderMessages {
+                            Button(action: model.loadEarlier) {
+                                if model.isLoadingHistory { ProgressView() }
+                                else { Text("Load earlier messages") }
+                            }
+                            .disabled(model.isLoadingHistory || model.isChatting)
+                            .accessibilityIdentifier("loadEarlierButton")
+                        }
                         if model.messages.isEmpty {
                             VStack(spacing: 12) {
                                 Image(systemName: "brain.head.profile").font(.system(size: 42)).foregroundStyle(.secondary)
@@ -108,8 +154,9 @@ private struct ChatView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .accessibilityIdentifier("conversationScrollView")
                 .onChange(of: model.messages) { _ in
-                    guard let id = model.messages.last?.id else { return }
-                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(id, anchor: .bottom) }
+                    guard let tail = model.messages.last, tail != followedTail else { return }
+                    followedTail = tail
+                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(tail.id, anchor: .bottom) }
                 }
                 .safeAreaInset(edge: .bottom) { Composer(showImporter: $showImporter) }
             }
@@ -117,14 +164,16 @@ private struct ChatView: View {
             .navigationTitle(model.selectedBrainName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Picker("Brain", selection: $model.selectedBrainID) {
                             ForEach(model.brains) { brain in
                                 Text(brain.readiness == "ready" ? brain.name : "\(brain.name) · \(brain.readiness)").tag(brain.id)
                             }
                         }
+                        .disabled(model.isChatting || model.isLearning || model.queuedCount > 0)
                         Button("Refresh brains", systemImage: "arrow.clockwise", action: model.refreshBrains)
+                            .disabled(model.isChatting || model.isLearning || model.queuedCount > 0)
                     } label: {
                         Label("Brain", systemImage: "brain")
                     }
@@ -144,9 +193,11 @@ private struct ChatView: View {
                 StatusPill().padding(.top, 8)
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                if case .success(let files) = result { model.learn(files: files) }
+                switch result {
+                case .success(let files): model.learn(files: files)
+                case .failure(let error): model.reportImportError(error)
+                }
             }
-        }
     }
 }
 
@@ -196,11 +247,12 @@ private struct Composer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Button { showImporter = true } label: {
-                    Image(systemName: "paperclip").frame(width: 32, height: 32)
+                    Text("Learn").font(.callout).frame(minHeight: 32)
                 }
                 .buttonStyle(.bordered)
-                .disabled(model.isLearning)
-                .accessibilityIdentifier("attachButton")
+                .disabled(model.isLearning || model.selectedBrain?.readiness != "ready")
+                .accessibilityLabel("Learn from files, ZIP or skill archives")
+                .accessibilityIdentifier("learnButton")
                 TextField(model.isChatting ? "Queue another message" : "Message this brain", text: $model.draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.plain)
@@ -212,16 +264,35 @@ private struct Composer: View {
                 if model.isChatting {
                     Button(action: model.stopTurn) { Image(systemName: "stop.fill").frame(width: 32, height: 32) }
                         .buttonStyle(.borderedProminent).tint(.red)
+                        .disabled(model.isStopping)
                         .accessibilityIdentifier("stopButton")
-                } else {
-                    Button(action: model.sendOrQueue) { Image(systemName: "arrow.up").frame(width: 32, height: 32) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("sendButton")
                 }
+                Button(action: model.sendOrQueue) {
+                    Image(systemName: model.isChatting ? "text.badge.plus" : "arrow.up").frame(width: 32, height: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isStopping)
+                .accessibilityLabel(model.isChatting ? "Queue message" : "Send message")
+                .accessibilityIdentifier("sendButton")
             }
             if model.queuedCount > 0 {
-                Text("\(model.queuedCount) queued").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(model.queuedMessages) { item in
+                            HStack {
+                                Text(item.input).font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                Button { model.removeQueued(item.id) } label: { Image(systemName: "xmark") }
+                                    .accessibilityLabel("Remove queued message")
+                            }
+                            .accessibilityIdentifier("queuedMessage")
+                        }
+                    }
+                }
+                .frame(maxHeight: 100)
+                if !model.isChatting {
+                    Button("Send next queued message", action: model.sendNextQueued).font(.caption)
+                        .accessibilityIdentifier("sendNextQueuedButton")
+                }
             }
         }
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)

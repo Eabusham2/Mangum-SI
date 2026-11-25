@@ -57,6 +57,10 @@ class PagedAssemblyVectorProvider:
         self.index = index
         self.vectors = vectors
         self.dimensions = vectors.dimensions
+        # Explicit packed profiles provide their decoder. Native16 retains
+        # the same default codec and numerical activity path.
+        decoder = getattr(vectors, "iter_weighted_levels", None)
+        if callable(decoder): self.iter_weighted_levels = decoder
         self._generation: Optional[_Generation] = None
         self._snapshot_id: Optional[str] = None
 
@@ -68,7 +72,7 @@ class PagedAssemblyVectorProvider:
         while True:
             page = self.page_rows(snapshot, cursor, page_size)
             for row in page.rows:
-                yield row.assembly_id, weighted_activity(row.packed, self.dimensions)
+                yield row.assembly_id, self.vectors._weighted_activity(row.packed, self.dimensions)
             if not page.has_more:
                 break
             cursor = page.next_cursor
@@ -224,9 +228,7 @@ class PagedAssemblyVectorProvider:
                     batch,
                 ).fetchall()
                 for row in fetched:
-                    _sequence, identifier, packed, _updates = _decoded_row(
-                        row, self.dimensions
-                    )
+                    _sequence, identifier, packed, _updates = self.vectors._decode_row(row)
                     rows_by_id[identifier] = packed
                 if len(fetched) != len(batch):
                     raise ValueError("assembly lacks its authoritative packed neuron row")

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState
 } from "react";
 import type {
@@ -12,6 +13,7 @@ import type {
   ToolPermissionLevel
 } from "@shared/types";
 import { Icon } from "./icons";
+import { napOptionsFromJson, type NapControls } from "./napControls";
 import {
   buildEvolutionStartRequest,
   canApproveEvolution,
@@ -24,12 +26,35 @@ interface EvolutionWorkspaceProps {
   brain: BrainDocument;
   objective: string;
   embedded?: boolean;
+  nap?: NapControls;
   onOpenPermissions: () => void;
   onToast: (message: string) => void;
 }
 
-function shortId(value?: string): string {
-  return value ? `${value.slice(0, 8)}…` : "origin";
+export function EvolutionTechnicalDetails({ entries }: {
+  entries: ReadonlyArray<readonly [string, string]>;
+}) {
+  const [copyStatus, setCopyStatus] = useState("");
+  const mounted = useRef(false);
+  const text = entries.map(([label, value]) => `${label}: ${value}`).join("\n");
+  const currentText = useRef(text); currentText.current = text;
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { setCopyStatus(""); }, [text]);
+  const copy = async (): Promise<void> => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard access is unavailable. Select the details below to copy them.");
+      await navigator.clipboard.writeText(text);
+      if (mounted.current && currentText.current === text) setCopyStatus("Details copied.");
+    } catch (error) {
+      if (mounted.current && currentText.current === text) setCopyStatus(error instanceof Error ? error.message : "Details could not be copied. Select the text below instead.");
+    }
+  };
+  return <details className="evolution-technical-details">
+    <summary>Technical details</summary>
+    <dl>{entries.map(([label, value]) => <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}</dl>
+    <button type="button" className="button button--secondary" onClick={() => void copy()}>Copy details</button>
+    {copyStatus ? <p role="status">{copyStatus}</p> : null}
+  </details>;
 }
 
 function relativeTime(value: string): string {
@@ -83,8 +108,8 @@ function EvolutionCandidateCard({
   const checksPassed =
     latestEvaluation?.checks.filter((check) => check.passed).length ?? 0;
   const parent = candidate.parentCandidateId
-    ? `parent ${shortId(candidate.parentCandidateId)}`
-    : "immutable origin";
+    ? "Refines an earlier candidate"
+    : "Based on the original brain";
   const busy = busyAction === candidate.id;
 
   return (
@@ -97,17 +122,15 @@ function EvolutionCandidateCard({
           <i><Icon name="pulse" size={15} /></i>
           <span>
             <small>{candidateKind(candidate).toUpperCase()} · G{candidate.generation}</small>
-            <strong>{shortId(candidate.id)}</strong>
+            <strong>{candidate.objective.trim() || "Improvement candidate"}</strong>
           </span>
         </span>
         <em className={`evolution-state evolution-state--${candidate.state}`}>
           <i /> {stateLabel(candidate.state)}
         </em>
       </div>
-      <p>{candidate.objective}</p>
       <div className="evolution-lineage">
         <span><Icon name="fork" size={13} /> {parent}</span>
-        <span>run {shortId(candidate.runId)}</span>
         <span>{relativeTime(candidate.updatedAt)}</span>
       </div>
       {latestEvaluation ? (
@@ -119,9 +142,6 @@ function EvolutionCandidateCard({
           <span>
             {checksPassed}/{latestEvaluation.checks.length} checks
           </span>
-          {latestEvaluation.diffSha256 ? (
-            <code>diff {shortId(latestEvaluation.diffSha256)}</code>
-          ) : null}
           <details>
             <summary>Measured checks</summary>
             <ul>
@@ -141,6 +161,12 @@ function EvolutionCandidateCard({
           Immutable evaluation has not completed yet.
         </div>
       )}
+      <EvolutionTechnicalDetails entries={[
+        ["Candidate ID", candidate.id],
+        ["Run ID", candidate.runId],
+        ["Parent candidate ID", candidate.parentCandidateId ?? "Original brain"],
+        ...(latestEvaluation?.diffSha256 ? [["Evaluated change SHA-256", latestEvaluation.diffSha256] as const] : [])
+      ]} />
       {candidate.error ? (
         <p className="evolution-candidate__error">
           <Icon name="warning" size={13} /> {candidate.error}
@@ -182,6 +208,7 @@ export function EvolutionWorkspace({
   brain,
   objective,
   embedded = false,
+  nap,
   onOpenPermissions,
   onToast
 }: EvolutionWorkspaceProps) {
@@ -193,14 +220,17 @@ export function EvolutionWorkspace({
   const [busyRun, setBusyRun] = useState("");
   const [busyCandidate, setBusyCandidate] = useState("");
   const [loadError, setLoadError] = useState("");
+  const [napDevelopmentJson, setNapDevelopmentJson] = useState("");
+  const [napInputError, setNapInputError] = useState("");
   const permission =
     brain.toolPermissions?.find(
       (entry) => entry.toolId === "source.self-modify"
     )?.level ?? "off";
   const enabled = permission !== "off";
   const runs = useMemo(
-    () => groupEvolutionRuns(candidates, knownRuns),
-    [candidates, knownRuns]
+    () => groupEvolutionRuns(candidates, nap?.state.run
+      ? [nap.state.run, ...knownRuns.filter(run => run.id !== nap.state.run!.id)] : knownRuns),
+    [candidates, knownRuns, nap?.state.run]
   );
 
   const reload = useCallback(async (quiet = false) => {
@@ -232,8 +262,20 @@ export function EvolutionWorkspace({
     return () => window.clearInterval(timer);
   }, [reload]);
 
+  const startNap = async (): Promise<void> => {
+    if (!nap || !window.omni || !enabled || starting || nap.state.pending || nap.state.waiting) return;
+    setNapInputError("");
+    try {
+      const options = napOptionsFromJson(brain.id, holdoutJson, napDevelopmentJson);
+      await nap.request(options);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Nap evaluation data is invalid.";
+      setNapInputError(message); onToast(message);
+    }
+  };
+
   const start = async () => {
-    if (!objective.trim() || starting || !enabled) return;
+    if (!objective.trim() || starting || nap?.state.pending || nap?.state.waiting || !enabled) return;
     if (!window.omni) {
       onToast("Evolution requires the packaged local desktop runtime.");
       return;
@@ -282,7 +324,7 @@ export function EvolutionWorkspace({
         ...current.filter((entry) => entry.id !== run.id)
       ]);
       await reload(true);
-      onToast(`Stopped evolution run ${shortId(run.id)}; its archive remains inspectable.`);
+      onToast("Improvement run stopped; its saved results remain available.");
     } catch (error) {
       await reload(true);
       onToast(error instanceof Error ? error.message : "The evolution run could not be stopped.");
@@ -302,10 +344,10 @@ export function EvolutionWorkspace({
       await reload(true);
       onToast(
         updated.state === "promoted"
-          ? `Candidate ${shortId(updated.id)} passed evaluation and was promoted with rollback available.`
+          ? "Improvement passed evaluation and was promoted with rollback available."
           : updated.state === "rejected"
             ? updated.error ?? "The immutable evaluator rejected this candidate."
-            : `Candidate ${shortId(updated.id)} is ${stateLabel(updated.state)}.`
+            : `Improvement is ${stateLabel(updated.state)}.`
       );
     } catch (error) {
       onToast(error instanceof Error ? error.message : "Candidate evaluation failed.");
@@ -318,12 +360,12 @@ export function EvolutionWorkspace({
     if (!window.omni || busyCandidate) return;
     setBusyCandidate(candidate.id);
     try {
-      const updated = await window.omni.evolution.rollback({
+      await window.omni.evolution.rollback({
         brainId: brain.id,
         candidateId: candidate.id
       });
       await reload(true);
-      onToast(`Restored the exact parent state for candidate ${shortId(updated.id)}.`);
+      onToast("Restored the exact previous state for this improvement.");
     } catch (error) {
       onToast(error instanceof Error ? error.message : "The candidate could not be rolled back.");
     } finally {
@@ -361,8 +403,13 @@ export function EvolutionWorkspace({
           <fieldset className="evolution-geometry">
             <legend>Protected native improvement evaluation</legend>
             <label><span>Real held-out files (JSON declarations)</span><textarea rows={8} value={holdoutJson}
-                onChange={(event) => setHoldoutJson(event.target.value)}
+                onChange={(event) => { setHoldoutJson(event.target.value); setNapInputError(""); }}
                 placeholder={'{"token":[{"path":"/absolute/text.jsonl","records":20}],"modality":[{"path":"/absolute/heldout.wav","kind":"audio","conditionText":"literal recorded utterance"}],"tool":[{"path":"/absolute/tools.jsonl","records":20}]}'} /></label>
+            {nap ? <label title='Separate JSONL files containing {"text":"…"} records, used only for Nap practice checks. Keep final held-out files separate. Leave blank to reuse the saved registration.'>
+              <span>Nap practice checks</span><textarea rows={4} value={napDevelopmentJson}
+                onChange={event => { setNapDevelopmentJson(event.target.value); setNapInputError(""); }}
+                placeholder={'[{"path":"/absolute/nap-practice.jsonl","records":20}]'} />
+            </label> : null}
             <small>Leave blank to reuse protected evaluation data. Missing evidence cannot authorize promotion.</small>
           </fieldset>
           </details>
@@ -379,12 +426,25 @@ export function EvolutionWorkspace({
           </div>
           <button
             className="button button--primary evolution-start"
-            disabled={!enabled || !objective.trim() || starting}
+            disabled={!enabled || !objective.trim() || starting || nap?.state.pending || nap?.state.waiting}
             onClick={() => void start()}
           >
             <Icon name={starting ? "activity" : "play"} size={16} />
             <span>{starting ? "Creating isolated overlay…" : "Start improvement run"}</span>
           </button>
+          {nap ? <button type="button" className="button button--secondary evolution-start"
+            disabled={!enabled || !window.omni || starting || nap.state.pending || nap.state.waiting || Boolean(busyRun) || Boolean(busyCandidate)}
+            title="Integrate learned knowledge and evaluate self-generated practice"
+            onClick={() => void startNap()}>
+            <Icon name={nap.state.pending ? "activity" : "brain"} size={16} />
+            <span>{nap.state.pending ? "Starting Nap…" : nap.state.waiting ? "Nap queued" : "Nap"}</span>
+          </button> : null}
+          {nap?.state.waiting ? <div role="status">
+            <p>Nap is waiting for this brain to be ready.</p>
+            <button type="button" className="button button--secondary" onClick={() => nap.cancelWait()}>Cancel wait</button>
+          </div> : null}
+          {nap?.state.pending ? <p role="status">Nap is preparing its isolated candidate. Follow its run below.</p> : null}
+          {napInputError || nap?.state.error ? <p role="alert" className="evolution-candidate__error">{napInputError || nap?.state.error}</p> : null}
         </aside>
 
         <section className="surface evolution-archive">
@@ -432,7 +492,7 @@ export function EvolutionWorkspace({
                 <section className="evolution-run" key={run.id} aria-busy={busyRun === run.id || undefined}>
                   <header>
                     <span>
-                      <small>RUN {shortId(run.id)} · GENERATION {run.generation}</small>
+                      <small>IMPROVEMENT RUN · GENERATION {run.generation}</small>
                       <strong>{run.objective}</strong>
                       <em>
                         Updated {relativeTime(run.updatedAt)}
@@ -467,6 +527,7 @@ export function EvolutionWorkspace({
                     </span>
                   </header>
                   <div className="evolution-run__candidates">
+                    <EvolutionTechnicalDetails entries={[["Run ID", run.id]]} />
                     {run.candidates.map((candidate) => (
                       <EvolutionCandidateCard
                         key={candidate.id}

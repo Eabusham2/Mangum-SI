@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { NativeImaginationDiscardService } from "./nativeImaginationDiscard";
+import { publishDesktopChatResultWithRecovery, acknowledgeDesktopChatCopy, registerDesktopChatStreamTargets, desktopChatStreamPayload } from "./chatOutputDesktopSink";
+import { publicMediaSelectionAction, publicMediaSelectionExecution } from "./taskMediaPresentation";
+import { currentRemoteHostOutputForIpc, currentRemoteHostOutputInvocation } from "./remoteHostGateway";
+import { createIdleSpeechSubscription, type IdleSpeechSubscriptionOwner } from "./idleSpeechStream";
 import { cpus, freemem, totalmem } from "node:os";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -15,6 +20,7 @@ import {
 } from "electron";
 import type {
   BrainConfig,
+  BrainDocument,
   BrainExportMode,
   BrainStorageOperationEvent,
   BuildProgressEvent,
@@ -33,7 +39,6 @@ import type {
   EvolutionApprovalRequest,
   EvolutionRollbackRequest,
   EvolutionStartRequest,
-  InstallModalityPackUrlRequest,
   ImportUrlRequest,
   IngestFilesRequest,
   IngestWebRequest,
@@ -61,6 +66,9 @@ import type {
 import type { CortexQuery, CortexActivityQuery } from "../shared/cortexInspection";
 import type { RouterSpikeQuery } from "../shared/routerActivity";
 import { IPC } from "../shared/ipc";
+import { checkedBestWorkSteeringRequest } from "../shared/bestWorkSteering";
+import { configureBrainAdviceActivation } from "./externalAdviceActivation";
+import { requireAgentForkSettingsUpdate } from "./agentForkPolicy";
 import { createPortableWorkspaceFromIntent } from "./portableWorkspaceIpc";
 import { requireMcpRootCommand, selectMcpRootsFromIntent } from "./mcpRootsIntent";
 import type { FullMergeStartRequest } from "../shared/fullMerge";
@@ -91,6 +99,8 @@ import type { McpClientService } from "./mcpClient";
 import type { McpInteractionService } from "./mcpInteractions";
 import type { McpAppService } from "./mcpApps";
 import { requireWorkingMemoryPlanRequest } from "./resourcePlanRequest";
+import { personalizedBuildChoice } from "../shared/buildLearningMaterial";
+import type { PersonalizedBuildMaterialService } from "./personalizedBuildMaterial";
 import { BrainStorageOperationManager } from "./brainStorageOperations";
 import type { IdleCognitionScheduler } from "./idleCognitionScheduler";
 import type { DeviceResourceService, DeviceTopologyRequest } from "./deviceResourceService";
@@ -138,6 +148,8 @@ export class SparseUiSubscriptionRegistry {
 }
 
 export interface IpcDependencies {
+  agentForks?: import("./agentForkService").AgentForkService;
+  storageOperations?: BrainStorageOperationManager;
   nativeOperationAuto?: import("../shared/nativeOperationAuto").NativeOperationAutoApi;
   osWork?: Pick<import("./osWorkLeaseService").OsWorkLeaseService, "status" | "observeStorageOperation">;
   decoderExecution?: import("../shared/decoderExecution").DecoderExecutionApi;
@@ -164,7 +176,10 @@ export interface IpcDependencies {
   imaginationAssembly?: import("./imaginationAssembly").ImaginationAssemblyService;
   evolution: EvolutionController;
   buildSelections: BuildResourceSelectionStore;
+  starterMaterials?: import("./starterMaterials").StarterMaterialsService;
+  stagedLearningText?: import("./stagedLearningText").StagedLearningTextService;
   initialization: BuildInitializationCoordinator;
+  personalizedBuildMaterials?: PersonalizedBuildMaterialService;
   mobile: MobileGateway;
   teacher: ApiTeacherTrainingService;
   mcp: McpClientService;
@@ -175,6 +190,8 @@ export interface IpcDependencies {
   maps?: Pick<import("./mapsService").MapsService, "list" | "save" | "remove">;
   mapBasemaps?: import("../shared/mapBasemaps").MapBasemapsApi;
   plugins: PluginService;
+  /** Only direct Studio import/maker/edit handlers record local authorship; never model tools or brain imports. */
+  recordManualPluginPackage?(pluginId: string, contentSha256: string): Promise<void>;
   pluginPanels: PluginInteractivePanelService;
   pluginRuntime?: import("./pluginRuntimeService").PluginRuntimeService;
   sparseSubstrate?: Pick<import("./sparseSubstrateTransferService").SparseSubstrateTransferService,
@@ -189,6 +206,8 @@ export interface IpcDependencies {
   clock?: import("./clockService").ClockService;
   automation?: import("./automationService").AutomationService;
   idleCognition?: Pick<IdleCognitionScheduler, "cancelActive">;
+  workspaceControls?: Pick<import("./chatWorkspaceControlService").ChatWorkspaceControlService,
+    "resourceStatus" | "mergeReview" | "confirmMerge" | "mergeStatus">;
   touchBar?: Pick<import("./macTouchBar").MacTouchBarController, "update">;
   /** Main-owned primitive measurement; no renderer model/shape arguments. */
   collectHardwareCompute?: (profile: HardwareProfile) => Promise<unknown>;
@@ -259,12 +278,14 @@ function requireNewLearningRequestPolicy(value: { policy?: unknown }): void {
 
 export function initialLearningBuildProgressEvent(
   event: InitialLearningProgress,
-  sequence: number
+  sequence: number,
+  uiRequestId?: string
 ): BuildProgressEvent {
   const output = isRecord(event.job.output)
     ? event.job.output as BuildProgressEvent["data"]
     : undefined;
   return {
+    ...(uiRequestId ? { uiRequestId } : {}),
     brainId: event.job.brainId,
     sequence,
     phase: "initial-materials",
@@ -390,7 +411,7 @@ async function loadCatalog(appPath: string): Promise<CatalogEntry[]> {
       typeof entry.description !== "string" ||
       typeof entry.sourceUrl !== "string" ||
       typeof entry.license !== "string" ||
-      !["brain", "recipe", "dataset", "modality-pack"].includes(String(entry.kind))
+      !["brain", "recipe", "dataset"].includes(String(entry.kind))
     ) {
       throw new Error("The bundled catalog contains an invalid entry.");
     }
@@ -490,16 +511,27 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     appPath
   } = dependencies;
   const channels: string[] = [];
+  const nativeImaginationDiscards = new NativeImaginationDiscardService(engine, repository,
+    brainId => service.requireInstanceLoaded(brainId));
   const studioWindows = (): BrowserWindow[] => BrowserWindow.getAllWindows().filter(window =>
     !window.isDestroyed() && (!dependencies.studioWebContentsId || window.webContents.id === dependencies.studioWebContentsId()));
+  const unregisterDesktopChatStream = registerDesktopChatStreamTargets(actions, () => studioWindows().map(window => window.webContents)
+    .filter(sender => !currentRemoteHostOutputInvocation()?.omitHostStreamTarget(sender)));
+  const publishChatResult = (event: IpcMainInvokeEvent, result: import("../shared/types").ChatResult) => {
+    const remote = currentRemoteHostOutputForIpc(event);
+    if (remote) return remote.publish(event, result, service);
+    return publishDesktopChatResultWithRecovery(event, result, service, notice => {
+      if (!event.sender.isDestroyed()) event.sender.send(IPC.chat.outputRecovery, notice);
+    });
+  };
   const previewControllers = new Map<
     string,
     { brainId: string; controller: AbortController }
   >();
   const substrateQueryControllers = new Map<string, AbortController>();
   const sparseSubscriptions = new SparseUiSubscriptionRegistry();
-  const storageOperations = new BrainStorageOperationManager();
-  const voice = new InstanceVoiceService(repository);
+  const storageOperations = dependencies.storageOperations ?? new BrainStorageOperationManager();
+  const voice = new InstanceVoiceService(repository, dependencies.clock);
   const audioLease = (request: NativeAudioCaptureLeaseRequest) => {
     if (process.platform === "darwin" || process.platform === "win32") {
       const status = systemPreferences.getMediaAccessStatus("microphone");
@@ -523,6 +555,14 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     ipcMain.handle(channel, (event, ...args: T) => { dependencies.requireTrustedSender(event); return listener(event, ...args); });
     channels.push(channel);
   };
+  const idlePresentationSubscriptions = new WeakMap<Electron.WebContents, IdleSpeechSubscriptionOwner>();
+  handle(IPC.chat.attachIdleSpeech, (event, brainId: string) => {
+    const id = requireId(brainId);
+    idlePresentationSubscriptions.get(event.sender)?.close();
+    const subscription = createIdleSpeechSubscription(event.sender, id);
+    idlePresentationSubscriptions.set(event.sender, subscription);
+    return service.attachIdleSpeechPresentation(id, subscription, event => actions.emit("stream", event));
+  });
 
   const advice = (): import("./externalAdviceService").ExternalAdviceService => {
     if (!dependencies.advice) throw new Error("The optional advice service is unavailable.");
@@ -556,18 +596,20 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     return sparseSubscriptions.unsubscribe(event.sender.id, requireId(brainId), requireId(subscriptionId, "sparse subscription id"));
   });
   handle(IPC.advice.settings, (_event, id: string) => advice().settings(id));
+  handle(IPC.advice.globalSettings, () => advice().globalSettings());
+  handle(IPC.advice.configureGlobal, async (_event, input: import("../shared/externalAdvice").ExternalAdviceConfigureInput) => {
+    dependencies.adviceCredentialsChanged?.();
+    try { return await advice().configureGlobal(input); } finally { dependencies.adviceCredentialsChanged?.(); }
+  });
+  handle(IPC.advice.discoverGlobalModels, (_event, input: import("../shared/externalAdvice").ExternalAdviceModelDiscoveryInput) => advice().discoverGlobalModels(input));
+  handle(IPC.advice.cancelGlobalModelDiscovery, (_event, input: Pick<import("../shared/externalAdvice").ExternalAdviceModelDiscoveryInput, "channel" | "requestId">) => advice().cancelGlobalModelDiscovery(input));
   handle(IPC.advice.configure, async (_event, id: string, input: import("../shared/externalAdvice").ExternalAdviceConfigureInput) => {
     if (!dependencies.adviceAuthority) throw new Error("Device-owned advice activation is unavailable.");
-    // Fail-safe settings transaction: revoke first, validate/write next, then
-    // mint current-device consent only for an explicitly successful save.
-    await repository.get(id, false);
-    await dependencies.adviceAuthority.set(id, input?.channel, false);
-    dependencies.actionReviewer?.configurationChanged(id);
-    await advice().suspend(id);
-    await advice().configure(id, input);
-    await dependencies.adviceAuthority.set(id, input.channel, input.configuration.enabled);
-    dependencies.actionReviewer?.configurationChanged(id);
-    return advice().settings(id);
+    return configureBrainAdviceActivation(id, input, {
+      ensureOwner: async owner => { await repository.get(owner, false); },
+      authority: dependencies.adviceAuthority, advice: advice(),
+      configurationChanged: owner => dependencies.actionReviewer?.configurationChanged(owner)
+    });
   });
   handle(IPC.advice.preview, (_event, id: string, input: import("../shared/externalAdvice").ExternalAdvicePreviewInput) => advice().preview(id, input));
   handle(IPC.advice.start, (_event, id: string, input: import("../shared/externalAdvice").ExternalAdviceStartInput) => advice().start(id, input));
@@ -582,9 +624,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     dependencies.adviceCredentialsChanged?.();
     try { return await advice().saveCredential(input); } finally { dependencies.adviceCredentialsChanged?.(); }
   });
-  handle(IPC.advice.removeCredential, async (_event, provider: import("../shared/externalAdvice").ExternalAdviceProvider) => {
+  handle(IPC.advice.removeCredential, async (_event, provider: import("../shared/externalAdvice").ExternalAdviceProvider, endpoint?: string) => {
     dependencies.adviceCredentialsChanged?.();
-    try { return await advice().removeCredential(provider); } finally { dependencies.adviceCredentialsChanged?.(); }
+    try { return await advice().removeCredential(provider, endpoint); } finally { dependencies.adviceCredentialsChanged?.(); }
   });
 
   handle(IPC.window.minimize, (event) => senderWindow(event).minimize());
@@ -645,6 +687,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   handle(IPC.brain.create, async (event, request: CreateBrainRequest) => {
     service.requireRuntimeAdmissionOpen();
     if (!isRecord(request) || !isRecord(request.config)) throw new Error("Invalid build request.");
+    const personalized = personalizedBuildChoice(request);
     if (
       request.initialResources !== undefined &&
       (!Array.isArray(request.initialResources) ||
@@ -660,6 +703,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       throw new Error("Invalid initial learning resources.");
     }
     const window = senderWindow(event);
+    const uiRequestId = request.uiRequestId === undefined ? undefined : requireId(request.uiRequestId, "build UI request id");
     let buildSequence = 0;
     const buildStartedAt = new Date().toISOString();
     const buildStartedAtMs = performance.now();
@@ -676,10 +720,21 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       updatedAt: new Date().toISOString(),
       elapsedMs: Math.max(0, performance.now() - buildStartedAtMs)
     });
-    const brain = await initialization.create(request, (engineEvent) => {
+    const materials = dependencies.personalizedBuildMaterials;
+    if (personalized && !materials) throw new Error("Personalized initial learning is unavailable in this runtime.");
+    // Renderer selections never carry a previous private Build snapshot. The
+    // only personalized selection is made here for this explicit Create.
+    await materials?.validatePrepared({ personalized: false, initialResources: request.initialResources });
+    const staged = await materials?.stage(personalized);
+    const preparedRequest: CreateBrainRequest = { ...request, personalized,
+      config: { ...request.config, personalized },
+      ...(staged ? { initialResources: [...(request.initialResources ?? []), { kind: "selection", selectionId: staged.selectionId }] } : {}) };
+    let brain: BrainDocument;
+    try { brain = await initialization.create(preparedRequest, (engineEvent) => {
       if (window.isDestroyed() || engineEvent.type !== "build-progress") return;
       window.webContents.send(IPC.brain.buildEvent, engineBuildProgressEvent({
         event: engineEvent,
+        uiRequestId,
         sequence: nextBuildSequence(engineEvent.sequence),
         fallbackLabel: "Building OmniCortex native core",
         timing: buildTiming()
@@ -688,17 +743,23 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       if (window.isDestroyed()) return;
       window.webContents.send(
         IPC.brain.buildEvent,
-        initialLearningBuildProgressEvent(progressEvent, nextBuildSequence())
+        initialLearningBuildProgressEvent(progressEvent, nextBuildSequence(), uiRequestId)
       );
-    });
+    }); } catch (error) {
+      if (staged && !service.hasBuildPersistenceStarted(preparedRequest)
+          && (await dependencies.buildSelections.get(staged.selectionId))?.state === "selected")
+        await materials!.retire(staged.selectionId);
+      throw error;
+    }
     if (brain.readiness.state !== "ready") {
       throw new Error("Initialization returned before durable readiness was committed.");
     }
     if (!window.isDestroyed()) {
       window.webContents.send(IPC.brain.buildEvent, hostCommittedBuildProgressEvent({
         brainId: brain.id,
+        uiRequestId,
         sequence: nextBuildSequence(),
-        timing: buildTiming()
+        timing: buildTiming(), trainingLogWarning: initialization.trainingLogWarning(brain.id)
       }));
     }
     return brain;
@@ -754,14 +815,18 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       window.webContents.send(IPC.brain.buildEvent, hostCommittedBuildProgressEvent({
         brainId,
         sequence: nextBuildSequence(),
-        timing: buildTiming()
+        timing: buildTiming(), trainingLogWarning: initialization.trainingLogWarning(brainId)
       }));
     }
     return brain;
   });
-  handle(IPC.brain.update, async (_event, id: string, config: BrainConfig) => {
+  handle(IPC.brain.update, async (_event, id: string, config: BrainConfig, scope?: unknown) => {
     const brainId = requireId(id);
-    return service.updateConfig(brainId, config);
+    if (scope === undefined) return service.updateConfig(brainId, config);
+    if (!isRecord(scope) || Object.keys(scope).join(",") !== "bestWorkRamTurnId")
+      throw new Error("Invalid Best Work RAM review scope.");
+    return service.updateConfig(brainId, config, undefined,
+      { bestWorkRamTurnId: requireId(scope.bestWorkRamTurnId, "held Best Work turn id") });
   });
   handle(IPC.brain.lifecycle, (_event, id: string) => service.instanceStatus(requireId(id)));
   handle(IPC.brain.resumePresentation, (_event, id: string) => service.instanceResumePresentation(requireId(id)));
@@ -783,21 +848,23 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       return dependencies.inheritedTaskFiles[method]({ brainId: requireId(request.brainId), reviewId: requireId(request.reviewId, "inherited review id"), reviewSha256: request.reviewSha256 });
     });
   }
-  handle(IPC.brain.resumeInheritedTurn, async (_event, request: { brainId: string; executionId: string }) => {
+  handle(IPC.brain.resumeInheritedTurn, async (event, request: { brainId: string; executionId: string }) => {
     if (!isRecord(request)) throw new Error("Invalid inherited resume request.");
     const brainId = requireId(request.brainId), executionId = requireId(request.executionId, "inherited execution id");
     const attachment = await service.instanceInheritedResumePresentation(brainId, executionId);
-    return dependencies.learning ? dependencies.learning.resumeNativeContinuation(brainId, attachment,
+    const result = await (dependencies.learning ? dependencies.learning.resumeNativeContinuation(brainId, attachment,
       signal => actions.send(brainId, attachment.input, signal, attachment.frontier.turnId, undefined, attachment))
-      : actions.resumeInheritedInstanceTurn(brainId, executionId);
+      : actions.resumeInheritedInstanceTurn(brainId, executionId));
+    return publishChatResult(event, result);
   });
-  handle(IPC.brain.resumeTurn, async (_event, request: { brainId: string; checkpointId: string }) => {
+  handle(IPC.brain.resumeTurn, async (event, request: { brainId: string; checkpointId: string }) => {
     if (!isRecord(request) || typeof request.checkpointId !== "string" || !request.checkpointId || request.checkpointId.length > 256) throw new Error("Invalid saved-turn reattachment.");
     const brainId = requireId(request.brainId), attachment = await service.instanceResumePresentation(brainId);
     if (!attachment || attachment.frontier.checkpointId !== request.checkpointId) throw new Error("The exact saved turn continuation is unavailable.");
-    return dependencies.learning ? dependencies.learning.resumeNativeContinuation(brainId, attachment,
+    const result = await (dependencies.learning ? dependencies.learning.resumeNativeContinuation(brainId, attachment,
       signal => actions.send(brainId, attachment.input, signal, attachment.frontier.turnId, undefined, attachment))
-      : actions.resumeInstanceTurn(brainId, request.checkpointId);
+      : actions.resumeInstanceTurn(brainId, request.checkpointId));
+    return publishChatResult(event, result);
   });
   handle(IPC.brain.loadFit, (_event, id: string) => service.instanceLoadFit(requireId(id)));
   handle(IPC.brain.load, (_event, request: import("../shared/instanceLifecycle").InstanceLoadRequest) => {
@@ -807,6 +874,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   handle(IPC.brain.unload, (_event, request: import("../shared/instanceLifecycle").InstanceUnloadRequest) => {
     if (!isRecord(request)) throw new Error("Invalid instance unload request.");
     return service.unloadInstance(requireId(request.brainId));
+  });
+  handle(IPC.brain.pauseTurn, (_event, request: { brainId: string; turnId: string }) => {
+    if (!isRecord(request) || typeof request.turnId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.turnId))
+      throw new Error("Pause needs the exact active turn.");
+    return service.pauseInstanceTurn(requireId(request.brainId), request.turnId);
   });
   handle(IPC.brain.setAutoLoad, (_event, request: import("../shared/instanceLifecycle").InstanceAutoLoadRequest) => {
     if (!isRecord(request) || typeof request.enabled !== "boolean") throw new Error("Invalid Auto-load preference.");
@@ -825,13 +897,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     if (typeof enabled !== "boolean") {
       throw new Error("Active Mode must be enabled or disabled.");
     }
-    const current = await repository.get(brainId);
-    if (current.config.idleCognition !== enabled) {
-      // A visible switch waits until the prior optional cycle has relinquished
-      // the one neural worker before persisting the new owner.
-      await idleCognition?.cancelActive();
-    }
-    return repository.setActiveMode(brainId, enabled);
+    const { setActiveModeAtBoundary } = await import("./activeModeTool");
+    return setActiveModeAtBoundary(repository, async owner => idleCognition?.cancelActive(owner), brainId, enabled);
   });
   handle(IPC.brain.duplicate, async (
     _event,
@@ -897,10 +964,23 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
         throw new Error("Pause the parent's active chat or learning job before starting a full merge.");
       }
     }
-    await idleCognition?.cancelActive();
+    await Promise.all(request.parentIds.map(id => idleCognition?.cancelActive(id)));
     return service.startFullMerge(request);
   });
   handle(IPC.brain.listFullMerges, () => service.listFullMerges());
+  const controls = (): NonNullable<IpcDependencies["workspaceControls"]> => {
+    if (!dependencies.workspaceControls) throw new Error("Chat workspace controls are unavailable.");
+    return dependencies.workspaceControls;
+  };
+  handle(IPC.brain.chatResourceStatus, (_event, brainId: string, operationId: string) =>
+    controls().resourceStatus(requireId(brainId), requireId(operationId, "resource operation")));
+  handle(IPC.brain.chatMergeReview, (_event, brainId: string, reviewId: string) =>
+    controls().mergeReview(requireId(brainId), requireId(reviewId, "merge review")));
+  // This trusted-renderer route is deliberately absent from the neural catalog.
+  handle(IPC.brain.chatMergeConfirm, (_event, brainId: string, reviewId: string, request: FullMergeStartRequest) =>
+    controls().confirmMerge(requireId(brainId), requireId(reviewId, "merge review"), request));
+  handle(IPC.brain.chatMergeStatus, (_event, brainId: string, reviewId: string) =>
+    controls().mergeStatus(requireId(brainId), requireId(reviewId, "merge review")));
   handle(IPC.brain.fullMergeStatus, (_event, id: string) => service.fullMergeStatus(requireId(id, "full merge operation id")));
   handle(IPC.brain.pauseFullMerge, (_event, id: string) => service.pauseFullMerge(requireId(id, "full merge operation id")));
   handle(IPC.brain.resumeFullMerge, (_event, id: string) => service.resumeFullMerge(requireId(id, "full merge operation id")));
@@ -1201,7 +1281,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     // Import preserves data; explicit Load owns neural residency.
     return brain;
   });
-  handle(IPC.brain.health, () => engine.health());
+  handle(IPC.brain.health, (_event, id: unknown) => engine.healthForBrain(requireId(id)));
   handle(IPC.brain.persistedSubstrateOverview, (_event, id: string) =>
     service.persistedSubstrateOverview(requireId(id))
   );
@@ -1292,7 +1372,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     return requireDirections().dismiss({ ...request, brainId: requireId(request.brainId), id: requireId(request.id) });
   });
   handle(IPC.chat.send, async (
-    _event,
+    event,
     id: string,
     input: string,
     turnId?: string,
@@ -1319,14 +1399,22 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     if (testDelay > 0) {
       await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, testDelay));
     }
-    return actions.send(
+    // A new explicit human direction ends a prior voluntary wait. This does
+    // not cancel an unrelated permanent watch or change Active-mode settings.
+    const acceptedTurnId = typeof turnId === "string" ? requireId(turnId, "turn id") : undefined;
+    const acceptedMetadata = requireChatTurnMetadata(turnMetadata);
+    if (typeof input === "string" && input.replace(/\0/g, "").trim() || acceptedMetadata?.attachmentIds?.length)
+      await dependencies.clock?.clearSelfWait?.(brainId);
+    const result = await actions.send(
       brainId,
       input,
       undefined,
-      typeof turnId === "string" ? requireId(turnId, "turn id") : undefined,
-      requireChatTurnMetadata(turnMetadata)
+      acceptedTurnId,
+      acceptedMetadata
     );
+    return publishChatResult(event, result);
   });
+  handle(IPC.chat.acknowledgeOutputCopy, (event, receipt: unknown) => acknowledgeDesktopChatCopy(event, receipt));
   handle(IPC.chat.stageAttachments, async (event, request: ChatTaskAttachmentStageRequest) => {
     if (!isRecord(request) || request.selection !== "folder" && !isExperienceUploadKind(request.selection)) {
       throw new Error("Invalid task attachment selection.");
@@ -1402,6 +1490,19 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   });
   handle(IPC.chat.removeAttachment, (_event, brainId: string, attachmentId: string) =>
     taskAttachments.remove(requireId(brainId), requireId(attachmentId, "attachment id")));
+  handle(IPC.chat.outputAttachmentForUser, (_event, brainId: string, receipt: import("../shared/taskAttachments").ChatOutputAttachmentReceipt) =>
+    taskAttachments.outputHandleForUser(requireId(brainId), receipt));
+  handle(IPC.chat.saveAttachmentCopy, async (event, brainId: string, attachmentId: string, contentSha256: string) => {
+    const owner = requireId(brainId), id = requireId(attachmentId, "attachment id");
+    if (typeof contentSha256 !== "string" || !/^[a-f0-9]{64}$/.test(contentSha256)) throw new Error("Invalid retained file checksum.");
+    const attachment = await taskAttachments.retainedHandleForUser(owner, id, contentSha256);
+    // Trusted renderer user click only: the model cannot choose a destination or gain a file permission.
+    const choice = await dialog.showSaveDialog(senderWindow(event), { title: "Save a new copy of this message file",
+      defaultPath: basename(attachment.displayName).replace(/[\\/:*?"<>|]/g, "_") });
+    if (choice.canceled || !choice.filePath) return { saved: false };
+    await taskAttachments.saveRetainedCopy(owner, id, contentSha256, resolve(choice.filePath));
+    return { saved: true };
+  });
   handle(IPC.chat.cancel, async (_event, id: string, turnId?: string) => {
     const brainId = requireId(id), ownerTurn = typeof turnId === "string" ? requireId(turnId, "turn id") : undefined;
     const staging = audioPreparations?.cancelAndWait(brainId, ownerTurn) ?? Promise.resolve(0);
@@ -1409,6 +1510,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     const [stagedCount, activeCount] = await Promise.all([staging, running]);
     return stagedCount + activeCount;
   });
+  handle(IPC.chat.steerBestWork, (_event, request: unknown) => service.steerBestWork(checkedBestWorkSteeringRequest(request)));
   handle(IPC.chat.audioInputCapabilities, async (_event, id: string) => {
     const brainId = requireId(id); service.requireInstanceLoaded(brainId);
     const capabilities = await service.modalityCapabilities(brainId);
@@ -1416,14 +1518,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       sameBrainSubstrate: true as const, transcriptRequired: false as const,
       detail: "Direct raw-audio conversation uses this brain's sensory and language regions. Paired training and intelligibility are not verified by connectivity." };
   });
-  handle(IPC.chat.sendAudio, async (_event, id: string, input: unknown, turnId?: string, turnMetadata?: unknown) => {
+  handle(IPC.chat.sendAudio, async (event, id: string, input: unknown, turnId?: string, turnMetadata?: unknown) => {
     const brainId = requireId(id), ownerTurn = turnId === undefined ? randomUUID() : requireId(turnId, "turn id");
     const brain = await repository.get(brainId);
     if (brain.readiness.state !== "ready" || jobs.isInitializing(brainId)) throw new Error("This mind is still completing initial learning.");
     service.requireInstanceLoaded(brainId);
     if (!audioPreparations) throw new Error("Native audio attachment storage is unavailable.");
     const audio = await audioPreparations.prepare(brainId, ownerTurn, input);
-    return actions.send(brainId, "", undefined, ownerTurn, requireChatTurnMetadata(turnMetadata), undefined, undefined, audio);
+    await dependencies.clock?.clearSelfWait?.(brainId);
+    const result = await actions.send(brainId, "", undefined, ownerTurn, requireChatTurnMetadata(turnMetadata), undefined, undefined, audio);
+    return publishChatResult(event, result);
   });
   handle(IPC.chat.recordDeliveryReceipt, async (
     _event,
@@ -1431,6 +1535,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     receipt: unknown
   ) => {
     const brainId = requireId(id), checked = requireChatDeliveryReceipt(receipt);
+    await service.waitForNativeUnlearningChatBoundary(brainId);
     if (checked.state === "pending" && checked.attachmentIds?.length) {
       await taskAttachments.bindToTurn(brainId, checked.turnId, checked.attachmentIds);
     }
@@ -1440,13 +1545,18 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     actions.cancelInlineAction(requireId(id), requireId(turnId, "turn id"),
       requireId(actionEventId, "action event id"))
   );
-  handle(IPC.chat.approveAction, (_event, value: unknown) => {
+  handle(IPC.chat.discardRetainedImagination, (event, id: string, turnId: string, neuralActionId: string) =>
+    nativeImaginationDiscards.discard(requireId(id), requireId(turnId, "turn id"),
+      requireId(neuralActionId, "neural action id"), senderWindow(event))
+  );
+  handle(IPC.chat.approveAction, async (_event, value: unknown) => {
     if (!isRecord(value)) throw new Error("Invalid approved chat action request.");
-    return actions.approveAction({
+    const result = await actions.approveAction({
       brainId: requireId(value.brainId, "brain id"),
       actionEventId: requireId(value.actionEventId, "action event id"),
       approvalToken: requireId(value.approvalToken, "approval token")
     });
+    return { ...result, actionEvent: publicMediaSelectionAction(result.actionEvent) };
   });
   handle(IPC.chat.declineAction, (_event, value: unknown) => {
     if (!isRecord(value)) throw new Error("Invalid declined chat action request.");
@@ -1467,7 +1577,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   ) => {
     const brainId = requireId(id);
     await service.getReconciledBrain(brainId);
-    return repository.conversationPage(brainId, beforeSequence, limit);
+    const page = await repository.conversationPage(brainId, beforeSequence, limit);
+    return { ...page, entries: page.entries.map(entry => entry.action ? { ...entry, action: publicMediaSelectionAction(entry.action) } : entry) };
   });
   handle(IPC.chat.feedback, (_event, request: FeedbackRequest) => service.feedback(request));
 
@@ -1488,9 +1599,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     jobs.list(typeof id === "string" ? requireId(id) : undefined)
   );
 
-  handle(IPC.teacher.status, () => teacher.status());
+  handle(IPC.teacher.status, (_event, connection?: import("../shared/types").ApiTeacherConnectionRequest) => teacher.status(connection));
   handle(IPC.teacher.saveCredential, (_event, request: ApiTeacherCredentialRequest) => teacher.saveCredential(request));
-  handle(IPC.teacher.removeCredential, (_event, provider: ApiTeacherProvider) => teacher.removeCredential(provider));
+  handle(IPC.teacher.removeCredential, (_event, provider: ApiTeacherProvider, endpoint?: string) => teacher.removeCredential(provider, endpoint));
   handle(IPC.teacher.discoverModels, (_event, request: ApiTeacherModelDiscoveryRequest) => teacher.discoverModels(request));
   handle(IPC.teacher.cancelModelDiscovery, (_event, request: ApiTeacherModelDiscoveryRequest) => teacher.cancelModelDiscovery(request));
   handle(IPC.teacher.start, (_event, request: ApiTeacherTrainingRequest) => teacher.start(request));
@@ -1515,6 +1626,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   );
 
   handle(IPC.mcp.list, (_event, brainId: string) => mcp.list(requireId(brainId)));
+  handle(IPC.mcp.catalog, () => mcp.catalog());
   const requireMcpRoots = () => {
     if (!dependencies.mcpRoots) throw new Error("MCP filesystem root disclosure is unavailable."); return dependencies.mcpRoots;
   };
@@ -1590,6 +1702,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     if (!dependencies.maps) throw new Error("Map connection settings are unavailable."); return dependencies.maps.remove(requireId(id, "map connection id"), expectedRevision);
   });
   handle(IPC.mcp.configure, (_event, request: McpRegistryUpdateRequest) => mcp.configure(request));
+  handle(IPC.mcp.connectGoogleWorkspace, (_event, brainId: string) => mcp.connectGoogleWorkspace(requireId(brainId)));
   handle(IPC.mcp.authStatus, (_event, brainId: string, serverId: string) => mcp.authStatus(requireId(brainId), requireId(serverId, "MCP server id")));
   handle(IPC.mcp.authorize, (_event, brainId: string, serverId: string, input: import("../shared/mcpAuth").McpOAuthStart) =>
     mcp.authorize(requireId(brainId), requireId(serverId, "MCP server id"), input));
@@ -1605,6 +1718,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     mcp.refresh(requireId(brainId), requireId(serverId, "MCP server id"))
   );
 
+  handle(IPC.data.stageBuildText, (_event, value: unknown) => {
+    if (!dependencies.stagedLearningText) throw new Error("Pasted learning material is unavailable in this runtime.");
+    return dependencies.stagedLearningText.stage(value);
+  });
   handle(
     IPC.data.selectBuildResources,
     async (
@@ -1658,10 +1775,15 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       return publicSelection;
     }
   );
-  handle(IPC.data.listBuildResources, () => buildSelections.list());
-  handle(IPC.data.discardBuildResource, (_event, selectionId: string) =>
-    buildSelections.delete(requireId(selectionId, "build resource selection id"))
-  );
+  handle(IPC.data.listBuildResources, async () => (await buildSelections.list())
+    .filter(selection => !dependencies.personalizedBuildMaterials?.isManagedSelection(selection.id)));
+  handle(IPC.data.discardBuildResource, (_event, selectionId: string) => {
+    const id = requireId(selectionId, "build resource selection id");
+    if (dependencies.personalizedBuildMaterials?.isManagedSelection(id))
+      throw new Error("Private personalized material belongs to its Build/recovery, not the ordinary source picker.");
+    if (dependencies.stagedLearningText?.owns(id)) return dependencies.stagedLearningText.discard(id);
+    return dependencies.starterMaterials ? dependencies.starterMaterials.discard(id) : buildSelections.delete(id);
+  });
   handle(
     IPC.data.startBuildResource,
     async (_event, request: BuildResourceStartRequest) => {
@@ -1672,6 +1794,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
         request.selectionId,
         "build resource selection id"
       );
+      if (dependencies.personalizedBuildMaterials?.isManagedSelection(selectionId))
+        throw new Error("Private personalized material is taught only by its owned initial-learning Build.");
       const selection = await buildSelections.get(selectionId);
       if (!selection) {
         throw new Error("The selected build resource is no longer available.");
@@ -2066,7 +2190,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       expectedRevision
     )
   );
-  handle(IPC.tool.execute, (_event, invocation: ToolInvocation) => tools.execute(invocation));
+  handle(IPC.tool.execute, async (_event, invocation: ToolInvocation) => publicMediaSelectionExecution(await tools.execute(invocation)));
   handle(IPC.tool.declineApproval, (_event, id: string, token: string) =>
     tools.invalidateApproval(requireId(id), requireId(token, "approval token")));
   handle(IPC.tool.cancel, (_event, brainId: string, requestId?: string) =>
@@ -2082,6 +2206,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   handle(IPC.plugins.package, (_event, pluginId: string, contentSha256?: string) =>
     plugins.package(requireId(pluginId, "plugin id"), contentSha256)
   );
+  const recordManualInstall = async (installed: import("../shared/plugins").PluginInstallResult) => {
+    await dependencies.recordManualPluginPackage?.(installed.entry.pluginId, installed.contentSha256);
+    return installed;
+  };
   handle(IPC.plugins.installFile, async (event) => {
     const result = await dialog.showOpenDialog(senderWindow(event), {
       title: "Install an Omni plugin package",
@@ -2092,26 +2220,26 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       ]
     });
     if (result.canceled || !result.filePaths[0]) return null;
-    return plugins.installFile(resolve(result.filePaths[0]));
+    return recordManualInstall(await plugins.installFile(resolve(result.filePaths[0])));
   });
-  handle(IPC.plugins.installPackage, (
+  handle(IPC.plugins.installPackage, async (
     _event,
     value: unknown,
     sourceLabel?: string
-  ) => plugins.installPackage(
+  ) => recordManualInstall(await plugins.installPackage(
     value,
     typeof sourceLabel === "string" ? sourceLabel : "Plugin maker"
-  ));
-  handle(IPC.plugins.edit, (
+  )));
+  handle(IPC.plugins.edit, async (
     _event,
     pluginId: string,
     baseContentSha256: string,
     value: unknown
-  ) => plugins.edit(
+  ) => recordManualInstall(await plugins.edit(
     requireId(pluginId, "plugin id"),
     baseContentSha256,
     value
-  ));
+  )));
   handle(IPC.plugins.activate, (
     _event,
     pluginId: string,
@@ -2218,6 +2346,26 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   handle(IPC.agent.fork, (_event, brainId: string, name?: string) =>
     repository.fork(requireId(brainId), typeof name === "string" ? name : undefined)
   );
+  handle(IPC.agentForks.status, (_event, brainId: string) => {
+    if (!dependencies.agentForks) throw new Error("Agent capacity service is unavailable.");
+    return dependencies.agentForks.status(requireId(brainId));
+  });
+  handle(IPC.agentForks.configure, async (_event, id: string, request: import("../shared/agentFork").AgentForkSettingsUpdate) => {
+    const brainId = requireId(id), controller = dependencies.agentForks;
+    if (!controller) throw new Error("Agent capacity service is unavailable.");
+    service.requireRuntimeAdmissionOpen();
+    if (controller.rootFor(brainId) !== brainId) throw new Error("Change agent settings on the main brain, not its active child.");
+    const reviewed = requireAgentForkSettingsUpdate(request);
+    // Host-only policy can be lowered while the family's native turn is parked.
+    // Never overwrite newer RAM/context/learning settings with a stale UI copy.
+    const saved = await repository.updateAgentForkSettings(brainId, reviewed);
+    await controller.check(brainId);
+    return saved;
+  });
+  handle(IPC.agentForks.resume, (_event, brainId: string) => {
+    if (!dependencies.agentForks) throw new Error("Agent capacity service is unavailable.");
+    return dependencies.agentForks.resume(requireId(brainId));
+  });
   handle(
     IPC.agent.previewMerge,
     (_event, sourceBrainId: string, targetBrainId: string) =>
@@ -2268,9 +2416,15 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   });
 
   handle(IPC.catalog.list, () => loadCatalog(appPath));
-  handle(IPC.catalog.importUrl, async (_event, request: ImportUrlRequest) => {
-    const brain = await service.importUrl(request);
-    return brain;
+  handle(IPC.catalog.importUrl, async (_event, request: import("../shared/types").BrainUrlImportRequest) => {
+    if (!isRecord(request) || typeof request.url !== "string" || request.expectedSha256 !== undefined && typeof request.expectedSha256 !== "string") throw new Error("Invalid native brain URL import.");
+    const operationId = request.operationId === undefined ? randomUUID() : requireId(request.operationId, "storage operation id");
+    const session = storageOperations.create(operationId, "import");
+    try {
+      const brain = await service.importUrl(request, {}, session.hooks);
+      session.complete({ targetBrainId: brain.id }); return brain;
+    } catch (error) { session.fail(error); throw error; }
+    finally { storageOperations.finish(operationId); }
   });
   handle(IPC.catalog.loadRecipeUrl, (_event, request: ImportUrlRequest) =>
     service.loadRecipeUrl(request)
@@ -2303,28 +2457,6 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     const path = resolve(result.filePaths[0]);
     return service.loadRecipeBuffer(await readFile(path), path);
   });
-  handle(
-    IPC.catalog.installModalityPackUrl,
-    (_event, request: InstallModalityPackUrlRequest) =>
-      service.installModalityPackUrl(requireId(request.brainId, "brain id"), request)
-  );
-  handle(IPC.catalog.installModalityPackFile, async (event, brainId: string) => {
-    const id = requireId(brainId, "brain id");
-    const result = await dialog.showOpenDialog(senderWindow(event), {
-      title: "Install an Omni modality pack",
-      properties: ["openFile"],
-      filters: [
-        { name: "Omni modality pack", extensions: ["omnipack"] },
-        { name: "All files", extensions: ["*"] }
-      ]
-    });
-    if (result.canceled || !result.filePaths[0]) return null;
-    const path = resolve(result.filePaths[0]);
-    return service.installModalityPackBuffer(id, await readFile(path), path);
-  });
-  handle(IPC.catalog.listModalityPacks, (_event, brainId: string) =>
-    service.listModalityPacks(requireId(brainId, "brain id"))
-  );
   handle(IPC.catalog.hardwareProfile, async () => {
     const profile = await hardwareProfile();
     // An unsupported/resource-deferred primitive is not a brain readiness quiz
@@ -2356,6 +2488,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       brainId: request.brainId
     });
   });
+  handle(IPC.catalog.configureSpillPools, async (_event, request: { brainId?: string; directories: string[] }) => {
+    if (!dependencies.deviceResources) throw new Error("Device resource discovery is unavailable.");
+    if (!isRecord(request) || Object.keys(request).some(key => !["brainId", "directories"].includes(key)) ||
+        !Array.isArray(request.directories) || request.directories.length > 32 ||
+        request.directories.some(path => typeof path !== "string" || !isAbsolute(path) || path.length > 4096 || path.includes("\0")))
+      throw new Error("Choose absolute folders on the execution host.");
+    const id = request.brainId === undefined ? undefined : requireId(request.brainId, "brain id");
+    if (id) await repository.get(id);
+    return dependencies.deviceResources.selectedSpillDirectories(request.directories, id);
+  });
 
   const requireQuestions = (): UserQuestionService => {
     if (!questions) throw new Error("Questions are unavailable in this runtime.");
@@ -2373,6 +2515,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   handle(IPC.clock.rates, (_event, id: string, query?: import("../shared/clock").ClockPageQuery) => requireClock().rates(requireId(id), query));
   const unsubscribeClock = dependencies.clock?.subscribe(event => {
     for (const window of studioWindows()) if (!window.isDestroyed()) window.webContents.send(IPC.clock.event, event);
+  });
+  const unsubscribeAgentForks = dependencies.agentForks?.onChange(event => {
+    for (const window of studioWindows()) if (!window.isDestroyed()) window.webContents.send(IPC.agentForks.changed, event);
   });
   const requireAutomations = (): import("./automationService").AutomationService => {
     if (!dependencies.automation) throw new Error("Independent action files are unavailable."); return dependencies.automation;
@@ -2480,6 +2625,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     for (const window of studioWindows()) if (!window.isDestroyed()) window.webContents.send(IPC.advice.event, event);
   };
   dependencies.advice?.on("event", adviceListener);
+  const adviceSettingsListener = (): void => {
+    for (const window of studioWindows()) if (!window.isDestroyed()) window.webContents.send(IPC.advice.settingsChanged);
+  };
+  dependencies.advice?.on("settings-changed", adviceSettingsListener);
   const observationListener = (event: unknown): void => {
     for (const window of studioWindows()) {
       if (!window.isDestroyed()) {
@@ -2490,13 +2639,15 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   jobs.on("observation", observationListener);
   const actionListener = (event: unknown): void => {
     for (const window of studioWindows()) {
-      if (!window.isDestroyed()) window.webContents.send(IPC.chat.actionEvent, event);
+      if (!window.isDestroyed()) window.webContents.send(IPC.chat.actionEvent, publicMediaSelectionAction(event as import("../shared/types").ActionEvent));
     }
   };
   actions.on("event", actionListener);
   const streamListener = (event: unknown): void => {
     for (const window of studioWindows()) {
-      if (!window.isDestroyed()) window.webContents.send(IPC.chat.streamEvent, event);
+      if (window.isDestroyed()) continue;
+      const payload = desktopChatStreamPayload(event, window.webContents);
+      if (payload !== undefined) window.webContents.send(IPC.chat.streamEvent, payload);
     }
   };
   actions.on("stream", streamListener);
@@ -2523,6 +2674,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   const unsubscribeImaginationPlans=dependencies.imaginationAssembly?.subscribePlans(event=>{for(const window of BrowserWindow.getAllWindows())if(!window.isDestroyed())window.webContents.send(IPC.modality.assemblyPlanEvent,event);});
 
   return () => {
+    unregisterDesktopChatStream();
+    unsubscribeAgentForks?.();
     unsubscribeDirections?.();
     unsubscribeSparseSubstrate?.();
     sparseSubscriptions.clear();
@@ -2552,6 +2705,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     storageOperations.off("event", storageOperationListener);
     teacher.off("event", teacherListener);
     dependencies.advice?.off("event", adviceListener);
+    dependencies.advice?.off("settings-changed", adviceSettingsListener);
     dependencies.advice?.close();
     dependencies.actionReviewer?.dispose();
     jobs.off("observation", observationListener);

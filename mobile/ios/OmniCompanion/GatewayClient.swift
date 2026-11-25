@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import Security
 
-final class GatewayClient: @unchecked Sendable {
+final class GatewayClient: CompanionGateway, @unchecked Sendable {
     let endpoint: URL
     private let pairingEndpoint: URL
     private let token: String?
@@ -16,16 +16,11 @@ final class GatewayClient: @unchecked Sendable {
         self.pairingEndpoint = identity.pairingEndpoint
         self.token = token
         self.certificateSha256 = identity.certificateSha256
-        if let fingerprint = identity.certificateSha256 {
-            let delegate = CertificatePinningDelegate(fingerprint: fingerprint)
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.pinningDelegate = delegate
-            self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        } else {
-            self.pinningDelegate = nil
-            self.session = .shared
-        }
+        let delegate = CertificatePinningDelegate(fingerprint: identity.certificateSha256)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.pinningDelegate = delegate
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
     static func normalizedEndpoint(_ value: String) throws -> URL {
@@ -85,7 +80,9 @@ final class GatewayClient: @unchecked Sendable {
     private static func isLoopback(_ host: String) -> Bool {
         let value = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         if value == "localhost" || value == "::1" { return true }
-        let octets = value.split(separator: ".").compactMap { Int($0) }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { "0"..."9" ~= $0 } }) else { return false }
+        let octets = parts.compactMap { Int($0) }
         guard octets.count == 4, octets.allSatisfy({ 0...255 ~= $0 }) else { return false }
         return octets[0] == 127
     }
@@ -100,11 +97,7 @@ final class GatewayClient: @unchecked Sendable {
             body: ["code": code, "deviceName": deviceName],
             authorized: false
         )
-        guard let token = value["token"] as? String,
-              let device = value["device"] as? [String: Any],
-              let deviceID = device["id"] as? String else {
-            throw GatewayError(status: nil, message: "Studio returned an incomplete pairing response.")
-        }
+        let (token, deviceID) = try Self.validatedPairingFields(value)
         let responseFingerprint = (value["certificateSha256"] as? String)?.lowercased()
         if let certificateSha256, responseFingerprint != certificateSha256 {
             throw GatewayError(status: 495, message: "Studio's pairing identity did not match the pinned TLS certificate.")
@@ -125,14 +118,34 @@ final class GatewayClient: @unchecked Sendable {
     }
 
     func listMessages(brainID: String) async throws -> [GatewayMessage] {
+        try await listMessagePage(brainID: brainID, beforeSequence: nil).messages
+    }
+
+    func listMessagePage(brainID: String, beforeSequence: Int? = nil) async throws -> MessagePage {
+        if let beforeSequence, !(1...9_007_199_254_740_991).contains(beforeSequence) {
+            throw GatewayError(status: nil, message: "The history cursor is invalid.")
+        }
+        let query = beforeSequence.map { "?beforeSequence=\($0)&limit=200" } ?? ""
         let value = try await requestJSON(
-            path: "/v1/brains/\(Self.path(brainID))/messages",
+            path: "/v1/brains/\(Self.path(brainID))/messages\(query)",
             method: "GET",
             authorized: true
         )
-        guard let raw = value["messages"] else { return [] }
+        return try Self.validatedMessagePage(value, beforeSequence: beforeSequence)
+    }
+
+    static func validatedMessagePage(_ value: [String: Any], beforeSequence: Int?) throws -> MessagePage {
+        guard let raw = value["messages"] else {
+            throw GatewayError(status: nil, message: "Studio returned an incomplete history page.")
+        }
         let data = try JSONSerialization.data(withJSONObject: raw)
-        return try JSONDecoder().decode([GatewayMessage].self, from: data)
+        let messages = try JSONDecoder().decode([GatewayMessage].self, from: data)
+        let hasOlder = value["hasOlder"] as? Bool ?? false
+        let cursor = Self.safeInteger(value["nextBeforeSequence"])
+        if hasOlder && (cursor == nil || cursor! < 1 || (beforeSequence != nil && cursor! >= beforeSequence!)) {
+            throw GatewayError(status: nil, message: "Studio returned a non-advancing history cursor.")
+        }
+        return MessagePage(messages: messages, hasOlder: hasOlder, nextBeforeSequence: hasOlder ? cursor : nil)
     }
 
     func streamChat(
@@ -151,12 +164,17 @@ final class GatewayClient: @unchecked Sendable {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["input": input, "turnId": turnID])
         let (bytes, response) = try await session.bytes(for: request)
         try Self.ensureSuccess(response: response, data: nil)
+        var receivedTerminal = false
+        var lastSequence: Int?
         for try await line in bytes.lines {
             try Task.checkCancellation()
-            guard !line.isEmpty, let data = line.data(using: .utf8),
-                  let frame = Self.parseChatFrame(data) else { continue }
+            guard !line.isEmpty, let data = line.data(using: .utf8) else { continue }
+            guard let frame = try Self.correlatedChatFrame(data, brainID: brainID,
+                turnID: turnID, lastSequence: &lastSequence) else { continue }
             await onFrame(frame)
+            if frame.isTerminal { receivedTerminal = true }
         }
+        try Self.requireTerminalFrame(receivedTerminal)
     }
 
     func cancel(brainID: String, turnID: String) async throws -> Int {
@@ -181,8 +199,8 @@ final class GatewayClient: @unchecked Sendable {
             method: "POST",
             authorized: true
         )
-        request.setValue(mimeType.isEmpty ? "application/octet-stream" : mimeType, forHTTPHeaderField: "content-type")
-        request.setValue(fileName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fileName, forHTTPHeaderField: "x-omni-filename")
+        request.setValue(Self.experienceMimeType(fileName: fileName, suggested: mimeType), forHTTPHeaderField: "content-type")
+        request.setValue(Self.encodedFileName(fileName), forHTTPHeaderField: "x-omni-filename")
         request.setValue("application/json", forHTTPHeaderField: "accept")
         let bridge = UploadBridge(
             certificateSha256: certificateSha256,
@@ -193,11 +211,7 @@ final class GatewayClient: @unchecked Sendable {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw GatewayError(status: nil, message: "Studio returned an invalid learning receipt.")
         }
-        return UploadReceipt(
-            fileName: value["fileName"] as? String ?? fileName,
-            bytes: (value["bytes"] as? NSNumber)?.int64Value ?? 0,
-            sourceCount: (value["results"] as? [Any])?.count ?? 0
-        )
+        return try Self.validatedUploadReceipt(value)
     }
 
     private func requestJSON(
@@ -227,7 +241,8 @@ final class GatewayClient: @unchecked Sendable {
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
         request.httpMethod = method
-        request.setValue("OmniAGI-iOS/1.0", forHTTPHeaderField: "user-agent")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+        request.setValue("OmniAGI-iOS/\(version) protocol/2", forHTTPHeaderField: "user-agent")
         if authorized {
             guard let token, !token.isEmpty else {
                 throw GatewayError(status: nil, message: "This device is not paired.")
@@ -242,7 +257,8 @@ final class GatewayClient: @unchecked Sendable {
               let type = value["type"] as? String else { return nil }
         if type == "result" {
             let message = value["brainMessage"] as? [String: Any]
-            return .result(message?["content"] as? String ?? "")
+            guard let content = message?["content"] as? String else { return nil }
+            return .result(content)
         }
         if type == "error" {
             return .failure(value["error"] as? String ?? "The neural turn failed.", value["cancelled"] as? Bool ?? false)
@@ -255,12 +271,122 @@ final class GatewayClient: @unchecked Sendable {
         case "chat-action":
             let actionEvent = event["actionEvent"] as? [String: Any]
             let action = actionEvent?["action"] as? [String: Any]
+            if actionEvent?["state"] as? String == "approval-required" {
+                return .activity("Approval needed in Studio")
+            }
+            let execution = actionEvent?["execution"] as? [String: Any]
+            let output = execution?["output"] as? [String: Any]
+            if output?["format"] as? String == "omni-user-question", output?["status"] as? String == "pending" {
+                return .activity("Answer needed in Studio")
+            }
             return .action(action?["kind"] as? String ?? "action")
+        case "chat-reply-committed":
+            guard let message = event["brainMessage"] as? [String: Any],
+                  let content = message["content"] as? String else { return nil }
+            return .replyCommitted(content)
+        case "chat-phase":
+            guard let phase = event["phase"] as? String,
+                  ["reply-complete-learning", "action-result-learning"].contains(phase) else { return nil }
+            return .phase(phase)
+        case "chat-cognition":
+            guard let progress = event["progress"] as? [String: Any], progress["active"] as? Bool != false,
+                  let phase = progress["phase"] as? String, ["ponder", "best-work"].contains(phase) else { return nil }
+            return .activity(phase == "ponder" ? "Pondering…" : "Comparing approaches…")
         case "modality-preview":
             let preview = event["preview"] as? [String: Any]
-            return .preview(preview?["statusLabel"] as? String ?? "Imagination forming", (preview?["progress"] as? NSNumber)?.doubleValue)
+            let progress = (preview?["progress"] as? NSNumber)?.doubleValue
+            return .preview(preview?["statusLabel"] as? String ?? "Imagination forming",
+                progress.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil })
         default: return nil
         }
+    }
+
+    static func correlatedChatFrame(_ data: Data, brainID: String, turnID: String,
+        lastSequence: inout Int?) throws -> ChatFrame? {
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = value["type"] as? String else {
+            throw GatewayError(status: nil, message: "Studio returned an invalid chat frame.")
+        }
+        if type == "stream" {
+            guard let event = value["event"] as? [String: Any], event["brainId"] as? String == brainID,
+                  event["turnId"] as? String == turnID, let sequence = safeInteger(event["sequence"]), sequence >= 0,
+                  lastSequence == nil || sequence > lastSequence! else {
+                throw GatewayError(status: nil, message: "Studio returned a chat frame for another turn or out of order.")
+            }
+            lastSequence = sequence
+        } else if type == "result" || type == "error" {
+            guard value["turnId"] as? String == turnID else {
+                throw GatewayError(status: nil, message: "Studio returned a completion for another turn.")
+            }
+            guard let frame = parseChatFrame(data) else {
+                throw GatewayError(status: nil, message: "Studio returned an incomplete turn result.")
+            }
+            return frame
+        }
+        // New, correctly scoped event kinds remain forward compatible.
+        return parseChatFrame(data)
+    }
+
+    static func validateProtocolVersion(_ value: Any?) throws {
+        guard Self.safeInteger(value) == 2 else {
+            throw GatewayError(status: nil, message: "Studio and this companion need matching protocol 2 versions. Update the older app before pairing.")
+        }
+    }
+
+    static func validatedPairingFields(_ value: [String: Any]) throws -> (String, String) {
+        try validateProtocolVersion(value["protocolVersion"])
+        guard Self.safeInteger(value["schemaVersion"]) == 1,
+              let token = value["token"] as? String,
+              token.range(of: #"^[A-Za-z0-9_-]{40,100}$"#, options: .regularExpression) != nil,
+              let device = value["device"] as? [String: Any], let id = device["id"] as? String,
+              id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#, options: .regularExpression) != nil else {
+            throw GatewayError(status: nil, message: "Studio returned an unsupported schema or invalid pairing credential. Update Studio and pair again.")
+        }
+        return (token, id)
+    }
+
+    private static func safeInteger(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, abs(number.doubleValue) <= 9_007_199_254_740_991,
+              number.doubleValue.rounded() == number.doubleValue else { return nil }
+        return number.intValue
+    }
+
+    static func requireTerminalFrame(_ received: Bool) throws {
+        guard received else {
+            throw GatewayError(status: nil, message: "The connection ended before Studio confirmed the turn. The visible reply is kept; reconnect to check its saved state.")
+        }
+    }
+
+    static func experienceMimeType(fileName: String, suggested: String) -> String {
+        let suffix = (fileName as NSString).pathExtension.lowercased()
+        if suffix == "skill" || suffix == "zip" { return "application/zip" }
+        return suggested.isEmpty ? "application/octet-stream" : suggested
+    }
+
+    static func validatedUploadReceipt(_ value: [String: Any]) throws -> UploadReceipt {
+        guard safeInteger(value["schemaVersion"]) == 1,
+              let name = value["fileName"] as? String, !name.isEmpty,
+              let bytes = safeInteger(value["bytes"]), bytes > 0,
+              let results = value["results"] as? [[String: Any]] else {
+            throw GatewayError(status: nil, message: "Studio returned an incomplete learning receipt. Check the source in Studio before retrying.")
+        }
+        var warnings = results.flatMap { $0["warnings"] as? [String] ?? [] }
+        for result in results {
+            if let coverage = result["coverage"] as? [String: Any],
+               coverage["complete"] as? Bool == false ||
+                (safeInteger(coverage["rejectedRecords"]) ?? 0) > 0 ||
+                (safeInteger(coverage["rejectedFiles"]) ?? 0) > 0 ||
+                (safeInteger(coverage["errorCount"]) ?? 0) > 0 {
+                warnings.append("Learning coverage needs review in Studio.")
+            }
+        }
+        if results.isEmpty { warnings.append("No learning source was returned; review this upload in Studio.") }
+        return UploadReceipt(fileName: name, bytes: Int64(bytes), sourceCount: results.count, warnings: warnings)
+    }
+
+    static func encodedFileName(_ name: String) -> String {
+        name.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? "experience.bin"
     }
 
     private static func ensureSuccess(response: URLResponse, data: Data?) throws {
@@ -304,11 +430,17 @@ private func answerPinnedChallenge(
     completionHandler(.useCredential, URLCredential(trust: trust))
 }
 
-private final class CertificatePinningDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-    private let fingerprint: String
+private final class CertificatePinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let fingerprint: String?
 
-    init(fingerprint: String) {
+    init(fingerprint: String?) {
         self.fingerprint = fingerprint
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     func urlSession(
@@ -331,6 +463,9 @@ private final class UploadBridge: NSObject, URLSessionTaskDelegate, URLSessionDa
     private var response: URLResponse?
     private var completion: CheckedContinuation<(Data, URLResponse), Error>?
     private var session: URLSession?
+    private let lifecycleLock = NSLock()
+    private var uploadTask: URLSessionUploadTask?
+    private var cancelled = false
 
     init(
         certificateSha256: String?,
@@ -353,14 +488,35 @@ private final class UploadBridge: NSObject, URLSessionTaskDelegate, URLSessionDa
     }
 
     func upload(request: URLRequest, fileURL: URL) async throws -> (Data, URLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            completion = continuation
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-            self.session = session
-            session.uploadTask(with: request, fromFile: fileURL).resume()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+                let task = session.uploadTask(with: request, fromFile: fileURL)
+                lifecycleLock.lock()
+                completion = continuation
+                self.session = session
+                uploadTask = task
+                let shouldCancel = cancelled
+                lifecycleLock.unlock()
+                if shouldCancel { task.cancel() }
+                task.resume()
+            }
+        } onCancel: {
+            self.lifecycleLock.lock()
+            self.cancelled = true
+            let task = self.uploadTask
+            self.lifecycleLock.unlock()
+            task?.cancel()
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -377,11 +533,13 @@ private final class UploadBridge: NSObject, URLSessionTaskDelegate, URLSessionDa
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        defer {
-            completion = nil
-            session.finishTasksAndInvalidate()
-            self.session = nil
-        }
+        lifecycleLock.lock()
+        let completion = self.completion
+        self.completion = nil
+        uploadTask = nil
+        self.session = nil
+        lifecycleLock.unlock()
+        defer { session.finishTasksAndInvalidate() }
         if let error {
             completion?.resume(throwing: error)
         } else if let response {

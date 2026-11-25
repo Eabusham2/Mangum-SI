@@ -11,7 +11,7 @@ import copy
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -57,13 +57,18 @@ def _readonly(path: Path):
         connection.close()
 
 
-def _embed(value: torch.Tensor, width: int, offset: int, parent_width: int) -> torch.Tensor:
-    value = value.detach().cpu().reshape(-1)
-    if value.numel() != parent_width or not bool(torch.isfinite(value).all()):
-        raise ValueError("parent activity is not a finite vector of its declared width")
-    output = torch.zeros(width, dtype=value.dtype)
-    output[offset:offset + parent_width].copy_(value)
-    return output
+def _embed(value: torch.Tensor, width: int, offset: int, parent_width: int, *, activity=None) -> torch.Tensor:
+    scope = (nullcontext(None) if activity is None else
+        activity(65536 + width * value.element_size() + 16 * value.numel(), "Basic merged host-vector embedding", values=(value,)))
+    with scope as owned:
+        value = value.detach().cpu().reshape(-1)
+        if value.numel() != parent_width or not bool(torch.isfinite(value).all()):
+            raise ValueError("parent activity is not a finite vector of its declared width")
+        output = torch.zeros(width, dtype=value.dtype)
+        output[offset:offset + parent_width].copy_(value)
+        if owned is not None:
+            owned.bind(output)
+        return output
 
 
 def _conversation_rows(path: Path, parent_id: str, saved: Mapping[str, Any], cancelled=None):
@@ -141,17 +146,23 @@ def _adopt_conversations(brain, snapshots, metadata, index, cancelled):
     return int(index.execute("SELECT COUNT(*) FROM conversation_payloads").fetchone()[0])
 
 
-def _adopt_replay(brain, path, region_id, offset, parent_width, cancelled, *, after_sequence=0):
+def _adopt_replay(brain, path, region_id, offset, parent_width, cancelled, *, after_sequence=0, activity=None):
     if not path.is_file():
         raise ValueError("complete native merge is missing parent latent replay")
+    from .unlearning_replay import parent_replay_floor
+    after_sequence = max(after_sequence, parent_replay_floor(brain, region_id, source_engine=path.parent.parent))
     count = 0
     with _readonly(path) as source, brain.replay._connect() as target:
         target.execute("CREATE TABLE IF NOT EXISTS merge_origins(origin_sha256 TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE)")
         for row in source.execute("SELECT sequence,created_at,sha256,dtype,shape_json,payload FROM replay WHERE sequence>? ORDER BY sequence", (after_sequence,)):
             _check(cancelled)
-            value = DurableReplayBuffer._decode((row[0], row[2], row[3], row[4], row[5]))
+            with (nullcontext(None) if activity is None else
+                    activity(65536 + 3 * len(row[5]) + 16 * parent_width, "Basic original replay-row decode")) as owned:
+                value = DurableReplayBuffer._decode((row[0], row[2], row[3], row[4], row[5]))
+                if owned is not None:
+                    owned.bind(value)
             origin = _digest([region_id, row[0], row[1], row[2], row[3], row[4]])
-            value = _embed(value, brain.config.idea_dim, offset, parent_width)
+            value = _embed(value, brain.config.idea_dim, offset, parent_width, activity=activity)
             payload = _tensor_bytes(value)
             brain.resource_policy.require_disk(max(65536, len(payload) * 3), "merged latent replay")
             target.execute("BEGIN IMMEDIATE")
@@ -222,7 +233,7 @@ def inherited_ingestion_records(parent, saved, validate_checkpoints):
             "sourceIdentity": source_key, "checkpoint": copy.deepcopy(checkpoint)}
 
 
-def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) -> dict[str, Any]:
+def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None, _ultra_sources=None, _basic_sources=None) -> dict[str, Any]:
     """Populate common history, replay, working activity and resumable jobs.
 
     Destination-only SQLite writes are idempotent. The caller saves the new
@@ -231,6 +242,21 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
     connected = brain._connected_regions
     if connected is None:
         raise ValueError("runtime adoption requires the actual connected neural graph")
+    native = None
+    basic = None
+    if getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
+        from .ultra_connected_runtime import runtime_sources
+        native = runtime_sources(brain, snapshots, _ultra_sources)
+    elif _ultra_sources is not None:
+        raise ValueError("native26 source custody cannot reinterpret an ordinary16 merge")
+    from .basic_learning import basic_domain_for_brain
+    basic_domain = basic_domain_for_brain(brain)
+    if basic_domain is not None:
+        from .basic_connected_brain import require_basic_connected_runtime_adoption
+        basic = require_basic_connected_runtime_adoption(_basic_sources, brain, snapshots)
+    elif _basic_sources is not None:
+        raise ValueError("Basic original parent FILE custody cannot reinterpret another architecture")
+    activity = None if basic is None else lambda count, purpose, **options: basic.runtime_activity(brain, count, purpose, **options)
     parents = [{"parentId": p.parent_id, "enginePath": p.engine_relative_path,
                 "generationSha256": p.generation_sha256, "metadataSha256": p.metadata_sha256} for p in snapshots]
     source_sha = _digest(parents)
@@ -239,7 +265,8 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
         if existing.get("sourceSha256") != source_sha:
             raise ValueError("connected runtime adoption source changed")
         return copy.deepcopy(existing)
-    metadata = {p.parent_id: read_json(brain.storage_path / p.engine_relative_path / "brain.json") for p in snapshots}
+    metadata = (basic.runtime_metadata(brain, snapshots) if basic is not None else
+        {p.parent_id: read_json(brain.storage_path / p.engine_relative_path / "brain.json") for p in snapshots})
     configs = {row["regionId"]: row["config"] for row in connected.descriptor["regions"]}
     offsets, idea_offset, vsa_offset = {}, 0, 0
     for row in connected.descriptor["regions"]:
@@ -329,25 +356,38 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
             if parent.region_id in seen_regions:
                 continue
             seen_regions.add(parent.region_id)
-            counts["replaySourceRows"] += _adopt_replay(brain, engine / "state/replay.sqlite3", parent.region_id, io, int(config["idea_dim"]), cancelled)
-            plastic = BoundedTensorFile(engine / "plasticity.safetensors")
+            if native is None:
+                counts["replaySourceRows"] += _adopt_replay(brain, engine / "state/replay.sqlite3", parent.region_id, io, int(config["idea_dim"]), cancelled,
+                    **({"activity": activity} if basic is not None else {}))
+            else:
+                from .ultra_connected_runtime import adopt_source_replay
+                counts["replaySourceRows"] += adopt_source_replay(brain, native[parent.region_id], parent.region_id,
+                    io, int(config["idea_dim"]), cancelled)
+            plastic = None if native is not None or basic is not None else BoundedTensorFile(engine / "plasticity.safetensors")
             def tensor(name):
+                if basic is not None:
+                    return basic.runtime_parent_tensor(brain, parent.parent_id, name)
                 if name not in plastic.specs:
                     return None
                 value = torch.empty(plastic.specs[name].shape, dtype=plastic.specs[name].dtype)
                 plastic.copy_into(name, value, cancelled=cancelled)
                 return value
-            working = tensor("state.working_memory")
-            items = saved.get("workspace_items", [])
-            if working is not None and (working.ndim != 2 or len(items) != working.shape[0]):
-                raise ValueError("parent working activity and metadata do not align")
+            if native is None:
+                working = tensor("state.working_memory")
+                items = saved.get("workspace_items", [])
+                if working is not None and (working.ndim != 2 or len(items) != working.shape[0]):
+                    raise ValueError("parent working activity and metadata do not align")
+            else:
+                from .ultra_connected_runtime import source_working
+                working, items = source_working(native[parent.region_id])
             for position, vector in enumerate(working if working is not None else ()):
                 item = dict(items[position])
                 prior_path = item.get("mergeRegionPath", [item["mergeRegionId"]] if item.get("mergeRegionId") else [])
                 item["assemblyId"] = _address(parent.region_id, item.get("assemblyId"))
                 item["mergeRegionId"] = parent.region_id
                 item["mergeRegionPath"] = [parent.region_id, *prior_path]
-                value = _embed(vector, brain.config.idea_dim, io, int(config["idea_dim"]))
+                value = _embed(vector, brain.config.idea_dim, io, int(config["idea_dim"]),
+                    **({"activity": activity} if basic is not None else {}))
                 if len(brain.working_memory) < brain.config.working_memory_slots:
                     brain.working_memory.append(value)
                     brain.workspace_items.append(item)
@@ -356,26 +396,39 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
                         source_activity_now=source_activity_now)
                 counts["workingSourceRows"] += 1
             cold = engine / "state/working-memory.sqlite3"
-            if cold.is_file():
+            if native is not None:
+                from .ultra_connected_runtime import adopt_source_working_pages
+                counts["workingSourceRows"] += adopt_source_working_pages(brain, native[parent.region_id], parent.region_id,
+                    io, int(config["idea_dim"]), source_activity_now=source_activity_now,
+                    source_activity_baseline=source_activity_baseline, cancelled=cancelled)
+            elif cold.is_file():
                 with _readonly(cold) as connection:
                     if source_activity_now is not None:
                         from .working_activity import read_activity_baseline, page_activity_at
                         source_activity_baseline = read_activity_baseline(connection) or source_activity_baseline
                     for row in connection.execute("SELECT sequence,page_id,assembly_id,metadata_json,sha256,dtype,shape_json,payload,updated_at FROM working_pages ORDER BY sequence"):
                         _check(cancelled)
-                        value, item = PagedWorkingMemory._decode_page_row(row)
+                        with (nullcontext(None) if basic is None else activity(
+                                65536 + 3 * len(row[7]) + 16 * int(config["idea_dim"]), "Basic original working-page decode")) as owned:
+                            value, item = PagedWorkingMemory._decode_page_row(row)
+                            if owned is not None:
+                                owned.bind(value)
                         prior_path = item.get("mergeRegionPath", [item["mergeRegionId"]] if item.get("mergeRegionId") else [])
                         item["assemblyId"] = _address(parent.region_id, item.get("assemblyId"))
                         item["mergeRegionId"] = parent.region_id
                         item["mergeRegionPath"] = [parent.region_id, *prior_path]
                         source_activity_at = page_activity_at(item, row[8], source_activity_baseline) if source_activity_now is not None else None
-                        _adopt_working_page(brain, _digest([parent.region_id, "cold", row[1], row[4]]), _embed(value, brain.config.idea_dim, io, int(config["idea_dim"])), item, row[8],
+                        _adopt_working_page(brain, _digest([parent.region_id, "cold", row[1], row[4]]), _embed(value, brain.config.idea_dim, io, int(config["idea_dim"]),
+                            **({"activity": activity} if basic is not None else {})), item, row[8],
                             source_activity_now=source_activity_now, source_activity_at=source_activity_at)
                         counts["workingSourceRows"] += 1
-            afterimages = tensor("memory_lifecycle.afterimage_vectors")
-            if afterimages is None:
-                afterimages = tensor("memory_lifecycle.scratch_vectors")
-            lifecycle = OrganicMemoryLifecycle.from_state(saved.get("memory_lifecycle"), {} if afterimages is None else {"memory_lifecycle.afterimage_vectors": afterimages})
+            if native is None:
+                afterimages = tensor("memory_lifecycle.afterimage_vectors")
+                if afterimages is None:
+                    afterimages = tensor("memory_lifecycle.scratch_vectors")
+                lifecycle = OrganicMemoryLifecycle.from_state(saved.get("memory_lifecycle"), {} if afterimages is None else {"memory_lifecycle.afterimage_vectors": afterimages})
+            else:
+                lifecycle = native[parent.region_id].brain.memory_lifecycle
             for item, vector in zip(lifecycle.afterimage_items, lifecycle.afterimage_vectors):
                 item = copy.deepcopy(item)
                 prior_path = item.get("mergeRegionPath", [item["mergeRegionId"]] if item.get("mergeRegionId") else [])
@@ -389,7 +442,8 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
                     if type(item.get(key)) is int:
                         item[key] += target_cycle - lifecycle.cycle
                 brain.memory_lifecycle.afterimage_items.append(item)
-                brain.memory_lifecycle.afterimage_vectors.append(_embed(vector, brain.config.idea_dim, io, int(config["idea_dim"])))
+                brain.memory_lifecycle.afterimage_vectors.append(_embed(vector, brain.config.idea_dim, io, int(config["idea_dim"]),
+                    **({"activity": activity} if basic is not None else {})))
             for item in lifecycle.active_focus:
                 item = copy.deepcopy(item)
                 prior_path = item.get("mergeRegionPath", [item["mergeRegionId"]] if item.get("mergeRegionId") else [])
@@ -422,6 +476,9 @@ def adopt_connected_runtime(brain, snapshots: Sequence[Any], *, cancelled=None) 
         receipt = {"format": FORMAT, "formatVersion": VERSION, "sourceSha256": source_sha,
             "parents": parents, "counts": counts, "temporaryTokens": len(contexts),
             "historyInjectedAsPrompt": False, "nativeRegionsActive": True}
+        if native is not None:
+            from .ultra_connected_runtime import join_accepted_working
+            receipt["ultraNativeParentState"] = join_accepted_working(brain, snapshots, native)
         receipt["sha256"] = _digest(receipt)
         brain.connected_runtime_adoption = receipt
         return copy.deepcopy(receipt)

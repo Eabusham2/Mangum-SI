@@ -23,6 +23,16 @@ function fixture() {
 const context = { requestId: "owned-candidate", owner: "evolution" as const, label: "Fixture", brainId: "fixture" };
 
 describe("loaded native candidate dispatch", () => {
+  it("routes weight inspection only through the already-loaded owner and current serial guard", async () => {
+    const { host, state, controller, release } = fixture();
+    const guard = vi.fn(async () => undefined);
+    const work = host.requestLoadedNativeCandidate("weight_inspect", { brainId: "fixture", count: 1 }, 120_000,
+      controller.signal, { ...context, beforeDispatch: guard });
+    expect(state.rawRequest).not.toHaveBeenCalled(); release(); await work;
+    expect(guard).toHaveBeenCalledOnce();
+    expect(state.rawRequest).toHaveBeenCalledWith("weight_inspect", { brainId: "fixture", count: 1 }, expect.any(Number), expect.anything(), false, undefined, undefined, undefined);
+    expect(state.start).not.toHaveBeenCalled(); expect(state.claimForegroundWorker).not.toHaveBeenCalled();
+  });
   it("awaits the current async guard inside the serial slot and preserves a real late ACK", async () => {
     const { host, state, controller, release, free } = fixture();
     let validate!: () => void;

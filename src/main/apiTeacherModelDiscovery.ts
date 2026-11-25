@@ -4,9 +4,12 @@ import type {
   ApiTeacherModelDiscoveryCancellation,
   ApiTeacherModelDiscoveryRequest,
   ApiTeacherModelDiscoveryResult,
-  ApiTeacherProvider
+  ApiTeacherModelDiscoveryProvider
 } from "../shared/types";
-import { apiTeacherProvider, apiTeacherCredentialRequired, ollamaLocalModelId, ollamaLoopbackEndpoint } from "./apiTeacherProviders";
+import { ollamaLocalModelId, ollamaLoopbackEndpoint } from "./apiTeacherProviders";
+import { isCliModelProvider, modelProvider, modelProviderEndpoint, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
+import { modelProviderCredentialSlot } from "./modelProviderCredentials";
+import { assertSafeRemoteUrl } from "./brainService";
 
 type FetchLike = typeof fetch;
 type SecretReader = { get(id: string): Promise<string | undefined> };
@@ -17,33 +20,38 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/;
 const REQUEST_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
-export const API_TEACHER_MODEL_ENDPOINTS: Readonly<Record<ApiTeacherProvider, string>> = {
+export const API_TEACHER_MODEL_ENDPOINTS: Readonly<Partial<Record<ApiTeacherModelDiscoveryProvider, string>>> = {
   openai: "https://api.openai.com/v1/models",
   anthropic: "https://api.anthropic.com/v1/models",
   gemini: "https://generativelanguage.googleapis.com/v1beta/models",
   openrouter: "https://openrouter.ai/api/v1/models/user",
+  openuncensored: "https://api.openuncensored.com/v1/models",
+  groq: "https://api.groq.com/openai/v1/models",
   ollama: "http://127.0.0.1:11434/api/tags"
 };
 
 interface ActiveDiscovery {
-  provider: ApiTeacherProvider;
+  provider: ApiTeacherModelDiscoveryProvider;
   endpoint?: string;
   controller: AbortController;
   promise: Promise<ApiTeacherModelDiscoveryResult>;
 }
 
-function requireProvider(value: unknown): ApiTeacherProvider {
-  return apiTeacherProvider(value);
+function requireProvider(value: unknown): ApiTeacherModelDiscoveryProvider {
+  const provider = modelProvider(value);
+  if (isCliModelProvider(provider.id)) throw new Error("CLI model discovery is unavailable; enter a model ID manually.");
+  return provider.id;
 }
 
 function requireRequest(value: ApiTeacherModelDiscoveryRequest): ApiTeacherModelDiscoveryRequest {
   const provider = requireProvider(value?.provider);
-  if (typeof value?.requestId !== "string" || !REQUEST_ID.test(value.requestId)) throw new Error("Invalid model discovery request ID.");
-  if (provider !== "ollama" && value.endpoint !== undefined) throw new Error("Remote model discovery destinations are fixed.");
-  return { provider, requestId: value.requestId, ...(provider === "ollama" && value.endpoint !== undefined ? { endpoint: ollamaLoopbackEndpoint(value.endpoint) } : {}) };
+  if (typeof value?.requestId !== "string" || !REQUEST_ID.test(value.requestId) || /\bou-[A-Za-z0-9_-]{12,}\b/.test(value.requestId)) throw new Error("Invalid model discovery request ID.");
+  const endpoint = providerEndpointConfigurable(provider) ? provider === "ollama" ? ollamaLoopbackEndpoint(value.endpoint) : modelProviderEndpoint(provider, value.endpoint) : undefined;
+  if (endpoint === undefined && value.endpoint !== undefined) modelProviderEndpoint(provider, value.endpoint);
+  return { provider, requestId: value.requestId, ...(endpoint ? { endpoint } : {}) };
 }
 
-function credentialId(provider: ApiTeacherProvider): string { return `teacher:${provider}`; }
+function credentialId(provider: ApiTeacherModelDiscoveryProvider, endpoint?: string): string { return `teacher:${modelProviderCredentialSlot(provider, endpoint)}`; }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} is invalid.`);
@@ -53,7 +61,7 @@ function array(value: unknown, label: string): unknown[] {
   if (!Array.isArray(value)) throw new Error(`${label} is invalid.`); return value;
 }
 function text(value: unknown, label: string, maximum = 2_000): string {
-  if (typeof value !== "string" || value.length < 1 || value.length > maximum || value.includes("\0")) throw new Error(`${label} is invalid.`);
+  if (typeof value !== "string" || value.length < 1 || value.length > maximum || value.includes("\0") || /\bou-[A-Za-z0-9_-]{12,}\b/.test(value)) throw new Error(`${label} is invalid.`);
   return value;
 }
 function optionalText(value: unknown, label: string, maximum = 2_000): string | undefined {
@@ -73,7 +81,8 @@ function timestamp(value: unknown, label: string): string | undefined {
 }
 function cleanRemoteError(value: string, secret?: string): string {
   let result = value.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
-    .replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]");
+    .replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
+    .replace(/\bou-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
   if (secret) result = result.split(secret).join("[REDACTED]");
   return result.replace(/[\r\n\0]+/g, " ").slice(0, 1_000);
 }
@@ -110,17 +119,21 @@ async function boundedJson(response: Response, secret: string, expectedUrl: stri
   return { body, bytes: total };
 }
 
-function openAiModels(body: Record<string, unknown>): ApiTeacherDiscoveredModel[] {
+function openAiModels(body: Record<string, unknown>, provider: ApiTeacherModelDiscoveryProvider = "openai"): ApiTeacherDiscoveredModel[] {
   if (body.object !== undefined && body.object !== "list") throw new Error("OpenAI model discovery returned an invalid list object.");
   return array(body.data, "OpenAI model list").map((item) => {
     const row = record(item, "OpenAI model");
     const created = positiveInteger(row.created, "OpenAI model creation time");
     const retirement = optionalText(row.shutdown_date, "OpenAI shutdown date", 32);
     if (retirement && !/^\d{4}-\d{2}-\d{2}$/.test(retirement)) throw new Error("OpenAI shutdown date is invalid.");
-    return { provider: "openai", id: modelId(row.id),
+    return { provider, id: modelProviderModelId(provider, row.id),
       ...(optionalText(row.owned_by, "OpenAI model owner", 256) ? { owner: optionalText(row.owned_by, "OpenAI model owner", 256)! } : {}),
       ...(created !== undefined ? { createdAt: new Date(created * 1_000).toISOString() } : {}),
-      ...(retirement ? { retirementAt: retirement } : {}) };
+      ...(retirement ? { retirementAt: retirement } : {}),
+      ...(provider === "groq" && positiveInteger(row.context_window, "Groq context limit") !== undefined
+        ? { inputTokenLimit: positiveInteger(row.context_window, "Groq context limit")! } : {}),
+      ...(provider === "groq" && positiveInteger(row.max_completion_tokens, "Groq output limit") !== undefined
+        ? { outputTokenLimit: positiveInteger(row.max_completion_tokens, "Groq output limit")! } : {}) };
   });
 }
 
@@ -179,8 +192,9 @@ function ollamaModels(body: Record<string, unknown>, excluded: Array<{ id: strin
 }
 
 function discoveryEndpoint(request: ApiTeacherModelDiscoveryRequest): string {
-  return request.provider === "ollama" && request.endpoint !== undefined
-    ? `${new URL(ollamaLoopbackEndpoint(request.endpoint)).origin}/api/tags` : API_TEACHER_MODEL_ENDPOINTS[request.provider];
+  if (request.provider === "zai") throw new Error("z.ai model discovery is not supported. Enter a model ID manually.");
+  if (request.provider === "ollama") return `${new URL(ollamaLoopbackEndpoint(request.endpoint)).origin}/api/tags`;
+  return API_TEACHER_MODEL_ENDPOINTS[request.provider] ?? `${modelProviderEndpoint(request.provider, request.endpoint)}/models`;
 }
 function pageUrl(request: ApiTeacherModelDiscoveryRequest, cursor?: string): string {
   const provider = request.provider, url = new URL(discoveryEndpoint(request));
@@ -190,8 +204,8 @@ function pageUrl(request: ApiTeacherModelDiscoveryRequest, cursor?: string): str
   return url.toString();
 }
 
-function nextCursor(provider: ApiTeacherProvider, body: Record<string, unknown>, cursor?: string): string | undefined {
-  if (provider === "openai" || provider === "ollama") return undefined;
+function nextCursor(provider: ApiTeacherModelDiscoveryProvider, body: Record<string, unknown>, cursor?: string): string | undefined {
+  if (provider !== "anthropic" && provider !== "gemini" && provider !== "openrouter") return undefined;
   if (provider === "openrouter") {
     const rows = array(body.data, "OpenRouter page"), offset = Number(cursor ?? 0);
     const total = positiveInteger(body.total_count, "OpenRouter total count");
@@ -210,10 +224,15 @@ function nextCursor(provider: ApiTeacherProvider, body: Record<string, unknown>,
 
 export class ApiTeacherModelDiscoveryService {
   private readonly active = new Map<string, ActiveDiscovery>();
-  private readonly credentialRevisions = new Map<ApiTeacherProvider, number>();
-  constructor(private readonly secrets: SecretReader, private readonly fetcher: FetchLike = fetch) {}
+  private readonly credentialRevisions = new Map<ApiTeacherModelDiscoveryProvider, number>();
+  private catalogRecorder?: (result: ApiTeacherModelDiscoveryResult, requireCurrent: () => Promise<void>) => Promise<void>;
+  constructor(private readonly secrets: SecretReader, private readonly fetcher: FetchLike = fetch,
+    private readonly credentialKey: (provider: ApiTeacherModelDiscoveryProvider, endpoint?: string) => string = credentialId) {}
 
-  credentialChanged(providerValue: ApiTeacherProvider): void {
+  /** Trusted composition; renderer/model metadata can never manufacture an observed catalog. */
+  setModelCatalogRecorder(recorder: NonNullable<ApiTeacherModelDiscoveryService["catalogRecorder"]>): void { this.catalogRecorder = recorder; }
+
+  credentialChanged(providerValue: ApiTeacherModelDiscoveryProvider): void {
     const provider = requireProvider(providerValue);
     this.credentialRevisions.set(provider, (this.credentialRevisions.get(provider) ?? 0) + 1);
     for (const entry of this.active.values()) if (entry.provider === provider && !entry.controller.signal.aborted) {
@@ -247,37 +266,41 @@ export class ApiTeacherModelDiscoveryService {
     for (const entry of this.active.values()) if (!entry.controller.signal.aborted) entry.controller.abort(new Error("Provider model discovery is closing."));
   }
 
-  private async credential(provider: ApiTeacherProvider): Promise<{ secret: string; revision: number; digest: string }> {
+  private async credential(provider: ApiTeacherModelDiscoveryProvider, endpoint?: string): Promise<{ secret: string; revision: number; digest: string }> {
     const revision = this.credentialRevisions.get(provider) ?? 0;
-    if (!apiTeacherCredentialRequired(provider)) return { secret: "", revision, digest: sha256("") };
-    const secret = await this.secrets.get(credentialId(provider)) ?? "";
+    if (provider === "ollama") return { secret: "", revision, digest: sha256("") };
+    const secret = await this.secrets.get(this.credentialKey(provider, endpoint)) ?? "";
     if ((this.credentialRevisions.get(provider) ?? 0) !== revision) throw new Error(`${provider} credential changed before model discovery.`);
-    if (!secret) throw new Error(`No ${provider} API credential is configured; model discovery made no network request.`);
+    if (!secret && modelProvider(provider).key === "required") throw new Error(`No ${provider} API credential is configured; model discovery made no network request.`);
     return { secret, revision, digest: sha256(secret) };
   }
 
-  private async requireCredentialCurrent(provider: ApiTeacherProvider, expected: { revision: number; digest: string }): Promise<void> {
-    const current = await this.credential(provider);
+  private async requireCredentialCurrent(provider: ApiTeacherModelDiscoveryProvider, expected: { revision: number; digest: string }, endpoint?: string): Promise<void> {
+    const current = await this.credential(provider, endpoint);
     if (current.revision !== expected.revision || current.digest !== expected.digest) throw new Error(`${provider} credential changed before model discovery could publish.`);
   }
 
   private async run(request: ApiTeacherModelDiscoveryRequest, signal: AbortSignal): Promise<ApiTeacherModelDiscoveryResult> {
     let knownSecret = "";
     try {
-      const credential = await this.credential(request.provider); knownSecret = credential.secret; signal.throwIfAborted();
+      discoveryEndpoint(request); // Refuse unsupported inventory protocols before any credential/network work.
+      const credential = await this.credential(request.provider, request.endpoint); knownSecret = credential.secret; signal.throwIfAborted();
       const headers: Record<string, string> = { accept: "application/json" };
-      if (request.provider === "openai" || request.provider === "openrouter") headers.authorization = `Bearer ${knownSecret}`;
-      else if (request.provider === "anthropic") { headers["x-api-key"] = knownSecret; headers["anthropic-version"] = "2023-06-01"; }
+      if (request.provider === "anthropic") { headers["x-api-key"] = knownSecret; headers["anthropic-version"] = "2023-06-01"; }
       else if (request.provider === "gemini") headers["x-goog-api-key"] = knownSecret;
+      else if (knownSecret) headers.authorization = `Bearer ${knownSecret}`;
       const models: ApiTeacherDiscoveredModel[] = [], excluded: Array<{ id: string; reason: string }> = [], seenCursors = new Set<string>(), routerPages = new Set<string>(); let cursor: string | undefined, pageCount = 0, totalBytes = 0;
       do {
-        signal.throwIfAborted(); await this.requireCredentialCurrent(request.provider, credential); signal.throwIfAborted();
+        signal.throwIfAborted(); await this.requireCredentialCurrent(request.provider, credential, request.endpoint); signal.throwIfAborted();
         const requestedUrl = pageUrl(request, cursor);
+        if (modelProvider(request.provider).endpointMode === "public-https") await assertSafeRemoteUrl(new URL(requestedUrl));
+        signal.throwIfAborted();
         const response = await this.fetcher(requestedUrl, { method: "GET", headers, redirect: "error", signal });
         const page = await boundedJson(response, knownSecret, requestedUrl); totalBytes += page.bytes; pageCount += 1;
         if (totalBytes > TOTAL_BYTES) throw new Error("Provider model discovery exceeded its 8 MiB cumulative response budget.");
-        const parsed = request.provider === "openai" ? openAiModels(page.body) : request.provider === "anthropic" ? anthropicModels(page.body)
-          : request.provider === "gemini" ? geminiModels(page.body) : request.provider === "openrouter" ? openRouterModels(page.body) : ollamaModels(page.body, excluded);
+        const parsed = request.provider === "anthropic" ? anthropicModels(page.body) : request.provider === "gemini" ? geminiModels(page.body)
+          : request.provider === "openrouter" ? openRouterModels(page.body) : request.provider === "ollama" ? ollamaModels(page.body, excluded) : openAiModels(page.body, request.provider);
+        if (knownSecret && JSON.stringify(parsed).includes(knownSecret)) throw new Error("Provider model metadata included a credential; it was not published.");
         if (request.provider === "openrouter" && parsed.length) {
           const pageKey = sha256(JSON.stringify(parsed.map(item => item.id)));
           if (routerPages.has(pageKey)) throw new Error("OpenRouter repeated a model page without advancing.");
@@ -287,12 +310,19 @@ export class ApiTeacherModelDiscoveryService {
         cursor = nextCursor(request.provider, page.body, cursor);
         if (cursor) { if (seenCursors.has(cursor)) throw new Error("Provider model discovery returned a repeated pagination cursor."); seenCursors.add(cursor); }
       } while (cursor);
-      signal.throwIfAborted(); await this.requireCredentialCurrent(request.provider, credential); signal.throwIfAborted();
-      return { format: "omni-api-teacher-model-discovery", version: 1, provider: request.provider, requestId: request.requestId,
+      signal.throwIfAborted(); await this.requireCredentialCurrent(request.provider, credential, request.endpoint); signal.throwIfAborted();
+      const result: ApiTeacherModelDiscoveryResult = { format: "omni-api-teacher-model-discovery", version: 1, provider: request.provider, requestId: request.requestId,
         sourceEndpoint: discoveryEndpoint(request), discoveredAt: new Date().toISOString(), pageCount, complete: true,
         generationCompatibilityVerified: false, models,
         ...(excluded.length ? { excludedModels: excluded, excludedModelCount: excluded.length,
           exclusionReason: "Known cloud/remote entries are excluded from local-only selection; no cloud consent was inferred." } : {}) };
+      const requireCurrent = async (): Promise<void> => { signal.throwIfAborted(); await this.requireCredentialCurrent(request.provider, credential, request.endpoint); signal.throwIfAborted(); };
+      if (this.catalogRecorder) {
+        try { await this.catalogRecorder(result, requireCurrent); }
+        catch (error) { await requireCurrent(); result.catalogWarning = `Provider list loaded; saving its observation failed: ${cleanRemoteError(error instanceof Error ? error.message : String(error), knownSecret)}`; }
+        await requireCurrent();
+      }
+      return result;
     } catch (error) {
       const reason = signal.aborted ? signal.reason : error;
       throw new Error(cleanRemoteError(reason instanceof Error ? reason.message : String(reason), knownSecret));

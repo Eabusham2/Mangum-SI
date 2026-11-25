@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { DatabaseSync } from "node:sqlite";
-import type { MapConnection, MapConnectionSave, MapDisplayResult, MapSearchResult } from "../shared/maps";
+import type { MapConnection, MapConnectionSave, MapCoordinates, MapDisplayResult, MapSearchResult } from "../shared/maps";
 import type { SecureSecretStore } from "./secureSecretStore";
 import { checkedMapGeoJson } from "../shared/mapGeoJson";
 import packageMetadata from "../../package.json";
@@ -16,6 +16,21 @@ const hash = (value: string | Uint8Array) => createHash("sha256").update(value).
 const object = (value: unknown): Record<string, unknown> => { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Map options must be a typed object."); return value as Record<string, unknown>; };
 function text(value: unknown, label: string): string { if (typeof value !== "string" || !value.trim() || /[\0\r\n]/.test(value)) throw new Error(`Invalid map ${label}.`); return value.trim(); }
 function number(value: unknown, fallback: number, label: string, minimum = 0): number { const n = value === undefined ? fallback : value; if (!Number.isSafeInteger(n) || Number(n) < minimum) throw new Error(`Invalid map ${label}.`); return Number(n); }
+function coordinates(args: Record<string, unknown>, required: boolean): MapCoordinates | undefined {
+  if (!required && args.latitude === undefined && args.longitude === undefined) return undefined;
+  const { latitude, longitude } = args;
+  if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+    typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) throw new Error("Map latitude and longitude must both be finite WGS84 numbers in their valid ranges.");
+  return { latitude, longitude };
+}
+function reverseEndpoint(searchEndpoint: string): URL {
+  const url = new URL(searchEndpoint), path = url.pathname.replace(/\/+$/, "");
+  // Only the documented Photon sibling route is derived. A custom forward
+  // gateway path is not authority to send its credential to a guessed route.
+  if (!path.endsWith("/api")) throw new Error("Reverse lookup requires a reviewed Photon endpoint ending in /api or /api/; a custom search route is not automatically retargeted.");
+  url.pathname = `${path.slice(0, -4)}/reverse`;
+  return url;
+}
 function endpoint(value: unknown): string {
   const url = new URL(text(value, "endpoint"));
   if (url.username || url.password || url.search || url.hash || !["http:", "https:"].includes(url.protocol) ||
@@ -128,15 +143,23 @@ export class MapsService {
   async execute(brainId: string, toolId: string, action: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brainId)) throw new Error("Invalid map brain identity."); signal.throwIfAborted();
     if (toolId === "maps.search" && action === "connections") { if (Object.keys(args).length) throw new Error("Map connection listing accepts no operands."); return { connections: await this.list(), publicServiceSelected: false }; }
-    if (toolId === "maps.search" && action === "search") return this.search(brainId, args, signal);
+    if (toolId === "maps.search" && (action === "search" || action === "reverse")) return this.lookup(brainId, args, signal, action);
     if (toolId === "maps.display" && action === "show") return this.display(brainId, args, signal);
     throw new Error("Unsupported map action.");
   }
-  private async search(brainId: string, args: Record<string, unknown>, signal: AbortSignal): Promise<MapSearchResult> {
-    if (Object.keys(args).some(key => !["connectionId", "expectedRevision", "query", "limit", "language", "bbox", "refresh"].includes(key)) || args.refresh !== undefined && typeof args.refresh !== "boolean") throw new Error("Map search contains unsupported/credential operands.");
+  private async lookup(brainId: string, args: Record<string, unknown>, signal: AbortSignal, operation: "search" | "reverse"): Promise<MapSearchResult> {
+    const allowed = ["connectionId", "expectedRevision", "latitude", "longitude", "limit", "language", "refresh", ...(operation === "search" ? ["query", "bbox"] : ["radiusKm"])];
+    if (Object.keys(args).some(key => !allowed.includes(key)) || args.refresh !== undefined && typeof args.refresh !== "boolean") throw new Error(`Map ${operation} contains unsupported/credential operands.`);
     const connection = this.connection(text(args.connectionId, "connection id"));
-    if (!connection.enabled || args.expectedRevision !== connection.revision) throw new Error("Review the enabled map connection and its current revision before search.");
-    const query = text(args.query, "query"), url = new URL(connection.endpoint); url.searchParams.set("q", query);
+    if (!connection.enabled || args.expectedRevision !== connection.revision) throw new Error("Review the enabled map connection and its current revision before lookup.");
+    const point = coordinates(args, operation === "reverse"), url = operation === "reverse" ? reverseEndpoint(connection.endpoint) : new URL(connection.endpoint);
+    const requestEndpoint = url.href, query = operation === "search" ? text(args.query, "query") : `${point!.latitude}, ${point!.longitude}`;
+    if (operation === "search") url.searchParams.set("q", query);
+    if (point) { url.searchParams.set("lat", String(point.latitude)); url.searchParams.set("lon", String(point.longitude)); }
+    if (args.radiusKm !== undefined) {
+      if (typeof args.radiusKm !== "number" || !Number.isFinite(args.radiusKm) || args.radiusKm < 0 || args.radiusKm > 5000) throw new Error("Map reverse radius must be a finite number from 0 to 5000 kilometers.");
+      url.searchParams.set("radius", String(args.radiusKm));
+    }
     if (args.limit !== undefined) url.searchParams.set("limit", String(number(args.limit, 0, "requested result count", 1)));
     if (args.language !== undefined) url.searchParams.set("lang", text(args.language, "language"));
     if (args.bbox !== undefined) { if (!Array.isArray(args.bbox) || args.bbox.length !== 4 || args.bbox.some(value => typeof value !== "number" || !Number.isFinite(value)) ||
@@ -160,12 +183,12 @@ export class MapsService {
         let response: Response;
         try { response = await (this.options.fetch ?? fetch)(url, { method: "GET", redirect: "manual", credentials: "omit", signal: controller.signal,
           headers: { Accept: "application/json", "User-Agent": `Omni-AGI-Studio/${packageMetadata.version} (+https://github.com/Eabusham2/Omni-AGI)`, ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) } }); }
-        catch (error) { if (controller.signal.aborted) throw controller.signal.reason; throw new MapAdapterError("Private map service could not be reached; no automatic request retry occurred.", { format: "omni-map-error", version: 1, connectionId: connection.id, endpoint: connection.endpoint, automaticRetry: false }); }
+        catch (error) { if (controller.signal.aborted) throw controller.signal.reason; throw new MapAdapterError("Private map service could not be reached; no automatic request retry occurred.", { format: "omni-map-error", version: 1, connectionId: connection.id, endpoint: requestEndpoint, automaticRetry: false }); }
         if (!response.ok) {
           const retry = response.headers.get("Retry-After"), retryMs = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : retry ? Math.max(0, Date.parse(retry) - this.now()) : undefined;
           if (retryMs !== undefined && Number.isSafeInteger(retryMs)) { const wait = this.database(); try { wait.prepare("INSERT INTO pacing VALUES(?,?) ON CONFLICT(id) DO UPDATE SET next_ms=MAX(next_ms,excluded.next_ms)").run(connection.id, deadline(this.now(), retryMs)); } finally { wait.close(); } }
           await response.body?.cancel(); throw new MapAdapterError(response.status >= 300 && response.status < 400 ? "Map endpoint redirected; reconfigure explicitly. Credentials were not forwarded." : `Private map service returned HTTP ${response.status}. No automatic retry occurred.`,
-            { format: "omni-map-error", version: 1, connectionId: connection.id, endpoint: connection.endpoint, status: response.status, ...(Number.isSafeInteger(retryMs) ? { retryAfterMs: retryMs } : {}), automaticRetry: false });
+            { format: "omni-map-error", version: 1, connectionId: connection.id, endpoint: requestEndpoint, status: response.status, ...(Number.isSafeInteger(retryMs) ? { retryAfterMs: retryMs } : {}), automaticRetry: false });
         }
         if (!response.body) throw new Error("Map service returned no response body.");
         const reader = response.body.getReader(), pieces: Uint8Array[] = []; let bytes = 0;
@@ -181,8 +204,9 @@ export class MapsService {
       const original = object(JSON.parse(raw!)), sourceEnvelope = original.type === undefined ? "photon-features" as const : "geojson" as const;
       const parsed = checkedMapGeoJson(original.type === undefined ? { ...original, type: "FeatureCollection" } : original);
       const result: MapSearchResult = { format: "omni-map-search", version: 1, provider: "private-photon", connectionId: connection.id,
-        connectionRevision: connection.revision, query, ...parsed, attribution: connection.attribution, attributionUrl: connection.attributionUrl,
-        provenance: { endpoint: connection.endpoint, observedAt: new Date(this.now()).toISOString(), responseSha256: responseSha256!, cached: !!cached, sourceObservedAt: observedAt!, sourceEnvelope }, cacheStored: false, untrustedTaskData: true };
+        connectionRevision: connection.revision, query, operation, ...(point ? operation === "reverse" ? { coordinates: point } : { locationBias: point } : {}),
+        ...(args.radiusKm !== undefined ? { radiusKm: args.radiusKm as number } : {}), ...parsed, attribution: connection.attribution, attributionUrl: connection.attributionUrl,
+        provenance: { endpoint: requestEndpoint, observedAt: new Date(this.now()).toISOString(), responseSha256: responseSha256!, cached: !!cached, sourceObservedAt: observedAt!, sourceEnvelope }, cacheStored: false, untrustedTaskData: true };
       try { await this.options.checkDisk?.(Buffer.byteLength(raw!) * 3 + 16384); controller.signal.throwIfAborted(); const id = randomUUID(), saved = this.database();
         try { saved.exec("BEGIN IMMEDIATE"); if (!cached && ttl > 0) saved.prepare("INSERT OR REPLACE INTO cache VALUES(?,?,?,?,?)").run(cacheKey, raw!, responseSha256!, observedAt!, deadline(this.now(), ttl));
           result.searchResultId = id; result.cacheStored = !!cached || ttl > 0; const body = JSON.stringify(result); saved.prepare("INSERT INTO results VALUES(?,?,?,?)").run(id, brainId, body, hash(body)); saved.exec("COMMIT");
@@ -206,7 +230,9 @@ export class MapsService {
     await this.admit(Buffer.byteLength(JSON.stringify(data)) * 16 + 65536); const checked = checkedMapGeoJson(data);
     return { format: "omni-map-display", version: 1, displayMode: "offline-coordinate-canvas", coordinateReferenceSystem: "EPSG:4326",
       dataOrigin: source ? "search-result" : "supplied-geojson", ...checked, attribution: source?.attribution ?? text(args.attribution, "supplied-data attribution"),
-      ...(source ? { attributionUrl: source.attributionUrl, search: { connectionId: source.connectionId, connectionRevision: source.connectionRevision, query: source.query, provenance: source.provenance } }
+      ...(source ? { attributionUrl: source.attributionUrl, search: { connectionId: source.connectionId, connectionRevision: source.connectionRevision, query: source.query, provenance: source.provenance,
+        ...(source.operation ? { operation: source.operation } : {}), ...(source.coordinates ? { coordinates: source.coordinates } : {}),
+        ...(source.locationBias ? { locationBias: source.locationBias } : {}), ...(source.radiusKm !== undefined ? { radiusKm: source.radiusKm } : {}) } }
         : args.attributionUrl !== undefined ? { attributionUrl: attributionUrl(args.attributionUrl) } : {}), basemapDownloaded: false, untrustedTaskData: true };
   }
 }

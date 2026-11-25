@@ -139,8 +139,8 @@ Existing cross-rank Gloo/NCCL training and canonical packed collective custody
 are real source paths. Cross-rank **Auto comparison**, simultaneous GPU streams,
 arbitrary live-cache subtree migration, unsupported direct accelerators and
 mixed consumers beyond the six text kinds are not implemented/qualified claims.
-Additional candidate backends retain the plan's supported/if-beneficial and
-whole-path evidence conditions; see final-execution-dispositions.md. A local
+Additional candidate backends require supported execution and whole-path
+evidence; see [backend compatibility](backend-research-dispositions.md). A local
 sample never authorizes a distributed reorder or a globally optimal schedule.
 Do not reopen the completed ordinary reply or outer-learning consumers.
 

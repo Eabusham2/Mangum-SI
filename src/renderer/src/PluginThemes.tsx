@@ -1,4 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { useWorkspaceDomIds } from "./WorkspaceDomScope";
+import { checkedAppPluginTheme, type PluginThemeSelection } from "../../shared/appSettings";
+export type { PluginThemeSelection } from "../../shared/appSettings";
 import type {
   OmniPluginPackage,
   PluginCatalogEntry,
@@ -9,12 +12,6 @@ import type {
 export const PLUGIN_THEME_STORAGE_KEY = "omni.plugins.theme.v1";
 export const PLUGIN_THEME_CHANGE_EVENT = "omni-plugin-theme-change";
 
-export interface PluginThemeSelection {
-  schemaVersion: 1;
-  pluginId: string;
-  contentSha256: string;
-  themeId: string;
-}
 
 export interface PluginThemeStorage {
   getItem(key: string): string | null;
@@ -67,13 +64,7 @@ function notifySelectionChanged(): void {
 }
 
 export function parsePluginThemeSelection(value: unknown): PluginThemeSelection | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const row = value as Record<string, unknown>;
-  if (Object.keys(row).sort().join(",") !== "contentSha256,pluginId,schemaVersion,themeId" ||
-      row.schemaVersion !== 1 || typeof row.pluginId !== "string" || !PLUGIN_ID.test(row.pluginId) ||
-      typeof row.contentSha256 !== "string" || !SHA256.test(row.contentSha256) ||
-      typeof row.themeId !== "string" || !LOCAL_ID.test(row.themeId)) return null;
-  return { schemaVersion: 1, pluginId: row.pluginId, contentSha256: row.contentSha256, themeId: row.themeId };
+  try { return checkedAppPluginTheme(value); } catch { return null; }
 }
 
 export function loadPluginThemeSelection(storage: PluginThemeStorage): PluginThemeSelection | null {
@@ -244,6 +235,7 @@ export function PluginThemeChooser({ entry, packageValue, onNotice }: {
   packageValue: OmniPluginPackage;
   onNotice?: (message: string) => void;
 }) {
+  const domId = useWorkspaceDomIds();
   const runtime = usePluginThemeRuntimeState();
   const [error, setError] = useState("");
   if (!packageValue.manifest.themes.length) return null;
@@ -261,8 +253,8 @@ export function PluginThemeChooser({ entry, packageValue, onNotice }: {
     if (!storage) { setError("Theme preferences are unavailable in this renderer."); return; }
     clearPluginThemeSelection(storage); setError(""); onNotice?.("Plugin theme cleared; Studio appearance restored.");
   };
-  return <fieldset className="plugin-manager__themes" aria-labelledby="plugin-theme-heading">
-    <legend id="plugin-theme-heading">Studio themes</legend>
+  return <fieldset className="plugin-manager__themes" aria-labelledby={domId("plugin-theme-heading")}>
+    <legend id={domId("plugin-theme-heading")}>Studio themes</legend>
     <p>Data-only color and surface tokens. Applying a theme never runs package code.</p>
     <div className="plugin-manager__versions">{packageValue.manifest.themes.map(theme => {
       const selected = runtime.selection?.pluginId === entry.pluginId &&

@@ -1,19 +1,19 @@
 # Disk space-left contract
 
-All write-producing Omni operations share one safety invariant: the projected
-free space after the next bounded write may not enter the device-adaptive
-OS/recovery reserve. Capable desktop volumes use up to the recommended 20 GiB;
-small Linux, Android, and iOS volumes use proportional bounded reserves so the
-policy itself does not make the device unusable. A higher feature-specific
-cutoff must not reject an otherwise safe operation, and a lower cutoff must not
-consume the reserve.
+All write-producing Omni operations check their projected physical writes
+against measured free storage. There is no automatic leftover-space minimum:
+Omni does not subtract a fixed 20 GiB, a platform percentage, or a hidden
+feature-specific floor. An explicitly selected reserve is honored separately.
+Projected files, scratch and checkpoint writes must still fit; removing a
+leftover-space floor does not permit writing more bytes than are available.
 
 ## One report shape
 
 Build, training, and storage-operation progress use the same report fields:
 
 - measured time, disk total, and current disk free;
-- platform/device-derived mandatory reserve and desktop recommendation;
+- explicitly selected reserve, or zero by default (legacy report field names
+  remain compatible);
 - selected dataset/source bytes;
 - native model bytes;
 - current/origin/candidate checkpoint bytes;
@@ -41,7 +41,7 @@ re-read:
 - before a hard-link fallback makes a physical copy;
 - before the final atomic rename makes a new brain or artifact visible.
 
-A reserve pause keeps the last committed neural cursor and removes or
+A storage-capacity pause keeps the last committed neural cursor and removes or
 quarantines incomplete temporary output. Retry recomputes current free space
 and continues from the durable boundary; it does not silently shrink the
 selected brain or claim skipped source coverage.

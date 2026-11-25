@@ -170,6 +170,20 @@ class OmniConfig:
     working_attention_scratch_budget_bytes: Optional[int] = None
 
     def validate(self) -> None:
+        if self.hardware_tier == "ultra-workstation":
+            from .ultra_readiness import require_ultra_workstation_ready
+            require_ultra_workstation_ready()
+        self._validate_contents()
+
+    def _validate_contents(self) -> None:
+        """Shared value/descriptor validation, not public availability.
+
+        Public entry points always call validate(). Only the private native
+        source proof calls this body while constructing unpublished owners.
+        """
+        if self.hardware_tier == "ultra-workstation":
+            if self.native_architecture is None:
+                raise ValueError("Ultra Workstation requires its exact main-selected native26 descriptor")
         if type(self.best_work_enabled) is not bool:
             raise ValueError("best_work_enabled must be boolean")
         if type(self.best_work_exploration_branches) is not int or not 1 <= self.best_work_exploration_branches <= 16:
@@ -218,7 +232,7 @@ class OmniConfig:
             raise ValueError("unsupported memory_injection")
         if self.liquid_mode not in {"cfc", "ltc"}:
             raise ValueError("liquid_mode must be cfc or ltc")
-        if self.hardware_tier not in {"micro", "personal", "gpu", "workstation"}:
+        if self.hardware_tier not in {"micro", "personal", "gpu", "workstation", "ultra-workstation"}:
             raise ValueError("unsupported hardware_tier")
         if self.origin_kind != "ground-up":
             raise ValueError("origin_kind must be ground-up")
@@ -274,9 +288,18 @@ class OmniConfig:
             from .device_resources import validate_device_resource_settings
             self.device_resource_settings = validate_device_resource_settings(self.device_resource_settings)
         if self.native_architecture is not None:
-            descriptor = validate_native_architecture(self.native_architecture)
-            from .architecture_migration import validate_compatible_architecture_lineage
-            validate_compatible_architecture_lineage(descriptor)
+            if self.hardware_tier == "ultra-workstation":
+                if isinstance(self.native_architecture, Mapping) and self.native_architecture.get("formatVersion") == 4:
+                    from .ultra_connected_architecture import validate_connected_native_architecture
+                    descriptor = validate_connected_native_architecture(self.native_architecture)
+                else:
+                    from .ultra_native_architecture import validate_ultra_native_architecture
+                    descriptor = validate_ultra_native_architecture(self.native_architecture)
+            else:
+                descriptor = validate_native_architecture(self.native_architecture)
+                if descriptor["formatVersion"] not in (6,7):
+                    from .architecture_migration import validate_compatible_architecture_lineage
+                    validate_compatible_architecture_lineage(descriptor)
             shape = descriptor["shape"]
             declared = {
                 "dModel": self.d_model, "layers": self.n_layers, "feedForward": self.d_ff,
@@ -287,7 +310,31 @@ class OmniConfig:
                 "workspaceLatents": max(8, self.working_memory_slots // 4),
                 "vocabSize": self.vocab_size, "liquidMode": self.liquid_mode,
             }
-            if dict(shape) != declared or descriptor["hardwareTier"] != self.hardware_tier:
+            if descriptor["formatVersion"] == 7:
+                immutable={key:item for key,item in declared.items()if key in {"dModel","vsaDimensions","vocabSize","modalityChannels",
+                    "imageSize","audioSamples","videoFrames","liquidMode"}}
+                mismatch=any(shape[key]!=item for key,item in immutable.items())
+                mismatch=mismatch or self.n_heads!=shape["newRootHeads"]or self.d_ff!=shape["newRootFeedForward"]
+                mismatch=mismatch or self.n_layers<shape["newRootLayers"]or self.router_neurons<shape["routerNeurons"]
+                mismatch=mismatch or self.seed!=shape["seed"]or max(1,int(self.liquid_steps))!=shape["liquidSteps"]
+                # DATA compatibility only. Extra actual owners/layouts still
+                # need the selected Source; a config cannot authorize growth.
+            elif descriptor["formatVersion"] == 6:
+                # The descriptor preserves BORN owner geometry. Current
+                # context/RAM/working-memory capacity may change without
+                # silently rebuilding learned workspace/weight authorities.
+                immutable = {key: item for key, item in declared.items() if key not in {"workingMemoryItems", "workspaceLatents", "layers"}}
+                mismatch = any(shape[key] != item for key, item in immutable.items())
+                # The born descriptor is immutable. Only the genuine saved
+                # growth Source can authorize/construct extra current blocks;
+                # config DATA alone is not an append/coverage grant. Fresh
+                # construction still compares the complete born plan exactly.
+                mismatch = mismatch or type(self.n_layers) is not int or self.n_layers < shape["layers"]
+                mismatch = mismatch or shape["liquidSteps"] != max(1, int(self.liquid_steps))
+                mismatch = mismatch or descriptor["constructorPlan"]["nonModuleLearnedMemory"]["seed"] != self.seed
+            else:
+                mismatch = dict(shape) != declared
+            if mismatch or descriptor["hardwareTier"] != self.hardware_tier:
                 raise ValueError("saved native descriptor does not match explicit checkpoint dimensions")
 
     def to_dict(self) -> Dict[str, Any]:
@@ -305,31 +352,15 @@ class OmniConfig:
             payload["memory_recipe"] = "adaptive-retention"
         return payload
 
-    def generation_token_budget(self, cognitive_demand: float = 0.5) -> int:
-        """Return a context-independent, state-scaled response budget.
+    def generation_token_budget(self, cognitive_demand: float = 0.5) -> Optional[int]:
+        """No implicit tier, activity or context-sized response ceiling.
 
-        A larger working window must not make a CPU brain emit thousands of
-        tokens on every turn.  The learned recurrent state supplies
-        ``cognitive_demand``; hardware tier and the Extended checkbox set the
-        base.  Explicit caller-provided generation limits still take
-        precedence in :meth:`AdaptiveBrain.chat`.
+        Natural completion, explicit caller/user limits, Stop/Steer and actual
+        resource admission remain independent controls. The historical method
+        stays available to workspace telemetry without inventing a huge cap.
         """
-
-        base_by_tier = {
-            "micro": 96,
-            "personal": 192,
-            "gpu": 320,
-            "workstation": 512,
-        }
-        demand = max(0.0, min(1.0, float(cognitive_demand)))
-        extended_scale = 1.5 if self.extended_working_memory else 1.0
-        state_scale = 0.75 + 0.5 * demand
-        resolved = round(
-            base_by_tier.get(self.hardware_tier, 192)
-            * extended_scale
-            * state_scale
-        )
-        return max(1, min(int(self.max_seq_len), max(48, resolved)))
+        del cognitive_demand
+        return None
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "OmniConfig":
@@ -363,12 +394,38 @@ class OmniConfig:
         switches parsers based on caller-controlled keys.
         """
         tier = str(raw.get("hardwareTier", "personal"))
+        if tier == "ultra-workstation":
+            from .ultra_readiness import require_ultra_workstation_ready
+            require_ultra_workstation_ready()
         if any(key in raw for key in ("nativeArchitecture", "native_architecture", "nativeArchitectureSha256")):
             raise ValueError("native architecture must come from the trusted main command, not renderer config")
-        descriptor = (validate_native_architecture(native_architecture)
-                      if native_architecture is not None else None)
+        if tier == "ultra-workstation":
+            from .ultra_native_architecture import validate_ultra_native_architecture
+            if native_architecture is None: raise ValueError("Ultra Build needs an exact trusted native26 descriptor")
+            descriptor = validate_ultra_native_architecture(native_architecture)
+        else:
+            descriptor = (validate_native_architecture(native_architecture)
+                          if native_architecture is not None else None)
+        if descriptor is not None and descriptor["formatVersion"] == 5:
+            from .standard_readiness import require_standard_architecture_ready
+            require_standard_architecture_ready()
+        if descriptor is not None and descriptor["formatVersion"] == 6:
+            from .basic_native_architecture import require_basic_architecture_ready
+            require_basic_architecture_ready()
+        if descriptor is not None and descriptor["formatVersion"] == 7:
+            raise ValueError("Merged Basic7 uses only its actual connected saved-source/full-merge constructor; public fresh Build is unavailable")
         if descriptor is not None and descriptor["hardwareTier"] != tier:
             raise ValueError("native descriptor and public hardware tier disagree")
+        return cls._from_external_selected_profile(raw, tier=tier, descriptor=descriptor)
+
+    @classmethod
+    def _from_external_selected_profile(cls, raw, *, tier, descriptor):
+        """Shared translation, not a public descriptor-selection boundary.
+
+        Build validates its original single-stack selection above. The private
+        full-merge ingress separately validates descriptor4 against the actual
+        sealed parents before using the identical settings translation here.
+        """
         profiles = {
             "micro": {
                 "dimensions": 32,
@@ -427,9 +484,22 @@ class OmniConfig:
                 "checkpointing": True,
             },
         }
-        if tier not in profiles:
-            tier = "personal"
-        profile = profiles[tier]
+        if tier == "ultra-workstation":
+            shape, sizing = descriptor["shape"], descriptor["sizing"]
+            # A preserved forest has no fresh-model baseline selection. Its
+            # main-issued merge review already chose the exact active context;
+            # do not add/change sizing fields in the immutable descriptor4.
+            baseline = (raw.get("contextWindowTokens") if descriptor["formatVersion"] == 4
+                        else sizing.get("baselineContextTokens"))
+            if type(baseline) is not int or baseline < 8: raise ValueError("Ultra Build lacks its actual main-planned baseline context")
+            profile = {"dimensions": shape["dModel"], "layers": shape["layers"], "sequence": baseline,
+                "workspace": shape["workingMemoryItems"], "router": shape["routerNeurons"], "image": shape["imageSize"],
+                "audio": shape["audioSamples"], "frames": shape["videoFrames"], "channels": shape["modalityChannels"],
+                "batch": 1, "accumulation": 16, "checkpointing": True}
+        else:
+            if tier not in profiles:
+                tier = "personal"
+            profile = profiles[tier]
         dimensions = int(profile["dimensions"])
         heads = 4 if dimensions <= 64 else 8
         physical_neurons = int(profile["router"])
@@ -522,7 +592,7 @@ class OmniConfig:
             "liquid_mode": str(raw.get("liquidMode", "cfc")),
             "vector_symbolic_memory": True,
             "online_learning": bool(raw.get("onlineLearning", True)),
-            "best_work_enabled": raw.get("bestWorkEnabled", False),
+            "best_work_enabled": raw.get("bestWorkEnabled", tier == "ultra-workstation"),
             "best_work_exploration_branches": raw.get("bestWorkExplorationBranches", 16),
             "consolidation_enabled": True,
             "metaplasticity": True,
@@ -595,6 +665,9 @@ class OmniConfig:
                 "video_frames": int(resolved["videoFrames"]), "modality_channels": int(resolved["modalityChannels"]),
                 "vocab_size": int(resolved["vocabSize"]), "liquid_mode": str(resolved["liquidMode"]),
             })
+            if descriptor["formatVersion"] == 6:
+                values.update(max_seq_len=int(resolved["maxSequenceLength"]), liquid_steps=int(resolved["liquidSteps"]),
+                    seed=int(descriptor["constructorPlan"]["nonModuleLearnedMemory"]["seed"]))
             if not values["storage_pool_bytes"]:
                 values["storage_pool_bytes"] = max(0, int(descriptor["sizing"].get("selectedStoragePoolBytes", 0)))
         config = cls(**values)

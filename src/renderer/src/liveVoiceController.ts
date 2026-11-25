@@ -21,6 +21,7 @@ import {
   LIVE_VOICE_SCHEMA_VERSION
 } from "../../shared/liveVoice";
 import type { ChatStreamEvent } from "../../shared/types";
+import { voiceTranscriptFromAction } from "../../shared/voiceTranscript";
 
 export interface LiveVoiceControllerOptions {
   brainId: string;
@@ -389,7 +390,9 @@ export class LiveVoiceController {
         ? await this.options.neural!.startListening(this.options.brainId, {
           onSpeechStart: () => this.handleSpeechStart(lifecycle),
           onFinalAudio: (audio) => void this.handleFinal(lifecycle, { transcript: "" }, audio),
-          onError: (error) => void this.fail({ code: "capture-failed", message: readableError(error), recoverable: true })
+          onError: (error) => {
+            if (this.isCurrent(lifecycle)) void this.fail({ code: "capture-failed", message: readableError(error), recoverable: true });
+          }
         }, captureStart.signal)
         : await this.options.capture.request();
       if (!this.isCurrent(lifecycle)) {
@@ -415,6 +418,17 @@ export class LiveVoiceController {
     } finally {
       if (this.captureStartController === captureStart) this.captureStartController = undefined;
     }
+  }
+
+  /** Retire local voice copies after a committed host cleanup. */
+  retireCleanedConversation(): void {
+    // A committed host cleanup retires only local playback/publication copies.
+    // It does not send an ordinary chat turn or a neural cancellation request.
+    ++this.replyGeneration;
+    this.cancelSynthesis();
+    this.patch({ activeUtterance: undefined, lastUtterance: undefined, lastReply: undefined, interimTranscript: "",
+      synthesis: this.outputSynthesis.available ? "idle" : "unavailable",
+      phase: this.state.enabled ? "listening" : "idle" });
   }
 
   /** Stops capture, ASR, speech, and the exactly correlated chat turn. */
@@ -578,7 +592,7 @@ export class LiveVoiceController {
         .catch(() => undefined);
     }
     const utteranceId = this.options.createId?.() ?? crypto.randomUUID();
-    const utterance: LiveVoiceUtterance = {
+    let utterance: LiveVoiceUtterance = {
       id: utteranceId,
       turnId: `voice-${utteranceId}`,
       transcript,
@@ -611,8 +625,22 @@ export class LiveVoiceController {
         transcript,
         utterance.turnId
       );
-      if (!this.acceptsReply(lifecycle, replyGeneration, utterance.id)) return;
+      if (!this.acceptsReply(lifecycle, replyGeneration, utterance.id)) {
+        await this.options.chat.discardOutputCopy?.(result); return;
+      }
       const text = result.brainMessage.content;
+      // Native audio stays the model input. The separate transcript is accepted
+      // only from the completed, saved transcript action for this exact clip.
+      const audio = nativeAudio ? result.humanMessage?.nativeAudioInput : undefined;
+      const savedTranscript = audio && audio.sourceBrainId === this.options.brainId &&
+        audio.sourceTurnId === utterance.turnId && audio.utteranceId === nativeAudio?.utteranceId
+        ? result.actionEvents?.map(event => voiceTranscriptFromAction(event, { brainId: audio.sourceBrainId,
+          turnId: audio.sourceTurnId, utteranceId: audio.utteranceId, inputSha256: audio.inputSha256 })).find(Boolean)
+        : undefined;
+      if (savedTranscript) {
+        utterance = { ...utterance, transcript: savedTranscript.text };
+        this.patch({ activeUtterance: utterance });
+      }
       const reply: LiveVoiceReply = {
         utteranceId: utterance.id,
         turnId: utterance.turnId,
@@ -625,6 +653,13 @@ export class LiveVoiceController {
         this.options.onAcceptedReply?.(reply);
       } catch {
         // Presentation callbacks cannot corrupt the audio state machine.
+      }
+      if (nativeAudio && !savedTranscript && text.trim()) {
+        this.resetLiveSpeech();
+        this.patch({ phase: "listening", synthesis: this.outputSynthesis.available ? "idle" : "unavailable",
+          activeUtterance: undefined, lastUtterance: utterance,
+          error: { code: "chat-failed", message: "Spoken reply withheld: the brain did not save a transcript for this voice message. The text reply is in chat.", recoverable: true } });
+        return;
       }
       if (!text.trim() || !this.outputSynthesis.available) {
         this.resetLiveSpeech();
@@ -737,6 +772,9 @@ export class LiveVoiceController {
     const utterance = this.state.activeUtterance;
     if (
       !utterance ||
+      // The native route's tool action must be durably in chat history before
+      // any speech is queued. A streamed token is not a transcript receipt.
+      utterance.nativeAudio ||
       utterance.deliveryMode !== "live" ||
       event.brainId !== this.options.brainId ||
       event.turnId !== utterance.turnId ||

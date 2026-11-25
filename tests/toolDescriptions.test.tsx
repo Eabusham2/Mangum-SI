@@ -29,4 +29,9 @@ describe("registered tool descriptions never become a permission grant", () => {
     const html = renderToStaticMarkup(<ToolActionPicker description={{ id: "runtime.vm", label: "VM", source: "builtin", actions: ["capabilities", "create"], actionInputSchemas: { create: { properties: { privateFixture: { description: "Only after expansion" } } } } }} action="create" disabled={false} onChange={() => { throw new Error("Unexpected action"); }} />);
     expect(html).toContain("<select"); expect(html).toContain("capabilities"); expect(html).toContain("Declared action fields"); expect(html).not.toContain("Only after expansion");
   });
+  it("uses declared action titles in the picker while retaining the exact protocol value", () => {
+    const html = renderToStaticMarkup(<ToolActionPicker description={{ id: "plugin.notes.files", label: "Notes", source: "external", actions: ["read_note"],
+      actionTitles: { read_note: "Read note" } }} action="read_note" disabled={false} onChange={() => {}} />);
+    expect(html).toContain('value="read_note"'); expect(html).toContain(">Read note</option>");
+  });
 });

@@ -9,6 +9,9 @@ def describe_forward_output(module: Any) -> Optional[Dict[str, Any]]:
     Paths, packed row counts and repeated-contact slots cannot establish a
     forward output axis. A storage-only owner therefore has no descriptor.
     """
+    if type(module).__module__ == "omni_core.basic_packed_owner":
+        from .basic_cortical_inspection import describe_basic_forward_output
+        return describe_basic_forward_output(module)
     if isinstance(getattr(module, "num_embeddings", None), int):
         axis, size = "embedding-column", getattr(module, "embedding_dim", None)
     elif getattr(module, "dimensions", None) in (1, 2, 3) and hasattr(module, "out_channels"):

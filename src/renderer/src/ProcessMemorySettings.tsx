@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProcessMemoryApi, ProcessMemoryPreferences } from "../../shared/processMemory";
+import { useSettingsDomainRefresh } from "./useSettingsDomainRefresh";
 
 export function ProcessMemorySettings({ brainId, api }: { brainId: string; api?: ProcessMemoryApi }) {
   return <ProcessMemorySettingsOwner key={brainId} brainId={brainId} api={api} />;
@@ -7,25 +8,37 @@ export function ProcessMemorySettings({ brainId, api }: { brainId: string; api?:
 function ProcessMemorySettingsOwner({ brainId, api }: { brainId: string; api?: ProcessMemoryApi }) {
   const [preferences, setPreferences] = useState<ProcessMemoryPreferences>();
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const owner = useRef<object | null>(null), pending = useRef(false);
+  const owner = useRef<object | null>(null), pending = useRef(false), currentPreferences = useRef<ProcessMemoryPreferences | undefined>(undefined), readVersion = useRef(0);
+  const adopt = (value: ProcessMemoryPreferences): void => {
+    if (value.brainId !== brainId || value.revision < (currentPreferences.current?.revision ?? -1)) return;
+    currentPreferences.current = value; setPreferences(value);
+  };
   useEffect(() => {
     const scope = {}; owner.current = scope;
+    pending.current = false; currentPreferences.current = undefined; setPreferences(undefined); setBusy(false);
+    const version = ++readVersion.current;
     if (api) void api.preferences(brainId).then(value => {
-      if (owner.current === scope && value.brainId === brainId) setPreferences(value);
+      if (owner.current === scope && readVersion.current === version) adopt(value);
     }).catch(reason => { if (owner.current === scope) setError(reason instanceof Error ? reason.message : "Process-memory settings could not load."); });
     return () => { if (owner.current === scope) owner.current = null; };
   }, [api, brainId]);
+  useSettingsDomainRefresh(brainId, ["process-memory.update"], async () => {
+    const scope = owner.current, version = ++readVersion.current;
+    if (!api || !scope) return;
+    try { const value = await api.preferences(brainId); if (owner.current === scope && version === readVersion.current) { adopt(value); setError(""); } }
+    catch { if (owner.current === scope && version === readVersion.current) setError("Process-memory settings could not refresh."); }
+  });
   const update = async (enabled: boolean) => {
     if (!api || !preferences || !owner.current || pending.current) return;
     const scope = owner.current; pending.current = true; setBusy(true); setError("");
     try { const next = await api.update({ brainId, expectedRevision: preferences.revision, enabled });
-      if (owner.current === scope && next.brainId === brainId) setPreferences(next);
+      if (owner.current === scope) adopt(next);
     } catch (reason) {
       if (owner.current !== scope) return;
       setError(reason instanceof Error ? reason.message : "Process-memory settings were not saved.");
       // Never retry a rejected grant. Re-read current host authority instead.
       const current = await api.preferences(brainId).catch(() => undefined);
-      if (owner.current === scope && current?.brainId === brainId) setPreferences(current);
+      if (owner.current === scope && current) adopt(current);
     } finally { if (owner.current === scope) { pending.current = false; setBusy(false); } }
   };
   return <section aria-label="DMA process-memory setting" className="process-memory-settings">

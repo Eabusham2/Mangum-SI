@@ -19,6 +19,8 @@ import { INLINE_MEDIA_DATA_URL_CHARACTER_LIMIT } from "../shared/mediaTransport"
 import type { ImaginationCaptureOrigin } from "../shared/imaginationCapture";
 import type { DeliveredImaginationFragment } from "./imaginationCapture";
 import { nativeMediaTimeline } from "../shared/nativeMediaTimeline";
+import { checkedInheritedImaginationDelivery } from "./ultraInheritedImagination";
+import { receivedNativeImagination } from "./nativeImaginationReceive";
 import {
   ArtifactIndexStore,
   type PersistedGeneratedArtifact
@@ -471,13 +473,20 @@ export class MediaArtifactRegistry {
 
   private async persistArtifact(
     brainId: string,
-    artifact: PersistedGeneratedArtifact
+    artifact: PersistedGeneratedArtifact,
+    nativeRetry = false
   ): Promise<void> {
     const previous = this.indexWrites.get(brainId) ?? Promise.resolve();
     const operation = previous.catch(() => undefined).then(async () => {
       const directory = join(this.brainDirectory(brainId), "engine", "artifacts");
       const store = await ArtifactIndexStore.open(directory, brainId);
       try {
+        if (nativeRetry) {
+          // A retried file-only claim does not acquire a new creation time.
+          // Every other immutable field must still match append's exact seal.
+          const prior = store.committed(artifact.id);
+          if (prior) artifact = { ...artifact, createdAt: prior.artifact.createdAt };
+        }
         store.append([artifact]);
       } finally {
         store.close();
@@ -503,8 +512,16 @@ export class MediaArtifactRegistry {
       this.revokeStream(`job:${brainId}:${jobId}`);
       return outputValue;
     }
+    const receive = receivedNativeImagination(output);
+    if (output.nativeDelivery !== undefined && !receive) throw new Error("Native media publication has no actual admitted Main receive.");
+    const endConsumer = receive?.enterConsumer(output);
+    try {
     const mimeType = safeMimeType(output.mimeType);
     const sha256 = safeSha256(output.artifactSha256);
+    const nativeDelivery = output.nativeDelivery === undefined ? undefined : checkedInheritedImaginationDelivery(output.nativeDelivery);
+    if (nativeDelivery && (nativeDelivery.brainId !== brainId || nativeDelivery.artifactSha256 !== sha256 ||
+        typeof output.nativeResultJson !== "string" || createHash("sha256").update(output.nativeResultJson, "utf8").digest("hex") !== nativeDelivery.resultSha256))
+      throw new Error("Native media publication lost its original result bytes or owner.");
     const rawPath = typeof output.path === "string"
       ? output.path
       : typeof output.artifactPath === "string"
@@ -529,6 +546,9 @@ export class MediaArtifactRegistry {
       });
       mediaUrl = this.url(lease);
       await this.verify(lease);
+      if (nativeDelivery && (spontaneous || nativeDelivery.artifactBytes !== lease.size ||
+          nativeDelivery.artifactPath !== `artifacts/${basename(lease.path)}`))
+        throw new Error("Native media publication changed its exact root artifact.");
       const modality = output.modality;
       if (!["image", "audio", "video"].includes(String(modality))) {
         throw new Error("Generated artifact modality is invalid.");
@@ -538,7 +558,7 @@ export class MediaArtifactRegistry {
         ...(nativeMediaTimeline(output.mediaTimeline) ? { mediaTimeline: nativeMediaTimeline(output.mediaTimeline) } : {})
       });
       if (!spontaneous) await this.persistArtifact(brainId, {
-        id: createHash("sha256").update(`${brainId}:${jobId}`).digest("hex"),
+        id: createHash("sha256").update(`${brainId}:${nativeDelivery?.jobId ?? jobId}`).digest("hex"),
         modality: modality as PersistedGeneratedArtifact["modality"],
         mimeType,
         sha256,
@@ -554,7 +574,9 @@ export class MediaArtifactRegistry {
         ...(typeof output.qualityNote === "string"
           ? { qualityNote: output.qualityNote.slice(0, 1_000) }
           : {})
-      });
+      }, nativeDelivery !== undefined);
+    } else if (nativeDelivery) {
+      throw new Error("Native media publication requires its real artifact file, MIME type and hash.");
     }
     this.revokeStream(`job:${brainId}:${jobId}`);
     this.captureOrigins.delete(streamKey);
@@ -573,6 +595,7 @@ export class MediaArtifactRegistry {
       ...(spontaneous ? { artifactRetention: "ephemeral-spontaneous" } : {}),
       ...(mediaUrl ? { mediaUrl } : {})
     };
+    } finally { endConsumer?.(); }
   }
 
   async listArtifacts(

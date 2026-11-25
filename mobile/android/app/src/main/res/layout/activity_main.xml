@@ -18,6 +18,21 @@
         android:orientation="horizontal"
         android:paddingBottom="12dp">
 
+        <Button
+            android:id="@+id/backButton"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/button_secondary"
+            android:contentDescription="Back"
+            android:tooltipText="Back"
+            android:minWidth="0dp"
+            android:padding="0dp"
+            android:text="‹"
+            android:textAllCaps="false"
+            android:textColor="@color/omni_text"
+            android:textSize="28sp" />
+
         <ImageView
             android:layout_width="38dp"
             android:layout_height="38dp"
@@ -178,6 +193,50 @@
         </LinearLayout>
     </ScrollView>
 
+    <ScrollView
+        android:id="@+id/connectionPanel"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/panel_background"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Connected to Studio"
+                android:textColor="@color/omni_text"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/connectedSessionLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:textColor="@color/omni_muted"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/returnToChatButton"
+                android:layout_width="match_parent"
+                android:layout_height="50dp"
+                android:layout_marginTop="20dp"
+                android:background="@drawable/button_primary"
+                android:text="Return to chat"
+                android:textAllCaps="false"
+                android:textColor="@color/omni_on_accent"
+                android:textSize="14sp" />
+        </LinearLayout>
+    </ScrollView>
+
     <LinearLayout
         android:id="@+id/chatPanel"
         android:layout_width="match_parent"
@@ -216,6 +275,17 @@
                 android:textColor="@color/omni_muted"
                 android:textSize="11sp" />
         </LinearLayout>
+
+        <Button
+            android:id="@+id/loadEarlierButton"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:background="@drawable/button_secondary"
+            android:text="Load earlier messages"
+            android:textAllCaps="false"
+            android:textColor="@color/omni_muted"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
         <ScrollView
             android:id="@+id/messageScroll"
@@ -266,13 +336,13 @@
                 android:layout_width="44dp"
                 android:layout_height="44dp"
                 android:background="@drawable/button_secondary"
-                android:contentDescription="Learn a file, image, audio, or video"
+                android:contentDescription="Learn a file, skill, archive, image, audio, or video"
                 android:minWidth="0dp"
                 android:padding="0dp"
-                android:text="+"
+                android:text="Learn"
                 android:textAllCaps="false"
                 android:textColor="@color/omni_accent"
-                android:textSize="22sp" />
+                android:textSize="10sp" />
 
             <EditText
                 android:id="@+id/messageInput"

@@ -139,7 +139,7 @@ class PagedAssemblyView:
         metadata changes belong in an explicit edit transaction.
         """
 
-        identifier, fingerprint, payload, digest = _record_payload(record)
+        identifier, fingerprint, payload, digest = self.index._record_encoder(record)
         vector = (
             _packed_payload(packed_vector, self.index.dimensions)[0]
             if packed_vector is not None else None
@@ -276,7 +276,7 @@ class PagedAssemblyEdit:
             result = mutator(working)
             if result is not None:
                 raise ValueError("assembly edit mutator must change its copy in place")
-            identifier, fingerprint, payload, _digest = _record_payload(working)
+            identifier, fingerprint, payload, _digest = self.index._record_encoder(working)
             if identifier != current["id"] or fingerprint != current["fingerprint"]:
                 raise ValueError("assembly edit cannot change id or fingerprint")
             prior = self._dirty.get(identifier)

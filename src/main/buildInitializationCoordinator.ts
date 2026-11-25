@@ -14,6 +14,11 @@ import {
   type InitialResourceReference
 } from "./buildInitializationPlan";
 import { BuildResourceSelectionStore } from "./buildResourceSelections";
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { TrainingEventRecorder } from "./trainingEventRecorder";
+import { engineBuildProgressEvent, hostCommittedBuildProgressEvent } from "./buildProgressEvents";
+import type { PersonalizedBuildMaterialService } from "./personalizedBuildMaterial";
 
 export interface InitialLearningProgress {
   progress: number;
@@ -76,6 +81,8 @@ function initialReferences(request: CreateBrainRequest): InitialResourceReferenc
  */
 export class BuildInitializationCoordinator {
   private readonly active = new Map<string, Promise<BrainDocument>>();
+  private readonly trainingLog: TrainingEventRecorder;
+  private readonly buildLogOperations = new Map<string, { id: string; startedAt: string; started: number }>();
   private pendingCreates = 0;
 
   constructor(
@@ -83,8 +90,29 @@ export class BuildInitializationCoordinator {
     private readonly service: BrainService,
     private readonly jobs: RuntimeJobManager,
     private readonly selections: BuildResourceSelectionStore,
-    private readonly plans = new BuildInitializationPlanStore(repository)
-  ) {}
+    private readonly plans = new BuildInitializationPlanStore(repository),
+    private readonly personalized?: Pick<PersonalizedBuildMaterialService, "retire">,
+    private readonly recordPersonalizedInitial?: (brainId: string, selectionId: string) => Promise<void>
+  ) {
+    this.trainingLog = new TrainingEventRecorder(typeof repository.appendJournalProjection === "function"
+      ? (brainId, entries) => repository.appendJournalProjection(brainId, entries) : undefined);
+  }
+
+  private buildOperation(brainId: string) {
+    let operation = this.buildLogOperations.get(brainId);
+    if (!operation) { operation = { id: `build-${randomUUID()}`, startedAt: new Date().toISOString(), started: performance.now() };
+      this.buildLogOperations.set(brainId, operation); }
+    return operation;
+  }
+
+  private recordFoundation(brainId: string, event: EngineEvent): void {
+    // Only a persisted owner or the explicit current retry/recovery can bind it.
+    if (!brainId || event.type !== "build-progress" || event.brainId && event.brainId !== brainId) return;
+    const operation = this.buildOperation(brainId);
+    this.trainingLog.observeBuild(operation.id, engineBuildProgressEvent({ event, brainId,
+      sequence: event.sequence ?? 0, fallbackLabel: "Building native core",
+      timing: { startedAt: operation.startedAt, updatedAt: new Date().toISOString(), elapsedMs: Math.max(0, performance.now() - operation.started) } }));
+  }
 
   /**
    * True from the first synchronous edge of a fresh Build until its durable
@@ -98,6 +126,8 @@ export class BuildInitializationCoordinator {
     return this.pendingCreates > 0 || this.active.size > 0;
   }
 
+  trainingLogWarning(brainId: string): string | undefined { return this.trainingLog.warning(brainId); }
+
   async create(
     request: CreateBrainRequest,
     onFoundationProgress?: (event: EngineEvent) => void,
@@ -108,9 +138,10 @@ export class BuildInitializationCoordinator {
     try {
       const brain = await this.service.create(
         request,
-        onFoundationProgress,
+        event => { this.recordFoundation(brainId, event); onFoundationProgress?.(event); },
         async (persisted, foundation) => {
           brainId = persisted.id;
+          this.buildOperation(brainId);
           await this.plans.create(
             persisted.id,
             foundation,
@@ -135,6 +166,8 @@ export class BuildInitializationCoordinator {
       if (brainId) await this.recordFailure(brainId, error);
       throw error;
     } finally {
+      await this.trainingLog.flush();
+      if (brainId) this.buildLogOperations.delete(brainId);
       this.pendingCreates = Math.max(0, this.pendingCreates - 1);
     }
   }
@@ -157,12 +190,20 @@ export class BuildInitializationCoordinator {
     // the prior native heads and its honest receipt; chat is not blocked on
     // answering tool questions correctly.
     await this.service.teachInitialCapabilities(brainId);
+    // Commit the exact profile baseline only after its ordinary initial lesson
+    // and all other initial learning succeeded, while the frozen source still
+    // exists. A metadata refusal leaves initialization recoverable for retry.
+    for (const task of plan.tasks) if (task.kind === "selection")
+      await this.recordPersonalizedInitial?.(brainId, task.selectionId);
     const completed = await this.repository.completeInitialization(brainId);
     this.jobs.completeInitialization(brainId);
     await Promise.allSettled([
       ...plan.tasks
         .filter((task) => task.kind === "selection")
-        .map((task) => this.selections.delete(task.selectionId)),
+        .map(async (task) => {
+          await this.personalized?.retire(task.selectionId);
+          await this.selections.delete(task.selectionId);
+        }),
       this.plans.remove(brainId)
     ]);
     return completed;
@@ -248,6 +289,7 @@ export class BuildInitializationCoordinator {
       return await operation;
     } finally {
       if (this.active.get(brainId) === operation) this.active.delete(brainId);
+      await this.trainingLog.flush(); this.buildLogOperations.delete(brainId);
     }
   }
 
@@ -264,7 +306,7 @@ export class BuildInitializationCoordinator {
       await this.service.resumeFoundation(
         brainId,
         plan.foundation,
-        onFoundationProgress
+        event => { this.recordFoundation(brainId, event); onFoundationProgress?.(event); }
       );
       plan = await this.plans.foundationReady(brainId);
     }
@@ -280,7 +322,12 @@ export class BuildInitializationCoordinator {
         onLearningProgress
       );
     }
-    return this.complete(brainId);
+    const completed = await this.complete(brainId);
+    const operation = this.buildOperation(brainId);
+    this.trainingLog.observeBuild(operation.id, hostCommittedBuildProgressEvent({ brainId, sequence: 0,
+      timing: { startedAt: operation.startedAt, updatedAt: new Date().toISOString(), elapsedMs: Math.max(0, performance.now() - operation.started) } }));
+    await this.trainingLog.flush(); this.buildLogOperations.delete(brainId);
+    return completed;
   }
 
   private async runTask(

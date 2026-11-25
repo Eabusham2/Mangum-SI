@@ -14,12 +14,50 @@ def _count(value):
     return type(value) is int and value >= 0
 
 
-def _rate(value):
+def _rate(value, scope=None):
     number = value.get("bytesPerSecond") if isinstance(value, dict) else None
-    return float(number) if type(number) in (int, float) and math.isfinite(number) and number > 0 else None
+    return (float(number) if type(number) in (int, float) and math.isfinite(number) and 0 < number <= (1 << 53) - 1
+            and (scope is None or value.get("scope") == scope) else None)
 
 
-def retained_context_pools(topology, budgets, *, manual=False, minimums=None, page_bytes=1):
+def context_tier_access_rates(topology, *, compute_device="cpu"):
+    """Measured per-byte residency cost for the pager's actual staged copies.
+
+    This is a copy/transfer proxy, not a neural benchmark. GPU-to-GPU pages
+    currently stage through RAM even when a peer link exists, so both directed
+    host legs must be observed. Unified aliases do not imply a zero-copy API.
+    """
+    compute = str(compute_device)
+    compute = "cpu" if compute == "cpu:0" else "mps" if compute == "mps:0" else compute
+    devices = topology.get("devices", [])
+    memory = {item.get("executionDevice"): item for item in devices if isinstance(item, dict)
+              and item.get("kind") in {"ram", "gpu", "npu", "tpu", "lpu"} and isinstance(item.get("executionDevice"), str)}
+    host = memory.get("cpu")
+    target = memory.get(compute)
+    if host is None or target is None:
+        return {}
+    links = {(item.get("from"), item.get("to")): _rate(item.get("measurement"), "device-transfer")
+             for item in topology.get("links", []) if isinstance(item, dict)}
+    rates = {}
+    for name, device in memory.items():
+        local = _rate(device.get("measurement"), "memory-copy")
+        if local is None:
+            rates[name] = None
+            continue
+        legs = []
+        if name != compute:
+            if name != "cpu":
+                legs.extend(((device["id"], host["id"]), (host["id"], device["id"])))
+            if compute != "cpu":
+                legs.extend(((host["id"], target["id"]), (target["id"], host["id"])))
+        values = [links.get(leg) for leg in legs]
+        rates[name] = (1.0 / (1.0 / local + sum(1.0 / rate for rate in values))
+                       if all(rate is not None for rate in values) else None)
+    return rates
+
+
+def retained_context_pools(topology, budgets, *, manual=False, minimums=None, page_bytes=1,
+                           core_residency_unit="packed-owner", compute_device=None):
     """Distinct enabled GPU activity partitions; RAM/unified aliases add zero.
 
     The existing core/activity/transfer split is 55/30/15. Applying the same
@@ -27,6 +65,8 @@ def retained_context_pools(topology, budgets, *, manual=False, minimums=None, pa
     its packed owners and transfer reservation. Free bytes gate *allocations*,
     never shrink a selected context's configured capacity.
     """
+    if core_residency_unit not in {"packed-owner", "ultra-packed-tile"}:
+        raise ValueError("retained context requires an explicit supported core residency unit")
     devices = topology.get("devices", [])
     ram_groups = {item.get("memoryGroupId") for item in devices if item.get("kind") == "ram"} | {"ram:system"}
     selected = {item.get("deviceId"): item for item in budgets}
@@ -38,8 +78,10 @@ def retained_context_pools(topology, budgets, *, manual=False, minimums=None, pa
         backend, execution = device.get("backend"), device.get("executionDevice")
         group = device.get("memoryGroupId")
         supported = ((backend == "cuda" and isinstance(execution, str) and re.fullmatch(r"cuda:[0-9]+", execution))
-                     or (backend == "mps" and execution == "mps"))
-        if (not supported or device.get("kind") != "gpu" or not isinstance(group, str)
+                     or (backend == "mps" and execution == "mps")
+                     or (backend in {"xpu", "npu", "tpu", "lpu"} and device.get("tensorStorageSupported") is True
+                         and isinstance(execution, str) and re.fullmatch(re.escape(backend) + r":[0-9]+", execution)))
+        if (not supported or device.get("kind") not in {"gpu", "npu", "tpu", "lpu"} or not isinstance(group, str)
                 or group in ram_groups or device.get("unifiedMemory") is not False
                 or budget.get("enabled") is not True or budget.get("memoryGroupId") != group
                 or not _count(device.get("totalBytes")) or not device["totalBytes"]
@@ -54,11 +96,15 @@ def retained_context_pools(topology, budgets, *, manual=False, minimums=None, pa
                 "effectiveCopyBytesPerSecond": rate, "copyTimingMeasured": rate is not None}
         if manual:
             minimum = (minimums or {}).get(execution)
-            if isinstance(minimum, dict) and set(minimum) == {"packedOwnerBytes", "controlBytes", "transferBytes"} and all(
+            field = "packedTileBytes" if core_residency_unit == "ultra-packed-tile" else "packedOwnerBytes"
+            if isinstance(minimum, dict) and set(minimum) == {field, "controlBytes", "transferBytes"} and all(
                     _count(value) for value in minimum.values()):
                 pool.update(budgetBytes=max(0, ceiling - sum(minimum.values())), partitionMode="manual-admitted-minimums",
-                    minimumPackedOwnerBytes=minimum["packedOwnerBytes"], controlReserveBytes=minimum["controlBytes"],
+                    controlReserveBytes=minimum["controlBytes"],
                     transferReserveBytes=minimum["transferBytes"])
+                if core_residency_unit == "ultra-packed-tile":
+                    pool.update(coreResidencyUnit=core_residency_unit, minimumPackedTileBytes=minimum[field])
+                else: pool["minimumPackedOwnerBytes"] = minimum[field]
             else:
                 pool["partitionMode"] = "manual-conservative-missing-minimum"
         if type(page_bytes) is not int or page_bytes < 1:
@@ -70,7 +116,24 @@ def retained_context_pools(topology, budgets, *, manual=False, minimums=None, pa
         if previous is None or (pool["budgetBytes"], rate or 0, execution) > (
                 previous["budgetBytes"], previous["effectiveCopyBytesPerSecond"] or 0, previous["executionDevice"]):
             groups[group] = pool
-    return sorted(groups.values(), key=lambda item: (-(item["effectiveCopyBytesPerSecond"] or 0), item["deviceId"]))
+    result = sorted(groups.values(), key=lambda item: (-(item["effectiveCopyBytesPerSecond"] or 0), item["deviceId"]))
+    if compute_device is not None:
+        access = context_tier_access_rates(topology, compute_device=compute_device)
+        for pool in result:
+            pool["computeTiering"] = {"computeDevice": str(compute_device),
+                "basis": "local-copy-and-directed-cpu-staged-roundtrip",
+                "effectiveCopyBytesPerSecond": access.get(pool["executionDevice"]),
+                "hostEffectiveCopyBytesPerSecond": access.get("cpu"),
+                "neuralThroughputMeasured": False}
+    return result
+
+
+def retained_core_minimum(pool):
+    """Never confuse a paged Ultra tile minimum with a whole owner size."""
+    field = "minimumPackedTileBytes" if pool.get("coreResidencyUnit") == "ultra-packed-tile" else "minimumPackedOwnerBytes"
+    value = pool.get(field)
+    if not _count(value): raise ValueError("retained context core minimum is missing or invalid")
+    return value
 
 
 def context_snapshot_bytes(tokens, *, kv_bytes_per_token, index_bytes_per_token, page_tokens, layers):

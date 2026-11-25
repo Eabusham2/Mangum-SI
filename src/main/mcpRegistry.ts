@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import type { McpAccessOverride, McpRegistryUpdateRequest, McpToolSummary, McpTransport } from "../shared/types";
 import type { McpNegotiatedCapabilities } from "../shared/mcpCapabilities";
 import { negotiatedMcpCapabilities } from "./mcpCapabilities";
+import { googleWorkspaceProduct } from "./googleWorkspaceMcp";
 
 export interface McpRegistryServer {
   id: string;
@@ -19,12 +20,16 @@ export interface McpRegistryServer {
   onlyBrainId?: string;
   credentialId: string;
   environmentKeys?: string[];
+  /** Main-only binding to the fixed Google Workspace account. */
+  googleWorkspace?: true;
   /** Keeps old native tool identities stable when two former local ids collide. */
   namespaceByBrain: Record<string, string>;
 }
 
 export interface McpInstanceAccess {
   brainId: string;
+  /** Main-only trusted self-fork binding; never accepted in renderer updates. */
+  forkParentBrainId?: string;
   enabled: boolean;
   overrides: Record<string, Exclude<McpAccessOverride, "inherit">>;
   learnedSchemas: Record<string, string>;
@@ -37,6 +42,8 @@ export interface McpRegistryDocument {
   servers: McpRegistryServer[];
   instances: McpInstanceAccess[];
   lastConfiguredBrainId?: string;
+  /** Optional for old v2 files; advancing publication identity prevents stale ABA edits. */
+  settingsRevision?: number;
 }
 
 export interface LegacyMcpServer {
@@ -69,7 +76,7 @@ function requireBoolean(value: unknown): boolean {
 }
 
 function emptyDocument(): McpRegistryDocument {
-  return { format: "omni-mcp-registry", version: 2, enabled: true, servers: [], instances: [] };
+  return { format: "omni-mcp-registry", version: 2, enabled: true, servers: [], instances: [], settingsRevision: 0 };
 }
 
 /** Registry writes are atomic; the client serializes read/change/publish transactions. */
@@ -138,6 +145,10 @@ export class McpRegistryStore {
         id: namespaceByBrain[templateBrain] ?? id,
         tools: Array.isArray(server.tools) ? server.tools.map((tool) => ({ ...asRecord(tool), id: undefined })) : server.tools,
         }, true);
+      if (server.googleWorkspace !== undefined && (server.googleWorkspace !== true ||
+        base.transport !== "http" || !base.url || googleWorkspaceProduct(base.url)?.id !== id)) {
+        throw new Error("Invalid managed Google Workspace MCP endpoint.");
+      }
       return { id, label: base.label, transport: base.transport,
         ...(base.url ? { url: base.url } : {}), ...(base.command ? { command: base.command } : {}),
         ...(base.args ? { args: base.args } : {}), tools: base.tools,
@@ -145,6 +156,7 @@ export class McpRegistryStore {
         enabled: requireBoolean(server.enabled), defaultEnabled: requireBoolean(server.defaultEnabled),
         ...(server.onlyBrainId !== undefined ? { onlyBrainId: requireMcpId(server.onlyBrainId, "brain id") } : {}),
         credentialId: server.credentialId, namespaceByBrain,
+        ...(server.googleWorkspace === true ? { googleWorkspace: true as const } : {}),
         ...(server.environmentKeys ? { environmentKeys: [...server.environmentKeys] as string[] } : {}) };
     });
     const brains = new Set<string>();
@@ -163,15 +175,19 @@ export class McpRegistryStore {
         if (!ids.has(id) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new Error("Invalid MCP learned schema receipt.");
         learnedSchemas[id] = hash;
       }
-      return { brainId, enabled: requireBoolean(instance.enabled), overrides, learnedSchemas };
+      return { brainId, enabled: requireBoolean(instance.enabled), overrides, learnedSchemas,
+        ...(instance.forkParentBrainId !== undefined ? { forkParentBrainId: requireMcpId(instance.forkParentBrainId, "fork parent brain id") } : {}) };
     });
+    for (const instance of instances) mcpForkLineage({ instances }, instance.brainId);
+    const settingsRevision = source.settingsRevision ?? 0;
+    if (!Number.isSafeInteger(settingsRevision) || Number(settingsRevision) < 0) throw new Error("Invalid MCP settings revision.");
     const lastConfiguredBrainId = source.lastConfiguredBrainId === undefined ? undefined : requireMcpId(source.lastConfiguredBrainId, "brain id");
     if (lastConfiguredBrainId && !brains.has(lastConfiguredBrainId)) throw new Error("Invalid MCP last instance reference.");
     return { format: "omni-mcp-registry", version: 2, enabled: requireBoolean(source.enabled), servers, instances,
-      ...(lastConfiguredBrainId ? { lastConfiguredBrainId } : {}) };
+      settingsRevision: Number(settingsRevision), ...(lastConfiguredBrainId ? { lastConfiguredBrainId } : {}) };
   }
 
-  async save(document: McpRegistryDocument): Promise<void> {
+  async save(document: McpRegistryDocument, assertCurrent?: () => Promise<void>): Promise<void> {
     const contents = JSON.stringify(document, null, 2);
     if (Buffer.byteLength(contents) > MAX_REGISTRY_BYTES) throw new Error("The MCP registry exceeds 64 MiB.");
     await mkdir(dirname(this.path), { recursive: true });
@@ -179,6 +195,7 @@ export class McpRegistryStore {
     try {
       await writeFile(temporary, contents, { encoding: "utf8", mode: 0o600 });
       await chmod(temporary, 0o600).catch(() => undefined);
+      await assertCurrent?.();
       await rename(temporary, this.path);
     } finally { await rm(temporary, { force: true }).catch(() => undefined); }
   }
@@ -200,16 +217,57 @@ export function attachMcpInstance(document: McpRegistryDocument, brainId: string
   return instance;
 }
 
+/** A fork can share a parent's instance-scoped server without making that
+ * server public to other brains or copying its account/session credentials. */
+export function attachMcpFork(document: McpRegistryDocument, brainId: string, parentBrainId: string): McpInstanceAccess {
+  requireMcpId(brainId, "brain id"); requireMcpId(parentBrainId, "parent brain id");
+  if (brainId === parentBrainId) throw new Error("An MCP fork cannot inherit from itself.");
+  const parent = attachMcpInstance(document, parentBrainId);
+  if (mcpForkLineage(document, parentBrainId).some(item => item.brainId === brainId)) throw new Error("MCP fork inheritance cannot contain a cycle.");
+  const existing = document.instances.find(instance => instance.brainId === brainId);
+  if (existing) {
+    if (existing.forkParentBrainId && existing.forkParentBrainId !== parentBrainId) throw new Error("This MCP fork is already bound to another parent.");
+    existing.forkParentBrainId = parentBrainId;
+    return existing;
+  }
+  const instance: McpInstanceAccess = { brainId, forkParentBrainId: parentBrainId, enabled: parent.enabled,
+    overrides: { ...parent.overrides }, learnedSchemas: {} };
+  document.instances.push(instance);
+  return instance;
+}
+
+export function mcpForkLineage(document: Pick<McpRegistryDocument, "instances">, brainId: string): McpInstanceAccess[] {
+  const chain: McpInstanceAccess[] = [], seen = new Set<string>();
+  let id: string | undefined = brainId;
+  while (id) {
+    if (seen.has(id)) throw new Error("MCP fork inheritance cannot contain a cycle.");
+    seen.add(id);
+    const instance = document.instances.find(item => item.brainId === id);
+    if (!instance) {
+      if (chain.length) throw new Error("The MCP fork parent is missing from this installation.");
+      break;
+    }
+    chain.push(instance); id = instance.forkParentBrainId;
+  }
+  return chain;
+}
+
+export function mcpServerVisible(document: Pick<McpRegistryDocument, "instances">, brainId: string, server: McpRegistryServer): boolean {
+  return !server.onlyBrainId || server.onlyBrainId === brainId || mcpForkLineage(document, brainId).some(instance => instance.brainId === server.onlyBrainId);
+}
+
 export function mcpAccess(document: McpRegistryDocument, brainId: string, server: McpRegistryServer): {
   effectiveEnabled: boolean; disabledReason?: string; accessOverride: McpAccessOverride;
 } {
-  const instance = document.instances.find((entry) => entry.brainId === brainId);
+  const instance = mcpForkLineage(document, brainId)[0];
   const override = instance && Object.hasOwn(instance.overrides, server.id) ? instance.overrides[server.id]! : "inherit";
+  const parent = instance?.forkParentBrainId && server.onlyBrainId !== brainId ? mcpAccess(document, instance.forkParentBrainId, server) : undefined;
   const disabledReason = !document.enabled ? "MCP is switched off for this installation."
     : !server.enabled ? "This server is switched off for all instances."
-      : server.onlyBrainId && server.onlyBrainId !== brainId ? "This server belongs to another instance."
+      : !mcpServerVisible(document, brainId, server) ? "This server belongs to another instance."
         : instance?.enabled === false ? "MCP is switched off for this instance."
-          : !(override === "on" || (override === "inherit" && server.defaultEnabled)) ? "This server is switched off for this instance."
+          : parent && !parent.effectiveEnabled ? "MCP access was disabled by this fork's parent."
+          : !(override === "on" || (override === "inherit" && (parent?.effectiveEnabled ?? server.defaultEnabled))) ? "This server is switched off for this instance."
             : undefined;
   return { effectiveEnabled: !disabledReason, accessOverride: override, ...(disabledReason ? { disabledReason } : {}) };
 }
@@ -227,7 +285,7 @@ export function updateMcpAccess(document: McpRegistryDocument, request: McpRegis
     const instance = attachMcpInstance(document, request.brainId);
     if (server) {
       if (request.enabled !== undefined || !["inherit", "on", "off"].includes(request.accessOverride ?? "")) throw new Error("Use an instance access override for this server.");
-      if (server.onlyBrainId && server.onlyBrainId !== request.brainId) throw new Error("This MCP server belongs to another instance.");
+      if (!mcpServerVisible(document, request.brainId, server)) throw new Error("This MCP server belongs to another instance.");
       if (request.accessOverride === "inherit") delete instance.overrides[server.id];
       else instance.overrides[server.id] = request.accessOverride as "on" | "off";
     } else {

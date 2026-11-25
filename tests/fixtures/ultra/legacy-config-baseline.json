@@ -1,0 +1,34 @@
+{
+  "format": "omni-ultra-legacy-config-baseline",
+  "version": 1,
+  "scope": "pre-ultra-source-only-configuration-not-neural-output-proof",
+  "tiers": {
+    "micro": [
+      {"extended": false, "configSha256": "577447f8e8966df78a0a2440b0e47a4c1b0b335254bec1a143104a0f0d4a1120", "generationBudgets": [72, 96, 120]},
+      {"extended": true, "configSha256": "5fc1dba9a721db56918f90894302814328979a71ffe3d7b8cfa613db2c57a7bd", "generationBudgets": [108, 144, 180]}
+    ],
+    "personal": [
+      {"extended": false, "configSha256": "4702830cd1079e0f432899b2cadc742810e1427eb1a44d8dbef50e77c4386a72", "generationBudgets": [144, 192, 240]},
+      {"extended": true, "configSha256": "b75c9e15721f7b7fa91e7981a0a7ea6e526a58fa6e8a7e0504cc997b43c29eb0", "generationBudgets": [216, 288, 360]}
+    ],
+    "gpu": [
+      {"extended": false, "configSha256": "1a27cf8dd930117611e90181009b2364d454f080f88f0eebb7f2936e976ada41", "generationBudgets": [240, 320, 400]},
+      {"extended": true, "configSha256": "5436fd3f2f113f0621ed0f7a3bda8c709700822a7e4df23b36c4785090ffdf30", "generationBudgets": [360, 480, 600]}
+    ],
+    "workstation": [
+      {"extended": false, "configSha256": "65a18f70a8ee65e9883a2518eebb9808fdc9662400f3a289c5b984112c95c3ae", "generationBudgets": [384, 512, 640]},
+      {"extended": true, "configSha256": "d17861e7bf1d06b50b0593fc67369808fa384d818a048f27357e740832203775", "generationBudgets": [576, 768, 960]}
+    ]
+  },
+  "originalSourceSha256": {
+    "engine/omni_core/config.py": "f4085739b3a60f05f7725b002359143721d333e9fa9b43cae9ec2cfc1b7a6e70",
+    "engine/omni_core/packed_connections.py": "1eb55a4e0d5bfee173de2baffe9fa8961af81d244524099dc9d205afafeb9d2a",
+    "engine/omni_core/spiking.py": "2c271c3940aac1e5844ea2eeb462d352348b21b39e699233a6f3bb7e1eeac185",
+    "engine/omni_core/liquid.py": "0f1905e1f69b920be978f027c9ae5c7438640234e65a14f75fde4f465595aa7c",
+    "engine/omni_core/native_architecture.py": "c0e0229616b73b655aab2f0a5d42975703e2b5ac55de91d67971542d43846e71",
+    "architecture/omnicortex-ground-up-v1.json": "6f1e0b671a4e8db7ef63acc97e023387909e4b01eac771cb33448fecf0308639",
+    "src/main/omniArchitectureProfile.ts": "b32cbdbbb7f717db87d1ac31ccfc1475e37c9ecc182b473386641ef3625aee0e",
+    "src/main/nativeCoreInventory.ts": "7c747c8bc7bbc1b27bda15bddc3b7bfbae879f97b53506e22ecf9da906d504d8",
+    "src/shared/types.ts": "bbfdde4701933e94a4bd82a775c82d2273411dec28dd28eddf9d862283c61f11"
+  }
+}

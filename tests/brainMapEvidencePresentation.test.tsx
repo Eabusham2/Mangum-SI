@@ -59,7 +59,8 @@ describe("new Brain Map evidence/data contracts (no model or device run)", () =>
     const html = renderToStaticMarkup(<BrainMapSubstrateGraph nodes={[node("a"), node("b")]} edges={[edge("strong", { connectionStrength: 16 })]} selectedId="" onSelect={() => undefined} />);
     expect(html).not.toContain('data-firing="observed"');
     expect(html).not.toContain('data-activation="observed"');
-    expect(html).toContain("Path firing: unobserved");
+    expect(html).toContain("Contact transmission: unobserved");
+    expect(html).toContain("Postsynaptic/path firing: unobserved");
     const actual = { source: "recorded-spike-event" as const, observedAt: "2026-10-13T12:00:00Z", count: 2 };
     expect(recordedFiring(actual)).toBe(true);
   });
@@ -72,10 +73,15 @@ describe("new Brain Map evidence/data contracts (no model or device run)", () =>
     expect(graphContactPaths([edge("off-page", { targetId: "missing" })], graphPositions([node("a")], "3d"))).toEqual([]);
     const aggregate = graphEdgeTitle(edge("region", { aggregate: true, sourceId: "assembly", targetId: "assembly",
       nativeEndpoints: { sourceId: "actual-neuron-a", targetId: "actual-neuron-b" }, aggregateSignCounts: { negative: 4, zero: 2, positive: 9 } }));
-    expect(aggregate).toContain("actual-neuron-a → actual-neuron-b");
-    expect(aggregate).toContain("aliases are not new neural connections");
+    expect(aggregate).toContain("assembly → assembly");
+    expect(aggregate).not.toContain("actual-neuron-a");
+    expect(aggregate).toContain("No representative ternary sign, strength, transmission or spike event is inferred");
     expect(aggregate).not.toContain("Ternary sign:");
     expect(aggregate).toContain("-1=4, 0=2, +1=9");
+    const aliased = graphEdgeTitle(edge("aliased-contact", {
+      sourceId: "layout-a", targetId: "layout-b", nativeEndpoints: { sourceId: "actual-neuron-a", targetId: "actual-neuron-b" } }));
+    expect(aliased).toContain("actual-neuron-a → actual-neuron-b");
+    expect(aliased).toContain("Layout endpoints: layout-a → layout-b; these aliases are not new neural connections");
   });
 
   it("makes stable3D layout independent of node activity and exposes orbit rotation", () => {

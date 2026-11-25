@@ -1,17 +1,8 @@
 # Explicit instance load, unload and supported resume
 
-## Latest native proof decision
+## Load and resume contract
 
-The user deferred the current-format inherited native host/Worker resume proof
-on October 13. It is not required for this goal and is not marked passed.
-No replacement microfixture, neural run, model creation or training is next.
-The source implementation, focused checks and historical attempt records below
-remain distinct from that deferred integration proof.
-
-## Approved contract
-
-The current authority is PLAN.md lines112–120 and the literal request's Load /
-Unload / Auto-load paragraphs. Auto-load is off by default. Load preflights the
+Auto-load is off by default. Load preflights the
 saved shape and current resource envelope. Unload is not Stop, Cancel, input
 replay or a new generation. It preserves supported execution state and resumes
 the same turn/job without repeating tokens or external effects. Unrecreatable
@@ -27,9 +18,9 @@ external handles require explicit reconnection.
   repeat input learning, or redo private candidate selection.
 - A real short native worker close/reload/resume proof passed (126.494 seconds).
   This is exact continuation evidence, not a trained-language capability claim.
-- Private Best Work search and latent Ponder currently wait for the next
-  supported visible-generation boundary. They are not falsely reported as
-  independently checkpointable Python generator frames.
+- A local Best Work search can pause before publication and resume its saved
+  candidates in the same instance. Its private drafts aren't saved as public
+  reply text. Latent Ponder pauses only at a supported native checkpoint.
 - Chat's input admission and completed effects already have idempotent durable
   receipts. Preserve those; do not create a duplicate human turn on resume.
 - Dataset traversal already has committed cursors. Connect cooperative pause

@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ApiTeacherModelDiscoveryResult, ApiTeacherProvider, OmniApi } from "../../shared/types";
+import type { ApiTeacherModelDiscoveryResult, ApiTeacherModelDiscoveryProvider, ApiTeacherProvider, OmniApi } from "../../shared/types";
 import { conciseUiMessage } from "./uiPresentation";
+import type { ModelCatalogApi } from "../../shared/modelCatalog";
+import { SavedModelCatalog } from "./SavedModelCatalog";
+import { modelProvider, modelProviderModelId } from "../../shared/modelProviders";
 
 type DiscoveryApi = Pick<OmniApi["teacher"], "discoverModels" | "cancelModelDiscovery">;
-interface Props { provider: ApiTeacherProvider; model: string; onChange(value: string): void; configured: boolean; credentialEpoch: number; api?: DiscoveryApi }
-export function modelDiscoveryIds(value: ApiTeacherModelDiscoveryResult, provider: ApiTeacherProvider, requestId: string): string[] {
+interface Props { provider: ApiTeacherProvider; endpoint?: string; model: string; onChange(value: string): void; configured: boolean; credentialEpoch: number; api?: DiscoveryApi; catalogApi?: ModelCatalogApi }
+export function modelDiscoveryIds(value: ApiTeacherModelDiscoveryResult, provider: ApiTeacherModelDiscoveryProvider, requestId: string): string[] {
   if (value.format !== "omni-api-teacher-model-discovery" || value.version !== 1 || value.provider !== provider || value.requestId !== requestId || value.complete !== true || value.generationCompatibilityVerified !== false) throw new Error("Model list does not belong to this complete provider request.");
   return [...new Set(value.models.map(item => {
-    if (item.provider !== provider || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/.test(item.id)) throw new Error("Provider model identifier is invalid.");
-    return item.id;
+    if (item.provider !== provider) throw new Error("Provider model identifier is invalid.");
+    return modelProviderModelId(provider, item.id);
   }))].sort((a, b) => a.localeCompare(b));
 }
 export function modelChoicePage(ids: string[], filter: string, page: number): { ids: string[]; total: number; start: number } {
@@ -36,46 +39,49 @@ export function ApiTeacherExcludedModels({ rows }: { rows: Array<{ id: string; r
     {start + 100 < rows.length ? <button type="button" className="button button--ghost" onClick={() => setPage(page + 1)}>More excluded models</button> : null}
   </details>;
 }
-export function ApiTeacherModelPicker(props: Props) { return <PickerOwner key={`${props.provider}:${props.credentialEpoch}:${props.configured}`} {...props} />; }
+export function ApiTeacherModelPicker(props: Props) { return <PickerOwner key={`${props.provider}:${props.endpoint ?? ""}:${props.credentialEpoch}:${props.configured}`} {...props} />; }
 
-function PickerOwner({ provider, model, onChange, configured, api }: Props) {
+function PickerOwner({ provider, endpoint, model, onChange, configured, api, catalogApi }: Props) {
   const listId = useId(), scope = useRef<object | null>(null), pending = useRef<string | undefined>(undefined), stopRequested = useRef(false);
   const [ids, setIds] = useState<string[]>([]), [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [filter, setFilter] = useState(""), [page, setPage] = useState(0);
   const [excluded, setExcluded] = useState<Array<{ id: string; reason: string }>>([]);
-  const available = configured || provider === "ollama";
+  const [catalogRefresh, setCatalogRefresh] = useState(0);
+  const available = configured && provider !== "zai";
   const choices = useMemo(() => modelChoicePage(ids, filter, page), [ids, filter, page]);
-  useLayoutEffect(() => { const owner = {}; scope.current = owner; return () => { if (scope.current === owner) scope.current = null; }; }, [api, provider]);
+  useLayoutEffect(() => { const owner = {}; scope.current = owner; return () => { if (scope.current === owner) scope.current = null; }; }, [api, provider, endpoint]);
   const refresh = useCallback(async () => {
     const owner = scope.current; if (!api || !available || !owner || pending.current) return;
     const requestId = crypto.randomUUID(); pending.current = requestId; stopRequested.current = false; setBusy(true); setStopping(false); setError(""); setNotice("");
     try {
-      const result = await api.discoverModels({ provider, requestId });
+      const result = await api.discoverModels({ provider, requestId, ...(endpoint ? { endpoint } : {}) });
       if (!modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) return;
       const models = modelDiscoveryIds(result, provider, requestId), excludedRows = modelDiscoveryExclusions(result); setIds(models); setExcluded(excludedRows);
-      setNotice(`${models.length.toLocaleString()} provider-listed models. Generation compatibility is not verified.`);
+      setCatalogRefresh(value => value + 1);
+      setNotice(`${models.length.toLocaleString()} provider-listed models. Generation compatibility is not verified.${result.catalogWarning ? ` ${result.catalogWarning}` : ""}`);
     } catch (reason) {
       if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) {
         if (stopRequested.current) setNotice(conciseUiMessage(reason, "Discovery ended. Manual model is unchanged."));
-        else setError(conciseUiMessage(reason, "Provider models could not load. Manual model is unchanged."));
+        else setError(conciseUiMessage(reason, "Provider models could not load. The saved catalog and manual model remain available."));
       }
     } finally { if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) { pending.current = undefined; setBusy(false); setStopping(false); } }
-  }, [api, available, provider]);
+  }, [api, available, provider, endpoint]);
   useEffect(() => {
     void refresh();
-    return () => { const requestId = pending.current; if (pending.current === requestId) pending.current = undefined; if (api && requestId) void api.cancelModelDiscovery({ provider, requestId }).catch(() => undefined); };
-  }, [api, provider, refresh]);
+    return () => { const requestId = pending.current; if (pending.current === requestId) pending.current = undefined; if (api && requestId) void api.cancelModelDiscovery({ provider, requestId, ...(endpoint ? { endpoint } : {}) }).catch(() => undefined); };
+  }, [api, provider, endpoint, refresh]);
   const stop = async () => {
     const owner = scope.current, requestId = pending.current; if (!api || !owner || !requestId || stopping) return;
     stopRequested.current = true; setStopping(true);
-    try { const result = await api.cancelModelDiscovery({ provider, requestId }); if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) setNotice(result.cancelled ? "Waiting for discovery to acknowledge Stop…" : "Discovery already settled."); }
+    try { const result = await api.cancelModelDiscovery({ provider, requestId, ...(endpoint ? { endpoint } : {}) }); if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) setNotice(result.cancelled ? "Waiting for discovery to acknowledge Stop…" : "Discovery already settled."); }
     catch (reason) { if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) setError(conciseUiMessage(reason, "Discovery Stop was not acknowledged.")); }
     finally { if (modelDiscoveryRequestIsCurrent(scope.current, owner, pending.current, requestId)) setStopping(false); }
   };
   return <div className="api-model-picker">
     <label><span>Model</span><input value={model} list={listId} autoComplete="off" spellCheck={false} onChange={event => onChange(event.target.value)} /><datalist id={listId}>{choices.ids.map(id => <option key={id} value={id} />)}</datalist></label>
-    {available && api ? <button type="button" className="button button--ghost" disabled={stopping} onClick={() => void (busy ? stop() : refresh())}>{stopping ? "Awaiting discovery Stop…" : busy ? "Stop model discovery" : "Refresh model list"}</button> : <small>Add your provider key to discover models.</small>}
+    {provider === "zai" ? <small>Enter a model ID manually.</small> : available && api ? <button type="button" className="button button--ghost" disabled={stopping} onClick={() => void (busy ? stop() : refresh())}>{stopping ? "Awaiting discovery Stop…" : busy ? "Stop model discovery" : "Refresh model list"}</button> : <small>{modelProvider(provider).key === "required" ? "Add your provider key to discover models." : "Configure this connection to discover models."}</small>}
     {provider === "ollama" ? <small>Local Ollama inventory · no key or automatic model pull. Server availability and fully offline execution are not verified by listing.</small> : null}
+    <SavedModelCatalog scope={{ owner: "teacher", provider, ...(endpoint ? { endpoint } : {}) }} api={catalogApi} model={model} onChange={onChange} refreshToken={catalogRefresh} />
     <ApiTeacherExcludedModels rows={excluded} />
     {ids.length ? <details className="api-model-picker__choices"><summary>Choose from provider models</summary>
       <label>Find a model<input value={filter} onChange={event => { setFilter(event.target.value); setPage(0); }} /></label>

@@ -10,14 +10,23 @@ export function normalizeCompatibleArchitectureMutation(value: unknown): NonNull
   };
   const mutation = typeof input.mutation === "string" ? input.mutation : "";
   const allowed = fields[mutation];
-  if (!allowed || Object.keys(input).some((key) => key !== "mutation" && !allowed.includes(key))) throw new Error("Unsupported typed architecture mutation.");
+  const geometry = mutation === "resize-width" || mutation === "repartition-heads";
+  if (!allowed || Object.keys(input).some((key) => key !== "mutation" && !(geometry && key === "regionPath") && !allowed.includes(key))) throw new Error("Unsupported typed architecture mutation.");
   const result: Record<string, unknown> = { mutation };
   for (const field of allowed) {
     if (mutation === "resize-width" && field !== "dModel" && input[field] === undefined) continue;
-    const geometry = mutation === "resize-width" || mutation === "repartition-heads";
     const amount = input[field] ?? (geometry || field === "neuronsPerRegion" ? undefined : 1);
     if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 1) throw new Error("Architecture needs a positive " + mutation + " " + field + " count.");
     result[field] = amount;
+  }
+  if (input.regionPath !== undefined) {
+    const path = input.regionPath;
+    if (!Array.isArray(path) || path.length < 1 || path.length > 128 || path.some((part) =>
+      typeof part !== "string" || !part || part.includes("\0") || new TextEncoder().encode(part).length > 4096 ||
+      [...part].some((character) => { const point = character.codePointAt(0)!; return point >= 0xd800 && point <= 0xdfff; }))) {
+      throw new Error("Qualified geometry needs a bounded exact nonempty regionPath.");
+    }
+    result.regionPath = [...path];
   }
   return result as NonNullable<EvolutionStartRequest["architectureChange"]>;
 }

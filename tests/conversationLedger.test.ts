@@ -9,6 +9,65 @@ import { BrainRepository } from "../src/main/brainRepository";
 import { ConversationLedger } from "../src/main/conversationLedger";
 import { DEFAULT_CONFIG, type ActionEvent, type ChatMessage } from "../src/shared/types";
 
+it("counts visible pages without mistaking hidden traces for older chat entries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "omni-visible-ledger-page-"));
+  try {
+    const ledger = await ConversationLedger.open(directory, "page-fixture");
+    try {
+      const at = (seconds: number): string => new Date(1_700_000_000_000 + seconds * 1000).toISOString();
+      const trace = (id: string, seconds: number) => ({
+        id, createdAt: at(seconds), input: id, seed: 1, runtime: "adaptive-core" as const,
+        activatedConcepts: [], recalledIdeas: [], driveScores: { novelty: 0, coherence: 0, curiosity: 0 },
+        branches: 1, selectedBranch: 0, steps: [], note: "fixture"
+      });
+      ledger.backfill([
+        { id: "first", role: "human", content: "first", createdAt: at(1) },
+        { id: "second", role: "brain", content: "second", createdAt: at(3) }
+      ], [trace("leading", 0), trace("between", 2), trace("trailing", 4)]);
+      const summary = ledger.summary();
+      const latest = ledger.page(undefined, 1);
+      expect(latest.entries.map(entry => [entry.sequence, entry.message?.id])).toEqual([[4, "second"]]);
+      expect(latest).toMatchObject({ totalEntries: 2, hasOlder: true, nextBeforeSequence: 4,
+        headSequence: 5, headSha256: summary.headSha256 });
+      const older = ledger.page(latest.nextBeforeSequence, 1);
+      expect(older.entries.map(entry => [entry.sequence, entry.message?.id])).toEqual([[2, "first"]]);
+      expect(older).toMatchObject({ totalEntries: 2, hasOlder: false, beforeSequence: 4,
+        headSequence: 5, headSha256: summary.headSha256 });
+      expect(older).not.toHaveProperty("nextBeforeSequence");
+      expect(ledger.page(2, 1)).toMatchObject({ totalEntries: 2, hasOlder: false, entries: [] });
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("backfills in the same order without reading a discarded summary", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "omni-ledger-backfill-rows-"));
+  try {
+    const ledger = await ConversationLedger.open(directory, "backfill-fixture");
+    try {
+      const summary = vi.spyOn(ledger, "summary");
+      const messages: ChatMessage[] = [
+        { id: "late", role: "brain", content: "second", createdAt: "2026-01-01T00:00:02.000Z" },
+        { id: "early", role: "human", content: "first", createdAt: "2026-01-01T00:00:01.000Z" }
+      ];
+      ledger.backfillRows(messages, []);
+      expect(summary).not.toHaveBeenCalled();
+      const before = ledger.page();
+      expect(before.entries.map(entry => entry.message?.id)).toEqual(["early", "late"]);
+      expect(ledger.backfill(messages, [])).toMatchObject({ totalEntries: 2, headSha256: before.headSha256 });
+      expect(summary).toHaveBeenCalledOnce();
+      expect(ledger.page()).toEqual(before);
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 describe("append-only paged conversation ledger", () => {
   let root: string;
   let repository: BrainRepository;

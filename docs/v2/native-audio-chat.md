@@ -10,9 +10,16 @@ separate acceptance work.
 When Native input is selected, `LiveVoiceController` never starts the platform
 recognizer. Real microphone PCM is segmented at sound/silence boundaries and
 encoded as a complete WAV utterance; those boundaries do not infer words.
-No caption, generated transcript, behavioral prompt or foreign model is used.
-Platform STT remains the unchanged Auto/default input choice. An unavailable
-Native route fails explicitly instead of falling back to STT.
+No caption, generated transcript, behavioral prompt or foreign model replaces
+the actual audio input. During native calls the brain uses
+`studio.voice-transcript / save` to write down the words it heard. The host
+binds that tool result to the admitted audio turn and retains it in chat
+history. It is model-authored text, not platform STT or a training target.
+Until the current clip's transcript is saved, the Call player withholds its
+spoken reply (including streamed speech); the text reply remains available.
+Auto uses this same live capture path when the direct route, size and recent
+generation speed qualify (see [voice routing](voice-routing.md)). An explicitly
+selected unavailable Native route fails instead of falling back to STT.
 
 `readyCapabilities()` refreshes current loaded-only metadata, without opening
 a microphone or loading a brain. A failed constructor probe can be refreshed

@@ -48,8 +48,11 @@ def validate_ponder_episode_frame(value):
 
 
 class NativePonderEpisode:
-    def __init__(self, ledger, action, emit=None):
+    def __init__(self, ledger, action, emit=None, *, suspension_type=None):
         self.ledger, self.action, self.emit = ledger, action, emit
+        if suspension_type is not None and (not isinstance(suspension_type, type) or not issubclass(suspension_type, Exception)):
+            raise ValueError("private Ponder suspension must use a declared internal exception type")
+        self.suspension_type = suspension_type
         self.started = None
         self.finished = False
 
@@ -70,16 +73,25 @@ class NativePonderEpisode:
 
     def _emit(self, state):
         if self.emit is not None:
-            self.emit("ponder-episode", {"state": state, "actionId": self.action["actionId"],
-                "action": copy.deepcopy(self.action)})
+            from .chat_self_wait import self_wait_publication
+            with self_wait_publication() as publish:
+                if publish or state == "finished":
+                    self.emit("ponder-episode", {"state": state, "actionId": self.action["actionId"],
+                        "action": copy.deepcopy(self.action)})
 
     def select(self, action, *, step, phase):
         # Private and visible candidates perform the same neural argument
         # computation and local proposal bookkeeping (including native Stop).
         # Only the visible invocation has an executable outward emitter.
-        registered = self.ledger.register(action, step=step, phase=phase,
-            parent_ponder_action_id=self.action["actionId"])
+        from .chat_self_wait import self_wait_publication
+        with self_wait_publication() as publish:
+            if not publish:
+                return None
+            registered = self.ledger.register(action, step=step, phase=phase,
+                parent_ponder_action_id=self.action["actionId"])
         if registered is not None and self.emit is not None:
+            # The actual stream receiver fences publication itself. Do not
+            # hold a reader lock through optional inline snapshot preparation.
             self.emit("action", {"actionId": registered["actionId"], "action": registered})
         return registered
 
@@ -93,6 +105,12 @@ class NativePonderEpisode:
 
     def __exit__(self, exception_type, exception, traceback):
         try:
+            if self.suspension_type is not None and isinstance(exception, self.suspension_type):
+                # A private exact pause is not a completed/failed decision.
+                # The activity owner stores the selected action and frontier.
+                if self.emit is not None:
+                    raise RuntimeError("visible Ponder suspension needs its owned publication protocol")
+                return False
             if not self.finished:
                 # Setup/cleanup can fail before the loop's measured-finally
                 # callback. Duration is known; pass/delta totals are not.

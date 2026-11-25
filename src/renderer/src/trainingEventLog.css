@@ -1,0 +1,15 @@
+.training-event-log{width:100%;min-width:0;margin-top:12px;border-top:1px solid var(--border);color:var(--text-2);text-align:left}
+.training-event-log>summary{cursor:pointer;padding:10px 0;font-size:.85rem;color:var(--text)}
+.training-event-log__body{display:grid;gap:10px;min-width:0;font-size:.8rem}
+.training-event-log__body p{margin:0;overflow-wrap:anywhere}
+.training-event-log__body [role=alert]{color:var(--danger,var(--text));border:1px solid var(--border);border-radius:8px;padding:8px}
+.training-event-log__entries{display:grid;gap:12px;margin:0;padding:4px 0;list-style:none;max-height:320px;overflow:auto;overscroll-behavior:contain}
+.training-event-log__entries li{display:grid;gap:3px;min-width:0;border-left:2px solid var(--border);padding-left:10px;overflow-wrap:anywhere}
+.training-event-log__entries time{font-size:.72rem;color:var(--text-3)}
+.training-event-log__entries details>summary{cursor:pointer;font-size:.75rem;color:var(--text-2)}
+.training-event-log__entries details p{padding-top:4px;white-space:pre-wrap}
+.training-event-log__navigation{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.training-event-log__navigation>span{flex:1;min-width:130px;font-size:.72rem;color:var(--text-3)}
+.training-event-log__navigation button{padding:5px 8px;border:1px solid var(--border);border-radius:7px;background:var(--surface-2,var(--surface));color:var(--text);font:inherit;cursor:pointer}
+.training-event-log summary:focus-visible,.training-event-log button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.training-event-log button:disabled{opacity:.55;cursor:default}

@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { IPC } from "../src/shared/ipc";
+import { REMOTE_HOST_CLIENT_ARGUMENT } from "../src/shared/remoteHosting";
 import type { OmniApi } from "../src/shared/types";
 import type { SparseSubstrateJobView, SparseSubstrateUiEvent, SparseSubstrateUiEventEnvelope, SparseSubstrateUiSubscriptionAck } from "../src/shared/sparseSubstrateTransfer";
 
@@ -19,7 +20,7 @@ beforeAll(async () => {
   code = bundled.outputFiles![0]!.text;
 });
 
-function harness(isMainFrame = true) {
+function harness(isMainFrame = true, argv: string[] = []) {
   const exposed: Record<string, unknown> = {}, listeners = new Map<string, Set<(...values: unknown[]) => void>>();
   const acknowledgements = new Map<string, (value: SparseSubstrateUiSubscriptionAck) => void>();
   const phases: string[] = [];
@@ -47,7 +48,8 @@ function harness(isMainFrame = true) {
   });
   // Only the sandbox-supported Electron process flag and browser WebCrypto
   // are supplied. No Buffer, fs, node crypto import, polyfill or Node globals.
-  const scope = { require: requireModule, crypto: webcrypto, process: { isMainFrame }, console: { error: vi.fn() } };
+  const scope = { require: requireModule, crypto: webcrypto, process: { isMainFrame, argv },
+    navigator: {}, window: { addEventListener: vi.fn() }, console: { error: vi.fn() } };
   runInNewContext(code, scope, { filename: "sandbox-preload-entry.cjs", timeout: 1000 });
   return { api: exposed.omni as OmniApi | undefined, exposed, electron, invoke, phases, requireModule, acknowledgements,
     emit: (channel: string, value: unknown) => { for (const listener of listeners.get(channel) ?? []) listener({ sender: "not exposed" }, value); }, listeners };
@@ -76,11 +78,12 @@ describe("complete sandbox-compatible Studio preload entry", () => {
 
   it("uses browser UUIDs and keeps subscription identity, owner, buffering and disposal at the typed IPC boundary", async () => {
     const value = harness(), received: SparseSubstrateUiEvent[] = [];
+    const baseline = value.phases.length;
     const dispose = value.api!.substrate.onEvent("current-brain", event => received.push(event));
     const subscribe = value.invoke.mock.calls.find(call => call[0] === IPC.substrate.subscribe)!;
     const subscriptionId = subscribe[2] as string;
     expect(subscriptionId).toMatch(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i);
-    expect(value.phases.slice(0, 2)).toEqual([`listen:${IPC.substrate.event}`, `invoke:${IPC.substrate.subscribe}`]);
+    expect(value.phases.slice(baseline, baseline + 2)).toEqual([`listen:${IPC.substrate.event}`, `invoke:${IPC.substrate.subscribe}`]);
     const event = (revision: number, owner = "current-brain"): SparseSubstrateUiEventEnvelope => ({ subscriptionId, brainId: owner,
       event: { format: "omni-sparse-substrate-ui-event", version: 1, brainId: owner, kind: "job", job: job(revision, owner), observedAt: now } });
     value.emit(IPC.substrate.event, { ...event(2), subscriptionId: "foreign" });
@@ -104,5 +107,39 @@ describe("complete sandbox-compatible Studio preload entry", () => {
     const value = harness(false);
     expect(value.exposed).toEqual({}); expect(value.electron.contextBridge.exposeInMainWorld).not.toHaveBeenCalled();
     expect(value.invoke).not.toHaveBeenCalled(); expect(value.listeners.size).toBe(0);
+  });
+
+  it("exposes argument-free desktop update actions only in the local Studio frame", async () => {
+    const local = harness(), remote = harness(true, [REMOTE_HOST_CLIENT_ARGUMENT]);
+    const api = local.api?.desktopUpdates;
+    expect(remote.api?.desktopUpdates).toBeUndefined();
+    expect(api).toBeDefined();
+    const notified = vi.fn();
+    const disconnect = api!.onChanged(notified);
+    await api!.get(); await api!.check(); await api!.download(); await api!.install(); await api!.setAutomatic(false);
+    expect(local.invoke.mock.calls).toEqual([[IPC.desktopUpdates.get], [IPC.desktopUpdates.check],
+      [IPC.desktopUpdates.download], [IPC.desktopUpdates.install], [IPC.desktopUpdates.setAutomatic, false]]);
+    const state = { currentVersion: "2.0.0", automatic: false, phase: "current" };
+    local.emit(IPC.desktopUpdates.changed, state);
+    expect(notified).toHaveBeenCalledExactlyOnceWith(state);
+    disconnect();
+    local.emit(IPC.desktopUpdates.changed, state);
+    expect(notified).toHaveBeenCalledOnce();
+  });
+
+  it("keeps MCP Library requests installation-wide and off hosted renderer bridges", async () => {
+    const local = harness(), remote = harness(true, [REMOTE_HOST_CLIENT_ARGUMENT]);
+    expect(remote.api?.mcp.searchLibrary).toBeUndefined();
+    expect(remote.api?.mcp.suggestLibrary).toBeUndefined();
+    expect(remote.api?.mcp.stageLibrary).toBeUndefined();
+    const api = local.api!.mcp;
+    await api.searchLibrary!({ query: "calendar", offset: 10 });
+    await api.suggestLibrary!({ query: "help schedule an appointment" });
+    await api.stageLibrary!({ id: "official:catalog-id" });
+    expect(local.invoke.mock.calls).toEqual([
+      [IPC.mcpLibrary.search, { query: "calendar", offset: 10 }],
+      [IPC.mcpLibrary.suggest, { query: "help schedule an appointment" }],
+      [IPC.mcpLibrary.stage, { id: "official:catalog-id" }]
+    ]);
   });
 });

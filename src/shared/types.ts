@@ -1,14 +1,25 @@
 import type { TrainingTelemetry } from "./trainingTelemetry";
 import type { NativeArchitectureDescriptor } from "../main/nativeCoreInventory";
+import type { StandardNativeArchitectureDescriptor } from "../main/standardNativeArchitecture";
+import type { BasicNativeArchitectureDescriptor } from "../main/basicNativeArchitecture";
+import type { BasicConnectedArchitectureDescriptor } from "../main/basicConnectedArchitecture";
+import type { NewBasicArchitectureProfile } from "../main/omniArchitectureProfile";
+import type { BasicConnectedSavedResourceProfile } from "../main/basicConnectedSavedInventory";
+import type { UltraNativeArchitectureDescriptor } from "../main/ultraNativeArchitecture";
+import type { UltraConnectedNativeArchitectureDescriptor } from "../main/ultraConnectedArchitecture";
+import type { UltraConnectedArchitectureProfile } from "../main/ultraConnectedArchitectureProfile";
 import type { DeviceResourcePlan, DeviceResourceSettings, DeviceResourceTopology } from "./deviceResources";
 import type { CortexPage, CortexQuery, CortexActivityQuery, CortexActivity } from "./cortexInspection";
+import type { WeightPatch } from "./weightSpace";
+import type { NativeUnlearningJob } from "./nativeUnlearning";
+import type { ChatCleanupMarker } from "./unlearningSources";
 export type { TrainingTelemetry } from "./trainingTelemetry";
 
 export const BRAIN_SCHEMA_VERSION = 1;
 
 export const APPEARANCE_SCHEMA_VERSION = 1;
 
-/** User-owned presentation choices. These never enter a brain's neural state. */
+/** User-owned presentation choices, stored outside neural configuration. */
 export type AppearanceMode = "system" | "light" | "dark";
 export type ResolvedColorScheme = "light" | "dark";
 export type AppearancePalette = "violet" | "graphite" | "spectrum" | "aqua";
@@ -48,6 +59,8 @@ export type TraceDetail = "summary" | "standard" | "research";
 export type WorkingMemoryMode = "auto" | "extended" | "manual";
 export type SystemRamMode = "auto" | "manual";
 export type StoragePoolMode = "auto" | "manual";
+/** Explicit learned architecture; the hardware tier remains a resource preset. */
+export type ArchitectureChoice = "basic" | "standard" | "ultra";
 
 /**
  * Stable v1 user choices.
@@ -58,8 +71,11 @@ export type StoragePoolMode = "auto" | "manual";
  * behavioral controls in this public or persisted configuration.
  */
 export interface BrainConfig {
+  architectureChoice?: ArchitectureChoice;
+  /** Explicit creation-time choice; missing on older brains preserves their permissions. */
+  personalized?: boolean;
   /** Main-selected exact native shape; never accepted as a renderer shape override. */
-  nativeArchitecture?: NativeArchitectureDescriptor;
+  nativeArchitecture?: AnyNativeArchitectureDescriptor;
   deviceResources?: DeviceResourceSettings;
   name: string;
   preset: ArchitecturePreset;
@@ -78,6 +94,12 @@ export interface BrainConfig {
   bestWorkEnabled?: boolean;
   /** Additional exploration branches; ordinary-response branch is always included. */
   bestWorkExplorationBranches?: number;
+  /** Model-created agent forks; ordinary user-owned duplication stays separate. */
+  agentForkEnabled?: boolean;
+  /** Maximum running subagents across this brain's entire recursive agent family. */
+  agentMaxConcurrent?: number;
+  /** Off inherits main Best Work; on permits a per-task choice by the main brain. */
+  agentBranchOverrideEnabled?: boolean;
 
   /** Hardware-resolved transient neural-workspace capacity. */
   workingMemorySlots: number;
@@ -114,6 +136,11 @@ export interface BrainConfig {
   retainSourceText: boolean;
   memoryRecipe: MemoryRecipe;
 }
+
+/** Descriptor3 is an explicit same-brain Ultra variant, never a legacy shape alias. */
+export type AnyNativeArchitectureDescriptor = NativeArchitectureDescriptor | BasicNativeArchitectureDescriptor | BasicConnectedArchitectureDescriptor | StandardNativeArchitectureDescriptor | UltraNativeArchitectureDescriptor | UltraConnectedNativeArchitectureDescriptor;
+export type StandardBrainConfig = BrainConfig & { nativeArchitecture?: NativeArchitectureDescriptor | StandardNativeArchitectureDescriptor };
+export type UltraBrainConfig = BrainConfig & { nativeArchitecture: UltraNativeArchitectureDescriptor | UltraConnectedNativeArchitectureDescriptor };
 
 export interface BrainLineage {
   parentId?: string;
@@ -220,9 +247,13 @@ export interface ChatDeliveryReceiptRequest {
 }
 
 export interface ChatMessage {
+  /** Saved native quiet-wait identity, mapped only from matching completion evidence. */
+  selfWaitId?: string;
   id: string;
   role: MessageRole;
   content: string;
+  /** Host-authorized cleaned spans; original removed text must not remain here. */
+  chatCleanup?: ChatCleanupMarker;
   createdAt: string;
   /** Correlates an atomically committed worker turn with its UI receipt. */
   turnId?: string;
@@ -552,6 +583,8 @@ export interface TrainingSourceLedgerPage {
 export interface BrainSummary {
   id: string;
   name: string;
+  /** Actual saved native architecture, with legacy metadata fallback. */
+  architectureChoice?: ArchitectureChoice;
   preset: ArchitecturePreset;
   runtime: InferenceRuntime;
   updatedAt: string;
@@ -589,7 +622,7 @@ export interface BrainActiveModeResult {
   brain: BrainDocument;
   enabled: boolean;
   activeBrainId?: string;
-  /** Identities explicitly switched off to preserve the single active lease. */
+  /** Legacy upgrade cleanup only; owner-scoped toggles leave every peer unchanged. */
   deactivated: Array<{ id: string; name: string }>;
   updatedAt: string;
 }
@@ -627,6 +660,8 @@ export interface SubstrateQuery {
 
 export interface SubstrateNeuron {
   id: string;
+  originalId?: string; memoryRegionId?: string; sourceManifestSha256?: string;
+  memoryModulePath?: string; structureKey?: string; sourceGeneration?: string; catalogOwnerId?: string;
   label: string;
   region: string;
   activation: number;
@@ -640,6 +675,8 @@ export interface SubstrateNeuron {
 
 export interface SubstrateAssembly {
   id: string;
+  originalId?: string; memoryRegionId?: string; sourceManifestSha256?: string;
+  memoryModulePath?: string; structureKey?: string; sourceGeneration?: string; catalogOwnerId?: string;
   label: string;
   region: "assembly";
   neuronIds: string[];
@@ -665,19 +702,25 @@ export interface SubstrateAssembly {
 
 export interface SubstrateSynapse {
   id: string;
+  originalId?: string; memoryRegionId?: string; sourceManifestSha256?: string; originalSourceId?: string; originalTargetId?: string;
+  memoryModulePath?: string; structureKey?: string; sourceGeneration?: string; catalogBridgeId?: string;
+  physicalLane?: number; sourceOffset?: number;
   sourceId: string;
   targetId: string;
   kind: string;
   effectiveWeight: -1 | 0 | 1;
   connectionStrength?: number;
   effectiveContribution?: number;
+  sharedScale?: number;
+  encoding?: "omni-basic-radix3-g128-f16";
   isRepeatedContact?: boolean;
   parallelRootId?: string;
   parallelOrdinal?: number;
   additionalContactCount?: number;
-  eligibility: number;
-  plasticity: number;
-  stability: number;
+  /** Absent for plain Basic contacts, which do not have these weighted states. */
+  eligibility?: number;
+  plasticity?: number;
+  stability?: number;
   uses: number;
   lastUpdatedAt?: string;
 }
@@ -712,6 +755,9 @@ export interface SubstrateAssemblyMember {
 
 export interface SubstratePage {
   brainId: string;
+  source?: string;
+  memoryModulePath?: string; structureKey?: string; sourceGeneration?: string;
+  integrity?: { generationManifestVerified: boolean; selectedRangesVerified: boolean; wholeRolePayloadScanned: boolean };
   queriedAt: string;
   /** Live substrate revision used to bind and invalidate continuation cursors. */
   revision: string;
@@ -745,7 +791,7 @@ export interface SubstratePage {
 export interface PersistedSubstrateOverview {
   brainId: string;
   revision: string;
-  source: "validated-persisted-substrate";
+  source: "validated-persisted-substrate" | "validated-persisted-ultra-substrate";
   totals: {
     neurons: number;
     assemblies: number;
@@ -852,12 +898,14 @@ export interface WorkspaceLearningStatus {
 export interface WorkspaceSnapshot {
   brainId: string;
   queriedAt: string;
+  /** Separately owned live reading; contextWindow below remains a committed snapshot. */
+  contextObservation?: import("./liveContextTelemetry").NativeContextObservation;
   /** Worker-owned transparent runtime data; never reconstructed from UI config. */
   runtimeCard?: BrainRuntimeCard;
   contextWindow: {
     capacityTokens: number;
-    /** Baseline output budget; the live action state may adjust it per turn. */
-    generationBudgetTokens?: number;
+    /** Null means no implicit response ceiling; explicit turn limits remain separate. */
+    generationBudgetTokens?: number | null;
     capacityPolicy?: "hardware-derived-resource-guarded";
     expandable?: boolean;
     tokenCount: number;
@@ -970,6 +1018,10 @@ export interface RecallResult {
 }
 
 export interface ChatResult {
+  /** Actual desktop presentation copy; never a neural/resource grant. */
+  desktopOutputCopy?: import("./chatOutputDesktop").ChatOutputDesktopReceipt;
+  /** Main-owned saved wait association; never accepted from a model/tool payload. */
+  selfWait?: { waitId: string };
   brain: BrainDocument;
   humanMessage: ChatMessage;
   brainMessage: ChatMessage;
@@ -1014,9 +1066,13 @@ export interface RuntimeHealth {
 }
 
 export interface CreateBrainRequest {
+  /** UI correlation only; never neural identity, permission, or exported state. */
+  uiRequestId?: string;
   /** One-use local native-picker receipt; never part of exported BrainConfig. */
   spillPoolSelectionId?: string;
   config: BrainConfig;
+  /** Include a Main-staged snapshot of saved About you data in initial learning. */
+  personalized?: boolean;
   workingMemory?: WorkingMemoryPlanRequest;
   hardwareTier?: HardwareTier;
   modalities?: ModalityKind[];
@@ -1036,6 +1092,9 @@ export interface CreateBrainRequest {
 }
 
 export interface WorkingMemoryPlanRequest {
+  architectureChoice?: ArchitectureChoice;
+  /** Main adds current saved user-facts bytes; renderer never supplies those bytes. */
+  personalized?: boolean;
   /** Local native-picker proof for a not-yet-created destination. */
   spillPoolSelectionId?: string;
   deviceResources?: DeviceResourceSettings;
@@ -1066,10 +1125,19 @@ export interface WorkingMemoryPlanRequest {
 }
 
 export interface WorkingMemoryResourcePlan {
+  personalization?: { enabled: boolean; sourceBytes: number; profileRevision?: number };
+  buildHeadroom?: {
+    policy: "new-brain-build-headroom-v1";
+    numerator: 11;
+    denominator: 10;
+    allowed: boolean;
+    pools: Array<{ kind: "ram" | "storage" | "primary-storage"; estimatedBytes: number; requiredCapacityBytes: number; selectedCapacityBytes: number; fits: boolean }>;
+    blockers: string[];
+  };
   /** Measured per-device ceilings; additional placement consumers report their own admission. */
   deviceResources?: DeviceResourcePlan;
   /** Versioned main-selected dimensions and exact symbolic packed inventory. */
-  nativeArchitecture?: NativeArchitectureDescriptor;
+  nativeArchitecture?: AnyNativeArchitectureDescriptor;
   schemaVersion: 1;
   diskSpace: DiskSpaceTelemetry;
   /** Present during a new native build; an existing brain uses its saved architecture. */
@@ -1108,7 +1176,7 @@ export interface WorkingMemoryResourcePlan {
     checkpointTensorBytes: number;
     parameterCountBasis: "architecture-logical-neural-elements";
     checkpointByteBasis: "packed-weights-plus-nonweight-state-reserve";
-  };
+  } | NewBasicArchitectureProfile | BasicConnectedSavedResourceProfile | UltraConnectedArchitectureProfile;
   mode: WorkingMemoryMode;
   allowed: boolean;
   blockers: string[];
@@ -1214,6 +1282,11 @@ export interface WorkingMemoryResourcePlan {
     /** Reclaimable RAM available right now after the same OS reserve. */
     availableSafeRamBytes: number;
     systemRamBudgetBytes: number;
+    /** Original percentage-derived budget when an opted-in workload raised it. */
+    systemRamBaselineBudgetBytes?: number;
+    systemRamEffectivePercent?: number;
+    /** Main planner's known workload minimum; not an observed OS RSS sample. */
+    systemRamPlannedDemandBytes?: number;
     /** Portion of the persisted budget that is currently reclaimable. */
     currentOmniAvailableBytes: number;
     /** Persisted capacity that is temporarily occupied by other processes. */
@@ -1282,6 +1355,8 @@ export interface WorkingMemoryResourcePlan {
  * until the final readiness event and the create request both complete.
  */
 export interface BuildProgressEvent {
+  /** Echoes only the initiating create intent; not a runtime authority. */
+  uiRequestId?: string;
   brainId?: string;
   streamId?: string;
   sequence: number;
@@ -1304,6 +1379,8 @@ export interface BuildProgressEvent {
   elapsedMs?: number;
   /** Present only when the active producer has an authoritative estimate. */
   etaMs?: number;
+  /** A failure to retain the operational log, not a failure of neural learning. */
+  trainingLogWarning?: string;
   /** The authoritative first-learning job snapshot when this is initial-materials progress. */
   job?: RuntimeJob;
   data?: {
@@ -1341,6 +1418,11 @@ export interface DeleteInstanceResult {
 export interface ImportUrlRequest {
   url: string;
   expectedSha256?: string;
+}
+
+export interface BrainUrlImportRequest extends ImportUrlRequest {
+  /** Renderer-owned operation identity for progress/Stop, never a neural owner. */
+  operationId?: string;
 }
 
 export interface BrainImportFailure {
@@ -1716,6 +1798,8 @@ export interface BuildResourceSelection {
   bytes?: number;
   /** Regular files measured without following symbolic links. */
   fileCount?: number;
+  /** Optional downloaded source material; never a model or parameter pack. */
+  starterMaterial?: { id: string; tier: import("./starterMaterials").StarterMaterialTier };
 }
 
 export interface BuildResourceStartRequest extends IngestFilesRequest {
@@ -1825,6 +1909,8 @@ export interface RuntimeJob {
   queue?: ChatQueueState;
   /** Measured ingestion telemetry. Operational only; never neural authority. */
   telemetry?: TrainingTelemetry;
+  /** Operational logging failure; never changes the underlying learning result. */
+  trainingLogWarning?: string;
   /** Latest live storage reading for any long write-producing job. */
   diskSpace?: DiskSpaceTelemetry;
   /** A bounded, non-authoritative preview emitted while media is decoding. */
@@ -1835,12 +1921,17 @@ export interface RuntimeJobEvent {
   job: RuntimeJob;
 }
 
-export type ApiTeacherProvider = "openai" | "anthropic" | "gemini" | "openrouter" | "ollama";
+export type ApiTeacherProvider = import("./modelProviders").TeacherModelProviderId;
+/** Groq is an advice provider; discovery reuse does not enable teacher training. */
+export type ApiTeacherModelDiscoveryProvider = import("./modelProviders").HttpModelProviderId;
 
 export interface ApiTeacherCredentialRequest {
   provider: ApiTeacherProvider;
   apiKey: string;
+  /** Configurable connections bind this key to this exact normalized API base. */
+  endpoint?: string;
 }
+export interface ApiTeacherConnectionRequest { provider: ApiTeacherProvider; endpoint?: string }
 
 export interface ApiTeacherProviderStatus {
   provider: ApiTeacherProvider;
@@ -1849,17 +1940,19 @@ export interface ApiTeacherProviderStatus {
   keyHint?: string;
   /** False for explicit local Ollama; configured does not prove a server/model is available. */
   required?: boolean;
+  /** Normalized selected API base; never includes a key. */
+  endpoint?: string;
 }
 
 export interface ApiTeacherModelDiscoveryRequest {
-  provider: ApiTeacherProvider;
+  provider: ApiTeacherModelDiscoveryProvider;
   requestId: string;
-  /** Optional explicit loopback Ollama base; other provider destinations remain fixed. */
+  /** Explicit API base for configurable local/custom connections; official destinations remain fixed. */
   endpoint?: string;
 }
 
 export interface ApiTeacherDiscoveredModel {
-  provider: ApiTeacherProvider;
+  provider: ApiTeacherModelDiscoveryProvider;
   /** Provider model identifier suitable for the manual model field. Discovery does not select it. */
   id: string;
   displayName?: string;
@@ -1878,13 +1971,15 @@ export interface ApiTeacherDiscoveredModel {
 export interface ApiTeacherModelDiscoveryResult {
   format: "omni-api-teacher-model-discovery";
   version: 1;
-  provider: ApiTeacherProvider;
+  provider: ApiTeacherModelDiscoveryProvider;
   requestId: string;
   sourceEndpoint: string;
   discoveredAt: string;
   pageCount: number;
   complete: true;
   generationCompatibilityVerified: false;
+  /** The live result remains valid even if the private saved catalog could not retain it. */
+  catalogWarning?: string;
   models: ApiTeacherDiscoveredModel[];
   /** Known remote/cloud entries are inspectable but cannot authorize local-only dispatch. */
   excludedModels?: Array<{ id: string; reason: string }>;
@@ -1893,7 +1988,7 @@ export interface ApiTeacherModelDiscoveryResult {
 }
 
 export interface ApiTeacherModelDiscoveryCancellation {
-  provider: ApiTeacherProvider;
+  provider: ApiTeacherModelDiscoveryProvider;
   requestId: string;
   cancelled: boolean;
 }
@@ -1904,6 +1999,8 @@ export interface ApiTeacherTrainingRequest {
   requestId?: string;
   provider: ApiTeacherProvider;
   model: string;
+  /** Explicit selected configurable API base, frozen with this durable job. */
+  endpoint?: string;
   /** Explicit user-authored learning questions. They become training data, not a prompt at chat time. */
   prompts: string[];
   maxOutputTokens?: number;
@@ -2038,6 +2135,7 @@ export interface McpServerSummary {
   connected: boolean;
   tools: McpToolSummary[];
   credentialConfigured: boolean;
+  googleWorkspace?: true;
   registryId: string;
   scope: "all" | "instance";
   ownerBrainId?: string;
@@ -2362,7 +2460,7 @@ export interface LiveObservationPacketResult {
       tileGridColumns: number;
       tileSelection: "uniform-resource-scaled";
       tileBinding: "ternary-position-vsa";
-      spatialTileEncoder: "same-brain-ternary-image-pack";
+      spatialTileEncoder: "same-brain-ternary-image-region";
       temporalFrames: number;
       rawTilesStored: false;
     };
@@ -2402,7 +2500,7 @@ export interface CatalogEntry {
   sourceUrl: string;
   license: string;
   sha256?: string;
-  kind: "brain" | "recipe" | "dataset" | "modality-pack";
+  kind: "brain" | "recipe" | "dataset";
 }
 
 export interface BuildRecipe {
@@ -2424,55 +2522,21 @@ export interface BuildRecipe {
   config: BrainConfig;
 }
 
-export interface ModalityPackManifest {
-  format: "omni-modality-pack";
-  formatVersion: 1;
-  architecture: "OmniCortex";
-  architectureSchemaVersion: 1;
-  pack: {
-    id: string;
-    name: string;
-    version: string;
-    modalities: ModalityKind[];
-  };
-  compatibility: {
-    dModel: number;
-    modalityChannels: number;
-    imageSize: number;
-    audioSamples: number;
-    videoFrames: number;
-  };
-  licenseLedger: {
-    license: string;
-    provenanceUrl?: string;
-    sourceUrl?: string;
-  };
-  files: {
-    "model-card.md": { sha256: string; bytes: number };
-    "tensors/modality.safetensors": { sha256: string; bytes: number };
-  };
-}
-
-export interface InstalledModalityPack {
-  id: string;
-  name: string;
-  version: string;
-  modalities: ModalityKind[];
-  license: string;
-  provenanceUrl?: string;
-  sourceLabel: string;
-  sha256: string;
-  installedAt: string;
-}
-
-export interface InstallModalityPackUrlRequest extends ImportUrlRequest {
-  brainId: string;
+export interface AgentMergeRetainedContext {
+  version: 1;
+  sourceSha256: string;
+  targetSha256: string;
+  sourceTokens: number;
+  targetTokens: number;
+  duplicateTokens: number;
+  addedTokens: number;
 }
 
 export interface AgentMergeSubstratePreview {
   schemaVersion: 1;
   engineSchemaVersion: 1;
   digest: string;
+  retainedContext?: AgentMergeRetainedContext;
   sourceStateSha256: string;
   targetStateSha256: string;
   sourceParameterSha256: string;
@@ -2548,7 +2612,8 @@ export interface EngineHealth {
   pid?: number;
 }
 
-export type HardwareTier = "micro" | "personal" | "gpu" | "workstation";
+export type StandardHardwareTier = "micro" | "personal" | "gpu" | "workstation";
+export type HardwareTier = StandardHardwareTier | "ultra-workstation";
 
 export interface HardwareProfile {
   platform: string;
@@ -2563,7 +2628,7 @@ export interface HardwareProfile {
     driver?: string;
     details?: Record<string, unknown>;
   };
-  recommendedTier: HardwareTier;
+  recommendedTier: StandardHardwareTier;
   recommendation: string;
 }
 
@@ -2576,6 +2641,8 @@ export interface ToolInvocation {
 }
 
 export interface ToolExecutionResult {
+  /** Ultra only: actual dispatch duration in a named monotonic clock domain. */
+  ultraTiming?: import("./ultraToolTiming").UltraToolTiming;
   /** Separate advisory review; it can require Ask but never grant tool authority. */
   actionReview?: import("./actionReviewer").ActionReviewerApprovalReview;
   /** Entered trusted dispatch after authorization; does not assert a failed attempt changed external state. */
@@ -2624,6 +2691,10 @@ export interface StructuredAction {
   inputSchema?: Record<string, unknown>;
   selectionPhase?: string;
   selectionStep?: number;
+  /** Native selected-result lane; not a model argument or a permission. */
+  bestWorkInlineResult?: true;
+  /** Selected native action must wait for the parent writer to be released. */
+  bestWorkDeferredResult?: true;
   /** Native invocation provenance, never supplied as a tool argument. */
   parentPonderActionId?: string;
 }
@@ -2679,6 +2750,8 @@ export interface ActionEvent {
   execution?: ToolExecutionResult;
   /** Verified current-owner UI projection; original execution.output is immutable. */
   mcpAppView?: import("./mcpAppArtifacts").McpAppViewProjection;
+  /** Current host-owned progress; the original tool execution receipt stays immutable. */
+  unlearningJob?: NativeUnlearningJob;
   evolutionRunId?: string;
   /** Latest safe progressive preview for an imagination action. */
   preview?: ModalityPreview;
@@ -2843,6 +2916,11 @@ export interface ChatCognitionStreamEvent extends ChatStreamEventBase {
   progress: import("./cognition").CognitionProgress;
 }
 
+export interface ChatContextStreamEvent extends ChatStreamEventBase {
+  type: "chat-context";
+  context: import("./liveContextTelemetry").NativeContextMeasurement;
+}
+
 export interface ChatPonderSelfReportStreamEvent extends ChatStreamEventBase {
   type: "chat-ponder-self-report";
   report: import("./ponderSelfReport").PonderSelfReportDelta;
@@ -2880,6 +2958,23 @@ export interface ChatReplyCommittedStreamEvent extends ChatStreamEventBase {
   humanMessage: ChatMessage;
   brainMessage: ChatMessage;
   pendingActions: number;
+  desktopOutputCopy?: import("./chatOutputDesktop").ChatOutputDesktopReceipt;
+}
+
+/** Presentation only; never a saved frontier or resource/continuation grant. */
+export interface ChatOutputRecoveryStreamEvent extends ChatStreamEventBase {
+  type: "chat-output-recovery";
+  state: "held" | "resuming";
+  /** Only this exact active pre-Core Best Work agent batch may show RAM review. */
+  recoveryKind?: "best-work-agent-ram";
+  notice: string;
+}
+
+/** Rich replies have one brain-scoped presentation owner per desktop frame;
+ * unscoped observers keep receiving scalar/token/action events only. */
+export interface ChatStreamSubscriptionOptions {
+  brainId?: string;
+  committedReplies?: boolean;
 }
 
 export interface ChatInputAcceptedStreamEvent extends ChatStreamEventBase {
@@ -2888,8 +2983,18 @@ export interface ChatInputAcceptedStreamEvent extends ChatStreamEventBase {
   humanMessage: ChatMessage;
 }
 
+/** Main-only Clock provenance. Renderer input cannot request a scheduled turn. */
+export interface ChatScheduledWake {
+  scheduleId: string;
+  occurrenceId: string;
+  selfWaitId?: string;
+}
+
 export interface ChatStateStreamEvent extends ChatStreamEventBase {
   type: "chat-state";
+  scheduledWake?: ChatScheduledWake;
+  /** Trusted Main association with an already-saved wait, not a native suspension. */
+  selfWait?: { waitId: string };
   state: "started" | "queued" | "complete" | "steered" | "stopped" | "no-reply" | "cancelled" | "failed" | "suspended" | "detached";
   suspension?: import("./chatSuspension").ChatHostSuspensionReceipt;
   error?: string;
@@ -2906,6 +3011,8 @@ export interface ChatStateStreamEvent extends ChatStreamEventBase {
  * instructions are parsed to manufacture an action.
  */
 export type ChatStreamEvent =
+  | import("./idleSpeechStream").IdleSpeechStreamEvent
+  | ChatContextStreamEvent
   | ChatCognitionStreamEvent
   | ChatPonderSelfReportStreamEvent
   | ChatInputAcceptedStreamEvent
@@ -2914,6 +3021,7 @@ export type ChatStreamEvent =
   | ChatModalityPreviewStreamEvent
   | ChatPhaseStreamEvent
   | ChatReplyCommittedStreamEvent
+  | ChatOutputRecoveryStreamEvent
   | ChatStateStreamEvent;
 
 export interface IdleCognitionTrace {
@@ -2944,6 +3052,14 @@ export interface IdleCognitionTrace {
   parameterChecksumScope?: string;
   actionPolicyScores: Record<ActionKind, number>;
   proposedActionKinds: ActionKind[];
+  /** Original prompt-free job; a later human steer does not rename its source. */
+  idleSpeech?: {
+    jobId: string;
+    promptFree: true;
+    cognitionRepeated: false;
+    generatedTokens: number;
+    stopReason: "learned-boundary" | "native-action-stop" | "steered";
+  };
   note: string;
 }
 
@@ -2955,6 +3071,7 @@ export interface IdleCycleResult {
     | "idle-cognition-disabled"
     | "initial-learning"
     | "foreground-work"
+    | "idle-speech-paused"
     | "cooldown"
     | "no-learned-assemblies";
   retryAfterSeconds?: number;
@@ -2963,6 +3080,13 @@ export interface IdleCycleResult {
   actionEvents?: ActionEvent[];
   metrics?: Record<string, unknown>;
   runtimeCard?: BrainRuntimeCard;
+  idleSpeech?: {
+    jobId: string;
+    durable: boolean;
+    promptFree: true;
+    cognitionRepeated: false;
+    discarded: false;
+  };
 }
 
 export type EvolutionRunState =
@@ -3078,12 +3202,22 @@ export interface EvolutionStartRequest {
    * Width/head changes require retained-state migration, training, held-out
    * evaluation and a promotion decision tied to that exact evaluated state.
    */
-  candidateKind?: "source" | "neural" | "data" | "substrate" | "architecture";
+  candidateKind?: "source" | "neural" | "data" | "substrate" | "architecture" | "weights";
+  /** Direct logical connection changes, evaluated without pretending they are gradient training. */
+  weightPatch?: WeightPatch;
   texts?: string[];
   sourceIds?: string[];
   epochs?: number;
   learningRate?: number;
   latentReplay?: boolean;
+  /** One-shot Sleep-method learning operation on this brain's isolated candidate.
+   * Not a persistent mode, a second deployed model, or an alias for latent replay. */
+  nap?: boolean;
+  /** Autonomous whole-task practice inside a private, verifiable data workspace.
+   * Uses this brain's existing parameters; not a critic, prompt loop, or new model. */
+  practice?: boolean;
+  /** Explicitly selected practice-evaluation JSONL files; never final holdouts. */
+  napDevelopment?: Array<{ path: string; records: number }>;
   objectives?: string[];
   provenance?: Record<string, unknown>;
   /**
@@ -3096,8 +3230,8 @@ export interface EvolutionStartRequest {
     | { mutation: "grow-depth"; addLayers?: number }
     | { mutation: "grow-router"; addNeurons?: number }
     | { mutation: "grow-regions"; addRegions?: number; neuronsPerRegion: number }
-    | { mutation: "resize-width"; dModel: number; feedForward?: number; nHeads?: number }
-    | { mutation: "repartition-heads"; nHeads: number };
+    | { mutation: "resize-width"; dModel: number; feedForward?: number; nHeads?: number; regionPath?: string[] }
+    | { mutation: "repartition-heads"; nHeads: number; regionPath?: string[] };
   /** Explicit real-data holdouts for an isolated width/head candidate. The
    * protected evaluator, not a generated score, decides promotion. */
   geometryHoldouts?: {
@@ -3154,7 +3288,21 @@ export interface MobileGatewayStartRequest {
   allowLan: boolean;
 }
 
+/** Correlation for Main to recheck its held Best Work owner, not authority from the renderer. */
+export interface BrainResourceUpdateScope {
+  bestWorkRamTurnId: string;
+}
+
 export interface OmniApi {
+  desktopUpdates?: import("./desktopUpdates").DesktopUpdatesApi;
+  sideChat?: import("./sideChat").SideChatApi;
+  appSettings?: import("./appSettings").AppSettingsApi;
+  teaching?: import("./teaching").TeachingApi;
+  remoteHosting?: import("./remoteHosting").RemoteHostingApi;
+  userProfile: import("./userProfile").UserProfileApi;
+  starterMaterials: import("./starterMaterials").StarterMaterialsApi;
+  workspaceTabs?: import("./workspaceTabs").WorkspaceTabsApi;
+  modelCatalog?: import("./modelCatalog").ModelCatalogApi;
   nativeOperationAuto: import("./nativeOperationAuto").NativeOperationAutoApi;
   wholeBrainInspection: import("./wholeBrainInspection").WholeBrainInspectionApi;
   cachedDecoderExecution: import("./cachedDecoderExecution").CachedDecoderExecutionApi;
@@ -3166,6 +3314,10 @@ export interface OmniApi {
   processMemory: import("./processMemory").ProcessMemoryApi;
   voice: import("./voiceRouting").InstanceVoiceApi;
   maps: import("./maps").MapConnectionsApi;
+  calendars?: import("./calendar").CalendarConnectionsApi;
+  pluginBackend?: import("./pluginBackend").PluginBackendApi;
+  pluginApplication?: import("./pluginApplication").PluginApplicationApi;
+  adobeDocuments?: import("./adobeDocuments").AdobeDocumentConnectionsApi;
   clock: import("./clock").ClockWorkspaceApi;
   automation: import("./automation").AutomationWorkspaceApi;
   substrate: import("./sparseSubstrateTransfer").SparseSubstrateUiApi;
@@ -3182,12 +3334,13 @@ export interface OmniApi {
     touchBar: import("./touchBar").TouchBarApi;
   };
   brain: import("./instanceLifecycleApi").InstanceLifecycleApi & {
+    workspaceControls?: import("./chatWorkspaceControls").ChatWorkspaceControlApi;
     list(): Promise<BrainSummary[]>;
     get(id: string): Promise<BrainDocument>;
     create(request: CreateBrainRequest): Promise<BrainDocument>;
     completeInitialization(id: string): Promise<BrainDocument>;
     retryInitialization(id: string): Promise<BrainDocument>;
-    update(id: string, config: BrainConfig): Promise<BrainDocument>;
+    update(id: string, config: BrainConfig, scope?: BrainResourceUpdateScope): Promise<BrainDocument>;
     setOnlineLearning(id: string, enabled: boolean): Promise<BrainDocument>;
     setActiveMode(id: string, enabled: boolean): Promise<BrainActiveModeResult>;
     duplicate(id: string, name?: string, operationId?: string): Promise<BrainDocument>;
@@ -3239,6 +3392,8 @@ export interface OmniApi {
     ): Promise<JournalLedgerPage>;
   };
   chat: {
+    acknowledgeOutputCopy(receipt: import("./chatOutputDesktop").ChatOutputDesktopReceipt): Promise<void>;
+    onOutputRecovery?(listener: (notice: import("./chatOutputDesktop").ChatOutputRecoveryNotice) => void): () => void;
     directions: import("./steerDirections").SteerDirectionsApi;
     sendAudio(id: string, input: import("./nativeAudioChat").NativeAudioChatRequest, turnId?: string, turnMetadata?: ChatTurnMetadata): Promise<ChatResult>;
     audioInputCapabilities(id: string): Promise<{ brainId: string; loaded: true; available: boolean; sameBrainSubstrate: true; transcriptRequired: false; detail: string }>;
@@ -3249,9 +3404,11 @@ export interface OmniApi {
       turnMetadata?: ChatTurnMetadata
     ): Promise<ChatResult>;
     cancel(id: string, turnId?: string): Promise<number>;
+    steerBestWork(request: import("./bestWorkSteering").BestWorkSteeringRequest): Promise<boolean>;
     cancelInlineAction(id: string, turnId: string, actionEventId: string): Promise<{
       actionEvent: ActionEvent; acknowledged: boolean;
     }>;
+    discardRetainedImagination(id: string, turnId: string, neuralActionId: string): Promise<import("./nativeImaginationDiscard").NativeImaginationDiscardResult>;
     recordDeliveryReceipt(
       id: string,
       receipt: ChatDeliveryReceiptRequest
@@ -3267,7 +3424,8 @@ export interface OmniApi {
     feedback(request: FeedbackRequest): Promise<BrainDocument>;
     attachments: import("./taskAttachments").ChatTaskAttachmentsApi;
     onAction(listener: (event: ActionEvent) => void): () => void;
-    onStream(listener: (event: ChatStreamEvent) => void): () => void;
+    onStream(listener: (event: ChatStreamEvent) => void, options?: ChatStreamSubscriptionOptions): () => void;
+    attachIdleSpeech(id: string): Promise<{ requested: boolean }>;
   };
   questions: import("./userQuestions").UserQuestionsApi;
   learning: import("./learning").LearningApi;
@@ -3283,9 +3441,9 @@ export interface OmniApi {
     onEvent(listener: (event: RuntimeJobEvent) => void): () => void;
   };
   teacher: {
-    status(): Promise<ApiTeacherProviderStatus[]>;
+    status(connection?: ApiTeacherConnectionRequest): Promise<ApiTeacherProviderStatus[]>;
     saveCredential(request: ApiTeacherCredentialRequest): Promise<ApiTeacherProviderStatus[]>;
-    removeCredential(provider: ApiTeacherProvider): Promise<ApiTeacherProviderStatus[]>;
+    removeCredential(provider: ApiTeacherProvider, endpoint?: string): Promise<ApiTeacherProviderStatus[]>;
     discoverModels(request: ApiTeacherModelDiscoveryRequest): Promise<ApiTeacherModelDiscoveryResult>;
     cancelModelDiscovery(request: ApiTeacherModelDiscoveryRequest): Promise<ApiTeacherModelDiscoveryCancellation>;
     start(request: ApiTeacherTrainingRequest): Promise<RuntimeJob>;
@@ -3299,12 +3457,17 @@ export interface OmniApi {
     onEvent(listener: (event: RuntimeJobEvent) => void): () => void;
   };
   mcp: {
+    searchLibrary?: import("./mcpLibrary").McpLibraryApi["searchLibrary"];
+    suggestLibrary?: import("./mcpLibrary").McpLibraryApi["suggestLibrary"];
+    stageLibrary?: import("./mcpLibrary").McpLibraryApi["stageLibrary"];
     tasks?: import("./mcpTasks").McpTasksApi;
     roots: import("./mcpHostServices").McpRootsApi;
     diagnostics: import("./mcpHostServices").McpDiagnosticsApi;
     list(brainId: string): Promise<McpServerSummary[]>;
     registry(brainId: string): Promise<McpRegistrySummary>;
+    catalog?(): Promise<import("./mcpPresets").McpCatalogSnapshot>;
     configure(request: McpRegistryUpdateRequest): Promise<void>;
+    connectGoogleWorkspace?(brainId: string): Promise<import("./mcpAuth").McpOAuthStatus>;
     add(request: McpServerRegistrationRequest): Promise<McpServerSummary>;
     remove(brainId: string, serverId: string): Promise<boolean>;
     refresh(brainId: string, serverId: string): Promise<McpServerSummary>;
@@ -3320,6 +3483,8 @@ export interface OmniApi {
     apps: import("./mcpApps").McpAppsApi;
   };
   data: {
+    /** Stages detachable text for initial learning or an ordinary Learn task. */
+    stageBuildText(text: string): Promise<BuildResourceSelection>;
     selectBuildResources(
       kind: BuildResourceSelection["kind"],
       selection?: import("./uploadSupport").ExperienceUploadKind
@@ -3409,6 +3574,9 @@ export interface OmniApi {
       reviewToken: string
     ): Promise<BrainDocument>;
   };
+  agentForks?: import("./agentFork").AgentForkApi;
+  externalAgents?: import("./externalAgents").ExternalAgentApi;
+  cliModels?: import("./cliModels").CliModelApi;
   evolution: {
     start(request: EvolutionStartRequest): Promise<EvolutionRun>;
     stop(brainId: string, runId: string): Promise<EvolutionRun>;
@@ -3418,18 +3586,15 @@ export interface OmniApi {
   };
   catalog: {
     list(): Promise<CatalogEntry[]>;
-    importUrl(request: ImportUrlRequest): Promise<BrainDocument>;
+    importUrl(request: BrainUrlImportRequest): Promise<BrainDocument>;
     loadRecipeEntry(id: string): Promise<BuildRecipe>;
     loadRecipeUrl(request: ImportUrlRequest): Promise<BuildRecipe>;
     loadRecipeFile(): Promise<BuildRecipe | null>;
-    installModalityPackUrl(
-      request: InstallModalityPackUrlRequest
-    ): Promise<InstalledModalityPack>;
-    installModalityPackFile(brainId: string): Promise<InstalledModalityPack | null>;
-    listModalityPacks(brainId: string): Promise<InstalledModalityPack[]>;
     hardwareProfile(): Promise<HardwareProfile>;
     deviceTopology(request?: { measure?: boolean; storageDirectories?: string[] }): Promise<DeviceResourceTopology>;
     selectSpillPools(brainId?: string): Promise<{ selectionId: string; directories: string[] } | null>;
+    /** Explicit Studio choice of paths on the execution host, not paths uploaded from a client. */
+    configureSpillPools?(request: { brainId?: string; directories: string[] }): Promise<{ selectionId: string; directories: string[] }>;
     resourcePlan(request: WorkingMemoryPlanRequest): Promise<WorkingMemoryResourcePlan>;
   };
 }
@@ -3446,6 +3611,9 @@ export const DEFAULT_CONFIG: BrainConfig = {
   idleCognition: true,
   bestWorkEnabled: false,
   bestWorkExplorationBranches: 16,
+  agentForkEnabled: false,
+  agentMaxConcurrent: 1,
+  agentBranchOverrideEnabled: false,
 
   workingMemorySlots: 256,
   contextWindowTokens: 1024,

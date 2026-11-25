@@ -40,8 +40,8 @@ function managerWith(
   implementation: (method: string, params: Record<string, unknown>) => Promise<unknown>,
   schemas: Array<{ id: string; actions: string[]; grant: "auto" }> = [
     {
-      id: "studio.ui",
-      actions: ["notify"],
+      id: "studio.settings",
+      actions: ["inspect-access"],
       grant: "auto"
     }
   ]
@@ -49,7 +49,7 @@ function managerWith(
   const events = new EventEmitter();
   const request = vi.fn(implementation);
   const liveRequest = vi.fn(implementation);
-  const engine = Object.assign(events, { request, requestLiveObservation: liveRequest, pid: 4242 }) as unknown as EngineSupervisor;
+  const engine = Object.assign(events, { request, requestLiveObservation: liveRequest, pid: 4242, pidForBrain: () => 4242 }) as unknown as EngineSupervisor;
   const brain = fixtureBrain();
   const service = {
     repository: {
@@ -133,9 +133,10 @@ describe("live observation backend", () => {
     }))).rejects.toThrow(/maxInFlight exceeds the current resource envelope/i);
   });
 
-  it("preserves every learned tool schema when adding live observation", async () => {
+  it("preserves learned schemas but excludes retired navigation when adding live observation", async () => {
     const schemas = [
-      { id: "studio.ui", actions: ["notify"], grant: "auto" as const },
+      { id: "studio.ui", actions: ["open-creativity"], grant: "auto" as const },
+      { id: "studio.settings", actions: ["inspect-access"], grant: "auto" as const },
       ...Array.from({ length: 137 }, (_, index) => ({
         id: `learned.tool.${index}`,
         actions: ["run"],
@@ -152,10 +153,9 @@ describe("live observation backend", () => {
     }, schemas);
 
     await manager.startObservation(startRequest());
-    expect(delivered).toHaveLength(schemas.length + 1);
+    expect(delivered).toHaveLength(schemas.length);
     expect(delivered.map((schema) => schema.id)).toEqual([
       ...schemas.filter((schema) => schema.id !== "studio.ui").map((schema) => schema.id),
-      "studio.ui",
       "device.observe"
     ]);
   });

@@ -14,6 +14,9 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .accelerator_storage import (OPTIONAL_STORAGE_BACKENDS, optional_device_snapshot,
+                                  registered_accelerator_devices, synchronize_optional_device)
+
 
 TOPOLOGY_FORMAT = "omni-device-resource-topology"
 PROBE_MAX_BYTES = 4 * 1024 * 1024
@@ -50,7 +53,7 @@ def _device(identifier, label, kind, backend, group, total, available, allocated
 
 def collect_device_topology(*, policy=None, storage_paths=(), measure=False, probe_budget_bytes=PROBE_MAX_BYTES * 4,
                             cancelled=lambda: False, torch_module=None, host_reading=None,
-                            native_support=None, clock_ns=time.perf_counter_ns):
+                            native_support=None, clock_ns=time.perf_counter_ns, probe_device_ids=None):
     if type(measure) is not bool or type(probe_budget_bytes) is not int or probe_budget_bytes < 0:
         raise ValueError("hardware profiling requires an explicit nonnegative probe budget")
     if torch_module is None:
@@ -68,7 +71,8 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
                           "mps": hasattr(getattr(torch_module, "mps", None), "compile_shader")}
     devices = [_device("ram:system", "System RAM", "ram", "cpu", "ram:system", total, available,
                        host_reading.process_memory_bytes, None, False, execution="cpu", native=native_support.get("cpu", False))]
-    warnings = []
+    from accelerator_bootstrap import accelerator_bootstrap_warnings
+    warnings = accelerator_bootstrap_warnings()
     cuda = getattr(torch_module, "cuda", None)
     if cuda is not None and _truth(cuda.is_available):
         for index in range(_count(cuda.device_count) or 0):
@@ -85,10 +89,40 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
                 except (AttributeError, RuntimeError, ValueError):
                     free, capacity = None, _count(lambda: properties.total_memory)
                 supported = bool(native_support.get("cuda", False))
-                devices.append(_device(identifier, str(getattr(properties, "name", "CUDA %d" % index)), "gpu", "cuda", identifier,
+                from .integrated_gpu import integrated_gpu_identity
+                integrated = integrated_gpu_identity(torch_module, index, properties)
+                shared = integrated["integrated"] is True
+                unknown_rocm = integrated["rocm"] and integrated["integrated"] is None
+                label = str(getattr(properties, "name", "CUDA %d" % index))
+                if integrated["rocm"]:
+                    label += " · AMD APU / ROCm" if shared else " · AMD ROCm"
+                group = "ram:system" if shared else "rocm:physical-unverified" if unknown_rocm else identifier
+                entry = _device(identifier, label, "gpu", "cuda", group,
                     capacity, free, _count(lambda: cuda.memory_allocated(index)), _count(lambda: cuda.memory_reserved(index)),
-                    False, execution="cuda:%d" % index, native=supported,
-                    reason=None if supported else "native-packed-compute-kernel-unavailable"))
+                    None if unknown_rocm else shared, execution="cuda:%d" % index, native=supported,
+                    reason=None if supported else "native-packed-compute-kernel-unavailable")
+                if unknown_rocm:
+                    entry["tensorStorageSupported"] = False
+                    entry["storageUnavailableReason"] = "ROCm memory sharing is unverified; no extra physical RAM is assumed."
+                if shared:
+                    # The runtime's addressable carve-out is a limit within
+                    # RAM, never a second physical pool or an enlarged grant.
+                    entry["recommendedLimitBytes"] = capacity
+                    entry["totalBytes"] = total
+                    entry["availableBytes"] = min(free, available) if free is not None and available is not None else free
+                # CUDA/ROCm transport is separate from architecture math.
+                # Discovery observes only; no Tensor/probe is allocated.
+                entry["tensorStorageSupported"] = (not unknown_rocm
+                    and type(capacity) is int and capacity > 0 and type(free) is int and 0 <= free <= capacity
+                    and type(entry["totalBytes"]) is int and entry["totalBytes"] > 0
+                    and type(entry["availableBytes"]) is int
+                    and all(type(entry[key]) is int and entry[key] >= 0
+                            for key in ("allocatedBytes", "reservedBytes"))
+                    and callable(getattr(cuda, "synchronize", None)))
+                entry["allocatorLimitSupported"] = callable(getattr(cuda, "set_per_process_memory_fraction", None))
+                if shared and not entry["tensorStorageSupported"]:
+                    entry["storageUnavailableReason"] = "Shared CUDA tensor transport awaits measured capacity, allocator counters and synchronization."
+                devices.append(entry)
             except (AttributeError, RuntimeError, ValueError, OSError) as error:
                 warnings.append("CUDA device %d could not be inspected: %s" % (index, error))
     mps = getattr(torch_module, "mps", None)
@@ -105,20 +139,23 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
             unified, execution="mps", native=native_support.get("mps", False),
             reason=None if native_support.get("mps", False) else "native-packed-compute-kernel-unavailable")
         entry["recommendedLimitBytes"] = recommended
+        capacity = entry["totalBytes"] if entry["totalBytes"] is not None else recommended
+        entry["tensorStorageSupported"] = (type(capacity) is int and capacity > 0
+            and all(type(entry[key]) is int and entry[key] >= 0
+                    for key in ("availableBytes", "allocatedBytes", "reservedBytes"))
+            and callable(getattr(mps, "synchronize", None)))
+        entry["allocatorLimitSupported"] = callable(getattr(mps, "set_per_process_memory_fraction", None))
         devices.append(entry)
-    for backend in ("xpu", "npu"):
-        module = getattr(torch_module, backend, None)
-        if module is None or not _truth(lambda: module.is_available()):
-            continue
-        for index in range(_count(lambda: module.device_count()) or 0):
-            identifier = "%s:%d" % (backend, index)
-            try:
-                label = str(module.get_device_name(index))
-            except (AttributeError, RuntimeError, ValueError):
-                label = identifier
-            devices.append(_device(identifier, label, "npu" if backend == "npu" else "gpu", backend, identifier,
-                None, None, _count(lambda: module.memory_allocated(index)), _count(lambda: module.memory_reserved(index)),
-                None, execution=identifier, reason="native-packed-backend-and-memory-capacity-unverified"))
+    from .optional_native_execution import attach_native_compute_capability
+    devices.extend(attach_native_compute_capability(entry, torch_module=torch_module)
+        for entry in registered_accelerator_devices(torch_module, cancelled=cancelled))
+    from .graph_npu import discover_graph_npus
+    for entry in discover_graph_npus(measure=measure, policy=policy, cancelled=cancelled):
+        # Graph-only CPU NPUs borrow the existing RAM pool. They never expose
+        # Torch byte storage or authorize a whole-brain device migration.
+        devices.append({**entry, "memoryGroupId": "ram:system", "unifiedMemory": True,
+            "totalBytes": total, "availableBytes": available, "allocatedBytes": None,
+            "reservedBytes": None, "tensorStorageSupported": False, "allocatorLimitSupported": False})
     seen_paths = set()
     for supplied in storage_paths:
         path = Path(supplied)
@@ -136,7 +173,7 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
         entry.update(poolDirectory=str(path), filesystemDeviceId=str(stat.st_dev), readOnly=not os.access(path, os.W_OK))
         devices.append(entry)
     links = []
-    memory_devices = [item for item in devices if "executionDevice" in item]
+    memory_devices = [item for item in devices if "executionDevice" in item and not item.get("projectionOnly")]
     for source in memory_devices:
         for destination in memory_devices:
             if source is destination:
@@ -152,7 +189,21 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
               "architecture": platform.machine(), "devices": devices, "links": links,
               "measurementRequested": measure, "neuralModelConstructed": False, "warnings": warnings}
     if measure:
-        _measure(result, torch_module, policy, probe_budget_bytes, cancelled, clock_ns)
+        measured = result
+        if probe_device_ids is not None:
+            if (not isinstance(probe_device_ids, (list, tuple)) or any(not isinstance(item, str) for item in probe_device_ids)
+                    or len(set(probe_device_ids)) != len(probe_device_ids)
+                    or not set(probe_device_ids).issubset({entry["id"] for entry in devices})):
+                raise ValueError("hardware probes require observed selected device identities")
+            selected = set(probe_device_ids)
+            host_ids = {entry["id"] for entry in devices if entry["kind"] == "ram"}
+            measured = {**result, "devices": [entry for entry in devices if entry["id"] in selected],
+                        # Automatic page placement currently stages via CPU.
+                        # Do not spend startup time probing unused N² peer paths;
+                        # explicit Measure still profiles every available link.
+                        "links": [link for link in links if link["from"] in selected and link["to"] in selected
+                                  and (link["from"] in host_ids or link["to"] in host_ids)]}
+        _measure(measured, torch_module, policy, probe_budget_bytes, cancelled, clock_ns)
     return result
 
 
@@ -170,8 +221,8 @@ def _sync(torch, entry):
         torch.cuda.synchronize(entry["executionDevice"])
     elif backend == "mps":
         torch.mps.synchronize()
-    elif backend in {"xpu", "npu"}:
-        getattr(torch, backend).synchronize()
+    elif backend in OPTIONAL_STORAGE_BACKENDS:
+        synchronize_optional_device(torch, entry["executionDevice"])
 
 
 def _measure(topology, torch, policy, budget, cancelled, clock_ns):
@@ -199,6 +250,12 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
             elif entry["backend"] == "mps":
                 capacity = torch.mps.recommended_max_memory()
                 free = max(0, capacity - torch.mps.driver_allocated_memory())
+            elif entry["backend"] in OPTIONAL_STORAGE_BACKENDS:
+                fresh = optional_device_snapshot(torch, entry["executionDevice"])
+                if (fresh["id"] != entry["id"] or fresh["memoryGroupId"] != entry["memoryGroupId"]
+                        or fresh["tensorStorageSupported"] is not True):
+                    raise RuntimeError("optional device probe lost its registered byte-storage identity")
+                free, capacity = fresh["availableBytes"], fresh["totalBytes"]
             if type(free) is not int or type(capacity) is not int or free < 0 or capacity < 1:
                 raise RuntimeError("device probe awaits measured free memory")
             reserve = max(1, int(capacity or 0) // 10)
@@ -233,7 +290,7 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
     for entry in topology["devices"]:
         boundary()
         try:
-            if entry["backend"] in {"cpu", "cuda", "mps"}:
+            if entry["backend"] in {"cpu", "cuda", "mps"} or entry.get("tensorStorageSupported") is True:
                 entry["measurement"] = copy_probe(entry, entry, "memory-copy")
             elif entry["kind"] == "storage" and not entry["readOnly"]:
                 if entry["availableBytes"] is None or entry["availableBytes"] < count * 4:
@@ -245,10 +302,10 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
                     try:
                         usage = shutil.disk_usage(path.parent)
                         reserve = (max(int(policy.configured_disk_reserve), policy._adaptive_disk_reserve(usage.total))
-                                   if policy is not None else 20 * 1024 ** 3)
+                                   if policy is not None else 0)
                         if usage.free - count < reserve:
                             raise RuntimeError("selected-drive probe would cross its disk reserve")
-                        handle = path.open("xb", buffering=0)
+                        handle = path.open("x+b", buffering=0)
                         os.chmod(path, 0o600)
                         samples = []
                         for _ in range(3):
@@ -261,6 +318,20 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
                             handle.flush(); os.fsync(handle.fileno())
                             samples.append(clock_ns() - start)
                         entry["measurement"] = _measurement(samples, count, "durable-file-write")
+                        # Page restoration is read-heavy. Observe the same bounded
+                        # file interface without flushing system-wide caches or
+                        # claiming this tiny probe measures raw SSD/HDD bandwidth.
+                        read_samples = []
+                        for _ in range(3):
+                            boundary()
+                            handle.seek(0)
+                            start = clock_ns()
+                            restored = handle.read(count)
+                            elapsed = clock_ns() - start
+                            if restored != payload:
+                                raise RuntimeError("storage probe read did not preserve its bytes")
+                            read_samples.append(elapsed)
+                        entry["readMeasurement"] = _measurement(read_samples, count, "file-read")
                     finally:
                         if handle is not None:
                             handle.close()
@@ -271,7 +342,8 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
             topology["warnings"].append("%s measurement unavailable: %s" % (entry["label"], error))
     for link in topology["links"]:
         source, destination = by_id[link["from"]], by_id[link["to"]]
-        if source["backend"] not in {"cpu", "cuda", "mps"} or destination["backend"] not in {"cpu", "cuda", "mps"}:
+        if (source["backend"] not in {"cpu", "cuda", "mps"} and source.get("tensorStorageSupported") is not True
+                or destination["backend"] not in {"cpu", "cuda", "mps"} and destination.get("tensorStorageSupported") is not True):
             link["unavailableReason"] = "transfer-backend-unavailable"
             continue
         try:
@@ -280,3 +352,7 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
             raise
         except (RuntimeError, OSError, ValueError, AttributeError, TypeError) as error:
             link["unavailableReason"] = str(error)
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
+_register_direct_native_helpers(globals())
+

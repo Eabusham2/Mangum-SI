@@ -32,6 +32,18 @@ else {
 
 & $Python (Join-Path $RepoRoot "scripts\build-native-kernels.py")
 if ($LASTEXITCODE -ne 0) { throw "Native packed kernel build failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-ultra-native-kernels.py")
+if ($LASTEXITCODE -ne 0) { throw "Ultra packed26 kernel build failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-basic-family-native-kernels.py") --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Basic CPU ABI3/4/5/6 kernel build failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-basic-vision-native-kernels.py") --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Foreign Basic vision artifact staging check failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-basic-cpu-worker-kernel.py") --engine-build --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Foreign Basic CPU worker artifact staging check failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-packed-device-kernels.py") --if-available
+if ($LASTEXITCODE -ne 0) { throw "Optional packed device kernel build failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-packed-vulkan-kernels.py") --if-available
+if ($LASTEXITCODE -ne 0) { throw "Optional packed Vulkan kernel build failed" }
 
 if (Test-Path $DistRoot) {
   Remove-Item -Recurse -Force $DistRoot
@@ -74,8 +86,16 @@ Write-Host "Checking frozen Windows stdio transport (no neural runtime)."
   --runtime-hook (Join-Path $RepoRoot "scripts\pyinstaller-worker-fault-hook.py") `
   --runtime-hook (Join-Path $RepoRoot "scripts\pyinstaller-worker-startup-hook.py") `
   --paths (Join-Path $RepoRoot "engine") `
+  --additional-hooks-dir (Join-Path $RepoRoot "scripts\pyinstaller-hooks") `
   --add-data "$(Join-Path $RepoRoot 'engine\omni_core\native');omni_core/native" `
   --add-data "$(Join-Path $RepoRoot 'engine\omni_core\kernels');omni_core/kernels" `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\metal_compile_mode.py');omni_core" `
+  --add-data "$(Join-Path $RepoRoot 'engine\cache_auth_bootstrap.py');." `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\persistent_cache_auth.py');omni_core" `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\authenticated_prefix_index.py');omni_core" `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\ultra_workstation_readiness.json');omni_core" `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\standard_readiness.json');omni_core" `
+  --add-data "$(Join-Path $RepoRoot 'engine\omni_core\basic_readiness.json');omni_core" `
   --collect-all torch `
   --collect-all safetensors `
   --collect-all imageio_ffmpeg `
@@ -90,6 +110,12 @@ if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
 
+& $Python (Join-Path $RepoRoot "scripts\engine-source-contract.py") `
+  --engine-root (Join-Path $RepoRoot "engine") --worker-root (Join-Path $DistRoot "omni-engine")
+if ($LASTEXITCODE -ne 0) {
+  throw "Packaged worker source-contract verification failed with exit code $LASTEXITCODE"
+}
+
 # Keep imageio-ffmpeg's BSD wrapper, but do not convey the separately licensed
 # wheel-provided FFmpeg executable without complete corresponding source and
 # build material. The verifier also rejects a binary moved elsewhere.
@@ -100,6 +126,13 @@ Get-ChildItem -LiteralPath (Join-Path $DistRoot "omni-engine") -Recurse -File |
     $_.Extension -notin @('.py', '.pyc', '.pyo', '.md', '.txt')
   } |
   ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+
+& $Python (Join-Path $RepoRoot "scripts\build-basic-family-native-kernels.py") --verify-only --output-directory (Join-Path $DistRoot "omni-engine\_internal\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Packaged Basic CPU ABI3/4/5/6 verification failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-basic-vision-native-kernels.py") --verify-only --output-directory (Join-Path $DistRoot "omni-engine\_internal\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Packaged worker contains foreign Basic vision artifacts" }
+& $Python (Join-Path $RepoRoot "scripts\build-basic-cpu-worker-kernel.py") --verify-only --output-directory (Join-Path $DistRoot "omni-engine\_internal\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Packaged worker contains foreign Basic CPU worker artifacts" }
 
 & node (Join-Path $RepoRoot "scripts\verify-packaged-compliance.mjs") `
   --repo-root $RepoRoot `

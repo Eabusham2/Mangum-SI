@@ -1,8 +1,11 @@
 import { OMNI_PLUGIN_FORMAT, OMNI_PLUGIN_FORMAT_VERSION, PLUGIN_TRAINING_PARSER_CAPABILITY, type OmniPluginPackage } from "../../shared/plugins";
 import type { PluginRuntimeModuleDefinition } from "../../shared/pluginRuntime";
+import { checkBackendDraftModules } from "./pluginBackendDraft";
+import { checkApplicationDraftModules } from "./pluginApplicationDraft";
 
 export const PLUGIN_MODULE_STARTERS = [
   { id: "feature", title: "Feature & menu", description: "A toolbar button, expandable menu and panel with real event callbacks." },
+  { id: "interactive", title: "Interactive feature", description: "An editable HTML/CSS/JavaScript mini-app mounted by its feature module." },
   { id: "style", title: "App styling", description: "Editable CSS applied while this module is active." },
   { id: "tool", title: "Custom tool", description: "A typed text-statistics tool implemented by the module." },
   { id: "parser", title: "Training format", description: "A streaming UTF-8 text-to-JSONL parser for a new file extension." }
@@ -62,9 +65,14 @@ export function readPluginAuthoringPackage(text: string): OmniPluginPackage {
     !module || typeof module !== "object" || typeof module.id !== "string" || typeof module.title !== "string" ||
     typeof module.description !== "string" || typeof module.script !== "string" || !Array.isArray(module.events) ||
     module.events.some((event: unknown) => typeof event !== "string") || typeof module.dynamicTools !== "boolean" ||
-    !module.ui || !Array.isArray(module.ui.kinds) || module.ui.kinds.some((kind: unknown) => !["style", "menu", "button", "panel"].includes(String(kind))) ||
+    !module.ui || !Array.isArray(module.ui.kinds) || module.ui.kinds.some((kind: unknown) => !["style", "menu", "button", "panel", "interactive-panel"].includes(String(kind))) ||
     !Array.isArray(module.ui.slots) || module.ui.slots.some((slot: unknown) => typeof slot !== "string"))))
     throw new Error("Runtime modules need valid text, event lists and UI declarations.");
+  if (fields.interactivePanels !== undefined && (!Array.isArray(fields.interactivePanels) || fields.interactivePanels.some(panel =>
+    !panel || typeof panel !== "object" || ["id", "title", "html", "css", "script"].some(key => typeof panel[key] !== "string") || !Array.isArray(panel.tools))))
+    throw new Error("Interactive features need named HTML, CSS, JavaScript and tool declarations.");
+  checkBackendDraftModules(fields.backendModules);
+  checkApplicationDraftModules(fields.applicationModules);
   return value as OmniPluginPackage;
 }
 
@@ -120,7 +128,17 @@ runtime.on('chat.action', () => show('A chat action event reached this module.')
 export function addPluginModuleStarter(packageValue: OmniPluginPackage, kind: PluginModuleStarter): { packageValue: OmniPluginPackage; moduleId: string } {
   const modules = packageValue.manifest.runtimeModules ?? [], used = new Set(modules.map(module => module.id));
   let id: string = kind; for (let index = 2; used.has(id); index++) id = `${kind}-${index}`;
-  const module = starterModule(kind, id);
+  let module = starterModule(kind, id);
+  const interactivePanels = [...(packageValue.manifest.interactivePanels ?? [])];
+  if (kind === "interactive") {
+    const taken = new Set(interactivePanels.map(panel => panel.id));
+    let panelId = `${id}-view`; for (let index = 2; taken.has(panelId); index++) panelId = `${id}-view-${index}`;
+    interactivePanels.push({ id: panelId, title: "My interactive feature", html: '<button id="count" type="button">Count</button><output id="value" aria-live="polite">0</output>',
+      css: 'body { font: 14px system-ui; padding: 12px; } output { margin-inline-start: 12px; }',
+      script: "let value = 0; document.querySelector('#count').addEventListener('click', () => { document.querySelector('#value').textContent = String(++value); });", tools: [] });
+    module = { id, title: "My interactive feature", description: "A user-authored interactive add-on, not a static panel.", events: [], dynamicTools: false,
+      ui: { kinds: ["interactive-panel"], slots: ["chat.after"] }, script: `const runtime = globalThis.omniRuntime;\nruntime.onActivate(() => runtime.ui.put({ id: 'app', kind: 'interactive-panel', slot: 'chat.after', title: 'My interactive feature', panelId: ${JSON.stringify(panelId)} }));` };
+  }
   const capabilities = packageValue.manifest.capabilities.map(value => ({ ...value, actions: [...value.actions] }));
   const formats = [...packageValue.manifest.trainingFormats];
   if (kind === "parser") {
@@ -133,7 +151,14 @@ export function addPluginModuleStarter(packageValue: OmniPluginPackage, kind: Pl
     else capabilities.push({ toolId: PLUGIN_TRAINING_PARSER_CAPABILITY, actions: [formatId], reason: "Parse this package's custom training formats." });
   }
   return { moduleId: id, packageValue: { ...packageValue, manifest: { ...packageValue.manifest,
-    runtimeModules: [...modules, module], capabilities, trainingFormats: formats } } };
+    runtimeModules: [...modules, module], interactivePanels, capabilities, trainingFormats: formats } } };
+}
+
+export type InteractiveFeatureDraft = NonNullable<OmniPluginPackage["manifest"]["interactivePanels"]>[number];
+export function replaceInteractiveFeature(packageValue: OmniPluginPackage, panelId: string, next: InteractiveFeatureDraft): OmniPluginPackage {
+  if (next.id !== panelId || !packageValue.manifest.interactivePanels?.some(panel => panel.id === panelId)) throw new Error("The selected interactive feature changed.");
+  return { ...packageValue, manifest: { ...packageValue.manifest,
+    interactivePanels: packageValue.manifest.interactivePanels.map(panel => panel.id === panelId ? next : panel) } };
 }
 
 export function replacePluginRuntimeModule(packageValue: OmniPluginPackage, moduleId: string, next: PluginRuntimeModuleDefinition): OmniPluginPackage {

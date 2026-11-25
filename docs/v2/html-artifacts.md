@@ -1,6 +1,6 @@
 # Saved HTML artifacts
 
-Updated 2026-10-13. Omni AGI Studio can save a visualization, canvas, local
+Omni AGI Studio can save a visualization, canvas, local
 mini-app, simulation, or other bounded HTML presentation as the completed
 result of `studio.artifact.create`. The result stays in the conversation at its
 original action position and can be reopened after restart.
@@ -8,6 +8,18 @@ original action position and can be reopened after restart.
 This is a local presentation and declared-tool boundary. It is not a general
 browser, a Node/Electron extension, a native-code loader, or authority to run
 arbitrary setup scripts.
+
+## Use an artifact in chat
+
+Ask for an interactive chart, sketch, simulation, or small app. When the brain creates one, its card appears in the conversation. Open it to use its controls, and return to the same result later from history.
+
+If a control needs a tool action, Studio shows any required approval outside the artifact. Imported or merged artifacts may need review before their tool controls can run.
+
+The brain can also build buttons, choices, and text inputs that propose what
+you’ll say next. A response fills an empty chat composer as plain text. If
+you’re already typing, the card offers to append it without replacing your
+draft. You can edit the text or discard it; only **Send** submits it to the
+brain. Ordinary code blocks stay inert.
 
 ## Creating an artifact
 
@@ -19,6 +31,7 @@ The `create` action accepts:
 | `html` | Local body markup for controls, SVG, canvas, tables, and text |
 | `css` | Optional local styles with no imported or addressed resources |
 | `script` | Optional isolated browser script |
+| `chatDraft` | Optional opt-in to propose plain chat drafts from a click or key action |
 | `tools` | Exact `{toolId, actions}` declarations the script may request |
 | `height` | Saved inline height from 160 through 1,200 pixels |
 
@@ -44,6 +57,9 @@ same-origin privilege, device grant, network access, dynamic evaluation,
 child frames, workers, or navigation.
 
 A script can call only a tool/action pair listed in the saved declaration.
+With `chatDraft: true`, `omniArtifact.proposeChatDraft(text)` proposes up to
+16 KiB of plain text from a user interaction. It does not expose chat history,
+send a message, or acquire any tool permission.
 Main validates the message source, nonce, schema, size, unique request ID,
 current artifact revision, and allowlist. It then sends the operation through
 the ordinary `ToolExecutor`, so current Off, Ask, Auto, Full, risky-operation,
@@ -91,18 +107,8 @@ The renderer component is `HtmlArtifactView`. It accepts an actual completed
 `studio.artifact.create` action event, never arbitrary output that merely looks
 similar. Raw saved markup does not cross this API.
 
-## Evidence and limits
+## Supported content
 
-Focused store, archive, permission, protocol, relay, preload, ToolExecutor, and
-component tests cover content-addressed creation, lost acknowledgements,
-tamper/extra-file/executable-schema rejection, dormant copy/merge/adoption, exact CSP and request
-isolation, main-owned Ask review, concurrent review preservation, keyed
-identity reset, late-activation fencing, and renderer source checks. Node and renderer TypeScript checks passed for this source
-slice.
+Artifacts support local HTML, CSS, SVG, canvas, and isolated scripts. External resources and unrestricted browser or computer access are unavailable inside the frame. Tool interactions use the saved allowlist and your current permissions.
 
-These checks do not establish packaged Electron behavior on every platform,
-hostile-package qualification, accessibility or resize quality in every theme,
-trained natural artifact selection, useful generated designs, or support for
-arbitrary executable plugin/native hooks. The existing app layout remains
-unchanged; this feature supplies a small inline result component for the
-existing chat action card.
+For installable app panels and backend features, see [add-ons](plugins.md).

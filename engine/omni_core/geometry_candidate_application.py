@@ -30,7 +30,7 @@ from .native_architecture import validate_native_architecture
 ROOTS = ("decoder", "memory_bridge", "idea_adapter", "liquid", "modalities", "router")
 _GEOMETRY_ATTRIBUTES = {"in_features", "out_features", "num_embeddings", "embedding_dim", "dimensions",
     "hidden_dimensions", "hidden_width", "head_dim", "heads", "input_size", "hidden_size", "idea_dim",
-    "d_model", "d_ff", "n_heads", "max_cached_tokens"}
+    "d_model", "d_ff", "n_heads", "max_cached_tokens", "width"}
 
 
 def _admit(policy, byte_count, purpose):
@@ -269,7 +269,7 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
     config.validate()
     source = {"core": BoundedTensorFile(engine / "core.safetensors"), "plasticity": BoundedTensorFile(engine / "plasticity.safetensors")}
     directory = Path(brain._live_paging_cache_directory) / ("geometry-" + candidate_id + "-" + uuid.uuid4().hex)
-    pager, replacements = None, None
+    pager, replacements, standard_regional = None, None, None
     proofs, inventory = {}, {}
     changed_attributes = {*ROOTS, "config", "core_pager", "_live_paging_cache_directory", "working_attention_pager",
         "_working_attention_envelope", "_optimizer", "_optimizer_offloaded", "_optimizer_scratch_pointer",
@@ -289,8 +289,15 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
         reserve_bytes = ordinary * max(2, math.ceil(config.idea_dim / old_geometry["idea_dim"]) * 2) + config.idea_dim * 128 + 2 * TRANSFER_BYTES
         with _admit(brain.resource_policy, reserve_bytes, "isolated geometry nonweight preparation"):
             pager = (pager_factory or _default_pager)(brain, directory)
-            with preserve_runtime_rng(brain.device), pager.construction(from_checkpoint=True):
+            from .standard_native_factory import (standard_native_initialization, construct_standard_geometry_regional,
+                settle_standard_geometry_regional)
+            with preserve_runtime_rng(brain.device), pager.construction(from_checkpoint=True), standard_native_initialization(config) as standard_generator:
                 replacements = (module_factory or _default_modules)(config, brain)
+                if brain.decoder.__dict__.get("_standard_nap_memory_present", False):
+                    from .standard_nap_memory import prepare_standard_nap_geometry
+                    prepare_standard_nap_geometry(brain.decoder, replacements["decoder"], core_pager=pager,
+                        core_specs=source["core"].specs)
+                standard_regional = construct_standard_geometry_regional(brain, config, replacements, generator=standard_generator)
             if set(replacements) != set(ROOTS): raise ValueError("geometry factory omitted a native cortical root")
             for root_name, target_root in replacements.items():
                 if target_root is old_roots[root_name]: raise ValueError("geometry factory reused an original cortical root")
@@ -351,6 +358,15 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
                             target_shape = target_shape() if callable(target_shape) else target_shape
                             plan = geometry_owner_plan(root_name + "." + parent_name, tuple(shape), tuple(target_shape), old_geometry, proposed)
                             axes = [plan["rowSegments"]]
+                        elif (root_name == "decoder" and parent_name.startswith("standard_regional.")
+                                and field in {"_connection_state", "_bias_connection_state"}):
+                            # Strength/resistance bytes follow the SAME logical
+                            # response/branch and sensory input coordinates as
+                            # their packed signs, not an undifferentiated prefix.
+                            role = "bias" if field == "_bias_connection_state" else "weight"
+                            plan = geometry_owner_plan(root_name + "." + parent_name, spec.shape, tuple(target.shape),
+                                old_geometry, proposed, role=role)
+                            axes = [plan["rowSegments"], plan["columnSegments"]]
                         if target.ndim > 2 and tuple(target.shape) == spec.shape:
                             reader.copy_into(key, target, cancelled=cancelled); continue
                         proof = _copy_file_control(reader, key, target, axes, cancelled=cancelled)
@@ -392,7 +408,11 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
             brain._replace_optimizer()
             _cancel(cancelled)
             pager.flush()
-            committed = True
+        # Keep the original preparation carrier through the outer admission's
+        # actual release RETURN. A release failure still restores old aliases
+        # and closes this SAME replacement, rather than losing its custody.
+        settle_standard_geometry_regional(brain, standard_regional)
+        committed = True
     except BaseException:
         new_attention = getattr(brain, "working_attention_pager", None)
         if new_attention is not None and new_attention is not original.get("working_attention_pager"):
@@ -401,6 +421,10 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
         for name in changed_attributes:
             if name in original: setattr(brain, name, original[name])
             elif hasattr(brain, name): delattr(brain, name)
+        # Restored original aliases first; include a failed ctor's original
+        # pre-RETURN carrier. Unknown ACK keeps that exact target/pager held.
+        from .standard_native_factory import settle_standard_geometry_regional
+        settle_standard_geometry_regional(brain, standard_regional)
         if pager is not None:
             try: pager.close()
             except Exception: pass
@@ -409,7 +433,13 @@ def apply_isolated_geometry_candidate(brain, change, candidate_id, *, module_fac
         # Only retired scratch is cleaned; immutable checkpoint/history files
         # are never deleted. Cleanup failure cannot undo a completed swap.
         cleanup = {}
+        old_regional = original["decoder"]._modules.get("standard_regional")
+        if old_regional is not None:
+            try: settle_standard_geometry_regional(brain, old_regional)
+            except Exception as error: cleanup["standard_regional"] = {"deferred": True, "error": str(error)}
         for name in ("core_pager", "working_attention_pager"):
+            if name == "core_pager" and old_regional is not None:
+                continue  # Same typed retirement owns it until its child ACK.
             old = original.get(name)
             if old is not None:
                 try: cleanup[name] = old.close()

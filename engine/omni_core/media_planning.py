@@ -1,7 +1,7 @@
 """Measured, resource-bounded plans for scalable neural media generation.
 
 The persisted ``image_size``, ``audio_samples`` and ``video_frames`` values
-describe the native patch/chunk/window learned by a modality pack.  They are
+describe the patch/chunk/window learned by a native brain region. They are
 not output ceilings.  This module deliberately has no model-defined maximum:
 an explicit request is admitted exactly when its measured peak-memory and
 storage demand fits the caller-provided resource envelope, while an automatic

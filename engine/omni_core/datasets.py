@@ -22,6 +22,7 @@ import os
 import re
 import socket
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Sequence as SequenceView
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +57,7 @@ from .text_spool import (
     TextPayload,
     TypedDialogueLease,
     capture_json_value,
+    check_parser_cancellation,
     parse_spooled_json,
     parser_admission,
     require_parser_resources,
@@ -63,12 +66,24 @@ from .text_spool import (
 from .columnar_admission import (
     admit_parquet_footer, admit_parquet_row_group, ipc_allocation_frames,
 )
+from .acceleration import acceleration_enabled
+from . import jsonl_plain_spans as _plain_jsonl
+from . import jsonl_span_runtime as _jsonl_runtime
+from . import trusted_backend_extensions as _backend_extensions
+
+
+_PARQUET_BINARY_SOURCE = ContextVar("parquet_binary_literal_source", default=None)
+_PARQUET_LITERAL_BUILTINS = __builtins__
+_PARQUET_LITERAL_OPS = (repr, bytes, len, ord, chr, memoryview, type)
+_PARQUET_LITERAL_LEN = len
 
 
 TEXT_EXTENSIONS = {
     ".txt",
     ".md",
     ".markdown",
+    ".canvas",
+    ".base",
     ".mdx",
     ".rst",
     ".py",
@@ -95,9 +110,12 @@ TEXT_EXTENSIONS = {
     ".yaml",
     ".yml",
     ".toml",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".rb", ".r",
+    ".lua", ".pl", ".ini", ".cfg", ".conf", ".svg", ".xml", ".tex",
 }
 ARCHIVE_EXTENSIONS = {
     ".zip",
+    ".skill",
     ".tar",
     ".tgz",
     ".gz",
@@ -295,6 +313,8 @@ class DatasetRecord:
     # This is a lease, not retained source text. It lasts until the record
     # iterator advances/closes, and its digest—not its path—binds checkpoints.
     text_payload: Optional[TextPayload] = None
+    # Set only for sealed parser-owned binary spools, never ordinary source files.
+    immutable_local_path: bool = False
 
 
 @dataclass(frozen=True)
@@ -394,8 +414,38 @@ class ColumnarBinaryValue:
             if has_single and has_double: break
         quote = '"' if has_single and not has_double else "'"
         yield "b" + quote
+        source = remaining = self.buffer  # The same backing the literal loop would acquire here.
+        if (_jsonl_runtime.profile() is None and _jsonl_runtime.trace() is None
+                and _PARQUET_BINARY_SOURCE.get() is not None
+                and len is _PARQUET_LITERAL_LEN and len(source) >= TEXT_BLOCK_CHARS
+                and _qualified_parquet_binary(self, source)):
+            offset = 0
+            while len(remaining) >= TEXT_BLOCK_CHARS:
+                stop = offset + TEXT_BLOCK_CHARS
+                window, following = source[offset:stop], source[stop:]
+                # Creating the views can run finalizers. Recheck before replacing
+                # any literal work, and keep its exact continuation view ready.
+                if (_jsonl_runtime.profile() is not None or _jsonl_runtime.trace() is not None
+                        or not _qualified_parquet_binary(self, source)):
+                    break
+                escaped = repr(bytes(window))
+                local_quote, interior = escaped[1], escaped[2:-1]
+                del escaped
+                if quote == "'" and local_quote == '"':
+                    # This block has apostrophes but no double quote. CPython
+                    # left those apostrophes plain in its double-quoted repr.
+                    interior = interior.replace("'", "\\'")
+                # If the whole value chose double quotes and this block chose
+                # single quotes, the block has neither quote, so nothing changes.
+                offset, remaining = stop, following
+                yield interior
+                del interior
+                # Downstream JSON, spool and admission callbacks just ran.
+                if (_jsonl_runtime.profile() is not None or _jsonl_runtime.trace() is not None
+                        or len is not _PARQUET_LITERAL_LEN):
+                    break
         pending = []
-        for value in self.buffer:
+        for value in remaining:
             if value == ord(quote) or value == 92: piece = "\\" + chr(value)
             elif value == 9: piece = "\\t"
             elif value == 10: piece = "\\n"
@@ -579,7 +629,7 @@ class DatasetTraversalIncomplete(RuntimeError):
 
 
 def _parser_resource_failure(error: Exception) -> bool:
-    return isinstance(error, (MemoryError, RecursionError)) or (
+    return isinstance(error, (DatasetResourcePause, MemoryError, RecursionError)) or (
         isinstance(error, OSError)
         and error.errno in {
             errno.ENOMEM,
@@ -629,6 +679,7 @@ def _binary_record(
     kind: str,
     coverage: DatasetCoverage,
     provenance: Optional[Dict[str, Any]] = None,
+    immutable_local_path: bool = False,
 ) -> DatasetRecord:
     coverage.discovered_records += 1
     coverage.processed_records += 1
@@ -642,6 +693,7 @@ def _binary_record(
         local_path=str(local_path),
         content_sha256=content_sha256,
         provenance=dict(provenance or {}),
+        immutable_local_path=immutable_local_path,
     )
 
 
@@ -837,6 +889,7 @@ def _download_remote_shard(
             content_type = str(response.headers.get("content-type", ""))
             with part_path.open("wb") as destination:
                 while True:
+                    check_parser_cancellation()
                     block = response.read(1024 * 1024)
                     if not block:
                         break
@@ -1325,6 +1378,7 @@ def _iter_text_stream(
 ) -> Iterator[DatasetRecord]:
     pending = ""
     while True:
+        check_parser_cancellation()
         block = stream.read(chunk_chars)
         if not block:
             break
@@ -1469,88 +1523,159 @@ def _iter_delimited(
 
 def _iter_jsonl(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
     with path.open("rb") as stream:
-        index = 0
-        while True:
-            line = stream.readline(INLINE_TEXT_BYTES + 1)
-            if not line:
-                break
-            index += 1
-            if len(line) > INLINE_TEXT_BYTES and not line.endswith(b"\n"):
+        yield from _iter_jsonl_stream(stream, path.name, path.parent, coverage)
+
+
+def _iter_jsonl_stream(stream: BinaryIO, name: str, source_directory: Path,
+                       coverage: DatasetCoverage, *, start_line: int = 0,
+                       framed_source=None) -> Iterator[DatasetRecord]:
+    index = start_line
+    accelerated = acceleration_enabled()
+    while True:
+        line = stream.readline(INLINE_TEXT_BYTES + 1)
+        if not line:
+            break
+        index += 1
+        if len(line) > INLINE_TEXT_BYTES and not line.endswith(b"\n"):
+            # An independent frame is already a sealed exact raw-row spool.
+            # Reuse it instead of duplicating a giant record just to decode it.
+            borrowed = framed_source is not None
+            if borrowed:
+                raw_path, raw_bytes = str(framed_source[0]), int(framed_source[1])
+                separators = framed_source[2] if accelerated and type(framed_source) is tuple and len(framed_source) == 3 else None
+            else:
                 descriptor, raw_path = tempfile.mkstemp(prefix="omni-json-row-", suffix=".json")
                 raw_bytes = 0
-                payload = None
-                try:
+                separators = 0 if accelerated and _jsonl_runtime._witness is not None else None
+            payload = None
+            try:
+                if not borrowed:
                     with os.fdopen(descriptor, "wb") as raw:
                         while True:
                             require_parser_resources("JSONL record spool", disk_bytes=len(line))
                             raw.write(line)
+                            if (separators is not None and sys.getprofile is _jsonl_runtime.PROFILE
+                                    and sys.gettrace is _jsonl_runtime.TRACE and _jsonl_runtime.profile() is None
+                                    and _jsonl_runtime.trace() is None
+                                    and (_jsonl_runtime.legacy or (getattr(sys, "monitoring", None) is _jsonl_runtime.monitor
+                                        and _jsonl_runtime.monitor.get_events is _jsonl_runtime.events
+                                        and _jsonl_runtime.monitor.get_local_events is _jsonl_runtime.local
+                                        and not _jsonl_runtime.any_event(_jsonl_runtime.map_event(_jsonl_runtime.events, _jsonl_runtime.slots))
+                                        and not _jsonl_runtime.any_event(_jsonl_runtime.map_local(_jsonl_runtime.local, _jsonl_row_pairs))))):
+                                separators = _plain_jsonl.count_separators(separators, line)
+                            else:
+                                separators = None
                             raw_bytes += len(line)
                             if line.endswith(b"\n"):
                                 break
                             line = stream.readline(TEXT_BLOCK_CHARS)
                             if not line:
                                 break
-                    if _known_root_json_record(Path(raw_path), teacher_media_only=True):
-                        require_parser_resources("typed teacher JSONL descriptor", ram_bytes=raw_bytes * 8 + TEXT_BLOCK_CHARS * 8)
-                        with open(raw_path, "r", encoding="utf-8-sig" if index == 1 else "utf-8", errors="strict") as raw:
-                            typed = json.load(raw)
-                        record = _teacher_media_pair_record(typed, "%s#line-%d" % (path.name, index), raw_bytes, coverage, path.parent)
-                        if record is not None:
-                            yield record
-                        continue
-                    with open(raw_path, "r", encoding="utf-8-sig" if index == 1 else "utf-8", errors="replace", newline="") as raw:
-                        payload, provenance, rejection = parse_spooled_json(
-                            raw, _TRAINING_TEXT_FIELDS, _METADATA_ONLY_FIELDS
-                        )
-                    if rejection:
-                        coverage.processed_bytes += raw_bytes
-                        coverage.reject("%s#line-%d" % (path.name, index), rejection)
-                    elif payload is not None:
-                        record = _payload_record(payload, "%s#line-%d" % (path.name, index),
-                                                 raw_bytes, coverage, provenance=provenance, source_directory=path.parent)
-                        if record is not None:
-                            yield record
-                except ValueError as error:
+                fast_row = (separators is not None and _jsonl_runtime._witness is not None
+                    and _known_root_json_record is _literal_jsonl_recognizer
+                    and sys.getprofile is _jsonl_runtime.PROFILE and sys.gettrace is _jsonl_runtime.TRACE
+                    and _jsonl_runtime.profile() is None and _jsonl_runtime.trace() is None
+                    and (_jsonl_runtime.legacy or (getattr(sys, "monitoring", None) is _jsonl_runtime.monitor
+                        and _jsonl_runtime.monitor.get_events is _jsonl_runtime.events
+                        and _jsonl_runtime.monitor.get_local_events is _jsonl_runtime.local
+                        and not _jsonl_runtime.any_event(_jsonl_runtime.map_event(_jsonl_runtime.events, _jsonl_runtime.slots))
+                        and not _jsonl_runtime.any_event(_jsonl_runtime.map_local(_jsonl_runtime.local, _jsonl_row_pairs))))
+                    and _plain_jsonl.use_plain_row(separators, raw_bytes, capture_json_value, parse_spooled_json)
+                    and _jsonl_runtime.matches(_literal_jsonl_recognizer, _literal_jsonl_recognizer_address))
+                teacher_row = (_known_root_json_record(Path(raw_path), teacher_media_only=True,
+                    _span=_plain_jsonl.resident_span) if fast_row else
+                    _known_root_json_record(Path(raw_path), teacher_media_only=True))
+                if teacher_row:
+                    require_parser_resources("typed teacher JSONL descriptor", ram_bytes=raw_bytes * 8 + TEXT_BLOCK_CHARS * 8)
+                    with open(raw_path, "r", encoding="utf-8-sig" if index == 1 else "utf-8", errors="strict") as raw:
+                        typed = json.load(raw)
+                    record = _teacher_media_pair_record(typed, "%s#line-%d" % (name, index), raw_bytes, coverage, source_directory)
+                    if record is not None:
+                        yield record
+                    if borrowed:
+                        return
+                    continue
+                with open(raw_path, "r", encoding="utf-8-sig" if index == 1 else "utf-8", errors="replace", newline="") as raw:
+                    # The recognizer and open can run application observers;
+                    # a framing decision does not authorize the decoder.
+                    if (fast_row and sys.getprofile is _jsonl_runtime.PROFILE and sys.gettrace is _jsonl_runtime.TRACE
+                            and _jsonl_runtime.profile() is None and _jsonl_runtime.trace() is None
+                            and (_jsonl_runtime.legacy or (getattr(sys, "monitoring", None) is _jsonl_runtime.monitor
+                                and _jsonl_runtime.monitor.get_events is _jsonl_runtime.events
+                                and _jsonl_runtime.monitor.get_local_events is _jsonl_runtime.local
+                                and not _jsonl_runtime.any_event(_jsonl_runtime.map_event(_jsonl_runtime.events, _jsonl_runtime.slots))
+                                and not _jsonl_runtime.any_event(_jsonl_runtime.map_local(_jsonl_runtime.local, _jsonl_row_pairs))))
+                            and _plain_jsonl.use_plain_row(separators, raw_bytes, capture_json_value, parse_spooled_json)):
+                        payload, provenance, rejection = parse_spooled_json(raw, _TRAINING_TEXT_FIELDS,
+                            _METADATA_ONLY_FIELDS, _span=_plain_jsonl.resident_span)
+                    else:
+                        payload, provenance, rejection = parse_spooled_json(raw, _TRAINING_TEXT_FIELDS, _METADATA_ONLY_FIELDS)
+                if rejection:
                     coverage.processed_bytes += raw_bytes
-                    coverage.reject("%s#line-%d" % (path.name, index), "invalid JSONL: %s" % error)
-                finally:
-                    if payload is not None:
-                        payload.close()
+                    coverage.reject("%s#line-%d" % (name, index), rejection)
+                elif payload is not None:
+                    record = _payload_record(payload, "%s#line-%d" % (name, index),
+                                             raw_bytes, coverage, provenance=provenance, source_directory=source_directory)
+                    if record is not None:
+                        yield record
+            except ValueError as error:
+                coverage.processed_bytes += raw_bytes
+                coverage.reject("%s#line-%d" % (name, index), "invalid JSONL: %s" % error)
+            finally:
+                if payload is not None:
+                    payload.close()
+                if not borrowed:
                     os.unlink(raw_path)
-                continue
-            physical_bytes = len(line)
-            line = line.decode("utf-8-sig" if index == 1 else "utf-8", errors="replace")
-            stripped = line.strip()
-            if not stripped:
-                coverage.processed_bytes += physical_bytes
-                continue
-            try:
-                value = json.loads(stripped)
-            except json.JSONDecodeError as error:
-                coverage.processed_bytes += physical_bytes
-                coverage.reject(
-                    "%s#line-%d" % (path.name, index),
-                    "invalid JSONL: %s" % error,
-                )
-                continue
-            record = _structured_record(
-                value,
-                "%s#line-%d" % (path.name, index),
-                physical_bytes,
-                coverage,
-                source_directory=path.parent,
+            if borrowed:
+                return
+            continue
+        physical_bytes = len(line)
+        line = line.decode("utf-8-sig" if index == 1 else "utf-8", errors="replace")
+        stripped = line.strip()
+        if not stripped:
+            coverage.processed_bytes += physical_bytes
+            continue
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError as error:
+            coverage.processed_bytes += physical_bytes
+            coverage.reject(
+                "%s#line-%d" % (name, index),
+                "invalid JSONL: %s" % error,
             )
-            if record is not None:
-                yield record
+            continue
+        record = _structured_record(
+            value,
+            "%s#line-%d" % (name, index),
+            physical_bytes,
+            coverage,
+            source_directory=source_directory,
+        )
+        if record is not None:
+            yield record
 
 
-def _known_root_json_record(path: Path, teacher_media_only: bool = False) -> bool:
+def _known_root_json_record(path: Path, teacher_media_only: bool = False, *, _span=None) -> bool:
     """Recognize explicit root records without materializing/skipping values.
 
     Other root maps retain their historical key/value-record semantics. This
     bounded lexical pass inspects only keys and the tiny format declaration;
     it is not a record-count pre-scan or a whole-value Python conversion.
     """
+    def capture_candidate(chars, first, *, store=True):
+        capture = capture_json_value
+        if (capture is _plain_jsonl._capture and sys.getprofile is _jsonl_runtime.PROFILE
+                and sys.gettrace is _jsonl_runtime.TRACE and _jsonl_runtime.profile() is None
+                and _jsonl_runtime.trace() is None
+                and (_jsonl_runtime.legacy or (getattr(sys, "monitoring", None) is _jsonl_runtime.monitor
+                    and _jsonl_runtime.monitor.get_events is _jsonl_runtime.events
+                    and _jsonl_runtime.monitor.get_local_events is _jsonl_runtime.local
+                    and not _jsonl_runtime.any_event(_jsonl_runtime.map_event(_jsonl_runtime.events, _jsonl_runtime.slots))
+                    and not _jsonl_runtime.any_event(_jsonl_runtime.map_local(_jsonl_runtime.local, _jsonl_row_pairs))))
+                and _jsonl_runtime.matches(capture, _plain_jsonl._capture_address)):
+            return capture(chars, first, store=store, _span=_span)
+        return capture(chars, first) if store else capture(chars, first, store=False)
+
     with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as source:
         chars = BoundedCharacters(source)
         if chars.nonspace() != "{":
@@ -1559,7 +1684,7 @@ def _known_root_json_record(path: Path, teacher_media_only: bool = False) -> boo
         while following and following != "}":
             if following != '"':
                 return False
-            key = capture_json_value(chars, following)
+            key = (capture_json_value if _span is None else capture_candidate)(chars, following)
             try:
                 name = json.loads(key.text) if not key.path else None
             finally:
@@ -1570,7 +1695,7 @@ def _known_root_json_record(path: Path, teacher_media_only: bool = False) -> boo
             if name == "messages" and first == "[" and not teacher_media_only:
                 return True
             if name == "format":
-                declaration = capture_json_value(chars, first)
+                declaration = (capture_json_value if _span is None else capture_candidate)(chars, first)
                 try:
                     if not declaration.path:
                         selected = json.loads(declaration.text)
@@ -1579,12 +1704,18 @@ def _known_root_json_record(path: Path, teacher_media_only: bool = False) -> boo
                 finally:
                     declaration.close()
             else:
-                capture_json_value(chars, first, store=False)
+                (capture_json_value if _span is None else capture_candidate)(chars, first, store=False)
             following = chars.nonspace()
             if following != ",":
                 return False
             following = chars.nonspace()
     return False
+
+
+_literal_jsonl_recognizer = _known_root_json_record
+_literal_jsonl_recognizer_code = _literal_jsonl_recognizer.__code__
+_literal_jsonl_recognizer_address = id(_literal_jsonl_recognizer_code)
+_jsonl_row_pairs = _plain_jsonl._observer_pairs + _jsonl_runtime.observer_pairs(_iter_jsonl_stream, _known_root_json_record)
 
 
 def _iter_json(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
@@ -1928,6 +2059,36 @@ def _bounded_columnar_rows(batch, arrow):
         yield values
 
 
+_LITERAL_BINARY_WRAPPER = ColumnarBinaryValue
+_LITERAL_COLUMNAR_PARSER = (_require_pyarrow, _bounded_columnar_rows, _columnar_value,
+    _serialized_row_bytes, _bounded_json_encoding, _structured_record, _training_value)
+_STOCK_COLUMNAR_OBSERVERS = _backend_extensions.ordinary_native_observers_qualified
+_LITERAL_COLUMNAR_CODES = tuple((method, method.__code__)
+    for method in (*_LITERAL_COLUMNAR_PARSER, _STOCK_COLUMNAR_OBSERVERS))
+
+
+def _qualified_parquet_binary(value, source):
+    binding = _PARQUET_BINARY_SOURCE.get()
+    if binding is None or not _jsonl_runtime.configured() or not _jsonl_runtime.legacy:
+        return False
+    arrow, parquet, reader_type, read_batches, read_code, buffer_type = binding
+    return (sys.getprofile is _jsonl_runtime.PROFILE and sys.gettrace is _jsonl_runtime.TRACE
+        and arrow.__version__ == "22.0.0" and parquet.ParquetFile is reader_type
+        and reader_type.iter_batches is read_batches and _jsonl_runtime.matches(read_batches, id(read_code))
+        and type(value) is _LITERAL_BINARY_WRAPPER and type(source) is memoryview and source.readonly
+        and type(source.obj) is buffer_type and not source.obj.is_mutable and source.ndim == 1
+        and source.c_contiguous and source.format == "B" and source.itemsize == 1
+        and TEXT_BLOCK_CHARS == 16_384 and type(_PARQUET_LITERAL_BUILTINS) is dict
+        and _backend_extensions.ordinary_native_observers_qualified is _STOCK_COLUMNAR_OBSERVERS
+        and _STOCK_COLUMNAR_OBSERVERS()
+        and all(globals().get(method.__name__) is method for method in _LITERAL_COLUMNAR_PARSER)
+        and all(_jsonl_runtime.matches(method, id(code)) for method, code in _LITERAL_COLUMNAR_CODES)
+        and globals().get("__builtins__") is _PARQUET_LITERAL_BUILTINS
+        and all(globals().get(op.__name__, _PARQUET_LITERAL_BUILTINS.get(op.__name__)) is op
+                for op in _PARQUET_LITERAL_OPS)
+        and _jsonl_runtime.profile() is None and _jsonl_runtime.trace() is None)
+
+
 def _iter_columnar(
     path: Path, format_name: str, coverage: DatasetCoverage
 ) -> Iterator[DatasetRecord]:
@@ -1938,6 +2099,13 @@ def _iter_columnar(
 
         admit_parquet_footer(path)
         parquet_file = parquet.ParquetFile(path)
+        binary_binding = None
+        if (_jsonl_runtime.configured() and _jsonl_runtime.legacy and arrow.__version__ == "22.0.0"
+                and type(parquet_file) is parquet.ParquetFile):
+            read_batches = parquet.ParquetFile.iter_batches
+            read_code = getattr(read_batches, "__code__", None)
+            if read_code is not None:
+                binary_binding = (arrow, parquet, type(parquet_file), read_batches, read_code, arrow.Buffer)
         if _metadata_only_columnar_schema(parquet_file.schema_arrow.names):
             row_count = int(parquet_file.metadata.num_rows)
             coverage.reject_many(
@@ -2008,14 +2176,22 @@ def _iter_columnar(
         logical_row = 0
         for batch in batches:
             for value in _bounded_columnar_rows(batch, arrow):
-                encoded_size = _serialized_row_bytes(value)
-                record = _structured_record(
-                    value,
-                    "%s#batch-%d-row-%d" % (path.name, logical_row // 256 + 1, logical_row % 256 + 1),
-                    encoded_size,
-                    coverage,
-                    source_directory=path.parent,
-                )
+                receipt = None
+                if (binary_binding is not None and _jsonl_runtime.profile() is None
+                        and _jsonl_runtime.trace() is None):
+                    receipt = _PARQUET_BINARY_SOURCE.set(binary_binding)
+                try:
+                    encoded_size = _serialized_row_bytes(value)
+                    record = _structured_record(
+                        value,
+                        "%s#batch-%d-row-%d" % (path.name, logical_row // 256 + 1, logical_row % 256 + 1),
+                        encoded_size,
+                        coverage,
+                        source_directory=path.parent,
+                    )
+                finally:
+                    if receipt is not None:
+                        _PARQUET_BINARY_SOURCE.reset(receipt)
                 if record is not None:
                     yield record
                 logical_row += 1
@@ -2281,14 +2457,24 @@ def _iter_standalone_compressed(
     coverage.discovered_files += 1
     discovered_before = coverage.discovered_records
     try:
-        with opener(
-            path, mode="rt", encoding="utf-8", errors="replace", newline=""
-        ) as stream:
-            yield from _iter_text_stream(
-                stream,
-                "%s!%s" % (path.name, inner_name),
-                coverage,
-            )
+        inner_format = dataset_format(Path(inner_name))
+        if inner_format in {"parquet", "arrow", "sqlite", "pdf", "archive"}:
+            with opener(path, mode="rb") as stream:
+                yield from _iter_structured_archive_member(stream,
+                    archive_name=path.name, member_name=inner_name, coverage=coverage)
+        elif _media_kind(Path(inner_name)) is not None:
+            with opener(path, mode="rb") as stream:
+                yield from _iter_binary_member(stream, archive_name=path.name,
+                    member_name=inner_name, kind=inner_format, coverage=coverage)
+        else:
+            with opener(
+                path, mode="rt", encoding="utf-8", errors="replace", newline=""
+            ) as stream:
+                yield from _iter_text_stream(
+                    stream,
+                    "%s!%s" % (path.name, inner_name),
+                    coverage,
+                )
         coverage.completed_files += 1
     except Exception as error:
         if _parser_resource_failure(error):
@@ -2324,9 +2510,11 @@ def _iter_binary_member(
     try:
         with temporary:
             while True:
+                require_parser_resources("archive media spool buffer", ram_bytes=2 * 1024 * 1024)
                 block = source.read(1024 * 1024)
                 if not block:
                     break
+                require_parser_resources("archive media spool", disk_bytes=len(block))
                 temporary.write(block)
                 digest.update(block)
                 bytes_read += len(block)
@@ -2345,6 +2533,7 @@ def _iter_binary_member(
                 "member": member_name,
                 "sha256": checksum,
             },
+            immutable_local_path=True,
         )
     finally:
         try:
@@ -2353,27 +2542,117 @@ def _iter_binary_member(
             pass
 
 
+def _iter_structured_archive_member(
+    source: BinaryIO, *, archive_name: str, member_name: str,
+    coverage: DatasetCoverage,
+) -> Iterator[DatasetRecord]:
+    """Lease one nested binary dataset to its ordinary bounded reader.
+
+    Archive paths are display/provenance only, never extraction destinations.
+    No archive-wide extraction, executable setup, or remote fetch is performed.
+    Relative payload references still require their data; a missing sibling is
+    rejected by the ordinary reader, never invented from the member name.
+    """
+    display_name = "%s!%s" % (archive_name, member_name)
+    basename = Path(member_name).name
+    format_name = dataset_format(Path(basename))
+    if format_name not in {"parquet", "arrow", "sqlite", "pdf", "archive"}:
+        raise ValueError("unsupported structured archive member")
+    # Keep the original basename so nested record/checkpoint identities do not
+    # depend on a random temporary directory or on this traversal's timing.
+    with tempfile.TemporaryDirectory(prefix="omni-dataset-container-") as directory:
+        target = Path(directory) / basename
+        digest = hashlib.sha256()
+        member_bytes = 0
+        with target.open("xb") as output:
+            while True:
+                require_parser_resources("nested dataset spool buffer", ram_bytes=2 * 1024 * 1024)
+                block = source.read(1024 * 1024)
+                if not block:
+                    break
+                require_parser_resources("nested dataset spool", disk_bytes=len(block))
+                output.write(block)
+                digest.update(block)
+                member_bytes += len(block)
+            output.flush()
+            os.fsync(output.fileno())
+        if format_name in {"parquet", "arrow"}:
+            records = _iter_columnar(target, format_name, coverage)
+        elif format_name == "sqlite":
+            records = _iter_sqlite(target, coverage)
+        elif format_name == "pdf":
+            records = _iter_pdf(target, coverage)
+        else:
+            records = _iter_archive(target, coverage)
+        errors_before = len(coverage.errors)
+        try:
+            for record in records:
+                if record.name.startswith(basename):
+                    record.name = display_name + record.name[len(basename):]
+                else:
+                    record.name = display_name + "!" + record.name
+                parent = {"archive": archive_name, "member": member_name,
+                    "sha256": digest.hexdigest(), "bytes": member_bytes}
+                record.provenance = {**record.provenance,
+                    "archive_chain": [parent, *record.provenance.get("archive_chain", [])]}
+                yield record
+        finally:
+            close = getattr(records, "close", None)
+            if callable(close):
+                close()
+            for error in coverage.errors[errors_before:]:
+                name = str(error.get("source", ""))
+                if name.startswith(str(target)):
+                    error["source"] = display_name + name[len(str(target)):]
+                elif name.startswith(basename):
+                    error["source"] = display_name + name[len(basename):]
+
+
+def _vault_auxiliary_archive_member(name: str) -> bool:
+    # Match ordinary vault-folder selection: app/plugin state and deleted notes
+    # are not learning material. Archive names are provenance, not disk paths;
+    # normalize either separator without ever extracting a member to that path.
+    return any(part.lower() in {".obsidian", ".trash"}
+               for part in name.replace("\\", "/").split("/"))
+
+
 def _iter_archive(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
     suffix = path.suffix.lower()
     if suffix in OFFICE_EXTENSIONS:
         yield from _iter_office_archive(path, coverage)
         return
     coverage.shards += 1
-    if suffix in {".gz", ".bz2", ".xz"} and not tarfile.is_tarfile(path):
+    if suffix == ".skill" and not zipfile.is_zipfile(path):
+        raise ValueError("A .skill learning package must be a ZIP archive")
+    is_tar = tarfile.is_tarfile(path)
+    if suffix in {".gz", ".bz2", ".xz"} and not is_tar:
         yield from _iter_standalone_compressed(path, coverage)
         return
-    if zipfile.is_zipfile(path):
+    # ZIP accepts a leading prefix (self-extracting files). A TAR containing a
+    # ZIP can therefore pass both probes; preserve its outer container first.
+    if not is_tar and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
+            skill_package = suffix == ".skill" or any(
+                Path(info.filename.replace("\\", "/")).name.lower() == "skill.md"
+                and not _vault_auxiliary_archive_member(info.filename)
+                for info in archive.infolist())
             for member in archive.infolist():
-                if member.is_dir():
+                if member.is_dir() or _vault_auxiliary_archive_member(member.filename):
                     continue
                 coverage.discovered_files += 1
                 member_path = Path(member.filename)
                 discovered_before = coverage.discovered_records
                 try:
+                    if skill_package:
+                        normalized = member.filename.replace("\\", "/")
+                        parts = normalized.split("/")
+                        if (normalized.startswith("/") or any(part in {"", ".", ".."} for part in parts)
+                                or ":" in normalized or "\0" in normalized
+                                or stat.S_ISLNK(member.external_attr >> 16)):
+                            raise ValueError("Unsafe path or symbolic link in skill learning package")
                     with archive.open(member) as source:
                         suffix = member_path.suffix.lower()
-                        if suffix == ".xml":
+                        if suffix == ".xml" and not skill_package:
                             yield from _iter_streamed_xml(
                                 source,
                                 "%s!%s" % (path.name, member.filename),
@@ -2415,7 +2694,26 @@ def _iter_archive(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetReco
                                 kind=str(_media_kind(member_path)),
                                 coverage=coverage,
                             )
+                        elif dataset_format(member_path) in {"parquet", "arrow", "sqlite", "pdf", "archive"}:
+                            yield from _iter_structured_archive_member(
+                                source, archive_name=path.name,
+                                member_name=member.filename, coverage=coverage,
+                            )
                         else:
+                            if skill_package:
+                                # Supporting text need not have a known suffix
+                                # (LICENSE, Makefile, extensionless scripts).
+                                # Probe and rewind only this bounded ZIP stream.
+                                require_parser_resources("skill supporting text probe", ram_bytes=256 * 1024)
+                                position = source.tell()
+                                sample = source.read(64 * 1024)
+                                source.seek(position)
+                                decoded = sample.decode("utf-8", errors="replace")
+                                if b"\0" not in sample and (not decoded or decoded.count("\ufffd") / len(decoded) < 0.02):
+                                    with io.TextIOWrapper(source, encoding="utf-8", errors="replace", newline="") as text_stream:
+                                        yield from _iter_text_stream(text_stream, "%s!%s" % (path.name, member.filename), coverage)
+                                    coverage.completed_files += 1
+                                    continue
                             coverage.reject_file(
                                 "%s!%s" % (path.name, member.filename),
                                 "unsupported binary archive member",
@@ -2437,7 +2735,7 @@ def _iter_archive(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetReco
 
     with tarfile.open(path, mode="r:*") as archive:
         for member in archive:
-            if not member.isfile():
+            if not member.isfile() or _vault_auxiliary_archive_member(member.name):
                 continue
             coverage.discovered_files += 1
             discovered_before = coverage.discovered_records
@@ -2474,6 +2772,11 @@ def _iter_archive(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetReco
                         kind=str(_media_kind(Path(member.name))),
                         coverage=coverage,
                     )
+                elif dataset_format(Path(member.name)) in {"parquet", "arrow", "sqlite", "pdf", "archive"}:
+                    yield from _iter_structured_archive_member(
+                        source, archive_name=path.name,
+                        member_name=member.name, coverage=coverage,
+                    )
                 else:
                     coverage.reject_file(
                         "%s!%s" % (path.name, member.name),
@@ -2492,6 +2795,8 @@ def _iter_archive(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetReco
                     str(error),
                     already_discovered=True,
                 )
+            finally:
+                source.close()
 
 
 def _manifest_key(value: Any) -> str:
@@ -2614,7 +2919,11 @@ def _manifest_paths(value: Any) -> Iterator[str]:
 def _sha256_path(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
+        while True:
+            check_parser_cancellation()
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
             digest.update(block)
     return digest.hexdigest()
 
@@ -2746,6 +3055,7 @@ def _iter_pdf(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
         ) from error
     reader = PdfReader(str(path))
     for index, page in enumerate(reader.pages):
+        check_parser_cancellation()
         text = page.extract_text() or ""
         record = _record(
             text,
@@ -2787,6 +3097,9 @@ def _iter_dataset_records_impl(
 ) -> Iterator[DatasetRecord]:
     """Visit every readable record in ``path`` exactly once for this traversal."""
 
+    if path.is_symlink():
+        (coverage if coverage is not None else DatasetCoverage()).reject_file(str(path), "symbolic links are not followed")
+        return
     target = path.resolve()
     state = coverage if coverage is not None else DatasetCoverage()
     seen = _seen if _seen is not None else set()
@@ -2795,12 +3108,14 @@ def _iter_dataset_records_impl(
     seen.add(target)
     if target.is_dir():
         for child in sorted(target.iterdir(), key=lambda value: value.name.lower()):
+            if target.name in {".claude", ".agents", ".codex"} and child.name != "skills":
+                continue
             if child.is_symlink():
                 state.reject_file(str(child), "symbolic links are not followed")
                 continue
             if child.is_dir() and (
                 child.name.lower() in _INTERNAL_DATASET_DIRECTORIES
-                or child.name.startswith(".")
+                or child.name.startswith(".") and child.name not in {".claude", ".agents", ".codex"}
             ):
                 continue
             yield from iter_dataset_records(child, coverage=state, _seen=seen)
@@ -2826,7 +3141,12 @@ def _iter_dataset_records_impl(
         elif format_name == "tsv":
             yield from _iter_delimited(target, "\t", state)
         elif format_name == "jsonl":
-            yield from _iter_jsonl(target, state)
+            from .dataset_preparation import parallel_jsonl_context, iter_parallel_jsonl
+            preparation = parallel_jsonl_context()
+            if preparation is None:
+                yield from _iter_jsonl(target, state)
+            else:
+                yield from iter_parallel_jsonl(target, state, preparation)
         elif format_name == "json":
             yield from _iter_json(target, state)
         elif format_name == "sqlite":
@@ -2873,6 +3193,10 @@ def _iter_dataset_records_impl(
                 )
                 file_rejected = True
     except Exception as error:
+        from .dataset_preparation import DatasetPreparationFailure
+        if isinstance(error, DatasetPreparationFailure):
+            state.traversal_incomplete = True
+            raise
         if isinstance(error, DatasetResourcePause) or _parser_resource_failure(error):
             state.traversal_incomplete = True
             if isinstance(error, DatasetResourcePause):

@@ -1,7 +1,7 @@
 .brain-map-graph{position:relative;width:100%;max-width:100%;min-width:0}
 .brain-map-graph>svg{display:block;width:100%;max-width:100%;min-width:0;aspect-ratio:1000/650;height:auto;min-height:220px;max-height:440px}
-.brain-map-graph[data-dimension="3d"]>svg{touch-action:none;cursor:grab}
-.brain-map-graph[data-dimension="3d"]>svg:active{cursor:grabbing}
+.brain-map-graph>svg{touch-action:none;cursor:grab}
+.brain-map-graph>svg:active{cursor:grabbing}
 .brain-map-graph__dimensions{position:absolute;right:12px;top:12px;z-index:1;max-width:calc(100% - 24px);flex-wrap:wrap}
 .brain-map-graph__dimensions button{color:var(--text);border:1px solid var(--border);background:var(--surface-2,var(--surface-solid));min-height:32px}
 .brain-map-graph__dimensions button:focus-visible,.brain-map-graph>svg:focus-visible{outline:2px solid var(--graph-node-stroke-selected);outline-offset:3px}

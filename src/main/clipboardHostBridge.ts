@@ -5,12 +5,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { Readable } from "node:stream";
 import { CLIPBOARD_READ_PAGE_BYTES, type ClipboardCapabilities } from "../shared/clipboard";
 import { clipboardHash } from "./clipboardFormat";
+import { retainOwnedHostProcess } from "./ownedHostProcesses";
 
 export interface HostClipboardCursor { afterBytes: number; prefixSha256: string }
 export interface HostClipboardPage { adapter: string; text: string; bytes: number; chunkSha256: string; complete: boolean; capturedAt: string; next?: HostClipboardCursor }
 export interface HostClipboardHolderLease { id: string; pid: number; adapter: string; startedAt: string; exit: Promise<void>; stop(): Promise<void> }
 export interface HostClipboardMutation { adapter: string; completedAt: string; holder?: HostClipboardHolderLease }
 export interface HostClipboardContext {
+  brainId?: string;
   signal: AbortSignal;
   onSpawn(pid: number): void;
   beforeDispatch?(): Promise<void>;
@@ -104,6 +106,7 @@ export class SystemClipboardHostAdapter implements HostClipboardAdapter {
       context.signal.throwIfAborted(); const child = this.spawnProcess(launch.command, launch.args, { shell: false, windowsHide: true, env: launch.environment, stdio: ["ignore", "pipe", "pipe"] });
       if (!child.pid) { child.kill(); reject(new Error("Host clipboard helper has no process identity.")); return; }
       helperPids.add(child.pid); child.once("close", () => helperPids.delete(child.pid!));
+      if (context.brainId) retainOwnedHostProcess(context.brainId, child);
       context.onSpawn(child.pid); let settled = false, prefixRemaining = after, page = Buffer.alloc(0), stoppedForPage = false, stderr = "";
       const prefix = createHash("sha256"), finish = (error?: unknown): void => { if (settled) return; settled = true; clearTimeout(timer); context.signal.removeEventListener("abort", abort);
         if (!child.killed && child.exitCode === null) child.kill(); if (error) reject(error); };
@@ -143,7 +146,9 @@ export class SystemClipboardHostAdapter implements HostClipboardAdapter {
   }
   private register(child: ChildProcess, adapter: ClipboardAdapterId, context: HostClipboardContext): HostClipboardHolderLease {
     if (!child.pid) { child.kill(); throw new Error("Host clipboard helper has no process identity."); }
-    const pid = child.pid, id = randomUUID(), startedAt = new Date().toISOString(); helperPids.add(pid); context.onSpawn(pid);
+    const pid = child.pid, id = randomUUID(), startedAt = new Date().toISOString(); helperPids.add(pid);
+    if (context.brainId) retainOwnedHostProcess(context.brainId, child);
+    context.onSpawn(pid);
     let resolveExit!: () => void; const exit = new Promise<void>(resolve => { resolveExit = resolve; });
     let stopPromise: Promise<void> | undefined;
     const lease: HostClipboardHolderLease = { id, pid, adapter, startedAt, exit, stop: async (): Promise<void> => {
@@ -185,7 +190,9 @@ export class SystemClipboardHostAdapter implements HostClipboardAdapter {
     await new Promise<void>((resolve, reject) => {
       context.signal.throwIfAborted(); const child = this.spawn(launch, ["ignore", "pipe", "pipe"]);
       if (!child.pid) { child.kill(); reject(new Error("Clipboard readback helper has no process identity.")); return; }
-      const pid = child.pid; helperPids.add(pid); context.onSpawn(pid); child.once("close", () => helperPids.delete(pid));
+      const pid = child.pid; helperPids.add(pid); child.once("close", () => helperPids.delete(pid));
+      if (context.brainId) retainOwnedHostProcess(context.brainId, child);
+      context.onSpawn(pid);
       let settled = false, count = 0, stderr = ""; const digest = createHash("sha256");
       const finish = (error?: unknown): void => { if (settled) return; settled = true; clearTimeout(timer); context.signal.removeEventListener("abort", abort);
         if (child.exitCode === null && !child.killed) child.kill(); if (error) reject(error); else resolve(); };
@@ -222,7 +229,9 @@ export class SystemClipboardHostAdapter implements HostClipboardAdapter {
     return new Promise<HostClipboardMutation>((resolve, reject) => {
       const child = this.spawn(launch, ["pipe", "ignore", "pipe"]);
       if (!child.pid) { child.kill(); reject(new Error("Host clipboard helper has no process identity.")); return; }
-      const pid = child.pid; helperPids.add(pid); child.once("close", () => helperPids.delete(pid)); context.onSpawn(pid); let settled = false, stderr = "";
+      const pid = child.pid; helperPids.add(pid); child.once("close", () => helperPids.delete(pid));
+      if (context.brainId) retainOwnedHostProcess(context.brainId, child);
+      context.onSpawn(pid); let settled = false, stderr = "";
       const finish = (error?: unknown): void => { if (settled) return; settled = true; clearTimeout(timer); context.signal.removeEventListener("abort", abort);
         if (child.exitCode === null && !child.killed) child.kill(); if (error) reject(error); };
       const abort = (): void => finish(context.signal.reason ?? new Error("Host clipboard mutation was cancelled after dispatch; its effect is uncertain."));

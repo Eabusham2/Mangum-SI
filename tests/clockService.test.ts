@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClockService, type ClockServiceOptions, type ClockWakeStatus } from "../src/main/clockService";
 import { hostClockSnapshot, type HostClockSource } from "../src/main/hostClock";
-import { ClockStore } from "../src/main/clockStore";
+import { ClockStore, clockHash } from "../src/main/clockStore";
 import type { ScheduleRecord, ScheduledOccurrence, StopwatchRecord } from "../src/shared/clock";
 
 const roots: string[] = [], services: ClockService[] = [];
@@ -31,7 +31,51 @@ async function fixture() {
   };
 }
 
+async function queuedOccurrence(f: Awaited<ReturnType<typeof fixture>>, id: string,
+  overrides: Partial<ScheduledOccurrence> = {}, paused = false): Promise<ScheduledOccurrence> {
+  const delivery = overrides.delivery ?? "wake", task = delivery === "wake" ? `Task ${id}` : "";
+  const automation = delivery === "automation" ? { definitionId: "saved-action", revisionSha256: "e".repeat(64), inputs: {} } : undefined;
+  const schedule = await f.execute("studio.schedule", "create", { label: id, kind: "event", eventKey: id, delivery, task,
+    ...(automation ? { automation } : {}) }) as ScheduleRecord;
+  const at = "2026-10-11T12:00:00.000Z";
+  const row: ScheduledOccurrence = { id, brainId: "brain-one", scheduleId: schedule.id, index: 0, turnId: `scheduled-${id}`,
+    input: task, inputSha256: clockHash(task), delivery, label: id, authorizationRevision: schedule.authorizationRevision,
+    scheduleRevision: schedule.revision, loadWhenDue: false, dueAt: at, createdAt: at, updatedAt: at, missedIntervals: 0, state: "pending",
+    ...(delivery === "wake" ? { notificationRequestedAt: at } : {}), ...(automation ? { automation } : {}), ...overrides };
+  const store = await ClockStore.open(f.root, "brain-one");
+  try { if (paused) store.put({ ...schedule, pendingPaused: true }, "schedule"); store.put(row, "occurrence"); }
+  finally { store.close(); }
+  return row;
+}
+
 describe("durable host clock and wake ownership", () => {
+  it("weights recent generation by measured time without counting repeated cumulative events, idle time, or other brains", async () => {
+    const f = await fixture();
+    const sample = (brainId: string, turnId: string, outputTokens: number, outputElapsedMs: number) =>
+      f.service.observeStream({ type: "chat-token", id: `${turnId}-${outputTokens}`, brainId, turnId, sequence: outputTokens,
+        delta: "", createdAt: new Date(f.source.wallMs()).toISOString(), outputTokens, outputElapsedMs });
+    sample("brain-one", "expired", 900, 3000);
+    f.advance(31 * 60_000);
+    sample("brief-brain", "short-first", 21, 1000);
+    expect(f.service.recentGenerationTps).toBeTypeOf("function");
+    expect(f.service.recentGenerationTps("brain-one")).toBeNull();
+    expect(f.service.recentGenerationTps("brief-brain")).toBeNull();
+    f.advance(10_000);
+    sample("brain-one", "fast", 200, 5000);
+    f.advance(5000);
+    sample("brain-one", "fast", 400, 10000);
+    f.advance(60_000);
+    sample("brain-one", "slow", 100, 15000);
+    sample("brain-two", "other-device", 500, 5000);
+    sample("brief-brain", "short-second", 19, 1000);
+    expect(f.service.recentGenerationTps("brain-one")).toBe(20);
+    expect(f.service.recentGenerationTps("brain-two")).toBe(100);
+    expect(f.service.recentGenerationTps("brief-brain")).toBe(20);
+    await f.service.rates("brain-one");
+    expect(f.service.recentGenerationTps("brain-one")).toBe(20);
+    f.advance(30 * 60_000 + 1);
+    expect(f.service.recentGenerationTps("brain-one")).toBeNull();
+  });
   it("reads actual injected UTC/local zone offsets without confusing wall and monotonic time", async () => {
     const f = await fixture(), snapshot = hostClockSnapshot(f.source, "Asia/Kolkata");
     expect(snapshot.utc).toBe("2026-10-11T12:00:00.000Z"); expect(snapshot.utcOffsetMinutes).toBe(330);
@@ -89,6 +133,43 @@ describe("durable host clock and wake ownership", () => {
     expect((await f.service.occurrences("brain-one")).entries[0]!.waitingFor).toBe("permission");
     await f.execute("studio.schedule", "resume", { scheduleId: row.id }); await f.tick(); expect(f.sent).toHaveLength(1);
     await f.tick(); expect(f.sent).toHaveLength(1);
+  });
+  it("an unloaded held wake does not starve a later notification or replay its banner", async () => {
+    const f = await fixture();
+    await queuedOccurrence(f, "a-held"); await queuedOccurrence(f, "z-ready", { delivery: "notify" });
+    await f.tick(); expect(f.notified.map(row => row.id)).toEqual(["z-ready"]); expect(f.sent).toHaveLength(0);
+    const held = (await f.service.occurrences("brain-one")).entries.find(row => row.id === "a-held")!;
+    expect(held).toMatchObject({ state: "pending", waitingFor: "load" });
+    await f.tick(); expect(f.notified).toHaveLength(1); expect((await f.service.occurrences("brain-one")).total).toBe(2);
+  });
+  it("permission-held and paused work retain their exact input without blocking an eligible wake", async () => {
+    const f = await fixture(); f.loaded(true);
+    await queuedOccurrence(f, "a-permission", { authorizationRevision: "b".repeat(64) });
+    await queuedOccurrence(f, "b-paused", {}, true); await queuedOccurrence(f, "z-ready");
+    await f.tick(); expect(f.sent.map(row => row.id)).toEqual(["z-ready"]);
+    const rows = (await f.service.occurrences("brain-one")).entries;
+    expect(rows.find(row => row.id === "a-permission")).toMatchObject({ state: "pending", waitingFor: "permission", input: "Task a-permission" });
+    expect(rows.find(row => row.id === "b-paused")).toMatchObject({ state: "pending", waitingFor: "review", input: "Task b-paused" });
+    await f.tick(); expect(f.sent).toHaveLength(1);
+  });
+  it("bounds each scan and rotates across more held occurrences without dropping them", async () => {
+    const f = await fixture(), loaded = vi.fn(async () => false); f.options.loaded = loaded;
+    for (let index = 0; index < 40; index++) await queuedOccurrence(f, `held-${String(index).padStart(3, "0")}`);
+    await queuedOccurrence(f, "z-ready", { delivery: "notify" });
+    await f.tick(); expect(loaded).toHaveBeenCalledTimes(32); expect(f.notified).toHaveLength(0);
+    await f.tick(); expect(loaded).toHaveBeenCalledTimes(40); expect(f.notified.map(row => row.id)).toEqual(["z-ready"]);
+    expect((await f.service.occurrences("brain-one", { limit: 100 })).entries.filter(row => row.state === "pending")).toHaveLength(40);
+    await f.tick(); expect(f.notified).toHaveLength(1);
+  });
+  it("scans the independent action lane fairly while retaining idempotent handoff custody", async () => {
+    const f = await fixture(), delegate = vi.fn(async (_occurrence: ScheduledOccurrence) => ({ accepted: true as const, runId: "one-saved-run" }));
+    f.service.setAutomationDelegate(delegate);
+    await queuedOccurrence(f, "a-held-action", { delivery: "automation", authorizationRevision: "b".repeat(64) });
+    await queuedOccurrence(f, "z-ready-action", { delivery: "automation" });
+    await f.tick(); expect(delegate).toHaveBeenCalledTimes(1); expect(delegate.mock.calls[0]?.[0].id).toBe("z-ready-action");
+    expect((await f.service.occurrences("brain-one")).entries.find(row => row.id === "z-ready-action"))
+      .toMatchObject({ state: "delegated", delegatedRunId: "one-saved-run" });
+    await f.tick(); expect(delegate).toHaveBeenCalledTimes(1); expect(f.sent).toHaveLength(0); expect(f.notified).toHaveLength(0);
   });
   it("busy and shutdown gates queue without steering, loading or granting permissions", async () => {
     const f = await fixture(); f.loaded(true); f.busy(true);

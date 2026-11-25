@@ -2,13 +2,35 @@
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import traceback
 from collections import deque
+from types import BuiltinFunctionType
 from stdio_request_admission import (AdmittedRequest, RequestAllocationReceipt, RequestMemoryPressure,
-    CONTROL_WORKING_SET_BYTES, SHUTDOWN_FRAME_BYTES, PreAdmittedShutdownFrame,
-    decoded_request_bound, request_id_hint, reserve_request_bytes)
+    CONTROL_WORKING_SET_BYTES, SHUTDOWN_FRAME_BYTES, LARGE_REQUEST_BOUND_BYTES, PreAdmittedShutdownFrame,
+    decoded_request_bound, decoded_request_bound_spans, request_id_hint, reserve_request_bytes)
+
+
+_LITERAL_BOUND, _LITERAL_BOUND_CODE = decoded_request_bound, decoded_request_bound.__code__
+_SPAN_BOUND, _SPAN_BOUND_CODE = decoded_request_bound_spans, decoded_request_bound_spans.__code__
+_SPAN_BOUND_DEFAULTS = _SPAN_BOUND.__defaults__
+# The app writes this fixed header before params. This is only a reason to
+# decline the optional estimate, never authority to parse or admit a frame.
+_MAIN_ACCELERATION_OFF = re.compile(
+    rb'\A\{"jsonrpc":"2\.0","id":"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",'
+    rb'"method":"[A-Za-z0-9._-]{1,128}","accelerationEnabled":false,"params":').match
+_PROFILE_QUERY, _TRACE_QUERY = sys.getprofile, sys.gettrace
+_MONITOR = getattr(sys, "monitoring", None)
+_GLOBAL_EVENTS = getattr(_MONITOR, "get_events", None)
+_LOCAL_EVENTS = getattr(_MONITOR, "get_local_events", None)
+_MONITOR_SLOTS = (0, 1, 2, 3, 4, 5)
+_LEGACY_OBSERVERS = sys.version_info < (3, 12)
+_STOCK_PROFILE_QUERIES = all(type(value) is BuiltinFunctionType and value.__self__ is sys
+    and value.__name__ == name for value, name in ((_PROFILE_QUERY, "getprofile"), (_TRACE_QUERY, "gettrace")))
+_STOCK_MONITOR_QUERIES = all(type(value) is BuiltinFunctionType and value.__self__ is _MONITOR
+    and value.__name__ == name for value, name in ((_GLOBAL_EVENTS, "get_events"), (_LOCAL_EVENTS, "get_local_events")))
 
 
 class ProtocolLineReader:
@@ -18,32 +40,53 @@ class ProtocolLineReader:
         self.chunks, self.buffered = deque(), 0
         self.reserve_memory = None
         self.line_lease = None
+        # None means the remaining chunks need a scan; zero means every
+        # buffered byte is already known not to contain a newline. This keeps
+        # fragmented large frames linear without another buffer/read-ahead.
+        self._known_line_length = 0
 
     def _line_length(self):
+        if self._known_line_length is not None:
+            return self._known_line_length
         total = 0
         for chunk, start in self.chunks:
             position = chunk.find(b"\n", start)
-            if position >= 0: return total + position - start + 1
+            if position >= 0:
+                self._known_line_length = total + position - start + 1
+                return self._known_line_length
             total += len(chunk) - start
+        self._known_line_length = 0
         return 0
 
     def _take(self, length):
         lease = reserve_request_bytes(self.reserve_memory, length * 2 + 256, "stdio complete raw frame")
-        parts, remaining = [], length
         try:
-            for chunk, start in self.chunks:
-                count = min(remaining, len(chunk) - start)
-                parts.append(chunk[start:start + count])
-                remaining -= count
-                if not remaining: break
-            line = b"".join(parts)
-            remaining = length
-            while remaining:
-                chunk, start = self.chunks.popleft()
-                count = min(remaining, len(chunk) - start)
-                if start + count < len(chunk): self.chunks.appendleft((chunk, start + count))
-                remaining -= count
+            # Most control frames fit in the first immutable OS chunk. The
+            # old one-element parts list/join/popleft/appendleft adds no bytes
+            # or ownership: one admitted slice and cursor update are enough.
+            if self.chunks and length <= len(self.chunks[0][0]) - self.chunks[0][1]:
+                chunk, start = self.chunks[0]
+                line = chunk[start:start + length]
+                if start + length < len(chunk): self.chunks[0] = (chunk, start + length)
+                else: self.chunks.popleft()
+            else:
+                parts, remaining = [], length
+                for chunk, start in self.chunks:
+                    count = min(remaining, len(chunk) - start)
+                    parts.append(chunk[start:start + count])
+                    remaining -= count
+                    if not remaining: break
+                line = b"".join(parts)
+                remaining = length
+                while remaining:
+                    chunk, start = self.chunks.popleft()
+                    count = min(remaining, len(chunk) - start)
+                    if start + count < len(chunk): self.chunks.appendleft((chunk, start + count))
+                    remaining -= count
             self.buffered -= length
+            if self._known_line_length:
+                self._known_line_length = (self._known_line_length - length
+                    if length < self._known_line_length else None)
             self.line_lease = lease
             return line
         except BaseException:
@@ -63,6 +106,10 @@ class ProtocolLineReader:
             try:
                 chunk = os.read(self.descriptor, count)
                 if chunk:
+                    if self._known_line_length == 0:
+                        position = chunk.find(b"\n")
+                        if position >= 0:
+                            self._known_line_length = self.buffered + position + 1
                     self.chunks.append((chunk, 0)); self.buffered += len(chunk)
                     if lease is not None: lease.mark_allocated(len(chunk) * 2 + 256)
             finally:
@@ -72,6 +119,7 @@ class ProtocolLineReader:
 
     def discard_line(self, prefix=b""):
         """Discard only the rejected frame; preserve bytes after its newline."""
+        self._known_line_length = None
         captured = bytearray(prefix[:4096])
         while True:
             while self.chunks:
@@ -156,6 +204,7 @@ def serve_worker_stdio(worker, stream, send, available_memory, rpc_fault_type,
     def read_requests():
         drain_lease = None
         drain_receipt = None
+        bound_observer_codes = (read_requests.__code__, _LITERAL_BOUND_CODE, _SPAN_BOUND_CODE)
 
         def reserved_shutdown(prefix=b"", complete=False):
             if drain_receipt is None or len(prefix) > SHUTDOWN_FRAME_BYTES:
@@ -240,7 +289,48 @@ def serve_worker_stdio(worker, stream, send, available_memory, rpc_fault_type,
                     continue
                 try:
                     decode_lease = None
-                    decode_lease = reserve_request_bytes(reserve_request_memory, decoded_request_bound(raw), "stdio decoded request")
+                    bound = decoded_request_bound
+                    # The raw-read/copy callbacks have finished. Check this
+                    # actual thread and the literal scanner only now, before
+                    # considering the bounded native skips.
+                    use_spans = False
+                    if (type(raw) is bytes and len(raw) >= LARGE_REQUEST_BOUND_BYTES
+                            and type(stream) is ProtocolLineReader
+                            and bound is _LITERAL_BOUND and bound.__code__ is _LITERAL_BOUND_CODE
+                            and decoded_request_bound_spans is _SPAN_BOUND
+                            and _SPAN_BOUND.__code__ is _SPAN_BOUND_CODE
+                            and _SPAN_BOUND.__defaults__ is _SPAN_BOUND_DEFAULTS
+                            and _STOCK_PROFILE_QUERIES
+                            and sys.getprofile is _PROFILE_QUERY and sys.gettrace is _TRACE_QUERY
+                            and _PROFILE_QUERY() is None and _TRACE_QUERY() is None
+                            and _MAIN_ACCELERATION_OFF(raw) is None):
+                        # Inline: don't enter an additional Python verifier
+                        # before checking for its own local observers.
+                        if _LEGACY_OBSERVERS:
+                            use_spans = getattr(sys, "monitoring", None) is None
+                        elif (_STOCK_MONITOR_QUERIES and getattr(sys, "monitoring", None) is _MONITOR
+                                and _MONITOR.get_events is _GLOBAL_EVENTS and _MONITOR.get_local_events is _LOCAL_EVENTS):
+                            use_spans = True
+                            for slot in _MONITOR_SLOTS:
+                                if _GLOBAL_EVENTS(slot):
+                                    use_spans = False
+                                    break
+                                for code in bound_observer_codes:
+                                    if _LOCAL_EVENTS(slot, code):
+                                        use_spans = False
+                                        break
+                                if not use_spans:
+                                    break
+                    if use_spans:
+                        try:
+                            bound_size = _SPAN_BOUND(raw)
+                        except MemoryError:
+                            # Optional fixed-size scratch isn't required by
+                            # the protocol and can't change its admission.
+                            bound_size = bound(raw)
+                    else:
+                        bound_size = bound(raw)
+                    decode_lease = reserve_request_bytes(reserve_request_memory, bound_size, "stdio decoded request")
                     request = json.loads(raw.decode("utf-8"))
                 except RequestMemoryPressure as error:
                     attempt = reserved_shutdown(raw, True)
@@ -257,7 +347,7 @@ def serve_worker_stdio(worker, stream, send, available_memory, rpc_fault_type,
                     continue
                 receipt = RequestAllocationReceipt([raw_lease, decode_lease])
                 if isinstance(request, dict): request = AdmittedRequest(request, receipt)
-                if isinstance(request, dict) and request.get("method") in {"cancel_inline_generation", "steer_chat", "suspend_chat", "instance_status", "inherited_execution_presentation", "resolve_codec_runtime", "cancel_artifact_request", "observe_chat_action", "authorize_inline_imagination", "inline_generation_status", "router_activity_control", "decoder_execution_status", "decoder_execution_stop", "cached_decoder_execution_status", "cached_decoder_execution_stop", "native_operation_auto_status", "native_operation_auto_plans", "native_operation_auto_stop", "mcp_sampling_enqueue", "mcp_sampling_status", "mcp_sampling_cancel", "mcp_sampling_consume", "enqueue_live_observation"}:
+                if isinstance(request, dict) and request.get("method") in {"cancel_inline_generation", "steer_chat", "steer_best_work", "steer_agent_best_work", "chat_self_wait", "idle_speech_steer", "idle_speech_presentation", "idle_speech_handoff_status", "idle_output_receive_control", "chat_output_receive_control", "suspend_chat", "instance_status", "inherited_execution_presentation", "resolve_codec_runtime", "cancel_artifact_request", "observe_chat_action", "authorize_inline_imagination", "inline_generation_status", "claim_inherited_imagination", "read_inherited_imagination_result", "copy_inherited_imagination_artifact", "router_activity_control", "decoder_execution_status", "decoder_execution_stop", "cached_decoder_execution_status", "cached_decoder_execution_stop", "native_operation_auto_status", "native_operation_auto_plans", "native_operation_auto_stop", "mcp_sampling_enqueue", "mcp_sampling_status", "mcp_sampling_cancel", "mcp_sampling_consume", "enqueue_live_observation", "cancel_weight_inspection", "enqueue_exact_memory_context", "cancel_exact_memory_context"}:
                     # dispatch_control validates the exact ownership tuple and
                     # cannot execute/load/save a brain or alter chat cancellation.
                     dispatch(request, receipt, control=True)

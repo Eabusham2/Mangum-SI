@@ -4,9 +4,11 @@ import type {
   PluginRuntimeMountedContribution
 } from "../../shared/pluginRuntime";
 import "./pluginRuntimeContributions.css";
+import { PluginInteractivePanel } from "./PluginInteractivePanel";
+import { PLUGIN_RUNTIME_STUDIO_SLOTS, type PluginRuntimeStudioSlot } from "../../shared/pluginRuntime";
 
-export const PLUGIN_RUNTIME_STUDIO_SLOTS = ["chat.toolbar", "chat.before", "chat.after", "tools"] as const;
-export type PluginRuntimeStudioSlot = typeof PLUGIN_RUNTIME_STUDIO_SLOTS[number];
+export { PLUGIN_RUNTIME_STUDIO_SLOTS } from "../../shared/pluginRuntime";
+export type { PluginRuntimeStudioSlot } from "../../shared/pluginRuntime";
 const SLOT_SET = new Set<string>(PLUGIN_RUNTIME_STUDIO_SLOTS);
 const PANEL_CSP = "default-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; media-src 'none'; font-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; navigate-to 'none'; style-src 'unsafe-inline'; sandbox";
 
@@ -54,7 +56,9 @@ export function PluginRuntimePanelFrame({ contribution }: { contribution: Plugin
 
 export function checkedPluginRuntimeContributions(brainId: string, values: PluginRuntimeMountedContribution[]): PluginRuntimeMountedContribution[] {
   return values.filter(value => value.brainId === brainId && SLOT_SET.has(value.slot) &&
-    ["style", "menu", "button", "panel"].includes(value.kind) && Number.isSafeInteger(value.revision) && value.revision > 0 &&
+    ["style", "menu", "button", "panel", "interactive-panel"].includes(value.kind) &&
+    (value.kind !== "interactive-panel" || typeof value.panelId === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value.panelId)) &&
+    Number.isSafeInteger(value.revision) && value.revision > 0 &&
     /^[a-f0-9]{64}$/.test(value.contentSha256) && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value.sessionId));
 }
 
@@ -153,6 +157,7 @@ export function PluginRuntimeContributionItems({ slot, values, pending, visibleE
   const buttons = values.filter(value => value.kind === "button");
   const menus = values.filter(value => value.kind === "menu");
   const panels = values.filter(value => value.kind === "panel");
+  const interactivePanels = values.filter(value => value.kind === "interactive-panel" && value.panelId);
   return <section className="plugin-runtime-slot" data-runtime-slot={slot} aria-label={`Plugin additions for ${slot}`}>
     {buttons.map(value => value.event
       ? <button type="button" className="button" key={`${value.sessionId}/${value.id}/${value.revision}`}
@@ -173,6 +178,11 @@ export function PluginRuntimeContributionItems({ slot, values, pending, visibleE
       {value.event ? <button type="button" className="button" disabled={Boolean(pending)} onClick={() => onInvoke(value)}>
         {value.title ? `Use ${value.title}` : "Use plugin panel"}
       </button> : null}
+    </article>)}
+    {interactivePanels.map(value => <article className="plugin-runtime-panel" key={`${value.sessionId}/${value.id}/${value.revision}`}>
+      <h3>{value.title ?? value.id}</h3>
+      <PluginInteractivePanel brainId={value.brainId} pluginId={value.pluginId} contentSha256={value.contentSha256}
+        panelId={value.panelId!} title={value.title ?? value.id} />
     </article>)}
     {visibleError ? <p role="alert">{visibleError}</p> : null}
   </section>;

@@ -75,3 +75,7 @@ def memory_reading():
     except OSError:
         percent = None
     return total, available_bytes(total, page_size, stats, percent)
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
+_register_direct_native_helpers(globals())
+

@@ -1,4 +1,4 @@
-import type { CortexLink, CortexModule } from "./cortexInspection";
+import type { CortexLink, CortexModule, CortexRow } from "./cortexInspection";
 import type { WholeBrainGraphEdge, WholeBrainGraphNode, WholeBrainGraphProjection, WholeBrainProjectionInput, WholeBrainSnapshotFence } from "./wholeBrainInspection";
 
 const canonicalValue = (value: unknown): unknown => Array.isArray(value) ? value.map(canonicalValue) : value && typeof value === "object"
@@ -34,12 +34,22 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
         node({ id: item.id, recordId: item.id, kind: "region", label: item.label, scopeId: "root", source: "committed", regionIds: [], firingObserved: false, data: item });
         if (item.parentRegionId) edge({ id: key("containment", item.id), recordId: item.id, kind: "registered-containment",
           sourceId: item.parentRegionId, targetId: item.id, scopeId: "root", learnedConnection: false, firingObserved: false });
-      } else if (item.kind === "owner") node({ id: item.id, recordId: item.id, kind: "registered-owner", label: item.canonicalAlias,
-        scopeId: "root", source: "committed", regionIds: [], firingObserved: false, data: item });
+      } else if (item.kind === "owner") {
+        node({ id: item.id, recordId: item.id, kind: "registered-owner", label: item.canonicalAlias,
+          scopeId: "root", source: "committed", regionIds: [], firingObserved: false, data: item });
+        if (item.canonicalAllocation === false) for (const owner of item.storageOwnerIds ?? (item.storageOwnerId ? [item.storageOwnerId] : []))
+          edge({ id: key("basic-endpoint-storage", item.id, owner), recordId: item.id, kind: "packed-storage-ownership",
+            sourceId: owner, targetId: item.id, scopeId: "root", learnedConnection: false, firingObserved: false });
+      }
       else if (item.kind === "membership") edge({ id: item.id, recordId: item.id, kind: "registered-membership", sourceId: item.regionId,
         targetId: item.ownerId, scopeId: "root", learnedConnection: false, firingObserved: false });
-      else edge({ id: item.id, recordId: item.id, kind: "regional-trainable-bridge", sourceId: item.sourceRegionId,
-        targetId: item.targetRegionId, scopeId: "root", learnedConnection: false, firingObserved: false, data: item });
+      else {
+        const contact = item.endpointKind === "owner";
+        edge({ id: item.id, recordId: item.id, kind: contact
+          ? item.exchange === "basic-memory-contact" ? "substrate-synapse" : "router-contact" : "regional-trainable-bridge",
+          sourceId: item.sourceRegionId, targetId: item.targetRegionId, scopeId: "root", learnedConnection: contact,
+          firingObserved: false, ...(contact ? { effectiveWeight: item.plainTrit } : {}), data: item });
+      }
     }
     result.unavailable.push(...page.evidence.unavailable);
   }
@@ -48,10 +58,26 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
     node({ id, recordId: key(moduleId, axis, index), kind: "tensor-axis", label: `${axis} ${index}`, scopeId: scope,
       source: "committed", regionIds: [], firingObserved: false, data: { moduleId, axis, index } }); return id;
   };
-  const neuronIdentities = new Set(pages.flatMap(page => page.substrate?.neurons.map(row => key(page.scope.id, row.id)) ?? []));
-  const assemblyIdentities = new Set(pages.flatMap(page => page.substrate?.assemblies.map(row => key(page.scope.id, row.id)) ?? []));
-  const sparseEndpoint = (scope: string, id: string): string => neuronIdentities.has(key(scope, id)) ? key("substrate", scope, id)
-    : assemblyIdentities.has(key(scope, id)) ? key("substrate-assembly", scope, id) : key("substrate", scope, id);
+  const neuronIdentities = new Set(pages.flatMap(page => [page.substrate, page.cortex?.memoryEndpoints].flatMap(source => source?.neurons.map(row => key(page.scope.id, row.id)) ?? [])));
+  const assemblyIdentities = new Set(pages.flatMap(page => [page.substrate, page.cortex?.memoryEndpoints].flatMap(source => source?.assemblies.map(row => key(page.scope.id, row.id)) ?? [])));
+  const basicEndpoints = new Map<string, string>();
+  for (const page of pages) for (const source of [page.substrate, page.cortex?.memoryEndpoints])
+    for (const item of [...source?.neurons ?? [], ...source?.assemblies ?? []]) if (item.catalogOwnerId !== undefined) {
+      if (!page.snapshot.basicSource || item.id !== item.catalogOwnerId || item.sourceGeneration !== page.snapshot.coreGeneration)
+        throw new Error("Basic sparse identity lacks the same catalog/MSS source");
+      basicEndpoints.set(key(page.scope.id, item.id), item.catalogOwnerId);
+    }
+  const sparseEndpoint = (scope: string, id: string): string => basicEndpoints.get(key(scope, id)) ?? (neuronIdentities.has(key(scope, id)) ? key("substrate", scope, id)
+    : assemblyIdentities.has(key(scope, id)) ? key("substrate-assembly", scope, id) : key("substrate", scope, id));
+  const basicContact = (value: WholeBrainGraphEdge): void => {
+    const prior = edges.get(value.id);
+    if (prior) {
+      if (prior.sourceId !== value.sourceId || prior.targetId !== value.targetId || prior.effectiveWeight !== value.effectiveWeight
+        || !prior.learnedConnection || prior.firingObserved) throw new Error("Basic contact facets contradict their same actual catalog identity");
+      return; // One stored contact, not a second edge for its tensor/sparse facet.
+    }
+    edge(value);
+  };
   for (const page of pages) {
     const scope = page.scope.id;
     const cortical = page.cortex;
@@ -59,7 +85,7 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
       const id = key("cortex-storage", scope, item.id);
       const rootOwner = [...nodes.values()].find(value => value.kind === "region" && "regionKind" in value.data &&
         value.data.regionKind === "whole-brain" && value.data.lineage.brainId === page.brainId);
-      node({ id, recordId: item.id, kind: "cortical-storage", label: item.id, scopeId: scope, source: "committed",
+      node({ id, recordId: item.id, kind: "cortical-storage", label: item.role === "ultra-neural" || item.role === "ultra-memory" ? `${item.module} · ${item.circuitRole ? `${item.circuitRole} · ` : ""}${item.controlFamily ?? item.field}` : item.id, scopeId: scope, source: "committed",
         regionIds: rootOwner ? [rootOwner.id] : [], firingObserved: false, data: item });
       if (rootOwner) edge({ id: key("source-region-membership", rootOwner.id, id), recordId: item.id, kind: "source-region-membership",
         sourceId: rootOwner.id, targetId: id, scopeId: scope, learnedConnection: false, firingObserved: false });
@@ -71,19 +97,32 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
     else if (cortical?.selectedModule) storage(cortical.selectedModule);
     if (cortical?.entity === "links") for (const item of cortical.records as CortexLink[]) {
       if (cortical.selectedModule?.id !== item.moduleId) throw new Error("Returned tensor coordinates differ from their actual selected storage owner");
-      const sourceId = tensorNode(scope, item.moduleId, item.sourceAxis, item.sourceIndex);
-      const targetId = tensorNode(scope, item.moduleId, item.targetAxis, item.targetIndex);
-      for (const axisId of [sourceId, targetId]) edge({ id: key("tensor-axis-ownership", scope, item.moduleId, axisId), recordId: axisId,
+      const sparse = item.sourceNeuronId !== undefined && item.targetNeuronId !== undefined;
+      const sourceId = sparse ? sparseEndpoint(scope, item.sourceNeuronId!) : tensorNode(scope, item.moduleId, item.sourceAxis, item.sourceIndex);
+      const targetId = sparse ? sparseEndpoint(scope, item.targetNeuronId!) : tensorNode(scope, item.moduleId, item.targetAxis, item.targetIndex);
+      for (const axisId of sparse ? [] : [sourceId, targetId]) edge({ id: key("tensor-axis-ownership", scope, item.moduleId, axisId), recordId: axisId,
         kind: "tensor-axis-ownership", sourceId: key("cortex-storage", scope, item.moduleId), targetId: axisId, scopeId: scope,
         learnedConnection: false, firingObserved: false });
       const recordId = key(item.moduleId, item.sourceAxis, item.sourceIndex, item.targetAxis, item.targetIndex,
         item.isRepeatedContact ? "repeated" : "base", item.ordinal ?? 0);
-      edge({ id: key("tensor-contact", scope, recordId), recordId, kind: "tensor-contact", sourceId, targetId, scopeId: scope,
+      (item.catalogBridgeId ? basicContact : edge)({ id: item.catalogBridgeId ?? key("tensor-contact", scope, recordId), recordId,
+        kind: item.catalogBridgeId ? "substrate-synapse" : "tensor-contact", sourceId, targetId, scopeId: scope,
         learnedConnection: true, firingObserved: false, ...(item.value !== undefined ? { effectiveWeight: item.value } : {}),
+        ...(item.effectiveContribution !== undefined ? { effectiveContribution: item.effectiveContribution } : {}),
+        ...(item.sharedScale !== undefined ? { sharedScale: item.sharedScale } : {}),
         ...(item.strength !== undefined ? { strength: item.strength } : {}), ...(item.resistance !== undefined ? { resistance: item.resistance } : {}), data: item });
     }
-    const substrate = page.substrate;
-    if (substrate) {
+    if (cortical?.selectedModule?.sourceKind === "memory-vector") {
+      const bindings = cortical.entity === "rows" ? cortical.records.filter((item): item is CortexRow => "row" in item && "nativeVectorId" in item)
+        : cortical.selectedModule.nativeVectorId ? [{ row: cortical.selectedModule.logicalRow ?? 0, nativeVectorId: cortical.selectedModule.nativeVectorId }] : [];
+      for (const item of bindings) if ("nativeVectorId" in item && typeof item.nativeVectorId === "string") {
+        const recordId = key(cortical.selectedModule.id, "used-vector-row", item.row, item.nativeVectorId);
+        edge({ id: key("memory-vector-row", scope, recordId), recordId, kind: "memory-vector-row", sourceId: key("cortex-storage", scope, cortical.selectedModule.id),
+          targetId: sparseEndpoint(scope, item.nativeVectorId), scopeId: scope, learnedConnection: false, firingObserved: false });
+      }
+    }
+    for (const substrate of [page.substrate, page.cortex?.memoryEndpoints]) {
+      if (!substrate) continue;
       const actualRegion = page.scope.nativeRegionPath.length ? nodes.get(page.scope.id) : [...nodes.values()].find(value => value.kind === "region" &&
         value.data && "regionKind" in value.data && value.data.regionKind === "whole-brain" && value.data.lineage.brainId === page.brainId);
       const ownershipRegion = actualRegion?.data && "regionKind" in actualRegion.data &&
@@ -92,6 +131,16 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
           : page.scope.id === "root" && page.scope.sourceBrainId === page.brainId) ? actualRegion.id : undefined;
       if (page.scope.nativeRegionPath.length && !ownershipRegion) throw new Error("Sparse source region has no exact actual owner anchor");
       const sparseNode = (value: WholeBrainGraphNode) => {
+        if ("catalogOwnerId" in value.data && value.data.catalogOwnerId !== undefined) {
+          const prior = nodes.get(value.id);
+          if (prior) {
+            if (!["originalId", "memoryModulePath", "structureKey", "sourceGeneration"].every(field =>
+              (prior.data as unknown as Record<string, unknown>)[field] === (value.data as unknown as Record<string, unknown>)[field]))
+              throw new Error("Basic memory facets contradict their same actual catalog owner");
+            return; // Assembly/vector and catalog views do not allocate another neuron.
+          }
+          value = { ...value, kind: "registered-owner" };
+        }
         node(value);
         if (ownershipRegion) edge({ id: key("source-region-membership", ownershipRegion, value.id), recordId: value.recordId,
           kind: "source-region-membership", sourceId: ownershipRegion, targetId: value.id, scopeId: scope, learnedConnection: false, firingObserved: false });
@@ -119,10 +168,10 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
             learnedConnection: false, firingObserved: false });
         }
       }
-      for (const item of substrate.neurons) sparseNode({ id: key("substrate", scope, item.id), recordId: item.id, kind: "substrate-neuron",
+      for (const item of substrate.neurons) sparseNode({ id: sparseEndpoint(scope, item.id), recordId: item.id, kind: "substrate-neuron",
         label: item.label, scopeId: scope, source: "committed", regionIds, firingObserved: false, data: item });
       for (const item of substrate.assemblies) {
-        const id = key("substrate-assembly", scope, item.id);
+        const id = basicEndpoints.get(key(scope, item.id)) ?? key("substrate-assembly", scope, item.id);
         // Member windows can differ while the immutable assembly is identical.
         // Keep identity metadata on its node and exact ordinal relationships on
         // edges, rather than declaring two partial arrays contradictory state.
@@ -133,20 +182,23 @@ export function projectWholeBrainInspection({ pages, router }: WholeBrainProject
         for (const [memberKind, members] of [["neurons", item.neuronIds], ["assemblies", item.childAssemblyIds]] as const)
           for (const [ordinal, member] of members.entries()) if (!exactPage) edge({ id: key("assembly-membership", scope, item.id, memberKind, ordinal, member),
             recordId: key(item.id, memberKind, ordinal, member), kind: "assembly-membership", sourceId: id,
-            targetId: key(memberKind === "neurons" ? "substrate" : "substrate-assembly", scope, member), scopeId: scope,
+            targetId: basicEndpoints.get(key(scope, member)) ?? key(memberKind === "neurons" ? "substrate" : "substrate-assembly", scope, member), scopeId: scope,
             learnedConnection: false, firingObserved: false });
         for (const member of exactPage?.members ?? []) edge({ id: key("assembly-membership", scope, item.id, member.memberKind === "neuron" ? "neurons" : "assemblies", member.ordinal, member.memberId),
           recordId: key(item.id, member.memberKind === "neuron" ? "neurons" : "assemblies", member.ordinal, member.memberId), kind: "assembly-membership", sourceId: id,
-          targetId: key(member.memberKind === "neuron" ? "substrate" : "substrate-assembly", scope, member.memberId), scopeId: scope, learnedConnection: false, firingObserved: false });
+          targetId: basicEndpoints.get(key(scope, member.memberId)) ?? key(member.memberKind === "neuron" ? "substrate" : "substrate-assembly", scope, member.memberId), scopeId: scope, learnedConnection: false, firingObserved: false });
         if (relationshipsPaged) result.unavailable.push("Additional exact assembly relationships are available through the selected assembly’s Members pages");
       }
-      for (const item of substrate.synapses) edge({ id: key("substrate-synapse", scope, item.id), recordId: item.id, kind: "substrate-synapse",
+      for (const item of substrate.synapses) (item.catalogBridgeId ? basicContact : edge)({ id: item.catalogBridgeId ?? key("substrate-synapse", scope, item.id), recordId: item.id, kind: "substrate-synapse",
         sourceId: sparseEndpoint(scope, item.sourceId), targetId: sparseEndpoint(scope, item.targetId), scopeId: scope,
         learnedConnection: true, firingObserved: false, effectiveWeight: item.effectiveWeight,
+        ...(item.effectiveContribution !== undefined ? { effectiveContribution: item.effectiveContribution } : {}),
+        ...(item.sharedScale !== undefined ? { sharedScale: item.sharedScale } : {}),
         ...(item.connectionStrength !== undefined ? { strength: item.connectionStrength } : {}), data: item });
-      for (const alias of page.sparseAliases ?? []) {
+      for (const alias of substrate === page.substrate ? page.sparseAliases ?? [] : page.cortex?.memoryEndpoints?.sparseAliases ?? []) {
         if (!neuronIdentities.has(key(scope, alias.neuronId)) || !assemblyIdentities.has(key(scope, alias.assemblyId)))
           throw new Error("Shared assembly/neuron alias has no actual typed endpoint records");
+        if (basicEndpoints.has(key(scope, alias.neuronId)) && alias.assemblyId === alias.neuronId) continue;
         edge({ id: key("assembly-neuron-alias", scope, alias.assemblyId, alias.neuronId), recordId: key(alias.assemblyId, alias.neuronId),
           kind: "assembly-neuron-alias", sourceId: key("substrate-assembly", scope, alias.assemblyId), targetId: key("substrate", scope, alias.neuronId),
           scopeId: scope, learnedConnection: false, firingObserved: false, data: alias });

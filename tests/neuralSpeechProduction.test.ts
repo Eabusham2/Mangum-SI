@@ -10,6 +10,7 @@ import { createNeuralSpeechSynthesisAdapter, type NeuralWavePlayer } from "../sr
 import { createOmniNeuralAudioAdapter } from "../src/renderer/src/browserLiveVoice";
 import { RuntimeJobManager, persistedModalityCapabilities, type BrainService } from "../src/main/brainService";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
+import type { MediaArtifactRegistry } from "../src/main/mediaArtifactRegistry";
 
 // These are transport/player stubs. No neural model, microphone, codec or app is run.
 class WavePlayer implements NeuralWavePlayer {
@@ -26,8 +27,9 @@ class WavePlayer implements NeuralWavePlayer {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 const digest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -108,6 +110,23 @@ describe("same-brain own waveform playback production route", () => {
     expect(f.handlers.onError).not.toHaveBeenCalled();
   });
 
+  it.each(["known", "late"])("cancels a %s running producer if local waveform verification fails", async (arrival) => {
+    const textDigest = deferred<ArrayBuffer>();
+    vi.stubGlobal("crypto", { randomUUID: () => "speech-verification-failure", subtle: { digest: () => textDigest.promise } });
+    const f = playbackFixture();
+    if (arrival === "known") {
+      f.pending.resolve(runtimeJob(f.request()));
+      await Promise.resolve();
+    }
+    textDigest.reject(new Error("Digest unavailable"));
+    await vi.waitFor(() => expect(f.handlers.onError).toHaveBeenCalledWith("Digest unavailable"));
+    if (arrival === "late") f.pending.resolve(runtimeJob(f.request()));
+    await vi.waitFor(() => expect(f.api.cancel).toHaveBeenCalledWith("wave-job"));
+    expect(f.api.cancel).toHaveBeenCalledOnce();
+    expect(f.unsubscribe).toHaveBeenCalledOnce();
+    expect(WavePlayer.instances).toHaveLength(0);
+  });
+
   it.each(["wrong-hash", "claimed-intelligibility"])("rejects %s metadata instead of playing or calling TTS", async (mode) => {
     const f = playbackFixture();
     const overrides = mode === "wrong-hash" ? { textSha256: digest("different text") } : { intelligibilityVerified: true };
@@ -139,7 +158,7 @@ describe("same-brain own waveform playback production route", () => {
   });
 });
 
-function jobManager(engineOutput: (params: Record<string, unknown>) => Promise<unknown>) {
+function jobManager(engineOutput: (params: Record<string, unknown>) => Promise<unknown>, media?: MediaArtifactRegistry) {
   const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (method === "cancel") return { jobId: params.jobId, cancelled: true, acknowledged: true };
     return engineOutput(params);
@@ -147,7 +166,7 @@ function jobManager(engineOutput: (params: Record<string, unknown>) => Promise<u
   const cancelRequest = vi.fn(async (requestId: string) => ({ requestId, acknowledged: true, phase: "running", workerTerminationAcknowledged: false }));
   const engine = Object.assign(new EventEmitter(), { request, cancelRequest, interruptAndRestart: vi.fn() }) as unknown as EngineSupervisor;
   const service = { preflightStart: vi.fn(async () => undefined), repository: { brainDirectory: () => "/fixture/mind" } } as unknown as BrainService;
-  return { manager: new RuntimeJobManager(service, engine), request, cancelRequest, engine };
+  return { manager: new RuntimeJobManager(service, engine, media), request, cancelRequest, engine };
 }
 
 describe("native speech job main route without a neural worker", () => {
@@ -178,6 +197,21 @@ describe("native speech job main route without a neural worker", () => {
     await expect(cancelling).resolves.toMatchObject({ id: job.id, state: "cancelled" });
     expect(f.cancelRequest).toHaveBeenCalledWith(job.id);
     expect(f.engine.interruptAndRestart).not.toHaveBeenCalled();
+    expect(f.manager.list()[0]!.output).toBeUndefined();
+  });
+
+  it("does not publish a completed waveform when Stop arrives during artifact delivery", async () => {
+    const publication = deferred<unknown>();
+    const media = { completeJob: vi.fn(() => publication.promise), cancelJob: vi.fn() } as unknown as MediaArtifactRegistry;
+    const f = jobManager(async (params) => waveform({ brainId: String(params.brainId), requestId: String(params.speechRequestId), text: String(params.text) }), media);
+    const updates: RuntimeJob[] = [];
+    f.manager.on("event", ({ job }: RuntimeJobEvent) => updates.push(job));
+    const job = f.manager.generateSpeech({ brainId: "mind", requestId: "owned", text: "actual" });
+    await vi.waitFor(() => expect(media.completeJob).toHaveBeenCalledOnce());
+    const cancelling = f.manager.cancel(job.id);
+    publication.resolve({ fixture: "delivered waveform" });
+    await expect(cancelling).resolves.toMatchObject({ id: job.id, state: "cancelled" });
+    expect(updates.some(update => update.state === "complete")).toBe(false);
     expect(f.manager.list()[0]!.output).toBeUndefined();
   });
 

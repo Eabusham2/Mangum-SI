@@ -88,10 +88,132 @@ fixture caught a read-only last handle leaving WAL data; the keeper now opens
 the existing writable cache (`mode=rw`, which cannot create a missing DB),
 issues read queries only, and performs SQLite's normal final-close checkpoint.
 
-`engine/tests/benchmark_proof_io_window.py` measured three paired runs of 250
+`tests/engine/benchmark_proof_io_window.py` measured three paired runs of 250
 authenticated writes/lookups with final close included. Baseline durations
 were 555.540, 365.701 and 403.287 ms; the window durations were 178.269,
 170.197 and 174.650 ms. Medians were 403.287 and 174.650 ms. The measured
 source SHA-256 was `675605fafcf9dc52a7afeca8f3660cf0fc64790eadbcafebf3aaeebafd45aee1`.
 These are bounded database-operation timings under concurrent local activity,
 not a full-load/TPS benchmark. No model or user dataset was built for them.
+
+## Baseline-bracketed native calibration
+
+The existing exact perception, retained-cache, full-prefix, full-forward and
+prepared-learner consumers use excluded warmup followed by A/B/A controls:
+current path, alternative path, current path. Adjacent alternatives may share
+a control, and their order rotates each round. The schedule streams admitted
+candidate pools instead of retaining another list of mixed-region plans.
+Additional control metadata is admitted through the existing RCC policy.
+
+The source-authenticated observation includes its round and position. Selection
+rejects missing, reordered, incomplete, pressured or output-incompatible
+controls. A candidate must still have exactly matching operation results and
+nonoverlapping observed latency ranges. It must additionally beat a 3% latency
+margin and twice the baseline's observed latency spread. Integer nanosecond
+comparisons do not lose precision at long uptime. These controls reject weak
+evidence consistent with noise or thermal drift; they do not claim to measure
+temperature or establish statistical confidence.
+
+This independently implements the baseline-bracketing and rotated-order
+method used by [Smart AI Studio's tuning source](https://github.com/Eabusham2/smart-ai-studio/blob/master/core/speed_tuning.py)
+inside Omni's existing exact receipt/selection path. It does not import that
+project's model, sampler, inference engine or settings controller. Existing
+unannotated diagnostic/legacy receipt selectors retain their previous behavior;
+this does not upgrade a tolerance-based legacy path to bitwise equivalence.
+
+`test_native_speed_calibration.py` exercises synthetic schedules and clocks,
+exact receipt custody, fastest-candidate selection, extra-control admission
+bounds and ordinary fallback. No brain or provider was run for this change,
+so representative neural/hardware speed benefit remains unverified. This is
+not CPU-thread autotuning. Persistent ordering-hint restoration is described
+below and does not weaken the fresh qualification contract.
+
+## Persistent calibration ordering hints
+
+Compatible Auto consumers can retain their measured preferred candidate in
+`engine/state/native-speed-profiles.sqlite3`. It is a small, resource-admitted,
+bounded derived cache, not learned brain state or a saved execution capability.
+The cache holds only SHA-256 identities, measured sample totals and update
+times. It holds no prompt, tensor value, answer, observation, random state,
+receipt authority or executable route descriptor.
+
+Profiles bind the model's source-generation reference, structural module/buffer
+geometry and serialized learning count, the operation's structural geometry,
+the current policy/budgets/topology, the actual admitted candidate pool, and
+runtime/build/thread/kernel-source fingerprints. Process-local object IDs and
+owner-session IDs are not performance identities, so a compatible new owner can
+reuse the hint. These bindings are performance metadata, not a replacement for
+the exact current learned-state and ownership fences.
+
+Restoration only moves the matched **current admitted** alternative earlier in
+warmup/calibration order. It never installs a stored route, drops another
+candidate, authorizes an accelerator, changes the sampler or skips any fresh
+exact A/B/A trial. The current baseline still runs first, all controls and
+resource checks remain mandatory, and inconclusive/denied winners discard the
+hint. Unknown, corrupt, busy, mismatched or inadmissible profile storage is
+ignored; the actual computation continues through ordinary qualification.
+
+The storage and live-consumer tests use tiny temporary SQLite files, inert
+owners/shape metadata and synthetic timing. They verify save/reopen,
+cross-owner structural identity, invalidation, resource admission, full trial
+retention and no input-content reads. No brain/provider/hardware speed claim is
+made. This is safe ordering-hint restoration, not immediate restoration of a
+previously measured route as authority, and not CPU-thread autotuning.
+
+## Device-private authentication for persistent derived caches
+
+Cross-restart derived-cache proofs use an installation-private, per-brain HMAC
+key and a separate random revocation epoch under `.host-policy`. Neither is
+stored in a brain, checkpoint, cache index or export. Trusted Main sends an
+opaque owner-bound bootstrap over a separate child pipe; no inherited key,
+request field or imported JSON selects that authority. The pipe is captured
+and closed before SDK/neural imports. Missing signing keys retain only the
+trusted revocation path, not permission to adopt cached bytes.
+
+Every proof additionally requires the current process's issued, verified
+checkpoint anchor. Its closed digest-only payload binds the source, runtime
+and numerical controls, coordinates, prefix tokens/cut, cue bits, exact state
+pointer and cache metadata. No prompt, chosen answer, tensor pointer or model
+RNG state is signed or persisted as authority. Corrupt, stale, mismatched or
+unavailable proofs are ordinary misses. Existing session-only paged-cache
+authentication remains unchanged; a signed record is not a substitute for
+the actual pointer/manifest/blob and current-execution checks.
+
+Explicit context clear, forgetting and identity deletion rotate the private
+epoch even when model weights do not change. Normal unload, request close and
+memory-pressure eviction do not revoke durable proofs. Missing/corrupt keys
+cannot undo a completed epoch rotation after recovery. Configured but failed
+bootstrap transport cannot announce successful forgetting: its failure witness
+requires the trusted owner to recover before clearing. Host deletion waits for
+durable revocation before moving/removing its exact validated directory.
+Key/epoch state uses bounded private files and existing catalog admission;
+worker proof work uses the original policy's RAM reservations. OS crypto
+randomness never consumes the model's random-number stream.
+
+The metadata-only checks cover actual Main-to-private-pipe bootstrap, proof
+verification across cold Python processes, missing-key recovery, tampering,
+live checkpoint/owner/policy checks, durable revocation failure and the three
+host removal paths. They import no neural model or provider. Frozen worker
+builders include the bootstrap and signer sources as data for exact source
+fingerprints; no private key is part of a package.
+
+Signed prefix indexes use a fixed per-brain cache namespace and an exact
+immutable Store pointer, never `CURRENT` or a matching imported record as
+authority. Cold adoption verifies the installation proof, current checkpoint
+and numerical/input bindings, signed file journal and current quota custody.
+Existing files reattach with zero-byte spill promises; physical inodes remain
+charged once. A private live association revalidates the exact held pointer,
+current epoch/anchor and quota objects before reuse, without re-admitting every
+file on each hit. Store loading still verifies manifest and blob bytes.
+
+Cleanup uses a different, closed DELETE-only MAC domain. An authenticated old
+source/epoch journal can authorize removing its exact app-created cache files,
+but cannot authorize reading or restoring neural data. Root-relative names,
+directory identities, file device/inode/size/times/birth evidence and complete
+namespace closure are checked. An additional refusal-only guard rechecks opened
+descriptors and paths immediately before unlink, retaining the Store's original inode checks;
+unknown, replaced, linked or modified files remain as evidence. Partial cleanup
+keeps its owner and can retry missing already-deleted files. No new spill room
+is required solely to delete old charged files; accounting reconciles observed
+missing files only after known deletion. Stop remains Stop, not a cache-miss
+signal that starts ordinary model fallback.

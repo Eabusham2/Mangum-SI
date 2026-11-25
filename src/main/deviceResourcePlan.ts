@@ -3,6 +3,9 @@ import type {
   DeviceResourceSettings, DeviceResourceTopology, RegionalExecutionSettings, ResourceDevice, ResourceRateMeasurement
 } from "../shared/deviceResources";
 import { retainedContextPools } from "./retainedContextCapacity";
+import { demandAllocationIncrease } from "./demandAllocation";
+import { planMemoryTiering } from "../shared/memoryTiering";
+import { defaultDeviceAllocationEnabled, deviceProjectionSupported, nativeDeviceComputeSupported, deviceTensorTransportSupported } from "../shared/deviceResources";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/;
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -57,7 +60,7 @@ function rate(value: unknown): ResourceRateMeasurement | undefined {
   if (value === undefined) return undefined;
   if (!record(value) || !["bytesPerSecond", "sampleBytes", "runs", "medianNanoseconds"].every((key) => count(value[key]) && value[key] > 0)
     || typeof value.measuredAt !== "string" || !Number.isFinite(Date.parse(value.measuredAt))
-    || !["memory-copy", "device-transfer", "durable-file-write"].includes(String(value.scope))) throw new Error("Invalid resource rate measurement.");
+    || !["memory-copy", "device-transfer", "durable-file-write", "file-read"].includes(String(value.scope))) throw new Error("Invalid resource rate measurement.");
   return value as unknown as ResourceRateMeasurement;
 }
 
@@ -70,17 +73,35 @@ export function validateDeviceResourceTopology(value: unknown): DeviceResourceTo
   const devices = value.devices.map((entry): ResourceDevice => {
     if (!record(entry) || typeof entry.id !== "string" || !ID.test(entry.id) || ids.has(entry.id)
       || typeof entry.label !== "string" || typeof entry.memoryGroupId !== "string" || !ID.test(entry.memoryGroupId)
-      || !["ram", "gpu", "npu", "storage"].includes(String(entry.kind))
-      || !["cpu", "cuda", "mps", "xpu", "npu", "directml", "filesystem"].includes(String(entry.backend))
+      || !["ram", "gpu", "tpu", "lpu", "npu", "storage"].includes(String(entry.kind))
+      || !["cpu", "cuda", "mps", "xpu", "npu", "tpu", "lpu", "directml", "filesystem"].includes(String(entry.backend))
       || !["totalBytes", "availableBytes", "allocatedBytes", "reservedBytes"].every((key) => nullableCount(entry[key]))
       || !(entry.unifiedMemory === null || typeof entry.unifiedMemory === "boolean") || typeof entry.nativeComputeSupported !== "boolean"
-      || (entry.executionDevice !== undefined && (typeof entry.executionDevice !== "string" || !/^(cpu|cuda:\d+|mps|xpu:\d+|npu:\d+|privateuseone(?::\d+)?)$/.test(entry.executionDevice)))
+      || (entry.executionDevice !== undefined && (typeof entry.executionDevice !== "string" || !/^(cpu|cuda:\d+|mps|xpu:\d+|npu:\d+|tpu:\d+|lpu:\d+|privateuseone(?::\d+)?|graphnpu:(?:intel|amd|qualcomm):\d+)$/.test(entry.executionDevice)))
+      || ["tensorStorageSupported", "allocatorLimitSupported"].some(key => entry[key] !== undefined && typeof entry[key] !== "boolean")
+      || entry.projectionOnly !== undefined && typeof entry.projectionOnly !== "boolean"
+      || entry.projectionRuntime !== undefined && !["openvino", "vitisai", "qnn"].includes(String(entry.projectionRuntime))
+      || (entry.nativeComputeArchitectures !== undefined && (!Array.isArray(entry.nativeComputeArchitectures)
+        || entry.nativeComputeArchitectures.some(value => !["basic3", "standard16", "ultra26"].includes(String(value)))
+        || new Set(entry.nativeComputeArchitectures).size !== entry.nativeComputeArchitectures.length
+        || entry.nativeComputeArchitectures.length > 0 && entry.nativeComputeSupported !== true))
+      || (entry.storageUnavailableReason !== undefined && typeof entry.storageUnavailableReason !== "string")
       || (entry.recommendedLimitBytes !== undefined && !nullableCount(entry.recommendedLimitBytes))
       || (entry.poolDirectory !== undefined && (typeof entry.poolDirectory !== "string" || !entry.poolDirectory || entry.poolDirectory.includes("\0")))
       || (entry.filesystemDeviceId !== undefined && (typeof entry.filesystemDeviceId !== "string" || !/^[0-9]{1,32}$/.test(entry.filesystemDeviceId)))
       || (entry.readOnly !== undefined && typeof entry.readOnly !== "boolean")) throw new Error("Invalid or duplicated resource device.");
+    if (entry.projectionOnly === true && (entry.kind !== "npu" || entry.backend !== "npu" || entry.unifiedMemory !== true
+        || entry.memoryGroupId !== "ram:system" || entry.tensorStorageSupported !== false
+        || typeof entry.executionDevice !== "string" || !/^graphnpu:(?:intel|amd|qualcomm):\d+$/.test(entry.executionDevice)
+        || !["openvino", "vitisai", "qnn"].includes(String(entry.projectionRuntime))
+        || entry.nativeComputeSupported && !deviceProjectionSupported(entry as unknown as ResourceDevice)))
+      throw new Error("Invalid shared-RAM projection co-processor.");
+    if (typeof entry.executionDevice === "string" && entry.executionDevice.startsWith("graphnpu:") && entry.projectionOnly !== true)
+      throw new Error("A graph co-processor cannot be declared as a whole-brain device.");
     ids.add(entry.id);
     rate(entry.measurement);
+    const readMeasurement = rate(entry.readMeasurement);
+    if (readMeasurement && (entry.kind !== "storage" || readMeasurement.scope !== "file-read")) throw new Error("Invalid storage read measurement.");
     return structuredClone(entry) as unknown as ResourceDevice;
   });
   const links = value.links.map((entry) => {
@@ -100,12 +121,21 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
   const settings = validateDeviceResourceSettings(rawSettings);
   const demandKeys = ["modelBytes", "fixedRuntimeBytes", "contextBytesPerToken", "requestedContextTokens", "systemRamBudgetBytes", "diskReserveBytes"];
   if (!record(demand) || demandKeys.some((key) => !count(demand[key]))
-    || Object.keys(demand).some((key) => !demandKeys.includes(key))
+    || Object.keys(demand).some((key) => !demandKeys.includes(key) && !["deviceDemandBytes", "systemRamMaximumBytes", "nativeComputeArchitecture"].includes(key))
+    || demand.nativeComputeArchitecture !== undefined && !["basic3", "standard16", "ultra26"].includes(demand.nativeComputeArchitecture)
     || demand.contextBytesPerToken < 1) throw new Error("Device resource demand requires measured nonnegative byte counts.");
+  if (demand.systemRamMaximumBytes !== undefined && !count(demand.systemRamMaximumBytes)) throw new Error("RAM demand maximum requires exact measured safe bytes.");
+  if (demand.deviceDemandBytes !== undefined && (!record(demand.deviceDemandBytes)
+      || Object.entries(demand.deviceDemandBytes).some(([id, value]) => !topology.devices.some(device => device.id === id) || !count(value)))) {
+    throw new Error("Device demand must bind exact observed device identities and byte counts.");
+  }
   const selections = new Map(settings.allocations.map((entry) => [entry.deviceId, entry]));
   const blockers: string[] = [];
   const budgets = topology.devices.map((device): DeviceResourceBudget => {
-    const selected = selections.get(device.id) ?? { deviceId: device.id, enabled: device.kind === "ram" || device.kind === "storage" || device.nativeComputeSupported,
+    const nativeCompute = nativeDeviceComputeSupported(device, demand.nativeComputeArchitecture);
+    const projection = deviceProjectionSupported(device);
+    const cooperativeTransport = deviceTensorTransportSupported(device);
+    const selected = selections.get(device.id) ?? { deviceId: device.id, enabled: defaultDeviceAllocationEnabled(device),
       mode: "auto" as const, percent: 90, autoIncrease: false };
     let capacity = device.totalBytes, reserve = 0, ceiling = 0;
     if (device.kind === "ram") {
@@ -131,8 +161,30 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
       capacityBytes: capacity, ceilingBytes: enabled ? ceiling : 0, currentlyAvailableBytes: device.availableBytes,
       reserveBytes: reserve, selection: selected.mode, autoIncrease: selected.autoIncrease,
       ...(capacity === null ? { reason: "capacity-unavailable" } : {}) };
+    const demandBytes = demand.deviceDemandBytes?.[device.id];
+    const autoIncrease = enabled && selected.autoIncrease && (device.kind !== "storage" || settings.allowStorageSpill && settings.autoIncreaseStorage);
+    if (autoIncrease && capacity !== null) {
+      let safeCapacity = device.kind === "ram" ? Math.min(capacity, demand.systemRamMaximumBytes ?? demand.systemRamBudgetBytes)
+        : Math.max(0, capacity - reserve);
+      if (device.kind !== "ram" && device.memoryGroupId === "ram:system") safeCapacity = Math.min(safeCapacity,
+        demand.systemRamMaximumBytes ?? demand.systemRamBudgetBytes);
+      if (device.recommendedLimitBytes != null) safeCapacity = Math.min(safeCapacity, device.recommendedLimitBytes);
+      if (device.kind === "ram") budget.reserveBytes = Math.max(0, (device.totalBytes ?? 0) - safeCapacity);
+      budget.baselineCeilingBytes = budget.ceilingBytes;
+      budget.authorizedMaximumBytes = safeCapacity;
+      if (demandBytes !== undefined) {
+        const increase = demandAllocationIncrease({ currentCeilingBytes: budget.ceilingBytes, capacityBytes: safeCapacity,
+          authorizedMaximumBytes: safeCapacity, requiredBytes: demandBytes, enabled, autoIncrease });
+        budget.ceilingBytes = increase.ceilingBytes;
+        budget.effectivePercent = increase.effectivePercent;
+        budget.demandAutoIncrease = increase;
+        if (!increase.fitsSelectedMargin) blockers.push(`${device.label}: workload needs more capacity than its opt-in maximum can provide below the 90% lock.`);
+      }
+    } else if (demandBytes !== undefined && demandBytes > 0 && (!enabled || demandBytes > budget.ceilingBytes)) {
+      blockers.push(`${device.label}: requested demand does not fit its selected ceiling; automatic increase is not enabled.`);
+    }
     const retainedStorage = retainedContextPools(topology, [budget]).length > 0;
-    if (enabled && device.kind !== "storage" && !device.nativeComputeSupported && !acknowledgedFallback && !retainedStorage)
+    if (enabled && device.kind !== "storage" && !nativeCompute && !projection && !acknowledgedFallback && !retainedStorage && !cooperativeTransport)
       blockers.push(`${device.label}: its native compute backend and retained-context storage interface are unavailable.`);
     // Storage permission does not activate a regional route or label CUDA
     // packed arithmetic native. A supported compute device is still required.
@@ -140,7 +192,13 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
   });
   const devices = new Map(topology.devices.map((device) => [device.id, device]));
   for (const selection of settings.allocations) if (selection.enabled && !devices.has(selection.deviceId)) blockers.push(`Selected device ${selection.deviceId} is unavailable.`);
-  if (!budgets.some((budget) => budget.enabled && budget.kind !== "storage" && devices.get(budget.deviceId)!.nativeComputeSupported)) blockers.push("Select a supported execution device.");
+  if (budgets.some(budget => budget.enabled && (devices.get(budget.deviceId)?.projectionOnly
+        || !nativeDeviceComputeSupported(devices.get(budget.deviceId)!, demand.nativeComputeArchitecture)
+          && devices.get(budget.deviceId)?.memoryGroupId === "ram:system"
+          && deviceTensorTransportSupported(devices.get(budget.deviceId)!)))
+      && !budgets.some(budget => budget.enabled && devices.get(budget.deviceId)?.kind === "ram"))
+    blockers.push("CPU co-processors require the existing system RAM allocation for the canonical brain.");
+  if (!budgets.some((budget) => budget.enabled && budget.kind !== "storage" && nativeDeviceComputeSupported(devices.get(budget.deviceId)!, demand.nativeComputeArchitecture))) blockers.push("Select a supported execution device.");
   const executionBlockers = [...blockers];
   const memoryGroupCeilings: Record<string, number> = Object.create(null);
   const physicalGroups = new Map<string, number>();
@@ -148,11 +206,13 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
   const storageGroups = new Map<string, number>();
   for (const budget of budgets) {
     const device = devices.get(budget.deviceId)!;
-    if (device.kind !== "storage" && device.totalBytes !== null) physicalGroups.set(device.memoryGroupId, Math.max(physicalGroups.get(device.memoryGroupId) ?? 0, device.totalBytes));
+    const unknownRocmPool = device.backend === "cuda" && device.unifiedMemory === null
+      && device.memoryGroupId === "rocm:physical-unverified";
+    if (device.kind !== "storage" && device.totalBytes !== null && !unknownRocmPool) physicalGroups.set(device.memoryGroupId, Math.max(physicalGroups.get(device.memoryGroupId) ?? 0, device.totalBytes));
     if (!budget.enabled) continue;
     memoryGroupCeilings[budget.memoryGroupId] = Math.max(memoryGroupCeilings[budget.memoryGroupId] ?? 0, budget.ceilingBytes);
     const groups = budget.kind === "storage" ? storageGroups : memoryGroups;
-    groups.set(budget.memoryGroupId, Math.max(groups.get(budget.memoryGroupId) ?? 0, budget.ceilingBytes));
+    if (!unknownRocmPool) groups.set(budget.memoryGroupId, Math.max(groups.get(budget.memoryGroupId) ?? 0, budget.ceilingBytes));
   }
   const sum = (values: Iterable<number>) => { let total = 0; for (const value of values) total += value; if (!Number.isSafeInteger(total)) throw new Error("Resource capacity exceeds exact integer accounting."); return total; };
   const physicalMemoryCapacityBytes = sum(physicalGroups.values());
@@ -164,18 +224,8 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
   const maximum = Math.floor(spendable / demand.contextBytesPerToken);
   if (fixed > usable) blockers.push("The weighted model and fixed runtime reserve do not fit the selected pools.");
   if (demand.requestedContextTokens > maximum) blockers.push("The requested context, weighted state, and runtime reserve do not fit the selected pools.");
-  const transferRates = new Map(topology.links.map((link) => [`${link.from}>${link.to}`, link.measurement?.bytesPerSecond]));
-  const effectiveSpeed = (id: string) => {
-    const device = devices.get(id)!;
-    const local = device.measurement?.bytesPerSecond;
-    if (!local) return 0;
-    if (device.kind === "ram" || device.kind === "storage") return local;
-    const transfer = transferRates.get(`ram:system>${id}`);
-    return transfer ? 1 / (1 / local + 1 / transfer) : 0;
-  };
-  const placementOrder = budgets.filter((budget) => budget.enabled && budget.ceilingBytes > 0).map((budget) => budget.deviceId)
-    .sort((a, b) => effectiveSpeed(b) - effectiveSpeed(a) || a.localeCompare(b));
-  return { version: 1, topologyMeasuredAt: topology.measuredAt, budgets, placementOrder, memoryGroupCeilings,
+  const tiering = planMemoryTiering(topology, budgets);
+  return { version: 1, topologyMeasuredAt: topology.measuredAt, budgets, placementOrder: tiering.placementOrder, tiering, memoryGroupCeilings,
     physicalMemoryCapacityBytes, selectedMemoryCapacityBytes, selectedStorageCapacityBytes,
     projectedContextMaximumTokens: maximum, maximumBasis: "weighted-state-and-reserves-deduplicated-physical-pools",
     automaticContextTokens: Math.min(maximum, demand.requestedContextTokens), fits: blockers.length === 0, blockers, executionBlockers };

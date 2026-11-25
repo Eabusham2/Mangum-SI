@@ -13,6 +13,7 @@ import math
 import mmap
 import os
 import struct
+import sys
 import tempfile
 import threading
 import uuid
@@ -25,7 +26,9 @@ from typing import Any, Callable, Iterator, Optional
 
 import torch
 from .bounded_tensor_io import TRANSFER_BYTES
-from .offload import NeuralStateResourcePause
+from .native_core_paging import _NativeFileReceipt, _keep_native_spill_stop, _native_file_identity, _native_no_link, _native_parent
+from .offload import NeuralStateResourcePause, _POLICY_RESOURCE_LEASE_NATIVE_CLASS
+from .shared_resource_ledger import SharedAllocationLease
 
 MATRIX_FIELDS = ("_packed_weights", "eligibility_accumulator", "stability", "uses")
 WEIGHTED_MATRIX_FIELDS = (*MATRIX_FIELDS, "_connection_state")
@@ -176,6 +179,16 @@ def update_historical_tensor_checksum(digest, tensor, owner):
         position += source.numel()
 
 
+@dataclass(eq=False)
+class _RouterBackingReceipt:
+    file: _NativeFileReceipt
+    lease: Any = None
+    mapped: bool = False
+    committed: bool = False
+    release_acknowledged: bool = False
+    retiring: bool = False
+
+
 @dataclass
 class _Backing:
     owner: Any
@@ -187,6 +200,7 @@ class _Backing:
     version: int = 0
     loaded: bool = True
     pointer: int = 0
+    receipt: Optional[_RouterBackingReceipt] = None
 
 
 class RouterStatePager:
@@ -197,6 +211,7 @@ class RouterStatePager:
         parent = Path(directory)
         parent.mkdir(parents=True, exist_ok=True)
         self.directory = Path(tempfile.mkdtemp(prefix="router-session-", dir=str(parent)))
+        self._directory_identity = _native_file_identity(self.directory.lstat())
         self.hot_bytes, self.tile_bytes = max(0, int(hot_bytes)), max(0, int(tile_bytes))
         self.journal_ram_bytes = max(0, int(journal_ram_bytes))
         self.policy, self.budget_provider, self.cancelled = resource_policy, budget_provider, cancelled
@@ -205,13 +220,16 @@ class RouterStatePager:
         self._heap_owned_bytes = 0
         self._lock = threading.RLock()
         self._active = 0
+        self._closing = False
         self._closed = False
         self.mutation_revision = 0
         self._cleanup: dict[str, Any] = {}
         self._hot_ranges = OrderedDict()
         self._hot_page_bytes = 0
         self._mapping_handles = []
+        self._retiring_backings: dict[Path, _RouterBackingReceipt] = {}
         self._journals = weakref.WeakSet()
+        self._retiring_journals = set()
 
     @property
     def resource_policy(self):
@@ -223,7 +241,7 @@ class RouterStatePager:
         self.policy = value
 
     def check(self):
-        if self._closed:
+        if self._closed or self._closing:
             raise RuntimeError("router state pager is closed")
         if self.cancelled is not None and self.cancelled():
             raise InterruptedError("router operation cancelled at an exact tile boundary")
@@ -238,11 +256,11 @@ class RouterStatePager:
                 raise NeuralStateResourcePause(operation + " paused before allocation", status)
         return nullcontext()
 
-    def spill(self, amount: int, operation: str, path: Path):
+    def spill(self, amount: int, operation: str, path: Path, *, _bind_path=True):
         reserve = getattr(self.policy, "reserve_spill", None)
         if callable(reserve):
             lease = reserve(int(amount), operation)
-            lease.bind_path(path)
+            if _bind_path: lease.bind_path(path)
             return lease
         if self.policy is not None:
             self.policy.require_disk(int(amount), operation)
@@ -274,11 +292,11 @@ class RouterStatePager:
         token = _CONSTRUCTION.set((self, bool(loading)))
         try:
             yield self
-        except BaseException:
+        except BaseException as error:
             for key in tuple(set(self._entries) - prior):
                 entry = self._remove_entry(key)
                 entry.owner._buffers[entry.name] = None
-                self._retire(entry)
+                self._retire_after_error(entry, error)
             raise
         finally:
             _CONSTRUCTION.reset(token)
@@ -338,62 +356,94 @@ class RouterStatePager:
                 # Sparse newly truncated pages already contain zero bytes.
             entry.version = int(value._version)
             return value
-        except BaseException:
+        except BaseException as error:
             self._remove_entry((id(owner), name))
-            self._retire(entry)
+            self._retire_after_error(entry, error)
             raise
 
     def _map(self, entry, shape, dtype):
+        custody = _RouterBackingReceipt(_NativeFileReceipt(self.directory.absolute()))
         place = getattr(self.policy, "allocate_spill_file", None)
-        lease = place(entry.logical, "mutable router/control backing", ".router-page", cancelled=self.check) if callable(place) else None
-        if lease is not None:
+        purpose = "mutable router/control backing"
+        lease = place(entry.logical, purpose, ".router-page", cancelled=self.check) if callable(place) else None
+        placed = lease is not None
+        if placed:
             path = lease.path
-            allocation_upper_bound = lease.promised_bytes
         else:
+            info = self.directory.lstat()
+            if not _native_no_link(info, directory=True) or _native_file_identity(info) != self._directory_identity:
+                raise ValueError("router session directory identity changed before allocation")
             path = self.directory / (uuid.uuid4().hex + ".router-page")
             allocation_upper_bound = promised_bytes(entry.logical) + 65536
-            lease = self.spill(allocation_upper_bound, "mutable router/control backing", path)
-        descriptor = None
+            reserve = getattr(self.policy, "reserve_spill", None)
+            if callable(reserve): lease = reserve(allocation_upper_bound, purpose)
+            elif self.policy is not None: self.policy.require_disk(allocation_upper_bound, purpose)
+        custody.file.path, custody.lease = path.absolute(), lease
         mapping = None
         was_current_heap = False
+        open_attempted = False
         try:
-            descriptor = lease.open() if callable(getattr(lease, "open", None)) else os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            os.ftruncate(descriptor, entry.logical)
-            mapping = mmap.mmap(descriptor, entry.logical, access=mmap.ACCESS_WRITE)
+            if not placed and lease is not None: lease.bind_path(path)
+            opener = getattr(lease, "open", None)
+            open_attempted = True
+            descriptor = opener() if callable(opener) else os.open(path,
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                custody.file.capture(descriptor)
+                if not placed and custody.file.parent_identity != self._directory_identity:
+                    custody.file.parent_identity = self._directory_identity  # No authority in a replacement directory.
+                    raise ValueError("router session directory identity changed during allocation")
+                try: os.ftruncate(descriptor, entry.logical)
+                except BaseException as error:
+                    try: custody.file.resized(descriptor, os.fstat(descriptor).st_size)
+                    except BaseException as cleanup:
+                        if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
+                    raise
+                custody.file.resized(descriptor, entry.logical)
+                mapping = mmap.mmap(descriptor, entry.logical, access=mmap.ACCESS_WRITE)
+                if lease is not None:
+                    weakref.finalize(mapping, self._mapped_backing_closed, weakref.ref(self), custody)
+                    custody.mapped = True
+            except BaseException as error:
+                try: os.close(descriptor)
+                except BaseException as cleanup:
+                    if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
+                raise
+            else: os.close(descriptor)
+            self._require_backing(custody)
+            if lease is not None:
+                lease.commit(allocated_bytes(path, entry.logical), path=path, promised_bytes=promised_bytes(entry.logical), retain_open_backing=True)
+                custody.committed = True
+            self._require_backing(custody)
             value = torch.frombuffer(mapping, dtype=dtype).reshape(shape)
             was_current_heap = self._entries.get((id(entry.owner), entry.name)) is entry and entry.path is None
             if was_current_heap:
                 self._heap_owned_bytes -= entry.logical
-            entry.path, entry.mapping, entry.lease = path, mapping, lease
+            entry.path, entry.mapping, entry.lease, entry.receipt = path, mapping, lease, custody
             entry.pointer = value.untyped_storage().data_ptr()
             self._mapped_entries[entry.pointer] = entry
             _MAPPED[value.untyped_storage().data_ptr()] = self
             self._mapping_handles.append((weakref.ref(mapping), entry.logical, path))
-            if lease is not None:
-                lease.commit(allocated_bytes(path, entry.logical), path=path, promised_bytes=promised_bytes(entry.logical), retain_open_backing=True)
-                if hasattr(lease, "backing_closed"):
-                    weakref.finalize(mapping, lease.backing_closed)
             return value
-        except BaseException:
+        except BaseException as error:
             if entry.pointer:
                 _MAPPED.pop(entry.pointer, None)
                 self._mapped_entries.pop(entry.pointer, None)
             if was_current_heap:
                 self._heap_owned_bytes += entry.logical
-            entry.path = entry.mapping = entry.lease = None
+            entry.path = entry.mapping = entry.lease = entry.receipt = None
             entry.pointer = 0
-            # Do not force-close a tensor-exported map on a failed commit.
-            # Keep its inode charged until the last temporary/export dies.
-            if mapping is not None:
-                def release_failed_backing():
-                    self._remove_backing(path, lease)
-                weakref.finalize(mapping, release_failed_backing)
-            else:
-                self._remove_backing(path, lease)
+            # A returned descriptor is the only authority to remove a name.
+            # Keep even an ambiguous failed opener without adopting its path.
+            custody.file.unopened_lease_only = not open_attempted
+            self._retiring_backings[custody.file.path] = custody
+            try:
+                self._finish_backing_retirement(custody)
+                if custody.file.path in self._retiring_backings: error.retirement_owner = self
+            except BaseException as cleanup:
+                cleanup.retirement_owner = self
+                if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
             raise
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
 
     def heap_bytes(self):
         return self._heap_owned_bytes
@@ -409,6 +459,7 @@ class RouterStatePager:
         if end <= begin:
             return
         entry.mapping.flush(begin, end - begin)
+        self._require_backing(entry.receipt)
         refresh = getattr(entry.lease, "refresh_physical", None)
         if callable(refresh):
             refresh()
@@ -460,10 +511,19 @@ class RouterStatePager:
     def flush(self):
         self._observe_mutations()
         for entry in self._entries.values():
-            if entry.mapping is not None:
-                entry.mapping.flush()
-                if entry.lease is not None:
-                    entry.lease.commit(allocated_bytes(entry.path, entry.logical), path=entry.path, promised_bytes=promised_bytes(entry.logical), retain_open_backing=True)
+            self._flush_backing(entry)
+
+    def _flush_backing(self, entry, *, closing=False):
+        if entry.mapping is None: return
+        # mmap.flush still targets the actual open descriptor. Quota uses a
+        # pathname, so a lost name must not rebind it to a replacement inode.
+        entry.mapping.flush()
+        if not entry.receipt.file.current():
+            if closing: return
+            raise ValueError("router backing lost its original named file")
+        if entry.lease is not None:
+            entry.lease.commit(allocated_bytes(entry.path, entry.logical), path=entry.path,
+                promised_bytes=promised_bytes(entry.logical), retain_open_backing=True)
 
     def cool_to_budget(self):
         if self._active:
@@ -487,9 +547,9 @@ class RouterStatePager:
                     # The old heap destination is still live until publication.
                     # Do not retain an additional mmap hot working set here.
                     self._evict_hot(0)
-            except BaseException:
+            except BaseException as error:
                 self._register_entry(entry)
-                self._retire(pending)
+                self._retire_after_error(pending, error)
                 raise
             entry.owner._buffers[entry.name] = target
             pending.version = int(target._version)
@@ -525,13 +585,14 @@ class RouterStatePager:
 
     def release_owner(self, owner):
         """Retire an exact replaced population only after all jobs quiesce."""
-        if self._active:
-            raise RuntimeError("router owner retirement requires all operations to finish")
-        for name in WEIGHTED_MATRIX_FIELDS:
-            entry = self._remove_entry((id(owner), name))
-            if entry is not None:
-                owner._buffers[entry.name] = None
-                self._retire(entry)
+        with self._lock:
+            if self._active or self._closing:
+                raise RuntimeError("router owner retirement requires all operations to finish")
+            for name in WEIGHTED_MATRIX_FIELDS:
+                entry = self._remove_entry((id(owner), name))
+                if entry is not None:
+                    owner._buffers[entry.name] = None
+                    self._retire(entry)
 
     def discard_unpublished_owner(self, owner):
         """Unwind only a newly staged sparse block under the operation lock.
@@ -552,11 +613,28 @@ class RouterStatePager:
 
     def status(self):
         self._mapping_handles = [handle for handle in self._mapping_handles if handle[0]() is not None]
+        allocated = unknown = 0
+        for entry in self._entries.values():
+            if entry.path is None: continue
+            try: info = entry.path.lstat()
+            except OSError: info = None
+            if info is None or not entry.receipt.file.matches(info): unknown += entry.logical
+            else: allocated += max(0, int(info.st_blocks) * 512) if hasattr(info, "st_blocks") else entry.logical
+        cleanup = dict(self._cleanup)
+        if self._retiring_backings:
+            cleanup["pendingMappedBackingRetirements"] = len(self._retiring_backings)
+            held = [str(path) for path, custody in self._retiring_backings.items() if not custody.file.unlinked]
+            if held: cleanup["osHeldFiles"] = list(dict.fromkeys([*cleanup.get("osHeldFiles", ()), *held]))
+        if self._retiring_journals:
+            cleanup["pendingJournalRetirements"] = len(self._retiring_journals)
+            held = sorted(str(journal.path) for journal in self._retiring_journals
+                if journal.path is not None and not journal._receipt.unlinked)
+            if held: cleanup["osHeldFiles"] = list(dict.fromkeys([*cleanup.get("osHeldFiles", ()), *held]))
         return {"mode": "ram-first-tiled-router-mutable-controls", "cpuHeapBytes": self.heap_bytes(),
                 "registeredFieldOwners": len({key[0] for key in self._entries}),
                 "registeredStateBytes": sum(entry.logical for entry in self._entries.values()),
                 "mappedLogicalBytes": sum(entry.logical for entry in self._entries.values() if entry.path),
-                "mappedAllocatedBytes": sum(allocated_bytes(entry.path, entry.logical) for entry in self._entries.values() if entry.path),
+                "mappedAllocatedBytes": allocated, "mappedUnknownBackingLogicalBytes": unknown,
                 "mappedPromisedBytes": sum(promised_bytes(entry.logical) for entry in self._entries.values() if entry.path),
                 "tileBytes": self.tile_bytes, "journalRamBytes": self.journal_ram_bytes,
                 "mappedHotRetainedBytesEstimate": self._hot_page_bytes,
@@ -565,18 +643,62 @@ class RouterStatePager:
                 "hotTargetBytes": self.hot_bytes, "activeOperations": self._active,
                 "rollbackJournalBytes": sum(journal.bytes_written for journal in self._journals),
                 "rollbackFailureRetained": any(journal.rollback_failed for journal in self._journals),
-                "checkpointWritableMapped": False, "closed": self._closed, "cleanup": dict(self._cleanup)}
+                "checkpointWritableMapped": False, "closed": self._closed, "cleanup": cleanup}
 
-    def _remove_backing(self, path, lease):
+    @staticmethod
+    def _require_backing(custody):
+        if custody is None or not custody.file.current():
+            raise ValueError("router backing lost its original named file")
+
+    def _finish_backing_retirement(self, custody):
+        receipt, lease = custody.file, custody.lease
+        if self._retiring_backings.get(receipt.path) is not custody or custody.retiring: return False
+        custody.retiring = True
         try:
-            owns = getattr(lease, "owns_path", None)
-            if callable(owns) and not owns(path):
-                raise ValueError("router backing lost its selected-drive identity")
-            path.unlink(missing_ok=True)
-            if lease is not None:
-                lease.release()
-        except (OSError, ValueError):
-            self._cleanup.setdefault("osHeldFiles", []).append(str(path))
+            if receipt.unopened_lease_only:
+                release = getattr(lease, "release_unopened_spill", None)
+                if lease is not None and (not callable(release) or release(receipt.path) is not True): return False
+            else:
+                owns = getattr(lease, "owns_path", None)
+                if not receipt.unlinked and callable(owns):
+                    try:
+                        if not owns(receipt.path): return False
+                    except InterruptedError: raise
+                    except (OSError, ValueError): return False
+                if not receipt.unlink(): return False
+                if custody.mapped and not receipt.mapping_closed and not custody.committed:
+                    return True  # Failed or unacknowledged commit: hold the exact promise until the mmap dies.
+                if custody.mapped and receipt.mapping_closed and not receipt.backing_acknowledged:
+                    closed = getattr(lease, "backing_closed", None)
+                    if callable(closed): closed()
+                    receipt.backing_acknowledged = True
+                if lease is not None and not custody.release_acknowledged:
+                    lease.release()
+                    custody.release_acknowledged = True
+                if custody.mapped and not receipt.backing_acknowledged:
+                    return True  # Positively unlinked; its live mapping still owns the charge.
+            self._retiring_backings.pop(receipt.path)
+            if not self._retiring_backings: self._cleanup.pop("mappedBackingRetirementError", None)
+            return True
+        finally:
+            custody.retiring = False
+
+    @staticmethod
+    def _mapped_backing_closed(pager_ref, custody):
+        receipt = custody.file
+        receipt.mapping_closed = True
+        # Losing the mmap is not proof that an externally moved file is gone.
+        if not receipt.unlinked: return
+        pager = pager_ref()
+        if pager is None:
+            closed = getattr(custody.lease, "backing_closed", None)
+            if callable(closed): closed()
+            return
+        with pager._lock:
+            try: pager._finish_backing_retirement(custody)
+            except Exception as error:
+                # The original receipt survives for a subsequent close().
+                pager._cleanup["mappedBackingRetirementError"] = type(error).__name__
 
     def _retire(self, entry):
         if entry.pointer:
@@ -587,29 +709,53 @@ class RouterStatePager:
                 cached = self._hot_ranges.pop((entry.pointer, position), None)
                 if cached is not None:
                     self._hot_page_bytes -= cached[1] + 128
-        if entry.path is not None:
-            self._remove_backing(entry.path, entry.lease)
+        if entry.receipt is not None:
+            self._retiring_backings[entry.receipt.file.path] = entry.receipt
+            self._finish_backing_retirement(entry.receipt)
         # Tensor exports keep their mmap alive. Never force-close it.
 
+    def _retire_after_error(self, entry, error):
+        try: self._retire(entry)
+        except BaseException as cleanup:
+            cleanup.retirement_owner = self
+            if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
+
     def close(self):
-        if self._active:
-            raise RuntimeError("router cleanup requires all operations to finish")
-        self.flush()
-        for journal in tuple(self._journals):
-            journal.discard_after_quiescence()
-        for entry in tuple(self._entries.values()):
-            entry.owner._buffers[entry.name] = None
-            self._retire(entry)
-        self._entries.clear()
-        self._mapped_entries.clear()
-        self._heap_owned_bytes = 0
-        self._hot_ranges.clear(); self._hot_page_bytes = 0
-        self._closed = True
-        try:
-            self.directory.rmdir()
-        except OSError:
-            self._cleanup["sessionDirectoryRetained"] = str(self.directory)
-        return self.status()
+        with self._lock:
+            if self._active or self._closing:
+                raise RuntimeError("router cleanup requires all operations to finish")
+            self._closing = True
+            try:
+                for custody in tuple(self._retiring_backings.values()):
+                    self._finish_backing_retirement(custody)
+                self._observe_mutations()
+                for entry in self._entries.values():
+                    self._flush_backing(entry, closing=True)
+                for journal in tuple(self._journals):
+                    journal.discard_after_quiescence()
+                for key in tuple(self._entries):
+                    entry = self._remove_entry(key)
+                    entry.owner._buffers[entry.name] = None
+                    self._retire(entry)
+                    # Do not count the last close-loop local as an export.
+                    del entry
+                self._mapped_entries.clear()
+                self._hot_ranges.clear(); self._hot_page_bytes = 0
+                self._closed = True
+                try:
+                    info = self.directory.lstat()
+                    if not _native_no_link(info, directory=True) or _native_file_identity(info) != self._directory_identity:
+                        raise OSError("router session directory identity changed")
+                    self.directory.rmdir()
+                except FileNotFoundError:
+                    self._cleanup.pop("sessionDirectoryRetained", None)
+                except OSError:
+                    self._cleanup["sessionDirectoryRetained"] = str(self.directory)
+                else:
+                    self._cleanup.pop("sessionDirectoryRetained", None)
+                return self.status()
+            finally:
+                self._closing = False
 
 
 class RouterMutationJournal:
@@ -624,6 +770,10 @@ class RouterMutationJournal:
         self.ram_used = 0
         self.path = None
         self.file = None
+        self._receipt = None
+        self._opening_started = False
+        self._anchor_lease = None
+        self._retiring = self._closing_requested = self._closed = False
         self.last_lease = None
         self.failed_lease = None
         self.bytes_written = 0
@@ -665,24 +815,66 @@ class RouterMutationJournal:
                 self._append(record)
 
     def capture(self, name, r0=0, r1=1, c0=None, c1=None):
+        if self._closing_requested or self.failed_lease is not None or self.rollback_failed:
+            raise RuntimeError("router rollback capture cannot replace a closed or failed journal")
         return self._capture(name, r0, r1, c0, c1)
 
     def _ensure_file(self):
         if self.path is None:
-            self.path = self.pager.directory / (uuid.uuid4().hex + ".rollback")
+            path = (self.pager.directory / (uuid.uuid4().hex + ".rollback")).absolute()
+            self.path, self._receipt = path, _NativeFileReceipt(path)
+
+    def _require_original(self):
+        if self._receipt.parent_identity != self.pager._directory_identity or not self._receipt.current():
+            raise ValueError("router rollback lost its original named backing")
+
+    def _open_backing(self):
+        descriptor = None
+        try:
+            with _native_parent(self.path) as (parent, identity):
+                if identity != self.pager._directory_identity:
+                    raise ValueError("router rollback lost its original parent before open")
+                self._opening_started = True
+                flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    descriptor = (os.open(self.path.name, flags, 0o600, dir_fd=parent)
+                                  if parent is not None else os.open(self.path, flags, 0o600))
+                except FileExistsError:
+                    self._opening_started = False  # The exclusive opener did not create this name.
+                    raise
+            self._receipt.capture(descriptor)
+            if self._receipt.parent_identity != self.pager._directory_identity:
+                raise ValueError("router rollback parent changed during open")
+            self.file = os.fdopen(descriptor, "w+b", buffering=0)
+            descriptor = None  # The original open file object owns it now.
+        finally:
+            if descriptor is not None: os.close(descriptor)
+
+    @staticmethod
+    def _native_lease(claim):
+        if type(claim) is _POLICY_RESOURCE_LEASE_NATIVE_CLASS: claim = claim._lease
+        return claim if type(claim) is SharedAllocationLease else None
 
     def _append(self, record):
         name, r0, r1, c0, c1, value = record
         header = json.dumps([name, r0, r1, c0, c1, list(value.shape), str(value.dtype)], separators=(",", ":")).encode()
         payload = memoryview(value.reshape(-1).view(torch.uint8).numpy())
         body_size = 4 + len(header) + len(payload) + 32 + 8
-        old_size = self.file.seek(0, os.SEEK_END) if self.file is not None else 0
-        claim = self.pager.spill(body_size + 65536, "router dirty-tile rollback", self.path)
+        if self.file is not None:
+            self._require_original()
+            old_size = self.file.seek(0, os.SEEK_END)
+            if old_size != self._receipt.size: raise ValueError("router rollback backing extent changed")
+        else:
+            old_size = 0
+        self.failed_lease = claim = self.pager.spill(body_size + 65536, "router dirty-tile rollback", self.path,
+            _bind_path=False)
+        writing = False
         try:
-            if self.file is None:
-                descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                self.file = os.fdopen(descriptor, "w+b", buffering=0)
+            if claim is not None: claim.bind_path(self.path)
+            if self.file is None: self._open_backing()
+            self._require_original()
             digest = hashlib.sha256(header); digest.update(payload)
+            writing = True
             for block in (struct.pack("<I", len(header)), header, payload,
                           digest.digest(), struct.pack("<Q", body_size)):
                 remaining = memoryview(block)
@@ -691,15 +883,34 @@ class RouterMutationJournal:
                     if written is None or written <= 0:
                         raise OSError("router rollback old-byte write was incomplete")
                     remaining = remaining[written:]
+            self._receipt.resized(self.file.fileno(), old_size + body_size)
             if claim is not None:
-                claim.commit(allocated_bytes(self.path, old_size + body_size), path=self.path)
+                if self._native_lease(claim) is not None:
+                    # Keep one held anchor for the original inode, even if
+                    # its name disappears. Later append rows remain non-held
+                    # and the ledger continues superseding them as before.
+                    if self._anchor_lease is None: self._anchor_lease = claim
+                    claim.commit(path=self.path, retain_open_backing=claim is self._anchor_lease,
+                        _expected_file=self._receipt)
+                else:
+                    self._require_original()
+                    info = os.fstat(self.file.fileno())
+                    actual = int(info.st_blocks) * 512 if hasattr(info, "st_blocks") else info.st_size
+                    claim.commit(actual, path=self.path)
+            self._require_original()
+            if claim is not None:
                 self.last_lease = claim
             self.bytes_written += body_size
-        except BaseException:
-            if self.file is not None:
-                self.file.truncate(old_size)
-            if claim is not None:
-                self.failed_lease = claim
+            self.failed_lease = None
+        except BaseException as error:
+            if writing:
+                try:
+                    self.file.truncate(old_size)
+                    self._receipt.resized(self.file.fileno(), old_size)
+                except BaseException as cleanup:
+                    self.rollback_failed = True
+                    cleanup.retirement_owner = self
+                    if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
             raise
 
     def _restore(self, record):
@@ -756,24 +967,69 @@ class RouterMutationJournal:
             raise
 
     def close(self):
+        self._closing_requested = True
         if self.rollback_failed:
             self.owner._router_failed_journal = self
             return
+        if self._closed or self._retiring: return
+        enclosing = sys.exc_info()[1]
+        self._retiring = True
+        try:
+            if self.pager is not None and self._receipt is not None:
+                self.pager._retiring_journals.add(self)
+            self._finish_close()
+        except BaseException as cleanup:
+            cleanup.retirement_owner = self
+            if not _keep_native_spill_stop(enclosing, cleanup, self): raise
+        finally:
+            self._retiring = False
+
+    @staticmethod
+    def _lease_row(native):
+        with native.ledger._transaction() as db:
+            return db.execute("SELECT state,identity,path FROM leases WHERE token=? AND kind='spill'",
+                (native.token,)).fetchone()
+
+    def _retire_claim(self, claim):
+        native = self._native_lease(claim)
+        if claim is self.failed_lease:
+            unopened = getattr(claim, "release_unopened_spill", None)
+            if callable(unopened) and unopened(self.path) is True: return True
+            if native is not None:
+                # A lost commit ACK may have allocated the original token.
+                # Do not run release() on an unverified pending row: that
+                # would adopt an independently created replacement.
+                row = self._lease_row(native)
+                if row is None: return True
+                if row != ("allocated", "%d:%d" % self._receipt.identity[:2], str(self.path)): return False
+        if claim is self._anchor_lease:
+            claim.backing_closed()
+            return native is None or self._lease_row(native) is None
+        claim.release()
+        return True
+
+    def _finish_close(self):
         self.records.clear()
         if self.file is not None:
             self.file.close(); self.file = None
-        if self.path is not None and not self.rollback_failed:
-            try:
-                self.path.unlink(missing_ok=True)
-            except OSError:
-                if self.pager is not None:
-                    self.pager._cleanup.setdefault("osHeldFiles", []).append(str(self.path))
-            if self.failed_lease is not None:
-                self.failed_lease.release()
-            if self.last_lease is not None:
-                self.last_lease.release()
-        self.last_lease = self.failed_lease = None
+        if self._receipt is not None:
+            if self._receipt.identity is None:
+                if self._opening_started: return  # No create proof; never adopt/retire this name.
+                if self.failed_lease is not None:
+                    release = getattr(self.failed_lease, "release_unopened_spill", None)
+                    if not callable(release) or release(self.path) is not True: return
+                    self.failed_lease = None
+            elif self._receipt.parent_identity != self.pager._directory_identity or not self._receipt.unlink():
+                return
+            for name in ("failed_lease", "last_lease", "_anchor_lease"):
+                claim = getattr(self, name)
+                if claim is None: continue
+                if not self._retire_claim(claim): return
+                for alias in ("failed_lease", "last_lease", "_anchor_lease"):
+                    if getattr(self, alias) is claim: setattr(self, alias, None)
         self.bytes_written = 0
+        self._closed = True
+        if self.pager is not None: self.pager._retiring_journals.discard(self)
 
     def discard_after_quiescence(self):
         if self.pager is None or self.pager._active:
@@ -782,5 +1038,10 @@ class RouterMutationJournal:
             self.pager._cleanup["failedRollbackStateDiscardedDuringClose"] = True
         self.rollback_failed = False
         self.close()
-        if getattr(self.owner, "_router_failed_journal", None) is self:
+        if self._closed and getattr(self.owner, "_router_failed_journal", None) is self:
             del self.owner._router_failed_journal
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

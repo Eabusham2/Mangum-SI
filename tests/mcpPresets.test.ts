@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import Ajv from "ajv";
 import { MCP_PRESETS, mcpPresetDraft } from "../src/shared/mcpPresets";
 import { declaredMapCapabilityPack } from "../src/main/mapCapabilityPack";
+import { declaredMapBasemapCapabilityPack } from "../src/main/mapBasemapCapabilityPack";
 import catalog from "../tools/catalog.json";
 
 describe("reviewed provider templates and declared map semantics", () => {
@@ -20,14 +21,20 @@ describe("reviewed provider templates and declared map semantics", () => {
   });
   it("declares real existing actions with valid typed training examples and no claimed execution or hidden persona", () => {
     const pack = declaredMapCapabilityPack(), ajv = new Ajv(); expect(pack.executedHostActions).toBe(false); expect(pack.rewardModel).toBe(false);
-    expect(pack.id).toBe("private-photon-offline-coordinates-1"); expect(pack.sha256).toHaveLength(64);
+    expect(pack.id).toBe("private-photon-offline-coordinates-2"); expect(pack.sha256).toHaveLength(64);
     const ids = new Map(catalog.tools.map(value => [value.id, value]));
-    for (const schema of pack.schemas) { expect(Object.keys(ids.get(schema.id)!.actions)).toEqual(schema.actions);
-      for (const row of pack.records.filter(row => row.toolId === schema.id)) {
+    const allPacks = [pack, declaredMapBasemapCapabilityPack()];
+    const covered = new Map<string, Set<string>>();
+    for (const current of allPacks) for (const schema of current.schemas) {
+      const actions = covered.get(schema.id) ?? new Set<string>();
+      for (const action of schema.actions) { expect(ids.get(schema.id)!.actions).toHaveProperty(action); actions.add(action); }
+      covered.set(schema.id, actions);
+      for (const row of current.records.filter(row => row.toolId === schema.id)) {
         if (row.action === null) throw new Error("A declared map tool example must name its real action.");
         expect(ajv.compile(schema.actionInputSchemas[row.action]!)(row.arguments)).toBe(true);
       }
     }
+    for (const [id, actions] of covered) expect([...actions]).toEqual(Object.keys(ids.get(id)!.actions));
     expect(JSON.stringify(pack)).not.toContain("bearerToken"); expect(JSON.stringify(pack)).not.toContain("systemPrompt");
   });
 });

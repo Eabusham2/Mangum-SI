@@ -7,7 +7,8 @@ import { validateInstanceVoiceSettings, type InstanceVoiceLegacyRequest, type In
 
 /** Metadata/settings only. Never starts, loads, trains or waits on a neural writer. */
 export class InstanceVoiceService {
-  constructor(private readonly repository: Pick<BrainRepository, "brainDirectory" | "voiceParameterEvidence">) {}
+  constructor(private readonly repository: Pick<BrainRepository, "brainDirectory" | "voiceParameterEvidence">,
+    private readonly currentPerformance?: Pick<import("./clockService").ClockService, "recentGenerationTps">) {}
   private async root(brainId: string): Promise<string> {
     const root = this.repository.brainDirectory(brainId), directory = await lstat(root);
     if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("Voice preferences require an owned instance directory.");
@@ -17,12 +18,13 @@ export class InstanceVoiceService {
   }
   async preferences(brainId: string): Promise<InstanceVoiceSnapshot> {
     const preferences = await instanceVoicePreferences(await this.root(brainId), brainId);
+    const recentGenerationTps = this.currentPerformance?.recentGenerationTps(brainId) ?? null;
     try {
       const evidence = await this.repository.voiceParameterEvidence(brainId);
-      return { ...preferences, parameterEvidence: evidence,
+      return { ...preferences, parameterEvidence: evidence, recentGenerationTps,
         parameterDetail: "Logical parameters measured by the native brain and bound to its current committed runtime card/checkpoint; not an advertised architecture size." };
     } catch {
-      return { ...preferences, parameterEvidence: null,
+      return { ...preferences, parameterEvidence: null, recentGenerationTps,
         parameterDetail: "Verified committed native parameter accounting is not available yet. Automatic output remains unresolved; a manual route can be selected without assuming a model size." };
     }
   }

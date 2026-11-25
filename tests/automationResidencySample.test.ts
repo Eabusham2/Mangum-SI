@@ -5,8 +5,16 @@ vi.mock("node:child_process", async () => {
   const { promisify } = await import("node:util");
   return { execFile: Object.assign(() => {}, { [promisify.custom]: (...args: unknown[]) => execute(...args) }) };
 });
-import { automationResidencySample, automationResidentBytes } from "../src/main/automationResources";
+import { automationResidencyByPid, automationResidencySample, automationResidentBytes } from "../src/main/automationResources";
 afterEach(() => { vi.restoreAllMocks(); execute.mockReset(); });
+
+it("returns exact per-PID bytes from one bounded Windows inventory without extra OS probes", async () => {
+  execute.mockResolvedValue({ stdout: "333 30\r\n111 20\r\n", stderr: "" });
+  const probe = vi.spyOn(process, "kill").mockImplementation(() => { throw new Error("No real or fallback process probe expected"); });
+  expect(await automationResidencyByPid([333, 111, 333], "win32")).toEqual({ byPid: { "111": 20, "333": 30 }, requestedProcessCount: 2, sampledProcessCount: 2 });
+  expect(execute).toHaveBeenCalledExactlyOnceWith("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ids=@(333,111); Get-Process -Id $ids -ErrorAction SilentlyContinue | ForEach-Object { '{0} {1}' -f $_.Id,$_.WorkingSet64 }"], { timeout: 3000, maxBuffer: 65536 });
+  expect(probe).not.toHaveBeenCalled();
+});
 
 it("reports actual observed PID count separately from requested known owners and keeps the old RSS-sum wrapper", async () => {
   execute.mockResolvedValue({ stdout: "111 20\n333 30\n", stderr: "" });

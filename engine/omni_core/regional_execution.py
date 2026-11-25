@@ -22,6 +22,7 @@ from contextlib import contextmanager
 
 
 _BLOCK_CONSUMERS = weakref.WeakKeyDictionary()
+_UNDELIVERED_RESULT_RETIREMENT = weakref.WeakKeyDictionary()
 _BIND_LOCK = threading.RLock()
 _ACTIVE_REGIONAL = contextvars.ContextVar("omni_manual_regional_execution", default=None)
 _TRANSIENT_REGIONAL = contextvars.ContextVar("omni_measured_cached_region_operation", default=None)
@@ -118,6 +119,8 @@ def topology_identity(topology):
             "id", "kind", "backend", "memoryGroupId", "totalBytes", "recommendedLimitBytes",
             "unifiedMemory", "nativeComputeSupported", "unavailableReason")}
             | {"executionDevice": canonical_device(item["executionDevice"])})
+        if "nativeComputeArchitectures" in item:
+            devices[-1]["nativeComputeArchitectures"] = copy.deepcopy(item["nativeComputeArchitectures"])
     ids = {item["id"] for item in devices}
     if len(ids) != len(devices):
         raise ValueError("regional topology contains duplicate interfaces")
@@ -131,8 +134,14 @@ def topology_identity(topology):
             "links": sorted(links, key=lambda item: (item["from"], item["to"]))}
 
 
-def regional_block_call(method):
+def regional_block_call(method=None, *, retire_unreturned=None):
     """Actual DecoderBlock entry seam; absent leases keep the original call."""
+    if method is None:
+        return functools.partial(regional_block_call, retire_unreturned=retire_unreturned)
+    if retire_unreturned is not None:
+        # The local method, not an arbitrary tuple slot/object, declares
+        # exactly which returned resources its consumer can retire.
+        _UNDELIVERED_RESULT_RETIREMENT[method] = retire_unreturned
     @functools.wraps(method)
     def wrapped(module, hidden, *args, **kwargs):
         transient = _TRANSIENT_REGIONAL.get()
@@ -144,6 +153,20 @@ def regional_block_call(method):
             return method(module, hidden, *args, **kwargs)
         return consumer.execute(module, method, hidden, args, kwargs)
     return wrapped
+
+
+def _retire_undelivered_regional_result(method, result, args, kwargs, error):
+    if type(result) is not tuple:
+        return
+    try:
+        retire = _UNDELIVERED_RESULT_RETIREMENT.get(method)
+        if retire is not None:
+            retire(result, args, kwargs, error)
+    except BaseException as cleanup:
+        try:
+            error.regional_retirement_error = cleanup
+        except BaseException:
+            pass
 
 
 def bind_regional_blocks(consumer, regions):
@@ -211,6 +234,20 @@ class RegionalExecutionConsumer:
         if type(start) is not int or start < 0 or type(count) is not int or not 1 <= count <= 256:
             raise ValueError("regional descriptor page requires start>=0 and count in1..256")
         current = self.topology()
+        native_routes = {route["deviceId"] for route in self.settings().get("routes", ()) if route.get("executionMode") == "native"}
+        optional = [device for device in current["devices"] if device.get("id") in native_routes
+            and device.get("backend") in {"npu", "tpu", "lpu", "xpu"}
+            and "standard16" not in device.get("nativeComputeArchitectures", ())]
+        if optional:
+            self.quiescent()
+            from .optional_native_execution import require_standard_native_target
+            for device in optional:
+                try: require_standard_native_target(self.policy_identity(), device["executionDevice"], cancelled=self.cancelled)
+                except InterruptedError:
+                    raise
+                except (RuntimeError, ValueError, OSError, TypeError) as error:
+                    if getattr(error, "retirement_owner", None) is not None: raise
+            current = self.topology()
         if topology is not None and topology_identity(topology) != topology_identity(current):
             raise ValueError("main regional topology observation is stale")
         topology = current if topology is None else topology
@@ -247,10 +284,12 @@ class RegionalExecutionConsumer:
                 if route["regionId"] not in self.regions:
                     raise ValueError("regional route is not an exact current registered decoder block")
                 device = devices.get(route["deviceId"])
-                if device is None or device["backend"] not in {"cpu", "mps", "cuda"}:
-                    raise ValueError("regional backend is unavailable; XPU/NPU are not implemented")
+                if device is None or device["backend"] not in {"cpu", "mps", "cuda", "npu", "tpu", "lpu", "xpu"}:
+                    raise ValueError("regional backend is unavailable")
                 if route["executionMode"] == "native":
-                    if device["backend"] not in {"cpu", "mps"} or not device["nativeComputeSupported"]:
+                    optional_native = (device["backend"] in {"npu", "tpu", "lpu", "xpu"}
+                        and "standard16" in device.get("nativeComputeArchitectures", ()))
+                    if device["backend"] not in {"cpu", "mps"} and not optional_native or not device["nativeComputeSupported"]:
                         raise ValueError("regional direct packed backend is unsupported")
                 elif device["backend"] != "cuda" or route.get("acknowledgePackedCpuFallback") is not True:
                     raise ValueError("regional CPU-tile fallback is explicit CUDA-only authority")
@@ -346,28 +385,33 @@ class RegionalExecutionConsumer:
             self._active_calls += 1
             completed = False
             scope = _ACTIVE_REGIONAL.set((self, lease["epoch"], target))
+            result = None
             try:
-                self.admit_compute(module, hidden, target, route)
-                regional_hidden = self._move(hidden, target, "regional decoder input transfer")
-                self._validate_live(module, path)
-                result = method(module, regional_hidden, *args, **kwargs)
-                output = result[0] if isinstance(result, tuple) else result
-                self._validate_live(module, path)
-                output = self._move(output, home, "regional decoder output transfer")
-                self._dispatches += 1
-                self._reason = "active-manual-decoder-regions"
-                completed = True
-                return (output, *result[1:]) if isinstance(result, tuple) else output
-            finally:
-                _ACTIVE_REGIONAL.reset(scope)
-                self._active_calls -= 1
-                self._trace.append({"regionId": path, "executionDevice": target, "callerDevice": home,
-                    "executionMode": route["executionMode"], "completed": completed,
-                    "actualTransferBytes": self._transfer_bytes - transferred,
-                    "estimatedTransferSeconds": (self._estimated_transfer_seconds - estimated_before)
-                        if self._unknown_transfer_costs == unknown_before else None,
-                    "unknownTransferCosts": self._unknown_transfer_costs - unknown_before,
-                    "elapsedSeconds": max(0.0, time.monotonic() - start)})
+                try:
+                    self.admit_compute(module, hidden, target, route)
+                    regional_hidden = self._move(hidden, target, "regional decoder input transfer")
+                    self._validate_live(module, path)
+                    result = method(module, regional_hidden, *args, **kwargs)
+                    output = result[0] if isinstance(result, tuple) else result
+                    self._validate_live(module, path)
+                    output = self._move(output, home, "regional decoder output transfer")
+                    self._dispatches += 1
+                    self._reason = "active-manual-decoder-regions"
+                    completed = True
+                    return (output, *result[1:]) if isinstance(result, tuple) else output
+                finally:
+                    _ACTIVE_REGIONAL.reset(scope)
+                    self._active_calls -= 1
+                    self._trace.append({"regionId": path, "executionDevice": target, "callerDevice": home,
+                        "executionMode": route["executionMode"], "completed": completed,
+                        "actualTransferBytes": self._transfer_bytes - transferred,
+                        "estimatedTransferSeconds": (self._estimated_transfer_seconds - estimated_before)
+                            if self._unknown_transfer_costs == unknown_before else None,
+                        "unknownTransferCosts": self._unknown_transfer_costs - unknown_before,
+                        "elapsedSeconds": max(0.0, time.monotonic() - start)})
+            except BaseException as error:
+                _retire_undelivered_regional_result(method, result, args, kwargs, error)
+                raise
 
     def devices(self):
         return {} if not self.active else {item["executionDevice"]: item["memoryGroupId"] for item in self._lease["routes"].values()}
@@ -406,3 +450,8 @@ def regional_group_admission(usage, limits, target, required):
     group_used = sum(max(0, int(count)) for name, count in usage.items()
                      if name in limits and limits[name]["memoryGroupId"] == group)
     return max(0, int(usage.get(target, 0))) + required <= per_device and group_used + required <= group_limit
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

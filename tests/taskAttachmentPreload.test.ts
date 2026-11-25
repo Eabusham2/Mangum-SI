@@ -56,4 +56,13 @@ describe("task attachment preload boundary", () => {
       [IPC.chat.removeAttachment, "brain-one", "attachment-one"]
     ]));
   });
+
+  it("saves only a retained ID/hash through a native picker, not a renderer-selected destination", async () => {
+    const api = bridge.expose.mock.calls.find(([name]) => name === "omni")?.[1] as OmniApi;
+    await api.chat.attachments.saveCopy!("brain-one", "retained-output", "a".repeat(64));
+    expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.chat.saveAttachmentCopy, "brain-one", "retained-output", "a".repeat(64));
+    const receipt = { format: "omni-chat-output-attachment", version: 1 } as import("../src/shared/taskAttachments").ChatOutputAttachmentReceipt;
+    await api.chat.attachments.outputForUser!("brain-one", receipt);
+    expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.chat.outputAttachmentForUser, "brain-one", receipt);
+  });
 });

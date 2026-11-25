@@ -6,14 +6,19 @@ DFlash2, not its foreign weights or complete diffusion backbone. Verification
 uses real sequential prefix distributions because growable expert routing
 makes one long forward's earlier logits an invalid general verifier.
 
-Only static, no-noise, unmasked research decoding is supported here. Live
-actions, Ponder, UTF-8 publication and cold resume remain on ordinary generate.
+The legacy q/p evaluator supports only static, no-noise, unmasked research
+decoding. TargetOnlySeededSampler separately checks the unchanged native
+sampler's exact CPU RNG/UTF-8 law; it does NOT attest target logits, fork a
+decoder/cache/activity owner or authorize publication. Live actions, Ponder,
+typed commits and cold resume remain on ordinary generate.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import math
+import threading
 
 import torch
 from torch import nn
@@ -21,6 +26,204 @@ from torch.nn import functional as F
 
 from .modalities import PackedTernaryTable
 from .model import PackedAdaptiveBitLinear, RMSNorm, SwiGLU
+from .native_token_sampling import sample_native_token
+from .utf8_text_boundary import Utf8TextBoundary
+
+
+_BOUNDARY_FIELDS = ("remaining", "minimum", "maximum", "ended")
+_BOUNDARY_METHODS = tuple((name, getattr(Utf8TextBoundary, name), getattr(Utf8TextBoundary, name).__code__)
+    for name in ("allowed_token_ids", "accept"))
+
+
+def _boundary_values(boundary):
+    if (type(boundary) is not Utf8TextBoundary or set(boundary.__dict__) != set(_BOUNDARY_FIELDS)
+            or boundary.byte_offset != 3 or boundary.eos_id != 2
+            or any(getattr(getattr(boundary, name), "__func__", None) is not method or method.__code__ is not code
+                for name, method, code in _BOUNDARY_METHODS)
+            or type(boundary.remaining) is not int or not 0 <= boundary.remaining <= 3
+            or type(boundary.minimum) is not int or type(boundary.maximum) is not int
+            or not 0x80 <= boundary.minimum <= boundary.maximum <= 0xBF
+            or type(boundary.ended) is not bool or boundary.ended and boundary.remaining):
+        raise ValueError("seeded research supports only unchanged native UTF-8 boundaries")
+    return tuple(getattr(boundary, name) for name in _BOUNDARY_FIELDS)
+
+
+def _restore_boundary(boundary, values):
+    for name, value in zip(_BOUNDARY_FIELDS, values): boundary.__dict__[name] = value
+
+
+def _prefix_digest(prefix):
+    """Data identity only, NEVER a decoder result/permit/source capability."""
+    if (type(prefix) is not torch.Tensor or prefix.device.type != "cpu" or prefix.dtype != torch.long
+            or prefix.ndim != 2 or prefix.shape[0] != 1 or prefix.shape[1] < 1
+            or not prefix.is_contiguous() or prefix.stride(-1) != 1):
+        raise ValueError("seeded research requires one original contiguous CPU token prefix")
+    version = int(prefix._version)
+    result = hashlib.sha256()
+    result.update(memoryview(prefix.detach().view(torch.uint8).numpy()))
+    if int(prefix._version) != version: raise ValueError("actual target prefix changed during its digest")
+    return result
+
+
+@dataclass(frozen=True)
+class SeededTargetPick:
+    token: torch.Tensor
+    log_probability: float
+    entropy: float
+    accepted: bool
+    correction: bool
+    terminal: bool
+
+
+class TargetOnlySeededSampler:
+    """Research-only target-pick coupling, not a decoder/runtime controller.
+
+    The exclusive caller supplies REAL target logits at each actual prefix,
+    after its genuine forward/typed-commit boundary. This class cannot certify
+    those logits or substitute an activity/cache snapshot. It calls the SAME
+    native sampler once, never q/p acceptance or a proposal RNG. Serial use
+    saves no target compute and is deliberately not a production speedup.
+
+    Only regular CPU Torch generators and canonical built-in UTF-8 state are
+    supported. Device-native/typed ownership needs a separately proved adapter.
+    ``remaining_tokens=None`` preserves ordinary unbounded generation: native
+    UTF-8 completion sees4 each draw, NOT a four-token output cap.
+    """
+    def __init__(self, prefix, generator, *, temperature=.7, top_k=0, noise=0.,
+                 text_boundaries=None, remaining_tokens=None, stop_event=None, admit=None):
+        if (type(generator) is not torch.Generator or generator.device.type != "cpu"
+                or remaining_tokens is not None and (type(remaining_tokens) is not int or remaining_tokens < 1)
+                or stop_event is not None and type(stop_event) is not threading.Event
+                or text_boundaries is not None and (type(text_boundaries) is not list or len(text_boundaries) != 1)):
+            raise ValueError("seeded research needs its exclusive CPU sampler/remaining frontier")
+        initial = generator.get_state()
+        self._original_boundaries = text_boundaries
+        self._boundary_owners = () if text_boundaries is None else tuple(text_boundaries)
+        self._entry_boundaries = tuple(_boundary_values(value) for value in self._boundary_owners)
+        self._prefix = _prefix_digest(prefix)
+        self._length = int(prefix.shape[1])
+        self._owner, self._initial, self._thread = generator, initial, threading.get_ident()
+        if admit is not None: admit(initial.numel() * initial.element_size() * 3 + 4096,
+            "strict seeded target sampler research state")
+        self._entry_prefix, self._entry_length = self._prefix.copy(), self._length
+        self._private = torch.Generator(device="cpu"); self._private.set_state(initial)
+        self._boundaries = None if text_boundaries is None else [Utf8TextBoundary()]
+        if self._boundaries is not None: _restore_boundary(self._boundaries[0], self._entry_boundaries[0])
+        self._remaining, self._stop = remaining_tokens, stop_event
+        self._sampling = dict(temperature=float(temperature), top_k=int(top_k), noise=float(noise))
+        self.steps = self.accepted = 0
+        self.finished = self.closed = self.committed = self.aborted = False
+        self._busy = False
+        # Admission may invoke owner callbacks. Never adopt a changed
+        # prefix, generator, or wire boundary as the entry to a private round.
+        if stop_event is not None and stop_event.is_set(): raise DraftEvaluationInterrupted("seeded sampler stopped during admission")
+        if admit is not None and (prefix.shape != (1, self._entry_length)
+                or _prefix_digest(prefix).digest() != self._entry_prefix.digest()):
+            raise ValueError("actual target prefix changed during seeded sampler admission")
+        self._require_owner()
+
+    def _require_owner(self):
+        if threading.get_ident() != self._thread: raise RuntimeError("seeded sampler crossed its exclusive owner thread")
+        if not torch.equal(self._owner.get_state(), self._initial):
+            raise RuntimeError("original sampler owner advanced during private verification")
+        if self._original_boundaries is not None:
+            if (type(self._original_boundaries) is not list or len(self._original_boundaries) != 1
+                    or self._original_boundaries[0] is not self._boundary_owners[0]
+                    or tuple(_boundary_values(value) for value in self._boundary_owners) != self._entry_boundaries):
+                raise RuntimeError("original UTF-8 owner advanced during private verification")
+
+    @torch.no_grad()
+    def sample(self, actual_prefix, logits, proposed_token):
+        if threading.get_ident() != self._thread: raise RuntimeError("seeded sampler crossed its exclusive owner thread")
+        if self._busy: raise RuntimeError("seeded sampler cannot reenter its active transaction")
+        if self.closed or self.finished: raise RuntimeError("seeded target round has no unconsumed prefix")
+        self._busy = True
+        try:
+            self._require_owner()
+            if self._stop is not None and self._stop.is_set(): raise DraftEvaluationInterrupted("seeded sampler stopped")
+            incoming = _prefix_digest(actual_prefix)
+            if actual_prefix.shape != (1, self._length) or incoming.digest() != self._prefix.digest():
+                raise ValueError("sampler readout is not at the expected actual target prefix")
+            if (type(logits) is not torch.Tensor or logits.device.type != "cpu" or not logits.is_floating_point()
+                    or logits.ndim != 2 or logits.shape[0] != 1 or not logits.shape[1]
+                    or proposed_token is not None and (type(proposed_token) is not int or not 0 <= proposed_token < logits.shape[1])):
+                raise ValueError("seeded target pick has another native vocabulary/row")
+            remaining = 4 if self._remaining is None else self._remaining - self.steps
+            if remaining < 1: raise ValueError("seeded sampler passed the actual remaining-token frontier")
+            if self._stop is not None and self._stop.is_set(): raise DraftEvaluationInterrupted("seeded sampler stopped")
+            token, likelihood, entropy = sample_native_token(logits, self._private,
+                **self._sampling, text_boundaries=self._boundaries, remaining_tokens=remaining)
+            token_id = int(token.item())
+            if self._boundaries is not None: self._boundaries[0].accept(token_id)
+            if self._stop is not None and self._stop.is_set(): raise DraftEvaluationInterrupted("seeded sampler stopped")
+            self._prefix.update(memoryview(token.detach().contiguous().view(torch.uint8).numpy()))
+            self._length += 1; self.steps += 1
+            accepted = proposed_token is not None and token_id == proposed_token
+            self.accepted += int(accepted)
+            terminal = token_id == 2
+            self.finished = (not accepted or terminal or self._remaining is not None and self.steps == self._remaining)
+            return SeededTargetPick(token, likelihood, entropy, accepted,
+                proposed_token is not None and not accepted, terminal)
+        except BaseException:
+            self._abort()
+            raise
+        finally:
+            self._busy = False
+
+    def commit(self):
+        if threading.get_ident() != self._thread: raise RuntimeError("seeded sampler crossed its exclusive owner thread")
+        if self._busy: raise RuntimeError("seeded sampler cannot reenter its active transaction")
+        if self.closed or not self.steps: raise RuntimeError("seeded sampler has no completed private picks to commit")
+        self._busy = True
+        try:
+            try:
+                self._require_owner()
+                if self._stop is not None and self._stop.is_set():
+                    raise DraftEvaluationInterrupted("seeded sampler stopped before commit")
+                final_rng = self._private.get_state()
+                final_boundaries = () if self._boundaries is None else tuple(_boundary_values(value) for value in self._boundaries)
+                # Snapshot materialization can itself run an observer. Do not
+                # overwrite an original owner that advanced at that boundary.
+                if self._stop is not None and self._stop.is_set():
+                    raise DraftEvaluationInterrupted("seeded sampler stopped before commit")
+                self._require_owner()
+                if self._stop is not None and self._stop.is_set():
+                    raise DraftEvaluationInterrupted("seeded sampler stopped before commit")
+            except BaseException:
+                self._abort(); raise
+            try:
+                self._owner.set_state(final_rng)
+                for boundary, values in zip(self._boundary_owners, final_boundaries): _restore_boundary(boundary, values)
+            except BaseException:
+                self._owner.set_state(self._initial)
+                for boundary, values in zip(self._boundary_owners, self._entry_boundaries): _restore_boundary(boundary, values)
+                self._abort(); raise
+            self.committed = self.closed = True
+        finally:
+            self._busy = False
+
+    def abort(self):
+        if threading.get_ident() != self._thread: raise RuntimeError("seeded sampler crossed its exclusive owner thread")
+        if self._busy: raise RuntimeError("seeded sampler cannot reenter its active transaction")
+        self._busy = True
+        try:
+            self._abort()
+        finally:
+            self._busy = False
+
+    def _abort(self):
+        if self.committed or self.closed: return
+        self._private.set_state(self._initial)
+        if self._boundaries is not None:
+            for boundary, values in zip(self._boundaries, self._entry_boundaries): _restore_boundary(boundary, values)
+        self._prefix, self._length = self._entry_prefix.copy(), self._entry_length
+        self.steps = self.accepted = 0
+        self.aborted = self.closed = True
+
+    def __enter__(self): return self
+    def __exit__(self, *_args):
+        if not self.committed: self.abort()
+    def __reduce_ex__(self, _protocol): raise TypeError("sampler ownership cannot be serialized")
 
 
 class DraftEvaluationInterrupted(RuntimeError):

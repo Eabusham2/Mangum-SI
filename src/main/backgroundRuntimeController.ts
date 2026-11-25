@@ -33,6 +33,7 @@ function normalizePreferences(value: unknown): BackgroundRuntimePreferences {
 /** App-owned operational preference; it never enters neural state or prompts. */
 export class BackgroundRuntimePreferenceStore {
   private value = { ...DEFAULT_BACKGROUND_RUNTIME_PREFERENCES };
+  private writes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly path: string) {}
 
@@ -50,25 +51,28 @@ export class BackgroundRuntimePreferenceStore {
   }
 
   async setKeepActiveAfterWindowClose(
-    enabled: boolean
+    enabled: boolean,
+    guard?: { expectedEnabled: boolean; assertCurrent(): Promise<void> }
   ): Promise<BackgroundRuntimePreferences> {
     if (typeof enabled !== "boolean") {
       throw new Error("Background runtime preference must be a boolean.");
     }
-    this.value = { schemaVersion: 1, keepActiveAfterWindowClose: enabled };
-    await mkdir(dirname(this.path), { recursive: true });
-    const temporary = `${this.path}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify(this.value), {
-        encoding: "utf8",
-        mode: 0o600
-      });
-      await chmod(temporary, 0o600).catch(() => undefined);
-      await rename(temporary, this.path);
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
-    return this.get();
+    const write = this.writes.catch(() => undefined).then(async () => {
+      if (guard && this.value.keepActiveAfterWindowClose !== guard.expectedEnabled) throw new Error("Background preference changed; inspect it again before saving.");
+      await guard?.assertCurrent();
+      const next: BackgroundRuntimePreferences = { schemaVersion: 1, keepActiveAfterWindowClose: enabled };
+      await mkdir(dirname(this.path), { recursive: true });
+      const temporary = `${this.path}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(next), { encoding: "utf8", mode: 0o600 });
+        await chmod(temporary, 0o600).catch(() => undefined);
+        await guard?.assertCurrent();
+        await rename(temporary, this.path);
+        this.value = next;
+      } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+      return this.get();
+    });
+    this.writes = write; return write;
   }
 }
 
@@ -123,6 +127,8 @@ function statusTitle(status: IdleCognitionSchedulerStatus): string {
       return "Paused for training";
     case "paused-foreground":
       return "Paused for foreground work";
+    case "paused-self-wait":
+      return "Waiting for a saved wakeup";
     case "paused-initialization":
       return "Paused for initial learning";
     case "paused-inactive":
@@ -197,9 +203,9 @@ export class BackgroundRuntimeController {
     };
   }
 
-  async setKeepActive(enabled: boolean): Promise<void> {
+  async setKeepActive(enabled: boolean, guard?: { expectedEnabled: boolean; assertCurrent(): Promise<void> }): Promise<void> {
     this.preferences =
-      await this.options.store.setKeepActiveAfterWindowClose(enabled);
+      await this.options.store.setKeepActiveAfterWindowClose(enabled, guard);
     this.render();
     if (!enabled && !this.options.hasVisibleWindows()) {
       await this.quitExplicitly();

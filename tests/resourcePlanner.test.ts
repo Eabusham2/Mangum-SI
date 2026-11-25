@@ -10,6 +10,7 @@ import {
   MODEL_CHECKPOINT_HEADROOM_RATIO,
   RAM_BYTES_PER_MEMORY_ITEM,
   ResourcePlanner,
+  automaticSystemRamSharePercent,
   adaptiveRamReserve,
   applyMemoryLimit,
   parseLinuxMemoryInfo,
@@ -96,6 +97,33 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     expect(adaptiveRamReserve(128 * GIB)).toBe(2 * GIB);
   });
 
+  it("uses a capacity-based Auto RAM share independently of architecture", () => {
+    for (const [ram, fast, slow, moderate] of [
+      [4, 75, 75, 75], [8, 75, 75, 75], [16, 60, 63, 62],
+      [32, 45, 47, 46], [64, 30, 30, 30], [128, 30, 30, 30]
+    ]) {
+      expect(automaticSystemRamSharePercent(ram! * GIB, GIB)).toBe(fast);
+      expect(automaticSystemRamSharePercent(ram! * GIB, 40 * MIB)).toBe(slow);
+      expect(automaticSystemRamSharePercent(ram! * GIB, 300 * MIB)).toBe(moderate);
+      expect(automaticSystemRamSharePercent(ram! * GIB, 0)).toBe(fast);
+    }
+    const plans = (["micro", "personal", "gpu", "workstation"] as const).map(hardwareTier =>
+      planWorkingMemory({ request: { mode: "auto" }, resources, benchmark, hardwareTier,
+        modelBytes: 64 * MIB, modelHiddenSize: 64, modelLayers: 2 }));
+    expect(new Set(plans.map(plan => plan.resources.systemRamSharePercent))).toEqual(new Set([45]));
+    expect(new Set(plans.map(plan => plan.context.floorTokens))).toEqual(new Set([2_048]));
+  });
+
+  it("does not turn an unknown physical RAM measurement into an admitted allocation", () => {
+    for (const totalMemoryBytes of [0, Number.NaN]) {
+      const plan = planWorkingMemory({ request: { mode: "auto" },
+        resources: { ...resources, totalMemoryBytes }, benchmark, hardwareTier: "personal", modelBytes: 64 * MIB });
+      expect(plan.allowed).toBe(false);
+      expect(plan.resources.systemRamBudgetBytes).toBe(0);
+      expect(plan.blockers.join(" ")).toMatch(/Physical RAM capacity measurement is unavailable/);
+    }
+  });
+
   it("uses Linux MemAvailable rather than MemFree alone", () => {
     const parsed = parseLinuxMemoryInfo([
       "MemTotal:       16384000 kB",
@@ -173,7 +201,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
       Math.ceil(modelBytes * 0.2)
     );
     expect(plan.semantics.denseAttentionClaim).toBe(false);
-    expect(plan.semantics.contextFloorTokens).toBe(16_384);
+    expect(plan.semantics.contextFloorTokens).toBe(2_048);
     expect(plan.semantics.contextPagedToStorage).toBe((plan.offload.contextSpillBytes ?? 0) > 0);
     expect(plan.allowed).toBe(true);
   });
@@ -215,8 +243,8 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     expect(fast.training.physicalBatchSize).toBeGreaterThan(slow.training.physicalBatchSize);
     expect(fast.training.windowTokens).toBeGreaterThan(slow.training.windowTokens);
     expect(slow.training.minimumScratchIntervalSeconds).toBe(3600);
-    expect(fast.resources.systemRamSharePercent).toBe(80);
-    expect(slow.resources.systemRamSharePercent).toBeGreaterThanOrEqual(65);
+    expect(fast.resources.systemRamSharePercent).toBe(30);
+    expect(slow.resources.systemRamSharePercent).toBe(75);
     expect(fast.resources.systemRamBudgetBytes).toBeGreaterThan(
       slow.resources.systemRamBudgetBytes
     );
@@ -249,8 +277,8 @@ describe("hardware-safe recurrent/paged memory planning", () => {
       modelBytes: 3 * GIB
     });
 
-    expect(automatic.resources.systemRamSharePercent).toBe(65);
-    expect(automatic.resources.systemRamSharePercent).toBeLessThanOrEqual(90);
+    expect(automatic.resources.systemRamSharePercent).toBe(60);
+    expect(automatic.resources.systemRamSharePercent).toBeLessThanOrEqual(75);
     expect(automatic.allowed).toBe(true);
     expect(manual.resources.systemRamSharePercent).toBe(30);
     expect(manual.allowed).toBe(true);
@@ -540,7 +568,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
 
     expect(constrained.allowed).toBe(true);
     expect(capable.allowed).toBe(true);
-    expect(constrained.context.floorTokens).toBe(4_096);
+    expect(constrained.context.floorTokens).toBe(2_048);
     expect(capable.context.autoTokens).toBeGreaterThan(
       constrained.context.autoTokens
     );
@@ -568,7 +596,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     };
     const below = planWorkingMemory({
       ...input,
-      request: { mode: "manual", requestedContextTokens: "2048" }
+      request: { mode: "manual", requestedContextTokens: "1024" }
     });
     const exact = planWorkingMemory({
       ...input,
@@ -597,6 +625,21 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     expect(impossible.blockers.join(" ")).toMatch(/cannot fit RAM/i);
     expect(legacy.allowed).toBe(true);
     expect(legacy.warnings.join(" ")).toMatch(/checkpoint compatibility/i);
+  });
+
+  it("does not lower the new-build minimum to fit an explicitly smaller model window", () => {
+    const input = { resources, benchmark, hardwareTier: "personal" as const,
+      modelBytes: 64 * MIB, modelHiddenSize: 64, modelLayers: 2, modelContextLimitTokens: 1_024 };
+    const fresh = planWorkingMemory({ ...input, request: { mode: "auto" } });
+    expect(fresh.context.floorTokens).toBe(2_048);
+    expect(fresh.context.maximumTokens).toBe(1_024);
+    expect(fresh.allowed).toBe(false);
+    expect(fresh.blockers.join(" ")).toMatch(/cannot fit the 2,048-token device baseline/);
+    const saved = planWorkingMemory({ ...input,
+      request: { mode: "manual", requestedContextTokens: "1024" }, enforceContextFloor: false });
+    expect(saved.context.selectedTokens).toBe(1_024);
+    expect(saved.allowed).toBe(true);
+    expect(saved.warnings.join(" ")).toMatch(/checkpoint compatibility/);
   });
 
   it("allows low-RAM operation when one live layer plus the exact context fits and disk scratch is safe", () => {
@@ -734,6 +777,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     expect(auto.context.autoTokens).toBeGreaterThan(32_768);
     expect(auto.context.maximumTokens).toBeGreaterThan(auto.context.evidence.residentContextMaximumTokens!);
     const spilled = planWorkingMemory({ ...common, request: { mode: "manual",
+      systemRamMode: "manual", systemRamSharePercent: 65,
       requestedContextTokens: "500000", storagePoolMode: "manual", storagePoolBytes: String(16 * GIB) } });
     expect(spilled.allowed).toBe(true);
     expect(spilled.offload.contextSpillBytes).toBeGreaterThan(0);

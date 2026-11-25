@@ -230,9 +230,8 @@ review addition; seven artifact-closure cases, four existing workspace cases
 passed. The new data slice then passed four parser/queue cases and two affected
 production-host/static-panel cases. These overlapping scoped runs are not an
 aggregate whole-product count. Node TypeScript passed; renderer checking is
-tracked separately. Root's bounded actual Electron Open/Close/reopen smoke
-confirmed distinct per-open origins with only UI resource rereads, not completed
-tool replay. See `mcp-ui-visual.md` for its precise visual/runtime scope.
+tracked separately. UI resource rereads remain separate from completed tool
+replay; the source contract is described above.
 
 The main integration subsequently passed fourteen affected artifact/delivery
 cases, eight loaded-only engine/delivery cases, and five affected provenance/

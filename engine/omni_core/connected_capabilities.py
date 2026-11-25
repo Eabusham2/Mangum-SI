@@ -18,7 +18,8 @@ import torch
 from torch.nn import functional as F
 
 from .ground_up import (GROUND_UP_ACTION_EXAMPLES, GROUND_UP_TOOL_TRAJECTORIES,
-                        GROUND_UP_TOOL_NEGATIVE_EXAMPLES, resolve_ground_up_curriculum_manifest)
+                        GROUND_UP_TOOL_NEGATIVE_EXAMPLES, resolve_ground_up_curriculum_manifest,
+                        ground_up_rehearsal_source_metadata)
 from .persistence import tensor_checksum
 
 
@@ -234,9 +235,8 @@ def rehearse_inherited_capabilities(brain, *, phase, committed_global_waves, pol
         receipt = {
             "format": REHEARSAL_FORMAT, "formatVersion": 3, "phase": phase,
             "committedGlobalWaves": int(committed_global_waves), "appliedRank": 0,
-            "curriculumId": curriculum["id"], "curriculumSha256": curriculum["sha256"],
+            **ground_up_rehearsal_source_metadata(curriculum),
             "inheritedOrigins": copy.deepcopy(inherited["origins"]),
-            "recordsVisited": len(GROUND_UP_ACTION_EXAMPLES) + len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
             "before": before, "candidate": candidate, "after": after,
             "retentionRowsBefore": before_rows, "retentionRowsCandidate": candidate_rows,
             "ownerChecksumBefore": before_checksum, "ownerChecksumCandidate": candidate_checksum,

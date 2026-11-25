@@ -48,4 +48,17 @@ describe("plugin Ask review", () => {
       action: valid.action.action
     })).toBeNull();
   });
+
+  it("retains a visible privileged nested review with a distinct supplemental permission", () => {
+    const elevated = event();
+    const review = elevated.execution!.output as import("../src/shared/plugins").PluginApprovalReview;
+    review.resolved = { toolId: "system.shell", action: "run", arguments: { command: "inert fixture only", cwd: "/tmp", elevated: true } };
+    review.permissionSources[1] = { toolId: "system.shell", level: "full", inherited: true };
+    review.permissionSources.push({ toolId: "system.elevation", level: "ask", inherited: true });
+    expect(pluginApprovalReview(elevated)?.permissionSources).toHaveLength(3);
+    const html = renderToStaticMarkup(<PluginApprovalReviewView event={elevated} />);
+    expect(html).toContain("Administrator access: ask"); expect(html).toContain("OS consent still applies");
+    review.permissionSources.push({ toolId: "system.elevation", level: "full", inherited: true });
+    expect(pluginApprovalReview(elevated)).toBeNull();
+  });
 });

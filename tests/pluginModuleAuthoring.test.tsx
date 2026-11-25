@@ -23,7 +23,8 @@ describe("feature module authoring", () => {
       combined = next.packageValue;
     }
     expect(JSON.stringify(original)).toBe(before);
-    expect(combined.manifest.runtimeModules).toHaveLength(4);
+    expect(combined.manifest.runtimeModules).toHaveLength(5);
+    expect(combined.manifest.interactivePanels).toHaveLength(1);
     expect(combined.manifest.trainingFormats[0]).toMatchObject({ extensions: ["omnitext"], parser: { kind: "runtime-stream", moduleId: "parser", output: "jsonl" } });
     expect(combined.manifest.capabilities).toEqual([{ toolId: "data.training-parser", actions: ["parser"], reason: expect.any(String) }]);
     const duplicate = addPluginModuleStarter(combined, "parser");
@@ -66,11 +67,19 @@ describe("feature module authoring", () => {
     const html = renderToStaticMarkup(<PluginModuleAuthoring value={JSON.stringify(feature)} onChange={() => { throw new Error("render is read-only"); }} />);
     expect(html).toContain("Feature JavaScript"); expect(html).toContain("Complete package JSON");
     expect(html).toContain("+ Training format"); expect(html).toContain("explicitly activate");
+    expect(html).not.toContain("activate its reviewed version");
     expect(html).not.toContain("JSON only"); expect(html).not.toContain('aria-label="Edit module"');
     const style = addPluginModuleStarter(newPluginAuthoringPackage(), "style").packageValue;
     expect(renderToStaticMarkup(<PluginModuleAuthoring value={JSON.stringify(style)} onChange={() => undefined} />)).toContain("Feature stylesheet");
     expect(() => readPluginAuthoringPackage("arbitrary()" )).toThrow();
     expect(() => readPluginAuthoringPackage(JSON.stringify({ ...feature, manifest: { ...feature.manifest, trainingFormats: [null] } }))).toThrow("Training formats");
+  });
+
+  it("opens complete package JSON for the manual paste entrypoint without requesting clipboard access", () => {
+    const html = renderToStaticMarkup(<PluginModuleAuthoring value={JSON.stringify(newPluginAuthoringPackage())}
+      showPackageJson onChange={() => { throw new Error("render is read-only"); }} />);
+    expect(html).toContain('<details open=""><summary>Complete package JSON · paste or edit</summary>');
+    expect(html).toContain('aria-label="Plugin package JSON"');
   });
 
   it("feature callbacks use supported declared placements and publish inert button/menu/panel payloads", async () => {

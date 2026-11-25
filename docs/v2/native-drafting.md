@@ -2,17 +2,12 @@
 
 ## Decision
 
-**Evaluated, not enabled.** No app switch or runtime default was added. The
-correct serial prefix verifier was slower than ordinary cached native decoding
-in the fixed short comparison: median 5.932 versus 3.171 ms/token, or 0.535x
-ordinary throughput. It still needed one target-model call per output token.
-The decision preserves OmniCortex's existing behavior rather than calling an
-incorrect parallel verification path a speedup.
-
-This satisfies the plan's investigation/comparison gate, not a claim that a
-production DFlash2 accelerator is implemented. No foreign model, floating
-learned master, hidden prompt, reward loop, user corpus or long initialization
-was used. The full v2 release goal is separate.
+**Experimental and disabled.** There is no app switch or runtime default for
+this auxiliary drafting path. The serial prefix verifier still needs one
+target-model call per output token. A valid general block verifier, exact
+state custody and representative whole-operation benefit are required before
+production integration. This is an independent adaptation of published
+methods; it does not import a foreign model or floating learned master.
 
 ## Primary sources and deliberate adaptation
 
@@ -50,18 +45,15 @@ bundled or executed. Research mapping is also recorded in `RESEARCH.md`.
 
 ## Actual target-verification boundary
 
-The ordinary workspace/block path is prefix-causal, but grown experts select
-their routing from the **complete current prefix**. One long
-`target.forward(prefix + guesses)` therefore gives its earlier positions the
-route for the longer prefix. Those are not generally the target distributions
-that ordinary generation would use at each shorter prefix.
-
-The actual tiny two-expert fixtures measured maximum logit differences from
-0.000538 to 0.006925. With temperature 0.7 and Top-K 20, maximum probability
-total-variation difference reached 0.045652. Small is not zero; accepting such
-logits as the target would not preserve the requested sampling semantics.
-The no-expert control matched within stated float tolerances, not a universal
-proof for arbitrary evolved or connected brains.
+Do not treat one long `target.forward(prefix + guesses)` as a general
+verifier. The compatibility expert router can pool an entire window, so
+later guesses can affect earlier routes. Current native Standard and Ultra
+paths have their own causal expert adapters, but that does not prove that
+arbitrary earlier rows have the correct arithmetic, state or effect
+boundaries. The constructor-free routing contract checks actual active
+expert residuals: the whole-window and shorter-prefix results differ, while
+the first causal route and result match the shorter-prefix calculation.
+Newly grown zero-output experts cannot demonstrate that negative control.
 
 The evaluated correct path uses the existing incremental `_generation_step`
 for each real prefix. It retains no live production cache. Its own cache is
@@ -75,6 +67,45 @@ It would also need exact paged cache frontiers, discard/crop behavior, resource
 admission, observations, action receipts and a versioned resumable draft/
 verifier cursor. The existing token-boundary cursor must not silently discard
 or resample its random draws. None of that runtime integration is claimed here.
+
+### Current-context lookup
+
+The separate Standard staged research runner can propose one chain from
+an original, admitted current CPU token window. The helper combines full
+copies, longest suffix matches and four-token votes; it keeps no lookup
+index, saved text, or cross-request Recall. The bounds limit work done by the
+proposer, not the target's context or output. The runner checks each real
+target prefix and the caller commits and samples it in the usual order.
+If the real pick differs, the caller drops the remaining draft. Shifted,
+exact-memory, resumed and Best Pick windows do not enter this lookup runner.
+The tree verifier runs a real target request per prefix. Its Standard fixture
+with two active experts matches serial readouts, KV state, and regional history;
+wrong branches and a Stop before delivery cannot commit a successor.
+The standalone lookup improved, but the joined staged component was slower
+than serial execution. The [staged benchmark](../../tests/engine/benchmark_staged_readout.py)
+includes actual lookup, target projections, commit-before-sampling, and cleanup.
+In the small M1 CPU fixture it matched the raw readouts, sampled tokens, and RNG
+state but reached only 0.21× serial speed. Live chat does not call that prototype.
+
+The separate owned Standard verifier can now run sibling QKV batching on the
+original CPU, Metal, or CUDA/ROCm execution device, without changing its sampler.
+CPU-home staging can also borrow a current, already-timed graph NPU projection
+receipt. It does not compile an accelerator plan inside a private draft. The
+normal decoder stays in use unless the exact-output timing gate passes.
+
+On the M1, [the portable packed component benchmark](../../tests/engine/benchmark_mps_portable_lookahead.py)
+matched the serial output, KV state and seeded RNG, but ran at 0.54–0.61× stock
+throughput. A separate tiny Standard Metal tree with active regional state also
+matched serial exactly and lost the full timing comparison. These are component
+results, not Ultra cortex or whole-app timings. Neither result enables lookahead
+for those workloads; physical CUDA/ROCm and NPU timings are not implied.
+
+#### Plan status
+
+- [x] Implement the original Standard CPU weight-free lookahead plan.
+- [x] Extend exact lookahead to eligible Basic, Ultra, and accelerator paths.
+- [x] Measure exact-output lookahead on M1; retain stock on the tested losses.
+- [ ] Verify throughput on physical CUDA/ROCm and graph-NPU hardware separately.
 
 ## Isolation and bounded scope
 
@@ -91,37 +122,13 @@ Best Work and cold resume continue through the existing ordinary path. This
 research module is not called by that path. There is no decorative Draft
 indicator or unsupported drafting checkbox.
 
-## Fixed native comparison
+## Component comparison
 
-`engine/tests/benchmark_native_drafting.py` measured:
-
-- Three fixed random native target seeds: 4129, 4131 and 4133.
-- Width 8, one decoder block, two real growable experts, 261-token vocabulary;
-  two fixed role/token prefixes; three alternating-order repetitions each.
-- Ordinary cached `OmniDecoder.generate` versus the serial-verified auxiliary
-  path, at temperature 0.7, Top-K 20, noise zero and no printable mask.
-- Eighteen paired comparisons, 12 actual output tokens per run. The two
-  algorithms' individual sampled strings are not expected to be equal.
-- Twenty-four actual native auxiliary updates per target, using two trajectories
-  generated by that same native target: 72 total updates. The private auxiliary
-  loss improved in all three fixtures (3.124→2.849, 3.216→2.951,
-  3.139→2.846); this is tiny imitation, not broad language competence.
-- Target checkpoint tensor storage: 278,418 bytes. Auxiliary: 1,005 bytes.
-  Floating learned `Parameter` bytes: zero. These totals include real strength/
-  control state, not a claim that the whole brain occupies 1.58 bits/parameter.
-  Proposed scratch admission: 148,976 bytes, not whole-process RSS.
-- Native target bytes remained unchanged during auxiliary learning and
-  inference; learned auxiliary bytes remained unchanged during inference.
-  Relevant source hashes matched before/after the comparison.
-
-Raw timings, output/call counts, training receipts, source/state hashes and
-verification differences are preserved in
-[`native-drafting-comparison.json`](native-drafting-comparison.json).
-Timings use `perf_counter_ns` and include the actual decoder generation path,
-not just one selector arithmetic operation. This short CPU-only fixture is not
-representative of a trained large model, whole-app latency or Metal/CUDA/NPU
-throughput. Poor draft acceptance and repeat prefill are visible costs rather
-than omitted from timing.
+The opt-in comparison is in
+[`tests/engine/benchmark_native_drafting.py`](../../tests/engine/benchmark_native_drafting.py).
+It records target and auxiliary state, paired decoder outputs, target-call
+counts, resources and timing. Component results cannot establish trained-model
+quality or whole-application throughput.
 
 ## Focused tests and remaining enablement gate
 
@@ -136,7 +143,5 @@ private rollback and the expert-routing counterexample.
 No default change is authorized. Before any optional production integration,
 require a valid general block verifier/cache/cursor contract, sampling and
 Stop/Steer/observation equivalence for every supported route, and matching
-representative end-to-end speed/retention/resource evidence. The present
-negative result does not authorize weakening those requirements or replacing
-the native brain with a foreign fast model. No full training, CI, commit,
-package or release was performed by this research lane.
+representative end-to-end speed/retention/resource evidence. The component harness does not authorize weakening those requirements or
+replacing the native brain with a foreign model.

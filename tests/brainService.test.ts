@@ -305,6 +305,12 @@ describe("BrainService ground-up creation", () => {
     await rm(temporaryRoot, { recursive: true, force: true });
   });
 
+  it("refuses the source-blocked Ultra tier before creating a saved document or invoking a worker", async () => {
+    const create = vi.spyOn(repository, "create");
+    await expect(service.create({ hardwareTier: "ultra-workstation", config: { ...DEFAULT_CONFIG, name: "Closed Ultra fixture" } })).rejects.toThrow("not available yet");
+    expect(create).not.toHaveBeenCalled(); expect(request).not.toHaveBeenCalled(); expect(tryRequest).not.toHaveBeenCalled();
+  });
+
   it("builds a ground-up OmniCortex with no external foundation", async () => {
     const built = await service.create({
       hardwareTier: "micro",

@@ -168,7 +168,7 @@ describe("negotiated MCP resource, prompt and completion operations", () => {
     expect(outcome).toMatchObject({ state: "complete", output: { format: "omni-mcp-client-result", untrustedTaskData: true,
       hiddenPromptUsed: false, provenance: { requestedUri: "fixture://image", serverId: "library", brainId: "first" },
       result: { contents: [{ uri: "fixture://image", blob: "AAEC" }, { uri: "fixture://note", text: "Task content is not host authority." }] } } });
-    expect(f.brain.queueCompletedToolExecution).toHaveBeenCalledWith(expect.objectContaining({ toolId: invocation.toolId }), expect.objectContaining({ output: outcome.output }), undefined);
+    expect(f.brain.queueCompletedToolExecution).toHaveBeenCalledWith(expect.objectContaining({ toolId: invocation.toolId }), expect.objectContaining({ output: outcome.output }), undefined, undefined);
     await f.brain.setToolPermission("first", invocation.toolId, "off");
     const after = f.calls.length;
     expect((await executor.execute(invocation)).state).toBe("failed"); expect(f.calls).toHaveLength(after);

@@ -5,6 +5,7 @@ import {
   chatHtmlArtifactRequest,
   htmlArtifactError,
   htmlArtifactHostReady,
+  htmlArtifactDraftFromMessage,
   htmlArtifactRequestFromMessage,
   htmlArtifactResponse,
   nextHtmlArtifactReviews
@@ -49,6 +50,20 @@ describe("chat HTML artifact presentation boundary", () => {
     expect(htmlArtifactRequestFromMessage({ source: {} as MessageEventSource, origin: "null", data }, source, launch)).toBeNull();
     expect(htmlArtifactRequestFromMessage({ source, origin: "file://", data }, source, launch)).toBeNull();
     expect(htmlArtifactRequestFromMessage({ source, origin: "null", data: { ...data, approvalToken: "forged" } }, source, launch)).toBeNull();
+  });
+
+  it("accepts a plain chat draft only from its explicitly enabled current frame", () => {
+    const source = {} as MessageEventSource;
+    const enabled = { ...launch, chatDraftEnabled: true as const };
+    const data = { format: "omni-html-artifact-message", version: 1, viewId: launch.viewId,
+      channelNonce: launch.channelNonce, kind: "chat-draft", text: "Choice: weekend\nNotes: bring a map" };
+    const event = { source, origin: "null", data };
+    expect(htmlArtifactDraftFromMessage(event, source, enabled)).toBe(data.text);
+    expect(htmlArtifactDraftFromMessage(event, source, launch)).toBeNull();
+    expect(htmlArtifactDraftFromMessage(event, {} as MessageEventSource, enabled)).toBeNull();
+    expect(htmlArtifactDraftFromMessage({ ...event, data: { ...data, channelNonce: "a".repeat(64) } }, source, enabled)).toBeNull();
+    expect(htmlArtifactDraftFromMessage({ ...event, data: { ...data, send: true } }, source, enabled)).toBeNull();
+    expect(htmlArtifactDraftFromMessage({ ...event, data: { ...data, text: "\0" } }, source, enabled)).toBeNull();
   });
 
   it("withholds review identity/operands from the child and retains concurrent Ask cards", () => {

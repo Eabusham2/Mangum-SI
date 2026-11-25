@@ -2,7 +2,7 @@
 
 Verified spontaneous imagination has a rolling window of delivered media, retrospective recording, and optional always-save behavior. User-requested outputs keep their existing saved-artifact behavior. A recording preserves immutable delivered fragments. An explicit Make replay operation can compose those fragments into a playable WAV or MP4 without generating new imagination or changing the source archive.
 
-This is the host capture and storage portion of the imagination requirement in `REQUEST_VERBATIM.md` line 191. Natural native-chat intent remains unclassified, so this slice does not complete that requirement or demonstrate trained imagination quality.
+This reference covers host capture and storage. Natural native-chat intent remains unclassified; storage behavior does not demonstrate trained imagination quality.
 
 ## Trusted origin and native output ownership
 
@@ -146,7 +146,7 @@ Twenty-one distinct new backend cases passed in short targeted runs:
 | `tests/imaginationCaptureCustody.test.ts` | 3: complete active and live-window snapshot, pending IO and Fresh behavior, merge deduplication, immutable raw archives, and reexport/import. |
 | `tests/imaginationCaptureContext.test.ts` | 4: structured origin, exact native lease handshake, untrusted flag removal, and foreign acknowledgement refusal. |
 | `tests/imaginationCapturePreload.test.ts` | 1: typed controls and read views without frame or lease authority; subscription cleanup. |
-| `engine/tests/test_spontaneous_output.py` | 5: fresh one-use owners, unchanged user outputs, untrusted provenance refusal, bounded unload cleanup, and preserved unsafe or altered scratch evidence. |
+| `tests/engine/test_spontaneous_output.py` | 5: fresh one-use owners, unchanged user outputs, untrusted provenance refusal, bounded unload cleanup, and preserved unsafe or altered scratch evidence. |
 
 The native source compile and scoped whitespace checks passed. These cases used tiny real media files, actual host storage, and synthetic authorized native events; they did not run a model or decoder. The complete repository fork, recovery, export, import, and merge entry points are source-wired to the tested shared workspace helpers, not a newly repeated full repository workflow. Renderer controls and their separate presentation checks are documented by the UI integration owner.
 
@@ -156,7 +156,7 @@ those closed twenty-one:
 | File | Cases and boundary |
 | --- | --- |
 | `tests/imaginationReplayPlan.test.ts` | 6: strict options, measured end, source anchors, replacement prefixes, unknown timing and honest presentation states. |
-| `engine/tests/test_media_timeline.py` | 3: byte-encoder counts/timebases, stable-prefix validation and actual container-audio descriptors; no neural imports or generation. |
+| `tests/engine/test_media_timeline.py` | 3: byte-encoder counts/timebases, stable-prefix validation and actual container-audio descriptors; no neural imports or generation. |
 | `tests/imaginationReplaySpool.test.ts` | 2: all 2,001 revisions retained with bounded pages and one content inspection, seal/tamper refusal, and a one-hour timeline without a five-minute recording ceiling. |
 | `tests/imaginationReplayCodec.test.ts` | 4: actual two-revision PNG-to-MP4 with distinct decoded frames, genuine audio-only WAV without old-prefix replay, pending export/copy/explicit resume from a committed segment, and exact runtime-preparation progress/cancellation/nonrestart. |
 

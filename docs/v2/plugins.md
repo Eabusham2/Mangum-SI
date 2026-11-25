@@ -1,321 +1,308 @@
-# Omni AGI Studio plugin and custom-tool SDK
+# Plugins and custom tools
 
-Updated 2026-10-18. Omni plugins combine immutable declarations with optional
-isolated panels, feature-runtime modules, themes, tools and source parsers.
-This SDK describes supported interfaces in current source. It does not grant
-arbitrary main-process/native execution or certify third-party packages,
-all-platform isolation, trained competence or every possible extension hook.
+Plugins extend Omni AGI Studio with themes, buttons, menus, interactive panels,
+tools, learning formats and custom AI behavior. You can import a package from an
+author or make one in the app. A package can contain several features, each with
+its own controls.
 
-## Package and catalog
+[Full application modules](full-app-plugins.md) add trusted Node/Electron code
+for custom cloud infrastructure, inference routing and changes across the entire
+app. They share the same maker/import/export workflow and start Off.
 
-An Omni plugin is UTF-8 JSON with:
+Choose **Add-ons** in the title bar to manage packages without loading a brain.
+For per-brain capabilities, open **Tools & permissions → Plugins** in that brain.
 
-- `format: "omni-plugin-package"` and `formatVersion: 1`;
-- a lowercase package ID and semantic version;
-- name, author, license, documentation, and optional HTTPS homepage;
-- exact nested capability declarations;
-- zero or more custom tools, static panels, isolated interactive panels,
-  `runtimeModules`, theme-token sets, and training-format declarations;
-- an optional parent SHA-256 when an edit creates a new version.
+## Ask a brain to make a tool
 
-The installation-private catalog is stored outside every brain and outside the
-automatic file-tool scope. Canonical package bytes are content addressed by
-SHA-256. Reusing one package ID/version with different content is rejected.
-Editing never mutates an installed version: it creates a new semantic version
-whose parent hash names the reviewed base. Installing a new version does not
-activate it. Activating a new content hash turns the global toggle off so that
-the exact new version must be reviewed before use. A global toggle submission
-also compare-and-sets the displayed active hash and revision, so a stale Enable
-cannot authorize a concurrently activated version. Merely storing an inactive
-version does not revoke the unchanged active parser/learning lease.
+Ask for the capability you need in chat. The brain can author a new JavaScript
+tool, wrap an existing capability, or build any feature supported by the full
+plugin SDK: UI, training formats, native AI behavior and trusted application
+code are available too. It is not limited to a fixed list of tool ideas.
 
-Import never runs a repository setup script, package manager, binary, Node
-module, or Python module. Export publishes the canonical declarative package;
-an explicitly confirmed replacement uses a private staged file and rollback.
-Credential-like immutable argument keys are rejected during package
-normalization; secrets belong to separately reviewed installation credential
-stores/integrations and are never embedded in a plugin package.
+The model uses `studio.tools` with these actions:
 
-## Author an executable module in the app
+| Action | Input | Result |
+| --- | --- | --- |
+| `create` | `{ "package": <complete Omni plugin package> }` | Review the exact source before anything is installed or run. |
+| `list` | `{}` | Inspect this brain's model-authored packages, actual identities and current access. |
+| `activate` | `{ "pluginId": "…", "contentSha256": "…" }` | Request review of one exact installed package using its listed checksum. |
 
-Open **Tools & permissions → Plugins → Plugin maker**. Its draft editor offers:
+Create and activate require your explicit approval even if Tool maker is set
+to Auto or Full. The review shows the source and requested capabilities; you
+can approve or decline it in the existing action review. Approved tools appear
+in **Tools & permissions**. They keep their own permissions, and any underlying
+host capability keeps its current permission too. Off is never silently raised.
+Use the actual returned tool IDs, especially generated `extension.*` IDs, rather
+than guessing them from a package-local name.
 
-- **Feature & menu**: editable JavaScript with lifecycle/event callbacks and
-  declared buttons, menus and panels;
-- **App styling**: a recognized CSS draft plus its complete JavaScript envelope;
-- **Custom tool**: an editable typed runtime-tool implementation;
-- **Training format**: a streaming UTF-8-to-JSONL example and a bound format
-  declaration, not a pre-authorized parser.
+Model additions receive a brain-owned package ID and immutable version. Code
+should read the assigned identity from its SDK context (`runtime.context` for
+sandbox modules, `ctx.pluginId` for application modules), not hardcode the
+draft package ID. Manual packages retain their authored identities.
 
-You can add multiple modules, select one to edit, change package/module metadata,
-and expand **Events, placements & tools** or **Complete package JSON**. Host
-capabilities, parser bindings and unrelated package sections remain in that JSON.
-The CSS field edits only a recognized data envelope without evaluating its
-JavaScript. Other module bodies remain editable as JavaScript.
+Approval can start the disclosed sandbox code, which can request its declared
+host operations under their current permissions. The host does not automatically
+invoke the new tool's handlers. Trusted Main/application and native AI-backend modules
+are installed dormant: their existing explicit module selections still control
+when privileged code starts. See [full application modules](full-app-plugins.md)
+and [native backend modules](trusted-backend-addons.md) for those SDKs.
 
-**Add package** and **Save new version** use the existing host canonical
-validation, immutable version/hash and edit-lineage rules. Editing, adding a
-starter or saving does not run it. Removing a module from the draft does not
-stop an installed active version. Review package/instance access and explicitly
-activate the exact runtime module before execution; **Stop** retires that
-session. The maker does not supply raw Node, filesystem, network or credentials.
-Module host calls still require declared capabilities and current nested
-permissions. An editable example is not a tested third-party feature or proof
-of hostile-code security on every packaged platform.
+Manual **New plugin**, **Paste JSON**, and **Import package** stay direct; they
+do not acquire this model-request approval step. Installing a package is not
+proof that its code ran or that a brain learned how to use it.
 
-## Custom tools and nested permissions
+### A complete JavaScript tool request
 
-A v1 custom action delegates to exactly one existing typed Studio tool/action.
-Its argument binding can forward all input fields or an explicit top-level
-allowlist, then apply immutable package constants. Recursive `plugin.*`
-delegation is rejected.
-
-Execution requires all of these to remain current:
-
-1. the globally enabled package and active immutable hash;
-2. an explicit enablement for this brain and exact content hash;
-3. an explicit enabled selection for the declared nested capability;
-4. the custom tool's ordinary Off/Ask/Auto/Full setting;
-5. the nested built-in or MCP tool's own current permission.
-
-The stricter result wins. Outer Full never bypasses nested Off or Ask. Risky
-nested Auto operations—such as shell/device activity or file access outside
-the instance workspace—still ask. An Ask card carries the resolved nested tool,
-action, exact resolved arguments, package hash, and both permission levels.
-The opaque one-use approval authority additionally binds catalog, instance,
-outer-permission and nested-permission revisions without exposing them as
-grant-bearing UI data. Changing the package, global/instance toggle, arguments,
-or either permission invalidates the approval.
-
-Global activation, global enable/disable, and per-instance access publish a
-synchronous mutation epoch before touching the catalog. Format leases register
-before their asynchronous validation and must retain both the global and
-instance epoch; an in-flight or newly started mutation either refuses or aborts
-the lease. This closes the validation/register gap at the cooperative parser
-boundary.
-
-Changing instance access is a serialized staged review, not a claimed atomic
-transaction across the catalog and policy database. The resolver is disabled
-first. Each policy write is compare-and-set against the current host revision.
-On failure, rollback touches only the exact revision written by that operation;
-a newer human Off or another edit is never overwritten. Failed stages remain
-visible and disabled until reviewed again.
-
-ToolExecutor tracks both the outer and nested capability IDs while validation
-is in flight. A relevant policy change aborts the shared signal. If an effect
-already started, `dispatchStarted` stays true and the actual or partial outcome
-uses the normal durable receipt path; it is not rewritten as “never ran.”
-
-## Presentation and data declarations
-
-Packages can store:
-
-- static HTML panels;
-- panel CSS without imports or URL loads;
-- named CSS custom-property theme tokens;
-- training-format extension/media-type metadata; a custom filename extension
-  may be inert, bound to one existing built-in streaming parser, or use the
-  reviewed pure WASM-to-JSONL or exact Runtime JS stream boundary described
-  below.
-
-Static HTML rejects scripts, event handlers, navigation/resource attributes,
-forms, embedded frames/objects, and active metadata. `PluginStaticPanel` loads
-only `omni-plugin-panel://<content-hash>/<package>/<panel>`; main revalidates the
-registered immutable package/panel and serves it through a dedicated protocol.
-The iframe has an empty `sandbox` attribute and the response/header CSP is
-`default-src 'none'`; only inline style is allowed. Script, connections,
-images/media/fonts, frames, workers, objects, forms, base URLs, navigation,
-preload, credentials, filesystem, devices, and main-process bridges are absent.
-Regex validation is defense in depth, not the isolation boundary. This is not
-the separate MCP App sandbox and not a general JavaScript sandbox.
-
-Training-format entries may remain `declaration-only`, or select
-`{ "kind": "builtin-stream", "format": ... }`. The latter can map a custom
-filename extension to Omni's existing text, JSON/JSONL, CSV/TSV,
-Parquet/Arrow, SQLite, archive/manifest, PDF, image, audio, or video stream. It
-does not install parser code. The dataset manifest binds the package hash,
-format ID, selected parser, catalog revision, instance revision, selected
-source checksum (or the normal transactional SQLite snapshot), and normal
-exhaustive cursor/coverage. More than one enabled
-match is rejected. A package/access change aborts the active cooperative
-request so the uncommitted suffix remains paused at its durable record/batch
-boundary; it is not called 100% complete or silently skipped.
-Duplicate admission binds both the raw source checksum and the immutable
-plugin/parser identity. The same bytes under a different reviewed parser run
-that parser instead of borrowing an older content-only receipt; the same bytes
-under the same parser may reuse the matching completed source receipt.
-
-A format may now instead select an immutable import-free
-`{ "kind": "wasm-stream", "moduleId": ..., "output": "jsonl" }` module.
-Its exact package must declare and the instance must enable the reserved
-`data.training-parser` capability for that format. Studio streams manifest-owned
-bytes through a killable resource-admitted Worker with one batch in flight,
-validates complete JSONL output, and binds source/module/output provenance into
-the durable receipt before native ingestion. The module receives no filesystem,
-network, Node, credential, or tool bridge. See
-[Executable training-format parsers](executable-training-parsers.md).
-
-A format may also select one exact package `runtimeModules` entry:
+This is illustrative source for `studio.tools` action `create`, not an executed
+request. Its JavaScript handler counts supplied code points without host access.
+The same package structure accepts the full SDK's other feature fields.
 
 ```json
 {
-  "kind": "runtime-stream",
-  "moduleId": "source-transformer",
-  "output": "jsonl"
+  "package": {
+    "format": "omni-plugin-package",
+    "formatVersion": 1,
+    "manifest": {
+      "id": "model-text-stats",
+      "version": "1.0.0",
+      "name": "Text statistics",
+      "description": "Count code points in supplied text.",
+      "author": "Brain-authored example",
+      "license": "MIT",
+      "documentation": "Register a typed local text tool after human approval. Run its handler only when called.",
+      "capabilities": [],
+      "tools": [],
+      "panels": [],
+      "themes": [],
+      "trainingFormats": [],
+      "runtimeModules": [{
+        "id": "text-tools",
+        "title": "Text tools",
+        "description": "Register the text statistics tool.",
+        "events": [],
+        "ui": { "kinds": [], "slots": [] },
+        "dynamicTools": true,
+        "script": "const runtime = globalThis.omniRuntime; runtime.onActivate(() => runtime.registerTool({ id: 'text-stats', title: 'Text statistics', description: 'Count supplied text code points.', actions: [{ id: 'measure', description: 'Count text without host access.', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false } }] }, { measure: ({ text }) => ({ characters: Array.from(text).length }) }));"
+      }]
+    }
+  }
 }
 ```
 
-For typed media output, replace `"jsonl"` with
-`{ "kind": "media-assets", "mediaTypes": ["image/png", "audio/wav", "video/mp4"] }`
-using only supported declared MIME types. Runtime parser modules use
-`globalThis.omniRuntime.registerParser({ push, drain })` during a fresh exact
-training-parser session. The host, not module code, opens the selected source
-and sends bounded ordered byte pages. JSONL handlers return bounded output
-pages; media handlers return ordered asset start/chunk/end records whose raw
-bytes, kind, MIME, size, container signature, and SHA are verified before a
-media-only native archive is committed. Media is not converted into captions
-or base64 text examples. A complete zero-asset result explicitly schedules no
-modality update.
+## Add and use a plugin
 
-The training-parser session cannot mount UI, publish a dynamic tool, use general
-module state, see raw paths, or reuse an ordinary activated module session. A
-parser may call only the package capabilities enabled for this exact instance;
-every call enters current nested ToolExecutor policy. Ask waits in the
-Studio-owned review surface, including before first Chat. The module never
-receives an approval token and cannot approve itself. Host call identities are transaction/ordinal-bound,
-so a restart cannot silently repeat an uncertain dispatched effect. Parser
-preparation itself does not require or implicitly Load the neural worker.
+1. Choose **Import package** and select an Omni plugin JSON file, or use
+   **New plugin** to create one or paste its complete JSON in the maker.
+2. Select the package in the installed list. Read its description and check the
+   version you want under **Versions**.
+3. Turn on **Enable globally**.
+4. Under **Access for this instance**, turn on **Enable this exact version**,
+   select the capabilities it needs, choose its tool permissions, and press
+   **Save instance access**.
+5. Start the part you want to use: **Activate** a feature runtime, **Apply** a
+   Studio theme, open an interactive panel, or enable a native backend module
+   and save its settings.
 
-**Training & Evolution** uses automatic format detection; it has no next-file
-parser picker. Automatic preserves built-in detection for known formats; otherwise it may
-use one uniquely matched enabled custom extension. A MIME-only declaration
-does not automatically opt a source into plugin execution. To use a MIME-only
-format or override a known built-in format, an explicit typed request must name
-the exact reviewed plugin/parser entry. That selection binds
-`{pluginId, contentSha256, formatId}`; it is not a
-free-form parser name. Extension or observed MIME must still match that
-declaration. Local signature evidence and HTTP Content-Type retain their
-actual provenance, and source bytes/MIME/access are rechecked at start/resume.
-The manifest and typed web/crawl contracts still support that explicit parser
-selection where required; removing its UI picker does not grant parser access.
-Ambiguity, a stale hash,
-missing access or a mismatched MIME fails rather than choosing a different
-parser. No parser choice itself starts learning.
+Importing or saving a package does not start its code. Global access makes the
+package available on this installation; instance access chooses which brain may
+use it. Both must be on for a brain to use tools or per-brain executable modules.
+Theme application has its own device-wide selection and does not grant tool access.
+Full application modules instead use global package access and explicit
+installation-wide module selections, not one brain's access tick.
 
-After an exact package is enabled for a brain, Studio also records a durable,
-content-hash-bound ordinary-learning job for its public documentation, typed
-tool/action schemas, declared capabilities, format declarations, and the
-interactive panel's public id/title/tool allowlist. HTML, CSS, and executable
-script bytes are not inserted into neural context or treated as tool results. The
-enable operation does not wait behind a live neural writer. Learning starts
-only when that same instance is already loaded, never by implicitly loading or
-spawning a model, and is complete only after the native learner returns the
-matching training-source receipt. It contains no fabricated tool execution or
-result, persona, behavioral prompt, or hidden prompt. This proves the queue and
-receipt contract, not that a small or untrained brain will use the new tool
-reliably.
+| Package feature | How to use it |
+| --- | --- |
+| Custom tools | Enable the tool and its required capabilities, then ask the brain to use it. |
+| Feature runtime | Choose **Activate** to start its buttons, menus, panels or runtime tools; choose **Stop** to end that session. |
+| Studio themes | Choose **Apply** under **Studio themes**. **Clear plugin theme** restores the app's appearance settings. |
+| Interactive panels | Open the package's interactive panel or the feature it adds to the app. |
+| Training formats | Enable the declared parser capability, then select matching material through Learn or Training & Evolution. |
+| Native AI backend modules | Select modules and settings under **Native AI backend modules**, then choose **Save backend settings**. See the [backend guide](trusted-backend-addons.md). |
+| Full application modules | Select trusted Main JavaScript modules under **Full application modules** and choose **Save application settings**. See the [whole-app SDK](full-app-plugins.md). |
 
-The semantic row is inserted in the same catalog transaction that publishes
-per-instance executable access. Global Enable atomically creates any missing
-rows for every already-enabled matching instance before it commits. Startup
-also reconciles installations created by older builds. A process exit therefore
-cannot leave callable access without a discoverable pending job; lost neural
-acknowledgements retry by content hash and complete from the actual source
-receipt rather than inventing success.
+JavaScript features and panels use declared tools for operations such as file or
+network access. Native backend modules run trusted Python inside the real AI worker
+with the app's operating-system access. They can change inference, learning and
+stored brain data; use native modules only when you trust their code.
 
-An optional `interactivePanels` entry adds local HTML controls or a canvas,
-CSS, one JavaScript program, and an exact allowlist of package-local
-tool/actions. It does not turn the static-panel path into an active surface.
-Main creates a fresh 128-bit view handle and 256-bit channel nonce for every
-Open and binds them to the brain, immutable package hash, catalog revision,
-instance revision, and panel. Neither value is saved in the package or brain.
+## Permissions
+
+Plugin tools use the same **Off**, **Ask**, **Auto** and **Full** levels as other
+tools. A plugin also declares the underlying capabilities it needs. For example,
+a custom file reader needs both its own permission and the built-in file tool's
+permission.
+
+The stricter permission applies. A plugin set to Full cannot override an underlying
+tool set to Off or Ask. Operations requiring review show their exact action and
+arguments in Studio. Changing the package version, access or arguments invalidates
+an outstanding approval.
+
+To turn off a package everywhere, clear **Enable globally**. To turn it off for
+one brain, clear **Enable this exact version** and save instance access. **Stop**
+ends a JavaScript feature's active session. Disabling native access prevents future
+native requests. Neither action undoes effects that have already completed.
+
+## Author an executable module in the app
+
+Open **Plugin maker** below the installed packages. Fill in the package name,
+description, author, license and documentation, then add the features you need:
+
+- **Feature & menu** adds JavaScript callbacks and app buttons, menus or panels.
+- **App styling** provides an editable CSS field and its JavaScript module.
+- **Interactive feature** provides HTML, CSS and JavaScript for a mini-app, plus
+  a module that places it in Studio.
+- **Custom tool** starts with a typed JavaScript tool you can customize.
+- **Training format** starts with a streaming text-to-JSONL parser and its file
+  format declaration.
+- **Native AI backend modules** provides editable Python and custom settings for
+  the actual AI worker. The expandable **Native backend SDK & examples** explains
+  its hooks.
+
+You can add several modules and switch between them in the editor. Expand
+**Events, placements & tools** to configure a JavaScript feature, or **Complete
+package JSON** to edit all declarations. For native modules, edit **Settings
+controls & defaults** and choose **Apply schema & defaults to draft**.
+
+Choose **Add package** to save a new package. For an installed package, use
+**Edit as new version**, give it a new semantic version, and choose **Save new
+version**. Open **Versions** to activate that version, then review its access and
+enable it. Editing a draft does not change the running version.
+
+Plugins do not need a separate installation or native-code approval. This also
+applies to packages retained in a brain copy, import or merge. Importing or making
+a package does not run its code: choose the features you want and enable them.
+Normal tool permissions still apply to declared host operations.
+
+## Share packages and keep settings
+
+**Export** saves the selected package as JSON. It includes its code, declarations
+and documentation, so another user can import and configure it. Account secrets
+belong in the connected service's credential controls, not in package source or
+fixed arguments.
+
+A brain backup retains its applicable package definitions, plugin selections,
+runtime state, history and completed results. These records may contain private
+task data. Live processes, credentials and pending approvals are not portable.
+Imported and merged packages remain dormant until configured on the destination.
+
+If merged runtime state has conflicting values, stop the module, choose an
+**Inherited source**, select **Inspect exact source**, then **Use reviewed source**.
+Activate the module when the selected state and permissions are ready.
+
+## Troubleshooting
+
+| What you see | What to check |
+| --- | --- |
+| A plugin is installed but does nothing | Enable it globally and for this brain, save access, then activate the required feature. |
+| A tool is unavailable or asks again | Check both the plugin tool and its underlying capability. An edited package needs access for its exact version. |
+| A new version is off | Selecting a different version requires a fresh access review; it does not inherit the previous version's global enablement. |
+| Capability learning is pending | The brain must already be loaded and reach a free learning boundary. Expand **Learning needs attention** for an error. |
+| A custom file is not recognized | Check the extension, enabled parser capability and package version. Multiple matching parsers must be resolved explicitly. |
+| A module stopped under resource pressure | Review the brain's RAM/storage allocation and the module's resource use before activating it again. |
+| Backend settings cannot be saved | Finish or stop the active operation and any saved chat continuation, then reload the current settings. |
+
+## Package reference
+
+An Omni plugin package is UTF-8 JSON. A minimal package is:
+
+```json
+{
+  "format": "omni-plugin-package",
+  "formatVersion": 1,
+  "manifest": {
+    "id": "my.plugin",
+    "version": "1.0.0",
+    "name": "My plugin",
+    "description": "A collection of local utilities.",
+    "author": "Local author",
+    "license": "All rights reserved",
+    "documentation": "# My plugin\n\nDescribe its features and required permissions.",
+    "capabilities": [],
+    "tools": [],
+    "panels": [],
+    "themes": [],
+    "trainingFormats": []
+  }
+}
+```
+
+Optional manifest fields are `homepage`, `interactivePanels`, `runtimeModules`,
+`backendModules` and `trainingModules`. Package IDs are lowercase; versions use
+semantic versioning. A homepage may be an HTTP(S) URL without embedded credentials.
+
+Canonical package content has a SHA-256 identity. Reusing an ID/version with
+different content is rejected. Edits create a new version with the root-level
+`parentSha256` identifying its base. Installation, activation and access are
+separate operations. Activating a new hash switches global enablement off.
+Catalog revisions and exact hashes prevent a stale settings form from granting
+access to a different version.
+
+The catalog is installation-owned, outside brain workspaces. Import validates and
+stores the package; it does not run setup scripts, package managers or its modules.
+Credential-like immutable argument keys are rejected. Keep credentials in their
+service's separate credential store.
+
+### Delegated custom tools
+
+Each `tools` entry declares an ID, title, description and actions. A delegated
+action names one built-in or MCP tool/action and an argument binding:
+
+```ts
+delegate: {
+  toolId: string;
+  action: string;
+  arguments: {
+    forward: "all" | string[];
+    constants?: Record<string, unknown>;
+  };
+}
+```
+
+`forward` passes all input fields or the listed top-level fields. Package constants
+override forwarded values. Recursive `plugin.*` delegation is rejected. The host
+checks the active package, brain access, capability selection, outer tool level
+and underlying tool level before dispatch. Relevant access changes cancel pending
+work. An action that already began retains its actual or partial result.
+
+### Static and interactive panels
+
+Static `panels` contain `id`, `title`, `html` and optional `css`. They have no
+script, host bridge, network or device access. Their HTML cannot load resources,
+submit forms, navigate or embed documents. Styles cannot import or load URLs.
+
+Use `interactivePanels` for scripted controls or canvas content:
 
 ```json
 {
   "id": "viewer",
   "title": "Local viewer",
-  "html": "<button id=\"read\">Read</button><canvas id=\"view\"></canvas>",
-  "css": "canvas { width: 100%; }",
-  "script": "document.querySelector('#read').addEventListener('click', async () => { const value = await omniPlugin.call('reader', 'read', { path: 'note.txt' }); document.querySelector('#view').dataset.state = value ? 'complete' : 'empty'; });",
+  "html": "<button id=\"read\">Read</button><pre id=\"output\"></pre>",
+  "css": "pre { white-space: pre-wrap; }",
+  "script": "document.querySelector('#read').addEventListener('click', async () => { const value = await omniPlugin.call('reader', 'read', { path: 'note.txt' }); document.querySelector('#output').textContent = JSON.stringify(value, null, 2); });",
   "tools": [{ "toolId": "reader", "actions": ["read"] }]
 }
 ```
 
-`toolId` is package-local and must name a tool/action already declared in the
-same immutable manifest. `arguments` must be structured JSON and is bounded by
-the panel transport. The returned promise resolves with the real completed
-tool output, rejects on denial/failure, and waits while trusted Studio displays
-an Ask review.
+This example requires a `reader` custom tool with a `read` action in the same
+package. The panel's allowlist uses package-local IDs. Its frozen
+`window.omniPlugin.call(localToolId, action, arguments)` API returns the real tool
+result or rejects on denial/failure. It waits while Studio displays any Ask review.
+Approval controls stay outside the panel.
 
-Interactive panels load from `omni-plugin-app://<view-id>/index.html` inside an
-iframe with `sandbox="allow-scripts"` and no `allow-same-origin`. Main serves
-only the registered document. Its CSP denies default/network/image/media/font/
-frame/worker/object/form/navigation access, permits no dynamic evaluation, and
-authorizes the one inserted program by SHA-256. Package HTML still rejects
-scripts, event attributes, resources, frames, and forms. Script source with a
-closing `script` element is rejected before hashing, so package text cannot
-break out of the authorized element. The child has no preload, Node APIs,
-Studio DOM, filesystem, credentials, devices, or main-process object.
-
-The child receives a frozen `window.omniPlugin` API. `call(localToolId,
-action, arguments)` posts structured data to the trusted Studio relay. Studio
-requires the exact iframe `event.source`, opaque `null` origin, channel nonce,
-schema, and request identity; main repeats those checks and retains every
-request ID for the lifetime of the view. An exact replay receives the retained
-receipt and changed operands are rejected. Main resolves only an action in the
-panel allowlist and sends the resulting `plugin.<package>.<tool>` invocation
-through ordinary `ToolExecutor`, including outer and nested permission,
-risky-Auto, intent, cancellation, audit, and learning paths.
-
-If ToolExecutor returns Ask, the child receives only `approval-required`.
-The reusable approval token, exact nested operands, and review identity stay in
-trusted Studio. A separate human Approve/Deny control is bound to the child
-request, package, and current revisions; the child cannot echo a token to
-approve itself. Editing/disabling the package, changing instance access, or
-closing/reloading the view aborts work, invalidates pending approval, and makes
-the handle stale. An effect that already started retains its truthful ordinary
-result or partial receipt; it is not rewritten as success or rerun.
-
-Interactive panels are one browser-UI extension boundary. They are separate
-from the feature runtime below and from both executable training-parser
-sessions; none grants direct main-process or native-code access.
+Interactive panels run in an opaque `sandbox="allow-scripts"` iframe served from
+`omni-plugin-app://`. They receive no Node, preload, Studio DOM, direct filesystem,
+credentials or network access. The host authorizes the exact script with a CSP
+hash and binds every request to the current brain, package and view. Closing the
+view or changing access invalidates it and its pending approvals.
 
 ## Feature-runtime modules
 
-An optional `runtimeModules` entry runs an immutable JavaScript body in its own
-hidden sandboxed Electron renderer. It can perform local computation, register
-typed tools, receive selected host events, keep application state and publish
-reviewed UI contributions. It does not run inside the brain, replace its
-learned model, or receive Node, a shell, direct keys, filesystem handles or the
-Studio DOM. Network, navigation, new windows, downloads and device permissions
-are denied. Host effects are available only through declared, currently
-enabled tools.
+Each `runtimeModules` entry runs JavaScript in its own sandboxed Electron
+renderer. A module can compute locally, register typed tools, receive events,
+save state and publish UI contributions. Effects outside that renderer go through
+declared host capabilities and current tool permissions.
 
-Importing or globally enabling a package does not execute a module. In the
-Plugins manager, review the package and instance access, then choose
-**Feature runtime → Activate** for that exact module. Activation binds the
-immutable content hash, current catalog/instance revisions and current
-resource admission. Changing package/access or choosing **Stop** retires its
-tools and contributions, cancels pending approvals and closes the owned
-renderer. Brain Unload/recovery also stops live modules. A later activation
-starts a new JavaScript session; it does not resume a captured JS stack or
-replay unfinished host effects.
-
-The module declaration is:
-
-```ts
-runtimeModules?: Array<{
-  id: string;
-  title: string;
-  description: string;
-  script: string;
-  events: string[];
-  ui: { kinds: Array<"style" | "menu" | "button" | "panel">; slots: string[] };
-  dynamicTools: boolean;
-}>;
-```
-
-For example, this entry adds an inert panel after explicit activation:
+For example, add this entry to `manifest.runtimeModules`:
 
 ```json
 {
@@ -329,231 +316,248 @@ For example, this entry adds an inert panel after explicit activation:
 }
 ```
 
-The frozen `globalThis.omniRuntime` API is the module's only host-facing SDK:
+The module definition has `id`, `title`, `description`, `script`, `events`, `ui`
+and `dynamicTools`. Supported UI kinds are `style`, `menu`, `button`, `panel` and
+`interactive-panel`. Declare every kind, slot and host topic the module uses.
+
+The frozen `globalThis.omniRuntime` API provides:
 
 | API | Purpose |
 | --- | --- |
-| `context` | Read-only brain/package/content-hash/module identity; no credential or approval token |
-| `onActivate(fn)` / `onDeactivate(fn)` | Register lifecycle callbacks; return an unsubscribe function |
-| `on(topic, fn)` | Subscribe to an explicitly declared host topic or this module's `ui:<event>` callback |
-| `call(toolId, action, args, requestId?)` | Request a declared current host capability through ordinary ToolExecutor |
-| `registerTool(definition, handlers)` | Publish typed local handlers only when `dynamicTools: true` |
-| `ui.put(contribution)` / `ui.remove(id)` | Register/remove declared styles, menus, buttons or inert panels in allowed slots |
-| `state.get(key)` / `state.read(key, offset, length)` | Read current application state or bounded UTF-8 pages |
-| `state.put(key, value, expectedRevision)` | Save structured JSON with compare-and-set revision checking |
-| `receipts.read(id, offset, length)` | Read a saved response in bounded pages when it exceeds one transfer frame |
+| `context` | Read-only brain, package, content-hash and module identity; no credential or approval token. |
+| `onActivate(fn)` / `onDeactivate(fn)` | Register lifecycle callbacks. |
+| `on(topic, fn)` | Subscribe to a declared host topic or the module's `ui:<event>` callback. |
+| `call(toolId, action, args, requestId?)` | Request a declared host capability through normal tool permissions. |
+| `registerTool(definition, handlers)` | Register local typed handlers when `dynamicTools` is true. |
+| `ui.put(contribution)` / `ui.remove(id)` | Add or remove declared UI contributions. |
+| `state.get(key)` / `state.read(key, offset, length)` | Read state, including large values in bounded UTF-8 pages. |
+| `state.put(key, value, expectedRevision)` | Save JSON state using compare-and-set revision checking. |
+| `receipts.read(id, offset, length)` | Read completed responses too large for one transfer. |
 
-The generated bootstrap reports ready only after top-level declarations.
-Activation waits for that acknowledgement; a top-level exception or missing
-ready fails the bounded startup rather than marking a broken module active.
-Modules do not send their own ready message through the public SDK.
+Register callbacks at top level and put effects in `onActivate`. Startup host calls
+are rejected. Activation waits for the runtime bootstrap to finish successfully.
+Save needed state while active: deactivation callbacks are best-effort cleanup.
 
-Register callbacks at top level and put effects in `onActivate`; startup host
-calls are rejected. Deactivation is best-effort cleanup, not a final durable
-transaction—save needed state while active. Current host topics are
-`brain.lifecycle` and `chat.action`; their data is observed lifecycle/action
-metadata, not conversation contents or an invented view of private thoughts.
-A UI contribution's `event` is delivered as `ui:<event>` to its own module.
-Current mounted slots are `chat.toolbar`, `chat.before`, `chat.after` and `tools`; declaring
-an unknown slot does not create a new placement. Panel HTML remains inert and
-style contributions cannot load resources or execute code.
+Host topics are `brain.lifecycle` and `chat.action`. They carry lifecycle/action
+metadata, not conversation text or private thoughts. A contribution's `event`
+reaches its module as `ui:<event>`.
 
-### Dynamic typed tools and nested permission
+Current mounted slots are `chat.toolbar`, `chat.before`, `chat.after`, `tools`,
+`training.before`, `training.after`, `map.before`, `map.after`, `settings.before`
+and `settings.after`. Unknown or undeclared slots are rejected.
 
-Set `dynamicTools: true` before using a registration such as this module body:
+To place a scripted feature, define its panel in `interactivePanels`, then publish
+its ID from the same package:
 
 ```js
 const runtime = globalThis.omniRuntime;
-runtime.onActivate(async () => {
-  await runtime.registerTool({
-    id: "text-stats",
-    title: "Text statistics",
-    description: "Count the code points in provided text.",
-    actions: [{
-      id: "measure",
-      description: "Measure the supplied text without host access.",
-      inputSchema: {
-        type: "object",
-        properties: { text: { type: "string" } },
-        required: ["text"],
-        additionalProperties: false
-      }
-    }]
-  }, {
-    measure: ({ text }) => ({ characters: Array.from(text).length })
-  });
-});
+runtime.onActivate(() => runtime.ui.put({
+  id: "my-feature", kind: "interactive-panel", slot: "chat.after",
+  title: "My interactive feature", panelId: "my-panel"
+}));
 ```
 
-The host publishes a source-bound `extension.<sha256>` identity rather than
-letting a module impersonate a built-in tool. New missing policy begins at
-Ask; an existing Off is never raised by registration. Current argument schemas
-apply before the module handler runs. Use self-contained local schemas; remote
-schema references are not fetched. A handler's `runtime.call(...)` needs the
-package's enabled nested capability and the nested tool's current policy too.
-Nested Off blocks; nested Ask and risky Auto still require the exact host
-review. Outer Full is not a bypass. The module never receives an approval
-token and cannot resolve its own Ask. Changing operands or relevant revisions
-invalidates old approval.
+Declare `interactive-panel` and `chat.after` in the module's `ui` scope. The user
+opens the contributed feature through the panel host; the contribution cannot
+substitute a remote URL or another package's panel.
 
-Runtime `call` does not recursively invoke other `plugin.*` or `extension.*`
-tools. Declare the required built-in or MCP capability directly instead.
+### Dynamic typed tools
 
-Reusing an exact request identity preserves its actual receipt; changed
-operands are rejected. An uncertain dispatched effect is not automatically
-repeated. A delivered event is not proof that an async handler finished, so
-use revisioned state and inspect real receipts rather than treating a callback
-as an exactly-once transaction.
+Set `dynamicTools: true` to register a tool such as:
 
-Large completed outputs return `{receipt, state}` instead of a truncated
-value. Use `receipts.read(receipt.id, offset, length)` to traverse the saved
-response. Schemas use supported local MCP-style JSON Schema dialects without
-remote references, async validation, automatic defaults or type coercion;
-invalid input rejects before the local handler is dispatched.
+```js
+const runtime = globalThis.omniRuntime;
+runtime.onActivate(() => runtime.registerTool({
+  id: "text-stats",
+  title: "Text statistics",
+  description: "Count the code points in supplied text.",
+  actions: [{
+    id: "measure",
+    description: "Measure text without host access.",
+    inputSchema: {
+      type: "object",
+      properties: { text: { type: "string" } },
+      required: ["text"],
+      additionalProperties: false
+    }
+  }]
+}, {
+  measure: ({ text }) => ({ characters: Array.from(text).length })
+}));
+```
 
-### Resources, state, history and portable copies
+The host assigns an `extension.<sha256>` identity. A new tool begins at Ask;
+registration does not raise an existing Off setting. Inputs are validated before
+dispatch using supported local JSON Schema dialects, without remote references,
+automatic defaults, asynchronous validation or type coercion.
 
-The renderer and existing app family participate in resource admission. Frame
-sizes, state/history reads, persistent writes and disk reserve are bounded;
-large saved data uses pages or receipt descriptors instead of truncation.
-Resource pressure can refuse activation or stop a module. Safe forceful stop
-requires exclusive current renderer PID/creation-time ownership; inability to
-verify release is reported, not hidden by killing another process.
+A handler can call a declared built-in or MCP capability with `runtime.call`.
+Nested Off blocks the call; nested Ask and risky Auto require review.
+Outer Full is not a bypass. Runtime calls cannot recursively invoke `plugin.*`
+or `extension.*` tools.
 
-`window.omni.pluginRuntime` is the trusted Studio API for Activate/Stop, paged
-sessions/history, exact history-event bytes, inherited-state sources/conflicts,
-state inspection/selection, contributions and host-owned approval review. It
-is not exposed as a general preload to the module. Runtime history and state
-are complete unsanitized application records and may contain private task
-data; they are not a replacement for native neural memory or a transcript of
-unobservable thought.
+Use stable request identities when retrying an uncertain call. The same identity
+and operands retrieve its retained result; changed operands are rejected. An
+uncertain dispatched effect is not repeated automatically. An event callback is
+not a transaction: coordinate state with revisions and inspect the actual result.
+Large results return `{receipt, state}`; read their complete bytes with
+`receipts.read`.
 
-Copy/export/import/recovery/full merge retain exact supported runtime state,
-history, source hashes and completed receipts, but never a live renderer,
-nonce, approval, process handle or automatic host-effect replay. Sessions start
-dormant, including those from a trusted local copy. Distinct merged source
-states remain attributed separately. If sources disagree on a key, Stop the
-module, choose the inherited source, **Inspect exact source**, then **Use
-reviewed source**. Human selection binds that exact source and current key
-revision; the module cannot select a parent state or combine grants for itself.
-Review package/access again and explicitly Activate when ready.
+### Runtime lifecycle and saved state
 
-## Studio themes
+**Stop**, access changes, Unload and recovery retire the session, its tools and
+contributions. Activating again creates a fresh JavaScript session. Saved state
+and receipts remain available, but a JavaScript stack or unfinished host effect
+is not resumed or replayed.
 
-An enabled immutable package's **Studio themes** section provides **Apply**
-and **Clear plugin theme**. Apply stores the exact package hash and theme ID
-for this device, verifies the currently enabled version, and applies validated
-CSS tokens. Clear removes that selection and restores the owned appearance
-values without overwriting newer changes by another style owner. A changed or
-disabled package does not silently redirect the selection to a different hash.
-Theme application runs no package script and grants no instance/tool access.
+Runtime processes and retained data count toward resource limits. Large state,
+history and results use paged reads. Resource pressure may prevent activation
+or stop the runtime. State, history and receipts can be included in brain copies
+and exports; sessions restart dormant.
 
-## Brain portability and lineage
+## Training-format extensions
 
-Current, private-archive, and referenced `.omni` exports carry a declared
-plugin section when the brain has plugin selections. That section contains the
-exact immutable packages, public documentation and declarations, reviewed
-selection records, semantic-learning receipt state, install provenance, and
-content hashes. It never contains credential-store entries, bearer/OAuth
-material, one-use approval tokens, live sessions, catalog database paths, or
-executable setup code. The outer `.omni` checksum table and the inner canonical
-package/content hashes are both verified before an imported identity is
-published. Undeclared files, changed packages, malformed selections, and
-credential-like immutable delegate constants are rejected.
+Each `trainingFormats` declaration has an `id`, `title`, `description`,
+`extensions`, `mediaTypes` and `parser`. Choose the parser type for the data:
 
-Portability intentionally separates history from authority:
-
-- **Trusted local Duplicate/Fork** preserves the exact active selection and
-  tool levels in the new identity, with independent host-policy revisions. A
-  completed ordinary-learning receipt is copied before access is enabled so
-  the already-cloned neural state is not taught the same declaration again.
-- **External `.omni` import** installs missing packages as inactive catalog
-  dependencies and retains every selection as a dormant inspection record.
-  It creates no per-instance access and transfers no credentials or approval
-  authority. If the exact package was already enabled for some other local
-  brain, that unrelated installation-wide state is not rewritten; the newly
-  imported brain still cannot call it until separately reviewed.
-- **Full merge** keeps each parent's package/selection/semantic provenance as
-  a distinct dormant record. It does not combine grants or make a parent
-  plugin callable in the merged identity.
-- **Origin export** omits later mutable plugin selections. It remains the
-  immutable origin rather than silently absorbing current integrations.
-
-Removing a brain removes its instance and dormant-selection rows, not shared
-immutable packages still used by other identities. A failed external import
-may leave a verified newly installed package version in the installation
-catalog, but it remains inactive and confers no brain/tool authority.
-
-## Typed preload API
-
-`window.omni.plugins` exposes:
-
-| Operation | Result |
+| Parser | Behavior |
 | --- | --- |
-| `list()` | Versioned installation catalog summaries |
-| `package(pluginId, hash?)` | Verified active or selected immutable package |
-| `installFile()` / `installPackage(value, sourceLabel?)` | Reviewed file import or plugin-maker install |
-| `edit(pluginId, baseHash, value)` | New version linked to an installed parent hash |
-| `activate(pluginId, hash)` | Select version and disable it pending review |
-| `setEnabled(pluginId, enabled, expectedHash, expectedRevision)` | Compare-and-set installation-wide master toggle for the reviewed active version |
-| `exportFile(pluginId, hash?)` | Reviewed canonical package export |
-| `instance(brainId, pluginId)` | Exact per-instance selection plus pending/running/complete ordinary-learning receipt, or `null` |
-| `setInstanceAccess(request)` | Explicit content hash, capability choices, and per-tool levels |
-| `portable(brainId)` | Read-only active and dormant portability/lineage records; no credentials or grant token |
-| `openPanel(brainId, pluginId, hash, panelId)` | Fresh brain/hash/revision-bound scripted-panel launch; no portable authority |
-| `panelRequest(request)` | Main-validated child request routed through a declared plugin tool and ordinary ToolExecutor |
-| `reviewPanelRequest(request)` | Trusted Studio Approve/Deny for one exact pending child request; approval tokens never enter the child |
-| `closePanel(brainId, viewId, nonce)` | Revoke the view, cancel in-flight requests, and invalidate retained approvals |
-| `onEvent(listener)` | Catalog/instance/semantic status only, with exact revisions and package hash, delivered only to the trusted Studio contents; no source text, credentials, paths, or authority keys |
+| `"declaration-only"` | Describes a format without parsing it. |
+| `{ "kind": "builtin-stream", "format": ... }` | Maps the custom format to an existing Studio parser. |
+| `{ "kind": "wasm-stream", "moduleId": ..., "output": "jsonl" }` | Runs an import-free WASM module from `trainingModules`. |
+| `{ "kind": "runtime-stream", "moduleId": ..., "output": "jsonl" }` | Runs a dedicated JavaScript parser session from `runtimeModules`. |
 
-The renderer never receives the catalog database, blob paths, ToolExecutor,
-filesystem handles, or credentials. Interactive calls accept only main-issued
-per-open handles; IPC again checks that the caller is the trusted main Studio
-frame. The untrusted child has no preload method at all.
+Built-in streams cover text, JSON/JSONL, CSV/TSV, Parquet/Arrow, SQLite,
+archives/manifests, PDF, images, audio and video. Executable parsers require the
+package's `data.training-parser` capability for that format.
 
-`PluginManager` is mounted in Tools & permissions. `PluginApprovalReviewView`
-is mounted before the chat approval button, and the manual console retains the
-real `ToolExecutionResult` for `PluginToolApprovalReviewView`. Studio CSP admits
-only the dedicated plugin-panel scheme—never generic `about:` or `blob:`
-frames—and main blocks plugin descendant navigation/network. The Ask parser
-additionally requires an actual approval-required `plugin.*`
-execution whose event/execution/review identities and package hash match, so
-untrusted MCP/shell output cannot fabricate the review. Exact nested arguments
-render in a bounded scrollable `pre`.
+Training & Evolution detects built-in formats automatically. An unknown extension
+may use one uniquely matched enabled plugin format. A MIME-only declaration or an
+override of a known built-in format requires an explicit typed selection:
 
-`PluginInteractivePanel` is mounted for declared scripted panels. It uses a
-second dedicated scheme and an opaque script-only iframe. The host-owned Ask
-card remains outside the child and shows the resolved nested operation.
+```ts
+{ pluginId, contentSha256, formatId }
+```
 
-## Limits
+The extension or observed MIME type must still match. Ambiguous matches, missing
+access and changed package/source bytes are rejected. Selecting a parser does not
+start learning by itself.
 
-The examples in this SDK are declarations, not recorded successful tool effects
-or neural training. A schema/document learning receipt does not prove that a
-brain understands or will naturally select the plugin. Browser isolation and
-host validation reduce authority; they do not certify arbitrary hostile
-third-party packages or every packaged OS. Review package provenance, declared
-capabilities, nested permissions, stored unsanitized data, and exact version
-hash before enabling executable surfaces.
+JavaScript parser modules register `globalThis.omniRuntime.registerParser({ push,
+drain })`. The host streams ordered input pages and validates complete output.
+Parser sessions cannot mount UI, publish dynamic tools, use general module state
+or receive raw source paths. Declared host calls still use current tool permissions,
+including Ask review. A parser never receives the approval token and cannot approve
+itself. WASM parsers have no host-tool, network or filesystem bridge.
 
-Saved inline output is now a separate, narrower boundary: an actual completed
-`studio.artifact.create` action can retain a local HTML/SVG/canvas presentation
-in chat. Its raw content stays main-owned, its optional script runs under a
-fresh opaque hash-CSP frame, and every declared host call re-enters the normal
-permission executor. New-owner copies/imports/merges keep presentation bytes
-but start dormant. This does not make package panels themselves durable chat
-artifacts; see [Saved HTML artifacts](html-artifacts.md).
+For media output, replace `"jsonl"` with a declared media envelope:
 
-Still open:
+```json
+{ "kind": "media-assets", "mediaTypes": ["image/png", "audio/wav", "video/mp4"] }
+```
 
-- complete real-account/package Electron interaction and
-  visual/accessibility review of the manager, all themes, and both Ask-review
-  placements;
-- real Electron/packaged, accessibility, resize, and hostile-package acceptance
-  for the scripted-panel host;
-- arbitrary Node/native modules, unreviewed custom decoder hooks, unsupported
-  binary/media codecs, and unrestricted direct application/decoder internals;
-- real dedicated-renderer startup/isolation/termination and hostile-package
-  qualification on every packaged platform; injected host fixtures are not
-  that acceptance;
-- learned natural selection of newly installed tools and full corpus quality;
-- packaged cross-platform acceptance for the wider plugin manager/tool flow.
+The parser sends ordered asset start/chunk/end records. Studio verifies kind,
+MIME, size, signature and checksum before native ingestion. Image, audio and video
+remain media; an empty asset result schedules no modality update. Source and parser
+identities accompany the saved learning receipt, so identical bytes parsed by a
+different implementation are not treated as the same learning job.
+
+See [Executable training-format parsers](executable-training-parsers.md) for the
+WASM interface and [Runtime training parsers](runtime-training-parsers.md) for the
+JavaScript stream interface.
+
+## Documentation learning
+
+Enabling a package for a brain queues its public documentation, declared tool
+schemas, capabilities and format information for ordinary learning. This runs
+when that brain is already loaded and can accept the work. The Plugins screen
+shows pending, running, complete or an error requiring attention.
+
+Executable script, HTML and CSS bytes are not added as tool results or hidden
+instructions. A completed receipt means the documentation was processed; useful
+tool selection still depends on the brain's learning. Write clear package
+documentation with intended uses, inputs, outputs and required permissions.
+
+## Studio integration API
+
+The trusted renderer's `window.omni.plugins` API provides:
+
+| Operation | Purpose |
+| --- | --- |
+| `list()` / `package(pluginId, hash?)` | List catalog summaries or read the verified package. |
+| `installFile()` / `installPackage(value, sourceLabel?)` | Import a package or save a maker draft. |
+| `edit(pluginId, baseHash, value)` | Save a new version linked to its installed parent. |
+| `activate(pluginId, hash)` | Select a version and turn off its global toggle pending review. |
+| `setEnabled(pluginId, enabled, expectedContentSha256, expectedRevision)` | Update the exact version's global toggle. |
+| `exportFile(pluginId, hash?)` | Export the canonical package. |
+| `instance(brainId, pluginId)` / `setInstanceAccess(request)` | Read or save exact-version access, capability choices and tool levels. |
+| `portable(brainId)` | Inspect active and dormant package selections. |
+| `openPanel(...)` / `closePanel(...)` | Open or revoke a brain/version-bound interactive view. |
+| `panelRequest(request)` / `reviewPanelRequest(request)` | Relay a declared tool call or the user's decision for its pending approval. |
+| `panelHistory(...)` / `panelHistoryBytes(...)` / `panelHistorySources(...)` | Read saved panel history, full byte pages and inherited sources. |
+| `onEvent(listener)` | Subscribe to catalog, instance-access and capability-learning status. |
+
+The trusted renderer's `window.omni.pluginRuntime` API provides:
+
+| Operation | Purpose |
+| --- | --- |
+| `activate(request)` / `stop(brainId, sessionId)` | Start or end an exact module session. |
+| `list(brainId, page?)` / `history(brainId, page?)` | Read sessions and paged history. |
+| `readHistoryEvent(...)` | Read the complete bytes of a saved history event. |
+| `stateSources(...)` / `stateConflicts(...)` | Inspect inherited state and conflicting keys. |
+| `readSourceState(...)` / `readSourceStateBytes(...)` | Read a value or its complete paged bytes from a selected source. |
+| `selectSourceState(request)` | Apply the user's reviewed source choice at the expected revision. |
+| `contributions(brainId)` / `invokeContribution(...)` | List UI contributions or deliver a user event to its owning module. |
+| `approvals(brainId)` / `review(request)` | Read pending host approvals or submit the user's decision. |
+| `onEvent(listener)` | Observe module lifecycle, state and contribution events. |
+
+These trusted renderer APIs are not exposed to plugin code. JavaScript modules
+receive `globalThis.omniRuntime`; panels receive `window.omniPlugin`; Python
+backend modules receive the context described in the [backend SDK](trusted-backend-addons.md).
+
+Private/current `.omni` exports carry supported package and runtime records.
+External imports and full merges retain dormant records without transferring
+credentials, pending approvals or live sessions. Local Duplicate/Fork can retain
+the selected package, module settings and tool levels without another native-code
+approval. Origin exports retain the original state and
+omit later plugin selections.
+
+Isolated JavaScript `runtimeModules` do not receive direct Node, Electron Main or
+native-code access. Trusted [application modules](full-app-plugins.md) are the
+separate full-application JavaScript tier. Use the trusted Python backend tier for engine customization; it requires
+compatible installed Python dependencies and does not provide an automatic package
+installer. For saved HTML/SVG/canvas output in a conversation, use
+[chat artifacts](html-artifacts.md).
+
+## Tool and action icons
+
+Static plugin tools, runtime `registerTool` definitions and their individual
+actions accept an optional `icon`. Model-authored tools use the same format.
+An action's declared icon takes precedence over its tool's icon; omitting icons
+keeps the normal application fallback. Icons are presentation data, not access
+grants or executable handlers.
+
+Choose an existing glyph:
+
+```json
+{ "kind": "builtin", "name": "code" }
+```
+
+Or supply a custom monochrome vector drawn for a fixed 24×24 view box:
+
+```json
+{ "kind": "svg", "paths": ["M4 18V6M9 18V10M14 18V3M19 18V8"] }
+```
+
+Only SVG path data is accepted—not SVG/HTML markup, attributes, scripts or
+image URLs. There may be 1–16 paths, at most 4096 characters per path and 16 KiB
+total. Commands, argument counts, arc flags/radii and finite bounded coordinates
+are checked. Authored icons remain part of the immutable package/registration
+identity; their display metadata is not added to ordinary neural tool schemas.
+
+The shared [`TOOL_ICON_NAMES`](../../src/shared/toolIcons.ts) list is:
+`activity`, `agents`, `archive`, `arrow`, `brain`, `chat`, `check`, `chevron`,
+`close`, `clock`, `code`, `copy`, `database`, `download`, `expand`, `eye`, `file`,
+`fork`, `image`, `info`, `library`, `maximize`, `memory`, `microphone`, `minimize`,
+`more`, `pause`, `pencil`, `play`, `plus`, `pulse`, `search`, `send`, `settings`,
+`sparkles`, `terminal`, `trace`, `upload`, `video`, `volume`, `warning`, `wave`.

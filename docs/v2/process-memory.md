@@ -2,10 +2,8 @@
 
 ## Contract and source
 
-This implements the settled R043/A05 meaning in [PLAN.md](PLAN.md): an optional,
-advanced host-process inspection/modification tool, not direct physical RAM or
-an escape from OS protection. The original request remains verbatim in
-[REQUEST_VERBATIM.md](REQUEST_VERBATIM.md). Existing neural state, learning,
+DMA is an optional, advanced host-process inspection/modification tool, not
+direct physical RAM or an escape from OS protection. Existing neural state, learning,
 packed parameters, and working-memory mechanisms are not replaced by this tool.
 
 - `src/shared/processMemory.ts`: versioned settings, identity, request, and receipt.
@@ -13,6 +11,10 @@ packed parameters, and working-memory mechanisms are not replaced by this tool.
   process-private leases, installation-local CAS settings and write journal.
 - `src/main/processMemoryBridge.ts`: bounded two-phase helper protocol.
 - `engine/process_memory_helper.py`: independent stdlib-only OS adapter.
+- `processMemoryWorkspace.ts`, `processMemoryWorkspaceStore.ts`: exact saved
+  values, paged sections/search/analysis, names/groups and context admission.
+- `processMemoryWorkspacePortability.ts`: committed SQLite/WAL capture,
+  complete byte custody, sealed original indexes and dormant merge/import views.
 - `ToolExecutor`, main composition, IPC/preload, catalog and capability-pack hooks
   are additive. The worker has an early helper-only entry point before Torch.
 
@@ -20,8 +22,8 @@ Both the DMA user switch **and** the current `system.memory` tool policy must
 allow an operation. Both default Off. A tool or plugin cannot enable the DMA
 switch itself. Auto reviews attach, region inspection, read, and write; normal
 nested permission checks still apply. Current instance ownership must be loaded
-for an operation; preference inspection does not Load a model. Root still owns
-the actual small settings-panel mount and its UI qualification.
+for a live operation; preference inspection does not Load a model. The switch is
+in the existing Tools & permissions surface, not a separate workspace.
 
 ## Exact target and effects
 
@@ -32,8 +34,9 @@ neural/inspection workers, and its own helper processes are protected targets.
 An unsupported sandbox/VM environment is rejected, never redirected to the host.
 
 `regions` pages one selected process, at most 200 entries per call. `read` and
-`write` use exact hexadecimal addresses and at most 1 MiB per call, with resource
-admission and explicit page continuation rather than a whole-process dump.
+`write` use exact hexadecimal addresses and at most 1 MiB per native call, with
+resource admission. This is a transport-page bound, not a total capture ceiling:
+the exact-value workspace can traverse the selected permitted readable scope.
 Writes require a read-write lease and the exact observed preimage SHA-256.
 That check is **not atomic** against a concurrently running target. Region
 protections are checked before an operation; no API changes those protections.
@@ -61,6 +64,66 @@ Disabling revokes live access immediately, even if disk admission subsequently
 prevents saving the preference. That failure explicitly says the revocation is
 current-session-only and must be rechecked after restart; it is not presented
 as a durable saved Off setting.
+
+## Exact values, full context and segmented work
+
+`capture` accepts an explicit current target lease and either its enumerated
+readable regions or exact selected ranges. It saves every captured byte with
+its address, hash and observation time. Unreadable mappings are counted as
+excluded, not read through protections or silently called accessible. The
+requested scope, captured byte/page counts and incomplete outcomes stay visible.
+Capturing a running process is **not atomic**: pages can reflect different
+moments, and new mappings after enumeration are not part of that saved scope.
+Refresh explicitly with a new capture when current values are needed.
+
+Modes use actual encoding and current remaining context, not a fixed parameter
+count or a hard-coded “100 million” threshold:
+
+- **Partial** retains exact sections for tool-based work without requesting
+  whole-value context admission.
+- **Auto** requests full admission when a real exact context receiver is
+  available and the entire captured scope fits; otherwise it truthfully stays
+  segmented with the reason and measured footprint.
+- **Full** requires complete capture plus actual current native-context
+  admission of every encoded value. Insufficient, unavailable, stale or
+  interrupted admission is reported as not admitted, not relabelled as full.
+  A recurrent vector/summary is not an exact full-value context.
+
+The native receiver counts its actual encoded footprint and current context
+capacity. Admission binds the snapshot hash, current invocation/context revision,
+consumed byte/page counts and encoded stream hash. Source-side callbacks and
+fixture proofs alone do not demonstrate that a real model received the values.
+If the real receiver is unavailable, **Auto remains segmented** and **Full
+reports that limitation** while keeping the completed saved capture reviewable.
+
+The `system.memory` workspace actions are:
+
+| Action | Saved-value operation |
+| --- | --- |
+| `snapshots`, `snapshot` | List captured scopes and page their real sections. |
+| `read-snapshot` | Exact bounded byte/text/numeric decoding; 64-bit integers stay exact decimal text. |
+| `search` | Exact byte, UTF-8 or numeric-value search with cross-page overlap and bound continuation. |
+| `analyze` | Measured byte histogram, entropy and examined coverage, not guessed program meaning. |
+| `name`, `group` | Revision-checked user/model section labels and groups, separate from immutable bytes. |
+| `context` | Request new current admission of the exact saved scope. |
+| `write-snapshot` | Use a fresh matching live target and the exact saved preimage hash for an ordinary guarded native write. |
+
+Saved names and groupings are annotations, not verified meanings. Saved bytes
+never become current merely because they have a name. Writes still require the
+current DMA switch/policy, read-write target lease, matching process incarnation
+and live preimage check. They never modify the saved original or repeat an
+uncertain prior native write automatically. No new system-files grant is created
+by reading the private saved workspace.
+
+Exact memory can contain private application data and credentials. Complete
+unsanitized exports retain those captured bytes, section annotations and sealed
+original SQLite records; protect the resulting archive accordingly. The saved
+workspace carries no process lease, OS handle, one-use approval or full-context
+admission grant. Import/duplication/merge can review source-time evidence, but
+new live access and new full-context admission require current local authority.
+Conflicting parent annotations remain distinct; proven identical shared capture
+state is deduplicated. Recovery retains later captured evidence rather than
+pretending that restoring older neural state undid host observations or writes.
 
 ## Portability and OS limits
 

@@ -9,8 +9,13 @@ export interface AutomationResidencySample {
   requestedProcessCount: number;
   sampledProcessCount: number;
 }
+export interface AutomationResidencyByPid {
+  byPid: Readonly<Record<string, number>>;
+  requestedProcessCount: number;
+  sampledProcessCount: number;
+}
 /** Main-owned PIDs only; no user string is interpolated into a host command. */
-export async function automationResidencySample(pids: readonly number[], platform: NodeJS.Platform = process.platform, signal?: AbortSignal): Promise<AutomationResidencySample> {
+export async function automationResidencyByPid(pids: readonly number[], platform: NodeJS.Platform = process.platform, signal?: AbortSignal): Promise<AutomationResidencyByPid> {
   const check = (): void => { if (signal?.aborted) throw new DOMException("Owned process residency read cancelled.", "AbortError"); };
   check();
   const ids = [...new Set(pids)];
@@ -31,16 +36,28 @@ export async function automationResidencySample(pids: readonly number[], platfor
     try { process.kill(id, 0); throw new Error("A live owned process has no residency measurement."); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   }
-  return { residentBytes: [...observed.values()].reduce((sum, value) => sum + value, 0),
+  return { byPid: Object.fromEntries([...observed].map(([pid, bytes]) => [String(pid), bytes])),
     requestedProcessCount: ids.length, sampledProcessCount: observed.size };
+}
+export async function automationResidencySample(pids: readonly number[], platform: NodeJS.Platform = process.platform, signal?: AbortSignal): Promise<AutomationResidencySample> {
+  const sample = await automationResidencyByPid(pids, platform, signal);
+  return { residentBytes: Object.values(sample.byPid).reduce((sum, value) => sum + value, 0),
+    requestedProcessCount: sample.requestedProcessCount, sampledProcessCount: sample.sampledProcessCount };
 }
 export async function automationResidentBytes(pids: readonly number[], platform: NodeJS.Platform = process.platform): Promise<number> {
   return (await automationResidencySample(pids, platform)).residentBytes;
+}
+export class HostMemoryHeadroomRefused extends Error {
+  constructor(readonly limit: "allocation" | "physical" | "heap") {
+    super("Action execution is paused before exceeding selected app RAM or physical transfer headroom. No next effect was dispatched.");
+  }
 }
 /** Cooperative measured admission, not a claim of an OS hard RSS sandbox. */
 export function requireAutomationHeadroom(bytes: number, readings: { residentBytes: number; ceilingBytes: number; freeBytes?: number; heapAvailableBytes?: number }): void {
   if (![bytes, readings.residentBytes, readings.ceilingBytes].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error("Action resource measurements are unavailable.");
   const free = readings.freeBytes ?? freemem(), heap = readings.heapAvailableBytes ?? getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed;
   const reserve = Math.min(64 * 1024 * 1024, Math.floor(Math.max(0, free) / 16));
-  if (readings.residentBytes + bytes > readings.ceilingBytes || bytes + reserve > free || bytes + reserve > heap) throw new Error("Action execution is paused before exceeding selected app RAM or physical transfer headroom. No next effect was dispatched.");
+  if (readings.residentBytes + bytes > readings.ceilingBytes) throw new HostMemoryHeadroomRefused("allocation");
+  if (bytes + reserve > free) throw new HostMemoryHeadroomRefused("physical");
+  if (bytes + reserve > heap) throw new HostMemoryHeadroomRefused("heap");
 }

@@ -15,7 +15,7 @@ const native = process.env.OMNI_FULL_MERGE_NATIVE === "1" ? it : it.skip;
 
 native("runs actual native checkpoint, connected assembly, host adoption, verification and publication through BrainService", async () => {
   const root = await mkdtemp(join(tmpdir(), "omni-native-host-"));
-  const workerPath = join(process.cwd(), "engine", "tests", "full_merge_host_worker_fixture.py");
+  const workerPath = join(process.cwd(), "tests", "engine", "full_merge_host_worker_fixture.py");
   const python = process.env.OMNI_PYTHON ?? "python3";
   vi.stubEnv("OMNI_NATIVE_MERGE_FIXTURE_ROOT", root);
   const repository = new BrainRepository(root);

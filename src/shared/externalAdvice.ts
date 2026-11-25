@@ -1,12 +1,15 @@
-export type ExternalAdviceProvider =
-  | "openai"
-  | "anthropic"
-  | "gemini"
-  | "openrouter"
-  | "ollama"
-  | "openai-compatible-local";
+export type ExternalAdviceProvider = import("./modelProviders").ModelProviderId;
 
 export type ExternalAdviceChannel = "assistant" | "reviewer";
+
+/** UI/discovery identity only. It never identifies a runnable brain. */
+export const APP_MODEL_CONNECTIONS_ID = "app-model-connections";
+
+export interface ExternalAdviceLegacyConnection {
+  brainId: string;
+  channel: ExternalAdviceChannel;
+  configuration: ExternalAdviceChannelConfiguration;
+}
 
 export interface ExternalAdviceContextSelection {
   includeTask: boolean;
@@ -23,6 +26,10 @@ export interface ExternalAdviceChannelConfiguration {
   model: string;
   /** Accepted only for explicit loopback providers; Ollama defaults to 127.0.0.1:11434/v1. */
   endpoint?: string;
+  /** Optional installed CLI executable, never a shell command or token. */
+  cliExecutable?: string;
+  /** User-reserved conservative local-model budget for external agents; not measured residency. */
+  localResidentBytes?: number;
   maxOutputTokens: number;
   context: ExternalAdviceContextSelection;
 }
@@ -39,6 +46,9 @@ export interface ExternalAdviceSettings {
   deviceAuthority?: { assistant: boolean; reviewer: boolean };
   deviceAuthorityRequired: true;
   credentialsStoredInBrain: false;
+  /** Provider links are installation-owned; activation/history remain brain-owned. */
+  connectionScope?: "app";
+  legacyConnections?: ExternalAdviceLegacyConnection[];
 }
 
 export interface ExternalAdviceConfigureInput {
@@ -85,6 +95,8 @@ export interface ExternalAdvicePreview {
   provider: ExternalAdviceProvider;
   model: string;
   endpoint?: string;
+  cliExecutable?: string;
+  localResidentBytes?: number;
   prompt: string;
   /** Exact visible text sent to the configured provider. */
   requestText: string;
@@ -121,6 +133,8 @@ export interface ExternalAdviceRequest {
   provider: ExternalAdviceProvider;
   model: string;
   endpoint?: string;
+  cliExecutable?: string;
+  localResidentBytes?: number;
   state: ExternalAdviceRequestState;
   prompt: string;
   requestText: string;
@@ -172,6 +186,8 @@ export interface ExternalAdviceEvent {
 
 export interface ExternalAdviceCredentialStatus {
   provider: ExternalAdviceProvider;
+  /** Present for endpoint-scoped configurable connections; never a credential. */
+  endpoint?: string;
   configured: boolean;
   required: boolean;
   persistence: "encrypted" | "session" | "none";
@@ -180,6 +196,7 @@ export interface ExternalAdviceCredentialStatus {
 
 export interface ExternalAdviceCredentialSaveInput {
   provider: ExternalAdviceProvider;
+  endpoint?: string;
   credential: string;
 }
 
@@ -217,6 +234,11 @@ export interface ExternalAdviceModelDiscoveryCancellation {
 }
 
 export interface ExternalAdviceApi {
+  globalSettings(): Promise<ExternalAdviceSettings>;
+  configureGlobal(input: ExternalAdviceConfigureInput): Promise<ExternalAdviceSettings>;
+  discoverGlobalModels(input: ExternalAdviceModelDiscoveryInput): Promise<ExternalAdviceModelDiscoveryResult>;
+  cancelGlobalModelDiscovery(input: Pick<ExternalAdviceModelDiscoveryInput, "channel" | "requestId">): Promise<ExternalAdviceModelDiscoveryCancellation>;
+  onSettingsChanged(listener: () => void): () => void;
   settings(brainId: string): Promise<ExternalAdviceSettings>;
   configure(brainId: string, input: ExternalAdviceConfigureInput): Promise<ExternalAdviceSettings>;
   preview(brainId: string, input: ExternalAdvicePreviewInput): Promise<ExternalAdvicePreview>;
@@ -226,7 +248,7 @@ export interface ExternalAdviceApi {
   history(brainId: string, query?: ExternalAdviceHistoryQuery): Promise<ExternalAdviceHistoryPage>;
   credentialStatus(): Promise<ExternalAdviceCredentialStatus[]>;
   saveCredential(input: ExternalAdviceCredentialSaveInput): Promise<ExternalAdviceCredentialStatus[]>;
-  removeCredential(provider: ExternalAdviceProvider): Promise<ExternalAdviceCredentialStatus[]>;
+  removeCredential(provider: ExternalAdviceProvider, endpoint?: string): Promise<ExternalAdviceCredentialStatus[]>;
   discoverModels(brainId: string, input: ExternalAdviceModelDiscoveryInput): Promise<ExternalAdviceModelDiscoveryResult>;
   cancelModelDiscovery(brainId: string, input: Pick<ExternalAdviceModelDiscoveryInput, "channel" | "requestId">): Promise<ExternalAdviceModelDiscoveryCancellation>;
   onEvent(listener: (event: ExternalAdviceEvent) => void): () => void;

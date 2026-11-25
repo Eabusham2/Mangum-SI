@@ -44,22 +44,10 @@ Six new constructor-free pager/graph cases passed in separate affected runs:
   the bulk read sees the uncommitted owner mutation, opens no read keeper,
   and leaves no row after the primary transaction rolls back.
 
-A short paired comparison used 384 edges, 32 known source nodes and three
-alternating-order pairs. **Both variants already use the completed read
-keeper**; this is not a repeat of the keeper-versus-open comparison. Membership
-queries fell from **757 to 6**. Median graph-load component time was
-**283.750 ms to 16.167 ms (17.551x)**. The ordered graph SHA and complete source
-database SHA matched before/after every sample. Raw measurements are in
-[paged-recall-membership-comparison.json](paged-recall-membership-comparison.json),
-with a bounded reproducible helper in
-`engine/tests/compare_paged_recall_membership.py`.
-
-The benchmark uses no model, generation, learning, external effects or private
-native fixture. Its no-op graph resource callback deliberately isolates SQL;
-the production per-edge resource sampler is unchanged and may dominate real
-Load. This is **not** whole-Load, TPS, process-RSS, Metal/CUDA or trained-quality
-evidence, and ratios from separate component benchmarks must not be multiplied
-into a claimed whole-Load speedup. No fresh current-seal Worker continuation was
-run, and the earlier 17-minute capture and 113-second cancelled Load remain
-failed/open latency evidence. All retained native fixtures/references are
-untouched.
+The opt-in helper
+[`compare_paged_recall_membership.py`](../../tests/engine/compare_paged_recall_membership.py)
+compares endpoint membership with the read keeper enabled in both variants. It
+checks ordered graph and source-database identity as well as query count and
+component timing. The production resource sampler remains active and can
+dominate real Load; component ratios must not be multiplied into a claimed
+whole-Load speedup.

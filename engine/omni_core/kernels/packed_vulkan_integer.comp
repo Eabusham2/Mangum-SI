@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "packed_vulkan_integer.h"
+
+// Original Standard16 integer operator. TensorFold's Vulkan implementation
+// informed the bounded owned-buffer/fence layout, not this arithmetic/code:
+// https://github.com/ashhart/TensorFold/tree/e7e24243d63e232b05d4892df4fa01c9a2d6c70b/zig/src/vulkan
+// No floating arithmetic, int8-storage feature, or shaderInt64 is required.
+layout(local_size_x = OMNI_VK_THREADS) in;
+layout(set=0, binding=0, std430) buffer Bytes { uint word[]; } data;
+layout(push_constant) uniform Geometry { uint rows; uint columns; uint flags; } tile;
+shared int partial[OMNI_VK_THREADS];
+
+uint byte_at(uint base, uint at) {
+    return (data.word[base + at / 4u] >> ((at % 4u) * 8u)) & 255u;
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint sample_index = group / tile.rows;
+    uint row = group % tile.rows;
+    uint lane = gl_LocalInvocationID.x;
+    int value = 0;
+    for (uint column = lane; column < tile.columns; column += OMNI_VK_THREADS) {
+        uint code = (byte_at(OMNI_VK_SIGNS_WORD,
+            row * (OMNI_VK_COLUMNS / 4u) + column / 4u) >> ((column % 4u) * 2u)) & 3u;
+        if (code == 3u) {
+            atomicOr(data.word[OMNI_VK_ERROR_WORD], 1u);
+        } else {
+            uint raw = byte_at(OMNI_VK_INPUT_WORD, sample_index * OMNI_VK_COLUMNS + column);
+            int activity = raw < 128u ? int(raw) : int(raw) - 256;
+            int gain = (tile.flags & 1u) == 0u ? 1 :
+                int(byte_at(OMNI_VK_STATES_WORD, row * OMNI_VK_COLUMNS + column) & 15u) + 1;
+            value += activity * (int(code) - 1) * gain;
+        }
+    }
+    // One tile has at most4096 products bounded by2048, so signed32
+    // partials and their reduction cannot overflow (absolute sum<=8388608).
+    partial[lane] = value;
+    barrier();
+    for (uint step = OMNI_VK_THREADS / 2u; step != 0u; step /= 2u) {
+        if (lane < step) partial[lane] += partial[lane + step];
+        barrier();
+    }
+    if (lane == 0u) {
+        uint at = OMNI_VK_OUTPUT_WORD + group * 2u;
+        uint previous_low = (tile.flags & 2u) != 0u ? 0u : data.word[at];
+        uint previous_high = (tile.flags & 2u) != 0u ? 0u : data.word[at + 1u];
+        uint low = previous_low + uint(partial[0]);
+        uint high = previous_high + (partial[0] < 0 ? 0xffffffffu : 0u)
+            + uint(low < previous_low);
+        data.word[at] = low;
+        data.word[at + 1u] = high;
+    }
+}

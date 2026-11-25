@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Optional
 from pathlib import Path
 from contextvars import ContextVar
 import functools
+import sys
 
 import torch
 from torch import nn
@@ -95,6 +96,37 @@ class PackedMutationSnapshot:
         include_all_uint8: bool = False,
     ) -> "PackedMutationSnapshot":
         roots = tuple(roots)
+        # No Basic imports/scans on an ordinary process that has never issued
+        # that representation. Registry membership, not a model/JSON flag,
+        # selects the explicit byte+private-RNG rollback arm.
+        basic_factory = sys.modules.get(__package__ + ".basic_native_factory")
+        registry = None if basic_factory is None else getattr(basic_factory, "_OWNER_DOMAINS", None)
+        if registry is not None and any(module in registry for root in roots for module in root.modules()):
+            from .basic_learning import basic_domain_for_roots, basic_operation_snapshot
+            from .basic_batch_snapshot import BasicBatchSnapshot
+            domain = basic_domain_for_roots(roots)
+            # Fast memory/router admission and the later native objective
+            # belong to one operation. Recapturing here would silently move
+            # the rollback boundary past those already-applied mutations.
+            original = basic_operation_snapshot(domain)
+            if original is not None:
+                return original
+            return BasicBatchSnapshot.capture(domain, reserve=reserve, disk_directory=disk_directory,
+                disk_reserve=disk_reserve, disk_allocate=disk_allocate,
+                disk_chunk_bytes=disk_chunk_bytes, include_all_uint8=include_all_uint8)
+        if any("_ultra_native_recurrence_registry" in root.__dict__ or
+               "_ultra_native_cortical_registry" in root.__dict__ or
+               getattr(root, "_ultra_native_recurrence", False) or
+               getattr(root, "_ultra_cortical_authority", False) for root in roots):
+            from .ultra_native_neural_state import UltraNativeNeuralMutationSnapshot
+            return UltraNativeNeuralMutationSnapshot.capture(roots, reserve=reserve,
+                disk_directory=disk_directory, disk_reserve=disk_reserve, disk_allocate=disk_allocate,
+                disk_chunk_bytes=disk_chunk_bytes, include_all_uint8=include_all_uint8)
+        if any(getattr(root, "_ultra_native_owner_registry", None) is not None for root in roots):
+            from .ultra_native_rollback import UltraNativeMutationSnapshot
+            return UltraNativeMutationSnapshot.capture(roots, reserve=reserve,
+                disk_directory=disk_directory, disk_reserve=disk_reserve, disk_allocate=disk_allocate,
+                disk_chunk_bytes=disk_chunk_bytes, include_all_uint8=include_all_uint8)
         pagers = {getattr(module, "_native_core_pager", None)
                   for root in roots for module in root.modules()} - {None}
         for pager in pagers:

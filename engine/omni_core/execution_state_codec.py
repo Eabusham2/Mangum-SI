@@ -19,6 +19,7 @@ import torch
 
 from .bounded_tensor_io import BoundedTensorFile, atomic_save_tensors_bounded
 from .generation_cursor import NativeGenerationCursor
+from .best_work_frontier import NativeSearchCursor
 from .working_attention_paging import PagedTensorSequence, SavedActivityTensor
 
 
@@ -106,6 +107,54 @@ class ExecutionStateWriter:
             return value
         if isinstance(value, torch.Tensor):
             return self.tensor(value)
+        if type(value).__name__ == "NativeChatFinalizationCursor":
+            from .chat_finalization import NativeChatFinalizationCursor
+            if type(value) is NativeChatFinalizationCursor:
+                return {"kind": "native-chat-finalization-v1", "fields": self.encode(value.record())}
+        if type(value).__name__ in ("ConnectedStandardActivity", "ConnectedStandardActivityImage"):
+            from .standard_connected_runtime import ConnectedStandardActivity, ConnectedStandardActivityImage
+            if type(value) is ConnectedStandardActivity:
+                captured = value.portable()
+                try: return {"kind": "connected-standard-activity-v1", "fields": self.encode(captured.record())}
+                finally: captured.close()
+            if type(value) is ConnectedStandardActivityImage:
+                return {"kind": "connected-standard-activity-v1", "fields": self.encode(value.record())}
+        if type(value).__name__ in ("StandardGenerationActivity", "StandardGenerationActivityImage"):
+            from .standard_regional_generation import StandardGenerationActivity, StandardGenerationActivityImage
+            if type(value) is StandardGenerationActivity:
+                captured = value.portable()
+                try: return {"kind": "standard-regional-activity-v3", "fields": self.encode(captured.record())}
+                finally: captured.close()
+            if type(value) is StandardGenerationActivityImage:
+                return {"kind": "standard-regional-activity-v3", "fields": self.encode(value.record())}
+        if type(value).__name__ in ("StandardRegionalHistory", "StandardRegionalHistoryImage"):
+            from .standard_regional_history import StandardRegionalHistory, StandardRegionalHistoryImage
+            if type(value) is StandardRegionalHistory:
+                captured = value.portable()
+                try: return {"kind": "standard-regional-history-v3", "fields": self.encode(captured.record())}
+                finally: captured.close()
+            if type(value) is StandardRegionalHistoryImage:
+                return {"kind": "standard-regional-history-v3", "fields": self.encode(value.record())}
+        if type(value).__name__ in ("StandardRegionalState", "StandardRegionalStateImage"):
+            from .standard_regional import StandardRegionalState, StandardRegionalStateImage
+            if type(value) is StandardRegionalState:
+                captured = value.portable()
+                try: return {"kind": "standard-regional-state-v2", "fields": self.encode(captured.record())}
+                finally: captured.close()
+            if type(value) is StandardRegionalStateImage:
+                return {"kind": "standard-regional-state-v2", "fields": self.encode(value.record())}
+        if type(value).__name__ in ("UltraGenerationActivity", "UltraGenerationActivityState"):
+            from .ultra_native_cortical_runtime import UltraGenerationActivity, UltraGenerationActivityState
+            if type(value) is UltraGenerationActivity:
+                captured = value.portable()
+                try:
+                    return {"kind": "ultra-activity-v1", "fields": self.encode(captured.state)}
+                finally:
+                    captured.close()
+            if type(value) is UltraGenerationActivityState:
+                if value.state is None:
+                    raise ValueError("cannot encode closed Ultra invocation activity")
+                return {"kind": "ultra-activity-v1", "fields": self.encode(value.state)}
         from .paged_recurrent_spreading import PagedRecalledAssemblies
         if isinstance(value, (PagedRecalledAssemblies, SuspendedRecallView)):
             # Only final readout rows are needed, not a duplicated neural
@@ -135,6 +184,24 @@ class ExecutionStateWriter:
             self.files[name] = {"sha256": file_digest(path), "bytes": path.stat().st_size}
             return {"kind": "recall-view", "file": name, "count": count}
         if isinstance(value, PagedTensorSequence):
+            if getattr(value, "_has_split_layout", False):
+                from .working_attention_paging import _saved_activity_scratch
+                ends, pages = [], []
+                for start, end, identifier in value._logical_page_groups():
+                    if identifier is not None:
+                        pages.append(self.tensor(value.pager.read_page(identifier)))
+                    else:
+                        # Serialize the ordinary time-major page, not the
+                        # transient private-file seam. Restore needs no new
+                        # schema or layout convention.
+                        sample = value.pager._pages[value.pages[0]]
+                        per = sample.size // sample.shape[0]
+                        with _saved_activity_scratch(value.pager, (end-start)*per*3, "shared KV snapshot page"):
+                            merged = value.read(start, end, torch.device("cpu")).movedim(value.axis, 0)
+                            pages.append(self.tensor(merged))
+                    ends.append(end)
+                return {"kind": "paged-sequence", "shape": list(value.shape), "axis": value.axis,
+                    "ends": ends, "pageTokens": value._page_tokens, "pages": pages}
             return {"kind": "paged-sequence", "shape": list(value.shape), "axis": value.axis,
                 "ends": list(value.ends), "pageTokens": value._page_tokens,
                 "pages": [self.tensor(value.pager.read_page(page)) for page in value.pages]}
@@ -145,7 +212,29 @@ class ExecutionStateWriter:
         from .connected_regions import _ConnectedInferenceCache
         fields = None
         if isinstance(value, NativeGenerationCursor):
+            if hasattr(value, "connected_standard_activity"):
+                from .standard_connected_runtime import ConnectedStandardActivity, ConnectedStandardActivityImage
+                if (hasattr(value, "ultra_activity") or hasattr(value, "standard_activity")
+                        or type(value.connected_standard_activity) not in (ConnectedStandardActivity, ConnectedStandardActivityImage)):
+                    raise ValueError("connected Standard cursor has conflicting activity protocols")
+                return {"kind": "connected-standard-generation-v1", "fields": self.encode({key: item for key, item in vars(value).items()
+                    if key != "connected_standard_activity"}), "activity": self.encode(value.connected_standard_activity)}
+            if hasattr(value, "standard_activity"):
+                from .standard_regional_generation import StandardGenerationActivity, StandardGenerationActivityImage
+                if hasattr(value, "ultra_activity") or type(value.standard_activity) not in (StandardGenerationActivity, StandardGenerationActivityImage):
+                    raise ValueError("Standard cursor has another activity protocol")
+                return {"kind": "standard-regional-generation-v3", "fields": self.encode({key: item for key, item in vars(value).items()
+                    if key != "standard_activity"}), "activity": self.encode(value.standard_activity)}
+            if hasattr(value, "ultra_activity"):
+                from .ultra_native_cortical_runtime import UltraGenerationActivity, UltraGenerationActivityState
+                if type(value.ultra_activity) not in (UltraGenerationActivity, UltraGenerationActivityState):
+                    raise ValueError("Ultra cursor has an unsupported activity capsule")
+                return {"kind": "ultra-generation-v1", "fields": self.encode({key: item for key, item in vars(value).items()
+                    if key != "ultra_activity"}), "activity": self.encode(value.ultra_activity)}
             kind, fields = "generation", vars(value)
+        elif isinstance(value, NativeSearchCursor):
+            value.validate()
+            kind, fields = "best-work-search", {name: getattr(value, name) for name in ("prompt", "scheduler", "branches")}
         elif isinstance(value, _DecoderInferenceCache):
             kind, fields = "decoder-cache", {name: getattr(value, name) for name in
                 ("length", "workspace", "attention", "hidden_sum", "memory_hidden", "neural_state")}
@@ -169,10 +258,16 @@ class ExecutionStateWriter:
 
 
 class ExecutionStateReader:
-    def __init__(self, directory, files, *, pager, device, policy=None):
+    def __init__(self, directory, files, *, pager, device, policy=None, _finalization_source=None):
         self.directory, self.files = Path(directory), files
         self.pager, self.device, self.policy = pager, torch.device(device), policy
         self._values, self._owners = {}, []
+        self._source_record_reader = self
+        self._finalization_source = _finalization_source
+        if _finalization_source is not None:
+            from .chat_finalization_sources import RestoreFinalizationSourceScope
+            if type(_finalization_source) is not RestoreFinalizationSourceScope:
+                raise ValueError("execution reader source records need their exact Store-issued owner")
 
     def tensor(self, name, *, page=False):
         if not isinstance(name, str) or not name.startswith("t-") or not name.endswith(".safetensors") or not name[2:-12].isdigit():
@@ -181,10 +276,13 @@ class ExecutionStateReader:
             return self._values[name]
         descriptor = self.files.get(name)
         path = self.directory / name
+        source_scope = self._finalization_source
+        if source_scope is not None: source_scope.verify_file_reader(self, name)
         if (not isinstance(descriptor, dict) or path.is_symlink() or not path.is_file()
-                or path.stat().st_size != descriptor.get("bytes") or file_digest(path) != descriptor.get("sha256")):
+                or path.stat().st_size != descriptor.get("bytes")
+                or source_scope is None and file_digest(path) != descriptor.get("sha256")):
             raise ValueError("execution tensor checksum/ownership failed")
-        source = BoundedTensorFile(path)
+        source = BoundedTensorFile(path, **({"chunk_bytes": 65536} if source_scope is not None else {}))
         if set(source.specs) != {"activity"}:
             raise ValueError("execution payload contains non-activity tensors")
         spec = source.specs["activity"]
@@ -201,6 +299,8 @@ class ExecutionStateReader:
                 self.policy.require_device(target, spec.byte_count, "restore exact accelerator activity")
             value = torch.empty(spec.shape, dtype=spec.dtype, device=target)
             source.copy_into("activity", value)
+            if self._finalization_source is not None:
+                self._finalization_source.record_tensor(self, name, value)
             if held is not None:
                 held.mark_allocated(spec.byte_count)
         if not page:
@@ -215,6 +315,77 @@ class ExecutionStateReader:
         if not isinstance(value, dict):
             raise ValueError("invalid execution state tree")
         kind = value.get("kind")
+        if kind == "native-chat-finalization-v1":
+            if set(value) != {"kind", "fields"}: raise ValueError("unknown completed-finalization envelope")
+            from .chat_finalization import NativeChatFinalizationCursor
+            result = NativeChatFinalizationCursor.from_record(self.decode(value["fields"]))
+            self._owners.append(result)
+            return result
+        if kind == "connected-standard-activity-v1":
+            if set(value) != {"kind", "fields"}: raise ValueError("unknown connected Standard activity envelope")
+            from .standard_connected_runtime import ConnectedStandardActivityImage
+            result = ConnectedStandardActivityImage(self.decode(value["fields"]))
+            self._owners.append(result)
+            return result
+        if kind == "connected-standard-generation-v1":
+            if set(value) != {"kind", "fields", "activity"}: raise ValueError("unknown connected Standard cursor envelope")
+            from .standard_connected_runtime import ConnectedStandardActivityImage
+            fields, activity = self.decode(value["fields"]), self.decode(value["activity"])
+            if (type(fields) is not dict or any(name in fields for name in ("standard_activity", "connected_standard_activity", "ultra_activity"))
+                    or type(activity) is not ConnectedStandardActivityImage):
+                raise ValueError("connected Standard cursor lost its closed typed cohort")
+            result = NativeGenerationCursor(**fields)
+            result.connected_standard_activity = activity.fork()
+            self._owners.append(result)
+            return result
+        if kind == "standard-regional-activity-v3":
+            if set(value) != {"kind", "fields"}: raise ValueError("unknown Standard generation activity envelope")
+            from .standard_regional_generation import StandardGenerationActivityImage
+            result = StandardGenerationActivityImage(self.decode(value["fields"]))
+            self._owners.append(result)
+            return result
+        if kind == "standard-regional-generation-v3":
+            if set(value) != {"kind", "fields", "activity"}: raise ValueError("unknown Standard generation envelope")
+            from .standard_regional_generation import StandardGenerationActivityImage
+            fields, activity = self.decode(value["fields"]), self.decode(value["activity"])
+            if type(fields) is not dict or "standard_activity" in fields or "ultra_activity" in fields or type(activity) is not StandardGenerationActivityImage:
+                raise ValueError("Standard generation lost its closed typed regional activity")
+            result = NativeGenerationCursor(**fields)
+            result.standard_activity = activity.fork()
+            self._owners.append(result)
+            return result
+        if kind == "standard-regional-history-v3":
+            if set(value) != {"kind", "fields"}:
+                raise ValueError("unknown Standard regional history envelope")
+            from .standard_regional_history import StandardRegionalHistoryImage
+            result = StandardRegionalHistoryImage(self.decode(value["fields"]), source_policy=self.policy)
+            self._owners.append(result)
+            return result
+        if kind == "standard-regional-state-v2":
+            if set(value) != {"kind", "fields"}:
+                raise ValueError("unknown Standard regional activity envelope")
+            from .standard_regional import StandardRegionalStateImage
+            result = StandardRegionalStateImage(self.decode(value["fields"]))
+            self._owners.append(result)
+            return result
+        if kind == "ultra-activity-v1":
+            if set(value) != {"kind", "fields"}:
+                raise ValueError("unknown Ultra activity execution envelope")
+            from .ultra_native_cortical_runtime import UltraGenerationActivityState
+            result = UltraGenerationActivityState(self.decode(value["fields"]))
+            self._owners.append(result)
+            return result
+        if kind == "ultra-generation-v1":
+            if set(value) != {"kind", "fields", "activity"}:
+                raise ValueError("unknown Ultra generation execution envelope")
+            from .ultra_native_cortical_runtime import UltraGenerationActivityState
+            fields, activity = self.decode(value["fields"]), self.decode(value["activity"])
+            if type(fields) is not dict or "ultra_activity" in fields or type(activity) is not UltraGenerationActivityState:
+                raise ValueError("Ultra generation lost its closed typed cortical activity")
+            result = NativeGenerationCursor(**fields)
+            result.ultra_activity = activity.fork()
+            self._owners.append(result)
+            return result
         if kind == "recall-view":
             name = value.get("file")
             if not isinstance(name, str) or not name.startswith("recall-") or not name.endswith(".sqlite3") or not name[7:-8].isdigit():
@@ -257,7 +428,10 @@ class ExecutionStateReader:
                     expected = list(value["shape"]); expected.pop(result.axis)
                     if tensor.dtype != result.dtype or list(tensor.shape[1:]) != expected:
                         raise ValueError("paged execution activity geometry changed")
-                    result.pages.append(self.pager.save_page(tensor, retained_context=True))
+                    identifier = self.pager.save_page(tensor, retained_context=True)
+                    if getattr(self, "_finalization_source", None) is not None:
+                        self._finalization_source.record_page(self._source_record_reader, item["file"], self.pager, identifier)
+                    result.pages.append(identifier)
                     result._shape[result.axis] += tensor.shape[0]
                     result.ends.append(result.length)
                 if list(result.shape) != value["shape"] or result.ends != value["ends"]:
@@ -275,7 +449,11 @@ class ExecutionStateReader:
                     tensor = first if item is pages[0] else self.tensor(item["file"], page=True)
                     if tensor.dtype != result.dtype:
                         raise ValueError("saved execution activity dtype changed")
-                    total += tensor.numel(); result.pages.append(self.pager.save_page(tensor))
+                    total += tensor.numel()
+                    identifier = self.pager.save_page(tensor)
+                    if getattr(self, "_finalization_source", None) is not None:
+                        self._finalization_source.record_page(self._source_record_reader, item["file"], self.pager, identifier)
+                    result.pages.append(identifier)
                 if total != result.numel:
                     raise ValueError("saved execution activity has incomplete coverage")
             return result
@@ -284,7 +462,7 @@ class ExecutionStateReader:
             raise ValueError("invalid execution cache fields")
         from .model import _DecoderInferenceCache, _AttentionInferenceCache, _WorkspaceInferenceChunk
         from .connected_regions import _ConnectedInferenceCache
-        types = {"generation": NativeGenerationCursor, "decoder-cache": _DecoderInferenceCache,
+        types = {"generation": NativeGenerationCursor, "best-work-search": NativeSearchCursor, "decoder-cache": _DecoderInferenceCache,
                  "connected-cache": _ConnectedInferenceCache, "attention-cache": _AttentionInferenceCache,
                  "workspace-cache": _WorkspaceInferenceChunk}
         if kind not in types:
@@ -292,6 +470,7 @@ class ExecutionStateReader:
         if kind in {"decoder-cache", "connected-cache"}:
             fields["signature"] = None  # Lifecycle binds to the verified reloaded owners.
         result = types[kind](**fields)
+        if kind == "best-work-search": result.validate()
         if hasattr(result, "close"):
             self._owners.append(result)
         return result
@@ -300,6 +479,23 @@ class ExecutionStateReader:
         self._owners.clear(); self._values.clear()
 
     def close(self):
-        for owner in reversed(self._owners):
-            owner.close()
-        self.release()
+        # Only the new exact Store-owned family uses this lexical retirement
+        # marker. Its finalizer can return custody to the source owner while
+        # this reader is already walking that same finalizer; it must not
+        # recursively walk and close it a second time.
+        finalization = self._finalization_source is not None
+        if finalization and getattr(self, "_finalization_closing", False):
+            raise RuntimeError("cannot recursively retire a finalization execution reader")
+        if finalization: self._finalization_closing = True
+        try:
+            failed, failure = [], None
+            for owner in reversed(self._owners):
+                try: owner.close()
+                except BaseException as error:
+                    failed.append(owner)
+                    failure = failure or error
+            self._owners = list(reversed(failed))
+            if failure is not None: raise failure
+            self.release()
+        finally:
+            if finalization: self._finalization_closing = False

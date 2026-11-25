@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ExternalAdvicePanel } from "../../src/renderer/src/ExternalAdvicePanel";
+import { ModelConnectionsPanel } from "../../src/renderer/src/ModelConnectionsPanel";
 import { ActionReviewDetails } from "../../src/renderer/src/ActionReviewDetails";
 import type { ExternalAdviceApi, ExternalAdviceEvent, ExternalAdviceRequest, ExternalAdviceSettings } from "../../src/shared/externalAdvice";
 import type { ToolExecutionResult } from "../../src/shared/types";
@@ -13,10 +14,19 @@ let settings: ExternalAdviceSettings = { format: "omni-external-advice-settings"
   updatedAt: new Date().toISOString(), assistant: configuration, reviewer: configuration,
   deviceAuthority: { assistant: false, reviewer: false }, deviceAuthorityRequired: true, credentialsStoredInBrain: false };
 const requests: ExternalAdviceRequest[] = [], listeners = new Set<(event: ExternalAdviceEvent) => void>();
+const settingsListeners = new Set<() => void>();
 const keys = ["openai", "anthropic", "gemini", "openrouter", "openai-compatible-local"].map(provider => ({ provider: provider as typeof configuration.provider, configured: false, required: provider !== "openai-compatible-local", persistence: "none" as const, revision: 0 }));
 const hash = "a".repeat(64);
 let preview: Awaited<ReturnType<ExternalAdviceApi["preview"]>>;
 const api: ExternalAdviceApi = {
+  globalSettings: async () => ({ ...structuredClone(settings), brainId: "app-model-connections", connectionScope: "app" }),
+  configureGlobal: async input => { settings = { ...settings, revision: settings.revision + 1, [input.channel]: structuredClone(input.configuration) };
+    settingsListeners.forEach(listener => listener()); return api.globalSettings(); },
+  onSettingsChanged: listener => { settingsListeners.add(listener); return () => { settingsListeners.delete(listener); }; },
+  discoverGlobalModels: async () => { throw new Error("No provider in this synthetic fixture."); },
+  cancelGlobalModelDiscovery: async input => ({ brainId: "app-model-connections", ...input, cancelled: false }),
+  discoverModels: async () => { throw new Error("No provider in this synthetic fixture."); },
+  cancelModelDiscovery: async (brainId, input) => ({ brainId, ...input, cancelled: false }),
   settings: async () => structuredClone(settings),
   configure: async (_id, input) => { settings = { ...settings, revision: settings.revision + 1, [input.channel]: structuredClone(input.configuration),
     deviceAuthority: { ...settings.deviceAuthority!, [input.channel]: input.configuration.enabled } }; return structuredClone(settings); },
@@ -45,6 +55,9 @@ const execution: ToolExecutionResult = { id: "review-fixture", toolId: "system.s
     disposition: "reviewed", startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), elapsedMs: 1030, observedContext: [], requestBytes: 200, responseBytes: 150 } };
 function Fixture() {
   const [open, setOpen] = useState(true), [narrow, setNarrow] = useState(false), [denial, setDenial] = useState("");
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
+  useEffect(() => { const open = () => setConnectionsOpen(true); window.addEventListener("omni-open-model-connections", open);
+    return () => window.removeEventListener("omni-open-model-connections", open); }, []);
   return <main style={{ minHeight: "100vh", position: "relative", maxWidth: narrow ? 380 : 1100, margin: "0 auto", padding: 16, boxSizing: "border-box" }}>
     <h1>Existing Omni components · synthetic UI check</h1><p>No brain, external request, real key or host action.</p>
     <div className="automation-buttons"><button className="button" onClick={() => { document.documentElement.dataset.colorScheme = document.documentElement.dataset.colorScheme === "light" ? "dark" : "light"; }}>Switch appearance</button>
@@ -59,6 +72,7 @@ function Fixture() {
       }}>Show interrupted-prefix case</button></div>
     <div style={{ marginTop: 40, maxWidth: 540 }}><ActionReviewDetails execution={execution} onDecline={async instruction => { setDenial(instruction ? `Declined; draft: ${instruction}` : "Declined exact synthetic action; nothing dispatched."); }} /><p role="status">{denial}</p></div>
     <ExternalAdvicePanel brainId="advice-fixture" api={api} hidden={!open} onClose={() => setOpen(false)} />
+    {connectionsOpen ? <ModelConnectionsPanel api={api} onClose={() => setConnectionsOpen(false)} /> : null}
   </main>;
 }
 document.documentElement.dataset.colorScheme = "light"; document.documentElement.dataset.layout = "glass";

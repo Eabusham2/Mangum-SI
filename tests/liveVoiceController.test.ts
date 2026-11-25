@@ -76,6 +76,7 @@ function harness(overrides?: {
   captureRequest?: LiveVoiceCaptureAdapter["request"];
   send?: LiveVoiceChatAdapter["send"];
   sendAudio?: LiveVoiceChatAdapter["sendAudio"];
+  discardOutputCopy?: LiveVoiceChatAdapter["discardOutputCopy"];
   scheduleRecognitionRestart?: (callback: () => void) => void;
   onAcceptedReply?: ConstructorParameters<typeof LiveVoiceController>[0]["onAcceptedReply"];
   preferences?: LiveVoicePreferences;
@@ -121,6 +122,7 @@ function harness(overrides?: {
     })
   };
   const chat: LiveVoiceChatAdapter = {
+    ...(overrides?.discardOutputCopy ? { discardOutputCopy: overrides.discardOutputCopy } : {}),
     ...(overrides?.sendAudio ? { sendAudio: overrides.sendAudio } : {}),
     send:
       overrides?.send ??
@@ -392,6 +394,20 @@ describe("LiveVoiceController", () => {
     pending.resolve(result("too late"));
     await Promise.resolve();
     expect(voice.synthesis.speak).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges explicit discard of the actual late desktop result after voice stops", async () => {
+    const pending = deferred<ChatResult>(), discardOutputCopy = vi.fn(async (_result: ChatResult) => undefined), accepted = vi.fn();
+    const voice = harness({ send: vi.fn(() => pending.promise), discardOutputCopy, onAcceptedReply: accepted });
+    await voice.controller.start(); voice.handlers().onFinal({ transcript: "old request" });
+    await vi.waitFor(() => expect(voice.chat.send).toHaveBeenCalledOnce());
+    await voice.controller.stop();
+    const actual = { ...result("late saved output"), desktopOutputCopy: { format: "omni-desktop-chat-copy" as const, version: 1 as const,
+      sinkId: "sink", nonce: "nonce", brainId: "brain-one", turnId: "voice-utterance-1", resultSha256: "a".repeat(64) } };
+    pending.resolve(actual);
+    await vi.waitFor(() => expect(discardOutputCopy).toHaveBeenCalledOnce());
+    expect(discardOutputCopy).toHaveBeenCalledWith(actual); expect(accepted).not.toHaveBeenCalled();
+    expect(voice.synthesis.speak).not.toHaveBeenCalled(); expect(voice.chat.send).toHaveBeenCalledOnce();
   });
 
   it("restarts recognition after an engine end but invalidates queued restarts on stop", async () => {
@@ -710,6 +726,33 @@ describe("LiveVoiceController", () => {
     expect(voice.controller.getState().phase).toBe("speaking");
     speechHandlers.onEnd();
     expect(voice.controller.getState().phase).toBe("listening");
+    await voice.controller.dispose();
+  });
+
+  it("retires cleaned conversation playback and cached reply text without a neural request", async () => {
+    const voice = harness({ preferences: preferences({ deliveryMode: "buffered" }), send: vi.fn(async () => result("private removed reply")) });
+    await voice.controller.start(); voice.handlers().onFinal({ transcript: "private removed direction" });
+    await vi.waitFor(() => expect(voice.controller.getState().phase).toBe("speaking"));
+    const oldSpeech = voice.speechHandlers();
+    voice.controller.retireCleanedConversation();
+    expect(voice.controller.getState()).toMatchObject({ phase: "listening", synthesis: "idle", interimTranscript: "" });
+    expect(voice.controller.getState().lastReply).toBeUndefined(); expect(voice.controller.getState().lastUtterance).toBeUndefined();
+    expect(voice.controller.getState().activeUtterance).toBeUndefined(); expect(voice.synthesisSessionCancel).toHaveBeenCalledOnce();
+    expect(voice.chat.send).toHaveBeenCalledOnce(); expect(voice.chat.cancel).not.toHaveBeenCalled();
+    oldSpeech.onStart(); oldSpeech.onEnd();
+    expect(voice.controller.getState().phase).toBe("listening");
+    await voice.controller.dispose();
+  });
+
+  it("ignores a private old reply that arrives after cleaned conversation copies were retired", async () => {
+    const pending = deferred<ChatResult>(), accepted = vi.fn();
+    const voice = harness({ send: vi.fn(() => pending.promise), onAcceptedReply: accepted });
+    await voice.controller.start(); voice.handlers().onFinal({ transcript: "old private request" });
+    await vi.waitFor(() => expect(voice.chat.send).toHaveBeenCalledOnce());
+    voice.controller.retireCleanedConversation(); pending.resolve(result("old removed bytes"));
+    await Promise.resolve(); await Promise.resolve();
+    expect(accepted).not.toHaveBeenCalled(); expect(voice.synthesis.speak).not.toHaveBeenCalled();
+    expect(voice.chat.cancel).not.toHaveBeenCalled(); expect(voice.controller.getState().lastReply).toBeUndefined();
     await voice.controller.dispose();
   });
 

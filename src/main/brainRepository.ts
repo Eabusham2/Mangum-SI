@@ -1,11 +1,33 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isSideChatForkId } from "../shared/sideChat";
+import { safeNapEvaluationPath, savedNapEvaluationFiles } from "./napEvaluationArchive";
+import type { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
+import type { ConversationLedgerEntry } from "../shared/types";
+import type { NativeUnlearningSourceSelection } from "../shared/unlearningSources";
+import { agentForkPolicy, AgentForkPolicyConflictError, requireAgentForkSettingsUpdate } from "./agentForkPolicy";
+import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { BrainCloneCustody, BrainCloneTargetExistsError, requireBrainCloneHandle, type BrainCloneHandle,
+  type BrainCloneRemovalIntent, type BrainCloneRemovalProof } from "./brainCloneCustody";
 import { constants as fsConstants, createReadStream } from "node:fs";
 import { savedConceptIdViewFiles, validateConceptIdViewFile } from "./conceptIdViewFiles";
 import { verifyPackedConnectionCompanions } from "./packedConnectionIntegrity";
 import { assertSavedInferenceSidecarReady } from "./inferenceSidecarStatus";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { verifyConnectedNativeOrigin } from "./fullMergeHost";
-import { nativeExecutionFiles, safeNativeExecutionPath, snapshotNativeExecution } from "./executionCheckpointPortability";
+import { brainArchitectureChoice } from "../shared/brainArchitecture";
+import { nativeExecutionFiles, safeNativeExecutionPath, snapshotNativeExecution, hasPassiveNativeExecutionHistory } from "./executionCheckpointPortability";
+import { omitNativeJsonObjectMember } from "./nativeJsonValues";
+import { connectedExecutionEntries, connectedMetadataWithoutAgentTurn, requireInheritedAgentSpawnFrontier,
+  rewriteConnectedAgentChildQueue } from "./connectedExecutionPortability";
+import { collectUltraStateFiles, copyUltraStateFile, isUltraSavedState, requireUnsanitizedInheritedImaginationArchive, safeUltraStatePath, stageUltraStateFiles, ultraStateFileNames } from "./ultraStatePortability";
+import { requireSpillPoolAuthority, type SpillPoolAuthority } from "./spillPoolAuthority";
+import { pendingUltraStageRetirement, stageUltraCompleteRebind, verifiedUltraRebindFiles,
+  type CommittedAgentForkBoundary, type UltraCompleteRebindTransport } from "./ultraCompleteRebind";
+import { collectUltraExecutionIdentityProofs } from "./ultraIdentityProvenance";
+import { collectUltraConnectedOrigin, verifiedUltraConnectedOriginFiles, verifyUltraConnectedOrigin } from "./ultraConnectedOrigin";
+import { validateNeuralConversationLedger } from "./neuralConversationIntegrity";
+import { collectNativeUltraArchive, prepareNativeUltraArchiveViews, type NativeUltraArchiveDeclaration } from "./ultraOmniArchive";
 import { adoptLearningWorkspace, cloneLearningWorkspace, learningWorkspaceArchive, safeLearningWorkspacePath, snapshotLearningWorkspace } from "./learningWorkspacePortability";
 import { mergeMcpAppArtifacts } from "./mcpAppArtifacts";
 import { safeAppObservationAuditPath, savedAppObservationAuditFiles } from "./mcpAppObservationAudit";
@@ -49,9 +71,20 @@ import { getHeapStatistics } from "node:v8";
 import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join, resolve } from "node:path";
 import { validateNativeArchitectureDescriptor } from "./nativeCoreInventory";
+import { validateStandardNativeArchitectureDescriptor } from "./standardNativeArchitecture";
+import { validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
+import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
+import { basicConnectedSavedInventory } from "./basicConnectedSavedInventory";
+import { assertBasicConnectedBirthData, verifyBasicConnectedRoleFile } from "./basicCheckpoint";
+import { basicIdentityLinks, readBasicIdentityTransport, rebindBasicCopiedIdentity } from "./basicIdentityTransport";
+import { validateUltraNativeArchitectureDescriptor } from "./ultraNativeArchitecture";
+import { validateUltraConnectedNativeArchitectureDescriptor } from "./ultraConnectedArchitecture";
 import { clearStagedConnectedWorkingPublication } from "./connectedWorkingPublicationStaging";
 import { savedToolIntentFiles, validateSavedToolIntent } from "./savedToolIntents";
 import { savedActionEvidenceFiles, rekeyActionEvidenceJobs, validateSavedActionEvidenceFiles } from "./completedActionEvidence";
+import { savedAgentOperationFiles, safeAgentOperationPath, validateSavedAgentOperationFiles,
+  associateSavedAgentOperations, AGENT_OPERATION_DATA_REQUIRED_FEATURE } from "./savedAgentOperationFiles";
+import { readAgentOperationRecord } from "./agentOperationJournal";
 import { savedEvolutionContinuationFiles, safeEvolutionContinuationPath, savedEvolutionArchive,
   validateEvolutionContinuationFiles, validateSavedEvolutionArchive } from "./savedEvolutionContinuation";
 import { strToU8 } from "fflate";
@@ -98,6 +131,7 @@ import {
   type StreamingZipSource
 } from "./streamingZip";
 import { withBrainWrite } from "./brainWriteCoordinator";
+import { assertResourceConfiguration, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { verifyPortableReplaySqlite } from "./portableReplayIntegrity";
 import { validatePortableWorkingActivity, validatePortableWorkingActivityMetadata } from "./portableWorkingActivity";
 import {
@@ -124,6 +158,7 @@ import {
   type ToolPermissionMutationOptions,
   type ToolPermissionSnapshot
 } from "./toolPermissionStore";
+import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
 import type {
   PluginPortabilityDeclaration,
   PluginPortabilityExport,
@@ -137,7 +172,7 @@ import { mergeReplayWorkspace } from "./imaginationAssemblyWorkspace";
 import { adoptWholeBrainCatalog, collectWholeBrainCatalog, collectWholeBrainCatalogLineage,
   safeWholeBrainCatalogPath, readWholeBrainCatalogMetadata, type WholeBrainCatalogAdoption,
   admitWholeBrainCatalogMemory, type WholeBrainCatalogFile, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
-import { OMNI_BUNDLE_VERSION, OMNI_BUNDLE_REQUIRED_FEATURES, assertOmniBundleFeatures,
+import { OMNI_BUNDLE_VERSION, OMNI_BUNDLE_REQUIRED_FEATURES, ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE, BASIC_NATIVE_MSS_REQUIRED_FEATURE, PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE, assertOmniBundleFeatures,
   collectWholeBrainCatalogArchive, validateWholeBrainCatalogArchive, rewriteNativeCatalogFields } from "./wholeBrainCatalogArchive";
 import { captureMcpTaskCustody, mcpTaskCustodyFiles, mergeMcpTaskCustody, safeMcpTaskCustodyPath,
   type McpTaskCustodyOptions } from "./mcpTaskCustody";
@@ -147,6 +182,12 @@ import { captureMcpTaskArchive, validateMcpTaskArchive, hasMcpTaskArchivePayload
 import { API_TEACHER_MEDIA_REQUIRED_FEATURE, type ApiTeacherMediaIo } from "./apiTeacherMedia";
 import { validateApiTeacherMediaArchiveSources } from "./apiTeacherMediaArchive";
 import { sqliteFilename } from "./sqliteFilename";
+import { mergeAdobeWorkspace } from "./adobePortability";
+import { mergeCalendarWorkspace } from "./calendarPortability";
+import { mergeProcessMemoryWorkspace } from "./processMemoryWorkspacePortability";
+import { assertNativeEvolutionSelectionCurrent, assertNativeEvolutionSuspended, issueNativeEvolutionSelection, nativeEvolutionInstalledRecord, nativeEvolutionSelectionCustody,
+  type NativeEvolutionInstallOperation, type VerifiedNativeEvolutionSelection } from "./ultraNativeEvolution";
+import { readUltraPersistedForestCensus, ultraPersistedCensusSource } from "./ultraPersistedResourceCensus";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const BUNDLE_FORMAT = "omni-brain";
@@ -176,7 +217,8 @@ interface OmniManifest {
   engineMaterialized: boolean;
   memoryRecipe: string;
   rawEpisodesPresent: boolean;
-  quantization: "ternary-effective";
+  quantization: "ternary-effective" | "native-ultra26" | "native-basic-radix3-g128-f16";
+  nativeUltra?: NativeUltraArchiveDeclaration;
   conversationProjection: {
     historyIncluded: boolean;
     omittedLedgerRows: number;
@@ -227,15 +269,112 @@ interface SavedSnapshotSummary extends BrainSnapshotSummary {
   exportMissingPayloads?: string[];
 }
 
+/** Held only by one main native-install FIFO operation, never serialized. */
+export interface NativeEvolutionInstallationWriter { readonly brainId: string; readonly operationId: string }
+
+function safeUltraBirthPath(path: string): boolean {
+  if (path === "engine/ultra-connected-origin.json") return true;
+  if (!path.startsWith("ultra-origin/engine/")) return false;
+  const relative = path.slice("ultra-origin/engine/".length);
+  return relative === "brain.json" || relative === "conversation.sqlite3" || relative === "events.sqlite3" ||
+    safeUltraStatePath(relative) || safeNativeExecutionPath(relative) || safeWholeBrainCatalogPath(relative) ||
+    /^origin\/ultra-runtime-identities\/[a-f0-9]{64}\.json$/.test(relative);
+}
+
+function isUltraConnectedSavedState(metadata: unknown): boolean {
+  if (!isUltraSavedState(metadata) || !isRecord(metadata) || !isRecord(metadata.config)) return false;
+  return isRecord(metadata.config.native_architecture) && metadata.config.native_architecture.formatVersion === 4;
+}
+
+/** Basic's authoritative code/scale/activity streams are the selected MSS
+ * roles, not the legacy sixteen-state packed inference sidecar. */
+function isBasicSavedState(metadata: unknown): boolean {
+  return isRecord(metadata) && isRecord(metadata.config) && isRecord(metadata.config.native_architecture) &&
+    (metadata.config.native_architecture.formatVersion === 6 || metadata.config.native_architecture.formatVersion === 7);
+}
+
+function isConnectedBasicSavedState(metadata: unknown): boolean {
+  return isRecord(metadata) && isRecord(metadata.config) && isRecord(metadata.config.native_architecture)
+    && metadata.config.native_architecture.formatVersion === 7;
+}
+
+/** Actual Root FILE mapping for connected snapshot validation, not a proof
+ * flag. The selected-MSS reader still verifies names, hashes and identities. */
+async function basicMutableFileSource(engine: string, relativePath: string): Promise<StreamingZipSource | undefined> {
+  const path = relativePath === "brain.json" ? join(engine, "brain.json")
+    : relativePath.startsWith("state/") ? join(engine, "state", ...safeMutableStateRelativePath(relativePath.slice(6)).split("/"))
+      : undefined;
+  if (!path) throw new Error("Basic root snapshot requested an unsupported logical FILE path.");
+  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+  if (!info) return undefined;
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("Basic root snapshot is not an actual regular FILE source.");
+  return { name: relativePath, sourcePath: path };
+}
+
+function assertBasicMutableGeneration(metadata: unknown, generation: unknown): void {
+  if (!isBasicSavedState(metadata)) return;
+  if (!isRecord(metadata) || !isRecord(metadata.config) || !isRecord(generation) || !isRecord(generation.metadata)) {
+    throw new Error("Basic portability requires its actual Root-selected MSS generation.");
+  }
+  if (isRecord(metadata.config.native_architecture) && metadata.config.native_architecture.formatVersion === 7) {
+    const descriptor = validateBasicConnectedArchitectureDescriptor(metadata.config.native_architecture);
+    const { domain } = basicConnectedSavedInventory(descriptor, metadata.basicNativeDomain, metadata.connected_layout);
+    assertBasicConnectedBirthData(metadata.basicBirth, descriptor);
+    // An ancestral birth ID is valid only through the existing original-file
+    // identity chain, verified by the actual snapshot readers below. Never
+    // replace immutable birth pairs with this later current learning head.
+    basicIdentityLinks(metadata);
+    if (domain.sourceId !== metadata.brain_id || generation.brainId !== metadata.brain_id
+      || canonicalJson(generation.metadata.basicNativeDomain) !== canonicalJson(domain)
+      || canonicalJson(generation.metadata.basicLearning) !== canonicalJson(domain.learningHead)
+      || canonicalJson(metadata.basicLearning) !== canonicalJson(domain.learningHead)
+      || canonicalJson(generation.metadata.basicBirth) !== canonicalJson(metadata.basicBirth))
+      throw new Error("Basic7 portable MSS lost its exact current domain/bank/head or immutable connected birth DATA.");
+    return;
+  }
+  validateBasicNativeArchitectureDescriptor(metadata.config.native_architecture);
+  const domain = metadata.basicNativeDomain;
+  if (!isRecord(domain) || domain.format !== "omni-basic-native-domain-state" || domain.version !== 1 ||
+      domain.sourceId !== metadata.brain_id || !isRecord(domain.learningHead) || domain.learningHead.sourceId !== metadata.brain_id ||
+      generation.brainId !== metadata.brain_id || canonicalJson(generation.metadata.basicNativeDomain) !== canonicalJson(domain) ||
+      canonicalJson(generation.metadata.basicLearning) !== canonicalJson(domain.learningHead) ||
+      canonicalJson(metadata.basicLearning) !== canonicalJson(domain.learningHead) ||
+      !isRecord(metadata.basicBirth) || canonicalJson(generation.metadata.basicBirth) !== canonicalJson(metadata.basicBirth)) {
+    throw new Error("Basic portable MSS lost its exact original domain, private-RNG head or birth DATA.");
+  }
+}
+
+async function assertSnapshotUltraBirth(engine: string, id: string, metadata: unknown,
+  declaredPaths: readonly string[], options: WholeBrainCatalogReadOptions): Promise<void> {
+  const declared = new Set(declaredPaths.filter(safeUltraBirthPath));
+  if (!isUltraConnectedSavedState(metadata)) {
+    if (declared.size) throw new Error("Recovery point declares an unrelated native merged origin.");
+    return;
+  }
+  const origin = await collectUltraConnectedOrigin(engine, id, { ...options, allowAncestralIdentity: true });
+  const current = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options);
+  if (sha256(current.raw) !== origin.currentMetadataSha256) throw new Error("Native merged recovery parent changed during origin verification.");
+  const expected = new Set<string>();
+  for (const file of verifiedUltraConnectedOriginFiles(origin)) expected.add(file.relativePath);
+  if (declared.size !== expected.size || [...expected].some(path => !declared.has(path))) {
+    throw new Error("Recovery-point native birth differs from its exact complete origin declaration.");
+  }
+}
+
 function safeSnapshotContinuationPath(path: string): string {
   if (path !== "connected/manifest.json" && path !== "engine/state/working-memory.sqlite3" &&
+    !safeUltraBirthPath(path) &&
     !(path.startsWith("learning-workspace/") && safeLearningWorkspacePath(path.slice(19))) &&
     path !== "evolution/archive.json" &&
     !(path.startsWith("engine/") && safeNativeExecutionPath(path.slice(7))) &&
+    !(path.startsWith("engine/") && safeUltraStatePath(path.slice(7))) &&
+    !/^engine\/origin\/ultra-runtime-identities\/[a-f0-9]{64}\.json$/.test(path) &&
     !(path.startsWith("engine/") && safeEvolutionContinuationPath(path.slice(7))) &&
     !(path.startsWith("engine/") && safeAppObservationAuditPath(path.slice(7))) &&
-    !/^engine\/action-result-learning\/(?:jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl)$/.test(path) &&
+    !(path.startsWith("engine/") && safeAgentOperationPath(path.slice(7))) &&
+    !/^engine\/action-result-learning\/(?:jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl|tombstones\/[a-f0-9]{64}\.json)$/.test(path) &&
     !/^engine\/evaluation\/(?:geometry-holdouts\.json|data\/[a-f0-9]{32}(?:\.[A-Za-z0-9_-]+)?)$/.test(path) &&
+    !(path.startsWith("engine/") && safeNapEvaluationPath(path.slice(7))) &&
     !/^engine\/state\/concept-id-views\/[a-f0-9]{64}\.jsonl$/.test(path) &&
     !/^engine\/operational-tool-intents\/[a-f0-9-]{36}\.json$/i.test(path) &&
     !/^engine\/state\/ingestion-joint\/generations\/[a-f0-9]{32}\/(?:manifest\.json|packed-vector-index\.sqlite3)$/.test(path) &&
@@ -287,7 +426,8 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
       throw new Error("Recovery-point current App audit differs from its native head declaration.");
     }
     const connected = await readConnectedArchiveDirectory(base);
-    await validateConnectedArchive(connected, [{ engine: "engine", metadata: state }]);
+    await validateConnectedArchive(connected, [{ engine: "engine", metadata: state,
+      resolveBasicFile: path => basicMutableFileSource(engine, path) }], catalogOptions.signal, catalogOptions);
     if (connected && !summary.savedContinuation?.componentPaths.includes("connected/manifest.json")) {
       throw new Error("Recovery-point connected dependencies are not bound to its checkpoint.");
     }
@@ -302,9 +442,24 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
     if (await pathExists(join(engine, "packed-ternary", "manifest.json"))) {
       hashes.push((await inspectPackedTernaryDirectory(join(engine, "packed-ternary"), "Recovery point")).manifestSha256);
     }
-    const substrate = await collectSubstrateSnapshot(engine, "substrate/snapshot", state);
+    const native = isUltraSavedState(state);
+    if (native) {
+      const closure = await collectUltraStateFiles(engine, summary.brainId, catalogOptions);
+      const declared = new Set((summary.savedContinuation?.componentPaths ?? []).filter(path => path.startsWith("engine/") && safeUltraStatePath(path.slice(7))));
+      if (declared.size !== closure.files.size || [...closure.files.keys()].some(path => !declared.has(`engine/${path}`))) {
+        throw new Error("Recovery-point native continuation differs from its complete parent.");
+      }
+      const proofs = await collectUltraExecutionIdentityProofs(engine, state, catalogOptions);
+      const declaredProofs = new Set((summary.savedContinuation?.componentPaths ?? []).filter(path => /^engine\/origin\/ultra-runtime-identities\/[a-f0-9]{64}\.json$/.test(path)));
+      if (proofs.size !== declaredProofs.size || [...proofs.keys()].some(path => !declaredProofs.has(`engine/${path}`))) {
+        throw new Error("Recovery-point original execution proofs differ from their exact parent references.");
+      }
+    }
+    await assertSnapshotUltraBirth(engine, summary.brainId, state, summary.savedContinuation?.componentPaths ?? [], catalogOptions);
+    const substrate = native ? undefined : await collectSubstrateSnapshot(engine, "substrate/snapshot", state);
     if (substrate) hashes.push(sha256(canonicalJson(substrate.pointer)));
-    const mutable = await collectMutableStateSnapshot(engine, "mutable/snapshot", state);
+    const mutable = native ? undefined : await collectMutableStateSnapshot(engine, "mutable/snapshot", state,
+      catalogOptions.signal, undefined, undefined, catalogOptions);
     if (mutable) hashes.push(sha256(canonicalJson(mutable.pointer)));
     if (summary.durableState) {
       const artifactDirectory = join(engine, "artifacts");
@@ -392,12 +547,17 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
           throw new Error("Recovery-point inert continuation differs from its committed declaration.");
         }
       }
+      const observedAgentData = await savedAgentOperationFiles(engine);
+      const declaredAgentData = new Set(summary.savedContinuation.componentPaths
+        .filter(path => path.startsWith("engine/") && safeAgentOperationPath(path.slice(7))).map(path => path.slice(7)));
+      if (declaredAgentData.size !== observedAgentData.size || [...observedAgentData.keys()].some(path => !declaredAgentData.has(path)))
+        throw new Error("Recovery-point retained agent data differs from its exact declared closure.");
       if (summary.savedContinuation.componentPaths.includes("evolution/archive.json")) {
         await validateSavedEvolutionArchive(join(base, "evolution", "archive.json"));
       }
-      validateSavedWorkingPages(await pathExists(join(engine, "state", "working-memory.sqlite3"))
+      if (!native) validateSavedWorkingPages(await pathExists(join(engine, "state", "working-memory.sqlite3"))
         ? join(engine, "state", "working-memory.sqlite3") : undefined, state);
-      await savedJointGenerationFiles(state, (kind, relative) =>
+      if (!native) await savedJointGenerationFiles(state, (kind, relative) =>
         join(engine, "state", ...(kind === "joint" ? ["ingestion-joint"] : []), ...relative.split("/"))
       );
     }
@@ -507,7 +667,9 @@ async function rekeySavedSnapshot(base: string, brainId: string, missingPayloads
   const enginePath = join(base, "engine", "brain.json");
   if (await pathExists(enginePath)) {
     const { raw, value: sourceMetadata } = await readWholeBrainCatalogMetadata(enginePath, catalogOptions);
-    const text = raw.toString("utf8"), rewrittenText = rewriteNativeIdentity(text, brainId);
+    const text = raw.toString("utf8"), rewrittenText = isBasicSavedState(sourceMetadata)
+      ? await rebindBasicCopiedIdentity(join(base, "engine"), join(base, "engine"), raw, brainId, undefined, catalogOptions)
+      : rewriteNativeIdentity(text, brainId);
     const rewrittenMetadata = JSON.parse(rewrittenText) as unknown;
     const catalog = await adoptWholeBrainCatalog(join(base, "engine"), sourceMetadata,
       rewrittenMetadata, brainId, { sameIdentity: false, ...catalogOptions });
@@ -538,6 +700,7 @@ async function rekeySavedSnapshot(base: string, brainId: string, missingPayloads
     } finally { await rm(temporary, { force: true }); }
   }
   await rekeyActionEvidenceJobs(join(base, "engine"), brainId);
+  if (await pathExists(join(base, "engine"))) await associateSavedAgentOperations(join(base, "engine"), brainId);
   for (const [relative, key] of [
     ["conversation/ledger.sqlite3", "brainId"], ["activity/ledger.sqlite3", "brainId"],
     ["engine/conversation.sqlite3", "brain_id"], ["engine/artifacts/index.sqlite3", "brainId"]
@@ -597,12 +760,28 @@ export interface ImmutableOriginStorageReport {
 }
 
 export const DEFAULT_TOOL_PERMISSIONS: ToolPermissionRecord[] = [
+  "integration.calendar",
+  "utility.calculate",
+  "utility.convert",
+  "system.location",
+  "user.info",
+  "user.vault",
   "system.time",
   "system.stats",
+  "system.apps",
   "studio.stopwatch",
   "studio.schedule",
+  "studio.tools",
+  "studio.configure",
+  "studio.activity",
+  "studio.voice-transcript",
+  "studio.side-chat",
+  "studio.resources",
+  "studio.merge",
   "studio.automation",
   "studio.artifact",
+  "adobe.document",
+  "adobe.creative-cloud",
   "data.learn",
   "data.distill-api",
   "data.fact-check",
@@ -611,6 +790,7 @@ export const DEFAULT_TOOL_PERMISSIONS: ToolPermissionRecord[] = [
   "system.clipboard",
   "system.memory",
   "system.shell",
+  "system.elevation",
   "code.execute",
   "runtime.sandbox",
   "runtime.vm",
@@ -624,19 +804,20 @@ export const DEFAULT_TOOL_PERMISSIONS: ToolPermissionRecord[] = [
   "device.input",
   "modality.imagine",
   "brain.history",
+  "brain.weights",
   "brain.substrate",
   "agent.fork",
   "source.self-modify"
 ].map((toolId) => ({
   toolId,
-  label: toolId
+  label: toolId === "studio.voice-transcript" ? "Save voice transcript" : toolId === "studio.configure" ? "Omni interface settings" : toolId === "brain.weights" ? "Weight editing" : toolId === "integration.calendar" ? "Calendars" : toolId === "utility.calculate" ? "Calculator" : toolId === "utility.convert" ? "Unit & time conversions" : toolId === "system.time" ? "Date & time" : toolId === "studio.schedule" ? "Reminders & timers" : toolId === "studio.tools" ? "Tool maker" : toolId === "studio.stopwatch" ? "Stopwatch & laps" : toolId === "system.location" ? "Location / GPS" : toolId === "user.info" ? "About you" : toolId === "user.vault" ? "Linked Obsidian vault" : toolId === "system.elevation" ? "Administrator access" : toolId === "adobe.document" ? "Adobe PDF documents" : toolId === "adobe.creative-cloud" ? "Adobe Creative Cloud" : toolId
     .split(".")
     .map((part) => `${part.slice(0, 1).toUpperCase()}${part.slice(1)}`)
     .join(" "),
   level:
-    toolId === "browser.automation" || toolId === "source.self-modify" || toolId === "system.memory" || toolId === "system.clipboard"
+    toolId === "browser.automation" || toolId === "source.self-modify" || toolId === "system.memory" || toolId === "system.clipboard" || toolId === "system.elevation"
       ? ("off" as const)
-      : toolId === "modality.imagine" || toolId === "brain.history" || toolId === "task.attachments" || toolId === "studio.artifact" || toolId === "studio.clipboard"
+      : toolId === "brain.weights" || toolId === "modality.imagine" || toolId === "brain.history" || toolId === "task.attachments" || toolId === "studio.artifact" || toolId === "studio.clipboard" || toolId === "studio.voice-transcript" || toolId === "studio.side-chat"
         ? ("auto" as const)
         : ("ask" as const),
   updatedAt: new Date(0).toISOString()
@@ -742,94 +923,6 @@ function parseChecksumFile(value: string): Map<string, string> {
   return checksums;
 }
 
-function validateNeuralConversationLedger(
-  path: string,
-  expectedBrainId: string,
-  expectedState?: unknown
-): void {
-  const summary = isRecord(expectedState) ? expectedState.conversation : undefined;
-  const committedSequence = isRecord(summary) ? Number(summary.headSequence) : undefined;
-  if (committedSequence !== undefined && (!Number.isSafeInteger(committedSequence) || committedSequence < 0)) {
-    throw new Error("Neural conversation committed head is invalid.");
-  }
-  const database = new DatabaseSync(sqliteFilename(path), { readOnly: true });
-  try {
-    const quick = database.prepare("PRAGMA quick_check").get() as
-      { quick_check?: string } | undefined;
-    const identity = database.prepare(
-      "SELECT value FROM meta WHERE key='brain_id'"
-    ).get() as { value?: string } | undefined;
-    if (quick?.quick_check !== "ok" || identity?.value !== expectedBrainId) {
-      throw new Error("Neural conversation ledger identity or SQLite integrity failed.");
-    }
-    const rows = database.prepare(`
-      SELECT sequence,entry_key,kind,created_at,attention_epoch,payload_json,
-        payload_sha256,previous_sha256,row_sha256
-      FROM entries ORDER BY sequence
-    `).iterate();
-    let previous = "0".repeat(64);
-    let count = 0;
-    let committedEntries = 0;
-    let committedSha256 = previous;
-    let epoch = 0;
-    const counts = { messageCount: 0, actionCount: 0, traceCount: 0 };
-    for (const row of rows) {
-      const payloadJson = String(row.payload_json ?? "");
-      const payloadSha256 = sha256(payloadJson);
-      const body = {
-        sequence: Number(row.sequence),
-        entryKey: String(row.entry_key),
-        kind: String(row.kind),
-        createdAt: String(row.created_at),
-        attentionEpoch: Number(row.attention_epoch),
-        payloadSha256,
-        previousSha256: String(row.previous_sha256)
-      };
-      if (
-        body.sequence !== count + 1 ||
-        !["message", "action", "trace"].includes(body.kind) ||
-        !Number.isSafeInteger(body.attentionEpoch) || body.attentionEpoch < 0 ||
-        body.previousSha256 !== previous ||
-        row.payload_sha256 !== payloadSha256 ||
-        row.row_sha256 !== sha256(canonicalJson(body))
-      ) {
-        throw new Error("Neural conversation ledger hash chain failed.");
-      }
-      previous = String(row.row_sha256);
-      count += 1;
-      // The worker can have durable ledger rows ahead of brain.json and
-      // truncates that suffix during crash recovery. Retain and validate all
-      // rows in the archive; bind pending jobs only to the committed prefix.
-      if (committedSequence === undefined || body.sequence <= committedSequence) {
-        committedEntries += 1;
-        committedSha256 = previous;
-        epoch = Math.max(epoch, body.attentionEpoch);
-        counts[`${body.kind}Count` as keyof typeof counts] += 1;
-      }
-    }
-    if (summary !== undefined && canonicalJson(summary) !== canonicalJson({
-      format: "omni-neural-conversation-ledger", formatVersion: 1,
-      totalEntries: committedEntries, ...counts, attentionEpoch: epoch,
-      headSequence: committedEntries, headSha256: committedSha256
-    })) {
-      throw new Error("Neural conversation head does not match its saved ledger.");
-    }
-    if (isRecord(expectedState) && Array.isArray(expectedState.pending_chat_slow_learning)) {
-      const messages = database.prepare(
-        "SELECT 1 FROM entries WHERE kind='message' AND json_extract(payload_json,'$.id')=? AND sequence<=?"
-      );
-      for (const pending of expectedState.pending_chat_slow_learning) {
-        if (!isRecord(pending) || typeof pending.humanMessageId !== "string" ||
-          !messages.get(pending.humanMessageId, committedSequence ?? count)) {
-          throw new Error("Pending chat replay has no saved human message in its neural ledger.");
-        }
-      }
-    }
-  } finally {
-    database.close();
-  }
-}
-
 /** A consistent private snapshot includes committed WAL rows, never sidecars. */
 async function snapshotSavedSqlite(
   source: string,
@@ -847,6 +940,11 @@ async function snapshotSavedSqlite(
   }
   const bytes = info.size + (wal?.size ?? 0);
   if (!Number.isSafeInteger(bytes)) throw new Error("Saved SQLite state is too large.");
+  operation?.signal.throwIfAborted();
+  // Both disk guards measure the destination filesystem. The private export
+  // directory can be new; create only its empty parent before statfs, never
+  // the SQLite payload before either admission succeeds.
+  await mkdir(dirname(destination), { recursive: true });
   operation?.signal.throwIfAborted();
   await operation?.checkDisk(dirname(destination), bytes);
   await ensureDiskReserve(dirname(destination), bytes);
@@ -1249,6 +1347,10 @@ export async function readCommittedVoiceParameterEvidence(
   const card = isRecord(metadata.runtime_card) ? metadata.runtime_card : undefined;
   const workspace = card && isRecord(card.workspace) ? card.workspace : undefined;
   const accounting = card && isRecord(card.parameterAccounting) ? card.parameterAccounting : undefined;
+  if (isRecord(metadata.mutable_state) && metadata.mutable_state.format === "omni-ultra-native-neural-component") {
+    const { readUltraVoiceParameterEvidence } = await import("./ultraInspectionSource");
+    return readUltraVoiceParameterEvidence(engineDirectory, expectedBrainId, metadata);
+  }
   const mutable = isRecord(metadata.mutable_state) ? metadata.mutable_state : undefined;
   const substrate = isRecord(metadata.substrate) && isRecord(metadata.substrate.persistence) ? metadata.substrate.persistence : undefined;
   const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -1333,6 +1435,10 @@ async function readPersistedSubstrateOverview(
     ? substrate.persistence
     : undefined;
   if (!embedded) return undefined;
+  if (embedded.format === "omni-ultra-native-memory-component") {
+    const { readUltraSubstrateOverview } = await import("./ultraInspectionSource");
+    return readUltraSubstrateOverview(engineDirectory, expectedBrainId, metadata);
+  }
   if (
     embedded.format !== SUBSTRATE_STORE_FORMAT ||
     !READABLE_SUBSTRATE_STORE_VERSIONS.has(embedded.formatVersion as number) ||
@@ -1721,6 +1827,7 @@ function safeMutableStateRelativePath(path: string): string {
   if (
     path !== "manifest.json" &&
     path !== "replay.sqlite3" &&
+    !/^basic-identity\/[a-f0-9]{64}\.json$/.test(path) &&
     !/^generations\/[a-f0-9]{64}\/manifest\.json$/.test(path) &&
     !/^blobs\/[a-f0-9]{64}\.safetensors$/.test(path)
   ) {
@@ -1834,7 +1941,8 @@ async function collectMutableStateSnapshot(
   replayStaging?: {
     destination: string;
     checkDisk?: (bytes: number) => Promise<void>;
-  }
+  },
+  catalogOptions: WholeBrainCatalogReadOptions = {}
 ): Promise<MutableStateSnapshot | undefined> {
   signal?.throwIfAborted();
   if (!isRecord(engineMetadata) || !isRecord(engineMetadata.mutable_state)) {
@@ -1847,13 +1955,17 @@ async function collectMutableStateSnapshot(
   }
   const generationRelative = safeMutableStateRelativePath(embedded.generationManifest);
   const generationPath = join(store, ...generationRelative.split("/"));
-  const generationBytes = await readFile(generationPath);
+  const generationRead = isConnectedBasicSavedState(engineMetadata)
+    ? await readWholeBrainCatalogMetadata(generationPath, { ...catalogOptions, signal: signal ?? catalogOptions.signal },
+      { bytes: (await lstat(generationPath)).size, sha256: String(embedded.generationManifestSha256) })
+    : undefined;
+  const generationBytes = generationRead?.raw ?? await readFile(generationPath);
   if (sha256(generationBytes) !== embedded.generationManifestSha256) {
     throw new Error("Mutable neural state generation manifest checksum failed.");
   }
   let generation: unknown;
   try {
-    generation = JSON.parse(generationBytes.toString("utf8"));
+    generation = generationRead?.value ?? JSON.parse(generationBytes.toString("utf8"));
   } catch {
     throw new Error("Mutable neural state generation manifest is invalid.");
   }
@@ -1862,6 +1974,7 @@ async function collectMutableStateSnapshot(
     generation,
     generationBytes.toString("utf8")
   );
+  assertBasicMutableGeneration(engineMetadata, generation);
   const sources: StreamingZipSource[] = [
     {
       name: `${archivePrefix}/manifest.json`,
@@ -1873,6 +1986,9 @@ async function collectMutableStateSnapshot(
     }
   ];
   const relativePaths = new Set<string>(["manifest.json", validated.generationRelative]);
+  const connectedProof = isConnectedBasicSavedState(engineMetadata)
+    ? await readBasicIdentityTransport(engineDirectory, engineMetadata, generation,
+      { ...catalogOptions, signal: signal ?? catalogOptions.signal }) : undefined;
   let filesInspected = 0;
   for (const [relative, descriptor] of [...validated.blobs].sort(([left], [right]) =>
     left.localeCompare(right)
@@ -1885,14 +2001,29 @@ async function collectMutableStateSnapshot(
       !info.isFile() ||
       info.isSymbolicLink() ||
       info.size !== descriptor.bytes ||
-      (await streamFileSha256(sourcePath)) !== descriptor.sha256
+      !connectedProof && (await streamFileSha256(sourcePath)) !== descriptor.sha256
     ) {
       throw new Error(`Mutable neural state blob checksum failed: ${relative}`);
     }
-    await assertSafeTensorsFile(sourcePath, `mutable state ${relative}`);
+    if (connectedProof) {
+      const selected = generation as Record<string, unknown>, roles = selected.roles as Record<string, Record<string, unknown>>;
+      const matches = (["core", "plasticity", "optimizer"] as const).filter(role => roles[role]!.path === relative);
+      if (!matches.length) throw new Error("Basic7 snapshot role has no actual selected generation association.");
+      for (const role of matches) await verifyBasicConnectedRoleFile(engineDirectory, engineMetadata, selected, role, sourcePath,
+        connectedProof.roleSourceIds[role]!, { ...catalogOptions, signal: signal ?? catalogOptions.signal });
+    } else await assertSafeTensorsFile(sourcePath, `mutable state ${relative}`);
     sources.push({ name: `${archivePrefix}/${relative}`, sourcePath });
     relativePaths.add(relative);
     filesInspected += 1;
+  }
+  if (isBasicSavedState(engineMetadata)) {
+    const provenance = await readBasicIdentityTransport(engineDirectory, engineMetadata, generation,
+      isConnectedBasicSavedState(engineMetadata) ? { ...catalogOptions, signal: signal ?? catalogOptions.signal } : { signal });
+    for (const [path, sourcePath] of provenance.files) {
+      const relative = safeMutableStateRelativePath(path.slice("state/".length));
+      if (!relativePaths.has(relative)) sources.push({ name: `${archivePrefix}/${relative}`, sourcePath });
+      relativePaths.add(relative);
+    }
   }
   const replaySourcePath = join(store, "replay.sqlite3");
   const replayInfo = await lstat(replaySourcePath);
@@ -1938,7 +2069,8 @@ async function collectMutableStateSnapshot(
 async function validateExtractedMutableStateSnapshot(
   archive: ExtractedZipArchive,
   archivePrefix: string,
-  engineMetadata: unknown
+  engineMetadata: unknown,
+  catalogOptions: WholeBrainCatalogReadOptions = {}
 ): Promise<Set<string>> {
   const matching = [...archive.entries.keys()].filter((name) =>
     name.startsWith(`${archivePrefix}/`)
@@ -1967,15 +2099,32 @@ async function validateExtractedMutableStateSnapshot(
   ) {
     throw new Error("The bundled mutable-state generation checksum failed.");
   }
-  const generationText = await readFile(generationEntry.path, "utf8");
-  const generation = JSON.parse(generationText) as unknown;
+  const generationRead = isConnectedBasicSavedState(engineMetadata)
+    ? await readWholeBrainCatalogMetadata(generationEntry.path, catalogOptions,
+      { bytes: generationEntry.uncompressedBytes, sha256: String(embedded.generationManifestSha256) })
+    : undefined;
+  const generationText = generationRead?.raw.toString("utf8") ?? await readFile(generationEntry.path, "utf8");
+  const generation = generationRead?.value ?? JSON.parse(generationText) as unknown;
   const validated = validateMutableGeneration(embedded, generation, generationText);
+  assertBasicMutableGeneration(engineMetadata, generation);
   const expected = new Set([
     "manifest.json",
     validated.generationRelative,
     "replay.sqlite3",
     ...validated.blobs.keys()
   ]);
+  let connectedRoleSources: Readonly<Record<string, readonly string[]>> | undefined;
+  if (isBasicSavedState(engineMetadata)) {
+    const proof = await readBasicIdentityTransport(archive.root, engineMetadata, generation, {
+      ...(isConnectedBasicSavedState(engineMetadata) ? catalogOptions : {}), resolvePath: path => {
+      const relative = safeMutableStateRelativePath(path.slice("state/".length));
+      const entry = archive.entries.get(`${archivePrefix}/${relative}`);
+      if (!entry) throw new Error("Basic archive omits its exact immutable identity provenance.");
+      return entry.path;
+    } });
+    if (isConnectedBasicSavedState(engineMetadata)) connectedRoleSources = proof.roleSourceIds;
+    for (const path of proof.files.keys()) expected.add(path.slice("state/".length));
+  }
   for (const relative of expected) {
     const entry = archive.entries.get(`${archivePrefix}/${relative}`);
     if (!entry) throw new Error(`The bundle is missing mutable-state file ${relative}.`);
@@ -1983,11 +2132,17 @@ async function validateExtractedMutableStateSnapshot(
     if (descriptor) {
       if (
         entry.uncompressedBytes !== descriptor.bytes ||
-        (await streamFileSha256(entry.path)) !== descriptor.sha256
+        !connectedRoleSources && (await streamFileSha256(entry.path)) !== descriptor.sha256
       ) {
         throw new Error(`The bundled mutable-state blob checksum failed: ${relative}`);
       }
-      await assertSafeTensorsFile(entry.path, `mutable state ${relative}`);
+      if (connectedRoleSources) {
+        const selected = generation as Record<string, unknown>, roles = selected.roles as Record<string, Record<string, unknown>>;
+        const matches = (["core", "plasticity", "optimizer"] as const).filter(role => roles[role]!.path === relative);
+        if (!matches.length) throw new Error("Basic7 extracted role has no actual selected generation association.");
+        for (const role of matches) await verifyBasicConnectedRoleFile(archive.root, engineMetadata, selected, role, entry.path,
+          connectedRoleSources[role]!, catalogOptions);
+      } else await assertSafeTensorsFile(entry.path, `mutable state ${relative}`);
     }
   }
   if (matching.some((name) => !expected.has(name.slice(`${archivePrefix}/`.length)))) {
@@ -2034,6 +2189,7 @@ function savedEngineState(contents: Buffer): Uint8Array {
 
 /** Carry only the exact protected real-data references sealed in engine state. */
 export function portableGeometryReference(relative: string): string {
+  if (safeNapEvaluationPath(relative)) return relative;
   const match = /^evaluation\/data\/([a-f0-9]{32})(\.[^/\\\0]+)?$/.exec(relative);
   if (!match) {
     if (relative === "evaluation/geometry-holdouts.json") return relative;
@@ -2046,9 +2202,10 @@ export function portableGeometryReference(relative: string): string {
 
 async function savedGeometryHoldoutFiles(
   state: unknown,
-  engineDirectory: string
+  engineDirectory: string,
+  signal?: AbortSignal
 ): Promise<Map<string, string>> {
-  const files = new Map<string, string>();
+  const files = await savedNapEvaluationFiles(state, engineDirectory, signal);
   if (!isRecord(state) || state.geometry_holdout_registration == null) return files;
   const registration = state.geometry_holdout_registration;
   if (!isRecord(registration) || registration.format !== "omni-geometry-holdout-registration" ||
@@ -2059,16 +2216,18 @@ async function savedGeometryHoldoutFiles(
   const evaluation = join(engineDirectory, "evaluation");
   const data = join(evaluation, "data");
   for (const directory of [evaluation, data]) {
+    signal?.throwIfAborted();
     const info = await lstat(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Saved geometry holdout directory is unsafe.");
   }
   const manifest = join(evaluation, "geometry-holdouts.json");
   const manifestInfo = await lstat(manifest);
   if (!manifestInfo.isFile() || manifestInfo.isSymbolicLink() ||
-    await fileSha256(manifest) !== registration.manifestSha256) {
+    await fileSha256(manifest, signal) !== registration.manifestSha256) {
     throw new Error("Saved geometry holdout manifest is missing or changed.");
   }
-  const declaration: unknown = JSON.parse(await readFile(manifest, "utf8"));
+  const declaration: unknown = (await readWholeBrainCatalogMetadata(manifest, { signal },
+    { bytes: manifestInfo.size, sha256: registration.manifestSha256 })).value;
   if (!isRecord(declaration) || declaration.format !== "omni-registered-geometry-holdouts" ||
     declaration.formatVersion !== 1 || !isRecord(declaration.categories) ||
     Object.keys(declaration.categories).sort().join(",") !== "modality,token,tool") {
@@ -2079,6 +2238,7 @@ async function savedGeometryHoldoutFiles(
     const entries = declaration.categories[category];
     if (!Array.isArray(entries) || !entries.length) throw new Error("Saved geometry holdout category is empty.");
     for (const entry of entries) {
+      signal?.throwIfAborted();
       if (!isRecord(entry) || typeof entry.path !== "string" ||
         typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256) ||
         !Number.isSafeInteger(entry.records) || Number(entry.records) < 1 || files.has(entry.path)) {
@@ -2089,7 +2249,7 @@ async function savedGeometryHoldoutFiles(
       let source = join(engineDirectory, ...entry.path.split("/"));
       if (!(await pathExists(source))) source = join(engineDirectory, ...portable.split("/"));
       const info = await lstat(source);
-      if (!info.isFile() || info.isSymbolicLink() || await fileSha256(source) !== entry.sha256) {
+      if (!info.isFile() || info.isSymbolicLink() || await fileSha256(source, signal) !== entry.sha256) {
         throw new Error("Saved geometry holdout file is missing or changed.");
       }
       files.set(portable, source);
@@ -2287,6 +2447,16 @@ function normalizeConfig(value: unknown): BrainConfig {
     }
   }
   merged.runtime = "adaptive-core";
+  if (config.personalized !== undefined) {
+    if (typeof config.personalized !== "boolean") throw new Error("Personalized must be enabled or disabled.");
+    merged.personalized = config.personalized;
+  }
+  if (typeof merged.agentForkEnabled !== "boolean" || typeof merged.agentBranchOverrideEnabled !== "boolean") {
+    throw new Error("Agent forking and branch override must be enabled or disabled.");
+  }
+  if (!Number.isSafeInteger(merged.agentMaxConcurrent) || Number(merged.agentMaxConcurrent) < 1) {
+    throw new Error("Maximum simultaneous agents must be a positive safe integer.");
+  }
   if (typeof merged.bestWorkEnabled !== "boolean") {
     throw new Error("Best Work must be enabled or disabled.");
   }
@@ -2364,11 +2534,28 @@ function normalizeConfig(value: unknown): BrainConfig {
       ? merged.workingMemorySlots
       : DEFAULT_CONFIG.workingMemorySlots;
   if (config.nativeArchitecture !== undefined) {
-    const descriptor = validateNativeArchitectureDescriptor(config.nativeArchitecture);
-    if (descriptor.shape.workingMemoryItems !== merged.workingMemorySlots) {
+    const descriptor = isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 7
+      ? validateBasicConnectedArchitectureDescriptor(config.nativeArchitecture)
+      : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 6
+      ? validateBasicNativeArchitectureDescriptor(config.nativeArchitecture)
+      : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 4
+        ? validateUltraConnectedNativeArchitectureDescriptor(config.nativeArchitecture)
+      : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 3
+        ? validateUltraNativeArchitectureDescriptor(config.nativeArchitecture)
+        : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 5
+          ? validateStandardNativeArchitectureDescriptor(config.nativeArchitecture)
+          : validateNativeArchitectureDescriptor(config.nativeArchitecture);
+    if (descriptor.formatVersion !== 6 && descriptor.formatVersion !== 7 && descriptor.shape.workingMemoryItems !== merged.workingMemorySlots) {
       throw new Error("Saved native architecture does not match its neural workspace shape.");
     }
     merged.nativeArchitecture = descriptor;
+    if (descriptor.formatVersion === 6 || descriptor.formatVersion === 7) {
+      if (config.architectureChoice !== undefined && config.architectureChoice !== "basic") throw new Error("Saved Basic architecture cannot change through configuration choices.");
+      merged.architectureChoice = "basic";
+    }
+    // Basic preserves its original learned latent table independently of
+    // current operational capacity. The saved-MSS census validates all actual
+    // current tensor widths/owners before issuing any resource plan.
   }
   merged.contextWindowTokens =
     typeof merged.contextWindowTokens === "number" &&
@@ -2541,8 +2728,13 @@ async function readEngineBrainProvenance(
       const origin = await verifyConnectedNativeOrigin(engineDirectory, expectedBrainId, { allowAncestralIdentity: true });
       const descriptor = isRecord(metadata.connected_regions) ? metadata.connected_regions : {};
       // parents includes all inputs even when identical neural owners are shared.
-      const parents = Array.isArray(descriptor.parents) ? descriptor.parents : [];
-      const ids = parents.map((parent) => isRecord(parent) ? String(parent.parentId ?? parent.brainId ?? "") : "");
+      const parents = descriptor.format === "omni-ultra-connected-regions"
+        ? Array.isArray(descriptor.regions) ? descriptor.regions : []
+        : Array.isArray(descriptor.parents) ? descriptor.parents : [];
+      const ids = [...new Set(parents.flatMap((parent) => isRecord(parent)
+        ? descriptor.format === "omni-ultra-connected-regions" && Array.isArray(parent.parentIds)
+          ? parent.parentIds.map(String) : [String(parent.parentId ?? parent.brainId ?? "")]
+        : [""]))];
       return normalizedBrainProvenance({ originKind: "merged-native", merge: {
         descriptorSha256: origin.descriptorSha256, parentIds: ids, initialCurriculumRerun: false
       } });
@@ -3339,24 +3531,280 @@ export interface BrainPluginPortabilityHooks {
   removeBrain(brainId: string): Promise<void>;
 }
 
+// The desktop's single-instance lock owns cross-process startup. Also serialize
+// migration across repository objects in that host, before any new choice writes.
+const ACTIVE_MODE_POLICY_MIGRATIONS = new Map<string, Promise<BrainActiveModeResult | undefined>>();
+
+export interface RepositoryAgentDataFile {
+  readonly relativePath: string; readonly path: string; readonly bytes: number; readonly sha256: string;
+}
+export interface RepositoryAgentDataInstallationBinding {
+  readonly repositoryRoot: string; readonly brainDirectory: string; readonly engineDirectory: string;
+  readonly targetBrainId: string; readonly kind: "import" | "clone"; readonly sourceBrainId?: string;
+  readonly custody: BrainCloneHandle;
+  readonly currentLocalStorage?: Readonly<{ mode: "auto" | "manual"; poolBytes: number }>;
+  readonly files: readonly RepositoryAgentDataFile[];
+}
+const repositoryAgentDataKey = {}, repositoryAgentDataInstallations = new WeakMap<RepositoryAgentDataInstallation,
+  { repository: BrainRepository; binding: Readonly<RepositoryAgentDataInstallationBinding>;
+    accountingReceipt?: import("./sharedResourceRegistry").RepositoryAgentDataAccountingReceipt }>();
+/** Actual unpublished destination custody. Import metadata can describe data,
+ * but cannot construct this process-local installation or select a pool. */
+export class RepositoryAgentDataInstallation {
+  constructor(key: object, repository: BrainRepository, binding: RepositoryAgentDataInstallationBinding) {
+    if (key !== repositoryAgentDataKey) throw new Error("Agent data installation has no actual Repository issuer.");
+    repositoryAgentDataInstallations.set(this, { repository, binding: Object.freeze({ ...binding,
+      ...(binding.currentLocalStorage ? { currentLocalStorage: Object.freeze({ ...binding.currentLocalStorage }) } : {}),
+      files: Object.freeze(binding.files.map(file => Object.freeze({ ...file }))) }) });
+    Object.freeze(this);
+  }
+  binding(): Readonly<RepositoryAgentDataInstallationBinding> {
+    requireRepositoryAgentDataInstallation(this); return repositoryAgentDataInstallations.get(this)!.binding;
+  }
+  requireCurrent(): void {
+    requireRepositoryAgentDataInstallation(this);
+    repositoryAgentDataInstallations.get(this)!.repository.requireAgentDataInstallation(this);
+  }
+  async admitMetadata(bytes: number, purpose: string): Promise<void> {
+    this.requireCurrent();
+    await repositoryAgentDataInstallations.get(this)!.repository.admitAgentDataInstallationMetadata(this, bytes, purpose);
+    this.requireCurrent();
+  }
+}
+export function requireRepositoryAgentDataInstallation(value: unknown): asserts value is RepositoryAgentDataInstallation {
+  if (!(value instanceof RepositoryAgentDataInstallation) || !repositoryAgentDataInstallations.has(value))
+    throw new Error("Agent data accounting requires its actual privately issued Repository installation.");
+}
+
 export class BrainRepository {
+  private readonly agentDataInstallations = new Map<string, RepositoryAgentDataInstallation>();
+  requireAgentDataInstallation(installation: RepositoryAgentDataInstallation): void {
+    requireRepositoryAgentDataInstallation(installation);
+    const state = repositoryAgentDataInstallations.get(installation)!;
+    if (state.repository !== this || state.binding.repositoryRoot !== this.root ||
+        state.binding.brainDirectory !== this.brainDirectory(state.binding.targetBrainId) ||
+        this.agentDataInstallations.get(state.binding.targetBrainId) !== installation)
+      throw new Error("Agent destination installation lost its actual unpublished Repository custody.");
+  }
+  async admitAgentDataInstallationMetadata(installation: RepositoryAgentDataInstallation, bytes: number, purpose: string): Promise<void> {
+    this.requireAgentDataInstallation(installation);
+    await this.admitMetadataTransfer(bytes, purpose);
+    this.requireAgentDataInstallation(installation);
+  }
+  private async accountCopiedAgentData(document: BrainDocument, kind: "import" | "clone", source?: BrainDocument,
+    operation?: BrainStorageOperationHooks, custody?: BrainCloneHandle): Promise<BrainDocument> {
+    const brainDirectory = this.brainDirectory(document.id), engineDirectory = join(brainDirectory, "engine");
+    if (!await pathExists(engineDirectory)) return document;
+    const files = new Map<string, RepositoryAgentDataFile>(), engines = [{ path: engineDirectory, prefix: "engine" }];
+    const visited = new Set<string>(), options = this.catalogReadOptions(operation?.signal);
+    const add = async (relativePath: string, path: string, sha256: string) => {
+      await this.admitMetadataTransfer(1024, "agent destination file index");
+      const before = await lstat(path);
+      if (!before.isFile() || before.isSymbolicLink() || !Number.isSafeInteger(before.size))
+        throw new Error("Agent destination accounting has an unsafe physical file.");
+      const named = join(brainDirectory, ...relativePath.split("/"));
+      if (await realpath(named) !== await realpath(path)) throw new Error("Agent destination file escaped its actual copied namespace.");
+      files.set(relativePath, Object.freeze({ relativePath, path: named, bytes: before.size, sha256 }));
+    };
+    const directories = async (path: string, pattern: RegExp): Promise<string[]> => {
+      if (!await pathExists(path)) return [];
+      const info = await lstat(path);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Agent copied source tree contains an unsafe directory.");
+      const result: string[] = [];
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        if (!pattern.test(entry.name)) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("Agent copied source tree contains a non-directory source.");
+        await this.admitMetadataTransfer(1024, "agent source directory index"); result.push(entry.name);
+      }
+      return result;
+    };
+    // Enumerate only managed engine namespaces, never uploaded file trees or
+    // neural blob contents. All retained generations occupy real disk even
+    // when they are historical, and must not disappear from accounting.
+    for (let index = 0; index < engines.length; index++) {
+      operation?.signal.throwIfAborted();
+      const engine = engines[index]!, canonical = await realpath(engine.path);
+      if (visited.has(canonical)) continue;
+      const info = await lstat(engine.path);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Agent accounting has an unsafe engine root.");
+      visited.add(canonical);
+      const data = await savedAgentOperationFiles(engine.path, options);
+      for (const [relative, path] of data) {
+        const digest = /([a-f0-9]{64})\.(?:json|jsonl|utf8)$/.exec(relative)?.[1];
+        if (!digest) throw new Error("Agent destination file has no exact immutable digest.");
+        await add(`${engine.prefix}/${relative}`, path, digest);
+        if (/\/request-/.test(relative)) {
+          const { record } = await readAgentOperationRecord(path, bytes => this.admitMetadataTransfer(bytes, "agent destination request"));
+          if (record.format !== "omni-agent-operation-request") throw new Error("Agent destination request has another data kind.");
+          await add(`${engine.prefix}/${record.intent.path}`, join(engine.path, ...record.intent.path.split("/")), record.intent.sha256);
+        }
+      }
+      const origin = join(engine.path, "origin");
+      if (await pathExists(origin)) engines.push({ path: origin, prefix: `${engine.prefix}/origin` });
+      const connected = join(engine.path, "ultra-connected");
+      for (const key of await directories(connected, /^[a-f0-9]{64}$/)) {
+        const child = join(connected, key), prefix = `${engine.prefix}/ultra-connected/${key}`;
+        if (await pathExists(join(child, "source", "engine"))) engines.push({ path: join(child, "source", "engine"), prefix: `${prefix}/source/engine` });
+        for (const generation of await directories(join(child, "current"), /^gen-[a-f0-9]{32}$/)) {
+          if (await pathExists(join(child, "current", generation, "engine"))) engines.push({
+            path: join(child, "current", generation, "engine"), prefix: `${prefix}/current/${generation}/engine` });
+        }
+      }
+      const publications = join(origin, "ultra-metadata-publications");
+      for (const key of await directories(publications, /^[a-f0-9]{64}$/)) if (await pathExists(join(publications, key, "engine")))
+        engines.push({ path: join(publications, key, "engine"), prefix: `${engine.prefix}/origin/ultra-metadata-publications/${key}/engine` });
+    }
+    if (!files.size) return document;
+    requireBrainCloneHandle(custody);
+    await custody.validate();
+    const owned = custody.binding();
+    if (owned.targetId !== document.id || owned.root !== await realpath(this.root) ||
+        (kind === "import" ? owned.kind !== "import" : owned.kind !== "fork" && owned.kind !== "duplicate"))
+      throw new Error("Agent data accounting belongs to another actual installation custody.");
+    let installation = this.agentDataInstallations.get(document.id);
+    if (!installation) {
+      installation = new RepositoryAgentDataInstallation(repositoryAgentDataKey, this, {
+        repositoryRoot: this.root, brainDirectory, engineDirectory, targetBrainId: document.id, kind, custody,
+        ...(kind === "clone" && source ? { sourceBrainId: source.id, currentLocalStorage: {
+          mode: source.config.storagePoolMode, poolBytes: source.config.storagePoolBytes } } : {}), files: [...files.values()]
+      });
+      // Keep the actual installation before any host policy or admission await.
+      this.agentDataInstallations.set(document.id, installation);
+    }
+    installation.requireCurrent();
+    if (!this.hostPolicyOptions.accountAgentData)
+      throw new Error("Retained agent data installation awaits actual local RCC storage accounting before this identity can be published.");
+    const receipt = await this.hostPolicyOptions.accountAgentData(installation);
+    const accounting: typeof import("./sharedResourceRegistry") = await import("./sharedResourceRegistry");
+    accounting.requireRepositoryAgentDataAccountingReceipt(receipt, installation);
+    // This actual charge/alias commit is no longer an uncommitted copy. A
+    // later ordinary cancellation, document-write failure or publication ACK
+    // must preserve it even when that error did not originate in Registry.
+    repositoryAgentDataInstallations.get(installation)!.accountingReceipt = receipt;
+    const selected = receipt.require(installation);
+    return { ...document, config: { ...document.config, storagePoolMode: selected.storagePoolMode,
+      storagePoolBytes: selected.sharedStoragePoolBytes } };
+  }
+  private async retainsAgentDataAccounting(error: unknown, targetBrainId: string): Promise<boolean> {
+    const current = this.agentDataInstallations.get(targetBrainId);
+    const accepted = current ? repositoryAgentDataInstallations.get(current) : undefined;
+    if (accepted?.repository === this && accepted.accountingReceipt) return true;
+    const { repositoryAgentDataErrorInstallation } = await import("./sharedResourceRegistry");
+    const installation = repositoryAgentDataErrorInstallation(error);
+    if (!installation || this.agentDataInstallations.get(targetBrainId) !== installation) return false;
+    const binding = installation.binding();
+    return binding.repositoryRoot === this.root && binding.targetBrainId === targetBrainId &&
+      binding.brainDirectory === this.brainDirectory(targetBrainId);
+  }
+  private readonly nativeEvolutionWriterContext = new AsyncLocalStorage<NativeEvolutionInstallationWriter>();
+  private readonly nativeEvolutionWriters = new WeakMap<NativeEvolutionInstallationWriter, {
+    selection: VerifiedNativeEvolutionSelection; active: boolean; pending?: Promise<unknown>; snapshotId?: string; suspension?: unknown;
+  }>();
   readonly root: string;
   readonly toolPermissionStore: ToolPermissionStore;
+  private unlearningSourceFences?: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher">;
+
+  setUnlearningSourceFenceStore(store: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher">): void {
+    this.unlearningSourceFences = store;
+  }
+  /** Source snapshots cannot roll the installation's negative learning policy back. */
+  async assertUnlearningSnapshotAllowed(brainId: string, engineDirectory = join(this.brainDirectory(brainId), "engine")): Promise<void> {
+    if (!this.unlearningSourceFences || !await this.unlearningSourceFences.read(brainId)) return;
+    const { value } = await readWholeBrainCatalogMetadata(join(engineDirectory, "brain.json"), this.catalogReadOptions());
+    await this.unlearningSourceFences.assertSnapshotAllowed(brainId, isRecord(value) ? value.unlearningSourceFence : undefined);
+  }
+  private async unlearningValues<T extends { id: string }>(brainId: string, kind: "message" | "trace" | "action", values: T[]): Promise<T[]> {
+    if (!this.unlearningSourceFences || !values.length) return values;
+    const permits = await this.unlearningSourceFences.sourceMatcher(brainId);
+    return values.filter(value => {
+      const row = value as unknown as Record<string, unknown>;
+      const turn = row.turnId ?? row.chatTurnId ?? row.turn_id;
+      return permits(`host-${kind}`, ConversationLedger.logicalId(kind, row, `${kind}:${value.id}`),
+        ConversationLedger.payloadSha256(value), typeof turn === "string" ? turn : undefined);
+    });
+  }
+  private async unlearningModelEntries(brainId: string, entries: ConversationLedgerEntry[]): Promise<ConversationLedgerEntry[]> {
+    if (!this.unlearningSourceFences || !entries.length) return entries;
+    const permits = await this.unlearningSourceFences.sourceMatcher(brainId, "model");
+    return entries.filter(entry => {
+      const value = (entry.message ?? entry.action ?? entry.trace) as unknown as Record<string, unknown> | undefined;
+      if (!value) return false;
+      const turn = value.turnId ?? value.chatTurnId ?? value.turn_id;
+      return permits(`host-${entry.kind}`, ConversationLedger.logicalId(entry.kind, value, entry.id),
+        entry.payloadSha256, typeof turn === "string" ? turn : undefined);
+    });
+  }
+  private async unlearningJournals(brainId: string, entries: JournalEntry[], purpose: "storage" | "model" = "storage"): Promise<JournalEntry[]> {
+    if (!this.unlearningSourceFences || !entries.length) return entries;
+    const permits = await this.unlearningSourceFences.sourceMatcher(brainId, purpose);
+    return entries.filter(entry => permits("activity-journal", entry.id, sha256(JSON.stringify(entry))));
+  }
+  /** Main-owned automatic producers use actual provenance, not model arguments. */
+  async automaticLearningSourceAllowed(brainId: string, store: NativeUnlearningSourceSelection["store"], logicalId: string,
+    payloadSha256: string, turnId?: string): Promise<boolean> {
+    if (!this.unlearningSourceFences) return true;
+    const permits = await this.unlearningSourceFences.sourceMatcher(brainId, "model");
+    return permits(store, logicalId, payloadSha256, turnId);
+  }
+  async automaticLearningTurnAllowed(brainId: string, turnId?: string): Promise<boolean> {
+    if (!this.unlearningSourceFences || !await this.unlearningSourceFences.read(brainId)) return true;
+    if (!turnId) return false; // Old unattributed control answers are not new input proof.
+    const permits = await this.unlearningSourceFences.sourceMatcher(brainId, "model");
+    return permits("host-action", `derived-turn:${turnId}`, "0".repeat(64), turnId);
+  }
   private pluginPortability?: BrainPluginPortabilityHooks;
+  private ultraPortability?: UltraCompleteRebindTransport;
+  private pendingMediaData?: SpillPoolAuthority;
+  private readonly cloneCustody: BrainCloneCustody;
+  private cloneRecovery?: Promise<void>;
+  private activeModePolicyReady = false;
+  private readonly cloneReadOwner = new AsyncLocalStorage<string>();
 
   constructor(root: string, private readonly commitObserver?: BrainRepositoryCommitObserver,
     private readonly hostPolicyOptions: { toolPermissionRoot?: string; bootstrapToolPermissions?: boolean;
-      beforeSavedDataAccess?: () => void; catalogAdmission?: WholeBrainCatalogReadOptions["admit"] } = {}) {
+      beforeSavedDataAccess?: () => void; catalogAdmission?: WholeBrainCatalogReadOptions["admit"];
+      beforeRemoveBrain?: (brainId: string) => Promise<void>;
+      accountAgentData?: (installation: RepositoryAgentDataInstallation) => Promise<import("./sharedResourceRegistry").RepositoryAgentDataAccountingReceipt>;
+      beforeRemoveAgentData?: (intent: BrainCloneRemovalIntent) => Promise<boolean>;
+      retireAgentData?: (proof: BrainCloneRemovalProof) => Promise<boolean> } = {}) {
     this.root = resolve(root);
     this.toolPermissionStore = new ToolPermissionStore(hostPolicyOptions.toolPermissionRoot ?? this.root);
+    this.cloneCustody = new BrainCloneCustody(this.root, {
+      beforeRemove: async intent => this.hostPolicyOptions.beforeRemoveAgentData
+        ? this.hostPolicyOptions.beforeRemoveAgentData(intent) : intent.binding().accountingOperationId ? false : true,
+      removedProof: async proof => this.hostPolicyOptions.retireAgentData
+        ? this.hostPolicyOptions.retireAgentData(proof) : proof.binding().accountingOperationId ? false : true,
+      removed: async id => {
+        await this.toolPermissionStore.removeIdentity(id);
+        // Bootstrap installs plugin hooks after the first repository scan.
+        // Retain custody until those installation-private selections can also
+        // be retired; a later scan never needs to touch another instance.
+        if (!this.pluginPortability) return false;
+        await this.pluginPortability.removeBrain(id); return true;
+      },
+      warning: error => console.warn("Incomplete copy preserved or cleanup pending:", error)
+    });
   }
 
   configurePluginPortability(hooks: BrainPluginPortabilityHooks): void {
     this.pluginPortability = hooks;
+    this.cloneRecovery = undefined;
   }
 
-  private catalogReadOptions(signal?: AbortSignal): WholeBrainCatalogReadOptions {
-    return { signal, admit: this.hostPolicyOptions.catalogAdmission };
+  configureUltraPortability(transport: UltraCompleteRebindTransport): void {
+    this.ultraPortability = transport;
+  }
+
+  /** Trusted Main injection, not a saved setting or imported access token. */
+  configurePendingMediaDataAccess(authority: SpillPoolAuthority): void {
+    this.pendingMediaData = requireSpillPoolAuthority(authority);
+  }
+
+  async recoverIncompleteClones(): Promise<void> { await this.cloneCustody.recover(); }
+
+  private catalogReadOptions(signal?: AbortSignal, includePendingMediaData = true): WholeBrainCatalogReadOptions {
+    return { signal, admit: this.hostPolicyOptions.catalogAdmission,
+      ...(includePendingMediaData && this.pendingMediaData ? { pendingMediaData: requireSpillPoolAuthority(this.pendingMediaData) } : {}) };
   }
 
   async admitMetadataTransfer(bytes: number, purpose: string): Promise<void> {
@@ -3440,6 +3888,8 @@ export class BrainRepository {
       mkdir(join(this.root, ".blob-leases"), { recursive: true }),
       this.toolPermissionStore.initialize()
     ]);
+    this.cloneRecovery ??= this.recoverIncompleteClones().catch(error => { this.cloneRecovery = undefined; throw error; });
+    await this.cloneRecovery;
   }
 
   async toolPermissionSnapshot(
@@ -3599,6 +4049,7 @@ export class BrainRepository {
       if (!info.isDirectory()) {
         throw new Error(`Managed beta brain "${id}" is not a directory.`);
       }
+      await this.hostPolicyOptions.beforeRemoveBrain?.(id);
       await rm(targetPath, { recursive: true, force: false });
       await this.observeRemovedBrain(id);
       deleted.push(id);
@@ -4133,22 +4584,53 @@ export class BrainRepository {
     destinationEngine: string,
     metadata: unknown,
     operation?: BrainStorageOperationHooks,
-    destinationHost = dirname(destinationEngine)
+    destinationHost = dirname(destinationEngine),
+    nativeSelection?: VerifiedNativeEvolutionSelection
   ): Promise<{ paths: string[]; hashes: string[] }> {
     const paths: string[] = [];
     const hashes: string[] = [];
+    const native = isUltraSavedState(metadata);
+    const selection = nativeSelection ? nativeEvolutionSelectionCustody(nativeSelection) : undefined;
+    if (selection && (!native || selection.sourceEngine !== sourceEngine || !isRecord(metadata) ||
+        canonicalJson(metadata.ultra_state) !== canonicalJson(selection.sourceParent))) {
+      throw new Error("Native snapshot source differs from its main-issued candidate selection.");
+    }
+    if (native) {
+      const archive = await collectUltraStateFiles(sourceEngine, String((metadata as Record<string, unknown>).brain_id), this.catalogReadOptions(operation?.signal));
+      const installed = await stageUltraStateFiles(archive, destinationEngine, {
+        ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => {
+          if (operation) await operation.checkDisk(this.root, bytes);
+          else await ensureDiskReserve(this.root, bytes);
+        }
+      });
+      for (const [relative, source] of [...installed.files].sort(([left], [right]) => left.localeCompare(right))) {
+        paths.push(`engine/${relative}`); hashes.push(await fileSha256(source));
+      }
+      for (const [relative, source] of await collectUltraExecutionIdentityProofs(sourceEngine, metadata, this.catalogReadOptions(operation?.signal))) {
+        const target = join(destinationEngine, ...relative.split("/")), digest = await fileSha256(source);
+        if (operation) await operation.checkDisk(this.root, (await lstat(source)).size);
+        else await ensureDiskReserve(this.root, (await lstat(source)).size);
+        await copyMutableFileIsolated(source, target, { expectedSha256: digest });
+        paths.push(`engine/${relative}`); hashes.push(digest);
+      }
+      // A private candidate owns new neural bytes, not a newly authored birth.
+      // Keep the current brain's exact immutable original and lineage proof.
+      const origin = await this.copyUltraBirth(selection?.currentEngine ?? sourceEngine, destinationEngine, destinationHost,
+        String((metadata as Record<string, unknown>).brain_id), selection?.currentMetadata ?? metadata, operation);
+      paths.push(...origin.paths); hashes.push(...origin.hashes);
+    }
     const working = join(sourceEngine, "state", "working-memory.sqlite3");
     const targetWorking = join(destinationEngine, "state", "working-memory.sqlite3");
-    if (await pathExists(working)) {
+    if (!native && await pathExists(working)) {
       await snapshotSavedSqlite(working, targetWorking, operation);
       validateSavedWorkingPages(targetWorking, metadata);
       paths.push("engine/state/working-memory.sqlite3");
       hashes.push(await fileSha256(targetWorking));
-    } else {
+    } else if (!native) {
       validateSavedWorkingPages(undefined, metadata);
       await rm(targetWorking, { force: true });
     }
-    const joint = await savedJointGenerationFiles(metadata, (kind, relative) =>
+    const joint = native ? new Map<string, string>() : await savedJointGenerationFiles(metadata, (kind, relative) =>
       join(sourceEngine, "state", ...(kind === "joint" ? ["ingestion-joint"] : []), ...relative.split("/"))
     );
     for (const [relative, source] of [...joint].sort(([left], [right]) => left.localeCompare(right))) {
@@ -4172,13 +4654,19 @@ export class BrainRepository {
       await this.linkBlobTo(hash, join(destinationEngine, "action-result-learning", ...relative.split("/")), operation);
       paths.push(`engine/action-result-learning/${relative}`); hashes.push(hash);
     }
-    for (const [relative, source] of await savedEvolutionContinuationFiles(sourceEngine)) {
+    for (const [relative, source] of await savedAgentOperationFiles(sourceEngine, this.catalogReadOptions(operation?.signal))) {
       operation?.signal.throwIfAborted();
       const hash = await this.storeFileAsBlob(source, operation);
       await this.linkBlobTo(hash, join(destinationEngine, ...relative.split("/")), operation);
       paths.push(`engine/${relative}`); hashes.push(hash);
     }
-    const archive = await savedEvolutionArchive(dirname(sourceEngine));
+    for (const [relative, source] of await savedEvolutionContinuationFiles(selection?.currentEngine ?? sourceEngine)) {
+      operation?.signal.throwIfAborted();
+      const hash = await this.storeFileAsBlob(source, operation);
+      await this.linkBlobTo(hash, join(destinationEngine, ...relative.split("/")), operation);
+      paths.push(`engine/${relative}`); hashes.push(hash);
+    }
+    const archive = await savedEvolutionArchive(dirname(selection?.currentEngine ?? sourceEngine));
     if (archive) {
       const hash = await this.storeFileAsBlob(archive, operation);
       await this.linkBlobTo(hash, join(destinationHost, "evolution", "archive.json"), operation);
@@ -4191,7 +4679,7 @@ export class BrainRepository {
       paths.push(`engine/${relative}`);
       hashes.push(hash);
     }
-    for (const [relative, source] of await savedGeometryHoldoutFiles(metadata, sourceEngine)) {
+    for (const [relative, source] of await savedGeometryHoldoutFiles(metadata, sourceEngine, operation?.signal)) {
       operation?.signal.throwIfAborted();
       const hash = await this.storeFileAsBlob(source, operation);
       await this.linkBlobTo(hash, join(destinationEngine, ...relative.split("/")), operation);
@@ -4251,7 +4739,9 @@ export class BrainRepository {
             phase: "planning",
             label: `Validating mutable neural state · ${files.toLocaleString()} files`
           })
-        : undefined
+        : undefined,
+      undefined,
+      this.catalogReadOptions(operation?.signal)
     );
     if (!snapshot) return undefined;
     const destination = join(destinationEngine, "state");
@@ -4307,7 +4797,8 @@ export class BrainRepository {
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
-    await collectMutableStateSnapshot(destinationEngine, prefix, metadata);
+    await collectMutableStateSnapshot(destinationEngine, prefix, metadata, operation?.signal, undefined, undefined,
+      this.catalogReadOptions(operation?.signal));
     return sha256(canonicalJson(snapshot.pointer));
   }
 
@@ -4365,20 +4856,174 @@ export class BrainRepository {
     return sha256(serializeArtifactIndex(brainId, artifacts));
   }
 
+  /** The worker seals native owner rebinding; this host preserves non-neural assets. */
+  private async copyUltraBirth(sourceEngine: string, destinationEngine: string, destinationHost: string,
+    brainId: string, metadata: unknown, operation?: BrainStorageOperationHooks): Promise<{ paths: string[]; hashes: string[] }> {
+    if (!isUltraConnectedSavedState(metadata)) return { paths: [], hashes: [] };
+    const options = this.catalogReadOptions(operation?.signal);
+    const archive = await collectUltraConnectedOrigin(sourceEngine, brainId, { ...options, allowAncestralIdentity: true });
+    const current = await readWholeBrainCatalogMetadata(join(sourceEngine, "brain.json"), options);
+    if (sha256(current.raw) !== archive.currentMetadataSha256 || !isRecord(current.value) || !isRecord(metadata) ||
+        canonicalJson(current.value.ultra_state) !== canonicalJson(metadata.ultra_state)) {
+      throw new Error("Native merged source changed before immutable birth copying.");
+    }
+    const paths: string[] = [], hashes: string[] = [];
+    for (const file of verifiedUltraConnectedOriginFiles(archive)) {
+      operation?.signal.throwIfAborted();
+      if (!safeUltraBirthPath(file.relativePath)) throw new Error("Native merged origin returned an unsupported storage path.");
+      const target = file.relativePath.startsWith("engine/")
+        ? join(destinationEngine, ...file.relativePath.slice(7).split("/"))
+        : join(destinationHost, ...file.relativePath.split("/"));
+      if (operation) await operation.checkDisk(this.root, file.bytes);
+      else await ensureDiskReserve(this.root, file.bytes);
+      await copyMutableFileIsolated(file.sourcePath, target, { expectedSha256: file.sha256 });
+      paths.push(file.relativePath); hashes.push(file.sha256);
+    }
+    if (sha256((await readWholeBrainCatalogMetadata(join(sourceEngine, "brain.json"), options)).raw) !== archive.currentMetadataSha256) {
+      throw new Error("Native merged source changed while its immutable birth was copied.");
+    }
+    return { paths, hashes };
+  }
+
+  private async cloneUltraEngineState(sourceBrainId: string, targetBrainId: string, targetName: string,
+    sourceMetadata: Record<string, unknown>, operation?: BrainStorageOperationHooks,
+    agentFork?: CommittedAgentForkBoundary): Promise<void> {
+    if (!this.ultraPortability) throw new Error("Complete native brain copying is not connected to its supervised host.");
+    const sourceEngine = join(this.brainDirectory(sourceBrainId), "engine");
+    const finalEngine = join(this.brainDirectory(targetBrainId), "engine");
+    const staged = join(this.brainDirectory(targetBrainId), `.engine-${randomUUID()}.clone-next`);
+    if (await pathExists(finalEngine)) throw new Error("The target neural engine already exists.");
+    const regularOrigin = join(sourceEngine, "origin");
+    const hasRegularOrigin = await pathExists(join(regularOrigin, "brain.json"));
+    const connectedBirth = Boolean(agentFork?.inheritedExecutionId && isUltraConnectedSavedState(sourceMetadata));
+    if (agentFork && !hasRegularOrigin && !connectedBirth) {
+      throw new Error("A native agent fork needs the independent immutable origin, not the parent's suspended current tree.");
+    }
+    const options = { ...this.catalogReadOptions(operation?.signal), targetName, agentFork,
+      checkDisk: async (bytes: number): Promise<void> => {
+        operation?.signal.throwIfAborted();
+        if (operation) await operation.checkDisk(this.root, bytes);
+        else await ensureDiskReserve(this.root, bytes);
+      } };
+    const copy = async (source: string, target: string): Promise<void> => {
+      operation?.signal.throwIfAborted();
+      const before = await lstat(source);
+      if (!before.isFile() || before.isSymbolicLink()) throw new Error("Native copy asset is not a regular file.");
+      await options.checkDisk(before.size);
+      await copyMutableFileIsolated(source, target, { expectedSha256: await streamFileSha256(source) });
+    };
+    const auxiliary = async (source: string, target: string, metadata: Record<string, unknown>,
+      oldId: string, newId: string): Promise<void> => {
+      const files = new Map<string, string>();
+      for (const [name, path] of await savedToolIntentFiles(source)) files.set(`operational-tool-intents/${name}`, path);
+      for (const [name, path] of await savedActionEvidenceFiles(source)) files.set(`action-result-learning/${name}`, path);
+      for (const entry of await savedAgentOperationFiles(source, this.catalogReadOptions(operation?.signal))) files.set(...entry);
+      for (const entry of await savedEvolutionContinuationFiles(source)) files.set(...entry);
+      for (const entry of await savedConceptIdViewFiles(source)) files.set(...entry);
+      for (const entry of await savedGeometryHoldoutFiles(metadata, source, operation?.signal)) files.set(...entry);
+      for (const entry of await savedAppObservationAuditFiles(metadata, source, { signal: operation?.signal })) files.set(...entry);
+      for (const [relative, path] of files) {
+        await operation?.checkpoint({ phase: "materializing", label: "Preserving native brain history and assets", targetBrainId });
+        await copy(path, join(target, ...relative.split("/")));
+      }
+      if (oldId !== newId) await rekeyActionEvidenceJobs(target, newId);
+      if (oldId !== newId) await associateSavedAgentOperations(target, newId, this.catalogReadOptions(operation?.signal));
+      await this.copyMcpTaskSnapshot(source, target, operation);
+      const events = join(source, "events.sqlite3");
+      if (await pathExists(events)) await snapshotSavedSqlite(events, join(target, "events.sqlite3"), operation);
+      const artifacts = await ArtifactIndexStore.openExisting(join(source, "artifacts"), oldId);
+      if (artifacts) {
+        let index: PersistedArtifactIndex;
+        try { index = artifacts.snapshot(newId); } finally { artifacts.close(); }
+        for (const artifact of index.artifacts) {
+          const file = join(source, "artifacts", basename(artifact.relativePath));
+          if ((await lstat(file)).size !== artifact.bytes || await streamFileSha256(file) !== artifact.sha256) {
+            throw new Error("Native generated artifact changed from its saved index.");
+          }
+          await options.checkDisk(artifact.bytes);
+          await copyMutableFileIsolated(file, join(target, "artifacts", basename(artifact.relativePath)), { expectedSha256: artifact.sha256 });
+        }
+        await options.checkDisk(Buffer.byteLength(serializeArtifactIndex(newId, index.artifacts)));
+        await ArtifactIndexStore.replace(join(target, "artifacts"), newId, index.artifacts);
+      }
+      // Follow authenticated references only, never unrelated origin files.
+      for (const [relative, proof] of await collectUltraExecutionIdentityProofs(source, metadata, this.catalogReadOptions(operation?.signal))) {
+          const destination = join(target, ...relative.split("/"));
+          if (await pathExists(destination)) {
+            if (await streamFileSha256(destination) !== await streamFileSha256(proof)) {
+              throw new Error("Native execution provenance collides with a different immutable proof.");
+            }
+          } else await copy(proof, destination);
+      }
+    };
+    try {
+      await operation?.checkpoint({ phase: "materializing", label: "Copying complete native owners and pending activity", targetBrainId });
+      await stageUltraCompleteRebind(this.ultraPortability, sourceEngine, staged, sourceBrainId, targetBrainId, options);
+      await auxiliary(sourceEngine, staged, sourceMetadata, sourceBrainId, targetBrainId);
+      await this.copyUltraBirth(sourceEngine, staged, this.brainDirectory(targetBrainId), sourceBrainId, sourceMetadata, operation);
+      // A merged native brain has its independently verified birth in the
+      // sibling ultra-origin tree, not necessarily in engine/origin.
+      const originSource = hasRegularOrigin ? regularOrigin : connectedBirth
+        ? join(this.brainDirectory(sourceBrainId), "ultra-origin", "engine") : sourceEngine;
+      const original = await readWholeBrainCatalogMetadata(join(originSource, "brain.json"), this.catalogReadOptions(operation?.signal));
+      if (!isRecord(original.value) || !isUltraSavedState(original.value) || typeof original.value.brain_id !== "string") {
+        throw new Error("Native copy requires its complete immutable native origin.");
+      }
+      if (agentFork && !agentFork.inheritedExecutionId && isRecord(original.value.ultra_execution) && original.value.ultra_execution.checkpointId === agentFork.checkpointId) {
+        throw new Error("The immutable origin cannot alias the native agent parent's current suspended invocation.");
+      }
+      const targetOrigin = join(staged, "origin");
+      await mkdir(targetOrigin, { recursive: true });
+      const archive = await collectUltraStateFiles(originSource, original.value.brain_id, options);
+      await stageUltraStateFiles(archive, targetOrigin, options);
+      const catalog = await adoptWholeBrainCatalog(originSource, original.value, original.value, original.value.brain_id,
+        { sameIdentity: true, ...this.catalogReadOptions(operation?.signal) });
+      for (const file of catalog.files.values()) {
+        const path = join(targetOrigin, ...file.relativePath.split("/"));
+        if (file.sourcePath) await copy(file.sourcePath, path);
+        else { await options.checkDisk(file.contents!.byteLength); await writeMutableFileIsolated(path, file.contents!); }
+      }
+      await snapshotNativeExecution(originSource, targetOrigin, { sourceBrainId: original.value.brain_id,
+        signal: operation?.signal, checkDisk: options.checkDisk });
+      await auxiliary(originSource, targetOrigin, original.value, original.value.brain_id, original.value.brain_id);
+      const provenance = join(originSource, "provenance.json");
+      if (await pathExists(provenance)) await copy(provenance, join(targetOrigin, "provenance.json"));
+      await collectUltraStateFiles(staged, targetBrainId, options);
+      await nativeExecutionFiles(staged, targetBrainId);
+      await collectUltraStateFiles(targetOrigin, original.value.brain_id, options);
+      if (isUltraConnectedSavedState(sourceMetadata)) {
+        await verifyUltraConnectedOrigin(staged, targetBrainId, { ...this.catalogReadOptions(operation?.signal), allowAncestralIdentity: true });
+      }
+      await operation?.checkpoint({ phase: "promoting", label: "Promoting complete native brain copy", targetBrainId });
+      operation?.signal.throwIfAborted();
+      await rename(staged, finalEngine);
+    } catch (error) {
+      // This is only our fresh, unpublished stage. The outer clone custody
+      // remains responsible for the instance and any external selections.
+      if (pendingUltraStageRetirement(error) !== resolve(staged)) await removeTreeWithRetry(staged);
+      throw error;
+    }
+  }
+
   private async cloneEngineState(
     sourceBrainId: string,
     targetBrainId: string,
     targetName: string,
-    operation?: BrainStorageOperationHooks
-  ): Promise<void> {
+    operation?: BrainStorageOperationHooks,
+    agentFork?: CommittedAgentForkBoundary
+  ): Promise<boolean> {
     const sourceEngine = join(this.brainDirectory(sourceBrainId), "engine");
     const metadataPath = join(sourceEngine, "brain.json");
-    if (!(await pathExists(metadataPath))) return;
+    if (!(await pathExists(metadataPath))) return false;
     operation?.signal.throwIfAborted();
     const { raw: sourceMetadataBytes, value: sourceMetadata } = await readWholeBrainCatalogMetadata(metadataPath,
       this.catalogReadOptions(operation?.signal));
     if (!isRecord(sourceMetadata)) {
       throw new Error("The source engine metadata is invalid.");
+    }
+    if (isUltraSavedState(sourceMetadata)) {
+      await this.cloneUltraEngineState(sourceBrainId, targetBrainId, targetName, sourceMetadata, operation, agentFork);
+      return true;
     }
     const metadata = clone(sourceMetadata);
     metadata.brain_id = targetBrainId;
@@ -4398,6 +5043,9 @@ export class BrainRepository {
     const sourceOrigin = join(sourceEngine, "origin");
     const sourceOriginMetadataPath = join(sourceOrigin, "brain.json");
     const hasImmutableOrigin = await pathExists(sourceOriginMetadataPath);
+    if (agentFork?.inheritedExecutionId && !hasImmutableOrigin) {
+      throw new Error("Inherited agent fork requires the root's independent immutable origin.");
+    }
     const originSourceEngine = hasImmutableOrigin ? sourceOrigin : sourceEngine;
     const originMetadata = hasImmutableOrigin
       ? (await readWholeBrainCatalogMetadata(sourceOriginMetadataPath, this.catalogReadOptions(operation?.signal))).value
@@ -4464,6 +5112,9 @@ export class BrainRepository {
       for (const [relative, path] of await savedActionEvidenceFiles(source!)) {
         await addPath(path, join(destination!, "action-result-learning", ...relative.split("/")), "historical completed action evidence", true);
       }
+      if (await pathExists(source!)) for (const [relative, path] of await savedAgentOperationFiles(source!, this.catalogReadOptions(operation?.signal))) {
+        await addPath(path, join(destination!, ...relative.split("/")), "retained unresolved agent operation data", true);
+      }
       for (const [relative, path] of await savedEvolutionContinuationFiles(source!)) {
         await addPath(path, join(destination!, ...relative.split("/")), "saved inert evolution lineage", true);
       }
@@ -4471,7 +5122,7 @@ export class BrainRepository {
         await addPath(path, join(destination!, ...relative.split("/")), "historical structural argument view", true);
       }
       const sourceState = (await readWholeBrainCatalogMetadata(join(source!, "brain.json"), this.catalogReadOptions(operation?.signal))).value;
-      for (const [relative, path] of await savedGeometryHoldoutFiles(sourceState, source!)) {
+      for (const [relative, path] of await savedGeometryHoldoutFiles(sourceState, source!, operation?.signal)) {
         await addPath(path, join(destination!, ...relative.split("/")), "registered geometry holdout", true);
       }
       for (const [relative, path] of await savedAppObservationAuditFiles(sourceState, source!, { signal: operation?.signal })) {
@@ -4590,7 +5241,9 @@ export class BrainRepository {
             phase: "planning",
             label: `Validating current mutable state · ${files.toLocaleString()} files`
           })
-        : undefined
+        : undefined,
+      undefined,
+      this.catalogReadOptions(operation?.signal)
     );
     operation?.signal.throwIfAborted();
     const originMutable = await collectMutableStateSnapshot(
@@ -4603,7 +5256,9 @@ export class BrainRepository {
             phase: "planning",
             label: `Validating origin mutable state · ${files.toLocaleString()} files`
           })
-        : undefined
+        : undefined,
+      undefined,
+      this.catalogReadOptions(operation?.signal)
     );
     await addSnapshot(
       liveSubstrate,
@@ -4677,12 +5332,13 @@ export class BrainRepository {
       );
     } else {
       addContents(
-        sourceMetadataBytes,
+        agentFork && sourceMetadata.native_execution !== undefined
+          ? Buffer.from(omitNativeJsonObjectMember(sourceMetadataBytes.toString("utf8"), "native_execution")) : sourceMetadataBytes,
         join(targetOrigin, "brain.json"),
         "origin engine metadata"
       );
     }
-    const currentMetadataBytes = Buffer.from(rewriteNativeCatalogFields(
+    let currentMetadataBytes = Buffer.from(rewriteNativeCatalogFields(
       rewriteNativeIdentity(sourceMetadataBytes.toString("utf8"), targetBrainId, targetName), metadata));
     const logicalBytesTotal = materials.reduce(
       (sum, material) => sum + material.bytes,
@@ -4714,9 +5370,11 @@ export class BrainRepository {
       await mkdir(targetOrigin, { recursive: false });
       const connected = await collectConnectedArchive({
         instanceRoot: this.brainDirectory(sourceBrainId), repositoryRoot: this.root,
-        scopes: [{ engine: "engine", sourceEngine, metadata: sourceMetadata },
+        scopes: [{ engine: "engine", sourceEngine, metadata: agentFork?.inheritedExecutionId
+          ? connectedMetadataWithoutAgentTurn(sourceMetadata, agentFork.inheritedExecutionId) : sourceMetadata },
           { engine: "engine/origin", sourceEngine: originSourceEngine, metadata: originMetadata }],
-        stagingDirectory: connectedStaging, collectSubstrate: collectSubstrateSnapshot, operation
+        stagingDirectory: connectedStaging, collectSubstrate: collectSubstrateSnapshot, operation,
+        catalogOptions: this.catalogReadOptions(operation?.signal)
       });
       if (connected) await materializeConnectedArchive(connected, this.brainDirectory(targetBrainId), {
         operation, engineDirectory: targetEngine
@@ -4775,6 +5433,7 @@ export class BrainRepository {
         );
       }
       await rekeyActionEvidenceJobs(targetEngine, targetBrainId);
+      await associateSavedAgentOperations(targetEngine, targetBrainId, this.catalogReadOptions(operation?.signal));
       const neuralConversationPath = join(sourceEngine, "conversation.sqlite3");
       if (await pathExists(neuralConversationPath)) {
         validateNeuralConversationLedger(neuralConversationPath, sourceBrainId);
@@ -4801,6 +5460,12 @@ export class BrainRepository {
       await savedAppObservationAuditFiles(originMetadata, targetOrigin, { signal: operation?.signal });
       await this.copyMcpTaskSnapshot(sourceEngine, targetEngine, operation);
       await this.copyMcpTaskSnapshot(originSourceEngine, targetOrigin, operation);
+      if (isBasicSavedState(sourceMetadata)) {
+        const rebound = await rebindBasicCopiedIdentity(sourceEngine, targetEngine, sourceMetadataBytes, targetBrainId, targetName,
+          { ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); } });
+        currentMetadataBytes = Buffer.from(rewriteNativeCatalogFields(rebound, metadata));
+        Object.assign(metadata, JSON.parse(currentMetadataBytes.toString("utf8")));
+      }
       if (liveSubstrate) {
         await collectSubstrateSnapshot(
           targetEngine,
@@ -4819,15 +5484,31 @@ export class BrainRepository {
         await collectMutableStateSnapshot(
           targetEngine,
           "mutable/snapshot",
-          metadata
+          metadata,
+          operation?.signal, undefined, undefined, this.catalogReadOptions(operation?.signal)
         );
       }
       if (originMutable) {
         await collectMutableStateSnapshot(
           targetOrigin,
           "mutable/snapshot",
-          originMetadata
+          originMetadata,
+          operation?.signal, undefined, undefined, this.catalogReadOptions(operation?.signal)
         );
+      }
+      // The parent keeps the selected continuation. A native Spawn recipient
+      // starts its own invocation from the committed neural snapshot, not at
+      // the parent's unpublished sampling/permission cursor.
+      if (agentFork && metadata.native_execution !== undefined) {
+        currentMetadataBytes = Buffer.from(omitNativeJsonObjectMember(currentMetadataBytes.toString("utf8"), "native_execution"));
+        delete metadata.native_execution;
+      }
+      if (agentFork?.inheritedExecutionId) {
+        currentMetadataBytes = Buffer.from(rewriteConnectedAgentChildQueue(currentMetadataBytes.toString("utf8"), agentFork.inheritedExecutionId));
+        metadata.connected_executions = connectedMetadataWithoutAgentTurn(metadata, agentFork.inheritedExecutionId).connected_executions;
+        if (connectedExecutionEntries(metadata).some(entry => entry.status === "queued" || entry.status === "suspended")) {
+          throw new Error("A fresh agent may not adopt the parent's pending inherited requests.");
+        }
       }
       // Current metadata is the staged clone's commit record and therefore
       // moves last. Publishing the directory is one same-volume rename, so a
@@ -4862,6 +5543,7 @@ export class BrainRepository {
       await removeTreeWithRetry(targetEngine);
       throw error;
     }
+    return false;
   }
 
   brainDirectory(id: string): string {
@@ -4880,8 +5562,8 @@ export class BrainRepository {
     const ledger = await ConversationLedger.open(this.brainDirectory(brain.id), brain.id);
     try {
       const hadLegacyRows = brain.messages.length > 0 || brain.traces.length > 0;
-      ledger.backfill(brain.messages, brain.traces);
-      const auditedActions: ActionEvent[] = (brain.journal ?? [])
+      ledger.backfillRows(await this.unlearningValues(brain.id, "message", brain.messages), await this.unlearningValues(brain.id, "trace", brain.traces));
+      const auditedActions: ActionEvent[] = (await this.unlearningJournals(brain.id, brain.journal ?? []))
         .filter((entry) => entry.kind === "tool")
         .map((entry) => {
           const protocol = entry.summary.split(":", 1)[0] ?? "tool.action";
@@ -4912,9 +5594,10 @@ export class BrainRepository {
             attentionEpoch: brain.conversation?.attentionEpoch ?? 0
           };
         });
-      if (auditedActions.length) {
-        ledger.append(
-          auditedActions.map((value) => ({ kind: "action" as const, value }))
+      const allowedActions = await this.unlearningValues(brain.id, "action", auditedActions);
+      if (allowedActions.length) {
+        ledger.appendRows(
+          allowedActions.map((value) => ({ kind: "action" as const, value }))
         );
       }
       const summary = ledger.summary();
@@ -4925,7 +5608,7 @@ export class BrainRepository {
         await atomicWrite(this.documentPath(brain.id), JSON.stringify(brain, null, 2));
       }
       if (hydrateLatestTrace) {
-        const latestTrace = ledger.recentEvidence(200)
+        const latestTrace = (await this.unlearningModelEntries(brain.id, ledger.recentEvidence(200)))
           .reverse()
           .find((entry) => entry.trace)?.trace;
         if (latestTrace) brain.traces = [latestTrace];
@@ -4949,7 +5632,8 @@ export class BrainRepository {
       const hadLegacyRows =
         (brain.journal?.length ?? 0) > 0 || brain.trainingSources.length > 0;
       const priorSummary = JSON.stringify(brain.activity ?? null);
-      ledger.appendJournals(brain.journal ?? []);
+      const journals = await this.unlearningJournals(brain.id, brain.journal ?? []);
+      ledger.appendJournals(journals);
       ledger.upsertTrainingSources(brain.trainingSources);
       brain.journal = [];
       brain.trainingSources = [];
@@ -4966,9 +5650,9 @@ export class BrainRepository {
         await atomicWrite(this.documentPath(brain.id), JSON.stringify(persisted, null, 2));
       }
       if (hydrate) {
-        brain.journal = ledger.journalPage(undefined, 100).entries.map(
+        brain.journal = await this.unlearningJournals(brain.id, ledger.journalPage(undefined, 100).entries.map(
           (entry) => entry.entry
-        );
+        ), "model");
         brain.trainingSources = ledger.trainingSourcePage(undefined, 100).entries.map(
           (entry) => entry.source
         );
@@ -5013,6 +5697,17 @@ export class BrainRepository {
     } finally {
       ledger.close();
     }
+  }
+
+  /** Append measured operational events without rewriting neural/document state. */
+  async appendJournalProjection(id: string, entries: JournalEntry[]): Promise<void> {
+    if (!entries.length) return;
+    await access(this.documentPath(id));
+    const estimatedBytes = Buffer.byteLength(JSON.stringify(entries)) * 4 + 64 * 1024;
+    await this.admitMetadataTransfer(estimatedBytes, "training event log");
+    await ensureDiskReserve(this.brainDirectory(id), estimatedBytes);
+    const ledger = await BrainActivityLedger.open(this.brainDirectory(id), id);
+    try { ledger.appendJournals(await this.unlearningJournals(id, entries)); } finally { ledger.close(); }
   }
 
   async trainingSourcePage(
@@ -5129,7 +5824,8 @@ export class BrainRepository {
     await this.get(id);
     const ledger = await ConversationLedger.open(this.brainDirectory(id), id);
     try {
-      return ledger.search(query, beforeSequence, limit, false);
+      const page = ledger.search(query, beforeSequence, limit, false);
+      return { ...page, entries: await this.unlearningModelEntries(id, page.entries) };
     } finally {
       ledger.close();
     }
@@ -5150,7 +5846,7 @@ export class BrainRepository {
     await this.get(id);
     const ledger = await ConversationLedger.open(this.brainDirectory(id), id);
     try {
-      return ledger.recentEvidence(limit).filter(
+      return (await this.unlearningModelEntries(id, ledger.recentEvidence(limit))).filter(
         (entry) => entry.message?.deliveryReceipt?.presentationOnly !== true
       );
     } finally {
@@ -5163,7 +5859,7 @@ export class BrainRepository {
     await this.get(id);
     const ledger = await ConversationLedger.open(this.brainDirectory(id), id);
     try {
-      ledger.append(actions.map((value) => ({ kind: "action" as const, value })));
+      ledger.append((await this.unlearningValues(id, "action", actions)).map((value) => ({ kind: "action" as const, value })));
     } finally {
       ledger.close();
     }
@@ -5176,7 +5872,7 @@ export class BrainRepository {
     }
     await access(this.documentPath(id));
     const ledger = await ConversationLedger.open(this.brainDirectory(id), id);
-    try { ledger.append([{ kind: "message", value: message }]); }
+    try { ledger.append((await this.unlearningValues(id, "message", [message])).map(value => ({ kind: "message" as const, value }))); }
     finally { ledger.close(); }
   }
 
@@ -5209,7 +5905,7 @@ export class BrainRepository {
     };
     const ledger = await ConversationLedger.open(this.brainDirectory(id), id);
     try {
-      ledger.append([{ kind: "message", value: message }]);
+      ledger.append((await this.unlearningValues(id, "message", [message])).map(value => ({ kind: "message" as const, value })));
     } finally {
       ledger.close();
     }
@@ -5223,6 +5919,7 @@ export class BrainRepository {
     } = {}
   ): Promise<BrainDocument> {
     await this.initialize();
+    await this.migrateIndependentActiveMode();
     if (options.recovery && (
       options.recovery.foundation.origin !== "ground-up" ||
       Object.hasOwn(options.recovery.foundation, "foundationModelId")
@@ -5313,13 +6010,18 @@ export class BrainRepository {
   }
 
   /** Called only for the coordinator-owned unpublished directory. No create/train receipt is synthesized. */
-  async createMergedDocument(input: FullMergeAssemblyInput): Promise<BrainDocument> {
+  async createMergedDocument(input: FullMergeAssemblyInput, admittedConfig?: BrainConfig): Promise<BrainDocument> {
     const expected = join(this.root, ".full-merges", input.request.operationId, "target");
     if (resolve(input.targetDirectory) !== expected || !SAFE_ID.test(input.targetBrainId) ||
       !SAFE_ID.test(input.request.operationId) || !input.request.accessPolicy) throw new Error("Invalid staged full merge owner.");
     const marker = await verifyConnectedNativeOrigin(join(expected, "engine"), input.targetBrainId);
     const now = new Date().toISOString();
-    const config = normalizeConfig(input.request.config);
+    const config = normalizeConfig(admittedConfig ?? input.request.config);
+    if (config.nativeArchitecture?.formatVersion === 4) {
+      const native = (await readWholeBrainCatalogMetadata(join(expected, "engine", "brain.json"), this.catalogReadOptions(input.signal))).value;
+      const actual = isRecord(native) && isRecord(native.config) ? native.config.native_architecture : undefined;
+      if (validateUltraConnectedNativeArchitectureDescriptor(actual).sha256 !== config.nativeArchitecture.sha256) throw new Error("Merged host document differs from its actual admitted native26 descriptor.");
+    }
     const conversation = await ConversationLedger.open(expected, input.targetBrainId);
     const activity = await BrainActivityLedger.open(expected, input.targetBrainId);
     const selected = new Map(input.request.accessPolicy.toolPermissions.map((entry) => [entry.toolId, entry.level]));
@@ -5446,6 +6148,9 @@ export class BrainRepository {
 
   async get(id: string, hydrateActivity = true): Promise<BrainDocument> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (this.cloneReadOwner.getStore() !== id && await this.cloneCustody.pending(id)) {
+      throw new Error("This copy is still being completed; it is not available to load or edit yet.");
+    }
     const documentPath = this.documentPath(id);
     const hydrateProvenance = async (brain: BrainDocument): Promise<BrainDocument> => {
       const provenance = brain.provenance;
@@ -5512,6 +6217,29 @@ export class BrainRepository {
     }
   }
 
+  /** A retained reply reads CURRENT outer settings under its real scalar/stat
+   * census allowance. It never reruns legacy migration or loads an engine. */
+  async readForChatOutput(read: ChatOutputDocumentRead, sourceProvenance?: BrainProvenance): Promise<BrainDocument> {
+    if (!(read instanceof ChatOutputDocumentRead) || read.source.brainDirectory !== this.brainDirectory(read.source.target.brainId) ||
+        read.permissions !== this.toolPermissionStore) throw new Error("Current output hydration belongs to another actual repository/policy owner.");
+    read.requireAdmitted(); this.hostPolicyOptions.beforeSavedDataAccess?.();
+    const brain = normalizeBrain(JSON.parse(await read.document()));
+    if (brain.id !== read.source.target.brainId || brain.messages.length || brain.traces.length || (brain.journal?.length ?? 0) || brain.trainingSources.length)
+      throw new Error("Retained output requires the already migrated current outer document, not a replacement or legacy write.");
+    const conversation = ConversationLedger.forChatOutputRead(read), activity = BrainActivityLedger.forChatOutputRead(read);
+    brain.conversation = conversation.summary();
+    const trace = conversation.recentEvidence(200).reverse().find(entry => entry.trace)?.trace;
+    if (trace) brain.traces = [trace];
+    brain.activity = activity.getSummary();
+    brain.journal = activity.journalPage(undefined, 100).entries.map(entry => entry.entry);
+    brain.trainingSources = activity.trainingSourcePage(undefined, 100).entries.map(entry => entry.source);
+    brain.toolPermissions = this.toolPermissionStore.readChatOutputSnapshot(read).records;
+    // Original verified provenance is identity-only fallback for older outer
+    // documents; it never overwrites current config/name/access or ledgers.
+    brain.provenance ??= sourceProvenance;
+    read.requireAdmitted(); return brain;
+  }
+
   async persistedSubstrateOverview(
     id: string
   ): Promise<PersistedSubstrateOverview | undefined> {
@@ -5556,9 +6284,10 @@ export class BrainRepository {
     const entries = await readdir(this.root, { withFileTypes: true });
     const brains = await Promise.all(
       entries
-        .filter((entry) => entry.isDirectory() && SAFE_ID.test(entry.name))
+        .filter((entry) => entry.isDirectory() && SAFE_ID.test(entry.name) && !isSideChatForkId(entry.name))
         .map(async (entry): Promise<BrainDocument | undefined> => {
           try {
+            if (await this.cloneCustody.pending(entry.name)) return undefined;
             return await this.get(entry.name, false);
           } catch {
             return undefined;
@@ -5624,6 +6353,7 @@ export class BrainRepository {
         return {
           id: brain.id,
           name: brain.name,
+          architectureChoice: brainArchitectureChoice(brain.config),
           preset: brain.config.preset,
           runtime: brain.config.runtime,
           updatedAt: brain.updatedAt,
@@ -5661,35 +6391,46 @@ export class BrainRepository {
     return withBrainWrite(this, id, () => this.updateConfigUnlocked(id, config));
   }
 
+  /** A completed explicit facts lesson opts this identity into future update
+   * reminders without replacing concurrent settings or learned/chat state. */
+  async markPersonalized(id: string): Promise<BrainDocument> {
+    return withBrainWrite(this, id, async () => {
+      const current = await this.get(id);
+      if (current.config.personalized === true) return current;
+      return this.updateConfigUnlocked(id, { ...current.config, personalized: true });
+    });
+  }
+
+  /** Host scheduling policy only; merge under the existing writer, never reconfigure neural state. */
+  async updateAgentForkSettings(id: string, request: import("../shared/agentFork").AgentForkSettingsUpdate, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
+    const reviewed = requireAgentForkSettingsUpdate(request);
+    return withBrainWrite(this, id, async () => {
+      const current = await this.get(id);
+      await assertResourceConfiguration(current.config, guard);
+      if (agentForkPolicy(current.config).revision !== reviewed.expectedRevision) throw new AgentForkPolicyConflictError();
+      await guard?.applying?.(); await assertResourceConfiguration(current.config, guard);
+      return this.updateConfigUnlocked(id, { ...current.config, ...reviewed.settings });
+    }, guard?.signal);
+  }
+
   async setActiveMode(
     id: string,
-    enabled: boolean
+    enabled: boolean,
+    guard?: ResourceConfigurationGuard
   ): Promise<BrainActiveModeResult> {
     const brainId = requireSafeId(id);
     if (typeof enabled !== "boolean") {
       throw new Error("Active Mode must be enabled or disabled.");
     }
     await this.initialize();
-    const ids = [
-      ...new Set([brainId, ...(await this.list()).map((brain) => brain.id)])
-    ];
-    return withBrainWrite(this, ids, async () => {
-      const documents = await Promise.all(ids.map((candidate) => this.get(candidate)));
-      let target = documents.find((brain) => brain.id === brainId);
-      if (!target) throw new Error(`Brain "${brainId}" was not found.`);
-      const deactivated: Array<{ id: string; name: string }> = [];
-
-      // Disable every prior owner before enabling the target. A failed write
-      // can therefore leave no owner, but can never leave two idle-mutating.
-      if (enabled) {
-        for (const brain of documents) {
-          if (brain.id === brainId || !brain.config.idleCognition) continue;
-          brain.config.idleCognition = false;
-          deactivated.push({ id: brain.id, name: brain.name });
-          await this.save(brain);
-        }
-      }
+    // A reviewed one-brain setting does not own an installation-wide legacy
+    // migration. The existing ordinary initialization/UI path still does.
+    if (!guard) await this.migrateIndependentActiveMode();
+    return withBrainWrite(this, brainId, async () => {
+      let target = await this.get(brainId);
+      await assertResourceConfiguration(target.config, guard);
       if (target.config.idleCognition !== enabled) {
+        await guard?.applying?.(); await assertResourceConfiguration(target.config, guard);
         target.config.idleCognition = enabled;
         target = await this.save(target);
       }
@@ -5698,17 +6439,64 @@ export class BrainRepository {
         brain: clone(target),
         enabled,
         ...(enabled ? { activeBrainId: brainId } : {}),
-        deactivated,
+        deactivated: [],
         updatedAt: new Date().toISOString()
       };
-    });
+    }, guard?.signal);
   }
 
-  /** Collapse legacy multi-true files to one newest persisted process owner. */
-  async reconcileActiveModeLease(): Promise<BrainActiveModeResult | undefined> {
-    const active = (await this.list()).filter((brain) => brain.activeMode);
-    if (active.length <= 1) return undefined;
-    return this.setActiveMode(active[0]!.id, true);
+  /** One-time upgrade: never awaken ambiguous old default-true identities. */
+  async migrateIndependentActiveMode(): Promise<BrainActiveModeResult | undefined> {
+    if (this.activeModePolicyReady) return undefined;
+    let migration = ACTIVE_MODE_POLICY_MIGRATIONS.get(this.root);
+    if (!migration) {
+      migration = this.migrateIndependentActiveModeUnlocked();
+      ACTIVE_MODE_POLICY_MIGRATIONS.set(this.root, migration);
+      void migration.then(() => ACTIVE_MODE_POLICY_MIGRATIONS.delete(this.root),
+        () => ACTIVE_MODE_POLICY_MIGRATIONS.delete(this.root));
+    }
+    const result = await migration;
+    this.activeModePolicyReady = true;
+    return result;
+  }
+
+  private async migrateIndependentActiveModeUnlocked(): Promise<BrainActiveModeResult | undefined> {
+    await this.initialize();
+    const policyPath = join(this.root, ".active-mode-policy.json");
+    try {
+      const policy = JSON.parse(await readFile(policyPath, "utf8")) as { schemaVersion?: unknown; policy?: unknown };
+      if (policy.schemaVersion !== 1 || policy.policy !== "independent-loaded-brains") {
+        throw new Error("The saved Active Mode policy is not recognized; existing choices were left unchanged.");
+      }
+      return undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const active = (await this.list()).filter(brain => brain.activeMode);
+    let result: BrainActiveModeResult | undefined;
+    if (active.length > 1) {
+      result = await withBrainWrite(this, active.map(brain => brain.id), async () => {
+        const current = await Promise.all(active.map(brain => this.get(brain.id)));
+        const enabled = current.filter(brain => brain.config.idleCognition)
+          .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+        const target = enabled[0];
+        if (!target) return undefined;
+        const deactivated: Array<{ id: string; name: string }> = [];
+        for (const old of enabled.slice(1)) {
+          old.config.idleCognition = false;
+          await this.save(old);
+          deactivated.push({ id: old.id, name: old.name });
+        }
+        return { schemaVersion: 1 as const, brain: clone(target), enabled: true, activeBrainId: target.id,
+          deactivated, updatedAt: new Date().toISOString() };
+      });
+    }
+    // Written only after the conservative legacy cleanup. Every subsequent
+    // create/toggle waits for this commit, so a later restart cannot mistake
+    // a new independent selection for an old installation-wide lease.
+    await atomicWrite(policyPath, JSON.stringify({ schemaVersion: 1,
+      policy: "independent-loaded-brains", updatedAt: new Date().toISOString() }));
+    return result;
   }
 
   /** Normalize an untrusted renderer/import config without persisting it. */
@@ -5720,8 +6508,7 @@ export class BrainRepository {
     const brain = await this.get(id);
     brain.config = {
       ...normalizeConfig(config),
-      // Active Mode is updated only through setActiveMode(), which owns the
-      // cross-identity single-lease transaction.
+      // Active Mode is updated only through its explicit owner-scoped action.
       idleCognition: brain.config.idleCognition
     };
     brain.name = brain.config.name;
@@ -5738,13 +6525,98 @@ export class BrainRepository {
     );
   }
 
+  async forkForSideChat(id: string, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
+    if (isSideChatForkId(id)) throw new Error("A side chat cannot fork another side chat.");
+    return withBrainWrite(this, id, () => this.copyOnWriteClone(id, "Temporary side chat", "fork", operation, undefined, true), operation.signal);
+  }
+
+  /** Use the selected child as the exact native context source while the
+   * requesting parent owns the newly scheduled agent. */
+  async forkAgentContext(parentId: string, sourceId: string, name: string, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
+    if (parentId === sourceId || isSideChatForkId(sourceId)) throw new Error("Choose a saved native agent as the fork source.");
+    return withBrainWrite(this, [parentId, sourceId], async () => {
+      const [parent, source] = await Promise.all([this.get(parentId, false), this.get(sourceId, false)]);
+      if (source.lineage.parentId !== parentId || source.lineage.rootId !== parent.lineage.rootId)
+        throw new Error("The selected fork source is not this parent's agent.");
+      return this.copyOnWriteClone(sourceId, name, "fork", operation, undefined, false, parent);
+    }, operation.signal);
+  }
+
+  async removeSideChatFork(id: string, parentId: string): Promise<void> {
+    if (!isSideChatForkId(id) || id === parentId) throw new Error("Side chat cleanup requires its exact private owner.");
+    const info = await lstat(this.brainDirectory(id)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info) return;
+    const brain = await this.get(id, false);
+    if (brain.lineage.parentId !== parentId || brain.name !== "Temporary side chat")
+      throw new Error("Side chat cleanup refused a different saved brain.");
+    await this.permanentlyDeleteInstance({ brainId: id, acknowledgedIrreversible: true,
+      typedName: brain.name, finalConfirmation: `PERMANENTLY DELETE ${brain.name}` });
+  }
+
+  /** Main-only companion of an exact, auto-suspended Best Work native fork. */
+  async forkCommittedForAgent(id: string, name: string | undefined,
+    boundary: CommittedAgentForkBoundary, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
+    const { checkpointId, turnId, actionId, inheritedExecutionId } = boundary;
+    if (!/^[a-f0-9]{32}$/.test(checkpointId) || !/^[a-f0-9]{32}$/.test(actionId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(turnId) ||
+        inheritedExecutionId !== undefined && !/^[a-f0-9]{64}$/.test(inheritedExecutionId)) {
+      throw new Error("Native agent fork requires its exact suspended parent checkpoint, turn, and action.");
+    }
+    const owned = Object.freeze({ checkpointId, turnId, actionId, ...(inheritedExecutionId === undefined ? {} : { inheritedExecutionId }) });
+    return withBrainWrite(this, id, async () => {
+      const digest = await this.requireCommittedAgentFork(id, owned, operation.signal);
+      return this.copyOnWriteClone(id, name, "fork", operation, { ...owned, digest });
+    }, operation.signal);
+  }
+
+  private async requireCommittedAgentFork(id: string, boundary: CommittedAgentForkBoundary,
+    signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted();
+    if (boundary.inheritedExecutionId !== undefined) {
+      const engine = join(this.brainDirectory(id), "engine"), head = join(engine, "brain.json");
+      const metadata = await readWholeBrainCatalogMetadata(head, this.catalogReadOptions(signal));
+      if (!isRecord(metadata.value) || metadata.value.native_execution != null || metadata.value.ultra_execution != null) {
+        throw new Error("Native agent fork needs its committed root with no overlapping root cursor.");
+      }
+      await requireInheritedAgentSpawnFrontier(engine, metadata.value, id,
+        { ...boundary, inheritedExecutionId: boundary.inheritedExecutionId }, signal);
+      if (!(await readWholeBrainCatalogMetadata(head, this.catalogReadOptions(signal))).raw.equals(metadata.raw)) {
+        throw new Error("Native agent inherited source changed during selected boundary validation.");
+      }
+      return sha256(metadata.raw);
+    }
+    const archive = await nativeExecutionFiles(join(this.brainDirectory(id), "engine"), id);
+    signal.throwIfAborted();
+    const pointer = archive.active;
+    const raw = archive.manifests.find(item => item.name === `.execution/${boundary.checkpointId}/m-${pointer?.manifestSha256}.json`)?.value;
+    const inbox = raw?.worker?.inbox;
+    const pending: string[] = [];
+    for (const action of Array.isArray(raw?.worker?.actions) ? raw!.worker.actions as unknown[] : []) {
+      if (!isRecord(action) || action.bestWorkDeferredResult !== true) continue;
+      const protocol = bestWorkDeferredAgentProtocol(action);
+      if (!protocol || action.bestWorkInlineResult === true || typeof action.actionId !== "string" ||
+          !/^[a-f0-9]{32}$/.test(action.actionId) || JSON.stringify(inbox?.expected?.[action.actionId]) !== JSON.stringify(protocol)) {
+        throw new Error("Native agent fork's saved handoff lost its original selected action or inbox route.");
+      }
+      if (Array.isArray(inbox?.awaiting) && inbox.awaiting.includes(action.actionId)) pending.push(action.actionId);
+    }
+    if (!pointer || pointer.checkpointId !== boundary.checkpointId || raw?.status !== "suspended" ||
+        raw.frontier?.turnId !== boundary.turnId || !["selected-replay", "single-pass"].includes(raw.phase) ||
+        pending.length !== 1 || pending[0] !== boundary.actionId) {
+      throw new Error("Native agent fork no longer owns the selected pending Spawn or Start frontier.");
+    }
+    return pointer.manifestSha256;
+  }
+
   async duplicate(
     id: string,
     name?: string,
     operation?: BrainStorageOperationHooks
   ): Promise<BrainDocument> {
     return withBrainWrite(this, id, () =>
-      this.copyOnWriteClone(id, name, "duplicate", operation)
+      this.copyOnWriteClone(id, name, "duplicate", operation), operation?.signal
     );
   }
 
@@ -5752,7 +6624,10 @@ export class BrainRepository {
     id: string,
     name: string | undefined,
     operation: "fork" | "duplicate",
-    storageOperation?: BrainStorageOperationHooks
+    storageOperation?: BrainStorageOperationHooks,
+    agentFork?: CommittedAgentForkBoundary & Readonly<{ digest: string }>,
+    sideChat = false,
+    controllingParent?: Pick<BrainDocument, "id" | "lineage">
   ): Promise<BrainDocument> {
     storageOperation?.signal.throwIfAborted();
     const source = await this.get(id);
@@ -5784,7 +6659,7 @@ export class BrainRepository {
     }
     const fork = clone(source);
     const now = new Date().toISOString();
-    fork.id = randomUUID();
+    fork.id = sideChat ? `sidechat-${randomUUID()}` : randomUUID();
     fork.name =
       name?.trim().slice(0, 120) ||
       `${source.name}${operation === "duplicate" ? " copy" : " fork"}`;
@@ -5792,12 +6667,17 @@ export class BrainRepository {
     // A copied identity never inherits the source's process-owning Active
     // Mode lease. It can be enabled explicitly after creation.
     fork.config.idleCognition = false;
+    if (sideChat) {
+      fork.messages = []; fork.traces = []; fork.journal = [];
+      fork.config.agentForkEnabled = false; fork.config.bestWorkEnabled = false;
+      fork.config.onlineLearning = false;
+    }
     fork.createdAt = now;
     fork.updatedAt = now;
     fork.lineage = {
-      parentId: source.id,
+      parentId: controllingParent?.id ?? source.id,
       rootId: source.lineage.rootId,
-      generation: source.lineage.generation + 1
+      generation: (controllingParent?.lineage.generation ?? source.lineage.generation) + 1
     };
     await storageOperation?.checkpoint({
       phase: "planning",
@@ -5833,20 +6713,22 @@ export class BrainRepository {
       fork.originChecksum = originChecksumFor(fork);
     }
     const directory = this.brainDirectory(fork.id);
+    let custody: BrainCloneHandle | undefined;
     try {
       await storageOperation?.checkDisk(
         this.root,
-        Buffer.byteLength(JSON.stringify(fork))
+        Buffer.byteLength(JSON.stringify(fork)) + 64 * 1024 // bounded durable clone custody and atomic-write scratch
       );
       storageOperation?.signal.throwIfAborted();
+      custody = await this.cloneCustody.begin(source.id, fork.id, operation);
       await mkdir(join(directory, "snapshots"), { recursive: true });
-      await ConversationLedger.clone(
+      if (!sideChat) await ConversationLedger.clone(
         this.brainDirectory(source.id),
         directory,
         source.id,
         fork.id
       );
-      await BrainActivityLedger.clone(
+      if (!sideChat) await BrainActivityLedger.clone(
         this.brainDirectory(source.id),
         directory,
         source.id,
@@ -5872,21 +6754,22 @@ export class BrainRepository {
           mode: 0o600
         });
       }
-      await this.cloneEngineState(
+      const nativeCopy = await this.cloneEngineState(
         source.id,
         fork.id,
         fork.name,
-        storageOperation
+        storageOperation,
+        agentFork
       );
-      await snapshotNativeExecution(join(this.brainDirectory(source.id), "engine"), join(directory, "engine"), {
+      if (!nativeCopy && !agentFork) await snapshotNativeExecution(join(this.brainDirectory(source.id), "engine"), join(directory, "engine"), {
         sourceBrainId: source.id, targetBrainId: fork.id, signal: storageOperation?.signal,
         checkDisk: async bytes => { await storageOperation?.checkDisk(this.root, bytes); }
       });
-      await cloneLearningWorkspace(this.brainDirectory(source.id), directory, source.id, fork.id, {
+      if (!sideChat) await cloneLearningWorkspace(this.brainDirectory(source.id), directory, source.id, fork.id, {
         signal: storageOperation?.signal, checkDisk: async bytes => { await storageOperation?.checkDisk(this.root, bytes); },
         admitMetadata: this.teacherMetadataAdmission(storageOperation?.signal)
       });
-      const evolutionArchive = await savedEvolutionArchive(this.brainDirectory(source.id));
+      const evolutionArchive = sideChat ? undefined : await savedEvolutionArchive(this.brainDirectory(source.id));
       if (evolutionArchive) {
         const hash = await this.storeFileAsBlob(evolutionArchive, storageOperation);
         await this.linkBlobTo(hash, join(directory, "evolution", "archive.json"), storageOperation);
@@ -5896,16 +6779,41 @@ export class BrainRepository {
       // history and receipts rather than sharing authorization state.
       await this.toolPermissionStore.initializeIdentity(
         fork.id,
-        source.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS
+        sideChat ? DEFAULT_TOOL_PERMISSIONS.map(permission => ({ ...permission, level: "off" as const })) : source.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS
       );
-      await this.pluginPortability?.cloneTrusted(source.id, fork.id);
-      const completed = clone(await this.get(fork.id));
+      let completed = await this.cloneReadOwner.run(fork.id, async () => {
+        if (!sideChat) await this.pluginPortability?.cloneTrusted(source.id, fork.id);
+        return clone(await this.get(fork.id));
+      });
+      storageOperation?.signal.throwIfAborted();
+      if (!sideChat) completed = await this.accountCopiedAgentData(completed, "clone", source, storageOperation, custody);
+      // This fresh clone is still hidden by its actual custody. Only locally
+      // reviewed storage fields may differ from the copied source settings.
+      await atomicWrite(this.documentPath(completed.id), JSON.stringify(completed, null, 2));
+      if (agentFork && await this.requireCommittedAgentFork(source.id, agentFork, storageOperation!.signal) !== agentFork.digest) {
+        throw new Error("Native agent fork's suspended source changed before child publication.");
+      }
+      await custody.complete();
       await this.observeCommittedBrain(completed);
+      this.agentDataInstallations.delete(completed.id);
       return completed;
     } catch (error) {
-      await this.pluginPortability?.removeBrain(fork.id).catch(() => undefined);
-      await this.toolPermissionStore.removeIdentity(fork.id).catch(() => undefined);
-      await removeTreeWithRetry(directory);
+      // Custody owns only this exact fresh target. A completed or replaced
+      // directory can never be deleted by a late cancellation/error.
+      if (custody && !pendingUltraStageRetirement(error)) {
+        try {
+          await custody.writerUnwound();
+          const disposition = await custody.abort();
+          if (disposition.state === "published") {
+            const completed = clone(await this.get(fork.id));
+            await this.observeCommittedBrain(completed); this.agentDataInstallations.delete(fork.id);
+            return completed;
+          }
+          if (disposition.state === "removed") this.agentDataInstallations.delete(fork.id);
+        } catch (cleanupError) {
+          if (error instanceof Error) Object.assign(error, { recoverable: true, cleanupError });
+        }
+      }
       throw error;
     }
   }
@@ -5943,6 +6851,7 @@ export class BrainRepository {
         throw new Error("Permanent deletion escaped the exact app-managed instance directory.");
       }
 
+      await this.hostPolicyOptions.beforeRemoveBrain?.(id);
       await rm(exactPath, { recursive: true, force: false });
       // The identity deletion is already committed; policy cleanup cannot
       // make callers retry the destructive operation.
@@ -5971,6 +6880,7 @@ export class BrainRepository {
     const source = this.brainDirectory(id);
     if (!(await pathExists(source))) return false;
     const trashName = `${requireSafeId(id)}-${Date.now()}`;
+    await this.hostPolicyOptions.beforeRemoveBrain?.(id);
     await rename(source, join(this.root, ".trash", trashName));
     await this.observeRemovedBrain(id);
     return true;
@@ -5995,17 +6905,116 @@ export class BrainRepository {
     );
   }
 
+  /** Main-only registration. Publication still uses the ordinary exact snapshot
+   * writer; installing it uses restoreSnapshot and its staged-host rollback. */
+  async withNativeEvolutionInstallation<T>(selection: VerifiedNativeEvolutionSelection, operationId: string,
+    operation: (writer: NativeEvolutionInstallationWriter) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const custody = nativeEvolutionSelectionCustody(selection);
+    const parent = this.nativeEvolutionWriterContext.getStore();
+    if (parent && this.nativeEvolutionWriterHeld(parent, parent.brainId)) throw new Error("A native install callback cannot acquire another replacement writer.");
+    if (resolve(this.brainDirectory(selection.brainId)) !== custody.brainDirectory || !SAFE_ID.test(operationId)) throw new Error("Native install writer belongs to another exact owner/operation.");
+    return withBrainWrite(this, selection.brainId, async () => {
+      const writer = Object.freeze({ brainId: selection.brainId, operationId });
+      const state = { selection, active: true, pending: undefined as Promise<unknown> | undefined, snapshotId: undefined as string | undefined };
+      this.nativeEvolutionWriters.set(writer, state);
+      return this.nativeEvolutionWriterContext.run(writer, async () => {
+        try { return await operation(writer); }
+        finally {
+          // An accidentally unawaited owned transfer cannot release FIFO while
+          // it can still mutate files. No neural/user/network wait is retained.
+          try { if (state.pending) await state.pending; }
+          finally { state.active = false; this.nativeEvolutionWriters.delete(writer); }
+        }
+      });
+    }, signal);
+  }
+
+  nativeEvolutionWriterHeld(writer: NativeEvolutionInstallationWriter, brainId: string): boolean {
+    const state = this.nativeEvolutionWriters.get(writer);
+    return !!state?.active && this.nativeEvolutionWriterContext.getStore() === writer && writer.brainId === brainId;
+  }
+
+  async runNativeEvolutionWriter<T>(writer: NativeEvolutionInstallationWriter, brainId: string,
+    operation: () => Promise<T>): Promise<T> {
+    if (!this.nativeEvolutionWriterHeld(writer, brainId)) throw new Error("Native installation has no actual same-async-scope FIFO writer.");
+    const state = this.nativeEvolutionWriters.get(writer)!;
+    if (state.pending) throw new Error("A native install resource callback cannot reenter its active file publication.");
+    const pending = Promise.resolve().then(operation);
+    state.pending = pending;
+    try { return await pending; } finally { if (state.pending === pending) state.pending = undefined; }
+  }
+
+  async bindNativeEvolutionSuspension(writer: NativeEvolutionInstallationWriter, boundary: unknown,
+    operation?: BrainStorageOperationHooks): Promise<void> {
+    return this.runNativeEvolutionWriter(writer, writer.brainId, async () => {
+      const state = this.nativeEvolutionWriters.get(writer)!;
+      if (!state.snapshotId || state.suspension) throw new Error("Native suspension must bind once to its registered replacement recovery point.");
+      const receipt = JSON.parse(JSON.stringify(boundary)) as unknown;
+      await assertNativeEvolutionSuspended(state.selection, receipt, writer.operationId, this.catalogReadOptions(operation?.signal));
+      state.suspension = receipt;
+    });
+  }
+
+  async prepareNativeEvolutionSelection(id: string, candidateId: string, kind: NativeEvolutionInstallOperation,
+    operation?: BrainStorageOperationHooks): Promise<VerifiedNativeEvolutionSelection> {
+    return withBrainWrite(this, id, async () => {
+      await this.get(id);
+      return issueNativeEvolutionSelection(this.brainDirectory(id), id, candidateId, kind, this.catalogReadOptions(operation?.signal));
+    }, operation?.signal);
+  }
+
+  async snapshotNativeEvolution(selection: VerifiedNativeEvolutionSelection,
+    operation?: BrainStorageOperationHooks, writer?: NativeEvolutionInstallationWriter): Promise<BrainSnapshotSummary> {
+    const custody = nativeEvolutionSelectionCustody(selection);
+    if (resolve(this.brainDirectory(selection.brainId)) !== custody.brainDirectory) throw new Error("Native candidate custody belongs to another repository.");
+    const snapshot = async (): Promise<BrainSnapshotSummary> => {
+      if (writer && this.nativeEvolutionWriters.get(writer)?.selection !== selection) throw new Error("Native install writer selects another candidate.");
+      const result = await this.snapshotUnlocked(selection.brainId, `Native ${selection.operation} · ${selection.candidateId.slice(0, 12)}`, operation, selection);
+      if (writer) this.nativeEvolutionWriters.get(writer)!.snapshotId = result.id;
+      return result;
+    };
+    return writer ? this.runNativeEvolutionWriter(writer, selection.brainId, snapshot)
+      : withBrainWrite(this, selection.brainId, snapshot, operation?.signal);
+  }
+
+  /** Acknowledge only the actual installed parent, never an install intention. */
+  async recordNativeEvolutionInstallation(selection: VerifiedNativeEvolutionSelection, snapshotId: string,
+    operationId: string, operation?: BrainStorageOperationHooks, writer?: NativeEvolutionInstallationWriter): Promise<Record<string, unknown>> {
+    const custody = nativeEvolutionSelectionCustody(selection);
+    const acknowledge = async (): Promise<Record<string, unknown>> => {
+      if (writer && (this.nativeEvolutionWriters.get(writer)?.selection !== selection ||
+          this.nativeEvolutionWriters.get(writer)?.snapshotId !== snapshotId || writer.operationId !== operationId)) throw new Error("Native install acknowledgement belongs to another held selection.");
+      if (resolve(this.brainDirectory(selection.brainId)) !== custody.brainDirectory) throw new Error("Native installation belongs to another repository owner.");
+      const census = await readUltraPersistedForestCensus(join(custody.brainDirectory, "engine"), selection.brainId,
+        undefined, this.catalogReadOptions(operation?.signal));
+      const source = ultraPersistedCensusSource(census);
+      const path = join(custody.brainDirectory, "engine", "candidates", selection.candidateId, "candidate.json");
+      const current = await readWholeBrainCatalogMetadata(path, this.catalogReadOptions(operation?.signal));
+      if (canonicalJson(current.value) !== canonicalJson(custody.record)) throw new Error("Native candidate history changed before its installation acknowledgement.");
+      const installed = nativeEvolutionInstalledRecord(selection, { metadata: source.metadata,
+        metadataSha256: source.metadataSha256, parameterChecksum: String(source.hostBinding.parameterChecksum) }, snapshotId, operationId);
+      await atomicWrite(path, canonicalJson(installed.record));
+      return installed.result;
+    };
+    return writer ? this.runNativeEvolutionWriter(writer, selection.brainId, acknowledge)
+      : withBrainWrite(this, selection.brainId, acknowledge, operation?.signal);
+  }
+
   private async snapshotUnlocked(
     id: string,
     label?: string,
-    operation?: BrainStorageOperationHooks
+    operation?: BrainStorageOperationHooks,
+    nativeSelection?: VerifiedNativeEvolutionSelection
   ): Promise<BrainSnapshotSummary> {
     const brain = await this.get(id);
     const snapshotId = randomUUID();
     const createdAt = new Date().toISOString();
     const document = JSON.stringify(brain, null, 2);
     const brainDirectory = this.brainDirectory(id);
-    const engineSource = join(brainDirectory, "engine");
+    const selection = nativeSelection ? nativeEvolutionSelectionCustody(nativeSelection) : undefined;
+    if (nativeSelection && (nativeSelection.brainId !== id || selection!.brainDirectory !== resolve(brainDirectory))) throw new Error("Native snapshot selection belongs to another repository owner.");
+    if (nativeSelection) await assertNativeEvolutionSelectionCurrent(nativeSelection, this.catalogReadOptions(operation?.signal));
+    const engineSource = selection?.sourceEngine ?? join(brainDirectory, "engine");
     const base = join(brainDirectory, "snapshots", snapshotId);
     const engineSnapshot = join(base, "engine");
     let engineChecksum: string | undefined;
@@ -6030,7 +7039,8 @@ export class BrainRepository {
           throw new Error("Recovery-point pending chat replay is missing its neural conversation ledger.");
         }
         const hashes: string[] = [sha256(metadata)];
-        for (const name of ["core.safetensors", "plasticity.safetensors"]) {
+        const native = isUltraSavedState(metadataValue);
+        for (const name of native ? [] : ["core.safetensors", "plasticity.safetensors"]) {
           operation?.signal.throwIfAborted();
           const sourcePath = join(engineSource, name);
           if (!(await pathExists(sourcePath))) continue;
@@ -6042,20 +7052,20 @@ export class BrainRepository {
           await this.linkBlobTo(hash, join(engineSnapshot, name), operation);
           hashes.push(hash);
         }
-        const packed = await this.copyPackedTernaryDirectory(
+        const packed = native ? undefined : await this.copyPackedTernaryDirectory(
           join(engineSource, "packed-ternary"),
           join(engineSnapshot, "packed-ternary"),
           operation
         );
         if (packed) hashes.push(packed.manifestSha256);
-        const substrateHash = await this.copySubstrateSnapshot(
+        const substrateHash = native ? undefined : await this.copySubstrateSnapshot(
           engineSource,
           engineSnapshot,
           metadataValue,
           operation
         );
         if (substrateHash) hashes.push(substrateHash);
-        const mutableStateHash = await this.copyMutableStateSnapshot(
+        const mutableStateHash = native ? undefined : await this.copyMutableStateSnapshot(
           engineSource,
           engineSnapshot,
           metadataValue,
@@ -6063,7 +7073,7 @@ export class BrainRepository {
         );
         if (mutableStateHash) hashes.push(mutableStateHash);
         const artifactHash = await this.copyArtifactSnapshot(
-          engineSource,
+          selection?.currentEngine ?? engineSource,
           engineSnapshot,
           brain.id,
           operation
@@ -6090,13 +7100,14 @@ export class BrainRepository {
           hashes.push(await fileSha256(destination));
           neuralConversationIncluded = true;
         }
-        const continuation = await this.copySavedContinuation(engineSource, engineSnapshot, metadataValue, operation);
+        const continuation = await this.copySavedContinuation(engineSource, engineSnapshot, metadataValue, operation, base, nativeSelection);
         const connectedStaging = join(base, ".connected-staging");
         try {
           const connected = await collectConnectedArchive({
             instanceRoot: brainDirectory, repositoryRoot: this.root,
             scopes: [{ engine: "engine", sourceEngine: engineSource, metadata: metadataValue }],
-            stagingDirectory: connectedStaging, collectSubstrate: collectSubstrateSnapshot, operation
+            stagingDirectory: connectedStaging, collectSubstrate: collectSubstrateSnapshot, operation,
+            catalogOptions: this.catalogReadOptions(operation?.signal)
           });
           if (connected) {
             continuation.hashes.push(await saveConnectedArchive(connected, base, operation));
@@ -6215,6 +7226,7 @@ export class BrainRepository {
         documentBytes + Buffer.byteLength(metadataText, "utf8")
       );
       operation?.signal.throwIfAborted();
+      if (nativeSelection) await assertNativeEvolutionSelectionCurrent(nativeSelection, this.catalogReadOptions(operation?.signal));
       await writeFile(`${base}.json`, document, {
         encoding: "utf8",
         flag: "wx",
@@ -6276,8 +7288,21 @@ export class BrainRepository {
     id: string,
     snapshotId: string,
     operation?: BrainStorageOperationHooks,
-    afterPromotion?: () => Promise<void>
+    afterPromotion?: () => Promise<void>,
+    nativeWriter?: NativeEvolutionInstallationWriter
   ): Promise<BrainDocument> {
+    if (nativeWriter) {
+      return this.runNativeEvolutionWriter(nativeWriter, id, () => {
+        const state = this.nativeEvolutionWriters.get(nativeWriter)!;
+        if (state.snapshotId !== snapshotId) throw new Error("Native install writer cannot replace an unrelated recovery point.");
+        return this.restoreSnapshotUnlocked(id, snapshotId, operation, afterPromotion, async () => {
+          await operation?.checkpoint({ phase: "planning", label: "Revalidating the exact native replacement authority before publication" });
+          if (state.suspension) await assertNativeEvolutionSuspended(state.selection, state.suspension,
+            nativeWriter.operationId, this.catalogReadOptions(operation?.signal));
+          else await assertNativeEvolutionSelectionCurrent(state.selection, this.catalogReadOptions(operation?.signal));
+        });
+      });
+    }
     return withBrainWrite(
       this,
       id,
@@ -6295,7 +7320,8 @@ export class BrainRepository {
     id: string,
     snapshotId: string,
     operation?: BrainStorageOperationHooks,
-    afterPromotion?: () => Promise<void>
+    afterPromotion?: () => Promise<void>,
+    beforePromotion?: () => Promise<void>
   ): Promise<BrainDocument> {
     operation?.signal.throwIfAborted();
     requireSafeId(snapshotId, "snapshot id");
@@ -6345,12 +7371,14 @@ export class BrainRepository {
       }
     ];
     const engineSnapshot = join(this.brainDirectory(id), "snapshots", snapshotId, "engine");
+    await this.assertUnlearningSnapshotAllowed(id, engineSnapshot);
     const connectedSnapshot = await readConnectedArchiveDirectory(base, "connected", operation?.signal);
     await mcpTaskCustodyFiles(engineSnapshot, this.mcpTaskOptions(operation));
     if (await pathExists(join(engineSnapshot, "brain.json"))) {
       const { raw: engineMetadata, value: engineMetadataValue } = await readWholeBrainCatalogMetadata(join(engineSnapshot, "brain.json"),
         this.catalogReadOptions(operation?.signal));
-      await validateConnectedArchive(connectedSnapshot, [{ engine: "engine", metadata: engineMetadataValue }], operation?.signal);
+      await validateConnectedArchive(connectedSnapshot, [{ engine: "engine", metadata: engineMetadataValue,
+        resolveBasicFile: path => basicMutableFileSource(engineSnapshot, path) }], operation?.signal, this.catalogReadOptions(operation?.signal));
       if (connectedSnapshot && !summary.savedContinuation?.componentPaths.includes("connected/manifest.json")) {
         throw new Error("Recovery-point connected dependencies are not bound to its checkpoint.");
       }
@@ -6366,16 +7394,32 @@ export class BrainRepository {
         );
         hashes.push(packed.manifestSha256);
       }
-      const substrate = await collectSubstrateSnapshot(
+      const native = isUltraSavedState(engineMetadataValue);
+      if (native) {
+        const closure = await collectUltraStateFiles(engineSnapshot, id, this.catalogReadOptions(operation?.signal));
+        const declared = new Set((summary.savedContinuation?.componentPaths ?? []).filter(path => path.startsWith("engine/") && safeUltraStatePath(path.slice(7))));
+        if (declared.size !== closure.files.size || [...closure.files.keys()].some(path => !declared.has(`engine/${path}`))) {
+          throw new Error("Recovery-point native continuation differs from its complete parent.");
+        }
+        const proofs = await collectUltraExecutionIdentityProofs(engineSnapshot, engineMetadataValue, this.catalogReadOptions(operation?.signal));
+        const declaredProofs = new Set((summary.savedContinuation?.componentPaths ?? []).filter(path => /^engine\/origin\/ultra-runtime-identities\/[a-f0-9]{64}\.json$/.test(path)));
+        if (proofs.size !== declaredProofs.size || [...proofs.keys()].some(path => !declaredProofs.has(`engine/${path}`))) {
+          throw new Error("Recovery-point original execution proofs differ from their exact parent references.");
+        }
+      }
+      await assertSnapshotUltraBirth(engineSnapshot, id, engineMetadataValue,
+        summary.savedContinuation?.componentPaths ?? [], this.catalogReadOptions(operation?.signal));
+      const substrate = native ? undefined : await collectSubstrateSnapshot(
         engineSnapshot,
         "substrate/snapshot",
         engineMetadataValue
       );
       if (substrate) hashes.push(sha256(canonicalJson(substrate.pointer)));
-      const mutableState = await collectMutableStateSnapshot(
+      const mutableState = native ? undefined : await collectMutableStateSnapshot(
         engineSnapshot,
         "mutable/snapshot",
-        engineMetadataValue
+        engineMetadataValue,
+        operation?.signal, undefined, undefined, this.catalogReadOptions(operation?.signal)
       );
       if (mutableState) hashes.push(sha256(canonicalJson(mutableState.pointer)));
       if (summary.durableState) {
@@ -6522,6 +7566,9 @@ export class BrainRepository {
           stagedActivity.close();
         }
       }
+      const { raw: metadata, value: metadataValue } = await readWholeBrainCatalogMetadata(join(engineSnapshot, "brain.json"),
+        this.catalogReadOptions(operation?.signal));
+      const native = isUltraSavedState(metadataValue);
       if (await pathExists(targetEngine)) {
         // Preserve append-only events, immutable origin, artifacts, and other
         // non-generation state while replacing the neural generation below.
@@ -6529,7 +7576,10 @@ export class BrainRepository {
           recursive: true,
           force: false,
           errorOnExist: true,
-          preserveTimestamps: true
+          preserveTimestamps: true,
+          // Replace selected native generations directly from the snapshot;
+          // do not first copy the current potentially huge native forest.
+          ...(native ? { filter: (path: string) => path !== join(targetEngine, "ultra-state") && path !== join(targetEngine, "ultra-refinement") } : {})
         });
         operation?.signal.throwIfAborted();
         // The live engine may own a valid in-flight connected working-page
@@ -6541,9 +7591,8 @@ export class BrainRepository {
       } else {
         await mkdir(stagedEngine, { recursive: true });
       }
-      const { raw: metadata, value: metadataValue } = await readWholeBrainCatalogMetadata(join(engineSnapshot, "brain.json"),
-        this.catalogReadOptions(operation?.signal));
-      for (const name of ["core.safetensors", "plasticity.safetensors"]) {
+      if (native) await rm(join(stagedEngine, "brain.json"), { force: true });
+      for (const name of native ? [] : ["core.safetensors", "plasticity.safetensors"]) {
         operation?.signal.throwIfAborted();
         const sourcePath = join(engineSnapshot, name);
         if (!(await pathExists(sourcePath))) continue;
@@ -6554,18 +7603,18 @@ export class BrainRepository {
           join(stagedEngine, name)
         );
       }
-      await this.copyPackedTernaryDirectory(
+      if (!native) await this.copyPackedTernaryDirectory(
         join(engineSnapshot, "packed-ternary"),
         join(stagedEngine, "packed-ternary"),
         operation
       );
-      await this.copySubstrateSnapshot(
+      if (!native) await this.copySubstrateSnapshot(
         engineSnapshot,
         stagedEngine,
         metadataValue,
         operation
       );
-      await this.copyMutableStateSnapshot(
+      if (!native) await this.copyMutableStateSnapshot(
         engineSnapshot,
         stagedEngine,
         metadataValue,
@@ -6645,6 +7694,12 @@ export class BrainRepository {
         { signal: operation?.signal, mode: "history-only", checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
       await mergePanelReceiptWorkspace(brainDirectory, stagedHost, id,
         { signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
+      await mergeAdobeWorkspace(brainDirectory, stagedHost, id,
+        { signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
+      await mergeCalendarWorkspace(brainDirectory, stagedHost, id, id,
+        { signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
+      await mergeProcessMemoryWorkspace(brainDirectory, stagedHost, id,
+        { signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
       await mergeSparseSubstrateTransferWorkspace(brainDirectory, stagedHost, id, `recovery-${snapshotId}`,
         { signal: operation?.signal, reserveWrite: async bytes => { await operation?.checkDisk(this.root, bytes); } });
       await mergeSteerDirectionWorkspace(brainDirectory, stagedHost, id, `recovery-${snapshotId}`, undefined,
@@ -6657,6 +7712,8 @@ export class BrainRepository {
         signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); }
       });
 
+      await beforePromotion?.();
+      await this.assertUnlearningSnapshotAllowed(id, engineSnapshot);
       if (await pathExists(targetEngine)) {
         await rename(targetEngine, previousEngine);
         previousMoved = true;
@@ -6667,7 +7724,11 @@ export class BrainRepository {
         const retainedHostRoots = recoveredLearningWorkspace ? ["learning", "datasets", "questions", "clock", "voice", "attachments", "directions", "imagination", "imagination-assemblies", "automation", "environments", "clipboard", "local-teachers", "assembly", "mcp-apps", "html-artifacts", ...(await pathExists(join(stagedHost, "external-advice", "workspace.sqlite3")) ? ["external-advice"] : []), ...(await pathExists(join(stagedHost, "plugin-runtime", "workspace.sqlite3")) ? ["plugin-runtime"] : []), ...(await pathExists(join(stagedHost, "substrate-transfers")) ? ["substrate-transfers"] : [])]
           : [...(await pathExists(join(stagedHost, "mcp-apps")) ? ["mcp-apps"] : []), ...(await pathExists(join(stagedHost, "directions")) ? ["directions"] : []), ...(await pathExists(join(stagedHost, "imagination")) ? ["imagination"] : []), ...(await pathExists(join(stagedHost, "imagination-assemblies")) ? ["imagination-assemblies"] : []), ...(await pathExists(join(stagedHost, "environments")) ? ["environments"] : []), ...(await pathExists(join(stagedHost, "clipboard")) ? ["clipboard"] : []), ...(await pathExists(join(stagedHost, "local-teachers")) ? ["local-teachers"] : []), ...(await pathExists(join(stagedHost, "html-artifacts")) ? ["html-artifacts"] : []), ...(await pathExists(join(stagedHost, "external-advice", "workspace.sqlite3")) ? ["external-advice"] : []), ...(await pathExists(join(stagedHost, "plugin-runtime", "workspace.sqlite3")) ? ["plugin-runtime"] : []), ...(await pathExists(join(stagedHost, "substrate-transfers")) ? ["substrate-transfers"] : [])];
         if (await pathExists(join(stagedHost, "plugin-panels", "workspace.sqlite3"))) retainedHostRoots.push("plugin-panels");
+        if (await pathExists(join(stagedHost, "adobe"))) retainedHostRoots.push("adobe");
+        if (await pathExists(join(stagedHost, "calendar-operations"))) retainedHostRoots.push("calendar-operations");
+        if (await pathExists(join(stagedHost, "process-memory", "workspace.sqlite3"))) retainedHostRoots.push("process-memory");
         if (await pathExists(join(stagedHost, "api-teachers", "workspace.sqlite3"))) retainedHostRoots.push("api-teachers");
+        if (await pathExists(join(stagedHost, "ultra-origin"))) retainedHostRoots.push("ultra-origin");
         if (!retainedHostRoots.includes("attachments") && await pathExists(join(stagedHost, "attachments"))) retainedHostRoots.push("attachments");
         for (const name of retainedHostRoots) {
           const path = join(brainDirectory, name), backup = join(brainDirectory, `.learning-${randomUUID()}.previous`);
@@ -6809,26 +7870,60 @@ export class BrainRepository {
     try {
     const currentBrain = await this.get(id);
     const directory = this.brainDirectory(id);
-    const engineDirectory =
-      mode === "origin" ? join(directory, "engine", "origin") : join(directory, "engine");
-    if (currentBrain.readiness.state !== "ready" ||
-      !await pathExists(join(engineDirectory, "brain.json")) ||
-      !await pathExists(join(directory, "engine", "origin", "brain.json"))) {
+    const liveEngine = join(directory, "engine");
+    if (currentBrain.readiness.state !== "ready" || !await pathExists(join(liveEngine, "brain.json"))) {
       throw new Error("Finish initial learning before exporting this mind; a saved native checkpoint and its materialized origin are required.");
     }
     // Format2 requires real saved registries, including the immutable origin.
     // Refuse before cloning potentially large history; do not synthesize a
     // missing registry, rewrite an old origin, or start a model to obtain one.
     const catalogOptions = this.catalogReadOptions(operation?.signal);
+    const liveMetadata = await readWholeBrainCatalogMetadata(join(liveEngine, "brain.json"), catalogOptions);
+    const nativeBirth = isUltraSavedState(liveMetadata.value) && isRecord(liveMetadata.value) && liveMetadata.value.ultra_connected !== undefined
+      ? await collectUltraConnectedOrigin(liveEngine, id, { ...catalogOptions, allowAncestralIdentity: true }) : undefined;
+    const immutableEngine = nativeBirth?.originEngine ?? join(directory, "engine", "origin");
+    const engineDirectory = mode === "origin" ? immutableEngine : liveEngine;
+    if (!await pathExists(join(immutableEngine, "brain.json"))) throw new Error("A materialized immutable origin is required for export.");
     const { raw: catalogCurrentMetadataBytes, value: catalogCurrentMetadata } = await readWholeBrainCatalogMetadata(
       join(engineDirectory, "brain.json"), catalogOptions);
     const { raw: catalogOriginMetadataBytes, value: catalogOriginMetadata } = await readWholeBrainCatalogMetadata(
-      join(directory, "engine", "origin", "brain.json"), catalogOptions);
+      join(immutableEngine, "brain.json"), catalogOptions);
+    const nativeUltra = isUltraSavedState(catalogCurrentMetadata) || isUltraSavedState(catalogOriginMetadata);
+    const nativeBasic = isBasicSavedState(catalogCurrentMetadata) || isBasicSavedState(catalogOriginMetadata);
+    if (nativeBasic && (!isBasicSavedState(catalogCurrentMetadata) || !isBasicSavedState(catalogOriginMetadata) || nativeUltra)) {
+      throw new Error("Basic export must preserve its actual Basic current and immutable origin MSS sources.");
+    }
+    const nativeMss = nativeUltra || nativeBasic;
+    const nativeCapture = nativeUltra ? await collectNativeUltraArchive({
+      current: { engine: engineDirectory, metadata: catalogCurrentMetadata },
+      origin: { engine: immutableEngine, metadata: catalogOriginMetadata }
+    }, catalogOptions, nativeBirth) : undefined;
+    const requireNativeExportSource = (scope: "current" | "origin", name: string, source: StreamingZipSource): void => {
+      if (!nativeCapture) throw new Error("Native export source has no actual selected archive.");
+      const archive = nativeCapture.archives[scope], generated = archive.generatedFiles?.get(name);
+      if (generated ? source.sourcePath !== undefined || source.contents !== generated.contents :
+          source.contents !== undefined || !source.sourcePath || archive.files.get(name) !== source.sourcePath) {
+        throw new Error("Native source changed its actual selected export inventory.");
+      }
+    };
+    const copyNativeExportFile = async (scope: "current" | "origin", name: string, target: string): Promise<void> => {
+      if (!nativeCapture) throw new Error("Native export copy has no actual selected archive.");
+      const checkDisk = async (bytes: number): Promise<void> => {
+        operation?.signal.throwIfAborted();
+        await operation?.checkDisk(this.root, bytes);
+        await ensureDiskReserve(this.root, bytes);
+        operation?.signal.throwIfAborted();
+      };
+      // The actual archive copier forecasts physical/generated bytes and
+      // rechecks external read custody after disk/admission callbacks. Do not
+      // invent a physical path for generated pending-state DATA here.
+      await copyUltraStateFile(nativeCapture.archives[scope], name, target, { ...catalogOptions, checkDisk });
+    };
     const catalogArchive = await collectWholeBrainCatalogArchive({
       current: { engineRoot: engineDirectory, metadata: catalogCurrentMetadata },
-      origin: { engineRoot: join(directory, "engine", "origin"), metadata: catalogOriginMetadata }
+      origin: { engineRoot: immutableEngine, metadata: catalogOriginMetadata }
     }, catalogOptions);
-    const taskArchive = await captureMcpTaskArchive({ current: engineDirectory, origin: join(directory, "engine", "origin") },
+    const taskArchive = await captureMcpTaskArchive({ current: engineDirectory, origin: immutableEngine },
       join(activityExportRoot, "mcp-task-capture"), this.mcpTaskOptions(operation));
     let embeddedMcpTasksPresent = false;
     let embeddedTeacherMediaPresent = false;
@@ -6887,7 +7982,7 @@ export class BrainRepository {
     const engineMaterialized = true;
     const selectedPackedPath = join(engineDirectory, "packed-ternary");
     const selectedPacked =
-      engineMaterialized && (await pathExists(join(selectedPackedPath, "manifest.json")))
+      !nativeMss && engineMaterialized && (await pathExists(join(selectedPackedPath, "manifest.json")))
         ? await inspectPackedTernaryDirectory(selectedPackedPath, "Current")
         : undefined;
     const engineState = engineMaterialized
@@ -6903,27 +7998,29 @@ export class BrainRepository {
             2
           )
         );
-    if (engineMaterialized && !selectedPacked) {
+    if (engineMaterialized && !nativeMss && !selectedPacked) {
       throw new Error(
         "Materialized OmniCortex state is missing its verified packed ternary inference shards."
       );
     }
-    if (engineMaterialized) assertSavedInferenceSidecarReady(JSON.parse(Buffer.from(engineState).toString("utf8")));
+    if (engineMaterialized && !nativeMss) assertSavedInferenceSidecarReady(JSON.parse(Buffer.from(engineState).toString("utf8")));
     const corePath = join(engineDirectory, "core.safetensors");
     const plasticityPath = join(engineDirectory, "plasticity.safetensors");
-    const coreExists = await pathExists(corePath);
-    const plasticityExists = await pathExists(plasticityPath);
-    const coreFallback = coreExists
+    const coreExists = !nativeMss && await pathExists(corePath);
+    const plasticityExists = !nativeMss && await pathExists(plasticityPath);
+    const coreFallback = nativeMss || coreExists
       ? undefined
       : validEmptySafetensors("Neural core has not been materialized by the Python worker.");
-    const plasticityFallback = plasticityExists
+    const plasticityFallback = nativeMss || plasticityExists
       ? undefined
       : validEmptySafetensors("Plastic state is represented by state/brain.json.");
+    if (!nativeMss) {
     if (coreExists) await assertSafeTensorsFile(corePath, "core.safetensors");
     else assertSafeTensors(coreFallback!, "core.safetensors");
     if (plasticityExists) {
       await assertSafeTensorsFile(plasticityPath, "plastic.safetensors");
     } else assertSafeTensors(plasticityFallback!, "plastic.safetensors");
+    }
     const entries: Record<string, StreamingZipSource> = {
       "model-card.md": {
         name: "model-card.md",
@@ -6957,17 +8054,17 @@ export class BrainRepository {
         name: "conversation/ledger.sqlite3",
         sourcePath: join(activityExportBrainDirectory, "conversation", "ledger.sqlite3")
       },
-      "tensors/core.safetensors": {
+      ...(!nativeMss ? { "tensors/core.safetensors": {
         name: "tensors/core.safetensors",
         ...(coreExists ? { sourcePath: corePath } : { contents: coreFallback })
       },
       "tensors/plastic.safetensors": {
         name: "tensors/plastic.safetensors",
         ...(plasticityExists ? { sourcePath: plasticityPath } : { contents: plasticityFallback })
-      }
+      } } : {})
     };
     const currentGeometryState = JSON.parse(Buffer.from(engineState).toString("utf8")) as unknown;
-    for (const [relative, sourcePath] of await savedGeometryHoldoutFiles(currentGeometryState, engineDirectory)) {
+    for (const [relative, sourcePath] of await savedGeometryHoldoutFiles(currentGeometryState, engineDirectory, operation?.signal)) {
       const name = `geometry/current/${relative}`;
       entries[name] = { name, sourcePath };
     }
@@ -6983,7 +8080,7 @@ export class BrainRepository {
     for (const source of originBrain.trainingSources) await includeSavedSourceBlob(source);
     for (const [artifactEngine, artifactBrainId, prefix] of [
       [engineDirectory, portableBrain.id, "artifacts"],
-      [join(directory, "engine", "origin"), originBrain.id, "origin/artifacts"]
+      [immutableEngine, originBrain.id, "origin/artifacts"]
     ] as const) {
       const artifactDirectory = join(artifactEngine, "artifacts");
       const artifactStore = await ArtifactIndexStore.openExisting(
@@ -7043,7 +8140,6 @@ export class BrainRepository {
       name: "state/brain.json",
       contents: strToU8(JSON.stringify(portableBrain, null, 2))
     };
-    const immutableEngine = join(directory, "engine", "origin");
     const immutableStatePath = join(immutableEngine, "brain.json");
     const immutableProvenancePath = join(immutableEngine, "provenance.json");
     const immutableStateExists = await pathExists(immutableStatePath);
@@ -7074,8 +8170,8 @@ export class BrainRepository {
     }
     const immutableCorePath = join(immutableEngine, "core.safetensors");
     const immutablePlasticPath = join(immutableEngine, "plasticity.safetensors");
-    const immutableCoreExists = await pathExists(immutableCorePath);
-    const immutablePlasticExists = await pathExists(immutablePlasticPath);
+    const immutableCoreExists = !nativeMss && await pathExists(immutableCorePath);
+    const immutablePlasticExists = !nativeMss && await pathExists(immutablePlasticPath);
     if (immutableCoreExists) {
       await assertSafeTensorsFile(immutableCorePath, "origin core.safetensors");
     }
@@ -7084,12 +8180,12 @@ export class BrainRepository {
     }
     const immutablePackedPath = join(immutableEngine, "packed-ternary");
     const immutablePacked =
-      immutableStateExists && (await pathExists(join(immutablePackedPath, "manifest.json")))
+      !nativeMss && immutableStateExists && (await pathExists(join(immutablePackedPath, "manifest.json")))
         ? await inspectPackedTernaryDirectory(immutablePackedPath, "Origin")
         : mode === "origin"
           ? selectedPacked
           : undefined;
-    if (engineMaterialized && !immutablePacked) {
+    if (engineMaterialized && !nativeMss && !immutablePacked) {
       throw new Error(
         "Materialized OmniCortex state is missing its verified packed ternary shards."
       );
@@ -7110,7 +8206,7 @@ export class BrainRepository {
             )
           );
     const references =
-      mode === "referenced"
+      mode === "referenced" && !nativeMss
         ? {
             currentCore: coreExists
               ? await this.storeFileAsBlob(corePath)
@@ -7150,10 +8246,11 @@ export class BrainRepository {
     };
     const originGeometryEngine = immutableStateExists ? immutableEngine : engineDirectory;
     const originGeometryState = JSON.parse(Buffer.from(immutableState).toString("utf8")) as unknown;
-    for (const [relative, sourcePath] of await savedGeometryHoldoutFiles(originGeometryState, originGeometryEngine)) {
+    for (const [relative, sourcePath] of await savedGeometryHoldoutFiles(originGeometryState, originGeometryEngine, operation?.signal)) {
       const name = `geometry/origin/${relative}`;
       entries[name] = { name, sourcePath };
     }
+    if (!nativeMss) {
     entries["origin/tensors/core.safetensors"] = {
       name: "origin/tensors/core.safetensors",
       ...(references
@@ -7180,6 +8277,7 @@ export class BrainRepository {
             ? { sourcePath: plasticityPath }
             : { contents: plasticityFallback })
     };
+    }
     if (immutablePacked) {
       for (const [name, sourcePath] of immutablePacked.files) {
         const archivePath = `packed/origin/${name}`;
@@ -7207,6 +8305,23 @@ export class BrainRepository {
             contents: strToU8(`Local content reference ${hash}\n`)
           };
         }
+      }
+    }
+    const nativeReferences = nativeCapture && mode === "referenced"
+      ? { current: {} as Record<string, string>, origin: {} as Record<string, string> } : undefined;
+    if (nativeCapture) {
+      if (nativeReferences) nativeCapture.declaration.references = nativeReferences;
+      for (const source of nativeCapture.sources) {
+        const match = /^native\/(current|origin)\/(.+)$/.exec(source.name);
+        if (nativeReferences && match) {
+          const scope = match[1] as "current" | "origin", name = match[2]!;
+          requireNativeExportSource(scope, name, source);
+          const staged = join(activityExportRoot, "native-reference-sources", scope, ...name.split("/"));
+          await copyNativeExportFile(scope, name, staged);
+          const hash = await this.storeFileAsBlob(staged);
+          nativeReferences[scope][name] = hash;
+          entries[source.name] = { name: source.name, contents: strToU8(`Local content reference ${hash}\n`) };
+        } else entries[source.name] = source;
       }
     }
     {
@@ -7239,12 +8354,13 @@ export class BrainRepository {
     }
     for (const source of catalogArchive.sources) entries[source.name] = source;
     for (const source of taskArchive.sources) entries[source.name] = source;
-    if (currentEngineMetadata && originEngineMetadata) {
+    if (!nativeUltra && currentEngineMetadata && originEngineMetadata) {
       const connected = await collectConnectedArchive({
         instanceRoot: directory, repositoryRoot: this.root,
         scopes: [{ engine: "engine", sourceEngine: engineDirectory, metadata: currentEngineMetadata },
           { engine: "engine/origin", sourceEngine: immutableEngine, metadata: originEngineMetadata }],
-        stagingDirectory: join(activityExportRoot, "connected-state"), collectSubstrate: collectSubstrateSnapshot, operation
+        stagingDirectory: join(activityExportRoot, "connected-state"), collectSubstrate: collectSubstrateSnapshot, operation,
+        catalogOptions
       });
       if (connected) {
         embeddedMcpTasksPresent = await validateEmbeddedMcpTaskSources(connected.files,
@@ -7273,6 +8389,10 @@ export class BrainRepository {
       }
       for (const [relative, path] of await savedActionEvidenceFiles(sourceEngine)) {
         const name = `action-evidence/${scope}/${relative}`;
+        entries[name] = { name, sourcePath: path };
+      }
+      for (const [relative, path] of await savedAgentOperationFiles(sourceEngine, catalogOptions)) {
+        const name = `agent-data/${scope}/${relative}`;
         entries[name] = { name, sourcePath: path };
       }
       for (const [relative, path] of await savedEvolutionContinuationFiles(sourceEngine)) {
@@ -7305,24 +8425,30 @@ export class BrainRepository {
         entries[name] = { name, sourcePath: snapshot };
       }
       validateSavedWorkingPages(snapshot, metadata);
-      const joint = await savedJointGenerationFiles(metadata, (kind, relative) =>
+      const joint = nativeUltra ? new Map<string, string>() : await savedJointGenerationFiles(metadata, (kind, relative) =>
         join(sourceEngine, "state", ...(kind === "joint" ? ["ingestion-joint"] : []), ...relative.split("/"))
       );
       for (const [relative, sourcePath] of joint) {
         const name = `joint/${scope}/${relative}`;
         entries[name] = { name, sourcePath };
       }
+      if (nativeUltra && await pathExists(join(sourceEngine, "events.sqlite3"))) {
+        const snapshot = join(activityExportRoot, `${scope}-native-events.sqlite3`);
+        await snapshotSavedSqlite(join(sourceEngine, "events.sqlite3"), snapshot, operation);
+        const name = `native-aux/${scope}/events.sqlite3`;
+        entries[name] = { name, sourcePath: snapshot };
+      }
     }
     const mainEvolutionArchive = await savedEvolutionArchive(this.brainDirectory(portableBrain.id));
     if (mainEvolutionArchive) entries["evolution/host/archive.json"] = { name: "evolution/host/archive.json", sourcePath: mainEvolutionArchive };
     const [currentSubstrate, originSubstrate] = await Promise.all([
-      collectSubstrateSnapshot(
+      nativeUltra ? undefined : collectSubstrateSnapshot(
         engineDirectory,
         "substrate/current",
         currentEngineMetadata,
         operation?.signal
       ),
-      collectSubstrateSnapshot(
+      nativeUltra ? undefined : collectSubstrateSnapshot(
         immutableEngine,
         "substrate/origin",
         originEngineMetadata,
@@ -7332,7 +8458,7 @@ export class BrainRepository {
     // SQLite validation sees committed WAL pages, while ZIP streams sourcePath
     // bytes. Materialize each replay into a self-contained, stable SQLite file
     // before validation, manifest hashing, or ZIP streaming.
-    const currentMutableState = await collectMutableStateSnapshot(
+    const currentMutableState = nativeUltra ? undefined : await collectMutableStateSnapshot(
       engineDirectory,
       "mutable/current",
       currentEngineMetadata,
@@ -7345,9 +8471,10 @@ export class BrainRepository {
             await operation.checkDisk(this.root, bytes);
           }
         } : {})
-      }
+      },
+      catalogOptions
     );
-    const originMutableState = await collectMutableStateSnapshot(
+    const originMutableState = nativeUltra ? undefined : await collectMutableStateSnapshot(
       immutableEngine,
       "mutable/origin",
       originEngineMetadata,
@@ -7360,8 +8487,12 @@ export class BrainRepository {
             await operation.checkDisk(this.root, bytes);
           }
         } : {})
-      }
+      },
+      catalogOptions
     );
+    if (nativeBasic && (!currentMutableState || !originMutableState)) {
+      throw new Error("Basic export cannot omit either actual selected MSS role/replay closure.");
+    }
     // Content-addressed JSON must retain its exact bytes and generation
     // hashes. Validate text integrity without screening private saved content.
     await assertSubstrateSnapshotJsonText(currentSubstrate, operation?.signal);
@@ -7450,7 +8581,19 @@ export class BrainRepository {
     const stagedSourceRoot = join(activityExportRoot, "sources");
     for (const [path, source] of Object.entries(entries)) {
       operation?.signal.throwIfAborted();
-      if (source.contents) {
+      // Referenced native entries are already actor-copied and blobbed above;
+      // preserve their reference placeholders. Every other native entry,
+      // including generated DATA, must use the actual archive copy boundary
+      // before any generic contents/path handling.
+      const native = nativeCapture && !nativeReferences ? /^native\/(current|origin)\/(.+)$/.exec(path) : null;
+      if (native && nativeCapture) {
+        const scope = native[1] as "current" | "origin", name = native[2]!;
+        requireNativeExportSource(scope, name, source);
+        const staged = join(stagedSourceRoot, ...path.split("/"));
+        await copyNativeExportFile(scope, name, staged);
+        entries[path] = { name: source.name, sourcePath: staged };
+        fileRecords[path] = { sha256: await streamFileSha256(staged), bytes: (await lstat(staged)).size };
+      } else if (source.contents) {
         fileRecords[path] = {
           sha256: sha256(Buffer.from(source.contents)),
           bytes: source.contents.byteLength
@@ -7472,7 +8615,7 @@ export class BrainRepository {
         }
         fileRecords[path] = {
           sha256: await streamFileSha256(source.sourcePath),
-          bytes: info.size
+          bytes: (await lstat(source.sourcePath)).size
         };
       } else throw new Error(`Bundle source ${path} is empty.`);
       const expectedCatalog = catalogArchive.files.get(path), observed = fileRecords[path]!;
@@ -7481,6 +8624,7 @@ export class BrainRepository {
       }
       const expectedTask = taskArchive.files.get(path);
       if (expectedTask && (observed.sha256 !== expectedTask.sha256 || observed.bytes !== expectedTask.bytes)) throw new Error("MCP task capture changed during archive staging; no archive was published.");
+      if (path === "native-birth/ultra-connected-origin.json" && nativeCapture?.declaration.immutableBirth?.markerSha256 !== observed.sha256) throw new Error("Native immutable birth marker changed during export staging.");
     }
     if (!Buffer.from(await readFile(join(directory, "origin.json"))).equals(storedOriginBytes) ||
       (mode !== "origin" && !Buffer.from(await readFile(this.documentPath(id))).equals(currentDocumentBytes)) ||
@@ -7488,12 +8632,41 @@ export class BrainRepository {
       (immutableStateBytes && !(await readWholeBrainCatalogMetadata(immutableStatePath, catalogOptions)).raw.equals(immutableStateBytes))) {
       throw new Error("Saved instance changed during export; retry after its checkpoint finishes.");
     }
+    if (nativeCapture) {
+      for (const [scope, bytes, owner] of [["current", engineState, portableBrain.id], ["origin", immutableState, originBrain.id]] as const) {
+        const root = join(stagedSourceRoot, "native", scope);
+        if (nativeReferences) {
+          // Check the exact content-addressed bytes the reference archive
+          // will resolve, not a second observation of the mutable source.
+          // This is a private, never-loaded validation view; native Store
+          // invariants still forbid shared mutable hardlinks.
+          for (const [relative, hash] of Object.entries(nativeReferences[scope])) {
+            if (!safeUltraStatePath(relative)) throw new Error("Native reference validation contains an unowned path.");
+            const source = join(this.root, ".blobs", hash), size = (await lstat(source)).size;
+            if (operation) await operation.checkDisk(this.root, size); else await ensureDiskReserve(this.root, size);
+            await copyMutableFileIsolated(source, join(root, ...relative.split("/")), { expectedSha256: hash });
+          }
+        }
+        await atomicWrite(join(root, "brain.json"), Buffer.from(bytes));
+        const checked = await collectUltraStateFiles(root, owner, { ...catalogOptions, pendingMediaData: undefined });
+        const expectedNames = [...ultraStateFileNames(nativeCapture.archives[scope])];
+        const checkedNames = new Set(ultraStateFileNames(checked));
+        if (checkedNames.size !== expectedNames.length || expectedNames.some(name => !checkedNames.has(name))) {
+          throw new Error("Native export closure changed during its independent byte staging.");
+        }
+      }
+    }
     const teacherMediaPresent = await this.validateTeacherArchiveSources(Object.entries(entries), activityExportRoot, operation) || embeddedTeacherMediaPresent;
     const manifest: OmniManifest = {
       format: BUNDLE_FORMAT,
       formatVersion: BUNDLE_VERSION,
-      requiredFeatures: [...OMNI_BUNDLE_REQUIRED_FEATURES, ...(embeddedMcpTasksPresent || hasMcpTaskArchivePayload(Object.keys(entries)) ? [MCP_TASK_CUSTODY_REQUIRED_FEATURE] : []),
-        ...(teacherMediaPresent ? [API_TEACHER_MEDIA_REQUIRED_FEATURE] : [])],
+      requiredFeatures: [...OMNI_BUNDLE_REQUIRED_FEATURES, ...(nativeCapture ? [ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE] : []),
+        ...(nativeBasic ? [BASIC_NATIVE_MSS_REQUIRED_FEATURE] : []),
+        ...(hasPassiveNativeExecutionHistory(Object.keys(entries)) ? [PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE] : []),
+        ...(embeddedMcpTasksPresent || hasMcpTaskArchivePayload(Object.keys(entries)) ? [MCP_TASK_CUSTODY_REQUIRED_FEATURE] : []),
+        ...(teacherMediaPresent ? [API_TEACHER_MEDIA_REQUIRED_FEATURE] : []),
+        ...(Object.keys(entries).some(name => name.startsWith("agent-data/") || /\/engine\/agent-(?:operations|observations)\//.test(name))
+          ? [AGENT_OPERATION_DATA_REQUIRED_FEATURE] : [])],
       releaseFormat: STABLE_RELEASE_FORMAT,
       architecture: "OmniCortex",
       architectureSchemaVersion: portableBrain.schemaVersion,
@@ -7514,7 +8687,8 @@ export class BrainRepository {
       engineMaterialized,
       memoryRecipe: portableBrain.config.memoryRecipe ?? "adaptive-retention",
       rawEpisodesPresent,
-      quantization: "ternary-effective",
+      quantization: nativeCapture ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : "ternary-effective",
+      ...(nativeCapture ? { nativeUltra: nativeCapture.declaration } : {}),
       conversationProjection: {
         historyIncluded: true,
         omittedLedgerRows: 0,
@@ -7596,11 +8770,13 @@ export class BrainRepository {
           : undefined
       }
     );
-    if (mode === "referenced" && references) {
+    if (mode === "referenced" && (references || nativeReferences)) {
       await this.recordReferencedBundleLease(destination, [
-        ...Object.values(references),
+        ...Object.values(references ?? {}),
         ...Object.values(packedReferences?.current ?? {}),
-        ...Object.values(packedReferences?.origin ?? {})
+        ...Object.values(packedReferences?.origin ?? {}),
+        ...Object.values(nativeReferences?.current ?? {}),
+        ...Object.values(nativeReferences?.origin ?? {})
       ]);
     }
     } finally {
@@ -7723,18 +8899,29 @@ export class BrainRepository {
     if (!isRecord(manifestValue) || manifestValue.releaseFormat !== STABLE_RELEASE_FORMAT) {
       throw new Error("Unsupported or beta .omni neural release; supported stable native state is required.");
     }
+    const nativeUltra = (manifestValue.requiredFeatures as string[] | undefined)?.includes(ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE) === true;
+    const nativeBasic = (manifestValue.requiredFeatures as string[] | undefined)?.includes(BASIC_NATIVE_MSS_REQUIRED_FEATURE) === true;
+    if (hasPassiveNativeExecutionHistory(names) && (bundleVersion !== 2 ||
+        !(manifestValue.requiredFeatures as string[] | undefined)?.includes(PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE)))
+      throw new Error("Passive original execution history requires its explicit supported format2 feature.");
+    if (nativeBasic && (nativeUltra || bundleVersion !== 2)) throw new Error("Basic MSS archives need their distinct explicit format2 feature.");
+    const nativeMss = nativeUltra || nativeBasic;
+    if ([...names].some(name => name.startsWith("agent-data/") || /\/engine\/agent-(?:operations|observations)\//.test(name)) &&
+        (bundleVersion !== 2 || !(manifestValue.requiredFeatures as string[] | undefined)?.includes(AGENT_OPERATION_DATA_REQUIRED_FEATURE)))
+      throw new Error("Retained agent outcome data requires its explicit supported format2 feature.");
+    if (nativeUltra !== (manifestValue.nativeUltra !== undefined) || nativeUltra && bundleVersion !== 2) {
+      throw new Error("Native Ultra archive state requires its explicit format2 complete-parent feature.");
+    }
     for (const required of [
       "manifest.json",
       "model-card.md",
       "checksums.sha256",
       "state/brain.json",
       "state/engine.json",
-      "tensors/core.safetensors",
-      "tensors/plastic.safetensors",
       "origin/state/brain.json",
       "origin/state/engine.json",
-      "origin/tensors/core.safetensors",
-      "origin/tensors/plastic.safetensors"
+      ...(!nativeMss ? ["tensors/core.safetensors", "tensors/plastic.safetensors",
+        "origin/tensors/core.safetensors", "origin/tensors/plastic.safetensors"] : [])
     ]) {
       if (!names.has(required)) {
         throw new Error(`The .omni bundle is missing ${required}.`);
@@ -7764,7 +8951,7 @@ export class BrainRepository {
     if (
       manifestValue.architecture !== "OmniCortex" ||
       manifestValue.architectureSchemaVersion !== BRAIN_SCHEMA_VERSION ||
-      manifestValue.quantization !== "ternary-effective" ||
+      manifestValue.quantization !== (nativeUltra ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : "ternary-effective") ||
       !["current-portable", "origin-portable", "private-archive", "referenced-local"].includes(
         String(manifestValue.mode)
       )
@@ -7788,6 +8975,10 @@ export class BrainRepository {
       throw new Error("The .omni bundle contains undeclared plugin portability data.");
     }
     const declaredEngineMaterialized = manifestValue.engineMaterialized === true;
+    if (nativeMss && (!declaredEngineMaterialized || manifestValue.packedTernary !== undefined || manifestValue.references !== undefined ||
+        [...names].some(name => name.startsWith("tensors/") || name.startsWith("origin/tensors/") || name.startsWith("packed/")))) {
+      throw new Error("Native MSS/Store archives must contain their actual selected Stores, never legacy tensor/packed placeholders.");
+    }
     let packedDeclaration: OmniManifest["packedTernary"];
     if (manifestValue.packedTernary !== undefined) {
       const packed = manifestValue.packedTernary;
@@ -7854,7 +9045,7 @@ export class BrainRepository {
         references: packedReferenceDeclaration
       };
     }
-    if (declaredEngineMaterialized && !packedDeclaration) {
+    if (declaredEngineMaterialized && !nativeMss && !packedDeclaration) {
       throw new Error(
         "A materialized stable v1 brain must contain packed ternary inference shards."
       );
@@ -7864,6 +9055,7 @@ export class BrainRepository {
     }
     if (
       manifestValue.mode === "referenced-local" &&
+      !nativeMss &&
       declaredEngineMaterialized &&
       !packedDeclaration?.references
     ) {
@@ -7934,14 +9126,14 @@ export class BrainRepository {
       current: new Map<string, string>(),
       origin: new Map<string, string>()
     };
-    const tensorPaths: Record<string, string> = {
+    const tensorPaths: Record<string, string> = nativeMss ? {} : {
       "tensors/core.safetensors": entryPath("tensors/core.safetensors"),
       "tensors/plastic.safetensors": entryPath("tensors/plastic.safetensors"),
       "origin/tensors/core.safetensors": entryPath("origin/tensors/core.safetensors"),
       "origin/tensors/plastic.safetensors": entryPath("origin/tensors/plastic.safetensors")
     };
     let resolvedReferences: OmniManifest["references"];
-    if (manifestValue.mode === "referenced-local") {
+    if (manifestValue.mode === "referenced-local" && !nativeMss) {
       if (!isRecord(manifestValue.references)) {
         throw new Error("The local referenced bundle has no tensor references.");
       }
@@ -8023,7 +9215,7 @@ export class BrainRepository {
     } else if (bundledCurrentNames.length > 0 || bundledOriginNames.length > 0) {
       throw new Error("The .omni bundle contains undeclared packed ternary data.");
     }
-    await Promise.all([
+    if (!nativeMss) await Promise.all([
       assertSafeTensorsFile(tensorPaths["tensors/core.safetensors"]!, "core.safetensors"),
       assertSafeTensorsFile(tensorPaths["tensors/plastic.safetensors"]!, "plastic.safetensors"),
       assertSafeTensorsFile(
@@ -8055,8 +9247,28 @@ export class BrainRepository {
     // installed. An imported foundation is never a native OmniCortex origin.
     assertNativeOmniEngineState(engineValue, "Current .omni state");
     assertNativeOmniEngineState(originEngineValue, "Origin .omni state");
+    if (nativeUltra !== isUltraSavedState(engineValue) || nativeUltra !== isUltraSavedState(originEngineValue)) {
+      throw new Error("The archive's current/origin format differs from its explicit native feature declaration.");
+    }
+    if (nativeBasic !== isBasicSavedState(engineValue) || nativeBasic !== isBasicSavedState(originEngineValue)) {
+      throw new Error("The archive's current/origin Basic state differs from its explicit native MSS feature.");
+    }
     await validateWholeBrainCatalogArchive(archive, bundleVersion, { current: engineValue, origin: originEngineValue },
       this.catalogReadOptions(operation?.signal));
+    const nativeViews = nativeUltra ? await prepareNativeUltraArchiveViews(archive, manifestValue.nativeUltra,
+      { current: engineValue, origin: originEngineValue }, manifestValue.mode, this.root, {
+        ...this.catalogReadOptions(operation?.signal, false), checkDisk: async bytes => {
+          if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes);
+        }
+      }) : undefined;
+    if (nativeViews) {
+      // Pending imagination retains original private intent/cue/progress DATA.
+      // A legacy redacted archive cannot silently acquire that data or claim
+      // it was cleaned. These are validated archive inventories, not imported
+      // execution permission; both mutable and immutable scopes must agree.
+      requireUnsanitizedInheritedImaginationArchive(nativeViews.current.archive, manifestValue.savedInstance);
+      requireUnsanitizedInheritedImaginationArchive(nativeViews.origin.archive, manifestValue.savedInstance);
+    }
     // Preserve the authenticated ancestral identity for catalog adoption. The
     // mutable import owner may be rekeyed below, but its source must not be.
     const sourceCatalogMetadata = structuredClone(engineValue);
@@ -8081,16 +9293,27 @@ export class BrainRepository {
       ["current", engineValue, "state/engine.json", "tensors/core.safetensors", "tensors/plastic.safetensors"],
       ["origin", originEngineValue, "origin/state/engine.json", "origin/tensors/core.safetensors", "origin/tensors/plastic.safetensors"]
     ] as const) {
-      const execution = await nativeExecutionFiles(join(archive.root, "execution", scope), String((state as Record<string, unknown>).brain_id), {
-        metadataPath: entryPath(metadataPath), neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! }
+      const execution = nativeViews ? await nativeExecutionFiles(nativeViews[scope].engine, String((state as Record<string, unknown>).brain_id)) :
+        await nativeExecutionFiles(join(archive.root, "execution", scope), String((state as Record<string, unknown>).brain_id), {
+        metadataPath: entryPath(metadataPath), ...(nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
+          { neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! } })
       });
       const declared = [...names].filter(name => name.startsWith(`execution/${scope}/`));
       if (declared.length !== execution.files.size || declared.some(name => !execution.files.has(name.slice(`execution/${scope}/`.length)))) throw new Error("The bundle's native execution payloads differ from their authenticated declaration.");
     }
     const connectedArchive = await readConnectedArchive(archive.entries, "connected", operation?.signal);
-    await validateConnectedArchive(connectedArchive, [
-      { engine: "engine", metadata: engineValue }, { engine: "engine/origin", metadata: originEngineValue }
-    ], operation?.signal);
+    if (nativeViews && connectedArchive) throw new Error("Native Ultra parents cannot include a legacy connected tensor dependency substitute.");
+    const resolveBasicArchiveFile = (scope: "current" | "origin") => async (path: string): Promise<StreamingZipSource | undefined> => {
+      const name = path === "brain.json" ? (scope === "current" ? "state/engine.json" : "origin/state/engine.json")
+        : path.startsWith("state/") ? `mutable/${scope}/${safeMutableStateRelativePath(path.slice(6))}` : undefined;
+      if (!name) throw new Error("Basic import requested an unsupported logical Root FILE path.");
+      const entry = archive.entries.get(name);
+      return entry ? { name: path, sourcePath: entry.path } : undefined;
+    };
+    if (!nativeViews) await validateConnectedArchive(connectedArchive, [
+      { engine: "engine", metadata: engineValue, resolveBasicFile: resolveBasicArchiveFile("current") },
+      { engine: "engine/origin", metadata: originEngineValue, resolveBasicFile: resolveBasicArchiveFile("origin") }
+    ], operation?.signal, this.catalogReadOptions(operation?.signal));
     if (connectedArchive) {
       const stage = await mkdtemp(join(archive.root, ".mcp-task-connected-validation-"));
       try {
@@ -8278,15 +9501,19 @@ export class BrainRepository {
       originSubstratePaths,
       currentMutableStatePaths,
       originMutableStatePaths
-    ] = await Promise.all([
+    ] = nativeUltra ? [new Set<string>(), new Set<string>(), new Set<string>(), new Set<string>()] : await Promise.all([
       validateExtractedSubstrateSnapshot(archive, "substrate/current", engineValue),
       validateExtractedSubstrateSnapshot(archive, "substrate/origin", originEngineValue),
-      validateExtractedMutableStateSnapshot(archive, "mutable/current", engineValue),
-      validateExtractedMutableStateSnapshot(archive, "mutable/origin", originEngineValue)
+      validateExtractedMutableStateSnapshot(archive, "mutable/current", engineValue, this.catalogReadOptions(operation?.signal)),
+      validateExtractedMutableStateSnapshot(archive, "mutable/origin", originEngineValue, this.catalogReadOptions(operation?.signal))
     ]);
+    if (nativeBasic && (!currentMutableStatePaths.size || !originMutableStatePaths.size)) {
+      throw new Error("Basic import cannot install an absent current/origin MSS closure.");
+    }
     const jointPaths = { current: new Set<string>(), origin: new Set<string>() };
     const operationalIntentPaths = { current: [] as string[], origin: [] as string[] };
     const actionEvidencePaths = { current: new Map<string, string>(), origin: new Map<string, string>() };
+    const agentDataPaths = { current: new Map<string, string>(), origin: new Map<string, string>() };
     const evolutionPaths = { current: new Map<string, string>(), origin: new Map<string, string>() };
     for (const name of names) {
       if (!name.startsWith("concept-views/")) continue;
@@ -8303,9 +9530,15 @@ export class BrainRepository {
     }
     for (const name of names) {
       if (name.startsWith("action-evidence/")) {
-        const match = /^action-evidence\/(current|origin)\/(jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl)$/.exec(name);
+        const match = /^action-evidence\/(current|origin)\/(jobs\/[a-f0-9]{64}\.json|evidence\/[a-f0-9]{64}\.jsonl|tombstones\/[a-f0-9]{64}\.json)$/.exec(name);
         if (!match) throw new Error("The bundle contains an unsafe completed evidence path.");
         actionEvidencePaths[match[1] as "current" | "origin"].set(match[2]!, entryPath(name));
+      } else if (name.startsWith("agent-data/")) {
+        const match = /^agent-data\/(current|origin)\/(.+)$/.exec(name);
+        if (!match || !safeAgentOperationPath(match[2]!) || bundleVersion !== 2 ||
+            !(manifestValue.requiredFeatures as string[] | undefined)?.includes(AGENT_OPERATION_DATA_REQUIRED_FEATURE))
+          throw new Error("Retained agent data requires its exact safe format2 feature declaration.");
+        agentDataPaths[match[1] as "current" | "origin"].set(match[2]!, entryPath(name));
       } else if (name.startsWith("evolution/") && name !== "evolution/host/archive.json") {
         const match = /^evolution\/(current|origin)\/(.+)$/.exec(name);
         if (!match || !safeEvolutionContinuationPath(match[2]!)) throw new Error("The bundle contains an unsafe inert evolution path.");
@@ -8314,11 +9547,15 @@ export class BrainRepository {
     }
     for (const scope of ["current", "origin"] as const) {
       await validateSavedActionEvidenceFiles(actionEvidencePaths[scope]);
+      const intentFiles = new Map(operationalIntentPaths[scope].map(name =>
+        [`operational-tool-intents/${basename(name)}`, entryPath(name)] as const));
+      await validateSavedAgentOperationFiles(agentDataPaths[scope], intentFiles,
+        { ...this.catalogReadOptions(operation?.signal), rootDirectory: archive.root });
       await validateEvolutionContinuationFiles(evolutionPaths[scope]);
     }
     if (names.has("evolution/host/archive.json")) await validateSavedEvolutionArchive(entryPath("evolution/host/archive.json"));
     for (const [scope, state] of [["current", engineValue], ["origin", originEngineValue]] as const) {
-      const files = await savedJointGenerationFiles(state, (kind, relative) =>
+      const files = nativeUltra ? new Map<string, string>() : await savedJointGenerationFiles(state, (kind, relative) =>
         entryPath(`${kind}/${scope}/${relative}`)
       );
       jointPaths[scope] = new Set(files.keys());
@@ -8369,14 +9606,16 @@ export class BrainRepository {
       : undefined;
     let rekeyed = false;
     let directory = this.brainDirectory(imported.id);
+    let importCustody: BrainCloneHandle;
+    let nativeImportStage: string | undefined;
     for (;;) {
       try {
-        // Reserving the final directory is the cross-process compare-and-set.
-        // A prior pathExists check races when two imports carry the same id.
-        await mkdir(directory, { recursive: false });
+        // Reserve through the same durable fresh-directory custody used for
+        // local copies; imported ids/metadata cannot claim an existing target.
+        importCustody = await this.cloneCustody.beginImport(bundledBrainId, imported.id);
         break;
       } catch (error) {
-        if (filesystemErrorCode(error) !== "EEXIST") throw error;
+        if (!(error instanceof BrainCloneTargetExistsError)) throw error;
         imported.id = randomUUID();
         directory = this.brainDirectory(imported.id);
         if (!rekeyed) {
@@ -8389,7 +9628,11 @@ export class BrainRepository {
         }
       }
     }
-    if (isRecord(engineValue)) {
+    try {
+    const importedEngineFor = (scope: "current" | "origin"): string => scope === "current"
+      ? join(directory, "engine") : nativeViews?.origin.originLayout === "sibling-ultra-origin"
+        ? join(directory, "ultra-origin", "engine") : join(directory, "engine", "origin");
+    if (isRecord(engineValue) && !nativeUltra) {
       engineValue.brain_id = imported.id;
       engineValue.name = imported.name;
     }
@@ -8460,7 +9703,8 @@ export class BrainRepository {
     const materializeFile = async (
       source: string,
       destination: string,
-      shareable = true
+      shareable = true,
+      expected?: { bytes: number; sha256: string }
     ): Promise<void> => {
       await installProgress(`Installing ${basename(destination)}`);
       operation?.signal.throwIfAborted();
@@ -8468,9 +9712,10 @@ export class BrainRepository {
       if (!sourceInfo.isFile() || sourceInfo.isSymbolicLink()) {
         throw new Error("Import materialization source is not a safe regular file.");
       }
+      if (expected && sourceInfo.size !== expected.bytes) throw new Error("Native import source changed from its issued transfer size.");
       await operation?.checkDisk(this.root, sourceInfo.size);
       if (!shareable) {
-        await copyMutableFileIsolated(source, destination);
+        await copyMutableFileIsolated(source, destination, expected ? { expectedSha256: expected.sha256 } : undefined);
         installedFiles += 1;
         installedBytes += sourceInfo.size;
         installedPhysicalBytes += sourceInfo.size;
@@ -8532,14 +9777,15 @@ export class BrainRepository {
         );
       }
     };
-    try {
       await installProgress("Creating private import staging identity");
       operation?.signal.throwIfAborted();
       await awaitAllOrThrow([
         mkdir(join(directory, "snapshots"), { recursive: true }),
         mkdir(join(directory, "engine"), { recursive: true })
       ]);
-      const importedCatalog = await adoptWholeBrainCatalog(join(archive.root, "catalog", "current"), sourceCatalogMetadata,
+      let importedCatalog: WholeBrainCatalogAdoption | undefined;
+      if (!nativeViews) {
+      importedCatalog = await adoptWholeBrainCatalog(join(archive.root, "catalog", "current"), sourceCatalogMetadata,
         engineValue, imported.id, { sameIdentity: !rekeyed, ...this.catalogReadOptions(operation?.signal) });
       const importedOriginCatalog = await adoptWholeBrainCatalog(join(archive.root, "catalog", "origin"), originEngineValue,
         originEngineValue, importedOrigin.id, { sameIdentity: true, ...this.catalogReadOptions(operation?.signal) });
@@ -8561,8 +9807,40 @@ export class BrainRepository {
           }
         }
       }
+      } else {
+        for (const scope of ["current", "origin"] as const) {
+          const view = nativeViews[scope], targetId = scope === "current" ? imported.id : importedOrigin.id;
+          const targetEngine = importedEngineFor(scope);
+          await mkdir(targetEngine, { recursive: true });
+          if (scope === "current" && rekeyed) {
+            if (!this.ultraPortability) throw new Error("Native collision import requires its supervised complete-parent identity staging host.");
+            nativeImportStage = join(await realpath(directory), `.native-import-${randomUUID()}`);
+            const receipt = await stageUltraCompleteRebind(this.ultraPortability, view.engine, nativeImportStage,
+              bundledBrainId, imported.id, { ...this.catalogReadOptions(operation?.signal, false), targetName: imported.name,
+                checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); } });
+            for (const file of verifiedUltraRebindFiles(receipt)) await materializeFile(file.sourcePath,
+              join(targetEngine, ...file.relativePath.split("/")), false, file);
+            engineValue = (await readWholeBrainCatalogMetadata(join(targetEngine, "brain.json"), this.catalogReadOptions(operation?.signal))).value;
+          } else {
+            await stageUltraStateFiles(view.archive, targetEngine, { ...this.catalogReadOptions(operation?.signal, false),
+              checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); } });
+          }
+          for (const [relative, source] of view.extraFiles) {
+            // Collision staging already rebound current executable owners and
+            // rebuilt its catalog/conversation. Original authorship and inert
+            // events are the only remaining source-owned additions here.
+            if (scope === "current" && rekeyed && relative !== "events.sqlite3" && relative !== "ultra-connected-origin.json" && !relative.startsWith("origin/ultra-runtime-identities/")) continue;
+            const target = join(targetEngine, ...relative.split("/"));
+            if (await pathExists(target)) {
+              if (await streamFileSha256(target) !== await streamFileSha256(source)) throw new Error("Native import source provenance collides with a different saved file.");
+            } else await materializeFile(source, target, false);
+          }
+          await collectUltraStateFiles(targetEngine, targetId, this.catalogReadOptions(operation?.signal, false));
+        }
+        if (nativeImportStage) { await removeTreeWithRetry(nativeImportStage); nativeImportStage = undefined; }
+      }
       for (const scope of ["current", "origin"] as const) {
-        const targetEngine = join(directory, "engine", ...(scope === "origin" ? ["origin"] : []));
+        const targetEngine = importedEngineFor(scope);
         for (const [local, source] of importedTaskClosures.get(scope) ?? []) {
           const target = join(targetEngine, ...local.split("/"));
           await materializeFile(source, target, false);
@@ -8578,7 +9856,7 @@ export class BrainRepository {
           imported.id
         );
       }
-      if (hasNeuralConversationLedger) {
+      if (hasNeuralConversationLedger && !nativeViews) {
         const source = entryPath("conversation/neural-ledger.sqlite3");
         const destination = join(directory, "engine", "conversation.sqlite3");
         const info = await lstat(source);
@@ -8587,7 +9865,7 @@ export class BrainRepository {
         rekeyNeuralConversationLedger(destination, imported.id);
         validateNeuralConversationLedger(destination, imported.id, engineValue);
       }
-      if (hasOriginNeuralConversationLedger) {
+      if (hasOriginNeuralConversationLedger && !nativeViews) {
         await materializeFile(
           entryPath("origin/conversation/neural-ledger.sqlite3"),
           join(directory, "engine", "origin", "conversation.sqlite3"), false
@@ -8602,11 +9880,18 @@ export class BrainRepository {
           await materializeFile(source, join(directory, "engine", ...(scope === "origin" ? ["origin"] : []),
             "action-result-learning", ...relative.split("/")), false);
         }
+        for (const [relative, source] of agentDataPaths[scope]) {
+          await materializeFile(source, join(directory, "engine", ...(scope === "origin" ? ["origin"] : []),
+            ...relative.split("/")), false);
+        }
         for (const [relative, source] of evolutionPaths[scope]) {
           await materializeFile(source, join(directory, "engine", ...(scope === "origin" ? ["origin"] : []), ...relative.split("/")), false);
         }
       }
       await rekeyActionEvidenceJobs(join(directory, "engine"), imported.id);
+      await associateSavedAgentOperations(join(directory, "engine"), imported.id, this.catalogReadOptions(operation?.signal));
+      if (agentDataPaths.origin.size) await associateSavedAgentOperations(join(directory, "engine", "origin"), imported.id,
+        this.catalogReadOptions(operation?.signal));
       if (names.has("evolution/host/archive.json")) {
         await materializeFile(entryPath("evolution/host/archive.json"), join(directory, "evolution", "archive.json"), false);
       }
@@ -8637,11 +9922,11 @@ export class BrainRepository {
       } finally {
         importedActivity.close();
       }
-      const importedDocument = JSON.stringify(imported, null, 2);
+      let importedDocument = JSON.stringify(imported, null, 2);
       await operation?.checkDisk(this.root, Buffer.byteLength(importedDocument));
       for (const [prefix, artifactIndex, artifactBrainId, artifactEngine] of [
         ["artifacts", importedArtifactIndex, imported.id, join(directory, "engine")],
-        ["origin/artifacts", originArtifactIndex, importedOrigin.id, join(directory, "engine", "origin")]
+        ["origin/artifacts", originArtifactIndex, importedOrigin.id, importedEngineFor("origin")]
       ] as const) {
       if (artifactIndex) {
         const artifactDirectory = join(artifactEngine, "artifacts");
@@ -8669,7 +9954,7 @@ export class BrainRepository {
         }
       }
       }
-      if (engineMaterialized) {
+      if (engineMaterialized && !nativeViews && !nativeBasic) {
         if (resolvedReferences) {
           await materializeReference(
             resolvedReferences.currentCore,
@@ -8721,7 +10006,7 @@ export class BrainRepository {
         );
       }
       for (const scope of ["current", "origin"] as const) {
-        const engine = scope === "current" ? join(directory, "engine") : join(directory, "engine", "origin");
+        const engine = importedEngineFor(scope);
         for (const name of names) {
           if (!name.startsWith(`concept-views/${scope}/`)) continue;
           const file = name.slice(`concept-views/${scope}/`.length);
@@ -8736,20 +10021,24 @@ export class BrainRepository {
           await installSubstrate(`joint/${scope}`, jointPaths[scope], join(engine, "state", "ingestion-joint"));
         }
       }
-      if (engineMaterialized) {
+      if (engineMaterialized && !nativeViews) {
         operation?.signal.throwIfAborted();
-        let engineDocument = rewriteNativeIdentity(
-          (await readWholeBrainCatalogMetadata(entryPath("state/engine.json"), this.catalogReadOptions(operation?.signal))).raw.toString("utf8"),
-          imported.id, imported.name
-        );
-        if (rekeyed) engineDocument = rewriteNativeCatalogFields(engineDocument, importedCatalog.metadata);
+        const saved = await readWholeBrainCatalogMetadata(entryPath("state/engine.json"), this.catalogReadOptions(operation?.signal));
+        let engineDocument = nativeBasic && rekeyed
+          ? await rebindBasicCopiedIdentity(archive.root, join(directory, "engine"), saved.raw, imported.id, imported.name, {
+              ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); },
+              resolvePath: path => entryPath(path === "brain.json" ? "state/engine.json" : `mutable/current/${safeMutableStateRelativePath(path.slice("state/".length))}`)
+            })
+          : rewriteNativeIdentity(saved.raw.toString("utf8"), imported.id, imported.name);
+        if (rekeyed) engineDocument = rewriteNativeCatalogFields(engineDocument, importedCatalog!.metadata);
+        if (nativeBasic && isRecord(engineValue)) Object.assign(engineValue, JSON.parse(engineDocument));
         await operation?.checkDisk(this.root, Buffer.byteLength(engineDocument));
         await atomicWrite(
           join(directory, "engine", "brain.json"),
           engineDocument
         );
       }
-      if (isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
+      if (!nativeViews && !nativeBasic && isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
         if (resolvedReferences) {
           await materializeReference(
             resolvedReferences.originCore,
@@ -8800,7 +10089,7 @@ export class BrainRepository {
           join(directory, "engine", "origin", "state")
         );
       }
-      if (isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
+      if (!nativeViews && isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
         await materializeFile(
           entryPath("origin/state/engine.json"),
           join(directory, "engine", "origin", "brain.json")
@@ -8808,11 +10097,12 @@ export class BrainRepository {
       }
       for (const [scope, state, targetEngine, metadataPath, corePath, plasticPath, targetBrainId] of [
         ["current", engineValue, join(directory, "engine"), "state/engine.json", "tensors/core.safetensors", "tensors/plastic.safetensors", imported.id],
-        ["origin", originEngineValue, join(directory, "engine", "origin"), "origin/state/engine.json", "origin/tensors/core.safetensors", "origin/tensors/plastic.safetensors", importedOrigin.id]
+        ["origin", originEngineValue, importedEngineFor("origin"), "origin/state/engine.json", "origin/tensors/core.safetensors", "origin/tensors/plastic.safetensors", importedOrigin.id]
       ] as const) {
-        await snapshotNativeExecution(join(archive.root, "execution", scope), targetEngine, {
+        if (!nativeViews) await snapshotNativeExecution(join(archive.root, "execution", scope), targetEngine, {
           sourceBrainId: scope === "current" ? bundledBrainId : String((state as Record<string, unknown>).brain_id), targetBrainId,
-          metadataPath: entryPath(metadataPath), neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! },
+          metadataPath: entryPath(metadataPath), ...(nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
+            { neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! } }),
           signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); }
         });
         for (const [relative, source] of appAuditPaths[scope]) {
@@ -8831,19 +10121,20 @@ export class BrainRepository {
       }
       for (const [scope, state, destinationEngine] of [
         ["current", engineValue, join(directory, "engine")],
-        ["origin", originEngineValue, join(directory, "engine", "origin")]
+        ["origin", originEngineValue, importedEngineFor("origin")]
       ] as const) {
         const prefix = `geometry/${scope}/`;
         const declared = [...names].filter((name) => name.startsWith(prefix));
         for (const name of declared) {
           const relative = name.slice(prefix.length);
           if (relative !== "evaluation/geometry-holdouts.json" &&
+            !safeNapEvaluationPath(relative) &&
             !/^evaluation\/data\/[a-f0-9]{32}(?:\.[A-Za-z0-9_-]+)?$/.test(relative)) {
             throw new Error("The .omni geometry holdout path is invalid.");
           }
           await materializeFile(entryPath(name), join(destinationEngine, ...relative.split("/")), false);
         }
-        const verified = await savedGeometryHoldoutFiles(state, destinationEngine);
+        const verified = await savedGeometryHoldoutFiles(state, destinationEngine, operation?.signal);
         if (verified.size !== declared.length ||
           [...verified.keys()].some((relative) => !names.has(`${prefix}${relative}`))) {
           throw new Error("The .omni geometry holdout data does not match its sealed registration.");
@@ -8868,8 +10159,10 @@ export class BrainRepository {
       // it does not fabricate a current destination registry or activation.
       await collectWholeBrainCatalog(join(directory, "engine"), engineValue, this.catalogReadOptions(operation?.signal));
       await collectWholeBrainCatalogLineage(join(directory, "engine"), engineValue, this.catalogReadOptions(operation?.signal));
-      await collectWholeBrainCatalog(join(directory, "engine", "origin"), originEngineValue, this.catalogReadOptions(operation?.signal));
-      await collectWholeBrainCatalogLineage(join(directory, "engine", "origin"), originEngineValue, this.catalogReadOptions(operation?.signal));
+      await collectWholeBrainCatalog(importedEngineFor("origin"), originEngineValue, this.catalogReadOptions(operation?.signal));
+      await collectWholeBrainCatalogLineage(importedEngineFor("origin"), originEngineValue, this.catalogReadOptions(operation?.signal));
+      if (nativeViews?.current.originLayout === "sibling-ultra-origin") await verifyUltraConnectedOrigin(importedEngineFor("current"), imported.id,
+        { ...this.catalogReadOptions(operation?.signal), allowAncestralIdentity: true });
       for (const snapshot of recoveryPoints) {
         for (const path of [...names].filter((name) =>
           name === `snapshots/${snapshot.id}.json` || name === `snapshots/${snapshot.id}.meta.json` ||
@@ -8901,18 +10194,45 @@ export class BrainRepository {
       // Imports without their own saved setting get Auto, never this
       // installation's unrelated legacy global voice choices.
       await initializeInstanceVoice(directory, imported.id, "import-auto");
-      await atomicWrite(this.documentPath(imported.id), importedDocument);
+      const locallyAccounted = await this.accountCopiedAgentData(imported, "import", undefined, operation, importCustody);
+      imported.config = locallyAccounted.config;
+      importedDocument = JSON.stringify(imported, null, 2);
+      await operation?.checkDisk(this.root, Buffer.byteLength(importedDocument));
       await this.toolPermissionStore.replaceIdentity(
         imported.id,
         imported.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS
       );
+      // Policy and actual local storage admission precede the final host
+      // identity. Its exact hash resolves a lost atomic-write acknowledgement
+      // without mistaking a committed import for a disposable staging folder.
+      await importCustody.expectPublication(sha256(importedDocument));
+      await atomicWrite(this.documentPath(imported.id), importedDocument);
+      await importCustody.complete();
       const completed = clone(await this.get(imported.id));
       await this.observeCommittedBrain(completed);
+      this.agentDataInstallations.delete(completed.id);
       return completed;
     } catch (error) {
-      await this.pluginPortability?.removeBrain(imported.id).catch(() => undefined);
-      await this.toolPermissionStore.removeIdentity(imported.id).catch(() => undefined);
-      await removeTreeWithRetry(directory);
+      // The actual final identity may have committed before its return ACK.
+      // Resolve that fact before auxiliary policy/plugin removal or deletion.
+      if (!nativeImportStage || pendingUltraStageRetirement(error) !== nativeImportStage) {
+        try {
+          await importCustody.writerUnwound();
+          const disposition = await importCustody.abort();
+          if (disposition.state === "published") {
+            const completed = clone(await this.get(imported.id));
+            await this.observeCommittedBrain(completed); this.agentDataInstallations.delete(imported.id);
+            return completed;
+          }
+          if (disposition.state === "removed") {
+            await this.pluginPortability?.removeBrain(imported.id).catch(() => undefined);
+            await this.toolPermissionStore.removeIdentity(imported.id).catch(() => undefined);
+            this.agentDataInstallations.delete(imported.id);
+          }
+        } catch (cleanupError) {
+          if (error instanceof Error) Object.assign(error, { recoverable: true, cleanupError });
+        }
+      }
       throw error;
     }
   }

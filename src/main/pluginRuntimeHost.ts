@@ -2,6 +2,7 @@ import type { BrainService } from "./brainService";
 import type { ExternalToolBridge, ToolExecutor } from "./toolExecutor";
 import type { PluginRuntimeService } from "./pluginRuntimeService";
 import type { PluginRuntimePublishedTool } from "../shared/pluginRuntime";
+import { safeToolActionTitle } from "./toolDescriptions";
 
 /** Runtime callbacks retain the actual host request identity, including manual calls. */
 export function pluginRuntimeExternalBridge(
@@ -31,6 +32,13 @@ export async function publishPluginRuntimeTools(
   }
   service.registerExternalToolSchemas(definitions.map(tool => ({
     ...tool.schema,
+    ...(tool.definition.icon ? { icon: structuredClone(tool.definition.icon) } : {}),
+    ...(tool.definition.actions.some(action => action.icon) ? { actionIcons: Object.fromEntries(tool.definition.actions.filter(action => action.icon)
+      .map(action => [action.id, structuredClone(action.icon!)])) } : {}),
+    actionTitles: Object.fromEntries(tool.definition.actions.flatMap(action => {
+      const title = safeToolActionTitle(action.inputSchema.title) ?? safeToolActionTitle(action.description);
+      return title ? [[action.id, title]] : [];
+    })),
     actionInputSchemas: Object.fromEntries(tool.definition.actions.map(action => [action.id, action.inputSchema]))
   })));
 }

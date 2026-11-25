@@ -1,4 +1,38 @@
 export const IPC = {
+  mcpLibrary: { search: "omni:mcp-library:search", suggest: "omni:mcp-library:suggest", stage: "omni:mcp-library:stage" },
+  desktopUpdates: { get: "omni:desktop-updates:get", check: "omni:desktop-updates:check", download: "omni:desktop-updates:download",
+    install: "omni:desktop-updates:install", setAutomatic: "omni:desktop-updates:set-automatic", changed: "omni:desktop-updates:changed" },
+  sideChat: {
+    open: "omni:side-chat:open", get: "omni:side-chat:get", current: "omni:side-chat:current",
+    send: "omni:side-chat:send", finish: "omni:side-chat:finish", detach: "omni:side-chat:detach",
+    dockBack: "omni:side-chat:dock-back", change: "omni:side-chat:change", closeRequest: "omni:side-chat:close-request",
+    windowDrag: "omni:side-chat:window-drag", windowDragEvent: "omni:side-chat:window-drag-event", windowDrop: "omni:side-chat:window-drop"
+  },
+  teaching: { teach: "omni:teaching:teach" },
+  remoteHosting: { context: "omni:remote-hosting:context", list: "omni:remote-hosting:list", save: "omni:remote-hosting:save",
+    remove: "omni:remote-hosting:remove", check: "omni:remote-hosting:check", open: "omni:remote-hosting:open",
+    invoke: "omni:remote-hosting:invoke", window: "omni:remote-hosting:window", connection: "omni:remote-hosting:connection" },
+  pluginBackend: { inspect: "omni:plugin-backend:inspect", configure: "omni:plugin-backend:configure", revoke: "omni:plugin-backend:revoke" },
+  pluginApplication: { inspect: "omni:plugin-application:inspect", configure: "omni:plugin-application:configure",
+    invoke: "omni:plugin-application:invoke", revoke: "omni:plugin-application:revoke", reset: "omni:plugin-application:reset" },
+  calendars: { list: "omni:calendars:list", save: "omni:calendars:save", connect: "omni:calendars:connect",
+    cancelConnect: "omni:calendars:cancel-connect", disconnect: "omni:calendars:disconnect", remove: "omni:calendars:remove" },
+  location: { request: "omni:location:request", reply: "omni:location:reply", cancel: "omni:location:cancel" },
+  userProfile: { get: "omni:user-profile:get", save: "omni:user-profile:save", clear: "omni:user-profile:clear", importObsidianVault: "omni:user-profile:import-obsidian-vault", checkResources: "omni:user-profile:check-resources",
+    importAiExports: "omni:user-profile:import-ai-exports",
+    attachPersonalMaterial: "omni:user-profile:attach-personal-material",
+    cancelPersonalMaterial: "omni:user-profile:cancel-personal-material",
+    discardPersonalMaterial: "omni:user-profile:discard-personal-material",
+    checkPersonalization: "omni:user-profile:check-personalization", personalize: "omni:user-profile:personalize",
+    vaultStatus: "omni:user-profile:vault-status", linkObsidianVault: "omni:user-profile:link-obsidian-vault",
+    unlinkObsidianVault: "omni:user-profile:unlink-obsidian-vault", setVaultAccess: "omni:user-profile:set-vault-access",
+    setVaultAutoSync: "omni:user-profile:set-vault-auto-sync" },
+  starterMaterials: { catalog: "omni:starter-materials:catalog", attach: "omni:starter-materials:attach",
+    cancel: "omni:starter-materials:cancel", progress: "omni:starter-materials:progress" },
+  modelCatalog: { page: "omni:model-catalog:page", save: "omni:model-catalog:save", remove: "omni:model-catalog:remove",
+    import: "omni:model-catalog:import", export: "omni:model-catalog:export" },
+  adobeDocuments: { creativeCloudAvailability: "omni:adobe-documents:creative-cloud:availability",
+    creativeCloudLink: "omni:adobe-documents:creative-cloud:link", creativeCloudCancelLink: "omni:adobe-documents:creative-cloud:cancel-link", creativeCloudDisconnect: "omni:adobe-documents:creative-cloud:disconnect" },
   nativeOperationAuto: { prepare: "omni:native-operation-auto:prepare", arm: "omni:native-operation-auto:arm",
     status: "omni:native-operation-auto:status", plans: "omni:native-operation-auto:plans", stop: "omni:native-operation-auto:stop" },
   wholeBrainInspection: { query: "omni:whole-brain-inspection:query" },
@@ -33,6 +67,9 @@ export const IPC = {
     review: "omni:plugin-runtime:review", event: "omni:plugin-runtime:event"
   },
   advice: { settings: "omni:advice:settings", configure: "omni:advice:configure", preview: "omni:advice:preview",
+    globalSettings: "omni:advice:global-settings", configureGlobal: "omni:advice:configure-global",
+    discoverGlobalModels: "omni:advice:discover-global-models", cancelGlobalModelDiscovery: "omni:advice:cancel-global-model-discovery",
+    settingsChanged: "omni:advice:settings-changed",
     start: "omni:advice:start", cancel: "omni:advice:cancel", history: "omni:advice:history", event: "omni:advice:event",
     discoverModels: "omni:advice:discover-models", cancelModelDiscovery: "omni:advice:cancel-model-discovery",
     credentialStatus: "omni:advice:credential-status", saveCredential: "omni:advice:save-credential", removeCredential: "omni:advice:remove-credential" },
@@ -65,11 +102,17 @@ export const IPC = {
     touchBarUpdate: "omni:window:touch-bar-update",
     touchBarAction: "omni:window:touch-bar-action"
   },
+  appSettings: {
+    get: "omni:app-settings:get", initializeLegacy: "omni:app-settings:initialize-legacy",
+    update: "omni:app-settings:update", changed: "omni:app-settings:changed", domainChanged: "omni:app-settings:domain-changed",
+    interfaceCommand: "omni:app-settings:interface-command"
+  },
   brain: {
     lifecycle: "omni:brain:lifecycle",
     loadFit: "omni:brain:load-fit",
     load: "omni:brain:load",
     unload: "omni:brain:unload",
+    pauseTurn: "omni:brain:pause-turn",
     setAutoLoad: "omni:brain:set-auto-load",
     lifecycleEvent: "omni:brain:lifecycle-event",
     resumePresentation: "omni:brain:resume-presentation",
@@ -100,6 +143,10 @@ export const IPC = {
     fullMergePendingIngestions: "omni:brain:full-merge:pending-ingestions",
     resumeFullMergeIngestion: "omni:brain:full-merge:resume-ingestion",
     fullMergeEvent: "omni:brain:full-merge:event",
+    chatResourceStatus: "omni:brain:chat-controls:resource-status",
+    chatMergeReview: "omni:brain:chat-controls:merge-review",
+    chatMergeConfirm: "omni:brain:chat-controls:merge-confirm",
+    chatMergeStatus: "omni:brain:chat-controls:merge-status",
     pauseStorageOperation: "omni:brain:pause-storage-operation",
     resumeStorageOperation: "omni:brain:resume-storage-operation",
     cancelStorageOperation: "omni:brain:cancel-storage-operation",
@@ -131,6 +178,8 @@ export const IPC = {
     directionsDismiss: "omni:chat:directions:dismiss",
     directionsEvent: "omni:chat:directions:event",
     send: "omni:chat:send",
+    acknowledgeOutputCopy: "omni:chat:adopt-output-copy",
+    outputRecovery: "omni:chat:output-recovery",
     sendAudio: "omni:chat:send-audio",
     audioInputCapabilities: "omni:chat:audio-input-capabilities",
     stageAttachments: "omni:chat:stage-attachments",
@@ -140,9 +189,13 @@ export const IPC = {
     listAttachments: "omni:chat:list-attachments",
     attachmentsForTurn: "omni:chat:attachments-for-turn",
     attachmentsByIds: "omni:chat:attachments-by-ids",
+    saveAttachmentCopy: "omni:chat:save-attachment-copy",
+    outputAttachmentForUser: "omni:chat:output-attachment-for-user",
     removeAttachment: "omni:chat:remove-attachment",
     cancel: "omni:chat:cancel",
+    steerBestWork: "omni:chat:steer-best-work",
     cancelInlineAction: "omni:chat:cancel-inline-action",
+    discardRetainedImagination: "omni:chat:discard-retained-imagination",
     recordDeliveryReceipt: "omni:chat:record-delivery-receipt",
     approveAction: "omni:chat:approve-action",
     declineAction: "omni:chat:decline-action",
@@ -150,7 +203,8 @@ export const IPC = {
     listPage: "omni:chat:list-page",
     feedback: "omni:chat:feedback",
     actionEvent: "omni:chat:action-event",
-    streamEvent: "omni:chat:stream-event"
+    streamEvent: "omni:chat:stream-event",
+    attachIdleSpeech: "omni:chat:attach-idle-speech"
   },
   questions: {
     request: "omni:questions:request", list: "omni:questions:list",
@@ -189,6 +243,8 @@ export const IPC = {
     list: "omni:mcp:list",
     registry: "omni:mcp:registry",
     configure: "omni:mcp:configure",
+    catalog: "omni:mcp:catalog",
+    connectGoogleWorkspace: "omni:mcp:connect-google-workspace",
     add: "omni:mcp:add",
     remove: "omni:mcp:remove",
     refresh: "omni:mcp:refresh",
@@ -217,6 +273,7 @@ export const IPC = {
   maps: { list: "omni:maps:list", save: "omni:maps:save", remove: "omni:maps:remove",
     basemapList: "omni:maps:basemaps:list", basemapSave: "omni:maps:basemaps:save", basemapRemove: "omni:maps:basemaps:remove" },
   data: {
+    stageBuildText: "omni:data:stage-build-text",
     selectBuildResources: "omni:data:select-build-resources",
     listBuildResources: "omni:data:list-build-resources",
     discardBuildResource: "omni:data:discard-build-resource",
@@ -317,6 +374,21 @@ export const IPC = {
     previewMerge: "omni:agent:preview-merge",
     merge: "omni:agent:merge"
   },
+  agentForks: {
+    nativeList: "omni:agent-forks:native-list", nativeMessage: "omni:agent-forks:native-message",
+    nativeMerge: "omni:agent-forks:native-merge", nativeStatus: "omni:agent-forks:native-status",
+    nativeJobs: "omni:agent-forks:native-jobs", nativeCancel: "omni:agent-forks:native-cancel", nativeEvent: "omni:agent-forks:native-event",
+    configure: "omni:agent-forks:configure",
+    status: "omni:agent-forks:status",
+    resume: "omni:agent-forks:resume",
+    changed: "omni:agent-forks:changed"
+  },
+  externalAgents: {
+    start: "omni:external-agents:start", send: "omni:external-agents:send", steer: "omni:external-agents:steer",
+    continue: "omni:external-agents:continue", approve: "omni:external-agents:approve", cancel: "omni:external-agents:cancel",
+    list: "omni:external-agents:list", history: "omni:external-agents:history", event: "omni:external-agents:event"
+  },
+  cliModels: { status: "omni:cli-models:status", login: "omni:cli-models:login", cancel: "omni:cli-models:cancel", progress: "omni:cli-models:progress" },
   evolution: {
     start: "omni:evolution:start",
     stop: "omni:evolution:stop",
@@ -330,12 +402,10 @@ export const IPC = {
     loadRecipeEntry: "omni:catalog:load-recipe-entry",
     loadRecipeUrl: "omni:catalog:load-recipe-url",
     loadRecipeFile: "omni:catalog:load-recipe-file",
-    installModalityPackUrl: "omni:catalog:install-modality-pack-url",
-    installModalityPackFile: "omni:catalog:install-modality-pack-file",
-    listModalityPacks: "omni:catalog:list-modality-packs",
     hardwareProfile: "omni:catalog:hardware-profile",
     deviceTopology: "omni:catalog:device-topology",
     selectSpillPools: "omni:catalog:select-spill-pools",
+    configureSpillPools: "omni:catalog:configure-spill-pools",
     resourcePlan: "omni:catalog:resource-plan"
   }
 } as const;

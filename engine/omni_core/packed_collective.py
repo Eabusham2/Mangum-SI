@@ -7,7 +7,9 @@ seeded ternary step, then broadcasts authoritative uint8 rows and stability.
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import time
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
@@ -23,22 +25,64 @@ from .native_core_paging import release_native_tensor_chunk
 
 ROW_BLOCK = 32
 CONTACT_BATCH = 128
+_PACKED_WIRE_BYTES = 1024 * 1024  # Bounded calibration, not a model/transaction limit.
+_PACKED_WIRE_PROFILES = 8
+_PACKED_SCATTER_RANKS = 8
+_PACKED_LINK_SETTINGS = (
+    "GLOO_DEVICE_TRANSPORT", "GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_NET",
+    "NCCL_NET_PLUGIN", "NCCL_IB_DISABLE", "NCCL_IB_HCA", "NCCL_CROSS_NIC",
+    "NCCL_P2P_DISABLE", "NCCL_P2P_LEVEL", "NCCL_SHM_DISABLE",
+)
 
 
 class PackedCollectiveController:
-    def __init__(self, owners, context, directory, apply_rows, reserve=None):
+    def __init__(self, owners, context, directory, apply_rows, reserve=None, *, database_path=None, journal_mode="WAL", standard_access=None, basic_access=None):
+        self._standard_access = standard_access
+        self._basic_access, self.basic_groups = basic_access, None
+        if basic_access is not None and standard_access is not None:
+            raise TypeError("one packed derivative journal cannot borrow two architecture authorities")
         self.owners = dict(owners)
         self.names = {id(owner): name for name, owner in self.owners.items()}
         if len(self.names) != len(self.owners):
             raise ValueError("packed collective inventory contains aliases")
         self.context = context
+        self._packed_wire_group = None
+        self._packed_wire_choices = {}
         self.apply_rows = apply_rows
         self.reserve = reserve or (lambda **_: None)
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.database = sqlite3.connect(str(self.directory / "derivatives.sqlite3"))
-        self.database.execute("PRAGMA journal_mode=WAL")
+        if journal_mode not in ("WAL", "MEMORY"):
+            raise ValueError("packed derivative journal mode is not a reviewed internal mode")
+        self.database_path = str(self.directory / "derivatives.sqlite3") if database_path is None else str(database_path)
+        if self.database_path != ":memory:" and Path(self.database_path).parent != self.directory:
+            raise ValueError("packed derivative database belongs to another exact directory")
+        if basic_access is not None:
+            from .basic_learning import BasicControllerAccess
+            if type(basic_access) is not BasicControllerAccess:
+                raise TypeError("packed controller has no privately issued Basic journal access")
+            self.database = basic_access.open(self, self.database_path)
+        elif standard_access is None:
+            self.database = sqlite3.connect(self.database_path)
+        else:
+            from .standard_regional_learning import StandardRegionalControllerAccess
+            if type(standard_access) is not StandardRegionalControllerAccess:
+                raise TypeError("packed controller has no privately issued Standard journal access")
+            self.database = standard_access.open(self, self.database_path)
+        self.database.execute("PRAGMA journal_mode=" + journal_mode)
+        if database_path is not None:
+            self.database.execute("PRAGMA mmap_size=0")
+            self.database.execute("PRAGMA temp_store=MEMORY")
+            self.database.execute("PRAGMA cache_size=-256")
         self.database.execute("PRAGMA synchronous=FULL")
+        if basic_access is not None:
+            # Closed flat128 Basic arm: no native16 row/strength/resistance
+            # schema, fake attributes or dense optimizer state is created.
+            self.step_id, self.pending_events, self.pending_topology = "", {}, {}
+            self.column_tiles = None
+            from .basic_collective import BasicGroupCollective
+            self.basic_groups = BasicGroupCollective(self, basic_access)
+            return
         self.database.executescript('''
             CREATE TABLE IF NOT EXISTS derivatives (
               owner TEXT, role TEXT, row_start INTEGER, width INTEGER, rows INTEGER,
@@ -64,6 +108,12 @@ class PackedCollectiveController:
         self.pending_events = {}
         self.pending_topology = {}
 
+    def _check_access(self, action, owner=None):
+        if self._basic_access is not None:
+            self._basic_access.require(action, self, owner)
+        if self._standard_access is not None:
+            self._standard_access.require(action, self, owner)
+
     def _scope(self, owner):
         return owner._packed_residency_scope(self.context.device) if hasattr(owner, "_packed_residency_scope") else nullcontext()
 
@@ -83,7 +133,207 @@ class PackedCollectiveController:
         dist.all_gather_object(gathered, value)
         return gathered
 
+    def _packed_wire_buffers(self, sources, device):
+        # TensorFold's ordered Write records share one admitted byte window.
+        # Use the same total scratch bytes as the existing separate clones;
+        # both routes get the identical source preparation and field views.
+        sizes = tuple(0 if src is None else src.numel() for src in sources)
+        group = (dist.group.WORLD if self.context.distributed and self.context.backend in ("gloo", "nccl")
+            and dist.is_initialized() else None)
+        if (group is None or sum(size > 0 for size in sizes) < 2 or sum(sizes) > _PACKED_WIRE_BYTES
+                or any(src is not None and (src.dtype != torch.uint8 or not src.numel()) for src in sources)):
+            return tuple(None if src is None else src.to(device).clone() for src in sources), None
+        wire = torch.empty(sum(sizes), dtype=torch.uint8, device=device)
+        fields, offset = [], 0
+        for src, count in zip(sources, sizes):
+            view = None if src is None else wire.narrow(0, offset, count).view(src.shape)
+            if view is not None: view.copy_(src)
+            fields.append(view)
+            offset += count
+        return tuple(fields), (group, wire, sizes)
+
+    def _scatter_gather_packed_bytes(self, group, wire, fence):
+        world = self.context.world_size
+        if not 2 <= world <= _PACKED_SCATTER_RANKS or wire.numel() % world: return False
+        count = wire.numel() // world
+
+        def prepare():
+            # These are the stock PyTorch implementations with an exact
+            # uint8 scatter and ordered all-gather-into-tensor on this group.
+            backend = self.context.backend
+            if (torch.__version__.partition("+")[0] != "2.10.0"
+                    or not isinstance(group, dist.ProcessGroup)
+                    or not callable(getattr(dist, "scatter", None))
+                    or not callable(getattr(dist, "all_gather_into_tensor", None))
+                    or (backend, wire.device.type) not in (("gloo", "cpu"), ("nccl", "cuda"))
+                    or dist.get_backend(group) != backend or dist.get_world_size(group) != world
+                    or dist.get_rank(group) != self.context.rank):
+                return None
+            try:
+                # Gloo may use another flat buffer internally. Count it
+                # alongside the independent local shard and bounded metadata.
+                self.reserve(ram_bytes=wire.numel() + count * 2 + 4096 * world)
+                shard = torch.empty(count, dtype=torch.uint8, device=wire.device)
+                parts = list(wire.split(count)) if self.context.is_rank_zero else None
+            except (MemoryError, torch.OutOfMemoryError):
+                return None
+            except DatasetResourcePause as error:
+                if error.status.get("memoryPressure") is True and not error.status.get("cancelled"):
+                    return None
+                raise
+            fence()
+            return shard, parts
+
+        prepared = self._phase(prepare)
+        if not all(self._objects(prepared is not None)): return False
+        shard, parts = prepared
+        # TensorFold's gather writes each rank's opaque bytes to its own
+        # ordered slot. Do not substitute a floating-point reduction.
+        dist.scatter(shard, scatter_list=parts, src=0, group=group)
+        dist.all_gather_into_tensor(wire, shard, group=group)
+        self._phase(fence)
+        return True
+
+    def _packed_composite_config(self, group, wire):
+        # The incumbent must already own this CUDA buffer. Do not open a
+        # communicator or allocate an unadmitted accelerator for a CPU owner.
+        if (wire.device.type != "cuda" or self.context.backend != "nccl"
+                or wire.device != self.context.device
+                or torch.__version__.partition("+")[0] != "2.10.0"
+                or not isinstance(group, dist.ProcessGroup)):
+            return None
+        config = dist.get_backend_config(group)
+        return config if set(config.split(",")) == {"cpu:gloo", "cuda:nccl"} else None
+
+    def _packed_composite_links(self, group, wire):
+        config = self._packed_composite_config(group, wire)
+        if config is None or dist.group.WORLD is not group: return None
+        settings = tuple(os.environ.get(name) for name in _PACKED_LINK_SETTINGS)
+        if (settings[0] or "TCP").upper() not in ("TCP", "TCP_TLS"): return None
+        ranks = tuple(dist.get_process_group_ranks(group))
+        if ranks != tuple(range(self.context.world_size)) or group.rank() != self.context.rank:
+            return None
+        # As in TensorFold's owned-peer plans, couple the measured layout
+        # to both registered transport endpoints, not a backend label alone.
+        cpu = group._get_backend(torch.device("cpu"))
+        cuda = group._get_backend(wire.device)
+        if cpu.name() != "gloo" or cuda.name() != "nccl": return None
+        return cpu, cuda, (config, ranks, group.group_name, group.bound_device_id, wire.device, settings)
+
+    def _host_packed_wire_copy(self, group, wire, fence, *, expected=None):
+        def same_links(left, right):
+            return (left is not None and right is not None and left[0] is right[0]
+                and left[1] is right[1] and left[2] == right[2])
+
+        def prepare():
+            links = self._packed_composite_links(group, wire)
+            if links is None or expected is not None and not same_links(links, expected): return None
+            try:
+                self.reserve(ram_bytes=wire.numel() * 2 + 4096)
+                host = torch.empty(wire.numel(), dtype=torch.uint8, device="cpu")
+            except (MemoryError, torch.OutOfMemoryError):
+                return None
+            except DatasetResourcePause as error:
+                if error.status.get("memoryPressure") is True and not error.status.get("cancelled"):
+                    return None
+                raise
+            if self.context.is_rank_zero: host.copy_(wire, non_blocking=False)
+            fence()
+            return links, host
+
+        prepared = self._phase(prepare)
+        if not all(self._objects(prepared is not None)): return None
+        links, host = prepared
+        dist.broadcast(host, src=0, group=group)
+        def complete():
+            if not same_links(links, self._packed_composite_links(group, wire)):
+                raise RuntimeError("packed host wire lost its original group links before publication")
+            if not self.context.is_rank_zero: wire.copy_(host, non_blocking=False)
+            fence()
+        self._phase(complete)
+        return links
+
+    def _broadcast_packed_bytes(self, fields, slot):
+        if not self.context.distributed: return
+        fields = tuple(field for field in fields if field is not None)
+        if slot is None:
+            for field in fields: dist.broadcast(field, src=0)
+            return
+        group, wire, sizes = slot
+        if dist.group.WORLD is not group:
+            raise RuntimeError("packed byte handoff lost its existing process group")
+        if self._packed_wire_group is not group:
+            self._packed_wire_group = group
+            self._packed_wire_choices.clear()
+
+        def transfer(combined):
+            for field in (wire,) if combined else fields:
+                dist.broadcast(field, src=0, group=group)
+
+        def fence():
+            if wire.device.type == "cuda": torch.cuda.current_stream(wire.device).synchronize()
+
+        if sizes in self._packed_wire_choices:
+            combined, scatter, host_links = self._packed_wire_choices[sizes]
+            if host_links is not None:
+                if self._host_packed_wire_copy(group, wire, fence, expected=host_links) is None:
+                    transfer(False)  # No cached alternate may adopt changed links.
+                return
+            if not scatter or not self._scatter_gather_packed_bytes(group, wire, fence):
+                transfer(combined)
+            return
+        if len(self._packed_wire_choices) >= _PACKED_WIRE_PROFILES:
+            transfer(False)
+            return
+
+        def proof():
+            digest = hashlib.sha256()
+            for offset in range(0, wire.numel(), 4096):
+                chunk = wire[offset:offset + 4096]
+                digest.update(memoryview(chunk.detach().cpu().numpy()))
+            return digest.digest()
+
+        expected = self._objects(self._phase(lambda: proof() if self.context.is_rank_zero else None))[0]
+        observed_links = None
+        def measure(combined, *, scatter=False, host=False):
+            nonlocal observed_links
+            # A local CUDA/preparation error is agreed across all ranks
+            # before any peer begins the wire call.
+            self._phase(fence)
+            start = time.perf_counter_ns()
+            if host:
+                observed_links = self._host_packed_wire_copy(group, wire, fence)
+                if observed_links is None: return 0
+            elif scatter:
+                if not self._scatter_gather_packed_bytes(group, wire, fence): return 0
+            else:
+                transfer(combined)
+            def complete():
+                if not scatter and not host: fence()  # Alternate paths already fenced.
+                return time.perf_counter_ns() - start, proof()
+            ranks = self._objects(self._phase(complete))
+            exact = all(receipt == expected for _, receipt in ranks)
+            if not scatter and not host and not combined and not exact:
+                raise RuntimeError("canonical packed byte broadcast changed its rank-zero source")
+            return max(elapsed for elapsed, _ in ranks) if exact else 0
+        first, fused = measure(False), measure(True)
+        world = self.context.world_size
+        scatter = measure(False, scatter=True) if 2 <= world <= _PACKED_SCATTER_RANKS and wire.numel() % world == 0 else 0
+        host = measure(False, host=True) if self._packed_composite_config(group, wire) is not None else 0
+        last = measure(False)
+        incumbent = min(first, last)
+        use_fused = 0 < fused < incumbent * .97
+        if use_fused: incumbent = fused
+        use_scatter = 0 < scatter < incumbent * .97
+        if use_scatter: incumbent = scatter
+        self._packed_wire_choices[sizes] = (use_fused, use_scatter,
+            observed_links if 0 < host < incumbent * .97 else None)
+        # Last transfer was the validated incumbent. Install those bytes
+        # once; even a faster trial never publishes or repeats a learned step.
+
     def identity(self):
+        if self.basic_groups is not None: return self.basic_groups.identity()
+        self._check_access("identity")
         digest = hashlib.sha256()
         def hash_tensor(value):
             flat = value.detach().reshape(-1)
@@ -191,6 +441,8 @@ class PackedCollectiveController:
                 self._phase(lambda: None)
 
     def begin(self, step_id):
+        if self.basic_groups is not None: return self.basic_groups.begin(step_id)
+        self._check_access("begin")
         if self.step_id:
             raise RuntimeError("packed collective step is already active")
         if len(set(self._objects(str(step_id)))) != 1:
@@ -212,6 +464,9 @@ class PackedCollectiveController:
 
     def stage(self, owner, packed, width, row_start, gradient, rate, scale,
               row_stability, stability_strength):
+        if self.basic_groups is not None:
+            raise TypeError("Basic derivatives require exact flat logical groups, not native16 rows")
+        self._check_access("stage", owner)
         if getattr(owner, "_packed_column_learning", False):
             return self.stage_tile(owner, packed, width, row_start, 0, gradient, rate, scale, row_stability, stability_strength)
         if not self.step_id or id(owner) not in self.names:
@@ -252,10 +507,15 @@ class PackedCollectiveController:
 
     def stage_tile(self, owner, packed, width, row_start, column_start, gradient, rate, scale,
                    row_stability=None, stability_strength=0.):
+        if self.basic_groups is not None:
+            raise TypeError("Basic derivatives cannot reinterpret a native16 column tile")
+        self._check_access("stage-tile", owner)
         return self.column_tiles.stage(owner, packed, width, row_start, column_start, gradient, rate, scale,
                                        row_stability, stability_strength)
 
     def commit(self, *, retain_rollback=False):
+        if self.basic_groups is not None: return self.basic_groups.commit(retain_rollback=retain_rollback)
+        self._check_access("commit")
         if not self.step_id:
             raise RuntimeError("packed collective step is not active")
         last_key = None
@@ -309,10 +569,12 @@ class PackedCollectiveController:
                             None))
                         self.database.commit()
                         self._snapshot_contacts(owner, name, role, start, rows)
-                        return packed, stability, connections, packed[start:start + rows].to(device).clone(), (
-                            stability[start:start + rows].to(device).clone() if stability is not None else None), (
-                            connections[start:start + rows].to(device).clone() if connections is not None else None)
-                    packed, stability, connections, block, stable_block, connection_block = self._phase(prepare_owner)
+                        fields, slot = self._packed_wire_buffers((packed[start:start + rows],
+                            stability[start:start + rows] if stability is not None else None,
+                            connections[start:start + rows] if connections is not None else None), device)
+                        return packed, stability, connections, fields, slot
+                    packed, stability, connections, fields, slot = self._phase(prepare_owner)
+                    block, stable_block, connection_block = fields
                     def canonical_update():
                         if self.context.is_rank_zero:
                             seed = int.from_bytes(hashlib.sha256((self.step_id + "\0" + json.dumps(key)).encode()).digest()[:8], "little") % (1 << 63)
@@ -330,12 +592,7 @@ class PackedCollectiveController:
                         return 0
                     changed = self._phase(canonical_update)
                     changed_values = self._objects(changed)
-                    if self.context.distributed:
-                        dist.broadcast(block, src=0)
-                        if stability is not None:
-                            dist.broadcast(stable_block, src=0)
-                        if connections is not None:
-                            dist.broadcast(connection_block, src=0)
+                    self._broadcast_packed_bytes(fields, slot)
                     def install_rows():
                         replacement = block.to(packed.device)
                         with packed_diagnostic_write(owner, packed, replacement, start=start * packed.shape[1]):
@@ -367,6 +624,8 @@ class PackedCollectiveController:
             raise
 
     def rollback(self):
+        if self.basic_groups is not None: return self.basic_groups.rollback()
+        self._check_access("rollback")
         self.column_tiles.rollback()
         for name, role, start, packed_bytes, stable_bytes, connection_bytes, parallel_bytes in self.database.execute("SELECT owner,role,row_start,packed,stability,connections,parallel FROM rollback ORDER BY owner,role,row_start"):
             owner = self.owners[name]
@@ -403,6 +662,8 @@ class PackedCollectiveController:
         self.pending_topology = {}
 
     def finalize(self):
+        if self.basic_groups is not None: return self.basic_groups.finalize()
+        self._check_access("finalize")
         self.database.execute("DELETE FROM derivatives")
         self.database.execute("DELETE FROM rollback")
         self.database.execute("DELETE FROM parallel_rollback")
@@ -413,12 +674,18 @@ class PackedCollectiveController:
         self.pending_topology = {}
 
     def close(self):
+        if not hasattr(self, "database"): return
+        self._check_access("close")
         self.database.close()
+        self._packed_wire_group = None
+        self._packed_wire_choices.clear()
+        if self.database_path == ":memory:": return
         # These are owned transient derivative/rollback journals, not neural
         # authority. DELETE alone retains free-page gradient bytes and can
         # otherwise pin a giant scratch allocation after every replica refresh.
-        for name in ("derivatives.sqlite3", "derivatives.sqlite3-wal", "derivatives.sqlite3-shm"):
+        path = Path(self.database_path)
+        for name in (path.name, path.name + "-wal", path.name + "-shm"):
             try:
-                (self.directory / name).unlink()
+                (path.parent / name).unlink()
             except FileNotFoundError:
                 pass

@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import { freemem } from "node:os";
 import { dirname, join } from "node:path";
 import { getHeapStatistics } from "node:v8";
 import type { SavedTensorShape } from "./nativeCheckpointMemory";
+import { basicPackedOwnerPayload } from "./basicNativeArchitecture";
+import { readWholeBrainCatalogMetadata, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): RecordValue => {
@@ -38,7 +40,14 @@ function descriptorCanonical(text: string): string | undefined {
       }
       cursor += 1;
       const encode = (omitHash: boolean) => `{${[...entries].filter(([key]) => !omitHash || key !== "sha256")
-        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => `${JSON.stringify(key)}:${value}`).join(",")}}`;
+        .sort(([a], [b]) => {
+          // Python sorts Unicode scalar values, not UTF-16 code units.
+          const left = Array.from(a, char => char.codePointAt(0)!), right = Array.from(b, char => char.codePointAt(0)!);
+          for (let index = 0; index < Math.min(left.length, right.length); index++) {
+            if (left[index] !== right[index]) return left[index]! - right[index]!;
+          }
+          return left.length - right.length;
+        }).map(([key, value]) => `${JSON.stringify(key)}:${value}`).join(",")}}`;
       if (path.length === 1 && path[0] === "connected_regions") result = encode(true);
       return encode(false);
     }
@@ -93,24 +102,94 @@ export interface NativeContextGeometry {
   connectedActivityBytes: number;
 }
 
+export interface BasicConnectedContextOptions extends WholeBrainCatalogReadOptions {
+  /** The same census-admitted root bytes, preserving Python numeric lexemes. */
+  rootMetadataBytes: Buffer;
+  /** The actual census can collect these same admitted FILE witnesses. */
+  readMetadata?(path: string): Promise<{ raw: Buffer; value: unknown }>;
+}
+interface BasicContextInput {
+  root: RecordValue;
+  owners: ReadonlyMap<string, { rows: number; columns: number; bias: boolean }>;
+  options: BasicConnectedContextOptions;
+}
+
+/** Header/metadata geometry only; this does not authenticate payload or issue
+ * neural Source authority. The saved-MSS census validates the full owner set. */
+export async function connectedBasicContextGeometry(engine: string, saved: unknown,
+  tensors: ReadonlyMap<string, SavedTensorShape>, options: BasicConnectedContextOptions): Promise<NativeContextGeometry> {
+  const root = object(saved), native = object(object(root.config).native_architecture), domain = object(root.basicNativeDomain);
+  if (native.formatVersion !== 7 || native.architectureChoice !== "basic"
+      || domain.format !== "omni-basic-native-connected-domain-state" || domain.version !== 1
+      || !Array.isArray(domain.ownerLayouts)) throw new Error("Connected Basic geometry needs the actual descriptor7 MSS metadata.");
+  const connected = object(root.connected_regions), canonical = descriptorCanonical(options.rootMetadataBytes.toString("utf8"));
+  if (!canonical || hash(canonical) !== connected.sha256 || native.connectedDescriptorSha256 !== connected.sha256)
+    throw new Error("Connected Basic root descriptor does not match its actual admitted metadata bytes.");
+  const owners = new Map<string, { rows: number; columns: number; bias: boolean }>();
+  for (const value of domain.ownerLayouts) {
+    const owner = object(value);
+    if (typeof owner.name !== "string" || owners.has(owner.name) || typeof owner.bias !== "boolean")
+      throw new Error("Connected Basic geometry has an aliased/untyped actual owner.");
+    owners.set(owner.name, Object.freeze({ rows: positive(owner.rows), columns: positive(owner.columns), bias: owner.bias }));
+  }
+  return connectedGeometry(engine, tensors, { root, owners, options });
+}
+
 /** Use current root headers once; immutable parent metadata supplies provenance
  * and dimensions, while current connected_layout supplies grown depths. */
 export async function connectedResourceProfile(engine: string, tensors: ReadonlyMap<string, SavedTensorShape>): Promise<NativeContextGeometry> {
-  const root = await metadata(join(engine, "brain.json"));
+  return connectedGeometry(engine, tensors);
+}
+
+async function connectedGeometry(engine: string, tensors: ReadonlyMap<string, SavedTensorShape>, basic?: BasicContextInput): Promise<NativeContextGeometry> {
+  const readMetadata = async (path: string): Promise<{ value: RecordValue; digest: string }> => {
+    if (!basic) return metadata(path);
+    const source = await (basic.options.readMetadata?.(path) ?? readWholeBrainCatalogMetadata(path, basic.options));
+    const value = object(source.value);
+    if (value.connected_regions !== undefined) {
+      const descriptor = object(value.connected_regions), canonical = descriptorCanonical(source.raw.toString("utf8"));
+      if (!canonical || hash(canonical) !== descriptor.sha256) throw new Error("Connected Basic provenance descriptor checksum changed.");
+    }
+    return { value, digest: hash(source.raw) };
+  };
+  const root = basic ? { value: basic.root } : await readMetadata(join(engine, "brain.json"));
   const leaves: NativeContextGeometry["leaves"] = [];
   const seenHeaders = new Set<string>();
+  const activeSources = new Set<string>();
   let connectedActivityBytes = 0;
   const matrix = (name: string, rows: number, width: number) => {
+    if (basic) {
+      const owner = basic.owners.get(name), layout = basicPackedOwnerPayload(rows, width, false);
+      if (!owner || owner.rows !== rows || owner.columns !== width || owner.bias)
+        throw new Error(`Connected Basic geometry does not match its current owner ${name}.`);
+      for (const [suffix, bytes] of [["_basic_codes", layout.weights.codeBytes], ["_basic_scales_le", layout.weights.scaleBytes]] as const) {
+        const actual = tensors.get(name + "." + suffix);
+        if (!actual || actual.dtype !== "U8" || actual.shape.length !== 1 || actual.shape[0] !== bytes || actual.bytes !== bytes)
+          throw new Error(`Connected Basic geometry does not match current radix3/F16 headers ${name}.`);
+      }
+      seenHeaders.add(name + "._basic_codes");
+      return;
+    }
     const sign = tensors.get(name + "._packed_forward_weight"), state = tensors.get(name + "._connection_state");
     if (!sign || sign.dtype !== "U8" || sign.shape.length !== 2 || sign.shape[0] !== rows || sign.shape[1] !== Math.ceil(width / 4)
       || (state && (state.dtype !== "U8" || state.shape[0] !== rows || state.shape[1] !== width))) throw new Error(`Connected native geometry does not match ${name}.`);
     seenHeaders.add(name + "._packed_forward_weight");
   };
   const walk = async (source: string, saved: RecordValue, layoutValue: unknown, prefix: string): Promise<{ layers: number; experts: number; width: number }> => {
+    basic?.options.signal?.throwIfAborted();
+    const sourcePath = basic ? await realpath(source) : source;
+    if (basic && activeSources.has(sourcePath)) throw new Error("Connected Basic provenance has a recursive source cycle.");
+    if (basic) activeSources.add(sourcePath);
+    try {
     const descriptor = object(saved.connected_regions), layout = object(layoutValue);
     if (descriptor.format !== "omni-connected-native-regions" || descriptor.formatVersion !== 1 || !Array.isArray(descriptor.regions) || !descriptor.regions.length
       || layout.format !== "omni-connected-layout" || layout.formatVersion !== 1 || !Array.isArray(layout.regions) || layout.regions.length !== descriptor.regions.length
       || !Array.isArray(descriptor.parents) || descriptor.parents.length < 2) throw new Error("Connected layout/provenance is incomplete.");
+    if (basic) {
+      const native = object(object(saved.config).native_architecture);
+      if (native.formatVersion !== 7 || native.connectedDescriptorSha256 !== descriptor.sha256)
+        throw new Error("Connected Basic current geometry has another original descriptor7 provenance.");
+    }
     const ids = new Set<string>(); let layers = 0, experts = 0, width = 0;
     for (const [index, entry] of descriptor.regions.entries()) {
       const region = object(entry), row = object(layout.regions[index]), config = object(region.config);
@@ -125,9 +204,9 @@ export async function connectedResourceProfile(engine: string, tensors: Readonly
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       }
       if (!path) throw new Error("Connected native input metadata is missing.");
-      const original = await metadata(await inside(path, "brain.json"));
+      const original = await readMetadata(await inside(path, "brain.json"));
       if (original.digest !== region.metadataSha256) throw new Error("Connected native input metadata checksum changed.");
-      for (const file of ["core.safetensors", "plasticity.safetensors"]) {
+      for (const file of basic ? [] : ["core.safetensors", "plasticity.safetensors"]) {
         if (!(await lstat(await inside(path, file))).isFile()) throw new Error("Connected input checkpoint is unavailable.");
       }
       const child = `${prefix}regions.${index}.decoder.`;
@@ -138,11 +217,13 @@ export async function connectedResourceProfile(engine: string, tensors: Readonly
         if (row.nested !== undefined) throw new Error("Ordinary region has an undeclared nested layout.");
         const originalConfig = object(original.value.config);
         if (positive(originalConfig.d_model) !== childWidth) throw new Error("Connected regional width changed outside its native descriptor.");
+        if (basic && object(originalConfig.native_architecture).formatVersion !== 6)
+          throw new Error("Connected Basic leaf is not its preserved plain-ternary parent.");
         if (Number(row.experts) < Number(original.value.expert_count ?? 0)) throw new Error("Connected layout removed a preserved parent expert.");
         for (let layer = 0; layer < childLayers; layer += 1) matrix(`${child}blocks.${layer}.attention.qkv`, 3 * childWidth, childWidth);
-        const latent = tensors.get(`${child}global_workspace.latent_table._packed_forward_weight`);
-        const slots = positive(latent?.shape[0]);
-        matrix(`${child}global_workspace.latent_table`, slots, childWidth);
+        const latentName = `${child}global_workspace.latent_table${basic ? ".owner" : ""}`;
+        const slots = positive(basic ? basic.owners.get(latentName)?.rows : tensors.get(latentName + "._packed_forward_weight")?.shape[0]);
+        matrix(latentName, slots, childWidth);
         const expertIds = new Set([...tensors.keys()].filter((name) => name.startsWith(child + "experts.")).map((name) => name.slice((child + "experts.").length).split(".")[0]));
         if (expertIds.size !== row.experts || [...expertIds].some((id) => !/^\d+$/.test(id!) || Number(id) >= Number(row.experts))) throw new Error("Connected expert owners differ from current layout.");
         leaves.push({ prefix: child, width: childWidth, layers: childLayers, workspaceSlots: slots });
@@ -160,9 +241,12 @@ export async function connectedResourceProfile(engine: string, tensors: Readonly
     if (positive(object(saved.config).d_model) !== width) throw new Error("Connected root width does not equal its current owners.");
     connectedActivityBytes += width * 4 * 12;
     return { layers, experts, width };
+    } finally { if (basic) activeSources.delete(sourcePath); }
   };
   const total = await walk(engine, root.value, root.value.connected_layout, "decoder.");
-  for (const name of tensors.keys()) if (/^decoder\..*blocks\.\d+\.attention\.qkv\._packed_forward_weight$/.test(name) && !seenHeaders.has(name)) throw new Error("An attention owner is absent from connected layout.");
+  const attention = basic ? /^decoder\..*blocks\.\d+\.attention\.qkv\._basic_codes$/
+    : /^decoder\..*blocks\.\d+\.attention\.qkv\._packed_forward_weight$/;
+  for (const name of tensors.keys()) if (attention.test(name) && !seenHeaders.has(name)) throw new Error("An attention owner is absent from connected layout.");
   const kvBytesPerToken = leaves.reduce((sum, leaf) => sum + leaf.layers * leaf.width * 8, 0);
   const workspaceStateBytes = leaves.reduce((sum, leaf) => sum + 4 * leaf.workspaceSlots * (2 * leaf.width + 1), 0);
   if (![total.layers, kvBytesPerToken, workspaceStateBytes, connectedActivityBytes].every(Number.isSafeInteger)) throw new Error("Connected geometry exceeds exact accounting.");

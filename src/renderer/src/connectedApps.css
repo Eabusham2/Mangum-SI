@@ -1,0 +1,31 @@
+.integration-adder,.connected-app-capabilities,.connected-app-setup{min-width:0;margin-block:12px;padding:10px;border:1px solid var(--border);border-radius:10px;color:var(--text);background:var(--surface-solid,var(--surface))}
+.integration-adder>summary,.connected-app-capabilities>summary,.connected-app-setup>summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+.integration-adder>label{display:grid;gap:6px;margin-top:12px}
+.integration-adder input{box-sizing:border-box;width:100%;min-width:0;padding:9px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg,var(--surface));color:var(--text);font:inherit}
+.integration-adder__catalog{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:8px;margin-block:12px;max-height:320px;overflow:auto}
+.integration-adder__catalog>button{display:grid;align-content:start;gap:5px;min-width:0;text-align:left;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2,var(--surface));color:var(--text);font:inherit;cursor:pointer;overflow-wrap:anywhere}
+.integration-adder__catalog>button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.integration-adder__catalog small{font-size:.75rem;color:var(--text-2)}
+.integration-adder__catalog>button:disabled{opacity:.55;cursor:default}
+.integration-adder__actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.integration-adder p,.integration-adder li,.connected-app-capabilities p,.connected-app-capabilities li,.connected-app-setup p{overflow-wrap:anywhere}
+.connected-app-setup>div,.connected-app-setup>details{margin-top:10px}
+.connected-app-capabilities{flex:1 1 100%}
+.connected-app-capabilities>ul{display:grid;gap:8px;max-height:280px;overflow:auto;padding-left:18px}
+.connected-app-capabilities li>strong,.connected-app-capabilities li>span{display:block}
+.connected-app-capabilities li>span{color:var(--text-2);font-size:.8rem;margin-top:3px;white-space:pre-wrap}
+.integration-adder button:focus-visible,.integration-adder input:focus-visible,.integration-adder summary:focus-visible,.connected-app-capabilities summary:focus-visible,.connected-app-setup summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.connected-app-state{font-weight:600;color:var(--text-2)}
+.connected-app-account,.connected-app-confirm-removal{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}
+.connected-app-account>summary{cursor:pointer;font-size:.85rem;color:var(--text)}
+.connected-app-confirm-removal{padding:10px;border:1px solid var(--danger,var(--border));border-radius:8px}
+.connected-app-confirm-removal p{margin:0 0 8px}
+.connected-app-exclusions{min-width:0;margin-top:10px}
+.connected-app-exclusions>summary{cursor:pointer;font-size:.8rem}
+.connected-app-exclusions>div{display:grid;gap:8px;max-height:200px;overflow:auto;margin-block:8px}
+.integration-card .connected-app-exclusions label,.integration-card .mcp-server-list__actions label{display:flex;align-items:center;gap:8px}
+.integration-card .connected-app-exclusions input[type=checkbox],.integration-card .mcp-server-list__actions input[type=checkbox]{width:16px;height:16px;flex:0 0 16px;margin:0;padding:0;accent-color:var(--accent)}
+.integration-card .mcp-server-list>div{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;align-items:start}
+.integration-card .mcp-server-list__actions{flex:none;flex-wrap:wrap}
+.integration-card .mcp-server-list__actions select{flex:1 1 160px;width:auto}
+.integration-card .mcp-server-list .mcp-authentication:not([open]){display:block;padding-block:0}

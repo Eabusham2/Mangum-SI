@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LearningWorkspace } from "../src/renderer/src/LearningWorkspace";
 import { EvolutionWorkspace } from "../src/renderer/src/EvolutionWorkspace";
 import { UniversalSourcePicker } from "../src/renderer/src/UniversalSourcePicker";
+import { InitialLearningMaterials } from "../src/renderer/src/InitialLearningMaterials";
+import type { StarterMaterialsApi } from "../src/shared/starterMaterials";
 import type { BrainDocument, DatasetManifest } from "../src/shared/types";
 import type { LearningTask } from "../src/shared/learning";
 
@@ -94,6 +96,69 @@ describe("one Training & Evolution surface", () => {
       expect(surface).toContain(required);
     for (const removed of ["DatasetParserPicker", "Encoded source ledger", "source-ledger-pager", "memory-health", "upload-kind-actions", "Demo source encoded", "crawler-form"])
       expect(surface).not.toContain(removed);
+  });
+
+  it("prepares starter selections without learning, then sends only their host identities through the same Learn action", async () => {
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    const resource = { id: "staged-material", kind: "files" as const, label: "Selected images", itemCount: 1,
+      bytes: 8000, starterMaterial: { id: "images", tier: "small" as const } };
+    const saved = { id: "learn-material", brainId: "one", revision: 1, kind: "specific-learn", state: "queued",
+      sources: [], pendingQuestions: [], policy: { constraints: {}, instructions: "" }, phase: "queued", label: "Materials", epochs: 1 } as LearningTask;
+    const api = { start: vi.fn(async () => saved) } as never;
+    const data = { preview: vi.fn(), cancelPreview: vi.fn(), onPreviewProgress: vi.fn(() => () => {}),
+      discardBuildResource: vi.fn(async () => true) };
+    const owner = { cursor: 0, values: new Map<number, unknown>() };
+    const render = () => {
+      owner.cursor = 0; bridge.current = owner;
+      try { const outer = LearningWorkspace({ brainId: "one", api, data,
+        starterMaterials: {} as StarterMaterialsApi });
+        return (outer.type as (props: typeof outer.props) => ReactNode)(outer.props);
+      } finally { bridge.current = undefined; }
+    };
+    let tree = render(), chooser = nodes(tree).find(node => node.type === InitialLearningMaterials)!;
+    expect(chooser.props.phase).toBe("learn");
+    chooser.props.onAddResources([resource]);
+    expect((api as any).start).not.toHaveBeenCalled();
+    chooser.props.onBusyChange(true);
+    tree = render(); nodes(tree).find(node => node.type === "form")!.props.onSubmit({ preventDefault() {} });
+    await Promise.resolve(); expect((api as any).start).not.toHaveBeenCalled();
+    nodes(tree).find(node => node.type === InitialLearningMaterials)!.props.onBusyChange(false);
+    tree = render(); nodes(tree).find(node => node.type === "form")!.props.onSubmit({ preventDefault() {} });
+    await Promise.resolve(); await Promise.resolve();
+    expect((api as any).start).toHaveBeenCalledOnce();
+    expect((api as any).start).toHaveBeenCalledWith(expect.objectContaining({ brainId: "one",
+      inputs: [{ kind: "selection", selectionId: resource.id }] }));
+    expect(nodes(render()).find(node => node.type === InitialLearningMaterials)!.props.resources).toEqual([]);
+  });
+
+  it("preserves a selected material when scoped removal fails", async () => {
+    const owner = { cursor: 0, values: new Map<number, unknown>() };
+    const resource = { id: "keep-on-error", kind: "files" as const, label: "Material", itemCount: 1 };
+    const data = { preview: vi.fn(), cancelPreview: vi.fn(), onPreviewProgress: vi.fn(() => () => {}),
+      discardBuildResource: vi.fn(async () => { throw new Error("Resource is already owned"); }) };
+    const render = () => {
+      owner.cursor = 0; bridge.current = owner;
+      try { const outer = LearningWorkspace({ brainId: "one", data, starterMaterials: {} as StarterMaterialsApi });
+        return (outer.type as (props: typeof outer.props) => ReactNode)(outer.props);
+      } finally { bridge.current = undefined; }
+    };
+    nodes(render()).find(node => node.type === InitialLearningMaterials)!.props.onAddResources([resource]);
+    nodes(render()).find(node => node.type === InitialLearningMaterials)!.props.onRemoveResources([resource.id]);
+    await Promise.resolve(); await Promise.resolve();
+    const tree = render();
+    expect(nodes(tree).find(node => node.type === InitialLearningMaterials)!.props.resources).toEqual([resource]);
+    expect(nodes(tree).find(node => node.props.role === "alert")!.props.children).toBe("Resource is already owned");
+  });
+
+  it("stages initial pasted text through the shared source API and keeps its draft on failure", () => {
+    const app = readFileSync("src/renderer/src/App.tsx", "utf8");
+    const handler = app.slice(app.indexOf("const addInitialText ="), app.indexOf("const removeInitialResource ="));
+    expect(handler).toContain("window.omni.data.stageBuildText(draft)");
+    expect(handler).toContain("initialResources: [...current.initialResources, resource]");
+    expect(handler).toContain('setInitialText(current => current === draft ? "" : current)');
+    expect(handler.indexOf("setInitialText")).toBeLessThan(handler.indexOf("catch (error)"));
+    expect(handler.slice(handler.indexOf("catch (error)"))).not.toContain("setInitialText(");
+    expect(handler).not.toContain("userProfile");
   });
 
   it("keeps parent progress callbacks stable across ordinary output and notice updates", () => {

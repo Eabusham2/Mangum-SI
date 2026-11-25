@@ -6,6 +6,7 @@ import {
   type AppearancePreferences,
   type ResolvedColorScheme
 } from "../../shared/types";
+import { APP_APPEARANCE_MODES, APP_APPEARANCE_PALETTES, APP_APPEARANCE_LAYOUTS } from "../../shared/appSettings";
 
 export const APPEARANCE_STORAGE_KEY = "omni.appearance.v1";
 
@@ -17,23 +18,9 @@ export interface AppearancePack {
   layout: AppearanceLayout;
 }
 
-export const APPEARANCE_MODES: ReadonlyArray<AppearanceMode> = [
-  "system",
-  "light",
-  "dark"
-];
-export const APPEARANCE_PALETTES: ReadonlyArray<AppearancePalette> = [
-  "violet",
-  "graphite",
-  "spectrum",
-  "aqua"
-];
-export const APPEARANCE_LAYOUTS: ReadonlyArray<AppearanceLayout> = [
-  "standard",
-  "classic",
-  "expressive",
-  "glass"
-];
+export const APPEARANCE_MODES: ReadonlyArray<AppearanceMode> = APP_APPEARANCE_MODES;
+export const APPEARANCE_PALETTES: ReadonlyArray<AppearancePalette> = APP_APPEARANCE_PALETTES;
+export const APPEARANCE_LAYOUTS: ReadonlyArray<AppearanceLayout> = APP_APPEARANCE_LAYOUTS;
 
 export const APPEARANCE_PACKS: ReadonlyArray<AppearancePack> = [
   {

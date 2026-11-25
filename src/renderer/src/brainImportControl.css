@@ -1,0 +1,15 @@
+/* This expandable form can appear at either edge of Home's wrapped actions.
+   Keep it in flow, rather than inheriting Export's right-anchored popover. */
+.library-export-menu.brain-import-menu[open] { position: relative; width: min(360px, 100%); min-width: 0; }
+.library-export-options.brain-import-menu__body { position: relative; inset: auto; width: 100%; margin-block-start: 6px; max-height: min(55vh, 480px); overflow: auto; }
+.library-hero__actions:has(.brain-import-menu) { align-items: flex-start; flex-wrap: wrap; }
+.library-hero:has(.brain-import-menu[open]) { overflow: visible; }
+.brain-import-menu__form { display: grid; gap: 9px; padding: 8px; }
+.brain-import-menu__form label { display: grid; gap: 5px; color: var(--text-2); font-size: 12px; }
+.brain-import-menu__form input { min-width: 0; width: 100%; padding: 7px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); }
+.brain-import-menu__progress { display: grid; gap: 6px; padding: 8px; color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+.brain-import-menu__progress > div { display: flex; gap: 6px; }
+.brain-import-menu__body > p { margin: 8px; color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .library-export-menu.brain-import-menu[open] { flex-basis: 100%; }
+}

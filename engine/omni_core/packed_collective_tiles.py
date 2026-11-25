@@ -147,11 +147,11 @@ class PackedColumnCollective:
                     count, grew = c._objects(c._phase(update))[0]
                     if count:
                         changed_owners.add(name)
-                    block = c._phase(lambda: packed[start:start+1, first:last].detach().to(device).clone())
-                    states = c._phase(lambda: connections[start:start+1, column:column+columns].detach().to(device).clone())
-                    if c.context.distributed:
-                        dist.broadcast(block, src=0)
-                        dist.broadcast(states, src=0)
+                    fields, slot = c._phase(lambda: c._packed_wire_buffers((
+                        packed[start:start+1, first:last].detach(),
+                        connections[start:start+1, column:column+columns].detach()), device))
+                    block, states = fields
+                    c._broadcast_packed_bytes(fields, slot)
 
                     def install():
                         replacement = block.to(packed.device)

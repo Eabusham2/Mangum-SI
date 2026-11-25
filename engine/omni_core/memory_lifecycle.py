@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from .paged_assembly_view import PagedAssemblyView
 from .paged_neuron_metadata import PagedNeuronMetadata
+from .basic_substrate import basic_substrate_lifecycle, plain_basic_memory
 
 
 def _iso_now() -> str:
@@ -835,6 +836,7 @@ class OrganicMemoryLifecycle:
         )
         return str(self.afterimage_items[-1]["id"])
 
+    @basic_substrate_lifecycle
     def settle(
         self,
         *,
@@ -986,7 +988,10 @@ class OrganicMemoryLifecycle:
             # ordinary decay; it is never switched on by crossing a category.
             if scores["reinforcement"] > 0.0:
                 self.reinforcement_events += 1
-                for synapse in related_synapses:
+                plain_memory = plain_basic_memory(memory)
+                if plain_memory is not None:
+                    plain_memory.reinforce_contacts(related_synapses, scores["reinforcement"], salience)
+                for synapse in (() if plain_memory is not None else related_synapses):
                     synapse["stability"] = min(
                         20.0,
                         float(synapse.get("stability", 0.0))

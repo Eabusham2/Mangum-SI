@@ -13,6 +13,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from .acceleration import acceleration_enabled
 from .operation_auto_registry import PRIVATE_OPERATION
 from .whole_path_scheduler import (current_owned_path, owned_phase,
     request_qualification_gate, world_effect_barrier)
@@ -22,7 +23,14 @@ _EVENT_TYPE = threading.Event
 _CALLBACKS = ("stream_callback", "cancel_check", "steer_check", "tool_observation_provider",
     "chat_control_callback", "suspension_check", "suspend_callback")
 _STAGES = frozenset({"routing-forward", "action-readout", "structured-action-arguments",
-    "voluntary-ponder", "ponder-self-report", "branch-action-arguments", "reply-finalization"})
+    "voluntary-ponder", "ponder-self-report", "branch-action-arguments", "best-work-feedback", "reply-finalization"})
+
+
+def inference_thread_stopped():
+    """Read already-bound request Events only, never tick a world callback."""
+    planner = _REPLY.get()
+    flags = getattr(planner, "flags", None)
+    return bool(type(flags) is ReplyControlFlags and flags.is_set())
 
 
 class _WorldCallback:
@@ -59,7 +67,6 @@ class ReplyControlFlags:
 
     def is_set(self):
         return not self.current() or any(flag.is_set() for flag in self.events)
-
 
 def bind_reply_controls(brain, request_id, turn_id, *, sessions, key, session, cancellation):
     """Worker-only binding; no new Event, clear/reset or inherited authority."""
@@ -209,7 +216,7 @@ def owned_reply(method):
             if name in bound.arguments: bound.arguments[name] = world_callback(bound.arguments[name])
         path = current_owned_path()
         planner = None
-        if path is not None and path.operation == "chat":
+        if acceleration_enabled() and path is not None and path.operation == "chat":
             try:
                 if path.scheduler.ops.brain is brain: planner = ReplyExecutionPlanner(brain, path)
             except (AttributeError, RuntimeError): pass
@@ -234,6 +241,8 @@ def dispatch_reply_sample(decoder, *, use_cache, resumed, allowed, window, cue, 
     """Choose a real compatible consumer; no saved output or tool is replayed."""
     if PRIVATE_OPERATION.get():
         raise RuntimeError("private operation cannot replay a generation frontier")
+    if not acceleration_enabled():
+        with world_effect_barrier(): return ordinary()
     shared = dict(window=window, cue=cue, cache=cache, **kwargs)
     planner = current_reply_planner()
     if planner is not None:
@@ -248,3 +257,11 @@ def dispatch_reply_sample(decoder, *, use_cache, resumed, allowed, window, cue, 
                 fallback=ordinary, fallback_after_boundary=ordinary_after_boundary),
             fallback_after_boundary=ordinary_after_boundary),
         fallback_after_boundary=ordinary_after_boundary)
+
+
+# A reused ordinary prefix may omit only pure flags/default cancellation reads.
+# Pin this existing wrapper before extensions can add hidden callback effects.
+from .exact_prefix_reuse import _register_canonical_pure as _register_prefix_callback
+_register_prefix_callback(_WorldCallback)
+from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+_register_pure_helpers(globals())

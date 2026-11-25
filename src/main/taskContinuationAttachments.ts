@@ -1,5 +1,5 @@
 import type { BrainRepository } from "./brainRepository";
-import type { TaskAttachmentService } from "./taskAttachmentService";
+import { createTaskMediaSelection, requireWholeTaskMediaArguments, type TaskAttachmentActionContext, type TaskAttachmentService } from "./taskAttachmentService";
 import { TaskAttachmentStore } from "./taskAttachmentStore";
 import { TaskContinuationScopeStore, type TaskContinuationResumeProof, type TaskContinuationScopeSnapshot,
   type WarmTaskAttachmentTransfer } from "./taskContinuationScope";
@@ -62,10 +62,19 @@ export class TaskContinuationAttachments {
     return Boolean((await this.store(brainId, turnId)).snapshot(turnId));
   }
 
-  async validateCurrentInput(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal): Promise<void> {
+  async validateCurrentInput(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal,
+    options?: { activeLocalScopeOnly: true }): Promise<void> {
     signal?.throwIfAborted();
-    if (this.inheritedFiles?.validateInput(brainId, turnId, inputSha256)) return;
+    if (options?.activeLocalScopeOnly) {
+      if (this.inheritedFiles?.has(brainId, turnId)) throw new Error("Inherited file authority cannot enter an original active same-owner file scope.");
+    } else if (this.inheritedFiles?.validateInput(brainId, turnId, inputSha256)) return;
     const { snapshot } = await this.scope(brainId, turnId, signal);
+    // scope() already verifies active state, current attention epoch, and the
+    // durable alias/guard. Private search cannot activate or import a scope.
+    if (options?.activeLocalScopeOnly && (!snapshot || snapshot.record.brainId !== brainId ||
+        snapshot.record.successorTurnId !== turnId || snapshot.activation?.inherited || snapshot.aliases.some(alias => alias.custody.length > 0))) {
+      throw new Error("The saved private search requires its original active same-owner file scope.");
+    }
     if (snapshot && snapshot.record.successorInputSha256 !== inputSha256) throw new Error("This continued task ID belongs to a different immutable current input.");
   }
 
@@ -163,9 +172,23 @@ export class TaskContinuationAttachments {
     return result;
   }
 
-  async execute(brainId: string, turnId: string | undefined, action: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  private async resolveMediaForTask(brainId: string, turnId: string, attachmentId: string, signal: AbortSignal): Promise<ChatTaskAttachmentResolved> {
+    const { store, snapshot } = await this.scope(brainId, turnId, signal);
+    const own = (await this.base.handlesForTurn(brainId, turnId)).find(file => file.id === attachmentId);
+    const alias = snapshot?.aliases.find(file => file.attachmentId === attachmentId);
+    if (!own && !alias?.owningTurnId) throw new Error("This media is outside the actual continued task; unrelated history and unsent files are unavailable.");
+    await this.recheck(brainId, snapshot, store, signal);
+    const attachment = await this.base.resolveForTurn(brainId, own ? turnId : alias!.owningTurnId!, attachmentId, signal);
+    if (attachment.manifestSha256 !== (own?.manifestSha256 ?? alias!.manifestSha256)) throw new Error("The selected task media changed its original binding.");
+    await this.recheck(brainId, snapshot, store, signal);
+    return attachment;
+  }
+
+  async execute(brainId: string, turnId: string | undefined, action: string, args: Record<string, unknown>, signal: AbortSignal,
+    context?: TaskAttachmentActionContext): Promise<unknown> {
     if (!turnId) throw new Error("Task attachments require the actual owning chat turn.");
-    if (action !== "list" && action !== "read") throw new Error("Unknown task attachment action.");
+    if (action !== "list" && action !== "read" && action !== "inspect") throw new Error("Unknown task attachment action.");
+    if (action === "inspect") requireWholeTaskMediaArguments(args);
     if (args.entryPath !== undefined && typeof args.entryPath !== "string") throw new Error("Folder entryPath must be a string.");
     if (this.inheritedFiles?.has(brainId, turnId)) {
       const references = await this.inheritedFiles.references(brainId, turnId, signal);
@@ -176,6 +199,11 @@ export class TaskContinuationAttachments {
       }
       const attachmentId = typeof args.attachmentId === "string" ? args.attachmentId : references.length === 1 ? references[0]!.attachmentId : undefined;
       if (!attachmentId) throw new Error("Choose one exact reviewed inherited task attachment.");
+      if (action === "inspect") {
+        const selected = await this.inheritedFiles.inspect(brainId, turnId, attachmentId, signal);
+        signal.throwIfAborted();
+        return createTaskMediaSelection(brainId, turnId, context, selected.attachment, selected.inheritedTask);
+      }
       if (args.offset !== undefined && typeof args.offset !== "number" || args.maxBytes !== undefined && typeof args.maxBytes !== "number") throw new Error("Attachment read range must use safe integers.");
       return this.inheritedFiles.read(brainId, turnId, attachmentId, args.offset as number | undefined, args.maxBytes as number | undefined, signal, args.entryPath as string | undefined);
     }
@@ -185,6 +213,8 @@ export class TaskContinuationAttachments {
     if (action === "list") return { attachments };
     const attachmentId = typeof args.attachmentId === "string" ? args.attachmentId : attachments.length === 1 ? attachments[0]!.id : undefined;
     if (!attachmentId) throw new Error("Choose one attachmentId from the current continued task before reading.");
+    if (action === "inspect") return createTaskMediaSelection(brainId, turnId, context,
+      await this.resolveMediaForTask(brainId, turnId, attachmentId, signal));
     if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isSafeInteger(args.offset)) ||
         args.maxBytes !== undefined && (typeof args.maxBytes !== "number" || !Number.isSafeInteger(args.maxBytes))) throw new Error("Attachment read range must use safe integers.");
     return this.readForTask(brainId, turnId, attachmentId, args.offset as number | undefined, args.maxBytes as number | undefined, signal, args.entryPath as string | undefined);

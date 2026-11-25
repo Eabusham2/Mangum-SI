@@ -39,7 +39,7 @@ ADJACENCY_INDEX_FORMAT = "omni-substrate-adjacency-bloom"
 ADJACENCY_INDEX_VERSION = 1
 ADJACENCY_BLOOM_BITS = 8_192
 ADJACENCY_BLOOM_HASHES = 6
-INSPECTION_DISK_RESERVE_BYTES = 20 * 1024**3
+INSPECTION_DISK_RESERVE_BYTES = 0
 _KINDS = ("assemblies", "neurons", "synapses")
 _BANDS = ("high", "medium", "quiet")
 
@@ -1410,6 +1410,17 @@ def query_persisted_substrate(
     dirty or mismatched live state is rejected before any shard query.
     """
 
+    from .inspection_resources import current_inspection_resources
+    admit, cancelled = current_inspection_resources()
+    if admit is not None and _committed_source is None:
+        from .whole_brain_catalog import read_owned_json
+        metadata, _ = read_owned_json(engine_directory, "brain.json", admit=admit, cancelled=cancelled)
+        if "basicNativeDomain" in metadata:
+            from .basic_cortical_inspection import query_basic_substrate
+            return query_basic_substrate(engine_directory, expected_brain_id, query, metadata=metadata, expected_live=expected_live)
+        if (metadata.get("mutable_state") or {}).get("format") == "omni-ultra-native-neural-component":
+            from .ultra_substrate_inspection import query_ultra_substrate
+            return query_ultra_substrate(engine_directory, expected_brain_id, query, metadata=metadata, expected_live=expected_live)
     view = PersistedSubstrateView.open(engine_directory, expected_brain_id, _committed_source=_committed_source)
     if expected_live is not None:
         require_current_substrate_generation(view, expected_live)

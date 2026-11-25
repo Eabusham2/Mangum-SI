@@ -5,6 +5,18 @@ import { architectureMutationPolicy, normalizeCompatibleArchitectureMutation } f
 import { cleanGeometryHoldouts } from "../src/main/evolutionController";
 
 describe("compatible native architecture operation protocol", () => {
+  it("preserves only explicit bounded leaf paths for width/head changes and copies their source array", () => {
+    const path = ["left", "inner🧠"];
+    const normalized = normalizeCompatibleArchitectureMutation({ mutation: "resize-width", dModel: 6, nHeads: 3, regionPath: path });
+    path[0] = "changed";
+    expect(normalized).toEqual({ mutation: "resize-width", dModel: 6, nHeads: 3, regionPath: ["left", "inner🧠"] });
+    expect(normalizeCompatibleArchitectureMutation({ mutation: "repartition-heads", nHeads: 2, regionPath: ["left"] }))
+      .toEqual({ mutation: "repartition-heads", nHeads: 2, regionPath: ["left"] });
+    for (const bad of [[], [""], [true], ["bad\0name"], ["\ud800"], ["x".repeat(4097)], Array(129).fill("a")]) {
+      expect(() => normalizeCompatibleArchitectureMutation({ mutation: "resize-width", dModel: 6, regionPath: bad })).toThrow(/regionPath/);
+    }
+    expect(() => normalizeCompatibleArchitectureMutation({ mutation: "grow-depth", addLayers: 1, regionPath: ["left"] })).toThrow(/Unsupported/);
+  });
   it("admits typed depth/router/region growth without silently using expert growth", () => {
     expect(normalizeCompatibleArchitectureMutation({ mutation: "grow-depth", addLayers: 2 })).toEqual({ mutation: "grow-depth", addLayers: 2 });
     expect(normalizeCompatibleArchitectureMutation({ mutation: "grow-router", addNeurons: 64 })).toEqual({ mutation: "grow-router", addNeurons: 64 });

@@ -14,6 +14,7 @@ import functools
 import math
 import mmap
 import os
+import stat
 import threading
 import tempfile
 import time
@@ -26,13 +27,39 @@ from typing import Any, Callable, Iterator, Optional
 
 import torch
 
-from .bounded_tensor_io import TRANSFER_BYTES, BoundedTensorFile, atomic_save_tensors_bounded
+from .bounded_tensor_io import (TRANSFER_BYTES, BoundedTensorFile, atomic_save_tensors_bounded,
+    _OwnedTensorPublication, _begin_owned_tensor_publication)
 from .packed_collective_hooks import packed_row_owner
 from .regional_execution import canonical_device, regional_group_admission, transient_regional_limits
+from .native_projection_construction import construct_native_projection
 
 
 _CONSTRUCTION = contextvars.ContextVar("omni_native_core_construction", default=None)
+_ACTIVITY_OBSERVATION = contextvars.ContextVar("omni_native_activity_observation", default=True)
+_ROUTER_TRANSMISSION_OBSERVATION = contextvars.ContextVar("omni_router_transmission_observation", default=True)
 _MAPPED_PAGERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def suppress_native_activity_observation():
+    """A private arithmetic comparison is not visible brain-map activity."""
+    token = _ACTIVITY_OBSERVATION.set(False)
+    try:
+        yield
+    finally:
+        _ACTIVITY_OBSERVATION.reset(token)
+
+
+@contextmanager
+def suppress_router_transmission_observation():
+    """Only this calibration lane (including joined workers) is invisible."""
+    token = _ROUTER_TRANSMISSION_OBSERVATION.set(False)
+    try: yield
+    finally: _ROUTER_TRANSMISSION_OBSERVATION.reset(token)
+
+
+def router_transmission_observation_enabled():
+    return _ROUTER_TRANSMISSION_OBSERVATION.get()
 
 
 def shared_native_residency_budget(readings, *, baseline_bytes: int, current_core_heap_bytes: int = 0):
@@ -51,6 +78,13 @@ def shared_native_residency_budget(readings, *, baseline_bytes: int, current_cor
         live = int(readings["availableMemoryBytes"]) - int(readings.get("ramReserveBytes") or 0)
     if resident is not None:
         live = min(live, selected - int(resident))
+    if readings.get("separateOwnerMemoryAccounting"):
+        global_room, owner_room = readings.get("globalRamHeadroomBytes"), readings.get("ownerRamHeadroomBytes")
+        if (readings.get("globalMemoryAccountingVerified") is not True
+                or type(global_room) is not int or type(owner_room) is not int):
+            live = 0
+        else:
+            live = min(live, max(0, global_room), max(0, owner_room))
     if readings.get("ramAdmissionVerified") is False:
         live = 0
     return {
@@ -75,6 +109,161 @@ class _Map:
     dirty: bool = False
 
 
+def _native_file_identity(info):
+    birth = getattr(info, "st_birthtime_ns", None)
+    if birth is None and hasattr(info, "st_birthtime"):
+        birth = int(info.st_birthtime * 1e9)
+    return info.st_dev, info.st_ino, birth
+
+
+def _native_no_link(info, *, directory=False):
+    return (not stat.S_ISLNK(info.st_mode)
+        and not int(getattr(info, "st_file_attributes", 0)) & 0x400
+        and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+
+
+def _native_open_file_proof(path, *, parent=None):
+    """Read-only no-link validation; NT proofs must share rename/deletion."""
+    if os.name == "nt":
+        import msvcrt
+        from .root_metadata_publication import _nt_open, _nt_close
+        api, handle = _nt_open(path, directory=False)
+        try: return msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        except BaseException:
+            _nt_close(api, handle)
+            raise
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path.name, flags, dir_fd=parent) if parent is not None else os.open(path, flags)
+
+
+@contextmanager
+def _native_parent(path):
+    """Anchor this specific parent without banning legitimate ancestor aliases."""
+    before = path.parent.lstat()
+    if not _native_no_link(before, directory=True):
+        raise ValueError("native spill parent is not a real directory")
+    descriptor = None
+    try:
+        if os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
+            descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            if _native_file_identity(os.fstat(descriptor)) != _native_file_identity(before):
+                raise ValueError("native spill parent changed during open")
+        yield descriptor, _native_file_identity(before)
+    finally:
+        if descriptor is not None: os.close(descriptor)
+
+
+@dataclass
+class _NativeFileReceipt:
+    """Private create-FD receipt; serialized paths cannot issue one."""
+    path: Path
+    identity: Optional[tuple] = None
+    parent_identity: Optional[tuple] = None
+    size: Optional[int] = None
+    unlinked: bool = False
+    mapping_closed: bool = False
+    backing_acknowledged: bool = False
+    unopened_lease_only: bool = False
+
+    def capture(self, descriptor):
+        info = os.fstat(descriptor)
+        if not _native_no_link(info):
+            raise ValueError("created native spill is not a single-link regular file")
+        self.identity, self.size = _native_file_identity(info), info.st_size
+        with _native_parent(self.path) as (parent, identity):
+            self.parent_identity = identity
+            current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else self.path.lstat()
+            if not self.matches(current):
+                raise ValueError("created native spill path no longer names its original file")
+
+    def matches(self, info):
+        return (self.identity is not None and _native_no_link(info)
+            and _native_file_identity(info) == self.identity and info.st_size == self.size)
+
+    def resized(self, descriptor, expected):
+        info = os.fstat(descriptor)
+        if not _native_no_link(info) or _native_file_identity(info) != self.identity or info.st_size != expected:
+            raise ValueError("native spill allocation changed its created file")
+        self.size = expected
+
+    def current(self):
+        try:
+            with _native_parent(self.path) as (parent, identity):
+                if identity != self.parent_identity or self.unlinked: return False
+                current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else self.path.lstat()
+                return self.matches(current)
+        except InterruptedError: raise
+        except (OSError, ValueError): return False
+
+    def unlink(self):
+        if self.identity is None or self.parent_identity is None: return False
+        if self.unlinked:
+            # A retry only releases the original quota; it can never delete a
+            # new file subsequently installed at this already-unlinked name.
+            try: self.path.lstat()
+            except FileNotFoundError: return True
+            except OSError: return False
+            return False
+        try:
+            with _native_parent(self.path) as (parent, identity):
+                if identity != self.parent_identity: return False
+                try:
+                    current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else self.path.lstat()
+                except FileNotFoundError:
+                    # Absence is not evidence that our inode was unlinked:
+                    # it may have been renamed outside its original namespace.
+                    return False
+                if self.unlinked or not self.matches(current): return False
+                descriptor = _native_open_file_proof(self.path, parent=parent)
+                observed_unlink = False
+                try:
+                    observed = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False) if parent is not None else self.path.lstat()
+                    if not self.matches(os.fstat(descriptor)) or not self.matches(observed): return False
+                    if parent is None and _native_file_identity(self.path.parent.lstat()) != identity: return False
+                    try:
+                        if parent is not None: os.unlink(self.path.name, dir_fd=parent)
+                        else: self.path.unlink()
+                    except BaseException as error:
+                        # An interrupted return can follow a completed unlink.
+                        # An absent name is insufficient: only the original
+                        # held inode can distinguish that from a rename.
+                        try:
+                            original = os.fstat(descriptor)
+                            observed_unlink = (_native_file_identity(original) == self.identity
+                                and original.st_nlink == 0)
+                        except BaseException as observation:
+                            try: error.cleanup_error = observation
+                            except BaseException: pass
+                        raise
+                    self.unlinked = True
+                    return True
+                finally:
+                    os.close(descriptor)
+                    # This newly observed path grants no retirement if the
+                    # proof descriptor itself did not acknowledge closure.
+                    if observed_unlink: self.unlinked = True
+        except InterruptedError: raise
+        except (OSError, ValueError): return False
+
+
+def _keep_native_spill_stop(error, cleanup, owner):
+    if not isinstance(error, InterruptedError):
+        from .working_attention_paging import WorkingAttentionCancelled
+        if not isinstance(error, WorkingAttentionCancelled): return False
+    error.cleanup_error = cleanup
+    error.cleanup_retirement_owner = owner
+    return True
+
+
+def _native_mapping_closed(receipt, quota):
+    receipt.mapping_closed = True
+    # Closing an mmap is not proof that an externally moved backing file no
+    # longer exists. Keep its held ledger charge on an unknown/replaced path.
+    if receipt.unlinked or receipt.current():
+        quota.backing_closed()
+        receipt.backing_acknowledged = True
+
+
 @dataclass
 class _Owner:
     cold: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -91,6 +280,98 @@ class _Owner:
     learned_tokens: dict[str, tuple[int, int]] = field(default_factory=dict)
     scoped_learning_revision: int = 0
     scoped_learning_observers: int = 0
+    # Strong, private receipts keep an explicitly borrowed CPU owner pinned
+    # until its actual caller closes it; garbage collection is not an ACK.
+    cpu_source_pins: set = field(default_factory=set)
+
+
+_CPU_SOURCE_PIN_KEY = object()
+
+
+def _cpu_source_bindings(module, owner):
+    buffers = module.__dict__.get("_buffers")
+    excluded = module.__dict__.get("_non_persistent_buffers_set")
+    cached = module.__dict__.get("_native_cached_buffers", ())
+    if (type(buffers) is not dict or type(excluded) is not set
+            or type(cached) not in (tuple, list, set, frozenset)
+            or any(type(name) is not str for name in buffers)):
+        raise RuntimeError("CPU source pin lost its registered buffer dictionary")
+    current = {name: value for name, value in buffers.items()
+        if isinstance(value, torch.Tensor) and (name not in excluded or name in cached)}
+    if set(current) != set(owner.cold):
+        raise RuntimeError("CPU source pin lost its exact registered buffer closure")
+    values, bindings = [], []
+    for name in sorted(current):
+        value = current[name]
+        if (type(value) is not torch.Tensor or value is not owner.cold[name]
+                or value.device.type != "cpu" or value.layout != torch.strided
+                or not value.is_contiguous() or value.is_conj() or value.is_neg()):
+            raise RuntimeError("CPU source pin requires the original contiguous CPU buffers")
+        storage = value.untyped_storage()
+        values.append((name, value))
+        bindings.append((name, id(value), storage._cdata, storage.nbytes(), str(value.dtype),
+            tuple(value.shape), tuple(value.stride()), value.storage_offset(), int(value._version)))
+    return tuple(values), tuple(bindings)
+
+
+class _NativeCpuSourcePin:
+    """Residency receipt only, not raw-byte integrity or a neural grant.
+
+    No method refreshes budgets, allocates tensors, invokes resource callbacks
+    or changes residency. The caller must separately fence and authenticate
+    the bytes before callback-producing admission or native computation.
+    """
+    def __init__(self, key, pager, module, owner, name, policy, buffers, bindings):
+        if key is not _CPU_SOURCE_PIN_KEY:
+            raise TypeError("CPU source pins require their actual pager issuer")
+        self._pager, self._module, self._owner = pager, module, owner
+        self._name, self._policy, self._buffers, self._bindings = name, policy, buffers, bindings
+        self._thread, self._active, self._closed = threading.get_ident(), False, False
+
+    @property
+    def buffers(self):
+        self.require()
+        return self._buffers
+
+    @property
+    def owner_name(self):
+        self.require()
+        return self._name
+
+    def _registered(self):
+        if (not self._active or self._closed or threading.get_ident() != self._thread
+                or self._pager._closed or self._pager._owners.get(self._module) is not self._owner
+                or self not in self._owner.cpu_source_pins or self._owner.pins < 1
+                or self._pager.shared_resource_policy is not self._policy):
+            raise RuntimeError("CPU source pin lost its original registered residency receipt")
+
+    def require(self):
+        with self._pager._lock:
+            self._registered()
+            if (not self._owner.loaded or self._owner.device is not None or self._owner.name != self._name
+                    or self._module.__dict__.get("_native_core_pager") is not self._pager
+                    or _cpu_source_bindings(self._module, self._owner)[1] != self._bindings):
+                raise RuntimeError("CPU source pin changed its original loaded owner/buffers")
+        return self
+
+    def close(self):
+        if self._closed: return
+        try:
+            with self._pager._lock:
+                self._registered()
+                # Cleanup retires only THIS receipt, even if the bytes have
+                # drifted. It never qualifies the source or unpins a peer.
+                remaining = self._owner.pins - 1
+                self._owner.cpu_source_pins.remove(self)
+                self._owner.pins = remaining
+                self._active, self._closed = False, True
+        except BaseException as error:
+            error.retirement_owner = self
+            raise
+
+    def __enter__(self): return self.require()
+
+    def __exit__(self, *_error): self.close()
 
 
 def current_native_core_pager() -> Optional["NativeCorePager"]:
@@ -120,6 +401,9 @@ def paged_projection_call(method):
             result = method(self, *args, **kwargs)
             pager = getattr(self, "_native_core_pager", None)
             if method.__name__ == "forward" and pager is not None:
+                # Retain the original call even with no viewport. Python
+                # observers can attach effects at this exact entry point;
+                # proving their absence costs more than the tiny old elision.
                 pager.observe_output(self, activity, result)
             return result
     return wrapped
@@ -127,6 +411,13 @@ def paged_projection_call(method):
 
 class NativePackedModuleMixin:
     """Projection allocation/movement hooks, inert outside native construction."""
+
+    def __new__(cls, *arguments, **keywords):
+        if getattr(cls, "ternary_eligible", False):
+            replacement = construct_native_projection(cls, arguments, keywords)
+            if replacement is not NotImplemented:
+                return replacement
+        return super().__new__(cls)
 
     def _init_native_paging(self) -> None:
         context = _CONSTRUCTION.get()
@@ -278,6 +569,11 @@ class NativeCorePager:
         self._last_budget_refresh = 0.0
         self._budget_status: dict[str, Any] = {}
         self._owned_files: set[Path] = set()
+        self._owned_file_receipts: dict[Path, _NativeFileReceipt] = {}
+        self._pending_mapping_closes: list[tuple[Any, _NativeFileReceipt]] = []
+        self._pending_promotion_ram = None
+        self._releasing_promotion_ram = False
+        self._session_directory_identity = None
         self._mapping_handles: list[tuple[Any, int, Path]] = []
         self._closed = False
         self._close_status: dict[str, Any] = {}
@@ -309,8 +605,8 @@ class NativeCorePager:
                     owner.cold.clear()
                     owner.maps.clear()
                     del self._owners[module]
-                unlinked = sum(int(self._unlink_owned_page(path))
-                               for path in tuple(self._owned_files - prior_files))
+                unlinked = sum(int(self._unlink_owned_page(path)) for path in tuple(self._owned_files - prior_files)
+                    if not getattr(self._owned_file_receipts.get(path), "unopened_lease_only", False))
                 self._close_status["failedConstructionCleanup"] = {
                     "filesUnlinked": unlinked, "checkpointDeleted": False,
                     "mappingForceClosed": False,
@@ -374,6 +670,9 @@ class NativeCorePager:
         byte_count = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         if byte_count == 0:
             return torch.empty(shape, dtype=dtype)
+        # Allocate the holder before asking for a spill promise. Until the
+        # actual returned descriptor is captured, it authorizes no unlink.
+        receipt = _NativeFileReceipt(self.directory.absolute())
         # Account for sparse-file promises, not just currently allocated
         # blocks. This is conservative while a load is still filling maps.
         promised = sum(max(0, page.byte_count - self._page_allocated_bytes(page)[0])
@@ -389,38 +688,80 @@ class NativeCorePager:
             path = self.directory / (uuid.uuid4().hex + ".packed-page")
             reserve = getattr(self.shared_resource_policy, "reserve_spill", None)
             quota = reserve(((byte_count + 65535) // 65536) * 65536, "native packed model spill") if callable(reserve) else None
-        if quota is not None:
-            quota.bind_path(path)
-        try:
-            descriptor = quota.open() if callable(getattr(quota, "open", None)) else os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except BaseException:
-            if quota is not None:
-                quota.release()
-            raise
-        try:
-            if hasattr(os, "posix_fallocate"):
-                os.posix_fallocate(descriptor, 0, byte_count)
-            else:
-                os.ftruncate(descriptor, byte_count)
-            mapping = mmap.mmap(descriptor, byte_count, access=mmap.ACCESS_WRITE)
-        except BaseException:
-            os.close(descriptor)
-            path.unlink(missing_ok=True)
-            if quota is not None:
-                quota.release()
-            raise
-        os.close(descriptor)
-        if quota is not None:
-            try:
-                quota.commit(path=path, promised_bytes=byte_count, retain_open_backing=True)
-            except BaseException:
-                mapping.close()
-                path.unlink(missing_ok=True)
-                quota.release()
-                raise
-            self._quota_leases[path] = quota
-            weakref.finalize(mapping, quota.backing_closed)
+        receipt.path = path.absolute()
         self._owned_files.add(path)
+        self._owned_file_receipts[path] = receipt
+        if quota is not None: self._quota_leases[path] = quota
+        open_attempted = False
+        try:
+            if quota is not None: quota.bind_path(path)
+            opener = getattr(quota, "open", None)
+            open_attempted = True
+            descriptor = opener() if callable(opener) else os.open(str(path),
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except BaseException as error:
+            try: path.lstat()
+            except FileNotFoundError:
+                # Only an admission known to have failed BEFORE open may
+                # retry as a lease-only holder. Absence after an unknown
+                # opener is not a returned inode or a deletion proof.
+                receipt.unopened_lease_only = quota is not None and not open_attempted
+                try:
+                    if receipt.unopened_lease_only:
+                        retired = self._release_unopened_page_lease(path, quota)
+                    else:
+                        if quota is not None: quota.release()
+                        retired = True
+                except BaseException as cleanup:
+                    cleanup.retirement_owner = self
+                    if not _keep_native_spill_stop(error, cleanup, self): raise cleanup from error
+                else:
+                    if retired: self._forget_owned_page(path)
+                    else: error.retirement_owner = self
+            except OSError:
+                error.retirement_owner = self
+            else:
+                # A failed opener supplied no genuine file descriptor. Keep
+                # any promise, but never infer deletion authority from a path.
+                error.retirement_owner = self
+            raise
+        mapping = None
+        try:
+            try:
+                receipt.capture(descriptor)
+                if path.parent.absolute() == self.directory.absolute() and self._session_directory_identity is None:
+                    self._session_directory_identity = receipt.parent_identity
+                if hasattr(os, "posix_fallocate"):
+                    os.posix_fallocate(descriptor, 0, byte_count)
+                else:
+                    os.ftruncate(descriptor, byte_count)
+                receipt.resized(descriptor, byte_count)
+                mapping = mmap.mmap(descriptor, byte_count, access=mmap.ACCESS_WRITE)
+                if quota is not None: weakref.finalize(mapping, _native_mapping_closed, receipt, quota)
+            except BaseException:
+                # Partial truncation is still the same actual created inode.
+                # Refresh its known size from that FD, never from pathname data.
+                if receipt.identity is not None:
+                    receipt.resized(descriptor, os.fstat(descriptor).st_size)
+                raise
+            finally: os.close(descriptor)
+            if not receipt.current(): raise ValueError("native spill changed before page publication")
+            if quota is not None:
+                quota.commit(path=path, promised_bytes=byte_count, retain_open_backing=True)
+            if not receipt.current(): raise ValueError("native spill changed during quota publication")
+        except BaseException as error:
+            if mapping is not None:
+                try: mapping.close()
+                except BaseException as cleanup:
+                    self._pending_mapping_closes.append((mapping, receipt))
+                    cleanup.retirement_owner = self
+                    raise cleanup from error
+            try:
+                if not self._unlink_owned_page(path): error.retirement_owner = self
+            except BaseException as cleanup:
+                cleanup.retirement_owner = self
+                raise cleanup from error
+            raise
         owner.maps[name] = _Map(path, mapping, byte_count)
         self._mapping_handles.append((weakref.ref(mapping), byte_count, path))
         value = torch.frombuffer(mapping, dtype=dtype).reshape(shape)
@@ -502,13 +843,21 @@ class NativeCorePager:
             # Transfer envelope is resource-derived and can be retargeted to
             # any row; it is not a model/neuron cardinality restriction.
             limit = max(1, min(count, descriptor["outputSize"] - start, max(1, self.chunk_bytes // 32)))
+            if "basicViewKind" in descriptor:
+                limit = min(limit, 256)  # Same exact inspection viewport; not a population-size cap.
             if enabled:
                 if (self._observation_requests.get(module_name) != (int(start), int(limit))
                         or self._observation_scopes.get(module_name) != capture_id):
+                    if "_basic_observation_custody" in self.__dict__:
+                        from .basic_cortical_inspection import retire_basic_observation
+                        retire_basic_observation(self)
                     self._observations.clear()
                 self._observation_requests = {module_name: (int(start), int(limit))}
                 self._observation_scopes = {module_name: capture_id}
             elif module_name in self._observation_requests and self._observation_scopes.get(module_name) == capture_id:
+                if "_basic_observation_custody" in self.__dict__:
+                    from .basic_cortical_inspection import retire_basic_observation
+                    retire_basic_observation(self, module_name)
                 self._observation_requests.pop(module_name)
                 self._observation_scopes.pop(module_name, None)
             value = self._observations.get(module_name)
@@ -519,6 +868,8 @@ class NativeCorePager:
                     "evidence": "actual-forward-output-viewport-not-confidence-or-all-neuron-firing"}
 
     def observe_output(self, module, inputs, output) -> None:
+        if not _ACTIVITY_OBSERVATION.get():
+            return
         owner = self._owners.get(module)
         if owner is None or owner.name not in self._observation_requests or not isinstance(output, torch.Tensor):
             return
@@ -659,6 +1010,32 @@ class NativeCorePager:
                     "coreTransferBytes": self._transfer_bytes,
                     "corePageIns": self._page_ins, "corePageOuts": self._page_outs}
 
+    def pin_cpu_source(self, module, *, expected_name, expected_policy):
+        """Pin existing loaded CPU buffers BEFORE any budget/RCC callback.
+
+        This is not ``use``: no refresh, migration, load, observation or quota
+        grant occurs. The actual read owner supplies its own byte fence and
+        memory admission after this callback-free residency receipt exists.
+        """
+        from .offload import ResourcePolicy
+        if (type(expected_name) is not str or not expected_name or expected_name == "<unbound>"
+                or type(expected_policy) is not ResourcePolicy):
+            raise ValueError("CPU source pin needs its actual bound name and resource policy")
+        with self._lock:
+            owner = self._owners.get(module)
+            if (self._closed or self.shared_resource_policy is not expected_policy
+                    or owner is None or not owner.loaded or owner.device is not None
+                    or owner.name != expected_name or module.__dict__.get("_native_core_pager") is not self):
+                raise RuntimeError("CPU source pin requires its actual loaded, bound CPU owner")
+            buffers, bindings = _cpu_source_bindings(module, owner)
+            pin = _NativeCpuSourcePin(_CPU_SOURCE_PIN_KEY, self, module, owner,
+                expected_name, expected_policy, buffers, bindings)
+            next_count = owner.pins + 1
+            owner.cpu_source_pins.add(pin)
+            owner.pins = next_count
+            pin._active = True
+            return pin
+
     @contextmanager
     def use(self, module: torch.nn.Module, device: torch.device) -> Iterator[None]:
         device = torch.device(device)
@@ -708,7 +1085,9 @@ class NativeCorePager:
                 admitted: dict[str, torch.Tensor] = {}
                 try:
                     reserve_ram = getattr(self.shared_resource_policy, "reserve_ram", None)
-                    reservation = reserve_ram(required, "native unified-memory packed admission") if callable(reserve_ram) and device.type != "cuda" else nullcontext()
+                    from .optional_native_execution import is_discrete_optional_device
+                    separate = device.type == "cuda" or is_discrete_optional_device(self.shared_resource_policy, device)
+                    reservation = reserve_ram(required, "native unified-memory packed admission") if callable(reserve_ram) and not separate else nullcontext()
                     with reservation as held:
                         for name, value in owner.cold.items():
                             admitted[name] = torch.empty_like(value, device=device)
@@ -809,7 +1188,8 @@ class NativeCorePager:
             page.mapping.flush()
             self._logical_write_bytes += page.byte_count
             refresh = getattr(self._quota_leases.get(page.path), "refresh_physical", None)
-            if callable(refresh):
+            receipt = self._owned_file_receipts.get(page.path)
+            if callable(refresh) and receipt is not None and receipt.current():
                 refresh()
             page.dirty = False
         if hasattr(page.mapping, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
@@ -863,14 +1243,18 @@ class NativeCorePager:
                                 self._copy_bounded(source, target)
                             else:
                                 self._copy_bounded(source, target, cancelled=cancelled)
-                        except BaseException:
+                        except BaseException as error:
                             # The original heap tensor is still authoritative.
                             # Never leave an incomplete mapping registered as
                             # if future calls could skip copying this owner.
                             pending = owner.maps.pop(name, None)
                             del target
                             if pending is not None:
-                                self._unlink_owned_page(pending.path)
+                                try:
+                                    if not self._unlink_owned_page(pending.path): error.retirement_owner = self
+                                except BaseException as cleanup:
+                                    cleanup.retirement_owner = self
+                                    if not _keep_native_spill_stop(error, cleanup, self): raise
                             raise
                         owner.cold[name] = target
                         owner.maps[name].dirty = True
@@ -910,32 +1294,149 @@ class NativeCorePager:
             self.cool_to_budget()
             self.promote_hot_to_budget()
 
+    def _forget_owned_page(self, path: Path) -> None:
+        self._quota_leases.pop(path, None)
+        self._owned_files.discard(path)
+        self._owned_file_receipts.pop(path, None)
+
+    @staticmethod
+    def _release_unopened_page_lease(path, quota) -> bool:
+        release = getattr(quota, "release_unopened_spill", None)
+        return callable(release) and release(path) is True
+
     def _unlink_owned_page(self, path: Path) -> bool:
         quota = self._quota_leases.get(path)
         placed = getattr(quota, "owns_path", None)
         if path not in self._owned_files:
             raise ValueError("refusing cleanup of a non-session native spill file")
-        if path.parent.resolve() != self.directory.resolve():
+        receipt = self._owned_file_receipts.get(path)
+        if type(receipt) is not _NativeFileReceipt or receipt.path != path.absolute(): return False
+        if any(pending is receipt for _mapping, pending in self._pending_mapping_closes): return False
+        if receipt.unopened_lease_only:
+            if self._release_unopened_page_lease(path, quota): self._forget_owned_page(path)
+            # No file was opened or unlinked by this retry. An occupied or
+            # inaccessible pathname never grants cleanup authority.
+            return False
+        if callable(placed) or path.parent.resolve() != self.directory.resolve():
             try:
                 if not (callable(placed) and placed(path)):
                     raise ValueError("refusing cleanup of an unverified native spill file")
+            except InterruptedError: raise
             except (OSError, ValueError):
+                # A completed placed release can also retire its session
+                # directory before losing the ACK. Do not require that now
+                # gone directory to discard *only* known settled metadata.
+                if receipt.unlinked and receipt.mapping_closed and receipt.parent_identity is not None:
+                    from .drive_pool import PlacedSpillLease
+                    from .shared_resource_ledger import SharedAllocationLease, SharedResourceLedger
+                    if (type(quota) is PlacedSpillLease and quota.path == path
+                            and quota.directory == path.parent
+                            and quota.identity == tuple(str(value) for value in receipt.parent_identity[:2])):
+                        lease = quota.quota
+                        if (type(lease) is SharedAllocationLease and lease.kind == "spill" and lease._path == path
+                                and type(lease.ledger) is SharedResourceLedger
+                                and quota.manager.policy is self.shared_resource_policy
+                                and lease.ledger is self.shared_resource_policy.shared_ledger):
+                            import sqlite3
+                            try:
+                                with lease.ledger._transaction() as db:
+                                    settled = db.execute("SELECT 1 FROM leases WHERE token=?", (lease.token,)).fetchone() is None
+                            except InterruptedError: raise
+                            except (OSError, ValueError, sqlite3.Error): settled = False
+                            if settled and self._quota_leases.get(path) is quota and self._owned_file_receipts.get(path) is receipt:
+                                try: path.lstat()
+                                except FileNotFoundError:
+                                    self._forget_owned_page(path)
+                                    return True
+                                except InterruptedError: raise
+                                except OSError: pass
                 return False  # Detached/replaced drive: report and retain its charge.
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
+        if not receipt.unlink():
             # Windows may retain a mapped file. No force-close: exported
-            # tensors remain valid, and residue is surfaced at close/status.
+            # tensors and uncertain/replaced entries retain their real custody.
             return False
-        self._owned_files.discard(path)
-        quota = self._quota_leases.pop(path, None)
         if quota is not None:
+            if receipt.mapping_closed and not receipt.backing_acknowledged:
+                quota.backing_closed()
+                receipt.backing_acknowledged = True
             quota.release()
+        # No quota-release exception may lose the only retry receipt/lease.
+        self._forget_owned_page(path)
         return True
+
+    def _cleanup_owned_files(self):
+        # Only unpublished partial mappings are closed explicitly. Published
+        # mmap objects continue to belong to their actual exported Tensor views.
+        for mapping, receipt in tuple(self._pending_mapping_closes):
+            try: mapping.close()
+            except BaseException as error:
+                error.retirement_owner = self
+                raise
+            self._pending_mapping_closes.remove((mapping, receipt))
+        unlinked = sum(int(self._unlink_owned_page(path)) for path in tuple(self._owned_files))
+        residue = []
+        for path in self._owned_files:
+            try: size = path.lstat().st_size
+            except OSError: size = None
+            residue.append({"path": str(path), "bytes": size})
+        removed_directory = False
+        try:
+            value = self.directory.lstat()
+            if (_native_no_link(value, directory=True) and self._session_directory_identity is not None
+                    and _native_file_identity(value) == self._session_directory_identity):
+                self.directory.rmdir()
+                removed_directory = True
+        except OSError: pass
+        return {"filesUnlinked": unlinked, "directoryRemoved": removed_directory,
+            "osHeldResidue": residue, "osHeldResidueBytes": sum(int(item["bytes"] or 0) for item in residue),
+            "mappedBytesRetainedByTensorViews": sum(byte_count for reference, byte_count, _ in self._mapping_handles
+                if reference() is not None)}
+
+    def _hold_failed_promotion_ram(self, node, reservation, target) -> bool:
+        from .exact_prefix_reuse import canonical_pure_type
+        from .offload import _POLICY_RESOURCE_LEASE_NATIVE_CLASS
+        from .shared_resource_ledger import _SHARED_ALLOCATION_LEASE_NATIVE_CLASS
+
+        wrapped = type(reservation) is _POLICY_RESOURCE_LEASE_NATIVE_CLASS
+        actual = reservation._lease if wrapped else reservation
+        if (type(actual) is not _SHARED_ALLOCATION_LEASE_NATIVE_CLASS or actual.kind != "ram" or actual.allocated
+                or "release" in vars(actual) or not canonical_pure_type(type(actual), "release")):
+            return False
+        if wrapped and ("release" in vars(reservation) or "_call" in vars(reservation)
+                or not canonical_pure_type(type(reservation), "release")
+                or not canonical_pure_type(type(reservation), "_call")):
+            return False
+        # Transfer the actual unpublished result and original loan into the
+        # preallocated holder; do not invoke a consumed context again.
+        node[0].lease = reservation
+        node[1] = target
+        node[2] = self._pending_promotion_ram
+        self._pending_promotion_ram = node
+        return True
+
+    def _retry_failed_promotion_ram(self):
+        if self._releasing_promotion_ram: raise RuntimeError("native promotion RAM cleanup cannot reenter")
+        self._releasing_promotion_ram = True
+        try:
+            while self._pending_promotion_ram is not None:
+                node = self._pending_promotion_ram
+                promise, target, following = node
+                if target is not None:
+                    if type(target) is not torch.Tensor or target.device.type != "cpu":
+                        raise RuntimeError("unpublished promotion awaits its exact CPU storage proof")
+                    promise.bind(target)
+                    node[1] = None
+                    del target
+                # Surviving native storage, including views held by a Stop
+                # traceback, keeps the charge on the existing storage owner.
+                promise.close()
+                self._pending_promotion_ram = following
+        finally: self._releasing_promotion_ram = False
 
     def promote_hot_to_budget(self) -> None:
         """Restore fitting access-hot packed bytes to heap without a master."""
         with self._lock:
+            if self._pending_promotion_ram is not None: self._retry_failed_promotion_ram()
             heap = self._heap_bytes()
             growth = self.cpu_hot_bytes - heap
             total = heap + sum(page.byte_count for owner in self._owners.values() for page in owner.maps.values())
@@ -956,12 +1457,31 @@ class NativeCorePager:
                     if self.reserve_admission is not None:
                         self.reserve_admission(byte_count, torch.device("cpu"))
                     reserve_ram = getattr(self.shared_resource_policy, "reserve_ram", None)
-                    reservation = reserve_ram(byte_count, "native cold-to-hot packed promotion") if callable(reserve_ram) else nullcontext()
-                    with reservation as held:
-                        target = torch.empty_like(source, device="cpu")
-                        self._copy_bounded(source, target)
-                        if held is not None:
-                            held.mark_allocated(byte_count)
+                    retirement = None
+                    if callable(reserve_ram):
+                        from .generation_history import _HistoryPromise
+                        retirement = [_HistoryPromise(None), None, None]
+                        reservation = reserve_ram(byte_count, "native cold-to-hot packed promotion")
+                    else:
+                        reservation = nullcontext()
+                    target = operation_error = None
+                    try:
+                        with reservation as held:
+                            try:
+                                target = torch.empty_like(source, device="cpu")
+                                self._copy_bounded(source, target)
+                                if held is not None:
+                                    held.mark_allocated(byte_count)
+                            except BaseException as error:
+                                operation_error = error
+                                raise
+                    except BaseException as cleanup:
+                        if (operation_error is None or cleanup is operation_error or retirement is None
+                                or not self._hold_failed_promotion_ram(retirement, reservation, target)):
+                            raise
+                        if not _keep_native_spill_stop(operation_error, cleanup, self): raise
+                        raise operation_error from None
+                    if operation_error is not None: raise operation_error
                     owner.cold[name] = target
                     module._buffers[name] = target
                     del owner.maps[name]
@@ -994,6 +1514,9 @@ class NativeCorePager:
                 return
             if owner.pins:
                 raise RuntimeError("cannot retire a pinned packed projection")
+            if "_basic_observation_custody" in self.__dict__:
+                from .basic_cortical_inspection import retire_basic_observation
+                retire_basic_observation(self, owner.name)
             self.evict(module)
             pages = tuple(owner.maps.values())
             owner.maps.clear()
@@ -1052,10 +1575,18 @@ class NativeCorePager:
         on other systems remain reported and can be cleaned after process exit.
         """
         with self._lock:
+            if self._pending_promotion_ram is not None: self._retry_failed_promotion_ram()
             if self._closed:
+                if self._owned_files or self._pending_mapping_closes:
+                    cleanup = self._cleanup_owned_files()
+                    cleanup["filesUnlinked"] += self._close_status.get("filesUnlinked", 0)
+                    self._close_status.update(cleanup)
                 return dict(self._close_status)
             if any(owner.pins for owner in self._owners.values()):
                 raise RuntimeError("native spill cleanup requires all packed jobs to finish")
+            if "_basic_observation_custody" in self.__dict__:
+                from .basic_cortical_inspection import retire_basic_observation
+                retire_basic_observation(self)
             self.retire_learning_observation()
             self.flush()
             # Drop only the pager's packed owners after all scoped jobs ended.
@@ -1066,39 +1597,42 @@ class NativeCorePager:
                 owner.cold.clear()
                 owner.maps.clear()
             self._owners.clear()
-            unlinked = 0
-            for path in tuple(self._owned_files):
-                unlinked += int(self._unlink_owned_page(path))
-            residue = []
-            for path in self._owned_files:
-                try:
-                    residue.append({"path": str(path), "bytes": path.stat().st_size})
-                except OSError:
-                    residue.append({"path": str(path), "bytes": None})
-            removed_directory = False
-            if self.directory.is_dir() and not self.directory.is_symlink():
-                try:
-                    self.directory.rmdir()
-                    removed_directory = True
-                except OSError:
-                    pass
+            cleanup = self._cleanup_owned_files()
             self._closed = True
             self.budget_provider = None
             self.reserve_admission = None
             self.resource_pause = None
             self.reserve_disk = None
             self._close_status = {
-                "closed": True, "filesUnlinked": unlinked,
+                "closed": True, **cleanup,
                 "mappingForceClosed": False, "checkpointDeleted": False,
-                "directoryRemoved": removed_directory,
-                "osHeldResidue": residue,
-                "osHeldResidueBytes": sum(int(item["bytes"] or 0) for item in residue),
-                "mappedBytesRetainedByTensorViews": sum(
-                    byte_count for reference, byte_count, _ in self._mapping_handles
-                    if reference() is not None
-                ),
             }
             return dict(self._close_status)
+
+
+_DEFAULT_OUTPUT_OBSERVER = NativeCorePager.observe_output
+_DEFAULT_OUTPUT_OBSERVER_CODE = _DEFAULT_OUTPUT_OBSERVER.__code__
+
+
+class _RollbackFileRetirement:
+    """Only issued writer-file/lease cleanup; no data-load or restore API."""
+    def __init__(self, publication, placed):
+        self.publication, self.placed, self.closed = publication, placed, False
+
+    def close(self):
+        if self.closed: return
+        try:
+            self.publication.close()
+            if self.placed is not None:
+                self.placed.backing_closed()
+                self.placed.release()
+                self.placed = None
+            self.closed = True
+        except BaseException as error:
+            error.retirement_owner = self
+            raise
+
+    def __reduce_ex__(self, _protocol): raise TypeError("rollback deletion custody cannot be serialized")
 
 
 class BoundedPackedRollback:
@@ -1109,13 +1643,22 @@ class BoundedPackedRollback:
     dirty-row journal; their I/O cost is reported by ``byte_count``.
     """
 
-    def __init__(self, directory: Path, path: Path, entries, byte_count: int, *, chunk_bytes: int = TRANSFER_BYTES, placed_lease=None):
+    def __init__(self, directory: Path, path: Path, entries, byte_count: int, *, chunk_bytes: int = TRANSFER_BYTES,
+                 placed_lease=None, _publication=None, _file_retirement=None):
         self.directory = directory
         self.path = path
         self.entries = entries
         self.byte_count = int(byte_count)
         self.chunk_bytes = max(8, int(chunk_bytes))
         self._placed_lease = placed_lease
+        if _publication is not None and (type(_publication) is not _OwnedTensorPublication
+                or _publication.path != Path(path).absolute()):
+            raise TypeError("rollback file needs its actual original writer publication")
+        if _file_retirement is not None and (type(_file_retirement) is not _RollbackFileRetirement
+                or _file_retirement.publication is not _publication or _file_retirement.placed is not placed_lease):
+            raise TypeError("rollback cleanup needs its original actual file-retirement owner")
+        self._file_retirement = (_file_retirement if _file_retirement is not None else
+            _RollbackFileRetirement(_publication, placed_lease) if _publication is not None else None)
         self._topology_boundaries = tuple(module.capture_packed_topology_boundary()
             for module, _names, _pending in entries
             if callable(getattr(module, "capture_packed_topology_boundary", None)))
@@ -1169,22 +1712,27 @@ class BoundedPackedRollback:
             directory.mkdir(parents=True, exist_ok=True)
             private = Path(tempfile.mkdtemp(prefix="packed-rollback-", dir=str(directory)))
             path = private / "packed.safetensors"
+        publication = retirement = None
         try:
             if placed is not None:
                 placed.bind_path(path)  # Revalidate the exact authorized root.
-            atomic_save_tensors_bounded(path, tensors, metadata={"format": "omni-packed-rollback"}, chunk_bytes=chunk_bytes)
-            if placed is not None:
-                placed.commit(path=path)
-            return cls(path.parent, path, entries, byte_count, chunk_bytes=chunk_bytes, placed_lease=placed)
-        except BaseException:
-            path.unlink(missing_ok=True)
-            if private is not None:
-                private.rmdir()
-            if placed is not None:
-                placed.release()
+            publication = _begin_owned_tensor_publication(path, private_directory=private)
+            retirement = _RollbackFileRetirement(publication, placed)
+            atomic_save_tensors_bounded(path, tensors, metadata={"format": "omni-packed-rollback"},
+                chunk_bytes=chunk_bytes, spill_lease=placed, _publication=publication)
+            return cls(path.parent, path, entries, byte_count, chunk_bytes=chunk_bytes, placed_lease=placed,
+                _publication=publication, _file_retirement=retirement)
+        except BaseException as original:
+            try:
+                if retirement is not None: retirement.close()
+                elif placed is not None: placed.release()
+            except BaseException as cleanup:
+                cleanup.retirement_owner = retirement if retirement is not None else placed
+                raise cleanup from original
             raise
 
     def restore(self) -> None:
+        if self._file_retirement is not None: self._file_retirement.publication.require_published()
         for owner, keys in self._topology_boundaries:
             owner.restore_topology_boundary(keys)
         pagers = {getattr(module, "_native_core_pager", None) for module, _, _ in self.entries}
@@ -1216,8 +1764,18 @@ class BoundedPackedRollback:
             pager.flush()
 
     def close(self) -> None:
+        if self._file_retirement is not None:
+            self._file_retirement.close()
+            return
+        # External legacy constructor compatibility. Every in-repository
+        # writer supplies its genuine pre-write holder instead of this path.
         self.path.unlink(missing_ok=True)
         if self._placed_lease is not None:
             self._placed_lease.release()
         elif self.directory.exists():
             self.directory.rmdir()
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

@@ -48,6 +48,7 @@ function engineMetrics(event: EngineEvent): BuildProgressEvent["data"] | undefin
 export function engineBuildProgressEvent(input: {
   event: EngineEvent;
   brainId?: string;
+  uiRequestId?: string;
   sequence: number;
   fallbackLabel: string;
   timing: BuildProgressTimingSample;
@@ -58,6 +59,7 @@ export function engineBuildProgressEvent(input: {
   const brainId = input.brainId ?? input.event.brainId;
   return {
     ...(brainId ? { brainId } : {}),
+    ...(input.uiRequestId ? { uiRequestId: input.uiRequestId } : {}),
     ...(input.event.streamId ? { streamId: input.event.streamId } : {}),
     sequence: input.sequence,
     phase: coreComplete ? "readiness" : rawPhase,
@@ -74,15 +76,19 @@ export function engineBuildProgressEvent(input: {
 /** Emitted only after BuildInitializationCoordinator returns a ready document. */
 export function hostCommittedBuildProgressEvent(input: {
   brainId: string;
+  uiRequestId?: string;
   sequence: number;
   timing: BuildProgressTimingSample;
+  trainingLogWarning?: string;
 }): BuildProgressEvent {
   return {
     brainId: input.brainId,
+    ...(input.uiRequestId ? { uiRequestId: input.uiRequestId } : {}),
     sequence: input.sequence,
     phase: "complete",
     progress: 1,
     label: "OmniCortex ready · initialization durably committed",
-    ...input.timing
+    ...input.timing,
+    ...(input.trainingLogWarning ? { trainingLogWarning: input.trainingLogWarning } : {})
   };
 }

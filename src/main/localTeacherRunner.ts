@@ -6,6 +6,7 @@ import type { Readable } from "node:stream";
 import type { LocalTeacherGeneration, LocalTeacherRunnerKind } from "../shared/localTeacher";
 import { localTeacherDirectory } from "./localTeacherArtifacts";
 import { localTeacherCanonical, localTeacherHash } from "./localTeacherFormat";
+import { retainOwnedHostProcess } from "./ownedHostProcesses";
 const ownedTeacherPids = new Set<number>();
 export const localTeacherChildPids = (): number[] => [...ownedTeacherPids];
 
@@ -38,6 +39,8 @@ export function localTeacherBaseArguments(modelPath: string, generation: LocalTe
 }
 export interface LocalTeacherCapturedFile { relativePath: string; sha256: string; bytes: number; coverage: "complete" | "prefix-only" }
 export interface LocalTeacherChildOptions {
+  /** Trusted host owner, never supplied to the selected teacher executable. */
+  brainId?: string;
   root: string;
   relativeDirectory: string;
   executable: string;
@@ -79,6 +82,7 @@ export async function startLocalTeacherChild(options: LocalTeacherChildOptions):
   } catch (error) { await Promise.allSettled([stdoutFile.close(), stderrFile.close()]); throw error; }
   child.stdin.end();
   if (child.pid) ownedTeacherPids.add(child.pid);
+  if (options.brainId) retainOwnedHostProcess(options.brainId, child);
   let reason: Error | undefined, forceTimer: NodeJS.Timeout | undefined, deadline: NodeJS.Timeout | undefined, checking = false;
   let exitResolve!: (code: number | null) => void;
   const exit = new Promise<number | null>(yes => { exitResolve = yes; });

@@ -10,9 +10,12 @@ import stat
 import struct
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
+from time import perf_counter_ns
 
 import torch
 
+from .acceleration import acceleration_enabled
 from .cached_activity_snapshot import fork_decoder_cache
 from .cached_decoder_execution import CachedDecoderExecution, bind_cached_decoder, WORK_KIND, STAGES
 from .decoder_execution_native import NativeDecoderExecutionOps, _tensor_guard
@@ -21,6 +24,219 @@ from .paged_substrate_writer import _identity_proof_supported
 from .regional_execution import canonical_device
 from .regional_execution import _ACTIVE_REGIONAL, transient_regional_scope, topology_identity
 from .whole_path_execution import digest
+
+
+_RESIDENT_CACHED_LAYER = ContextVar("omni_resident_cached_cuda_layer", default=None)
+# Conservative allowance for the B1 signed32 64×256 decode/expand/product
+# tiles and bounded signed64 reduction output, not new retained KV capacity.
+_RESIDENT_CUDA_SCRATCH = 1024 * 1024
+
+
+class _ResidentCachedLayer:
+    """Native integer dots inside one original CUDA/HIP-home float/KV layer."""
+
+    def __init__(self, block, device, stopped):
+        self.device, self.stopped = device, stopped
+        self.owners = (block.attention.qkv, block.attention.output, block.feed_forward.up, block.feed_forward.down)
+        self.remaining = sum((owner.out_features + 63) // 64 for owner in self.owners)
+
+    @contextmanager
+    def activate(self):
+        token = _RESIDENT_CACHED_LAYER.set(self)
+        try: yield
+        finally: _RESIDENT_CACHED_LAYER.reset(token)
+
+    def check(self):
+        from .working_attention_paging import WorkingAttentionCancelled
+        if self.stopped(): raise WorkingAttentionCancelled("resident CUDA layer stopped at a packed tile")
+        return False
+
+
+def maybe_resident_cached_projection(function, activity, signs, states, width, rows, owner, *, transpose=False):
+    """Do not open a device route outside its same-home reviewed layer."""
+    scope = _RESIDENT_CACHED_LAYER.get()
+    if (type(scope) is not _ResidentCachedLayer or transpose or torch.is_grad_enabled()
+            or not any(owner is value for value in scope.owners)
+            or type(activity) is not torch.Tensor or activity.device.type != "cuda"
+            or activity.device != scope.device or activity.dtype != torch.int8
+            or activity.shape != (1, width) or not 1 <= rows <= 64):
+        return None
+    from .packed_native_kernel import is_original_standard_operator
+    if not is_original_standard_operator(function): return None
+    from .cooperative_projection import _cuda_i8
+    try:
+        output = _cuda_i8(activity, signs, states, width, rows, cancelled=scope.check)
+    except torch.OutOfMemoryError as error:
+        if getattr(error, "retirement_owner", None) is not None: raise
+        # Only this integer row is unreturned and it never mutates input/KV.
+        # Its original row projection can continue without replaying a block.
+        from traceback import clear_frames
+        clear_frames(error.__traceback__)
+        return None
+    scope.remaining -= 1
+    return output
+
+
+def _resident_pages(cache, device):
+    """Accept only genuine, currently hot paged K/V owned by that device."""
+    from .model import _AttentionInferenceCache
+    from .working_attention_paging import PagedTensorSequence
+    return (type(cache) is _AttentionInferenceCache and all(type(value) is PagedTensorSequence
+        and not value._closed and not value._close_pending and len(value.pages) != 0
+        and all((page := value.pager._pages.get(identifier)) is not None and page.tensor is not None
+                and not page.tensor.is_inference() and page.tensor.device == device
+                for identifier in value.pages) for value in (cache.key, cache.value))
+        and cache.key.pager is cache.value.pager)
+
+
+def _resident_layer_stamp(cache):
+    return tuple((tuple(value.ends), tuple((identifier, _tensor_guard(value.pager._pages[identifier].tensor))
+        for identifier in value.pages)) for value in (cache.key, cache.value))
+
+
+def _resident_layer_probe(block, hidden, cache, scope, ops, stopped):
+    """Compare original arithmetic on independent read-only COW cache cursors."""
+    from contextlib import nullcontext
+    from .cached_activity_snapshot import retire_activity_siblings
+    from .model import _AttentionInferenceCache
+    from .native_core_paging import suppress_native_activity_observation, suppress_router_transmission_observation
+    from .operation_auto_registry import PRIVATE_OPERATION
+    from .parameter_diagnostics import native_parameter_read_only
+
+    fork = fork_key = fork_value = output = returned = None
+    proof_ns, failure = 0, None
+    token = PRIVATE_OPERATION.set(True)
+    started = perf_counter_ns()
+    try:
+        if scope is not None:
+            cache.key.pager.admit_compute(_RESIDENT_CUDA_SCRATCH, "resident CUDA packed layer scratch", device=hidden.device)
+        fork_key, fork_value = cache.key.fork(), None
+        fork_value = cache.value.fork()
+        fork = _AttentionInferenceCache(fork_key, fork_value)
+        with cache.key.pager.activate(cancelled=stopped), native_parameter_read_only(), suppress_native_activity_observation(), suppress_router_transmission_observation(), (
+                nullcontext() if scope is None else scope.activate()):
+            output, returned = block.forward_cached(hidden, fork)
+        torch.cuda.synchronize(hidden.device)
+        if (returned is not fork or not _resident_pages(returned, hidden.device) or output.device != hidden.device
+                or scope is not None and scope.remaining != 0):
+            return None
+        proof_started = perf_counter_ns()
+        proof = (ops._hash_tensor(output), tuple((value.shape, value.dtype, tuple(value.ends),
+            tuple(ops._page_sha(value.pager, page) for page in value.pages)) for value in (fork_key, fork_value)))
+        proof_ns = perf_counter_ns() - proof_started
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        output = None
+        PRIVATE_OPERATION.reset(token)
+        pages = (fork_key, fork_value)
+        if type(returned) is _AttentionInferenceCache and returned is not fork:
+            pages += tuple(value for value in (returned.key, returned.value) if not any(value is item for item in pages))
+        retire_activity_siblings(pages, operation_error=failure)
+    return perf_counter_ns() - started - proof_ns, proof
+
+
+def resident_layer_step(decoder, block, hidden, cache, signature, cue):
+    """Same-device complete-layer A/B/A selection; leave CPU/Metal unchanged."""
+    if not acceleration_enabled():
+        return block.forward_cached(hidden, cache)
+    from . import exact_prefix_reuse as pure
+    from .model import DecoderBlock, PackedAdaptiveBitLinear
+    from .offload import NeuralStateResourcePause
+    from .operation_auto_registry import PRIVATE_OPERATION
+    from .reply_execution_planner import ReplyExecutionPlanner, current_reply_planner
+    from .shared_resource_ledger import SharedQuotaPause
+
+    if (PRIVATE_OPERATION.get() or _ACTIVE_REGIONAL.get() is not None or torch.is_grad_enabled()
+            or type(block) is not DecoderBlock or block.training or hidden.device.type != "cuda"
+            or hidden.is_inference() or hidden.shape[:2] != (1, 1) or not _resident_pages(cache, hidden.device)
+            or not (torch.version.cuda or torch.version.hip)):
+        return block.forward_cached(hidden, cache)
+    planner = current_reply_planner(decoder)
+    if type(planner) is not ReplyExecutionPlanner or not planner.private_allowed():
+        return block.forward_cached(hidden, cache)
+    resource = planner.brain.resource_policy
+    if (getattr(getattr(planner.brain, "_regional_execution", None), "active", False)
+            or cache.key.pager is not planner.brain.working_attention_pager
+            or resource.device_resources is None or getattr(resource, "_cooperative_projection_auto", False)
+            or getattr(resource, "_cooperative_cpu_winners", False)):
+        # A private literal baseline suppresses cooperative routing. Until
+        # we can price that incumbent, do not displace a possible winner.
+        return block.forward_cached(hidden, cache)
+    scope = _ResidentCachedLayer(block, hidden.device, planner.private_stopped)
+    if any(type(owner) is not PackedAdaptiveBitLinear or owner.training for owner in scope.owners):
+        return block.forward_cached(hidden, cache)
+    graph = pure._code(decoder)
+    if graph is None:
+        return block.forward_cached(hidden, cache)
+    controller = planner.controller
+    ops = getattr(controller.ops, "cached_operations", None)
+    if (not isinstance(ops, NativeCachedDecoderOps) or ops.brain is not planner.brain):
+        return block.forward_cached(hidden, cache)
+    revision = controller._authority_revision
+    key = (revision, signature, graph, hidden.device, hidden.dtype, tuple(hidden.shape),
+        cache.key.length.bit_length(), pure._execution())
+    with controller._lock:
+        prices = vars(controller).setdefault("_resident_cached_cuda_prices", {})
+        found = prices.get(block)
+        choice = None if found is None or found[0] != key else found[1]
+        if choice is None:
+            # A wide model cannot delay one reply by benchmarking every
+            # layer. A later authorized reply can inspect another layer.
+            if getattr(planner, "_resident_cuda_trial_started", False):
+                choice = False
+            else:
+                planner._resident_cuda_trial_started = True
+                prices[block] = (key, False)
+    if choice is None:
+        # Keep initial queued work out of the trial clock. On a completed
+        # branch compare the entire original block, not just native dots.
+        prior = None
+        input_stamp, cache_stamp = _tensor_guard(hidden), _resident_layer_stamp(cache)
+        try:
+            if not resource.require_device(hidden.device, _RESIDENT_CUDA_SCRATCH, "resident CUDA layer trial"):
+                return block.forward_cached(hidden, cache)
+            torch.cuda.synchronize(hidden.device)
+            for _ in range(2):
+                staged = _ResidentCachedLayer(block, hidden.device, planner.private_stopped)
+                trials = []
+                for path in (None, staged, None):
+                    result = _resident_layer_probe(block, hidden, cache, path, ops, planner.private_stopped)
+                    if (result is None or not _resident_pages(cache, hidden.device)
+                            or _tensor_guard(hidden) != input_stamp or _resident_layer_stamp(cache) != cache_stamp
+                            or decoder._generation_signature(cue) != signature):
+                        break
+                    trials.append(result)
+                if len(trials) != 3: break
+                (a, stock), (b, checked), (c, repeated) = trials
+                if (stock != checked or stock != repeated or prior is not None and prior != stock
+                        or not 0 < 100 * b < 95 * min(a, c)):
+                    break
+                prior = stock
+            else:
+                choice = (planner.private_allowed() and revision == controller._authority_revision
+                          and pure._code(decoder) == graph)
+                with controller._lock:
+                    if choice and controller._authority_revision == revision:
+                        prices[block] = (key, True)
+        except (ValueError, NeuralStateResourcePause, SharedQuotaPause, torch.OutOfMemoryError) as error:
+            if getattr(error, "retirement_owner", None) is not None: raise
+    if not choice or not planner.private_allowed():
+        return block.forward_cached(hidden, cache)
+    try:
+        cache.key.pager.admit_compute(_RESIDENT_CUDA_SCRATCH, "resident CUDA packed layer scratch", device=hidden.device)
+    except (NeuralStateResourcePause, SharedQuotaPause) as error:
+        if getattr(error, "retirement_owner", None) is not None: raise
+        return block.forward_cached(hidden, cache)
+    if not _resident_pages(cache, hidden.device) or decoder._generation_signature(cue) != signature:
+        return block.forward_cached(hidden, cache)
+    scope.check()
+    with scope.activate():
+        result = block.forward_cached(hidden, cache)
+    if scope.remaining:
+        with controller._lock: prices[block] = (key, False)
+    return result
 
 
 class CachedTrial:
@@ -287,7 +503,11 @@ class NativeCachedDecoderOps(NativeDecoderExecutionOps):
             consumer = _TransientBlocks(self, candidate, stopped)
             before = self.brain.working_attention_pager._metrics["processedPrefillTokens"]
             try:
-                with transient_regional_scope(consumer):
+                from .basic_generation import basic_generation_domain, basic_cpu_generation
+                basic = basic_generation_domain(self.brain.decoder)
+                scope = (basic_cpu_generation(self.brain, candidate["executionDevice"]) if basic is not None
+                    else transient_regional_scope(consumer))
+                with scope:
                     logits, new_cache = self.brain.decoder._generation_step(frontier["window"], frontier["cue"], fork.cache)
                 fork.cache = new_cache
             finally: consumer.active = False

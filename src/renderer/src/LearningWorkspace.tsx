@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import type { DatasetManifest, DatasetPreviewProgress, OmniApi } from "../../shared/types";
+import type { BuildResourceSelection, DatasetManifest, DatasetPreviewProgress, OmniApi } from "../../shared/types";
 import type { FactCheckClaim, FactCheckFinding, FactCheckWorkspace, LearningApi, LearningInput, LearningTask } from "../../shared/learning";
 import type { UserQuestionsApi } from "../../shared/userQuestions";
 import { UserQuestionPanel } from "./UserQuestionPanel";
 import { LocalTeacherPanel } from "./LocalTeacherPanel";
 import { UniversalSourcePicker } from "./UniversalSourcePicker";
+import { InitialLearningMaterials } from "./InitialLearningMaterials";
+import type { StarterMaterialsApi } from "../../shared/starterMaterials";
 import type { LocalTeacherApi } from "../../shared/localTeacher";
 import { drainLearningTaskEvents, learningConstraints, learningSourcePercent, learningTaskStatus, mergeLearningTasks } from "./learningPresentation";
 import "./learningWorkspace.css";
@@ -14,7 +16,9 @@ interface Props {
   brainId: string;
   api?: LearningApi;
   questions?: UserQuestionsApi;
-  data?: Pick<OmniApi["data"], "preview" | "cancelPreview" | "onPreviewProgress">;
+  data?: Pick<OmniApi["data"], "preview" | "cancelPreview" | "onPreviewProgress"> &
+    Partial<Pick<OmniApi["data"], "discardBuildResource">>;
+  starterMaterials?: StarterMaterialsApi;
   localTeacher?: LocalTeacherApi;
   embedded?: boolean;
   runtimeStatus?: React.ReactNode;
@@ -23,7 +27,7 @@ interface Props {
 export function LearningWorkspace(props: Props) { return <LearningWorkspaceInstance key={props.brainId} {...props} />; }
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : "The operation could not finish.";
 
-function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher, embedded = false,
+function LearningWorkspaceInstance({ brainId, api, questions, data, starterMaterials, localTeacher, embedded = false,
   runtimeStatus, renderImprovement }: Props) {
   const heading = useId();
   const [tasks, setTasks] = useState<LearningTask[]>([]);
@@ -33,6 +37,10 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
   const [urls, setUrls] = useState("");
   const [instructions, setInstructions] = useState("");
   const [manifests, setManifests] = useState<DatasetManifest[]>([]);
+  const [materials, setMaterials] = useState<BuildResourceSelection[]>([]);
+  const [materialsBusy, setMaterialsBusy] = useState(false);
+  const [removingMaterials, setRemovingMaterials] = useState(0);
+  const materialRemovals = useRef(new Set<string>());
   const [followLinks, setFollowLinks] = useState(true);
   const [externalLinks, setExternalLinks] = useState(false);
   const [robots, setRobots] = useState(true);
@@ -126,7 +134,7 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
     }
   };
   const start = async (event: React.FormEvent): Promise<void> => {
-    event.preventDefault(); if (!api || submitting.current) return;
+    event.preventDefault(); if (!api || submitting.current || choosing || materialsBusy || materialRemovals.current.size) return;
     submitting.current = true; setBusy(true); setError(""); setNotice("");
     try {
       const sourceUrls = urls.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
@@ -134,6 +142,7 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
       const common = { brainId, instructions: instructions.trim(), constraints };
       const inputs: LearningInput[] = [ ...(text.trim() ? [{ kind: "text" as const, text }] : []),
         ...manifests.map(manifest => ({ kind: "dataset" as const, manifestId: manifest.id })),
+        ...materials.map(material => ({ kind: "selection" as const, selectionId: material.id })),
         ...sourceUrls.map(url => ({ kind: "web" as const, url, followLinks, followExternalLinks: externalLinks, respectRobots: robots })) ];
       if (!inputs.length) throw new Error("Add text, selected files or a source URL.");
       const payload = { ...common, inputs };
@@ -143,11 +152,21 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
       const saved = await api.start({ ...common, inputs, requestId });
       if (alive.current) {
         receive(saved); setSelectedId(saved.id); setNotice("");
-        submission.current = undefined; setText(""); setUrls(""); setManifests([]);
+        submission.current = undefined; setText(""); setUrls(""); setManifests([]); setMaterials([]);
         requestAnimationFrame(() => { if (alive.current) taskPanel.current?.scrollIntoView({ behavior: "smooth", block: "start" }); });
       }
     } catch (failure) { if (alive.current) setError(messageOf(failure)); }
     finally { submitting.current = false; if (alive.current) setBusy(false); }
+  };
+  const removeMaterial = async (selectionId: string): Promise<void> => {
+    if (busy || materialsBusy || materialRemovals.current.has(selectionId)) return;
+    materialRemovals.current.add(selectionId); setRemovingMaterials(value => value + 1);
+    try {
+      if (!data?.discardBuildResource) throw new Error("Material removal requires the desktop app.");
+      await data.discardBuildResource(selectionId);
+      if (alive.current) setMaterials(current => current.filter(value => value.id !== selectionId));
+    } catch (failure) { if (alive.current) setError(messageOf(failure)); }
+    finally { materialRemovals.current.delete(selectionId); if (alive.current) setRemovingMaterials(value => value - 1); }
   };
   const control = async (action: "pause" | "resume" | "stop" | "steer"): Promise<void> => {
     if (!api || !task || submitting.current) return;
@@ -168,7 +187,7 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
   };
   const percent = task ? learningSourcePercent(task) : undefined;
   const terminal = task && ["complete", "stopped", "failed"].includes(task.state);
-  const hasSources = Boolean(text.trim() || urls.trim() || manifests.length);
+  const hasSources = Boolean(text.trim() || urls.trim() || manifests.length || materials.length);
   const taskQuestionIds = [...new Set([...(task?.pendingQuestions ?? []),
     ...(workspace?.task.id === task?.id ? workspace?.claims.flatMap(claim => claim.questionId ? [claim.questionId] : []) ?? [] : [])])];
   return <section className={`learning-workspace${embedded ? " learning-workspace--embedded" : ""}`}
@@ -194,6 +213,13 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
         </span>
         <button className="button button--ghost" type="button" aria-label={`Remove selected source ${manifest.roots[0]?.split(/[\\/]/).filter(Boolean).at(-1) ?? "selection"}`} onClick={() => setManifests(current => current.filter(value => value.id !== manifest.id))}>Remove</button>
       </li>)}</ul>
+      {starterMaterials ? <details><summary>Starter learning materials</summary>
+        <InitialLearningMaterials phase="learn" api={starterMaterials} resources={materials}
+          disabled={busy || choosing || removingMaterials > 0} onBusyChange={setMaterialsBusy}
+          discardResource={data?.discardBuildResource}
+          onAddResources={resources => setMaterials(current => [...current.filter(value => !resources.some(added => added.id === value.id)), ...resources])}
+          onRemoveResources={ids => { for (const id of ids) void removeMaterial(id); }} />
+      </details> : null}
       <label>Web sources · one URL per line<textarea rows={2} value={urls} onChange={event => setUrls(event.target.value)} /></label>
       <label>{renderImprovement ? "Instructions or improvement goal" : "Instructions · optional"}<textarea rows={2} value={instructions} onChange={event => setInstructions(event.target.value)} /></label>
       <details><summary>Web scope and dates</summary><div className="learning-workspace__fields">
@@ -208,7 +234,7 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, localTeacher
         <label><input type="checkbox" checked={robots} onChange={event => setRobots(event.target.checked)} /> Respect robots.txt</label>
         {!robots ? <p role="alert">Check the site’s access terms. Request pacing and private-network protections still apply.</p> : null}
       </div></details>
-      <button className="button button--primary" type="submit" disabled={!api || !hasSources || busy || choosing}>{busy ? "Submitting…" : "Learn"}</button>
+      <button className="button button--primary" type="submit" disabled={!api || !hasSources || busy || choosing || materialsBusy || removingMaterials > 0}>{busy ? "Submitting…" : "Learn"}</button>
       {notice ? <p role="status" aria-live="polite">{notice}</p> : null}
     </form>
     {localTeacher ? <details className="training-evolution-teacher"><summary>Learn with a local teacher</summary>

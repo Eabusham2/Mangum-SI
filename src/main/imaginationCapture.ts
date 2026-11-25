@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { AuthorizedMediaArtifact } from "./mediaArtifactRegistry";
 import { copyMutableFileIsolated, snapshotMutableSqliteIsolated } from "./mutableFileIsolation";
-import { captureHash, captureSeconds, ImaginationCaptureStore } from "./imaginationCaptureStore";
+import { captureHash, captureSeconds, ImaginationCaptureStore, initialCaptureSettings } from "./imaginationCaptureStore";
 import { registerImaginationWorkspaceBoundary, imaginationFileHash } from "./imaginationCaptureWorkspace";
-import type { ImaginationCapturedFragment, ImaginationCaptureEvent, ImaginationCaptureOrigin, ImaginationCaptureStatus, ImaginationRecording } from "../shared/imaginationCapture";
+import type { ImaginationCapturedFragment, ImaginationCaptureEvent, ImaginationCaptureOrigin, ImaginationCaptureStatus, ImaginationCaptureSettings, ImaginationRecording } from "../shared/imaginationCapture";
 
 export interface DeliveredImaginationFragment {
   brainId: string; streamId: string; origin: ImaginationCaptureOrigin; kind: "preview-fragment" | "final-artifact";
@@ -139,6 +139,18 @@ export class ImaginationCaptureService {
         const keptHashes = new Set(kept.map(value => value.sha256)); for (const value of retired) if (!keptHashes.has(value.sha256)) await rm(join(owner.root, "imagination", "window-blobs", `${value.sha256}.data`), { force: true });
       }
     } finally { if (!opened) store.close(); }
+  }
+  /** Preferences only: never restore/scan media windows just to inspect a setting. */
+  async settingsSnapshot(id: string): Promise<ImaginationCaptureSettings> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) throw new Error("Invalid imagination owner.");
+    const root = this.options.brainDirectory(id);
+    for (const path of [root, join(root, "brain.json")]) {
+      const info = await lstat(path);
+      if (info.isSymbolicLink() || (path === root ? !info.isDirectory() : !info.isFile())) throw new Error("Recording settings require an existing managed brain.");
+    }
+    this.options.admit(128 * 1024);
+    const store = await ImaginationCaptureStore.open(root, id, false);
+    try { return store?.settings() ?? initialCaptureSettings(); } finally { store?.close(); }
   }
   async status(id: string): Promise<ImaginationCaptureStatus> { const owner = await this.owner(id); return this.serial(owner, async () => {
     const store = (await ImaginationCaptureStore.open(owner.root, id, true))!; try { await this.prune(id, owner, store); const first = owner.buffer[0];

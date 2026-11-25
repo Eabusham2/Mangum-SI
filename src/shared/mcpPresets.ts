@@ -3,9 +3,9 @@ import type { McpTransport } from "./types";
 export interface McpPreset {
   id: string;
   label: string;
-  category: "coding" | "browser" | "mail" | "adobe";
+  category: "coding" | "browser" | "mail" | "adobe" | "productivity" | "documentation";
   status: "documented" | "preview" | "documentation-only";
-  verifiedAt: "2026-10-11";
+  verifiedAt: string;
   transport: McpTransport;
   url?: string;
   packageName?: string;
@@ -18,6 +18,14 @@ export interface McpPreset {
   capabilitiesRequireLiveDiscovery: true;
 }
 export interface McpPresetDraft { id: string; label: string; transport: McpTransport; url: string; command: string; args: string[] }
+
+function reviewedRemote(id: string, label: string, url: string, category: McpPreset["category"], scope: string,
+  docs: string, authentication = "Provider browser OAuth through Account connection. An eligible account or administrator approval may be needed."): McpPreset {
+  return { id, label, url, category, transport: "http", status: "documented", verifiedAt: "2026-11-25", scope,
+    authentication, prerequisites: ["Use the provider's documented account or credential setup if it asks for one."],
+    cautions: ["Review discovered tools and their permissions before use."], sources: [{ title: "Provider setup guide", url: docs }],
+    capabilitiesRequireLiveDiscovery: true };
+}
 
 /** Inert reviewed templates, not an installer, account login or authority grant. */
 export const MCP_PRESETS: readonly McpPreset[] = [
@@ -54,10 +62,49 @@ export const MCP_PRESETS: readonly McpPreset[] = [
     authentication: "Microsoft Entra delegated authentication and the organization's Work IQ tenant/client configuration.", scope: "Microsoft365 entity/schema tools; some separate tools invoke Copilot, not OmniCortex.",
     prerequisites: ["An eligible Microsoft365 tenant/account, required licensing and administrator policy.", "Register/authorize a client appropriate for Omni; do not copy another application's client ID as if you owned it."],
     cautions: ["Tenant/entity actions can change mail/files/calendar and must pass existing permissions.", "External Copilot tools are explicit external service calls, never a silent replacement for the native brain."],
-    sources: [{ title: "Microsoft Work IQ MCP overview", url: "https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/overview" }, { title: "Official Work IQ endpoint configuration", url: "https://github.com/microsoft/work-iq/blob/main/plugins/workiq/skills/workiq/SKILL.md" }], capabilitiesRequireLiveDiscovery: true }
+    sources: [{ title: "Microsoft Work IQ MCP overview", url: "https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/overview" }, { title: "Official Work IQ endpoint configuration", url: "https://github.com/microsoft/work-iq/blob/main/plugins/workiq/skills/workiq/SKILL.md" }], capabilitiesRequireLiveDiscovery: true },
+  reviewedRemote("notion", "Notion", "https://mcp.notion.com/mcp", "productivity", "Search and work with authorized Notion pages and databases.",
+    "https://developers.notion.com/guides/mcp/get-started-with-mcp"),
+  reviewedRemote("linear", "Linear", "https://mcp.linear.app/mcp", "productivity", "Find and manage issues and projects in an authorized Linear workspace.",
+    "https://linear.app/docs/mcp"),
+  reviewedRemote("atlassian-rovo", "Atlassian Rovo", "https://mcp.atlassian.com/v2/mcp", "productivity", "Search and work with authorized Jira and Confluence content.",
+    "https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/"),
+  reviewedRemote("sentry", "Sentry", "https://mcp.sentry.dev/mcp", "coding", "Find and triage issues and inspect performance data in authorized Sentry projects.",
+    "https://mcp.sentry.dev/"),
+  reviewedRemote("hugging-face", "Hugging Face Hub", "https://huggingface.co/mcp", "coding", "Discover models, datasets, Spaces, and research papers.",
+    "https://huggingface.co/docs/hub/en/agents-overview", "Public Hub tools may work without sign-in. For account-specific access, follow the Hugging Face setup guide."),
+  reviewedRemote("context7", "Context7", "https://mcp.context7.com/mcp", "documentation", "Look up version-specific library and framework documentation.",
+    "https://github.com/upstash/context7#installation", "Optional Context7 API key for higher rate limits. Enter it as a bearer credential in Omni."),
+  reviewedRemote("cloudflare-docs", "Cloudflare Docs", "https://docs.mcp.cloudflare.com/mcp", "documentation", "Search Cloudflare documentation and reference material; not the account administration servers.",
+    "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/", "Public documentation endpoint; no account credential is normally needed.")
 ];
 
 export function mcpPresetDraft(id: string): McpPresetDraft {
   const preset = MCP_PRESETS.find(value => value.id === id); if (!preset) throw new Error("Unknown reviewed MCP preset.");
   return { id: preset.id, label: preset.label, transport: preset.transport, url: preset.url ?? "", command: "", args: [] };
+}
+
+export interface McpCatalogListing { id: "official" | "docker"; title: string; url: string }
+export interface McpCatalogEntry extends McpPreset {
+  canStage: boolean;
+  listings: McpCatalogListing[];
+}
+export interface McpCatalogSnapshot { entries: McpCatalogEntry[] }
+
+export function reviewedMcpEndpoint(url?: string): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password && !parsed.search && !parsed.hash ? parsed.href : undefined;
+  } catch { return undefined; }
+}
+
+export function canStageMcpPreset(preset: McpPreset): boolean {
+  return preset.transport === "http" && preset.status !== "documentation-only" && !!reviewedMcpEndpoint(preset.url);
+}
+
+export function requireStageableMcpPreset(id: unknown): McpPreset & { url: string } {
+  const preset = MCP_PRESETS.find(entry => entry.id === id);
+  if (!preset || !canStageMcpPreset(preset)) throw new Error("Choose a reviewed remote preset. Local bridges require trusted setup.");
+  return preset as McpPreset & { url: string };
 }

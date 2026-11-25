@@ -8,6 +8,7 @@ import {
   type TrainingTelemetryPresentation
 } from "../../shared/trainingTelemetry";
 import { conciseUiMessage } from "./uiPresentation";
+import { measuredProgressPercent } from "../../shared/measuredProgress";
 
 export interface InitializationRecoveryPresentation {
   tone: "paused" | "error";
@@ -165,7 +166,7 @@ export function initializationRunningPresentation(
       ? "No checkpoint or source is deleted. Keep this surface open; retry Stop only if an acknowledgement error appears."
       : fallback.guidance,
     progress,
-    percent: Math.round(progress * 100),
+    percent: measuredProgressPercent(progress, event.phase === "complete" && (!event.job || event.job.state === "complete")),
     ...(telemetry ? { telemetry } : {})
   };
 }

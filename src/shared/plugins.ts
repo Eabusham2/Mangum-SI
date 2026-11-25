@@ -4,6 +4,7 @@ import type {
   ToolInvocation,
   ToolPermissionLevel
 } from "./types";
+import type { ToolIcon } from "./toolIcons";
 
 export const OMNI_PLUGIN_FORMAT = "omni-plugin-package" as const;
 export const OMNI_PLUGIN_FORMAT_VERSION = 1 as const;
@@ -40,6 +41,7 @@ export interface PluginToolAction {
   id: string;
   title?: string;
   description?: string;
+  icon?: ToolIcon;
   inputSchema?: Record<string, unknown>;
   delegate: {
     toolId: string;
@@ -52,6 +54,7 @@ export interface PluginToolDefinition {
   id: string;
   title: string;
   description: string;
+  icon?: ToolIcon;
   actions: PluginToolAction[];
 }
 
@@ -296,6 +299,10 @@ export interface OmniPluginManifest {
   interactivePanels?: PluginInteractivePanelDefinition[];
   /** Optional to preserve canonical immutable hashes of existing packages. */
   runtimeModules?: import("./pluginRuntime").PluginRuntimeModuleDefinition[];
+  /** Native AI-worker code: explicit per-brain module selection, no approval gate. */
+  backendModules?: import("./pluginBackend").PluginBackendModuleDefinition[];
+  /** Installation-global trusted Main-process modules; selections start Off. */
+  applicationModules?: import("./pluginApplication").PluginApplicationModuleDefinition[];
   themes: PluginThemeDefinition[];
   /** Optional so packages created before executable parsers retain their hash. */
   trainingModules?: PluginTrainingModuleDefinition[];

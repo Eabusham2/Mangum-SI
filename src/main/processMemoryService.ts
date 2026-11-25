@@ -29,7 +29,7 @@ export function processMemoryCapabilities(platform: string): ProcessMemoryCapabi
   const adapter = platform === "darwin" ? "mach-task-port" : platform === "win32" ? "windows-process-handle" : platform === "linux" ? "proc-mem-fd" : "unsupported";
   return { platform, adapter, implemented: adapter !== "unsupported", targetAccess: "not-probed", maxTransferBytes: PROCESS_MEMORY_MAX_BYTES,
     maxRegionPage: PROCESS_MEMORY_MAX_REGIONS, environment: "host", physicalRamAccess: false, elevationPerformed: false, protectionChanges: false,
-    detail: "Advanced process-memory access for capable instances/hosts. Explicit PID and current OS rights are required; many protected applications are unavailable. No access to physical RAM or automatic elevation. Transfers are bounded pages, not a whole-process dump. A write preimage check is not atomic against a running target." };
+    detail: "Advanced process-memory access for capable instances/hosts. Explicit PID and current OS rights are required; many protected applications are unavailable. No access to physical RAM or automatic elevation. Transfers use bounded pages; the exact-value workspace may traverse the selected readable scope. Full context requires complete capture and actual current-context admission. A write preimage check is not atomic against a running target." };
 }
 
 /** Process-private target leases. There is deliberately no model/renderer setter. */
@@ -54,7 +54,8 @@ export class ProcessMemoryService {
     return { brainId, ...await this.settings(brainId), authority: "current-installation-only",
       capabilities: processMemoryCapabilities(this.dependencies.platform ?? process.platform) };
   }
-  /** Trusted main IPC only. Tool calls can never enable this switch themselves. */
+  /** Trusted Main UI or an exact human-reviewed app-settings change only.
+   * The raw process-memory tool cannot enable this switch itself. */
   async update(value: ProcessMemoryPreferenceUpdate): Promise<ProcessMemoryPreferences> {
     const row = memoryObject(value); memoryKeys(row, ["brainId", "expectedRevision", "enabled"]);
     const brainId = memoryId(row.brainId);
@@ -207,7 +208,7 @@ export class ProcessMemoryService {
     }
     let receipt: ProcessMemoryReceipt, commitAuthorized = false;
     try {
-      receipt = await this.dependencies.run(request, { signal, beforeCommit: async (ready, childPid) => {
+      receipt = await this.dependencies.run(request, { brainId, signal, beforeCommit: async (ready, childPid) => {
         await requireCurrent(childPid);
         if (ready.requestSha256 !== argsSha || ready.identity.pid !== request.pid ||
             (request.expectedIdentity && processMemoryCanonical(ready.identity) !== processMemoryCanonical(request.expectedIdentity))) throw new Error("The prepared native operation changed its exact target/input.");

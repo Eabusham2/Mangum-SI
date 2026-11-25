@@ -1,22 +1,22 @@
 import type { ApiTeacherProvider } from "../shared/types";
 import { apiTeacherLessonModalities, type ApiTeacherLessonModality, type ApiTeacherMediaKind } from "../shared/apiTeacherMedia";
-import { API_TEACHER_ENDPOINTS, apiTeacherHttpRequest, type ApiTeacherHttpInput, type ApiTeacherHttpRequest } from "./apiTeacherProviders";
+import { apiTeacherEndpoint, apiTeacherHttpRequest, type ApiTeacherHttpInput, type ApiTeacherHttpRequest } from "./apiTeacherProviders";
 
 export type ApiTeacherProviderPart = { type: "text"; text: string } | { type: ApiTeacherMediaKind; mimeType: string; data: string };
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
-export function apiTeacherMediaEndpoint(provider: ApiTeacherProvider, requested: readonly ApiTeacherLessonModality[]): string {
+export function apiTeacherMediaEndpoint(provider: ApiTeacherProvider, requested: readonly ApiTeacherLessonModality[], endpoint?: string): string {
   const modalities = apiTeacherLessonModalities(requested);
-  if (!modalities.some(kind => kind !== "text")) return API_TEACHER_ENDPOINTS[provider];
+  if (!modalities.some(kind => kind !== "text")) return apiTeacherEndpoint(provider, endpoint);
   if (provider !== "gemini" && !(provider === "openai" || provider === "openrouter") ||
       provider !== "gemini" && modalities.some(kind => kind === "audio" || kind === "video"))
     throw new Error(`${provider} has no documented adapter for the requested teacher media; no request was sent.`);
-  return provider === "openrouter" ? "https://openrouter.ai/api/v1/images" : API_TEACHER_ENDPOINTS[provider];
+  return provider === "openrouter" ? "https://openrouter.ai/api/v1/images" : apiTeacherEndpoint(provider, endpoint);
 }
 /** Explicit documented adapters only; no provider/model substitution or arbitrary URLs. */
 export function apiTeacherMediaRequest(provider: ApiTeacherProvider, input: ApiTeacherHttpInput,
   requested: readonly ApiTeacherLessonModality[]): ApiTeacherHttpRequest {
-  const modalities = apiTeacherLessonModalities(requested), endpoint = apiTeacherMediaEndpoint(provider, modalities);
+  const modalities = apiTeacherLessonModalities(requested), endpoint = apiTeacherMediaEndpoint(provider, modalities, input.endpoint);
   if (!modalities.some(kind => kind !== "text")) return apiTeacherHttpRequest(provider, input);
   const request = apiTeacherHttpRequest(provider, input);
   if (provider === "openai") request.body.tools = [{ type: "image_generation", output_format: "png" }];

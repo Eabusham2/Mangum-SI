@@ -54,6 +54,43 @@ function source(index: number): TrainingSource {
 }
 
 describe("brain activity ledger", () => {
+  it("clears historical journal page remnants and prevents deleted rows from replaying", async () => {
+    const directory = await root();
+    const ledger = await BrainActivityLedger.open(directory, "inert-journal-page-fixture");
+    const database = ledger["database"];
+    const marker = (sequence: number): string =>
+      `INERT_OMNI_PAGE_FIXTURE_ONLY_${String(sequence).padStart(5, "0")}_d48dbc6245f5cad3931a`;
+    const entries: JournalEntry[] = Array.from({ length: 24 }, (_, index) => ({
+      id: `j-${index + 1}`,
+      createdAt: "2026-11-18T00:00:00.000Z",
+      kind: "tool",
+      summary: "fixture",
+      detail: "x".repeat(78) + marker(index + 1) + "y".repeat(157)
+    }));
+    const needle = Buffer.from(marker(6));
+    try {
+      database.exec("PRAGMA page_size=4096; VACUUM; PRAGMA secure_delete=OFF");
+      ledger.appendJournals(entries);
+      const rootPage = Number(database.prepare(
+        "SELECT rootpage FROM sqlite_schema WHERE name='journal_entries'"
+      ).get()?.rootpage);
+      const before = await readFile(ledger.path);
+      const rootOffset = (rootPage - 1) * 4096;
+      expect(before[rootOffset]).toBe(5); // Interior table page; its old leaf text is not a live row.
+      expect(before.subarray(rootOffset, rootOffset + 4096).includes(needle)).toBe(true);
+      const selected = ledger.unlearningInventory().records.filter(row => row.sequence >= 3);
+      expect(await ledger.applyUnlearning(selected, "inert-cleanup", async () => {}))
+        .toEqual({ removedJournals: 22, committed: true });
+      expect(ledger.appendJournals(entries).journalCount).toBe(2);
+      expect(ledger.integrity().journalCount).toBe(2);
+      expect(ledger.journalPage().entries.map(row => row.entry.id)).toEqual(["j-1", "j-2"]);
+    } finally {
+      ledger.close();
+    }
+    expect((await readFile(ledger.path)).includes(needle)).toBe(false);
+    await expect(readFile(ledger.path + "-journal")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("keyset-pages 10k+ journal and source rows with exact coverage and bounded reads", async () => {
     const directory = await root();
     const count = 10_050;

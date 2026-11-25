@@ -22,6 +22,8 @@ from .bounded_tensor_io import atomic_save_tensors_bounded
 
 
 def atomic_write_json(path: Path, value: Dict[str, Any]) -> None:
+    from .root_metadata_publication import pending_root_metadata_writer, RootMetadataPublicationUncertain
+    publication = pending_root_metadata_writer(path, value)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
@@ -38,9 +40,24 @@ def atomic_write_json(path: Path, value: Dict[str, Any]) -> None:
             )
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_name, str(path))
+        if publication is not None:
+            # On Windows the CRT writer must close before this preopened
+            # FILE_SHARE_DELETE proof handle can survive the real rename.
+            publication.bind_candidate(Path(temporary_name).name)
+        if publication is not None: publication.attempting()
+        try: os.replace(temporary_name, str(path))
+        except BaseException as operation:
+            if publication is not None:
+                fate = publication.resolve_fate()
+                if fate == "selected": publication.replaced()
+                elif fate == "unknown": raise RootMetadataPublicationUncertain(publication, operation) from operation
+            raise
+        if publication is not None:
+            # Actual known-file-selection latch comes before any fallible
+            # observer verification. This is not a directory-fsync receipt.
+            publication.replaced()
     finally:
-        if os.path.exists(temporary_name):
+        if os.path.exists(temporary_name) and (publication is None or publication.fate() != "unknown"):
             os.unlink(temporary_name)
 
 
@@ -327,6 +344,7 @@ def snapshot_required_bytes(
     source: Path,
     *,
     include_packed_ternary: bool = False,
+    resource_policy=None,
 ) -> int:
     """Return the declared physical bytes copied by :func:`snapshot_files`.
 
@@ -336,10 +354,22 @@ def snapshot_required_bytes(
     """
 
     source = Path(source).resolve()
+    root_before = (source / "brain.json").stat(follow_symlinks=False)
     metadata = read_json(source / "brain.json")
+    declaration = metadata.get("config", {}).get("native_architecture")
+    basic7 = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
+              and declaration["formatVersion"] == 7)
+    basic = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
+             and declaration["formatVersion"] in (6, 7))
+    if basic7 and not isinstance(metadata.get("connected_regions"), dict):
+        raise ValueError("Basic7 snapshot omitted its actual connected ancestry")
+    identity7 = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+    if basic7 and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
+            or identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)):
+        raise ValueError("Basic7 snapshot Root changed during its original metadata read")
     total = sum(
         (source / filename).stat().st_size
-        for filename in ("brain.json", "core.safetensors", "plasticity.safetensors")
+        for filename in (("brain.json",) if basic else ("brain.json", "core.safetensors", "plasticity.safetensors"))
     )
     from .app_observation_audit import app_observation_audit_snapshot_files
     total += sum(path.stat().st_size for path in app_observation_audit_snapshot_files(source, metadata).values())
@@ -354,6 +384,8 @@ def snapshot_required_bytes(
         else None
     )
     if isinstance(pointer, dict):
+        if basic7:
+            raise ValueError("Basic7 plain memory is selected by its shared MSS, not legacy substrate shards")
         store = source / "substrate"
         generation_path = _safe_relative(
             store, str(pointer.get("generationManifest", ""))
@@ -379,6 +411,8 @@ def snapshot_required_bytes(
                 if isinstance(spec, dict):
                     total += max(0, int(spec.get("bytes", 0)))
     mutable_pointer = metadata.get("mutable_state")
+    if basic7 and not isinstance(mutable_pointer, dict):
+        raise ValueError("Basic7 snapshot omitted its actual selected MSS pointer")
     if isinstance(mutable_pointer, dict):
         store = source / "state"
         generation_path = _safe_relative(
@@ -408,7 +442,28 @@ def snapshot_required_bytes(
         replay = store / "replay.sqlite3"
         if replay.is_file():
             total += replay.stat().st_size
-    if include_packed_ternary:
+            if basic:
+                wal = store / "replay.sqlite3-wal"
+                if wal.exists():
+                    if wal.is_symlink() or not wal.is_file():
+                        raise ValueError("Basic7 snapshot replay journal is unsafe")
+                    total += wal.stat().st_size
+        if basic:
+            from .basic_identity_transport import identity_links
+            seen = {"state/" + str(mutable_pointer["generationManifest"])}
+            for entry in identity_links(metadata):
+                paths = (entry["sourceRoot"]["path"],
+                    "state/" + entry["sourceState"]["generationManifest"],
+                    "state/" + entry["targetState"]["generationManifest"])
+                for relative in paths:
+                    if relative in seen:
+                        continue
+                    seen.add(relative)
+                    path = _safe_relative(source, relative)
+                    if path.is_symlink() or not path.is_file():
+                        raise ValueError("Basic7 snapshot identity provenance is missing or unsafe")
+                    total += path.stat().st_size
+    if include_packed_ternary and not basic:
         packed = source / "packed-ternary"
         if packed.is_dir():
             total += sum(
@@ -421,14 +476,25 @@ def snapshot_required_bytes(
         total += conversation.stat().st_size
     from .registered_geometry_holdouts import registered_geometry_snapshot_files
     total += sum(path.stat().st_size for path in registered_geometry_snapshot_files(source).values())
+    if metadata.get("nap_development_registration") is not None:
+        from .nap_development import nap_development_snapshot_files
+        total += sum(path.stat().st_size for path in nap_development_snapshot_files(source).values())
     from .connected_execution import execution_checkpoint_snapshot_entries, connected_execution_snapshot_entries
     total += sum(path.stat().st_size for _name, path, _sha in execution_checkpoint_snapshot_entries(source))
     total += sum(path.stat().st_size for _name, path, _sha in connected_execution_snapshot_entries(source))
+    from .idle_speech import idle_speech_snapshot_entries
+    total += sum(path.stat().st_size for _name, path, _sha in idle_speech_snapshot_entries(source, metadata))
     if metadata.get("connected_regions") is not None:
-        from .full_merge import connected_graph_snapshot_entries, connected_input_snapshot_required_bytes
-        total += connected_input_snapshot_required_bytes(source)
-        for _relative, value, _expected in connected_graph_snapshot_entries(source, metadata.get("connected_graph_states")):
-            total += len(value) if isinstance(value, bytes) else value.stat().st_size
+        if basic7:
+            from .basic_connected_snapshot import basic_connected_input_snapshot_required_bytes
+            if metadata.get("connected_graph_states") is not None:
+                raise ValueError("Basic7 cannot snapshot a legacy strengthened connected graph")
+            total += basic_connected_input_snapshot_required_bytes(source, resource_policy=resource_policy)
+        else:
+            from .full_merge import connected_graph_snapshot_entries, connected_input_snapshot_required_bytes
+            total += connected_input_snapshot_required_bytes(source)
+            for _relative, value, _expected in connected_graph_snapshot_entries(source, metadata.get("connected_graph_states")):
+                total += len(value) if isinstance(value, bytes) else value.stat().st_size
         runtime = source / "connected-runtime.sqlite3"
         if runtime.is_symlink() or not runtime.is_file():
             raise ValueError("connected snapshot runtime provenance is missing or unsafe")
@@ -443,24 +509,53 @@ def snapshot_required_bytes(
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError("connected origin marker is unsafe")
             total += marker.stat().st_size
+    if basic7 and identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before):
+        raise ValueError("Basic7 snapshot sizing lost its original selected Root")
     return max(0, int(total))
 
 
 def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> None:
     destination.mkdir(parents=True, exist_ok=False)
-    for filename in ("brain.json", "core.safetensors", "plasticity.safetensors"):
+    root_before = (source / "brain.json").stat(follow_symlinks=False)
+    metadata = read_json(source / "brain.json")
+    declaration = metadata.get("config", {}).get("native_architecture")
+    basic7 = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
+              and declaration["formatVersion"] == 7)
+    if basic7 and not isinstance(metadata.get("connected_regions"), dict):
+        raise ValueError("Basic7 snapshot omitted its actual connected ancestry")
+    identity7 = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+    if basic7 and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
+            or identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)):
+        raise ValueError("Basic7 snapshot Root changed during its original metadata read")
+    root_sha7 = _file_sha256(source / "brain.json") if basic7 else None
+    basic = isinstance(declaration, dict) and declaration.get("formatVersion") == 6
+    for filename in (("brain.json",) if basic or basic7 else ("brain.json", "core.safetensors", "plasticity.safetensors")):
         source_file = source / filename
         if not source_file.exists():
             raise FileNotFoundError(str(source_file))
         shutil.copy2(str(source_file), str(destination / filename))
-    copy_substrate_snapshot(source, destination)
+    if basic7:
+        if metadata.get("substrate", {}).get("persistence") is not None or not isinstance(metadata.get("mutable_state"), dict):
+            raise ValueError("Basic7 snapshot requires its shared MSS/plain memory, not legacy shard references")
+    else:
+        copy_substrate_snapshot(source, destination)
     # Imported lazily because the offload store itself builds on the atomic
     # persistence primitives in this module.
     from .offload import copy_mutable_state_snapshot
 
-    copy_mutable_state_snapshot(source, destination)
+    if basic7:
+        copy_mutable_state_snapshot(source, destination, metadata=metadata)
+    else:
+        copy_mutable_state_snapshot(source, destination)
     from .registered_geometry_holdouts import registered_geometry_snapshot_files
-    for relative, path in registered_geometry_snapshot_files(source).items():
+    evaluation_files = registered_geometry_snapshot_files(source)
+    if metadata.get("nap_development_registration") is not None:
+        from .nap_development import nap_development_snapshot_files
+        development_files = nap_development_snapshot_files(source)
+        if evaluation_files.keys() & development_files.keys():
+            raise ValueError("Nap development data cannot replace protected final evaluation files")
+        evaluation_files.update(development_files)
+    for relative, path in evaluation_files.items():
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if resource_policy is None:
@@ -513,8 +608,10 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
                 raise ValueError("whole-brain catalog snapshot closure changed while copying")
     from .connected_execution import execution_checkpoint_snapshot_entries, connected_execution_snapshot_entries
     from .execution_state_codec import file_digest
+    from .idle_speech import idle_speech_snapshot_entries
     from itertools import chain
-    for name, path, expected in chain(execution_checkpoint_snapshot_entries(source), connected_execution_snapshot_entries(source)):
+    for name, path, expected in chain(execution_checkpoint_snapshot_entries(source), connected_execution_snapshot_entries(source),
+            idle_speech_snapshot_entries(source, metadata)):
         target = _safe_relative(destination, name)
         target.parent.mkdir(parents=True, exist_ok=True)
         if resource_policy is not None:
@@ -523,11 +620,17 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
         if file_digest(target) != expected:
             raise ValueError("native execution snapshot closure lost an authenticated file")
     if metadata.get("connected_regions") is not None:
-        from .full_merge import copy_connected_graph_snapshot, copy_connected_inputs
-        copy_connected_inputs(source, destination, resource_policy=resource_policy)
         reserve = resource_policy.require_disk if resource_policy is not None else None
-        copy_connected_graph_snapshot(source.parent, metadata.get("connected_graph_states"), destination,
-            source_engine=source, reserve=reserve)
+        if basic7:
+            from .basic_connected_snapshot import copy_basic_connected_inputs
+            if metadata.get("connected_graph_states") is not None:
+                raise ValueError("Basic7 cannot copy a legacy strengthened connected graph")
+            copy_basic_connected_inputs(source, destination, resource_policy=resource_policy)
+        else:
+            from .full_merge import copy_connected_graph_snapshot, copy_connected_inputs
+            copy_connected_inputs(source, destination, resource_policy=resource_policy)
+            copy_connected_graph_snapshot(source.parent, metadata.get("connected_graph_states"), destination,
+                source_engine=source, reserve=reserve)
         runtime = source / "connected-runtime.sqlite3"
         if runtime.is_symlink() or not runtime.is_file():
             raise ValueError("connected snapshot runtime provenance is missing or unsafe")
@@ -549,6 +652,9 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError("connected origin marker is unsafe")
             shutil.copy2(marker, destination / marker.name)
+    if basic7 and (identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)
+            or _file_sha256(destination / "brain.json") != root_sha7):
+        raise ValueError("Basic7 snapshot changed its original selected Root bytes/identity")
 
 
 class EventLog:

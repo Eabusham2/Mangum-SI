@@ -161,17 +161,41 @@ def complete_report(candidate: Mapping[str, Any], action_id: str) -> Dict[str, A
 def publication_frames(report: Mapping[str, Any]) -> Iterator[Dict[str, Any]]:
     text = str(report["text"])
     chunks = []
-    current = ""
-    current_bytes = 0
-    for character in text:
-        size = len(character.encode("utf-8"))
-        if current and current_bytes + size > FRAME_BYTES:
+    if type(text) is str:
+        # Keep the original strict scalar encoding and complete the entire
+        # scan before yielding, but avoid rebuilding each immutable chunk one
+        # character at a time. Slices use character positions, never bytes.
+        start = end = current_bytes = 0
+        for character in text:
+            size = len(character.encode("utf-8"))
+            if end > start and current_bytes + size > FRAME_BYTES:
+                chunks.append(previous if end - start == 1 else text[start:end])
+                start, current_bytes = end, 0
+            previous = character
+            end += 1
+            current_bytes += size
+        if end > start:
+            if end - start == 1:
+                chunks.append(previous)
+            elif start:
+                chunks.append(text[start:end])
+            else:
+                # A full slice aliases the private input; the original
+                # concatenated frame was a distinct public string.
+                chunks.append(("\x00" + text)[1:])
+    else:
+        # Custom __str__ may return a subclass with an independent iterator.
+        current = ""
+        current_bytes = 0
+        for character in text:
+            size = len(character.encode("utf-8"))
+            if current and current_bytes + size > FRAME_BYTES:
+                chunks.append(current)
+                current, current_bytes = "", 0
+            current += character
+            current_bytes += size
+        if current:
             chunks.append(current)
-            current, current_bytes = "", 0
-        current += character
-        current_bytes += size
-    if current:
-        chunks.append(current)
     offset = 0
     for index, delta in enumerate(chunks):
         size = len(delta.encode("utf-8"))
@@ -293,8 +317,26 @@ class PonderPublicationTracker:
 
 
 def emit_registered_action(emit: Callable[[str, Dict[str, Any]], None], action: Dict[str, Any]) -> None:
+    from .chat_self_wait import current_self_wait_id, self_wait_publication
+    arguments = action.get("arguments")
+    if not isinstance(arguments, dict) or arguments.get(PRIVATE_CANDIDATE) is None:
+        # The actual worker owns the short action-publication fence. Its
+        # callback can then perform already-authorized inline setup outside
+        # that fence; never pin the control reader over native snapshot work.
+        if current_self_wait_id() is None:
+            _emit_registered_action(emit, action)
+        return
+    # Already-decoded Ponder report frames are one bounded publication, with
+    # no native inference or inline-imagination setup in their emitter.
+    with self_wait_publication() as publish:
+        if publish: _emit_registered_action(emit, action)
+
+
+def _emit_registered_action(emit: Callable[[str, Dict[str, Any]], None], action: Dict[str, Any]) -> None:
     """Publish action first, then the already-decoded text in bounded frames."""
 
+    from .standard_action_selection import publish_current_registered_selection
+    publish_current_registered_selection(action)
     arguments = action.get("arguments")
     candidate = arguments.get(PRIVATE_CANDIDATE) if isinstance(arguments, dict) else None
     if candidate is None:

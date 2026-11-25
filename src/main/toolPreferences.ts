@@ -20,6 +20,7 @@ function normalize(value: unknown): ToolRuntimePreferences {
 
 export class ToolPreferencesStore {
   private value: ToolRuntimePreferences = { ...DEFAULT_PREFERENCES };
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly path: string) {}
 
@@ -36,21 +37,27 @@ export class ToolPreferencesStore {
     return { ...this.value };
   }
 
-  async set(value: ToolRuntimePreferences): Promise<ToolRuntimePreferences> {
+  async set(value: ToolRuntimePreferences, options?: { expectedApprovalTimeoutSeconds: number; assertCurrent(): Promise<void> }): Promise<ToolRuntimePreferences> {
     const normalized = normalize(value);
     if (normalized.approvalTimeoutSeconds !== Number(value?.approvalTimeoutSeconds)) {
       throw new Error("Approval timeout must be a whole number from 1 to 3,600 seconds.");
     }
-    this.value = normalized;
-    await mkdir(dirname(this.path), { recursive: true });
-    const temporary = `${this.path}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(temporary, JSON.stringify(this.value), { encoding: "utf8", mode: 0o600 });
-      await chmod(temporary, 0o600).catch(() => undefined);
-      await rename(temporary, this.path);
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
-    return this.get();
+    const operation = this.queue.catch(() => undefined).then(async () => {
+      if (options && this.value.approvalTimeoutSeconds !== options.expectedApprovalTimeoutSeconds)
+        throw new Error("Approval settings changed; inspect their current value before saving.");
+      await options?.assertCurrent();
+      await mkdir(dirname(this.path), { recursive: true });
+      const temporary = `${this.path}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(normalized), { encoding: "utf8", mode: 0o600 });
+        await chmod(temporary, 0o600).catch(() => undefined);
+        await options?.assertCurrent();
+        await rename(temporary, this.path);
+        this.value = normalized;
+      } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+      return this.get();
+    });
+    this.queue = operation;
+    return operation;
   }
 }

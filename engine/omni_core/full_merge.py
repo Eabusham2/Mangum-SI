@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import copy
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -37,6 +37,189 @@ FORMAT = "omni-connected-native-regions"
 FORMAT_VERSION = 1
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z")
+
+
+def _architecture_config(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        return {}
+    nested = value.get("config")
+    return nested if isinstance(nested, Mapping) else value
+
+
+def _architecture_evidence(value: Any) -> Optional[str]:
+    """Family classification only; existing native validators retain authority."""
+    config = _architecture_config(value)
+    native = config.get("native_architecture")
+    if not isinstance(native, Mapping):
+        native = config.get("nativeArchitecture")
+    if isinstance(native, Mapping):
+        version = native.get("formatVersion")
+        if version is None:
+            version = native.get("format_version")
+        if type(version) is int:
+            if version in (6, 7):
+                return "basic"
+            if version in (3, 4):
+                return "ultra"
+            if version in (1, 2, 5):
+                return "standard"
+    selected = config.get("architectureChoice")
+    if selected is None:
+        selected = config.get("architecture_choice")
+    if selected in ("basic", "standard", "ultra"):
+        return selected
+    tier = config.get("hardware_tier")
+    if tier is None:
+        tier = config.get("hardwareTier")
+    if tier == "ultra-workstation":
+        return "ultra"
+    return None
+
+
+def _brain_architecture_choice(value: Any) -> str:
+    return _architecture_evidence(value) or "standard"
+
+
+def _require_same_merge_architecture(parent_configs, destination_config=None) -> str:
+    if len(parent_configs) < 2:
+        raise ValueError("choose at least two brains of the same architecture to merge")
+    choice = _brain_architecture_choice(parent_configs[0])
+    if any(_brain_architecture_choice(config) != choice for config in parent_configs):
+        raise ValueError("merge only Basic with Basic, Standard with Standard, or Ultra with Ultra")
+    if destination_config is not None:
+        destination = _architecture_evidence(destination_config)
+        if destination is not None and destination != choice:
+            raise ValueError("the merged brain must preserve its parents' architecture")
+        config = _architecture_config(destination_config)
+        tier = config.get("hardware_tier")
+        if tier is None:
+            tier = config.get("hardwareTier")
+        if tier is not None and (choice == "ultra") != (tier == "ultra-workstation"):
+            raise ValueError("reviewed hardware dispatch must match the preserved brain architecture")
+    return choice
+
+
+@contextmanager
+def _full_merge_metadata(path, *, metadata_scope=None, cancelled=None, expected_sha=None):
+    """Reuse the existing admitted, current-FD JSON reader for preflight DATA."""
+    from .whole_brain_catalog import read_owned_json
+    path = Path(path)
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    before = identity(path.lstat())
+    with ExitStack() as scopes:
+        def admit(byte_count, purpose):
+            if metadata_scope is not None:
+                scopes.enter_context(metadata_scope(byte_count, purpose))
+        value, digest = read_owned_json(path.parent, path.name, admit=admit,
+            cancelled=cancelled, expected_sha=expected_sha)
+        if identity(path.lstat()) != before:
+            raise ValueError("full merge metadata changed across its admission/read")
+        try:
+            yield value, digest
+        finally:
+            value = None  # decoded metadata retires before its admitted scope
+            if identity(path.lstat()) != before:
+                raise ValueError("full merge metadata changed during its preflight use")
+    if identity(path.lstat()) != before:
+        raise ValueError("full merge metadata changed during admission retirement")
+
+
+def require_full_merge_architecture(root: Path, parent_declarations, destination_config=None,
+                                    *, settings=None, brain_id=None, cancelled=None,
+                                    metadata_scope=None) -> str:
+    """Inspect actual private metadata before any owner, load or source mutation.
+
+    An external selector is not retained by OmniConfig. If it is absent, the
+    destination inherits the immutable parents' family rather than inventing a
+    Standard conversion. No configuration or native descriptor is rewritten.
+    """
+    if (not isinstance(parent_declarations, list) or len(parent_declarations) < 2
+            or any(not isinstance(row, Mapping) for row in parent_declarations)):
+        raise ValueError("full merge needs at least two declared private snapshots")
+    if brain_id is not None and (not isinstance(brain_id, str) or not _ID.fullmatch(brain_id)):
+        raise ValueError("new merged identity is invalid")
+    root = Path(root).resolve()
+    families, identifiers = [], set()
+    for row in parent_declarations:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("full merge stopped before architecture validation")
+        parent_id, relative = row.get("brainId"), row.get("enginePath")
+        generation = row.get("generationSha256")
+        if (not isinstance(parent_id, str) or not _ID.fullmatch(parent_id)
+                or parent_id in identifiers or parent_id == brain_id
+                or not isinstance(relative, str) or not isinstance(generation, str)
+                or not _HASH.fullmatch(generation)):
+            raise ValueError("full merge parent identity, private path or generation is invalid")
+        identifiers.add(parent_id)
+        metadata_path = _inside(root, relative) / "brain.json"
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            raise ValueError("full merge requires a regular private parent configuration")
+        with _full_merge_metadata(metadata_path, metadata_scope=metadata_scope, cancelled=cancelled) as record:
+            metadata, config = record[0], None
+            try:
+                config = metadata.get("config")
+                if metadata.get("brain_id") != parent_id or not isinstance(config, Mapping):
+                    raise ValueError("full merge parent configuration lost its actual source identity")
+                families.append(_brain_architecture_choice(config))
+            finally:
+                metadata = config = record = None
+    # Retain only classification DATA, not decoded parent graphs after their
+    # RAM admission ends. This is a rejection check, never Source authority.
+    configs = [{"architectureChoice": family} for family in families]
+    choice = _require_same_merge_architecture(configs, destination_config)
+    if settings is not None:
+        _require_same_merge_architecture(configs, {"native_architecture": settings.native_architecture,
+                                                   "hardware_tier": settings.hardware_tier})
+    return choice
+
+
+def require_saved_full_merge_architecture(root: Path, brain_id: str, *, cancelled=None, metadata_scope=None) -> str:
+    """Admitted saved-family checks before restart can acquire/load an owner."""
+    root = Path(root).resolve()
+    with _full_merge_metadata(root / "engine" / "brain.json",
+            metadata_scope=metadata_scope, cancelled=cancelled) as record:
+        metadata, config, descriptor, by_region = record[0], None, None, None
+        try:
+            config = metadata.get("config")
+            if metadata.get("brain_id") != brain_id or not isinstance(config, Mapping):
+                raise ValueError("merged architecture configuration belongs to another source identity")
+            architecture = _brain_architecture_choice(config)
+            if architecture == "basic":
+                from .basic_connected_layout import validate_basic_connected_architecture
+                native = validate_basic_connected_architecture(config.get("native_architecture"))
+                descriptor = validate_connected_descriptor(metadata.get("connected_regions"))
+                if (native["connectedDescriptorSha256"] != descriptor["sha256"]
+                        or metadata.get("connected_graph_states") is not None):
+                    raise ValueError("Basic connected restart changed its original plain-source descriptor")
+                _require_same_merge_architecture([region["config"] for region in descriptor["regions"]], config)
+                return architecture
+            if architecture == "ultra":
+                from .ultra_connected_architecture import validate_connected_native_architecture
+                native = config.get("native_architecture")
+                if native is None:
+                    native = config.get("nativeArchitecture")
+                descriptor = validate_connected_native_architecture(native)
+                _require_same_merge_architecture([
+                    {"native_architecture": parent["architecture"]}
+                    for parent in descriptor["connected"]["parents"] for _alias in parent["parentIds"]
+                ], config)
+            else:
+                descriptor = validate_connected_descriptor(metadata.get("connected_regions"))
+                by_region = {region["regionId"]: region["config"] for region in descriptor["regions"]}
+                _require_same_merge_architecture([by_region[parent["regionId"]] for parent in descriptor["parents"]], config)
+        finally:
+            metadata = config = descriptor = by_region = native = record = None
+    with _full_merge_metadata(root / "engine" / "connected-assembly.json",
+            metadata_scope=metadata_scope, cancelled=cancelled) as record:
+        receipt = record[0]
+        try:
+            if receipt.get("brainId") != brain_id:
+                raise ValueError("merged assembly receipt belongs to another source identity")
+            if (architecture == "ultra") != (receipt.get("nativeFormat") == "ultra26"):
+                raise ValueError("merged saved architecture cannot restart through another assembly family")
+        finally:
+            receipt = record = None
+    return architecture
 
 
 def _canonical(value: Any) -> bytes:
@@ -255,6 +438,8 @@ def inspect_parent_snapshot(
 def connected_descriptor(parents: Sequence[ParentRegionSnapshot]) -> dict[str, Any]:
     if len(parents) < 2 or len({p.parent_id for p in parents}) != len(parents):
         raise ValueError("full merge requires at least two distinct parents")
+    if _require_same_merge_architecture([parent.config for parent in parents]) != "standard":
+        raise ValueError("this connected-region assembly preserves Standard parents only")
     by_neural: dict[str, ParentRegionSnapshot] = {}
     aliases = []
     for parent in parents:
@@ -298,11 +483,17 @@ def validate_connected_descriptor(value: Any) -> dict[str, Any]:
         if not isinstance(parent, Mapping) or not _ID.fullmatch(str(parent.get("parentId", ""))) or parent["parentId"] in parent_ids or parent.get("regionId") not in region_ids or not _HASH.fullmatch(str(parent.get("generationSha256", ""))):
             raise ValueError("connected parent provenance is invalid")
         parent_ids.add(parent["parentId"])
+    by_region = {region["regionId"]: region["config"] for region in regions}
+    if _require_same_merge_architecture([by_region[parent["regionId"]] for parent in parents]) != "standard":
+        raise ValueError("this connected-region descriptor preserves Standard parents only")
     return {**clean, "sha256": claimed}
 
 
 def merged_config(descriptor: Mapping[str, Any], *, settings: OmniConfig) -> OmniConfig:
     value = validate_connected_descriptor(descriptor)
+    by_region = {region["regionId"]: region["config"] for region in value["regions"]}
+    _require_same_merge_architecture([by_region[parent["regionId"]] for parent in value["parents"]],
+        {"native_architecture": settings.native_architecture, "hardware_tier": settings.hardware_tier})
     configs = [OmniConfig.from_dict(dict(r["config"])) for r in value["regions"]]
     if len({c.vocab_size for c in configs}) != 1:
         raise ValueError("parent byte token vocabularies are incompatible")
@@ -315,6 +506,36 @@ def merged_config(descriptor: Mapping[str, Any], *, settings: OmniConfig) -> Omn
         vsa_dim=sum(c.vsa_dim for c in configs), router_neurons=sum(c.router_neurons for c in configs),
         native_architecture=None, image_size=max(c.image_size for c in configs),
         audio_samples=max(c.audio_samples for c in configs), video_frames=max(c.video_frames for c in configs))
+
+
+def require_public_connected_standard_execution(instance_root, descriptor):
+    """Actual preserved-parent closure + the existing source acceptance gate.
+
+    Stage2 now uses the existing native16 graph's regional/cache/history/
+    learning callers. Their numeric component checks do NOT issue public
+    availability: the source-owned shared/lifecycle acceptance stays closed.
+    No saved descriptor, caller override or summed replacement model grants it.
+    """
+    from .standard_native_factory import selected_standard_descriptor
+    value = validate_connected_descriptor(descriptor)
+    for declaration in value["regions"]:
+        declared = OmniConfig.from_dict(dict(declaration["config"]))
+        standard = selected_standard_descriptor(declared)
+        if standard is not None:
+            from .standard_readiness import standard_architecture_readiness
+            if standard_architecture_readiness()["publicAvailability"] != "available":
+                raise RuntimeError("Standard5 connected execution forward/cache/history/learning remains blocked by source-owned shared/lifecycle acceptance; numeric components are not whole application verification")
+        path = resolve_connected_input(Path(instance_root) / "engine", declaration, verify=False)
+        if _file_hash(path / "brain.json") != declaration["metadataSha256"]:
+            raise ValueError("parent metadata changed before connected execution availability check")
+        saved = read_json(path / "brain.json")
+        if standard is not None:
+            actual = OmniConfig.from_dict(dict(saved["config"]))
+            if (selected_standard_descriptor(actual) != standard or actual.to_dict() != declared.to_dict()
+                    or saved.get("connected_regions") is not None):
+                raise ValueError("Standard connected leaf is not its exact preserved original parent configuration")
+        if saved.get("connected_regions") is not None:
+            require_public_connected_standard_execution(path.parent, saved["connected_regions"])
 
 
 @dataclass
@@ -427,6 +648,23 @@ class LoadedConnectedRegions:
         return result
 
     def close(self) -> None:
+        try:
+            self._close_owned_regions()
+        except BaseException as error:
+            # Preserve the entire actual remaining graph as well as any
+            # narrower leaf/lease retirement owner supplied below.
+            error.connected_retirement_owner = self
+            if getattr(error, "retirement_owner", None) is None: error.retirement_owner = self
+            raise
+
+    def _close_owned_regions(self) -> None:
+        from .standard_sensory import close_connected_standard_sensory
+        close_connected_standard_sensory(self)  # deny ALL leaves before any fallible leaf close
+        # Each retained Standard leaf owns admitted metadata/activity which
+        # the shared core pager cannot retire on its behalf. Live frontiers
+        # refuse here without discarding their learned state or custody.
+        for region in self.decoder.regions:
+            region.close()
         for nested in (self.nested or {}).values():
             nested.close()
         seen = set()
@@ -439,19 +677,38 @@ class LoadedConnectedRegions:
                 close()
 
 
+class _ConnectedLoadRetirement:
+    def __init__(self, owners):
+        self.owners, self.operation, self.seen = owners, None, set()
+
+    def retry_cleanup(self):
+        while self.owners:
+            owner = self.owners[-1]
+            if id(owner) not in self.seen:
+                close = getattr(owner, "close", None)
+                if callable(close): close()
+                self.seen.add(id(owner))
+            self.owners.pop()  # only after actual cleanup acknowledgement
+
+
+class ConnectedLoadCleanupPending(RuntimeError):
+    def __init__(self, owner, cleanup):
+        super().__init__("connected construction cleanup retains its exact original owners")
+        self.retirement_owner, self.operation_error, self.cleanup_error = owner, owner.operation, cleanup
+
+
 def load_connected_regions(instance_root, descriptor, config, **options):
     owned = []
+    retirement = _ConnectedLoadRetirement(owned)
     try:
         return _load_connected_regions_impl(instance_root, descriptor, config, _cleanup=owned, **options)
-    except BaseException:
-        seen = set()
-        for value in reversed(owned):
-            if id(value) in seen:
-                continue
-            seen.add(id(value))
-            close = getattr(value, "close", None)
-            if callable(close):
-                close()
+    except BaseException as operation:
+        # Strong cleanup custody exists BEFORE the first fallible close. It
+        # remains retryable if an admitted regional owner cannot yet retire.
+        retirement.operation = operation
+        try: retirement.retry_cleanup()
+        except BaseException as cleanup:
+            raise ConnectedLoadCleanupPending(retirement, cleanup) from operation
         raise
 
 
@@ -533,10 +790,27 @@ def _load_connected_regions_impl(
             _cleanup.append(nested)
         with core_pager.construction(from_checkpoint=True) if core_pager is not None else nullcontext():
             with router_pager.construction(loading=True) if router_pager is not None else nullcontext():
-                region = NativeRegion(RegionIdentity(declaration["regionId"], declaration["parentId"], declaration["generationSha256"]), parent_config, connected=nested)
-                if nested is None:
-                    for _ in range(int(saved.get("expert_count", 0))):
-                        region.decoder.grow_expert()
+                region = NativeRegion.__new__(NativeRegion)
+                _cleanup.append(region)  # retain even a partially initialized Standard owner
+                from .standard_native_factory import standard_region_initialization
+                with standard_region_initialization(region, parent_config) as standard_generator:
+                    region.__init__(RegionIdentity(declaration["regionId"], declaration["parentId"], declaration["generationSha256"]),
+                        parent_config, connected=nested, core_pager=core_pager, resource_policy=resource_policy,
+                        standard_generator=standard_generator)
+                    if nested is None:
+                        for _ in range(int(saved.get("expert_count", 0))):
+                            if standard_generator is None:
+                                region.decoder.grow_expert()  # exact legacy native16 path
+                            else:
+                                # Only fresh checkpoint destinations; exact
+                                # saved prototype bytes load below. Never
+                                # spend process RNG merely to size them.
+                                prototype = torch.randn(parent_config.d_model, generator=standard_generator, device="cpu")
+                                region.decoder.grow_expert(prototype)
+                    if saved.get("nap_memory") is not None:
+                        from .standard_nap_memory import restore_standard_nap_memory
+                        restore_standard_nap_memory(region.decoder, saved["nap_memory"],
+                            core_specs=BoundedTensorFile(path / "core.safetensors").specs, core_pager=core_pager)
         if not restoring_checkpoint:
             core = BoundedTensorFile(path / "core.safetensors")
             plastic = BoundedTensorFile(path / "plasticity.safetensors")
@@ -592,6 +866,8 @@ def _load_connected_regions_impl(
     with core_pager.construction(from_checkpoint=False) if core_pager is not None else nullcontext():
         decoder = ConnectedOmniDecoder(config, regions)
         modalities = ConnectedModalityHub(decoder)
+    if any(region.decoder.__dict__.get("_standard_nap_memory_present", False) for region in regions):
+        decoder.__dict__["_standard_nap_memory_present"] = True
     if core_pager is not None:
         core_pager.bind_names((("decoder.", decoder), ("modalities.", modalities)))
     return LoadedConnectedRegions(descriptor, decoder, modalities, memories, metadata, owners, graph_sources, epoch, nested_regions)
@@ -723,7 +999,7 @@ def connected_parent_action_curriculum(instance_root: Path, descriptor, receipt_
     retain its original owner's immutable origin; its current parent identity
     is still bound separately by the connected descriptor.
     """
-    from .ground_up import (GROUND_UP_ACTION_EXAMPLES, resolve_ground_up_curriculum_manifest,
+    from .ground_up import (resolve_ground_up_curriculum_manifest,
                             validate_ground_up_v3_training_manifest)
     from .ternary_packing import verify_ternary_shards
     try:
@@ -755,8 +1031,8 @@ def connected_parent_action_curriculum(instance_root: Path, descriptor, receipt_
                     or manifest.get("baseFrozen") is not False
                     or not all(manifest.get(key) == value for key, value in resolved.items())
                     or (manifest.get("toolCurriculum") or {}).get("perActionCoverage") is not True
-                    or (manifest.get("actionTraining") or {}).get("examples") != len(GROUND_UP_ACTION_EXAMPLES)
-                    or not receipt_validator(manifest.get("publicCapabilityReadiness"))):
+                    or (manifest.get("actionTraining") or {}).get("examples") != resolved["actionExamples"]
+                    or not receipt_validator(manifest.get("publicCapabilityReadiness"), resolved)):
                 return None
             if any(not (origin / path).is_file() or (origin / path).is_symlink() for path in (
                     "core.safetensors", "plasticity.safetensors", "substrate/manifest.json", "state/manifest.json")):
@@ -844,8 +1120,19 @@ def copy_connected_graph_snapshot(source_root: Path, graph_states, destination_e
 
 
 def assemble_full_merge(root: Path, brain_id: str, parent_declarations,
-                        settings: OmniConfig, *, cancelled=None, progress=None) -> dict[str, Any]:
+                        settings: OmniConfig, *, destination_config=None,
+                        cancelled=None, progress=None, metadata_scope=None) -> dict[str, Any]:
     """Production assembly called only inside the host's unpublished target."""
+    architecture = require_full_merge_architecture(root, parent_declarations, destination_config,
+        settings=settings, brain_id=brain_id, cancelled=cancelled, metadata_scope=metadata_scope)
+    if architecture == "basic":
+        from .basic_connected_merge import assemble_basic_connected
+        return assemble_basic_connected(root, brain_id, parent_declarations, settings,
+            cancelled=cancelled, progress=progress, metadata_scope=metadata_scope)
+    if architecture == "ultra":
+        from .ultra_connected_merge import assemble_native_connected
+        return assemble_native_connected(root, brain_id, parent_declarations, settings,
+            cancelled=cancelled, progress=progress, metadata_scope=metadata_scope)
     from .brain import AdaptiveBrain
     from .connected_runtime import adopt_connected_runtime
     root = Path(root).resolve()
@@ -855,6 +1142,7 @@ def assemble_full_merge(root: Path, brain_id: str, parent_declarations,
     if brain_id in {parent.parent_id for parent in parents}:
         raise ValueError("a full merge cannot overwrite a parent identity")
     descriptor = connected_descriptor(parents)
+    require_public_connected_standard_execution(root, descriptor)
     config = merged_config(descriptor, settings=settings)
     metadata_path = root / "engine" / "brain.json"
     if metadata_path.exists():
@@ -879,7 +1167,9 @@ def assemble_full_merge(root: Path, brain_id: str, parent_declarations,
         if cancelled is not None and cancelled():
             raise InterruptedError("full merge stopped before runtime adoption")
         adoption = adopt_connected_runtime(brain, parents, cancelled=cancelled)
-        brain.save()
+        from .connected_execution_owner import observe_standard_adoption_index
+        with observe_standard_adoption_index(brain):
+            brain.save()
         if cancelled is not None and cancelled():
             raise InterruptedError("full merge stopped after its committed assembly")
         packed = brain.export_packed_ternary()
@@ -887,6 +1177,9 @@ def assemble_full_merge(root: Path, brain_id: str, parent_declarations,
             "brainId": brain_id, "descriptorSha256": descriptor["sha256"],
             "runtimeAdoption": adoption, "regionalState": connected_state_inventory(brain.decoder, brain.modalities),
             "parameterAccounting": brain.parameter_accounting(), "packedTernary": packed["summary"]}
+        from .standard_connected_runtime import connected_standard_application_record
+        standard = connected_standard_application_record(brain)
+        if standard is not None: receipt["standardSharedRuntime"] = standard
         receipt["origin"] = _merge_origin(brain, receipt)
         atomic_write_json(root / "engine" / "connected-assembly.json", receipt)
         if progress is not None:
@@ -896,14 +1189,23 @@ def assemble_full_merge(root: Path, brain_id: str, parent_declarations,
         brain.close()
 
 
-def verify_full_merge(root: Path, brain_id: str, *, cancelled=None) -> dict[str, Any]:
+def verify_full_merge(root: Path, brain_id: str, *, cancelled=None, metadata_scope=None) -> dict[str, Any]:
     """Reload actual owners and authenticated activity before host publication."""
+    root = Path(root).resolve()
+    architecture = require_saved_full_merge_architecture(root, brain_id,
+        cancelled=cancelled, metadata_scope=metadata_scope)
+    if architecture == "basic":
+        from .basic_connected_merge import verify_basic_connected_merge
+        return verify_basic_connected_merge(root, brain_id, cancelled=cancelled, metadata_scope=metadata_scope)
+    if architecture == "ultra":
+        from .ultra_connected_merge import verify_native_connected
+        return verify_native_connected(root, brain_id, cancelled=cancelled)
     from .brain import AdaptiveBrain
     from .connected_runtime import validate_runtime_adoption, validate_pending_ingestions
-    root = Path(root).resolve()
     receipt = read_json(root / "engine" / "connected-assembly.json")
     if receipt.get("format") != "omni-full-native-assembly" or receipt.get("brainId") != brain_id:
         raise ValueError("merged assembly receipt is missing or belongs to another identity")
+    require_public_connected_standard_execution(root, read_json(root / "engine" / "brain.json")["connected_regions"])
     if cancelled is not None and cancelled():
         raise InterruptedError("full merge stopped before verification load")
     brain = AdaptiveBrain.load(root, expected_brain_id=brain_id)
@@ -917,6 +1219,11 @@ def verify_full_merge(root: Path, brain_id: str, *, cancelled=None) -> dict[str,
         inventory = connected_state_inventory(brain.decoder, brain.modalities)
         if inventory != receipt["regionalState"]:
             raise ValueError("merged connected region owners changed on restart")
+        from .standard_connected_runtime import connected_standard_application_record
+        standard = connected_standard_application_record(brain)
+        if ((standard is not None or "standardSharedRuntime" in receipt)
+                and standard != receipt.get("standardSharedRuntime")):
+            raise ValueError("Standard connected restart changed/omitted its actual original shared runtime routes/owners")
         conversation = brain.conversation.integrity()
         replay = brain.replay.checkpoint()
         if conversation["totalEntries"] != adoption["counts"]["historyEntries"]:
@@ -931,7 +1238,8 @@ def verify_full_merge(root: Path, brain_id: str, *, cancelled=None) -> dict[str,
         return {"brainId": brain_id, "verified": True, "descriptorSha256": receipt["descriptorSha256"],
             "regionalState": inventory, "conversation": conversation, "replay": replay,
             "runtimeAdoption": adoption, "origin": origin, "packedRuntime": audit,
-            "pendingIngestions": copy_pending(brain.connected_pending_ingestions)}
+            "pendingIngestions": copy_pending(brain.connected_pending_ingestions),
+            **({"standardSharedRuntime": standard} if standard is not None else {})}
     finally:
         brain.close()
 

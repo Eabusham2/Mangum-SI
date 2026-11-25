@@ -78,7 +78,7 @@ issued matching live registry, never by reusing a previous output or cache.
 
 ## Verification added for this change
 
-- `engine/tests/test_mixed_region_schedule.py`: new standard-library-only
+- `tests/engine/test_mixed_region_schedule.py`: new standard-library-only
   schedule, exact custody, pressure fallback, decorated dispatch, buffer/hint
   restoration, paged-cache, retirement, publication and no-real-evidence-from-
   inert-receipts contracts. Fake tensors and clocks exercise control flow,

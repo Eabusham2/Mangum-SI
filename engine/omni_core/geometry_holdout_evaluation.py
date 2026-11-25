@@ -8,6 +8,7 @@ evaluation fails closed. Large JSON tool records require physical admission.
 import json
 import hashlib
 import math
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -43,6 +44,10 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
         raise ValueError("native holdout benchmark changed")
     excluded = set(excluded_text_sha256)
     before = brain.parameter_checksum()
+    native = brain.__dict__.get("_ultra_native_host") is not None
+    if native:
+        from .ultra_evolution_random import actual_native_host, native_holdout_randomness
+        actual_native_host(brain)
     roots = tuple(brain._trainable_modules())
     modes = [root.training for root in roots]
     metrics, peak, accelerator_peak = {}, 0, 0
@@ -63,7 +68,7 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
         return brain._idea_model_vector(brain.memory.vector_for_text(text)).detach().reshape(1, -1).to(brain.device)
     try:
         for root in roots: root.eval()
-        with preserve_runtime_rng(brain.device):
+        with (nullcontext() if native else preserve_runtime_rng(brain.device)):
             for category, data in manifest["categories"].items():
                 total, elements, records = 0., 0, 0
                 for file_index, item in enumerate(data["files"]):
@@ -115,9 +120,12 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
                         try:
                             for target, units in windows:
                                 check()
-                                torch.random.default_generator.manual_seed(int(item["sha256"][:8], 16) + consumed)
-                                if brain.device.type == "cuda": torch.cuda.default_generators[brain.device.index or 0].manual_seed(int(item["sha256"][:8], 16) + consumed)
-                                output = getattr(brain.modalities, kind)(target, state)["reconstruction"]
+                                seed = int(item["sha256"][:8], 16) + consumed
+                                if not native:
+                                    torch.random.default_generator.manual_seed(seed)
+                                    if brain.device.type == "cuda": torch.cuda.default_generators[brain.device.index or 0].manual_seed(seed)
+                                with (native_holdout_randomness(brain, seed % (1 << 63)) if native else nullcontext()):
+                                    output = getattr(brain.modalities, kind)(target, state)["reconstruction"]
                                 if kind == "audio": output, target = output[..., :units], target[..., :units]
                                 if kind == "video": output, target = output[:, :, :units], target[:, :, :units]
                                 error_sum = float(F.mse_loss(output, target, reduction="sum").item())

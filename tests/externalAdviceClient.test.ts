@@ -9,6 +9,63 @@ function eventStream(events: string[], init: ResponseInit = {}): Response {
 }
 
 describe("external advice provider streaming client", () => {
+  it("admits app-wide helper text without including the admission scope in the provider request", async () => {
+    let admitted = false, released = false;
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      expect(admitted).toBe(true);
+      expect(JSON.parse(String(init?.body))).toEqual({ model: "helper-model", input: "public catalog", max_output_tokens: 256, stream: true, store: false });
+      return eventStream(['data: {"type":"response.output_text.delta","delta":"ranked"}\n\n', 'data: {"type":"response.completed"}\n\n']);
+    });
+    const client = new ExternalAdviceClient(fetcher, { acquireResources: async request => {
+      expect(request.scope).toBe("app-assistant"); expect(request.brainId).toBeUndefined();
+      admitted = true; return { release: () => { released = true; } };
+    } });
+    await expect(client.stream({ scope: "app-assistant", provider: "openai", model: "helper-model", text: "public catalog",
+      maxOutputTokens: 256, credential: "synthetic-wire-key" }, () => undefined, new AbortController().signal)).resolves.toMatchObject({ text: "ranked" });
+    expect(released).toBe(true);
+  });
+
+  it("refuses app-wide helper requests without an explicit resource-admission port", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 500 }));
+    await expect(new ExternalAdviceClient(fetcher).stream({ scope: "app-assistant", provider: "openai", model: "helper-model", text: "public catalog",
+      maxOutputTokens: 256, credential: "synthetic-wire-key" }, () => undefined, new AbortController().signal)).rejects.toThrow(/resource admission/i);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("streams the exact selected Groq hosted model through its fixed authenticated endpoint", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => eventStream([
+      'data: {"id":"groq-request","choices":[{"delta":{"content":"hosted "}}]}\n\n',
+      'data: {"id":"groq-request","choices":[{"delta":{"content":"advice"},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n"
+    ]));
+    const result = await new ExternalAdviceClient(fetcher).stream({ provider: "groq", model: "explicit-model",
+      text: "visible context", maxOutputTokens: 123, credential: "gsk_fixture_1234567890" }, () => undefined, new AbortController().signal);
+    expect(result).toEqual({ text: "hosted advice", providerRequestId: "groq-request", finishReason: "stop" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url, request] = fetcher.mock.calls[0]!;
+    expect(url).toBe("https://api.groq.com/openai/v1/chat/completions");
+    expect(request).toMatchObject({ method: "POST", redirect: "manual", headers: { authorization: "Bearer gsk_fixture_1234567890" } });
+    expect(JSON.parse(String(request!.body))).toEqual({ model: "explicit-model", messages: [{ role: "user", content: "visible context" }], max_completion_tokens: 123, stream: true });
+    expect(String(request!.body)).not.toContain("tools");
+    await expect(new ExternalAdviceClient(fetcher).stream({ provider: "groq", model: "explicit-model",
+      endpoint: "https://elsewhere.invalid", text: "ask", maxOutputTokens: 10, credential: "gsk_fixture_1234567890" }, () => undefined, new AbortController().signal)).rejects.toThrow(/cannot be overridden/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("redacts Groq keys in failures and refuses hosted tool calls instead of executing them", async () => {
+    const key = "gsk_fixture_1234567890", otherKey = "gsk_unconfigured_0987654321";
+    const failed = new ExternalAdviceClient((async () => new Response(JSON.stringify({ error: { message: `bad ${key} ${otherKey}` } }), { status: 401 })) as typeof fetch);
+    const attempt = failed.stream({ provider: "groq", model: "explicit-model", text: "ask", maxOutputTokens: 10, credential: key }, () => undefined, new AbortController().signal);
+    await expect(attempt).rejects.toThrow(/\[REDACTED\]/);
+    await expect(attempt).rejects.not.toThrow(key);
+    await expect(attempt).rejects.not.toThrow(otherKey);
+    const tools = new ExternalAdviceClient((async () => eventStream([
+      'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"shell"}}]}}]}\n\n'
+    ])) as typeof fetch);
+    await expect(tools.stream({ provider: "groq", model: "explicit-model", text: "ask", maxOutputTokens: 10,
+      credential: key }, () => undefined, new AbortController().signal)).rejects.toThrow(/cannot request host tools/);
+  });
+
   it("streams OpenAI Responses text with store disabled and no tools", async () => {
     const fetcher = vi.fn<typeof fetch>(async (_url, _init) => eventStream([
       'event: response.created\ndata: {"type":"response.created","response":{"id":"resp-1"}}\n\n',

@@ -129,7 +129,7 @@ describe("project integrity", () => {
     expect(catalog.entries.length).toBeGreaterThanOrEqual(4);
     for (const entry of catalog.entries) {
       expect(entry.id).toMatch(/^[a-z0-9-]+$/);
-      expect(["brain", "recipe", "dataset", "modality-pack"]).toContain(entry.kind);
+      expect(["brain", "recipe", "dataset"]).toContain(entry.kind);
       expect(entry.sourceUrl.trim().length).toBeGreaterThan(0);
       expect(entry.license.trim().length).toBeGreaterThan(0);
     }
@@ -156,7 +156,6 @@ describe("project integrity", () => {
         "browser.automation",
         "device.input",
         "modality.imagine",
-        "studio.ui",
         "brain.history",
         "agent.fork",
         "source.self-modify"
@@ -276,15 +275,15 @@ describe("project integrity", () => {
   it("keeps working-memory, imagination, and dataset status evidence-bounded", () => {
     const renderer = read("src/renderer/src/App.tsx");
     const readme = read("README.md");
-    const audit = read("docs/COMPLETION_AUDIT.md");
-    const compliance = read("docs/ORIGINAL_REQUEST_COMPLIANCE.md");
+    const training = read("docs/TRAINING.md").replace(/\s+/gu, " ");
+    const planner = read("docs/RESOURCE_MEMORY_PLANNER.md").replace(/\s+/gu, " ");
 
     expect(renderer).not.toContain("activity={0.82}");
     expect(renderer).not.toContain("Everything outside learned parameters");
     expect(renderer).not.toContain("Default response budget");
     expect(renderer).not.toContain("Learned sources");
-    expect(renderer).toContain("Baseline response budget");
-    expect(renderer).toContain("adjusted per turn from neural state");
+    expect(renderer).not.toContain("Baseline response budget");
+    expect(renderer).toContain("Natural completion · explicit requests and RCC apply");
     expect(renderer).toMatch(/textTurnVisiblyActive\s*\?\s*"Forming response"/);
     expect(renderer).not.toContain("Pondering turn");
     expect(renderer).toContain("Idle / ready");
@@ -301,21 +300,13 @@ describe("project integrity", () => {
     const media = read("src/renderer/src/ChatImaginationMedia.tsx");
     expect(media.includes("data-imagination-state=")).toBe(true);
     expect(media.includes('presentation.isFinal ? "final" : "live"')).toBe(true);
-    expect(readme).toContain(
-      "A verified imported native OmniCortex retains its recorded context/model shape"
-    );
-    expect(readme).toContain(
-      "native architecture's exact parameter inventory directly from the tier and selected recurrent/paged working-memory population"
-    );
-    expect(readme).toContain(
-      "Token context and recurrent memory items are separate"
-    );
-    expect(readme).toContain("neither frame-synchronous");
-    expect(compliance).toContain("Deterministic manifest/cursor code accounts for each valid committed record");
-    expect(compliance).toContain("traversal accounting does not claim");
-    expect(audit).not.toContain("passed 103 tests");
-    expect(audit).not.toContain("passed 106/106");
-    expect(audit).toContain("final merged commit");
+    expect(readme).toContain("its own learned state, conversation, files, and settings");
+    expect(readme).toContain("its responses and generated media depend on its learning and available hardware");
+    expect(readme).toContain("docs/v2/USER_GUIDE.md");
+    expect(readme).toContain("Studio checks the available resources during setup");
+    expect(training).toContain("The amount of material processed is separate from how well a brain can use it.");
+    expect(planner).toContain("Committed source/window cursors are bound to source identity and policy.");
+    expect(planner).toContain("decoder or allocation failure never means complete traversal or a silently skipped row.");
   });
 
   it("keeps both Windows architectures in continuous packaging coverage", () => {
@@ -414,11 +405,10 @@ describe("project integrity", () => {
   it("documents the exact Auto training and checkpoint recovery contract", () => {
     const training = read("docs/TRAINING.md");
     const planner = read("docs/RESOURCE_MEMORY_PLANNER.md");
-    const requirements = read("docs/REQUIREMENTS.md");
-    const completion = read("docs/COMPLETION_AUDIT.md");
     const prose = (value: string): string => value.replace(/\s+/gu, " ");
 
-    expect(prose(training)).toContain("stable `v1.1.0` training and recovery contract");
+    expect(prose(training)).toContain("Omni AGI Studio learns from conversation");
+    expect(training).not.toContain("stable `v1.1.0` training");
     expect(prose(training)).toContain(
       "largest safe physical size that exactly divides the target"
     );
@@ -432,12 +422,9 @@ describe("project integrity", () => {
     expect(prose(planner)).toContain(
       "default cadence of 512 committed source records"
     );
-    expect(prose(requirements)).toContain(
-      "Auto corpus training preserves an exact logical optimizer target under RAM pressure"
-    );
-    expect(prose(completion)).toContain(
-      "Full mutable generations normally commit every 512 source records"
-    );
+    expect(prose(planner)).toContain("Resource-derived physical microbatches and accumulation preserve requested logical work");
+    expect(prose(training)).toContain("Checkpoints retain learned state and the ingestion cursor together.");
+    expect(prose(training)).toContain("normally publishes every 512 committed source records and at the final partial group.");
   });
 
   it("defines the stable v2 release across Windows, macOS, and Linux", () => {

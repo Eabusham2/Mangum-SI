@@ -22,6 +22,27 @@ function characterBoundary(text: string, offset: number): boolean {
   return !(before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff);
 }
 
+/** Live anchors only use the prefix and the unit after their position. The
+ * extra unit matters when the next frame completes a split surrogate pair. */
+export function liveReplyVerificationExtent(brainId: string, turnId: string | null, events: readonly ActionEvent[]): number {
+  if (!turnId) return 0;
+  let extent = 0;
+  for (const event of events) {
+    const anchor = event.replyAnchor;
+    if (event.brainId === brainId && event.chatTurnId === turnId && anchor?.turnId === turnId &&
+        anchor.messageId === undefined && Number.isSafeInteger(anchor.utf16Offset) && anchor.utf16Offset >= 0) {
+      extent = Math.max(extent, anchor.utf16Offset + 1);
+    }
+  }
+  return extent;
+}
+
+export function stillMatchesVerifiedReplyPrefix(source: PublicReplySource, prior: PublicReplySource, offset: number): boolean {
+  return source.key === prior.key && source.turnId === prior.turnId && source.messageId === prior.messageId &&
+    source.live === prior.live && characterBoundary(source.content, offset) &&
+    source.content.slice(0, offset) === prior.content.slice(0, offset);
+}
+
 /** Only exact host-bound public prefixes authorize splitting visible prose. */
 export async function verifyReplyActionLocations(brainId: string, sources: readonly PublicReplySource[],
   events: readonly ActionEvent[], sha256 = publicReplyPrefixSha256): Promise<Map<string, VerifiedReplyLocation>> {
@@ -49,10 +70,11 @@ export async function verifyReplyActionLocations(brainId: string, sources: reado
 
 /** The canonical message is unchanged; this is a reversible presentation only. */
 export function splitPublicReplyAtActions(content: string, events: readonly ActionEvent[],
-  offsets: ReadonlyMap<string, number>): { pieces: ReplyPiece[]; includedActionIds: Set<string> } {
+  offsets: ReadonlyMap<string, number>, actionSequences?: ReadonlyMap<string, number>): { pieces: ReplyPiece[]; includedActionIds: Set<string> } {
+  const sequence = (id: string): number => actionSequences?.get(id) ?? Number.MAX_SAFE_INTEGER;
   const positioned = events.map((event, order) => ({ event, order, offset: offsets.get(event.id) }))
     .filter((row): row is { event: ActionEvent; order: number; offset: number } => row.offset !== undefined && characterBoundary(content, row.offset))
-    .sort((a, b) => a.offset - b.offset || a.order - b.order);
+    .sort((a, b) => a.offset - b.offset || sequence(a.event.id) - sequence(b.event.id) || a.order - b.order);
   const pieces: ReplyPiece[] = [], includedActionIds = new Set<string>();
   let start = 0;
   for (const { event, offset } of positioned) {

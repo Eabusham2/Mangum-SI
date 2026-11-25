@@ -2,7 +2,7 @@ import type { SubstrateCluster, SubstrateSynapse } from "../../shared/types";
 import type { BrainMapGraphEdge, BrainMapGraphNode } from "./brainMapGraphPresentation";
 
 type Contact = Pick<SubstrateSynapse, "id" | "sourceId" | "targetId" | "effectiveWeight" | "stability" | "plasticity" | "uses"> &
-  Partial<Pick<SubstrateSynapse, "connectionStrength" | "effectiveContribution" | "isRepeatedContact" | "parallelOrdinal" | "parallelRootId" | "eligibility">>;
+  Partial<Pick<SubstrateSynapse, "connectionStrength" | "sharedScale" | "effectiveContribution" | "isRepeatedContact" | "parallelOrdinal" | "parallelRootId" | "eligibility">>;
 
 /** One actual contact remains one contact, even within a grouped layout node. */
 export function projectBrainMapContact(contact: Contact, aliases: ReadonlyMap<string, string>): BrainMapGraphEdge | null {
@@ -10,10 +10,11 @@ export function projectBrainMapContact(contact: Contact, aliases: ReadonlyMap<st
   if (!sourceId || !targetId) return null;
   return { id: contact.id, sourceId, targetId, nativeEndpoints: { sourceId: contact.sourceId, targetId: contact.targetId },
     effectiveWeight: contact.effectiveWeight, connectionStrength: contact.connectionStrength,
+    ...(contact.sharedScale !== undefined ? { sharedScale: contact.sharedScale } : {}),
     effectiveContribution: contact.effectiveContribution, isRepeatedContact: contact.isRepeatedContact,
     parallelOrdinal: contact.parallelOrdinal, parallelRootId: contact.parallelRootId,
     signedStrength: contact.effectiveContribution ?? contact.effectiveWeight,
-    stability: contact.stability, plasticity: contact.plasticity, eligibility: contact.eligibility,
+    stability: contact.stability ?? Number.NaN, plasticity: contact.plasticity, eligibility: contact.eligibility,
     uses: contact.uses, pathways: 1, aggregate: false };
 }
 

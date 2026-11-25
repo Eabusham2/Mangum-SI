@@ -3,7 +3,8 @@ import { lstat, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ApiTeacherProvider, ApiTeacherTrainingReport, RuntimeJob, RuntimeJobState } from "../shared/types";
-import { API_TEACHER_PROVIDERS } from "./apiTeacherProviders";
+import { API_TEACHER_PROVIDERS, apiTeacherBaseEndpoint } from "./apiTeacherProviders";
+import { providerEndpointConfigurable } from "../shared/modelProviders";
 import type { ApiTeacherLessonModality, ApiTeacherMediaLesson, ApiTeacherMediaCoverage, ApiTeacherResponseEnvelope } from "../shared/apiTeacherMedia";
 import { apiTeacherLessonModalities } from "../shared/apiTeacherMedia";
 import { checkedApiTeacherMediaCoverage, checkedApiTeacherResponseEnvelope, validateApiTeacherMediaLesson } from "./apiTeacherMedia";
@@ -24,6 +25,7 @@ export interface ApiTeacherStoredJob {
   promptCount: number; learned: number; failed: number; skipped: number; nextIndex: number; state: ApiTeacherJobState;
   revision: number; createdAt: string; updatedAt: string; error?: string;
   responseModalities?: ApiTeacherLessonModality[];
+  endpoint?: string;
 }
 export interface ApiTeacherStoredItem {
   format: "omni-api-teacher-item"; version: 1; jobId: string; index: number; prompt: string; promptSha256: string;
@@ -73,12 +75,17 @@ export function validateApiTeacherJob(value: unknown, owner: string): ApiTeacher
   if (!record(value)) throw new Error("Saved API teacher job is invalid.");
   exact(value, ["format", "version", "id", "brainId", "originalBrainId", "originalJobId", "requestId", "requestSha256",
     "provider", "model", "maxOutputTokens", "promptCount", "learned", "failed", "skipped", "nextIndex", "state", "revision",
-    "createdAt", "updatedAt"], ["error", "responseModalities"]);
+    "createdAt", "updatedAt"], ["error", "responseModalities", "endpoint"]);
   if (value.responseModalities !== undefined) apiTeacherLessonModalities(value.responseModalities);
   if (value.format !== "omni-api-teacher-job" || value.version !== 1 || value.brainId !== owner ||
       !API_TEACHER_PROVIDERS.includes(value.provider as ApiTeacherProvider) || !STATES.has(value.state as ApiTeacherJobState) ||
       typeof value.model !== "string" || !value.model || typeof value.requestSha256 !== "string" || !SHA.test(value.requestSha256) ||
       typeof value.error !== "undefined" && typeof value.error !== "string") throw new Error("Saved API teacher job identity is invalid.");
+  const provider = value.provider as ApiTeacherProvider;
+  if (value.endpoint !== undefined) {
+    if (!providerEndpointConfigurable(provider) || typeof value.endpoint !== "string"
+        || apiTeacherBaseEndpoint(provider, value.endpoint) !== value.endpoint) throw new Error("Saved API teacher endpoint is invalid.");
+  } else if (providerEndpointConfigurable(provider) && provider !== "ollama") throw new Error("Saved API teacher job lost its selected endpoint.");
   for (const [id, label] of [[value.id, "job ID"], [value.brainId, "brain ID"], [value.originalBrainId, "original brain ID"],
     [value.originalJobId, "original job ID"], [value.requestId, "request ID"]] as const) apiTeacherId(id, label);
   for (const [entry, label, minimum] of [[value.maxOutputTokens, "output-token budget", 1], [value.promptCount, "prompt count", 1],
@@ -399,7 +406,7 @@ export class ApiTeacherStore {
   async updateJob(id: string, patch: Partial<ApiTeacherStoredJob>, event: string, signal?: AbortSignal): Promise<ApiTeacherStoredJob> {
     const old = this.job(id);
     if (["format", "version", "id", "brainId", "originalBrainId", "originalJobId", "requestId", "requestSha256", "provider", "model",
-      "maxOutputTokens", "promptCount", "createdAt", "responseModalities"].some(key => key in patch)) throw new Error("API teacher source/request identity is immutable.");
+      "maxOutputTokens", "promptCount", "createdAt", "responseModalities", "endpoint"].some(key => key in patch)) throw new Error("API teacher source/request identity is immutable.");
     const next = { ...old, ...patch, revision: old.revision + 1, updatedAt: new Date().toISOString() } as ApiTeacherStoredJob;
     for (const key of Object.keys(next) as Array<keyof ApiTeacherStoredJob>) if (next[key] === undefined) delete next[key];
     validateApiTeacherJob(next, this.brainId); const encoded = payload(next);

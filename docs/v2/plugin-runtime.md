@@ -146,12 +146,8 @@ real host command, or real device operation was used in this lane.
   170 ms. The final focused async-schema/concurrent-ACK/large-retry/source-race
   run passed 3 checks in 187 ms (21 unrelated cases skipped).
 - Owned file syntax transpilation and scoped tracked-file whitespace check passed.
-  Root subsequently passed coordinated main/renderer semantic compilation and
-  one affected actual Electron owned-JavaScript retry, including local cleanup
-  acknowledgment and process release, after retaining the original failed Stop
-  attempt. See [actual boundary evidence](plugin-runtime-host-evidence.md).
-  Three distinct new shutdown fixtures cover ACK/cancellation, timeout/refused
-  diagnostic persistence, and throwing observers. No brain or provider ran.
+  Shutdown fixtures cover ACK/cancellation, timeout/refused diagnostic
+  persistence, and throwing observers. No brain or provider ran.
 
 At the lifecycle-runtime slice freeze, the older **interactive scripted-panel**
 transport still had its separate `MAX_REQUESTS_PER_VIEW=256` lifetime guard.

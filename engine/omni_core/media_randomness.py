@@ -18,6 +18,32 @@ from torch.nn import functional as F
 _SCOPE = ContextVar("native_media_home_randomness", default=None)
 
 
+def _private_mps(device, seed, cancelled=None):
+    if torch.device(device).type == "cpu": return None
+    from .ultra_device_activity import current_device_activity
+    activity = current_device_activity()
+    if activity is None: return None
+    activity.allocator.native_target(device)
+    from .ultra_device_sampling import UltraDeviceGenerator
+    return UltraDeviceGenerator(activity.allocator, seed, cancelled=cancelled)
+
+
+def _private(value):
+    if type(value) is torch.Generator: return False
+    from .ultra_device_sampling import UltraDeviceGenerator
+    return type(value) is UltraDeviceGenerator
+
+
+@contextmanager
+def media_generator_lifetime(generator):
+    raw = generator.raw if type(generator) is _Generator else generator
+    try: yield generator
+    finally:
+        if _private(raw):
+            from .ultra_device_sampling import retire_device_sampler
+            retire_device_sampler(raw)
+
+
 class _Generator:
     def __init__(self, raw, scope, ordinal): self.raw, self.scope, self.ordinal = raw, scope, ordinal
     @property
@@ -34,13 +60,19 @@ class MediaRandomScope:
         raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         self.digest.update(len(raw).to_bytes(8, "little")); self.digest.update(raw)
     def generator(self, seed):
-        self.check(); value = torch.Generator(device=self.home); value.manual_seed(int(seed))
+        self.check(); value = _private_mps(self.home, seed, self.cancelled)
+        if value is not None: self._ultra_private = True
+        if value is None:
+            value = torch.Generator(device=self.home); value.manual_seed(int(seed))
         ordinal = self.generators; self.generators += 1
         self._record(["generator", ordinal, int(seed), str(self.home)])
         return _Generator(value, self, ordinal)
     def move(self, value, target):
         self.check(); target = torch.device(target)
         if value.device == target: return value
+        if (getattr(self, "_ultra_private", False) and value.device.type == target.type == "mps"
+                and value.device.index in (None, 0) and target.index in (None, 0)):
+            return value  # one physical MPS device; not a cross-device move
         if self.transfer is None: raise RuntimeError("media cross-device RNG needs its admitted actual-transfer callback")
         return self.transfer(value, target)
     def observe(self, generator, kind, shape, dtype):
@@ -57,22 +89,34 @@ class MediaRandomScope:
         finally: _SCOPE.reset(token)
 
 
-def media_generator(device, seed):
+def media_generator(device, seed, *, cancelled=None):
     scope = _SCOPE.get()
     if scope is not None: return scope.generator(seed)
+    private = _private_mps(device, seed, cancelled)
+    if private is not None: return private
     return torch.Generator(device=device).manual_seed(int(seed))
 
 
 def media_randn(*shape, generator, device, dtype):
     scope = _SCOPE.get()
-    if scope is None: return torch.randn(*shape, generator=generator, device=device, dtype=dtype)
+    if scope is None:
+        if _private(generator):
+            if generator.allocator.canonical(device) != generator.allocator.canonical(generator.device):
+                raise ValueError("Ultra private media RNG cannot silently return another device")
+            dimensions = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list, torch.Size)) else shape
+            return generator.randn(dimensions, dtype=dtype)
+        return torch.randn(*shape, generator=generator, device=device, dtype=dtype)
     if not isinstance(generator, _Generator) or generator.scope is not scope: raise RuntimeError("media noise generator belongs to another operation")
-    value = torch.randn(*shape, generator=generator.raw, device=generator.device, dtype=dtype)
+    dimensions = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list, torch.Size)) else shape
+    value = generator.raw.randn(dimensions, dtype=dtype) if _private(generator.raw) else torch.randn(*shape, generator=generator.raw, device=generator.device, dtype=dtype)
     scope.observe(generator, "normal", value.shape, value.dtype)
     return scope.move(value, device)
 
 
 def media_codec_sample(logits, generator):
+    from .basic_media_learning import basic_media_codec_sample
+    basic = basic_media_codec_sample(logits, generator)
+    if basic is not NotImplemented: return basic
     scope = _SCOPE.get()
     if scope is not None and (not isinstance(generator, _Generator) or generator.scope is not scope):
         raise RuntimeError("media codec generator belongs to another operation")
@@ -80,7 +124,7 @@ def media_codec_sample(logits, generator):
     batch, length, choices = values.shape
     probabilities = F.softmax(values.float(), dim=-1).reshape(batch * length, choices)
     raw = generator if scope is None else generator.raw
-    result = torch.multinomial(probabilities, 1, generator=raw).reshape(batch, length)
+    result = (raw.categorical(probabilities) if _private(raw) else torch.multinomial(probabilities, 1, generator=raw)).reshape(batch, length)
     if scope is None: return result
     scope.observe(generator, "codec-multinomial", result.shape, result.dtype)
     return scope.move(result, logits.device)

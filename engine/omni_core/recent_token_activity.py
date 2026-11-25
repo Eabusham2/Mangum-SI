@@ -109,9 +109,12 @@ class RecentTokenActivity:
                 or isinstance(count, bool)
                 or count <= 0
                 or not isinstance(identifier, str)
+                or ("retainUntilCapacity" in raw and type(raw["retainUntilCapacity"]) is not bool)
             ):
                 raise ValueError("recent token activity span binding is invalid")
-            spans.append({"tokenCount": count, "afterimageId": identifier})
+            span = {"tokenCount": count, "afterimageId": identifier}
+            if raw.get("retainUntilCapacity"): span["retainUntilCapacity"] = True
+            spans.append(span)
         result = cls(spans)
         result._validate_alignment(tokens)
         return result
@@ -169,6 +172,7 @@ class RecentTokenActivity:
             # proved unfinished activity and exact episode reuse. Missing
             # legacy bindings are explicit, not fabricated neural evidence.
             protected = (index == len(self.spans) - 1 or not identifier
+                         or span.get("retainUntilCapacity") is True
                          or identifier in (protected_episode_ids or set()))
             if item is not None:
                 protected = protected or (

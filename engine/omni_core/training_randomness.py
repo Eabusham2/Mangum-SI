@@ -14,6 +14,51 @@ _RANDOM = ContextVar("native_whole_learner_randomness", default=None)
 _EXECUTION = ContextVar("native_whole_learner_execution", default=None)
 
 
+def _optional_rng_functions(torch_module, device):
+    """Exact public getter plus SDK setter, without reading RNG state.
+
+    Torch2.14 exposes accelerator.random.get_rng_state but not a generic
+    setter. TorchTPU's old direct getter is strict-internal on that release;
+    use the public getter only when its current backend matches the request.
+    """
+    make_device = getattr(torch_module, "device", None)
+    if not callable(make_device):
+        return None
+    try: device = make_device(device)
+    except (RuntimeError, TypeError, ValueError): return None
+    if device.type not in {"npu", "tpu", "lpu", "xpu"} or device.index is None:
+        return None
+    module = getattr(torch_module, device.type, None)
+    getter, getter_device = getattr(module, "get_rng_state", None), device.index
+    public = getattr(torch_module, "accelerator", None)
+    current = None
+    try:
+        current_fn = getattr(public, "current_accelerator", None)
+        if callable(current_fn): current = current_fn()
+    except (RuntimeError, TypeError, ValueError): pass
+    public_getter = getattr(getattr(public, "random", None), "get_rng_state", None)
+    if getattr(current, "type", None) == device.type and callable(public_getter):
+        getter, getter_device = public_getter, device
+    setter = getattr(module, "set_rng_state", None)
+    return (getter, setter, getter_device, device.index) if callable(getter) and callable(setter) else None
+
+
+def standard_rng_protocol_available(torch_module, device):
+    """Read-only SDK contract check; no generator or device allocation."""
+    return _optional_rng_functions(torch_module, device) is not None
+
+
+def _optional_rng_interface(home):
+    functions = _optional_rng_functions(torch, home)
+    if functions is None:
+        raise ValueError("optional learner RNG has no exact registered get/set state protocol; CPU substitution is not permitted")
+    from .optional_packed_kernels import native_packed_capability
+    if all(native_packed_capability(str(home), architecture=architecture) is None
+           for architecture in ("standard16", "ultra26")):
+        raise ValueError("optional learner RNG has no current qualified packed-native execution receipt")
+    return functions
+
+
 def training_execution_device(default):
     current = _EXECUTION.get()
     return torch.device(default if current is None else current["device"])
@@ -44,6 +89,13 @@ def current_rng_state(home):
     if home.type == "cpu": return torch.get_rng_state()
     if home.type == "cuda": return torch.cuda.get_rng_state(home)
     if home.type == "mps": return torch.mps.get_rng_state()
+    if home.type in {"npu", "tpu", "lpu", "xpu"}:
+        getter, _setter, getter_device, _setter_device = _optional_rng_interface(home)
+        value = getter(getter_device)
+        if (type(value) is not torch.Tensor or value.device.type != "cpu" or value.dtype != torch.uint8
+                or value.ndim != 1 or not value.is_contiguous()):
+            raise ValueError("optional learner RNG did not return its exact portable CPU byte state")
+        return value.clone()
     raise ValueError("learner RNG home has no reviewed state protocol")
 
 
@@ -52,6 +104,12 @@ def publish_rng_state(home, state):
     if home.type == "cpu": torch.set_rng_state(state)
     elif home.type == "cuda": torch.cuda.set_rng_state(state, home)
     elif home.type == "mps": torch.mps.set_rng_state(state)
+    elif home.type in {"npu", "tpu", "lpu", "xpu"}:
+        if (type(state) is not torch.Tensor or state.device.type != "cpu" or state.dtype != torch.uint8
+                or state.ndim != 1 or not state.is_contiguous()):
+            raise ValueError("optional learner RNG restore requires its exact CPU byte state")
+        _getter, setter, _getter_device, setter_device = _optional_rng_interface(home)
+        setter(state, setter_device)
     else: raise ValueError("learner RNG home has no reviewed state protocol")
 
 
@@ -128,3 +186,8 @@ class PrivateWaveSnapshot:
     """A failed private namespace is discarded, never restored into originals."""
     def close(self): pass
     def restore(self): raise RuntimeError("private learner has no original rollback authority")
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

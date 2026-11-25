@@ -114,24 +114,30 @@ selected file or other saved user data.
 ## Truthful scale and resources
 
 [`architecture/omnicortex-ground-up-v1.json`](../architecture/omnicortex-ground-up-v1.json)
-is the versioned preflight contract. The counts below are logical learned
-elements for Auto working memory—not FP32 master allocations or marketing
-parameter estimates:
+records versioned baseline assumptions. The table below preserves the
+historical fixed-profile calculations; it is not a current new-build parameter
+count, width limit, or maximum brain size. Basic retains resource-derived
+sizing; Standard and Ultra use a versioned initial-learning-material seed
+estimate, with RCC admission checked independently. These labels
+describe the baseline profile file, not separate intelligence levels or the
+current Auto RAM/context policy. Current preflight seals the selected shape
+and its exact inventory in the native descriptor.
 
-| Tier | Auto memory items | Workspace latents | Logical parameters | Exact-ternary projection parameters |
+| Baseline tier | Baseline Auto memory items | Baseline workspace latents | Historical logical parameters | Historical exact-ternary projection parameters |
 | --- | ---: | ---: | ---: | ---: |
 | Micro | 8,192 | 2,048 | 404,025 | 320,151 |
 | Personal | 32,768 | 8,192 | 1,301,985 | 736,991 |
 | GPU | 65,536 | 16,384 | 4,097,377 | 2,457,311 |
 | Workstation | 131,072 | 32,768 | 9,908,193 | 5,615,583 |
 
-The count changes when the selected working-memory population changes because
-the native global-workspace latents are learned parameters. The resource
-planner recalculates rather than displaying a hard-coded Falcon parameter or
-file size. It separately reports:
+New-build counts depend on the RAM/storage allocation, admitted width/depth,
+working-memory population, and scratch/reserve requirements. The native
+global-workspace latents are learned parameters too. Read the selected
+preflight descriptor and saved Runtime Card for the actual instance, not the
+historical table. The resource planner recalculates and separately reports:
 
-- 2-bit packed bytes for ternary projection weights;
-- higher-precision non-projection and transient training bytes;
+- the descriptor's packed sign bytes and separate strength/plasticity state;
+- descriptor-dependent nonweight controls, activity and transient training bytes;
 - bounded packed-update scratch and checkpoint headroom;
 - resident context, runtime overhead, cold-memory paging, scratch, reserves,
   and estimated storage slowdown.

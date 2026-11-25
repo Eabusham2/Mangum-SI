@@ -1,6 +1,6 @@
 # Third-party notices
 
-Omni AGI Studio is an original research implementation informed by the projects and papers below. The application does not import, link, or execute these upstream source trees. An ignored local checkout such as `.runtime/bitnet-src` may be preserved for developer research, but it is not a runtime dependency, Build/Import choice, catalog asset, or packaged release input. Preserved license texts ship in `licenses/`; the project-level PolyForm license does not replace any third-party terms.
+Omni AGI Studio is an original research implementation informed by the projects and papers below. The application does not import, link, or execute these upstream source trees. Upstream source trees are not runtime dependencies, Build/Import choices, catalog assets, or packaged release inputs. Preserved license texts ship in `licenses/`; the project-level PolyForm license does not replace any third-party terms.
 
 ## Research source licenses
 

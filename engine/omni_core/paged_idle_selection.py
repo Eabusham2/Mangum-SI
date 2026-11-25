@@ -57,15 +57,22 @@ class PagedIdleSelector:
         self.neurons = memory.neurons
         if self.source.path.resolve() != self.neurons.path.resolve() or self.source.path.resolve() != memory.neuron_vectors.path.resolve():
             raise ValueError("indexed idle selection requires the shared three-store paged cache")
-        self.source._reserve_disk(128 * 1024, "idle query index initialization")
-        self.source._reserve_memory(320 * 1024, "idle query index window")
-        self._temporary = tempfile.TemporaryDirectory(prefix=".idle-query-", dir=self.source.path.parent)
-        self.path = Path(self._temporary.name) / "priority.sqlite3"
-        self.connection = sqlite3.connect(self.path)
+        factory = getattr(self.source, "scratch_owner_factory", None)
+        self._file_owner = factory("idle-query") if factory is not None else None
+        self.closed = False
+        if self._file_owner is None:
+            self.source._reserve_disk(128 * 1024, "idle query index initialization")
+            self.source._reserve_memory(320 * 1024, "idle query index window")
+            self._temporary = tempfile.TemporaryDirectory(prefix=".idle-query-",
+                dir=getattr(self.source, "recall_directory", self.source.path.parent))
+            self.path = Path(self._temporary.name) / "priority.sqlite3"
+            self.connection = sqlite3.connect(self.path)
+        else:
+            self._temporary, self.path, self.connection = self._file_owner, self._file_owner.path, self._file_owner.connection
         self.connection.execute("PRAGMA journal_mode=OFF")
         self.connection.execute("PRAGMA synchronous=OFF")
         self.connection.execute("PRAGMA cache_size=-256")
-        self.connection.execute("PRAGMA temp_store=FILE")
+        if self._file_owner is None: self.connection.execute("PRAGMA temp_store=FILE")
         self.connection.execute("PRAGMA mmap_size=0")
         self.connection.execute("CREATE TABLE components(sequence INTEGER PRIMARY KEY,assembly_id TEXT UNIQUE NOT NULL,group_id INTEGER NOT NULL,payload BLOB NOT NULL,authentication TEXT NOT NULL)")
         self.connection.execute("CREATE INDEX idle_component_group ON components(group_id,sequence)")
@@ -82,6 +89,7 @@ class PagedIdleSelector:
         self._install_changes()
         self._rebuild()
         _ACTIVE[str(self.source.path.resolve())] = weakref.ref(self)
+        if self._file_owner is not None: self._file_owner.finish_initialization()
 
     def _sign(self, kind, key, payload):
         return hmac.new(self.secret, kind.encode() + b"\0" + str(key).encode() + b"\0" + payload, hashlib.sha256).hexdigest()
@@ -107,7 +115,8 @@ class PagedIdleSelector:
         try:
             if self.invalid or self.closed:
                 return
-            self.source._reserve_disk(65536 + len(identifier) * 4, "idle dirty query metadata")
+            if self._file_owner is None: self.source._reserve_disk(65536 + len(identifier) * 4, "idle dirty query metadata")
+            else: self._file_owner.admit_write(65536 + len(identifier) * 16, "Ultra idle dirty query metadata")
             root = self.changes.put(self.connection, self.change_root, identifier, hashlib.sha256(identifier.encode()).hexdigest())
             self.connection.commit()
             self.change_root = root
@@ -117,14 +126,24 @@ class PagedIdleSelector:
             self.invalid = True
 
     def _group(self, connection, group_id):
+        if self._file_owner is not None:
+            low, high = group_id * self.PAGE_ROWS + 1, (group_id + 1) * self.PAGE_ROWS
+            size = connection.execute("SELECT COALESCE(MAX(LENGTH(a.record_json)+COALESCE(LENGTH(n.record_json),0)),0) FROM assembly_records AS a LEFT JOIN paged_neuron_records AS n ON n.neuron_id=a.assembly_id WHERE a.sequence BETWEEN ? AND ?", (low, high)).fetchone()[0]
+            with self._file_owner.temporary(8192 + int(size) * 8 + self.PAGE_ROWS * 4096, "Ultra idle bounded source decode page"):
+                return self._group_body(connection, group_id)
+        return self._group_body(connection, group_id)
+
+    def _group_body(self, connection, group_id):
         low, high = group_id * self.PAGE_ROWS + 1, (group_id + 1) * self.PAGE_ROWS
         sizes = connection.execute(
             "SELECT COALESCE(SUM(LENGTH(a.record_json)+COALESCE(LENGTH(n.record_json),0)),0) "
             "FROM assembly_records AS a LEFT JOIN paged_neuron_records AS n ON n.neuron_id=a.assembly_id "
             "WHERE a.sequence BETWEEN ? AND ?", (low, high),
         ).fetchone()[0]
-        self.source._reserve_memory(4096 + 4 * int(sizes), "idle changed metadata page")
-        self.source._reserve_disk(65536 + 4 * int(sizes), "idle changed priority page")
+        if self._file_owner is None:
+            self.source._reserve_memory(4096 + 4 * int(sizes), "idle changed metadata page")
+            self.source._reserve_disk(65536 + 4 * int(sizes), "idle changed priority page")
+        else: self._file_owner.admit_write(65536 + self.PAGE_ROWS * 4096, "Ultra idle bounded priority page")
         decay = self.neurons._decay_state(connection)
         records = []
         for row in connection.execute(
@@ -179,6 +198,9 @@ class PagedIdleSelector:
         self.root = self.merkle.put(self.connection, self.root, str(group_id), hashlib.sha256(payload).hexdigest())
 
     def _rebuild(self):
+        if self._file_owner is not None:
+            from .ultra_sql_idle import rebuild
+            return rebuild(self)
         self.connection.execute("DELETE FROM components")
         self.connection.execute("DELETE FROM summaries")
         self.root = self.merkle.clear(self.connection)
@@ -193,6 +215,9 @@ class PagedIdleSelector:
         self.invalid = False
 
     def refresh(self):
+        if self._file_owner is not None:
+            from .ultra_sql_idle import refresh
+            return refresh(self)
         self.last_source_rows_read = 0
         if self.invalid:
             self._rebuild()
@@ -227,6 +252,9 @@ class PagedIdleSelector:
     def select(self, capacity: int):
         if type(capacity) is not int or capacity < 1:
             raise ValueError("idle workspace capacity must be positive")
+        if self._file_owner is not None:
+            from .ultra_sql_idle import select
+            return select(self, capacity)
         self.refresh()
         memory = self.memory()
         if memory is None:
@@ -289,6 +317,11 @@ class PagedIdleSelector:
 
     def close(self):
         if not self.closed:
+            if self._file_owner is not None:
+                self._file_owner.close()
+                key = str(self.source.path.resolve())
+                if _ACTIVE.get(key, lambda: None)() is self: _ACTIVE.pop(key, None)
+                self.closed = True; return
             self.closed = True
             key = str(self.source.path.resolve())
             if _ACTIVE.get(key) is not None and _ACTIVE[key]() is self:

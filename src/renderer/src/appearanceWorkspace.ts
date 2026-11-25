@@ -8,30 +8,8 @@ import {
 
 export const APPEARANCE_WORKSPACE_STORAGE_KEY = "omni.appearance.workspace.v1";
 
-export type WorkspaceArrangement = "split" | "focus" | "stacked" | "mixed";
-
-export interface AppearanceProfile {
-  id: string;
-  name: string;
-  appearance: AppearancePreferences;
-  arrangement: WorkspaceArrangement;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface AppearanceWorkspacePreferences {
-  schemaVersion: 1;
-  arrangement: WorkspaceArrangement;
-  notificationsEnabled: boolean;
-  profiles: AppearanceProfile[];
-}
-
-export const WORKSPACE_ARRANGEMENTS: ReadonlyArray<WorkspaceArrangement> = [
-  "split",
-  "focus",
-  "stacked",
-  "mixed"
-];
+import { WORKSPACE_ARRANGEMENTS, type WorkspaceArrangement, type AppearanceProfile, type AppearanceWorkspacePreferences } from "../../shared/appSettings";
+export { WORKSPACE_ARRANGEMENTS, type WorkspaceArrangement, type AppearanceProfile, type AppearanceWorkspacePreferences } from "../../shared/appSettings";
 
 export const DEFAULT_APPEARANCE_WORKSPACE: AppearanceWorkspacePreferences = {
   schemaVersion: 1,
@@ -86,7 +64,9 @@ export function parseAppearanceWorkspace(value: unknown): AppearanceWorkspacePre
       ? candidate.arrangement
       : DEFAULT_APPEARANCE_WORKSPACE.arrangement,
     notificationsEnabled: candidate.notificationsEnabled === true,
-    profiles
+    profiles,
+    ...(candidate.busyComposerAction === "steer" || candidate.busyComposerAction === "queue"
+      ? { busyComposerAction: candidate.busyComposerAction } : {})
   };
 }
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createTextFrameBatcher } from "../src/renderer/src/chatStreaming";
+import { appendStreamedReply, EMPTY_STREAMED_REPLY, startStreamedReply } from "../src/renderer/src/messageTokens";
 
 function fixture(limit?: number) {
   const callbacks = new Map<number, () => void>(), commits: string[] = [];
@@ -27,5 +28,22 @@ describe("ordinary output does not inherit readable-speed pacing", () => {
   });
   it("refuses invalid pacing budgets instead of scheduling a never-draining loop", () => {
     for (const limit of [0, -1, NaN, Number.NEGATIVE_INFINITY]) expect(() => fixture(limit)).toThrow();
+  });
+  it("keeps the badge on the actual committed text through resume, terminal flush and reset", () => {
+    let reply = startStreamedReply("Resumed: \ud83d"), pending: (() => void) | undefined;
+    const batcher = createTextFrameBatcher(delta => { reply = appendStreamedReply(reply, delta); }, callback => {
+      pending = callback; return 1;
+    }, () => { pending = undefined; });
+    batcher.push("\ude00!");
+    expect(reply.tokenCount).toBe(Buffer.byteLength("Resumed: \ud83d", "utf8"));
+    pending?.();
+    expect(reply.text).toBe("Resumed: 😀!");
+    expect(reply.tokenCount).toBe(Buffer.byteLength(reply.text, "utf8"));
+    batcher.push(" 🧠"); batcher.flush();
+    expect(reply.text).toBe("Resumed: 😀! 🧠");
+    expect(reply.tokenCount).toBe(Buffer.byteLength(reply.text, "utf8"));
+    batcher.push("unpublished"); batcher.reset(); reply = EMPTY_STREAMED_REPLY;
+    expect(pending).toBeUndefined();
+    expect(reply).toMatchObject({ text: "", tokenCount: 0 });
   });
 });

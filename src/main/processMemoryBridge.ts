@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ProcessMemoryNativeRequest, ProcessMemoryReady, ProcessMemoryReceipt } from "../shared/processMemory";
 import { PROCESS_MEMORY_FORMAT } from "../shared/processMemory";
 import { memoryIdentity, memoryObject, memoryReceipt, processMemoryCanonical, processMemoryHash } from "./processMemoryFormat";
+import { retainOwnedHostProcess } from "./ownedHostProcesses";
 
 export interface ProcessMemoryLaunch { command: string; arguments: string[] }
 const helperPids = new Set<number>();
@@ -16,6 +17,7 @@ export interface ProcessMemoryBridgeOptions {
   pythonCommand?: string;
 }
 export interface ProcessMemoryBridgeContext {
+  brainId?: string;
   signal: AbortSignal;
   /** Latest permission/settings/resource checks. No commit is sent until this settles. */
   beforeCommit(ready: ProcessMemoryReady, helperPid: number): Promise<void>;
@@ -53,6 +55,7 @@ export function runProcessMemoryHelper(launch: ProcessMemoryLaunch, request: Pro
     const child = spawn(launch.command, launch.arguments, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     if (child.pid) helperPids.add(child.pid);
     child.once("close", () => { if (child.pid) helperPids.delete(child.pid); });
+    if (child.pid && context.brainId) retainOwnedHostProcess(context.brainId, child);
     let settled = false, committed = false, readySeen = false, output = "", stderr = "", parsedBytes = 0;
     const finish = (receipt?: ProcessMemoryReceipt, error?: unknown): void => {
       if (settled) return; settled = true; clearTimeout(timer); context.signal.removeEventListener("abort", abort);

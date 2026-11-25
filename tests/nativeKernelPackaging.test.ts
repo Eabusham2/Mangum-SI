@@ -16,11 +16,21 @@ const health = await import(pathToFileURL(resolve("scripts/packaged-worker-healt
   packagedWorkerHealthDiagnostic(value: unknown, platform: string): Record<string, unknown>;
 };
 const app = resolve("work/Kernel fixture.app");
-const nativeLibraries = [join(app, "Contents/Resources/engine/omni_core/native/omni_packed_kernel.dylib"),
-  join(app, "Contents/Resources/engine-runtime/_internal/omni_core/native/omni_packed_kernel.dylib")];
+const nativeLibraries = ["omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib",
+  "omni_basic_radix3_kernel.dylib", "omni_basic_radix3_tables_kernel.dylib",
+  "omni_basic_radix3_gains_kernel.dylib", "omni_basic_radix3_convolution_kernel.dylib"].flatMap(library => [
+    join(app, "Contents/Resources/engine/omni_core/native", library),
+    join(app, "Contents/Resources/engine-runtime/_internal/omni_core/native", library)
+  ]);
+const visionLibraries = ["engine/omni_core", "engine-runtime/_internal/omni_core"].map(module =>
+  join(app, "Contents/Resources", module, "native", "omni_basic_radix3_convolution_vision_kernel.dylib"));
+const visionManifests = visionLibraries.map(library => join(dirname(library), "basic-convolution-vision-manifest.json"));
+const basicCpuWorkerLibraries = ["engine/omni_core", "engine-runtime/_internal/omni_core"].map(module =>
+  join(app, "Contents/Resources", module, "native", "omni_basic_radix3_workers_kernel.dylib"));
+const basicCpuWorkerManifests = basicCpuWorkerLibraries.map(library => join(dirname(library), "basic-cpu-workers-manifest.json"));
 
 describe("native macOS kernel package custody", () => {
-  it("delegates all original signing options and reseals only after both children before the outer app", async () => {
+  it("delegates original signing options and reseals only after all six native ABI children in both roots", async () => {
     const events: string[] = [];
     const perFile = { entitlements: "original.entitlements", hardenedRuntime: true };
     const original = { app, platform: "darwin", identity: "original-identity-hash", keychain: "original-keychain",
@@ -34,7 +44,7 @@ describe("native macOS kernel package custody", () => {
     }
     expect(await wrapped.options.optionsForFile(app)).toBe(perFile);
     events.push("outer-signed"); wrapped.assertCompleted();
-    expect(events).toEqual(["child-signed", "child-signed", "manifest-seal", "outer-signed"]);
+    expect(events).toEqual([...nativeLibraries.map(() => "child-signed"), "manifest-seal", "outer-signed"]);
     const vendor = readFileSync(require.resolve("@electron/osx-sign/dist/cjs/sign.js"), "utf8");
     expect(vendor).toContain("for (const filePath of [...children, opts.app])");
     const signingLoop = vendor.slice(vendor.indexOf("for (const filePath of [...children, opts.app])"));
@@ -49,11 +59,63 @@ describe("native macOS kernel package custody", () => {
     expect(() => first.options.optionsForFile(app)).toThrow("cannot precede");
     expect(() => first.assertCompleted()).toThrow("expected native app root");
     expect(() => first.options.optionsForFile(resolve("elsewhere/foreign.dylib"))).toThrow("Unexpected");
+    for (const path of nativeLibraries.slice(0, -1)) first.options.optionsForFile(path);
+    expect(() => first.options.optionsForFile(app)).toThrow("cannot precede");
     const second = await setup();
     for (const path of nativeLibraries) await second.options.optionsForFile(path);
     await second.options.optionsForFile(app);
     expect(() => second.options.optionsForFile(nativeLibraries[0]!)).toThrow("callback order");
     expect(seals).toBe(1);
+  });
+
+  it("requires both complete vision copies and signs both child dylibs before resealing", async () => {
+    let seals = 0;
+    const found = new Set([...visionLibraries, ...visionManifests]);
+    const inspectFile = async (path: string) => {
+      if (!found.has(path)) throw Object.assign(new Error("fixture has no file"), { code: "ENOENT" });
+      return { isFile: () => true };
+    };
+    const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile,
+      finalize: () => { seals += 1; return { basicVisionForward: { available: true } }; } });
+    const missing = visionManifests[1]!;
+    found.delete(missing);
+    await expect(setup()).rejects.toThrow("both complete copies");
+    found.add(missing);
+    const wrapped = await setup();
+    for (const path of [...nativeLibraries, visionLibraries[0]!]) wrapped.options.optionsForFile(path);
+    expect(() => wrapped.options.optionsForFile(app)).toThrow("cannot precede");
+    expect(seals).toBe(0);
+    wrapped.options.optionsForFile(visionLibraries[1]!);
+    wrapped.options.optionsForFile(app);
+    wrapped.assertCompleted();
+    expect(seals).toBe(1);
+  });
+
+  it("checks the separate CPU worker pair in both roots and waits for both signed libraries", async () => {
+    const found = new Set([...basicCpuWorkerLibraries, ...basicCpuWorkerManifests]);
+    const inspectFile = async (path: string) => {
+      if (!found.has(path)) throw Object.assign(new Error("fixture has no file"), { code: "ENOENT" });
+      return { isFile: () => true };
+    };
+    let seals = 0, available = true;
+    const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile,
+      finalize: () => { seals += 1; return { basicCpuWorkers: { available } }; } });
+    found.delete(basicCpuWorkerManifests[1]!);
+    await expect(setup()).rejects.toThrow("both complete copies");
+    found.add(basicCpuWorkerManifests[1]!);
+    const wrapped = await setup();
+    for (const path of [...nativeLibraries, basicCpuWorkerLibraries[0]!]) wrapped.options.optionsForFile(path);
+    expect(() => wrapped.options.optionsForFile(app)).toThrow("cannot precede");
+    expect(seals).toBe(0);
+    wrapped.options.optionsForFile(basicCpuWorkerLibraries[1]!);
+    available = false;
+    expect(() => wrapped.options.optionsForFile(app)).toThrow("pair finalization disagree");
+    available = true;
+    wrapped.options.optionsForFile(app);
+    wrapped.assertCompleted();
+    expect(seals).toBe(2);
   });
 
   it("matches the installed signer's synchronous options API and finishes sealing before its real outer signing call", async () => {
@@ -79,22 +141,44 @@ describe("native macOS kernel package custody", () => {
     // Execute the installed signing loop with inert process callbacks only.
     // An async optionsForFile loses entitlements and leaves rootSeen false here.
     await owned.exports.signApp(wrapped.options); wrapped.assertCompleted();
-    expect(events).toEqual(["child-signed", "child-signed", "manifest-seal", "outer-signed"]);
-    expect(signingArguments).toHaveLength(3);
+    expect(events).toEqual([...nativeLibraries.map(() => "child-signed"), "manifest-seal", "outer-signed"]);
+    expect(signingArguments).toHaveLength(nativeLibraries.length + 1);
     for (const args of signingArguments) {
       expect(args).toEqual(expect.arrayContaining(["--keychain", "owned-keychain", "--entitlements", "owned-original.entitlements",
         "--identifier", "owned.native.fixture", "--options", "runtime"]));
     }
   });
 
-  it("runs only the contained stdlib finalizer with bounded output and requires two verified payloads", async () => {
+  it("requires separate verified compiled finalizer reports for all six ABIs", async () => {
     const calls: unknown[][] = [];
-    const report = { nativeKernels: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "a".repeat(64) })) };
+    const report = { nativeKernels: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "a".repeat(64) })),
+      ultraNativeKernels: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "b".repeat(64) })),
+      basicNativeKernels: [3, 4, 5, 6].map(abi => ({ abi,
+        copies: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "c".repeat(64) })) })),
+      basicVisionForward: { available: false, copies: [] }, basicCpuWorkers: { available: false, copies: [] } };
     expect(await signer.finalizeAppNativeKernels(app, async (...args) => { calls.push(args); return { stdout: JSON.stringify(report) }; })).toEqual(report);
     expect(calls).toHaveLength(1);
     expect(calls[0]![1]).toEqual(["-I", resolve("scripts/finalize-native-kernel-manifest.py"), "--app-root", app]);
     expect(calls[0]![2]).toMatchObject({ timeout: 30_000, maxBuffer: 65_536, windowsHide: true });
     await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({ nativeKernels: [{}] }) }))).rejects.toThrow("both compiled payloads");
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({ nativeKernels: report.nativeKernels }) })))
+      .rejects.toThrow("separate ABI2 payloads");
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({
+      ...report, basicNativeKernels: report.basicNativeKernels.slice(0, 3)
+    }) }))).rejects.toThrow("both copies of ABI3/4/5/6");
+    const visionCopy = { architecture: "arm64", compiledPayloadUnchanged: true, sha256: "d".repeat(64), sourceSha256: "e".repeat(64) };
+    const complete = { ...report, basicVisionForward: { available: true, copies: [visionCopy, visionCopy] } };
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify(complete) }))).resolves.toEqual(complete);
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({
+      ...report, basicVisionForward: { available: true, copies: [visionCopy] }
+    }) }))).rejects.toThrow("optional compiler pair");
+    const workerCopy = { ...visionCopy, stockSourceSha256: "a".repeat(64) };
+    const withCpuWorkers = { ...complete, basicCpuWorkers: { available: true, copies: [workerCopy, workerCopy] } };
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify(withCpuWorkers) })))
+      .resolves.toEqual(withCpuWorkers);
+    await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({
+      ...complete, basicCpuWorkers: { available: true, copies: [workerCopy, visionCopy] }
+    }) }))).rejects.toThrow("both sources");
   });
 
   it("reports the exact known integrity reason without emitting raw errors paths keys or arbitrary fields", () => {

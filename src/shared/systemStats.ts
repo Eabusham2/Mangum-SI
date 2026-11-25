@@ -8,7 +8,7 @@ export type SystemStatsReading<T> =
 export interface CachedSystemDeviceTelemetry {
   measuredAt: string;
   devices: Array<Pick<ResourceDevice, "id" | "label" | "backend" | "memoryGroupId" | "totalBytes" | "availableBytes" | "allocatedBytes" | "reservedBytes" | "unifiedMemory"> & {
-    kind: "ram" | "gpu" | "npu";
+    kind: Exclude<ResourceDevice["kind"], "storage">;
   }>;
 }
 

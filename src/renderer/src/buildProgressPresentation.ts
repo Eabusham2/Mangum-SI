@@ -1,4 +1,5 @@
 import type { BrainStorageOperationEvent, BuildProgressEvent } from "../../shared/types";
+import { measuredProgressPercent } from "../../shared/measuredProgress";
 
 export interface ProgressTimingPresentation {
   percent: number;
@@ -45,7 +46,7 @@ export function buildProgressTimingPresentation(input: {
   const terminal = input.phase === "complete" && input.terminal !== false;
   const progress = typeof input.progress === "number" && Number.isFinite(input.progress)
     ? Math.max(0, Math.min(1, input.progress)) : 0;
-  const percent = terminal ? 100 : Math.min(99, Math.round(progress * 100));
+  const percent = measuredProgressPercent(progress, terminal);
   const baseElapsed = measured(input.elapsedMs), sinceUpdate = terminal ? 0 : measured(input.sinceUpdateMs) ?? 0;
   const elapsedMs = baseElapsed === undefined ? undefined : baseElapsed + sinceUpdate;
   const sampledEta = measured(input.etaMs);

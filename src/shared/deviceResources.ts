@@ -1,4 +1,9 @@
-export type ResourceDeviceKind = "ram" | "gpu" | "npu" | "storage";
+export type ResourceDeviceKind = "ram" | "gpu" | "tpu" | "lpu" | "npu" | "storage";
+export type NativeComputeArchitecture = "basic3" | "standard16" | "ultra26";
+
+export function isAcceleratorKind(kind: ResourceDeviceKind): kind is "gpu" | "tpu" | "lpu" | "npu" {
+  return kind === "gpu" || kind === "tpu" || kind === "lpu" || kind === "npu";
+}
 
 export interface ResourceRateMeasurement {
   bytesPerSecond: number;
@@ -6,14 +11,14 @@ export interface ResourceRateMeasurement {
   runs: number;
   medianNanoseconds: number;
   measuredAt: string;
-  scope: "memory-copy" | "device-transfer" | "durable-file-write";
+  scope: "memory-copy" | "device-transfer" | "durable-file-write" | "file-read";
 }
 
 export interface ResourceDevice {
   id: string;
   label: string;
   kind: ResourceDeviceKind;
-  backend: "cpu" | "cuda" | "mps" | "xpu" | "npu" | "directml" | "filesystem";
+  backend: "cpu" | "cuda" | "mps" | "xpu" | "npu" | "tpu" | "lpu" | "directml" | "filesystem";
   /** Runtime index/name may change; preferences bind to id and current topology. */
   executionDevice?: string;
   /** Devices in one group share the same physical bytes. Never sum them. */
@@ -25,7 +30,20 @@ export interface ResourceDevice {
   recommendedLimitBytes?: number | null;
   unifiedMemory: boolean | null;
   measurement?: ResourceRateMeasurement;
+  /** Bounded file-read service observation; may include the OS page cache. */
+  readMeasurement?: ResourceRateMeasurement;
   nativeComputeSupported: boolean;
+  /** Implemented packed consumers with a current device-bound numeric receipt.
+   * Basic denotes projection/adjoint offload; its canonical owners stay on CPU.
+   * This is not a full-brain integration or performance claim. */
+  nativeComputeArchitectures?: NativeComputeArchitecture[];
+  /** Stateless co-processor only: canonical brain/state and gradients stay on CPU. */
+  projectionOnly?: boolean;
+  projectionRuntime?: "openvino" | "vitisai" | "qnn";
+  /** Runtime-observed tensor interface, separate from a native packed math kernel. */
+  tensorStorageSupported?: boolean;
+  allocatorLimitSupported?: boolean;
+  storageUnavailableReason?: string;
   unavailableReason?: string;
   /** Present only for an explicitly supplied storage-pool directory. */
   poolDirectory?: string;
@@ -34,14 +52,60 @@ export interface ResourceDevice {
   readOnly?: boolean;
 }
 
+/** A Standard receipt cannot enable Ultra, nor a vendor label enable either. */
+export function nativeDeviceComputeSupported(device: ResourceDevice, architecture: NativeComputeArchitecture = "standard16"): boolean {
+  if (device.projectionOnly) return false;
+  if (!device.nativeComputeSupported) return false;
+  if (device.nativeComputeArchitectures !== undefined) return device.nativeComputeArchitectures.includes(architecture);
+  if (["xpu", "npu", "tpu", "lpu"].includes(device.backend)) return false;
+  // Preserve established CPU/Metal and explicitly reported legacy GPU paths.
+  return architecture !== "basic3" || device.backend === "cpu";
+}
+
+/** A qualified projection add-on never authorizes whole-brain placement. */
+export function deviceProjectionSupported(device: ResourceDevice): boolean {
+  const vendor = /^graphnpu:(intel|amd|qualcomm):[0-9]+$/.exec(device.executionDevice ?? "")?.[1];
+  const runtime = vendor === "intel" ? "openvino" : vendor === "amd" ? "vitisai" : vendor === "qualcomm" ? "qnn" : undefined;
+  return device.projectionOnly === true && device.kind === "npu" && device.backend === "npu"
+    && device.nativeComputeSupported && device.unifiedMemory === true && device.memoryGroupId === "ram:system"
+    && runtime !== undefined && device.projectionRuntime === runtime
+    && device.nativeComputeArchitectures?.includes("standard16") === true;
+}
+
 /** Verified tensor storage is distinct from a native packed math kernel. */
 export function retainedDeviceStorageSupported(device: ResourceDevice): boolean {
-  return device.kind === "gpu" && device.unifiedMemory === false && device.memoryGroupId !== "ram:system"
+  return isAcceleratorKind(device.kind) && device.unifiedMemory === false && device.memoryGroupId !== "ram:system"
     && typeof device.executionDevice === "string"
-    && (device.backend === "cuda" && /^cuda:[0-9]+$/.test(device.executionDevice)
-      || device.backend === "mps" && device.executionDevice === "mps")
+    && (device.kind === "gpu" && (device.backend === "cuda" && /^cuda:[0-9]+$/.test(device.executionDevice)
+      || device.backend === "mps" && device.executionDevice === "mps"
+      || device.backend === "xpu" && device.tensorStorageSupported === true && /^xpu:[0-9]+$/.test(device.executionDevice))
+      || ["npu", "tpu", "lpu"].includes(device.backend) && device.kind === device.backend
+        && device.tensorStorageSupported === true && new RegExp(`^${device.backend}:[0-9]+$`).test(device.executionDevice))
     && Number.isSafeInteger(device.totalBytes) && Number(device.totalBytes) > 0
     && Number.isSafeInteger(device.availableBytes) && Number(device.availableBytes) >= 0;
+}
+
+/** Byte transport may qualify a co-processor operation later; it is not a
+ * whole-brain arithmetic receipt or additional shared-RAM capacity. */
+export function deviceTensorTransportSupported(device: ResourceDevice): boolean {
+  const execution = device.executionDevice ?? "";
+  const identity = device.backend === "mps" ? device.kind === "gpu" && execution === "mps"
+    : (["cuda", "xpu"].includes(device.backend) && device.kind === "gpu"
+      || ["npu", "tpu", "lpu"].includes(device.backend) && device.kind === device.backend)
+      && new RegExp(`^${device.backend}:[0-9]+$`).test(execution);
+  const capacity = device.totalBytes ?? (device.backend === "mps" ? device.recommendedLimitBytes : null);
+  return isAcceleratorKind(device.kind) && !device.projectionOnly && identity
+    && (device.unifiedMemory === true && device.memoryGroupId === "ram:system"
+      || device.unifiedMemory === false && device.memoryGroupId !== "ram:system")
+    && device.tensorStorageSupported === true
+    && Number.isSafeInteger(capacity) && Number(capacity) > 0
+    && [device.availableBytes, device.allocatedBytes, device.reservedBytes].every(value => Number.isSafeInteger(value) && Number(value) >= 0);
+}
+
+/** Defaults expose verified transports to law-specific Auto trials, never
+ * whole-model placement. Explicit saved selections always override this. */
+export function defaultDeviceAllocationEnabled(device: ResourceDevice): boolean {
+  return device.kind === "ram" || device.kind === "storage" || device.nativeComputeSupported || deviceTensorTransportSupported(device);
 }
 
 export interface ResourceTransferLink {
@@ -177,6 +241,18 @@ export interface DeviceResourceBudget {
   reserveBytes: number;
   selection: "auto" | "manual";
   autoIncrease: boolean;
+  /** Effective operating selection; saved preferences remain unchanged. */
+  effectivePercent?: number | null;
+  baselineCeilingBytes?: number;
+  /** Main-reviewed opt-in maximum, not a renderer-issued grant. */
+  authorizedMaximumBytes?: number;
+  demandAutoIncrease?: {
+    policy: string; ceilingBytes: number; baselineCeilingBytes: number; requiredBytes: number;
+    authorizedMaximumBytes: number; safeCapacityBytes: number; effectivePercent: number | null;
+    raised: boolean; grantBelowRememberedSelection: boolean; fitsSelectedMargin: boolean;
+    recommendedCeilingBytes: number | null; recommendedCeilingExceedsSafeInteger: boolean;
+    requiresReviewedGrant: boolean; capacityInsufficient: boolean; preferencesMutated: false;
+  };
   reason?: string;
 }
 
@@ -186,6 +262,8 @@ export interface DeviceResourcePlan {
   budgets: DeviceResourceBudget[];
   /** Ordered by measured effective copy/transfer cost; unknown speeds sort last. */
   placementOrder: string[];
+  /** Measured primitive migration costs; never a neural speed guarantee or allocation grant. */
+  tiering?: import("./memoryTiering").MemoryTieringPlan;
   memoryGroupCeilings: Record<string, number>;
   physicalMemoryCapacityBytes: number;
   selectedMemoryCapacityBytes: number;
@@ -213,6 +291,12 @@ export interface DeviceResourceDemand {
   /** Existing process-wide safe RAM ceiling, retained across resource pressure. */
   systemRamBudgetBytes: number;
   diskReserveBytes: number;
+  /** Main-selected codec, not renderer-provided compute authority. */
+  nativeComputeArchitecture?: NativeComputeArchitecture;
+  /** Trusted Main-only per-device total demand, after placement accounting. */
+  deviceDemandBytes?: Record<string, number>;
+  /** Physical RAM after its OS/container reserve, not the starting share. */
+  systemRamMaximumBytes?: number;
 }
 
 /** Main-owned authority/ledger observations, never accepted as renderer input. */

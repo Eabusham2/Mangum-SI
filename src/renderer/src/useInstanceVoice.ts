@@ -4,6 +4,20 @@ import { instanceVoiceSettingsFromLegacy, resolveInstanceVoice, type InstanceVoi
   type InstanceVoiceSettings, type InstanceVoiceSnapshot } from "../../shared/voiceRouting";
 import { LIVE_VOICE_STORAGE_KEY } from "./liveVoicePreferences";
 import type { LiveVoiceController } from "./liveVoiceController";
+import { useSettingsDomainRefresh } from "./useSettingsDomainRefresh";
+
+/** Match the existing manual-save application boundary; never reroute a call
+ * or retune an utterance while it is still being produced. */
+export function applyInstanceVoiceSnapshot(controller: LiveVoiceController, next: InstanceVoiceSnapshot): boolean {
+  const live = controller.getState();
+  if (live.activeUtterance) return false;
+  if (live.enabled) controller.setPreferences({ ...live.preferences, pace: next.preferences.pace, deliveryMode: next.preferences.deliveryMode });
+  else {
+    const resolved = resolveInstanceVoice(next.preferences, next.parameterEvidence, live.capabilities, next.recentGenerationTps);
+    if (resolved.controllerPreferences) controller.setPreferences(resolved.controllerPreferences);
+  }
+  return true;
+}
 
 /** Missing/corrupt global values are not explicit preferences for a new brain. */
 export function savedLegacyVoice(raw: string | null): LiveVoicePreferences | undefined {
@@ -26,6 +40,7 @@ export function useInstanceVoice(brainId: string, runtimeLoaded: boolean, callOp
     current.current = { brainId, runtimeLoaded, request: current.current.request + 1 };
   }
   const snapshotRef = useRef(snapshot);
+  const stopDomainApply = useRef<(() => void) | undefined>(undefined);
   snapshotRef.current = snapshot?.brainId === brainId ? snapshot : undefined;
 
   const read = useCallback(async (): Promise<InstanceVoiceSnapshot> => {
@@ -51,8 +66,30 @@ export function useInstanceVoice(brainId: string, runtimeLoaded: boolean, callOp
     let active = true;
     if (!api) { setSnapshot(undefined); setError("Instance voice settings require the desktop runtime."); return; }
     void read().catch(failure => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); });
-    return () => { active = false; current.current.request += 1; };
+    return () => { active = false; current.current.request += 1; stopDomainApply.current?.(); stopDomainApply.current = undefined; };
   }, [api, brainId, runtimeLoaded, callOpen, read]);
+  useSettingsDomainRefresh(brainId, ["voice.update"], async () => {
+    const scope = current.current, request = scope.request + 1, controller = controllerRef.current;
+    if (!api) return;
+    try {
+      const next = await read();
+      if (current.current !== scope || scope.request !== request || controllerRef.current !== controller || !controller) return;
+      stopDomainApply.current?.(); stopDomainApply.current = undefined;
+      if (applyInstanceVoiceSnapshot(controller, next)) return;
+      let stop: (() => void) | undefined;
+      const clear = (): void => { stop?.(); if (stopDomainApply.current === stop) stopDomainApply.current = undefined; };
+      const applyWhenIdle = (): void => {
+        if (current.current !== scope || controllerRef.current !== controller || snapshotRef.current?.revision !== next.revision) {
+          clear(); return;
+        }
+        if (controller.getState().activeUtterance) return;
+        clear();
+        applyInstanceVoiceSnapshot(controller, next);
+      };
+      stop = controller.subscribe(state => { if (!state.activeUtterance) queueMicrotask(applyWhenIdle); });
+      stopDomainApply.current = stop;
+    } catch { if (current.current === scope && scope.request === request) setError("Voice settings could not refresh."); }
+  });
 
   const save = useCallback(async (preferences: InstanceVoiceSettings): Promise<void> => {
     const existing = snapshotRef.current;
@@ -71,17 +108,7 @@ export function useInstanceVoice(brainId: string, runtimeLoaded: boolean, callOp
         throw new Error("The loaded instance changed before these voice settings could be applied.");
       }
       snapshotRef.current = next; setSnapshot(next); setError("");
-      if (controller) {
-        const live = controller.getState();
-        if (live.enabled) {
-          // A refreshed count can cross the Auto threshold. Keep the current
-          // capture/output route until the next call, never mid-recognizer.
-          controller.setPreferences({ ...live.preferences, pace: next.preferences.pace, deliveryMode: next.preferences.deliveryMode });
-        } else {
-          const resolved = resolveInstanceVoice(next.preferences, next.parameterEvidence, live.capabilities);
-          if (resolved.controllerPreferences) controller.setPreferences(resolved.controllerPreferences);
-        }
-      }
+      if (controller) applyInstanceVoiceSnapshot(controller, next);
     } catch (failure) {
       // Read actual CAS state after a stale save instead of retaining a false choice.
       if (current.current === scope && scope.request === request) await read().catch(() => undefined);
@@ -98,7 +125,7 @@ export function useInstanceVoice(brainId: string, runtimeLoaded: boolean, callOp
     if (current.current !== scope || scope.request !== request || controllerRef.current !== controller || !scope.runtimeLoaded) {
       throw new Error("The loaded instance changed before this call started.");
     }
-    const resolved = resolveInstanceVoice(next.preferences, next.parameterEvidence, capabilities);
+    const resolved = resolveInstanceVoice(next.preferences, next.parameterEvidence, capabilities, next.recentGenerationTps);
     if (!resolved.ready || !resolved.controllerPreferences) {
       throw new Error([!resolved.input.available ? resolved.input.detail : "", !resolved.output.available ? resolved.output.detail : ""].filter(Boolean).join(" "));
     }

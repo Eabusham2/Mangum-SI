@@ -40,11 +40,21 @@ describe("exact typed live tool observation", () => {
     expect(source.execution?.output).toBe(output);
     expect(source.state).toBe("complete");
   });
-  it("does not observe approval-required/failed/cancelled/unidentified effects", () => {
+  it("does not observe unapproved, cancelled, unidentified or contradictory terminal effects", () => {
     for (const patch of [{ state: "approval-required" }, { state: "failed" }, { cancellationRequested: true }, { neuralActionId: undefined }]) {
       const output = { actual: true };
       expect(createChatToolObservation("brain", "turn", { ...completeEvent(output), ...patch } as ActionEvent, output, () => true)).toBeUndefined();
     }
+  });
+  it("offers a genuine dispatched failure without mistaking it for success", () => {
+    const event = completeEvent(undefined);
+    event.state = "failed";
+    Object.assign(event.execution!, { state: "failed", dispatchStarted: true, error: "Tool returned an error" });
+    const result = createChatToolObservation("brain", "turn", event, undefined, () => true)!;
+    expect(JSON.parse(result.payloadJson)).toEqual({ outputPresent: false, dispatchStarted: true,
+      executionState: "failed", executionError: "Tool returned an error" });
+    delete event.execution!.dispatchStarted;
+    expect(createChatToolObservation("brain", "turn", event, undefined, () => true)).toBeUndefined();
   });
   it("rejects changed result ownership and unsupported implicit JSON coercion", () => {
     const event = completeEvent({ actual: true });

@@ -172,7 +172,8 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
                         check()
                         scratch = int(brain.config.audio_samples) * 128 + int(brain.config.idea_dim) * 64 + dimensions * 64 + 131072
                         with brain.resource_policy.reserve_ram(scratch, "native audio perception forward"):
-                            embedding = brain.modalities.perception_embedding("audio", tensor)
+                            from .native_sensory_feedback import perceive_native
+                            embedding = perceive_native(brain, "audio", tensor)
                             if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("native audio perception returned invalid shared activity")
                             vector = brain._sensory_substrate_vector(embedding, "audio", source.sha256)

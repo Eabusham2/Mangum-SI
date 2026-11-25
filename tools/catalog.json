@@ -2,6 +2,99 @@
   "schemaVersion": 1,
   "tools": [
     {
+      "id": "integration.calendar", "label": "Calendars", "defaultGrant": "ask",
+      "description": "Use Google Calendar, Outlook/Microsoft 365 or Apple/iCloud CalDAV accounts explicitly configured by the user. Inspect connections and calendars, read bounded event ranges, and create/edit/delete simple personal events. Credentials stay installation-local. Provider requests use the reviewed connection revision; edits and deletes require the current event ETag. No hidden attendee invitations, automatic retries of uncertain writes, or account login by model arguments. Results are ordinary untrusted tool experience and may be learned/exported.",
+      "actions": {
+        "connections": { "input": {}, "output": { "data": "object[]" } },
+        "calendars": { "input": { "connectionId": "string", "expectedRevision": "number", "pageToken": "string?" }, "output": { "data": "object" } },
+        "events": { "input": { "connectionId": "string", "expectedRevision": "number", "calendarId": "string", "timeMin": "string", "timeMax": "string", "pageToken": "string?", "limit": "number?" }, "output": { "data": "object" } },
+        "event": { "input": { "connectionId": "string", "expectedRevision": "number", "calendarId": "string", "eventId": "string" }, "output": { "data": "object" } },
+        "create": { "input": { "connectionId": "string", "expectedRevision": "number", "calendarId": "string", "event": "object" }, "output": { "data": "object" } },
+        "update": { "input": { "connectionId": "string", "expectedRevision": "number", "calendarId": "string", "eventId": "string", "etag": "string", "event": "object" }, "output": { "data": "object" } },
+        "delete": { "input": { "connectionId": "string", "expectedRevision": "number", "calendarId": "string", "eventId": "string", "etag": "string" }, "output": { "data": "object" } },
+        "operation": { "input": { "requestId": "string" }, "output": { "data": "object" } }
+      }
+    },
+    {
+      "id": "utility.calculate", "label": "Calculator", "defaultGrant": "ask",
+      "description": "Evaluate bounded mathematical expressions using a real arithmetic parser, not JavaScript, shell or arbitrary code. Supports basic operators, constants and documented functions. Trigonometric inputs use radians; invalid or non-finite calculations fail honestly.",
+      "actions": { "evaluate": { "input": { "expression": "string" }, "output": { "value": "number" } } }
+    },
+    {
+      "id": "utility.convert", "label": "Unit & time conversions", "defaultGrant": "ask",
+      "description": "Convert compatible physical/data units, render an explicit-offset instant in an IANA time zone, and break elapsed milliseconds into exact duration components. No live currency exchange rates, guessed local dates or implied month/year durations.",
+      "actions": {
+        "list": { "input": { "category": "length|mass|temperature|time|area|volume|speed|data?" }, "output": { "units": "object[]" } },
+        "units": { "input": { "value": "number", "from": "string", "to": "string" }, "output": { "value": "number" } },
+        "time": { "input": { "instant": "string", "timeZone": "string" }, "output": { "utc": "string", "localIso": "string", "timeZone": "string", "utcOffsetSeconds": "number" } },
+        "duration": { "input": { "milliseconds": "number" }, "output": { "milliseconds": "number", "sign": "number", "components": "object", "isoDuration": "string" } }
+      }
+    },
+    {
+      "id": "system.location", "label": "Location / GPS", "defaultGrant": "ask",
+      "description": "Request one current device location through the operating system/browser geolocation provider after approval. Returns WGS84 coordinates, accuracy in metres and the measured timestamp; high accuracy is a request, not proof of GPS hardware. Does not track continuously, infer from profile/IP, or silently send coordinates to a map provider. OS permission and a working provider are required; some Electron providers need a Google geolocation API key configured on the host. A successful read is ordinary tool experience and may be learned/exported. Use maps.search reverse or maps.display separately when wanted.",
+      "actions": {
+        "capabilities": { "input": {}, "output": { "adapter": "string", "implemented": "boolean", "deviceProviderAvailability": "string", "detail": "string" } },
+        "current": { "input": { "enableHighAccuracy": "boolean?", "timeoutMs": "number?", "maximumAgeMs": "number?" }, "output": { "format": "string", "coords": "object", "timestamp": "number", "receivedAt": "string", "source": "string", "gpsSourceVerified": "boolean" } }
+      }
+    },
+    {
+      "id": "user.info", "label": "About you", "defaultGrant": "ask",
+      "description": "Get the optional About you fields and personal-file descriptions the user explicitly saved: names, handle, birthday, gender, notes, and attached file/folder names, sizes and counts. Unset fields are omitted. Descriptions are not file contents; actual saved files enter this brain through Personalized initial learning or explicit personalize/repersonalize. This read never scans accounts, original folders, operating-system details or clipboard and never infers missing facts. Saving alone stays installation-local. A permissioned read is ordinary tool experience and can be remembered and included in that brain's unsanitized exports. Editing or clearing the profile requires the user's app form, not this read-only tool.",
+      "actions": {
+        "get": { "input": {}, "output": { "revision": "number", "fields": "object", "attachments": "object[]?", "updatedAt": "string?", "source": "string", "scope": "string" } }
+      }
+    },
+    {
+      "id": "user.vault", "label": "Linked Obsidian vault", "defaultGrant": "ask",
+      "description": "Use the explicitly linked local Obsidian vault only for a personalized brain whose live-vault checkbox is enabled. Read saved notes fresh instead of relying on a stale import. Reads and writes also require system.files permission. read without path returns a current note manifest with content hashes; read with a vault-relative note path returns text and sha256. write requires the previously read expectedHash, or null to create a new note, and refuses a detected concurrent note change. No absolute paths, hidden/plugin folders, symlinks or non-text execution. Linking and access settings are human-only. Live access does not guarantee unlearning old facts.",
+      "actions": {
+        "status": { "input": {}, "output": { "linked": "boolean", "eligible": "boolean", "enabled": "boolean", "autoSync": "boolean", "revision": "number" } },
+        "read": { "input": { "path": "string?" }, "output": { "vaultName": "string", "sourceId": "string", "revision": "number", "notes": "object[]?", "path": "string?", "text": "string?", "sha256": "string?" } },
+        "write": { "input": { "path": "string", "text": "string", "expectedHash": "object" }, "output": { "path": "string", "sha256": "string" } }
+      }
+    },
+    {
+      "id": "adobe.creative-cloud", "label": "Adobe Creative Cloud", "defaultGrant": "ask",
+      "description": "Use an explicitly configured eligible Adobe developer client and linked account for supported Creative Cloud Libraries operations. Account linking is done by the user in Connected apps, never through model arguments. Libraries and elements require current client revisions and web access; writes honor exact approval and preserve uncertain outcomes without automatic replay. Tokens and device connection profiles are never brain exports. This is not unrestricted control of every Adobe desktop app.",
+      "actions": {
+        "accounts": { "input": {}, "output": { "clients": "object[]" } },
+        "libraries": { "input": { "clientId": "string", "expectedRevision": "number", "start": "number?", "limit": "number?" }, "output": { "state": "string", "data": "object" } },
+        "library": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string" }, "output": { "state": "string", "data": "object" } },
+        "elements": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string", "start": "number?", "limit": "number?" }, "output": { "state": "string", "data": "object" } },
+        "element": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string", "elementId": "string" }, "output": { "state": "string", "data": "object" } },
+        "create-library": { "input": { "clientId": "string", "expectedRevision": "number", "name": "string" }, "output": { "state": "string", "data": "object" } },
+        "rename-library": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string", "name": "string" }, "output": { "state": "string", "data": "object" } },
+        "create-color": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string", "name": "string", "red": "number", "green": "number", "blue": "number" }, "output": { "state": "string", "data": "object" } },
+        "archive-element": { "input": { "clientId": "string", "expectedRevision": "number", "libraryId": "string", "elementId": "string" }, "output": { "state": "string", "data": "object" } },
+        "operation-status": { "input": { "resultId": "string" }, "output": { "state": "string", "data": "object" } },
+        "result": { "input": { "resultId": "string" }, "output": { "state": "string", "data": "object" } }
+      }
+    },
+    {
+      "id": "adobe.document", "label": "Adobe PDF documents", "defaultGrant": "ask",
+      "description": "Retain and page source documents, then use the user's enabled Adobe PDF Services connection to inspect or extract PDFs, fill forms, rotate/delete pages, combine ordered page ranges, or export supported Office formats. Cloud processing is explicit and permissioned; original files are never modified. Submit returns a durable job, not fabricated completion. Status/collect use its acknowledged identity; unknown effects are not automatically resubmitted. Collected copies and provenance are portable historical data, not credentials or live authority.",
+      "actions": {
+        "connections": { "input": {}, "output": { "connections": "object[]" } },
+        "import": { "input": { "path": "string", "name": "string?", "expectedSha256": "string?" }, "output": { "id": "string", "sha256": "string", "bytes": "number" } },
+        "list": { "input": { "offset": "number?", "limit": "number?" }, "output": { "documents": "object[]" } },
+        "read": { "input": { "documentId": "string", "offset": "number?", "bytes": "number?" }, "output": { "content": "string", "encoding": "string", "nextOffset": "number?" } },
+        "jobs": { "input": { "offset": "number?", "limit": "number?" }, "output": { "jobs": "object[]" } },
+        "job": { "input": { "jobId": "string" }, "output": { "id": "string", "state": "string" } },
+        "export-file": { "input": { "documentId": "string", "path": "string" }, "output": { "path": "string", "bytes": "number", "sha256": "string" } },
+        "submit": { "input": { "connectionId": "string", "expectedRevision": "number", "operation": "object" }, "output": { "id": "string", "state": "string", "automaticRetry": "boolean" } },
+        "status": { "input": { "jobId": "string" }, "output": { "id": "string", "state": "string" } },
+        "collect": { "input": { "jobId": "string" }, "output": { "id": "string", "state": "string", "documents": "object[]" } }
+      }
+    },
+    {
+      "id": "system.apps", "label": "Running apps", "defaultGrant": "ask",
+      "description": "Read running process/app identity, PID, name, executable path and available start time under current access. Does not accept commands, expose command lines, inspect windows or read screenshots. Useful for explicitly authored app-open/app-close watches; no access is granted by creating a watch.",
+      "actions": {
+        "list": { "input": {}, "output": { "observedAt": "string", "scope": "string", "applications": "object[]", "processResidentRequired": "boolean" } }
+      }
+    },
+    {
       "id": "system.stats", "label": "System statistics", "defaultGrant": "ask",
       "description": "Read an on-demand bounded snapshot of actual host hardware, memory, process and drive readings through existing permitted readers. Each reading reports observation time, source/scope and availability. No model Load, benchmark, continuous polling, shell execution or grant to protected sensors; unavailable temperatures are not invented.",
       "actions": {
@@ -43,7 +136,8 @@
       "id": "maps.search", "label": "Private map search", "description": "Inspect reviewed private Photon connections and search one exact connection revision. Credentials stay in the host. Responses are untrusted task data retained through ordinary learning/history/export. No public geocoder is silently chosen and no failed request is automatically retried.", "defaultGrant": "ask",
       "actions": {
         "connections": { "input": {}, "output": { "connections": "object[]", "publicServiceSelected": "boolean" } },
-        "search": { "input": { "connectionId": "string", "expectedRevision": "number", "query": "string", "limit": "number?", "language": "string?", "bbox": "number[]?", "refresh": "boolean?" }, "output": { "geoJson": "object", "bounds": "number[]?", "attribution": "string", "provenance": "object", "searchResultId": "string?", "cacheStored": "boolean", "warning": "string?" } }
+        "search": { "input": { "connectionId": "string", "expectedRevision": "number", "query": "string", "limit": "number?", "language": "string?", "bbox": "number[]?", "latitude": "number?", "longitude": "number?", "refresh": "boolean?" }, "output": { "geoJson": "object", "bounds": "number[]?", "attribution": "string", "provenance": "object", "searchResultId": "string?", "cacheStored": "boolean", "warning": "string?" } },
+        "reverse": { "input": { "connectionId": "string", "expectedRevision": "number", "latitude": "number", "longitude": "number", "radiusKm": "number?", "limit": "number?", "language": "string?", "refresh": "boolean?" }, "output": { "geoJson": "object", "bounds": "number[]?", "attribution": "string", "provenance": "object", "searchResultId": "string?", "cacheStored": "boolean", "warning": "string?" } }
       }
     },
     {
@@ -73,8 +167,12 @@
       }
     },
     {
-      "id": "studio.schedule", "label": "Timers & scheduled tasks", "description": "Save a timer, explicit-offset calendar instant or typed event trigger. Optional fixed-interval repeats coalesce or skip missed intervals. Wakeups use the normal controller and existing tool permissions; unloaded minds wait for Load. The app must remain running; OS boot/wake is not implied.", "defaultGrant": "ask",
+      "id": "studio.schedule", "label": "Timers & scheduled tasks", "description": "Save timers, calendar tasks and model-authored event watches over configured tools/MCPs, custom host topics or app-open/app-close metadata. Use wait for a quiet timed self-pause, or watch/watch-update with pauseSelf:true and authored statusText for an event self-pause; only a durable omni-self-wait receipt asks the current generation to yield. Discover watch-sources before authoring a trigger. Source tools keep current permissions and authentication. Paused/cancelled schedules stop future delivery; occurrence(s) preserves receipts. Wakeups use the same brain; unloaded brains wait unless explicitly authorized for resource-admitted Load. Studio must remain running.", "defaultGrant": "ask",
       "actions": {
+        "wait": { "input": { "delayMs": "number", "task": "string", "label": "string?", "loadWhenDue": "boolean?" }, "output": { "format": "string", "scheduleId": "string", "selfWait": "object?", "waitId": "string?" } },
+        "watch": { "input": { "label": "string", "trigger": "object", "delivery": "wake|notify|automation", "task": "string?", "automation": "object?", "loadWhenDue": "boolean?", "requestKey": "string?", "pauseSelf": "boolean?", "statusText": "string?" }, "output": { "id": "string?", "revision": "number?", "state": "string?", "trigger": "object?", "format": "string?", "scheduleId": "string?", "selfWait": "object?", "waitId": "string?" } },
+        "watch-update": { "input": { "scheduleId": "string", "expectedRevision": "number", "label": "string?", "trigger": "object?", "delivery": "wake|notify|automation?", "task": "string?", "automation": "object?", "loadWhenDue": "boolean?", "requestKey": "string?", "pauseSelf": "boolean?", "statusText": "string?" }, "output": { "id": "string?", "revision": "number?", "state": "string?", "trigger": "object?", "format": "string?", "scheduleId": "string?", "selfWait": "object?", "waitId": "string?" } },
+        "watch-sources": { "input": {}, "output": { "sources": "object[]" } },
         "create": { "input": { "label": "string", "kind": "timer|at|event", "delivery": "notify|wake|automation", "automation": "object?", "task": "string?", "delayMs": "number?", "at": "string?", "timeZone": "string?", "repeatMs": "number?", "eventKey": "string?", "missedPolicy": "coalesce|skip?", "requestKey": "string?", "loadWhenDue": "boolean?" }, "output": { "id": "string", "state": "string", "dueAt": "string?" } },
         "list": { "input": { "after": "string?", "limit": "number?" }, "output": { "entries": "object[]", "nextAfter": "string?" } },
         "status": { "input": { "scheduleId": "string" }, "output": { "state": "string", "revision": "number" } },
@@ -86,6 +184,14 @@
         "cancel": { "input": { "scheduleId": "string", "requestKey": "string?" }, "output": { "state": "string" } },
         "resume-occurrence": { "input": { "occurrenceId": "string", "requestKey": "string?" }, "output": { "state": "string" } },
         "signal": { "input": { "eventKey": "string", "eventId": "string", "data": "object?", "requestKey": "string?" }, "output": { "duplicate": "boolean", "occurrencesCreated": "number" } }
+      }
+    },
+    {
+      "id": "studio.tools", "label": "Tool maker", "description": "Create full-SDK model-authored packages with new JavaScript tools, delegated tools, UI, training or trusted application/native features. Create and activate always require explicit human review of exact source, even under Auto or Full; nothing installs or runs before approval. Approved tools appear in Tools & permissions with current per-brain/nested access. Privileged Main/native modules install dormant and retain their existing explicit activation selections. Listing does not execute code. Manual plugin import/pasting remains direct.", "defaultGrant": "ask",
+      "actions": {
+        "create": { "input": { "package": "object" }, "output": { "data": "object" } },
+        "activate": { "input": { "pluginId": "string", "contentSha256": "string" }, "output": { "data": "object" } },
+        "list": { "input": {}, "output": { "data": "object" } }
       }
     },
     {
@@ -162,9 +268,25 @@
       }
     },
     {
+      "id": "studio.voice-transcript",
+      "label": "Save voice transcript",
+      "description": "During a native raw-audio call only, write down the caller's current utterance as heard before speaking. Save the words, not the answer or a summary. Do not guess unheard words. This records text beside the original audio without replacing the audio input.",
+      "defaultGrant": "auto",
+      "actions": {
+        "save": { "input": { "text": "string" }, "output": { "format": "string", "text": "string" } }
+      }
+    },
+    {
+      "id": "studio.side-chat",
+      "label": "Open side chat",
+      "description": "Open a disposable, read-only side chat for the user from this main brain, optionally with a draft question. Does not send, merge, launch an agent or grant tools. The user decides whether to send in the side panel.",
+      "defaultGrant": "auto",
+      "actions": { "open": { "input": { "question": "string?" }, "output": { "sideChatId": "string", "opened": "boolean" } } }
+    },
+    {
       "id": "task.attachments",
       "label": "Current task attachments",
-      "description": "List or read only immutable files, media and saved folder containers explicitly attached to this exact chat turn. Folder reads without entryPath page the manifest using entry-ordinal offset; an exact relative entryPath reads retained member bytes using byte offset. No original host folder is reopened. Staging does not train the brain; visible read results follow ordinary experience learning.",
+      "description": "List or read only immutable files, media and saved folder containers explicitly attached to this exact chat turn. Inspect selects one whole image, audio clip or video for this brain's native perception; a byte read or pending selection is not proof of seeing or hearing it. Folder reads without entryPath page the manifest using entry-ordinal offset; an exact relative entryPath reads retained member bytes using byte offset. No original host folder is reopened. Staging does not train the brain; visible read results follow ordinary experience learning.",
       "defaultGrant": "auto",
       "actions": {
         "list": {
@@ -174,6 +296,10 @@
         "read": {
           "input": { "attachmentId": "string?", "offset": "number?", "maxBytes": "number?", "entryPath": "string?" },
           "output": { "attachment": "object", "content": "string", "encoding": "utf8|base64", "nextOffset": "number?", "folder": "object?" }
+        },
+        "inspect": {
+          "input": { "attachmentId": "string" },
+          "output": { "format": "string", "brainId": "string", "turnId": "string", "actionEventId": "string", "attachment": "object", "selectionSha256": "string", "observation": "object", "inheritedTask": "object?" }
         }
       }
     },
@@ -199,6 +325,7 @@
         "search-next": { "input": { "cursor": "string", "path": "string?" }, "output": { "matches": "array", "scannedBytes": "number", "complete": "boolean", "nextCursor": "string?" } },
         "close": { "input": { "cursor": "string", "path": "string?" }, "output": { "closed": "boolean" } },
         "materialize-task": { "input": { "attachmentId": "string" }, "output": { "path": "string", "relativePath": "string", "source": "object", "sha256": "string", "executionStarted": "boolean", "authority": "string" } },
+        "attach": { "input": { "path": "string?", "attachmentId": "string?", "displayName": "string?" }, "output": { "format": "string", "brainId": "string", "turnId": "string", "attachment": "object", "ingestionStarted": "boolean" } },
         "write": {
           "input": { "path": "string", "content": "string", "expectedSha256": "string?" },
           "output": { "sha256": "string", "bytes": "number" }
@@ -208,13 +335,14 @@
     {
       "id": "system.shell",
       "label": "System shell",
-      "description": "Run an explicitly quoted command in the host's native noninteractive shell with an explicit working directory and timeout.",
+      "description": "Run an explicitly quoted command in the host's native noninteractive shell with an explicit working directory and timeout. Optional elevated:true additionally requires the separate Off-default Administrator access permission and native OS consent. Full shell authority is not administrator authority. A stopped elevated action may have run and is never automatically repeated. Ordinary shell access is powerful current-user authority, not an OS sandbox; code can call other OS facilities subject to the user's actual OS rights.",
       "defaultGrant": "ask",
       "actions": {
         "run": {
-          "input": { "command": "string", "cwd": "string", "timeoutMs": "number?" },
+          "input": { "command": "string", "cwd": "string", "timeoutMs": "number?", "elevated": "boolean?" },
           "output": { "exitCode": "number", "stdout": "string", "stderr": "string" }
-        }
+        },
+        "capabilities": { "input": {}, "output": { "platform": "string", "adapter": "string", "available": "boolean", "authorization": "string", "permissionToolId": "string", "detail": "string" } }
       }
     },
     {
@@ -259,14 +387,24 @@
       }
     },
     {
-      "id": "system.memory", "label": "DMA · process memory", "description": "Advanced opt-in OS-permitted process-memory inspection/modification. An installation-local user DMA setting AND current tool policy are required. Explicit selected PID, exact creation identity, paged regions/bytes, and preimage SHA for writes; no process scan, physical RAM, privilege enablement or protection changes. Protected or unavailable targets are reported honestly. Host only until an actual sandbox/VM adapter exists. Auto reviews attach/read/regions/write. Leases expire on Unload and are never copied as grants.", "defaultGrant": "off",
+      "id": "system.memory", "label": "DMA · process memory", "description": "Advanced opt-in OS-permitted process-memory inspection/modification. An installation-local user DMA setting AND current tool policy are required. Exact process identity, paged bytes and preimage-guarded writes; no physical RAM or protection bypass. Capture a complete readable scope or selected ranges into immutable source-time snapshots, then read/search/analyze/name/group exact values. Full-context admission requires a real exact native receiver and sufficient current capacity; compressed summaries do not qualify. Auto reviews live access/capture/context/write. Leases expire on Unload and are never copied as grants.", "defaultGrant": "off",
       "actions": {
         "capabilities": { "input": {}, "output": { "enabled": "boolean", "revision": "number", "capabilities": "object" } },
         "attach": { "input": { "pid": "number", "access": "read|read-write", "environment": "string?" }, "output": { "target": "object", "receipt": "object" } },
         "regions": { "input": { "targetId": "string", "afterAddress": "string?", "limit": "number?" }, "output": { "state": "string", "regions": "object[]", "nextAddress": "string", "endOfRegions": "boolean" } },
         "read": { "input": { "targetId": "string", "address": "string", "length": "number" }, "output": { "state": "string", "dataBase64": "string?", "dataSha256": "string?", "transferredBytes": "number" } },
         "write": { "input": { "targetId": "string", "address": "string", "dataBase64": "string", "expectedBeforeSha256": "string" }, "output": { "state": "string", "transferredBytes": "number?", "writeMayHaveOccurred": "boolean", "retrySafe": "boolean", "beforeSha256": "string?", "afterSha256": "string?" } },
-        "detach": { "input": { "targetId": "string" }, "output": { "detached": "boolean", "osHandleRetained": "boolean" } }
+        "detach": { "input": { "targetId": "string" }, "output": { "detached": "boolean", "osHandleRetained": "boolean" } },
+        "capture": { "input": { "targetId": "string", "mode": "auto|full|partial?", "scope": "readable|ranges?", "ranges": "object[]?" }, "output": { "snapshot": "object", "context": "object" } },
+        "snapshots": { "input": { "after": "string?", "limit": "number?" }, "output": { "snapshots": "object[]", "nextAfter": "string?" } },
+        "snapshot": { "input": { "snapshotId": "string", "after": "number?", "limit": "number?" }, "output": { "snapshot": "object", "segments": "object[]", "nextAfter": "number?" } },
+        "read-snapshot": { "input": { "snapshotId": "string", "segmentId": "string", "offset": "number?", "length": "number", "type": "string?" }, "output": { "dataBase64": "string", "values": "object?", "liveAuthority": "boolean" } },
+        "search": { "input": { "snapshotId": "string", "segmentId": "string?", "groupId": "string?", "pattern": "object", "after": "string?", "limit": "number?" }, "output": { "matches": "object[]", "complete": "boolean", "nextAfter": "string?" } },
+        "analyze": { "input": { "snapshotId": "string", "segmentId": "string?", "groupId": "string?" }, "output": { "examinedBytes": "number", "expectedBytes": "number", "coverageComplete": "boolean", "byteHistogram": "number[]", "entropyBitsPerByte": "number" } },
+        "name": { "input": { "snapshotId": "string", "segmentId": "string", "name": "string", "expectedRevision": "number" }, "output": { "revision": "number" } },
+        "group": { "input": { "snapshotId": "string", "groupId": "string", "operation": "get|set|add|remove|delete", "name": "string?", "segmentIds": "string[]?", "expectedRevision": "number?", "after": "number?", "limit": "number?" }, "output": { "id": "string", "revision": "number?", "segmentIds": "string[]?" } },
+        "context": { "input": { "snapshotId": "string", "mode": "auto|full|partial?" }, "output": { "mode": "full|segmented", "state": "string", "reason": "string?" } },
+        "write-snapshot": { "input": { "snapshotId": "string", "segmentId": "string", "targetId": "string", "offset": "number?", "dataBase64": "string", "expectedBeforeSha256": "string" }, "output": { "state": "string", "retrySafe": "boolean" } }
       }
     },
     {
@@ -401,7 +539,7 @@
     {
       "id": "studio.artifact",
       "label": "Interactive HTML artifact",
-      "description": "Create a durable local HTML/CSS artifact with an optional isolated canvas/control script. Raw markup stays in the main-owned artifact store. Declared host calls re-enter current tool permissions; copied, imported, and merged interactions remain dormant until explicitly reviewed.",
+      "description": "Publish coded interactive HTML/CSS in chat, not as an executable Markdown block. Include optional isolated JavaScript for controls. With chatDraft:true, handle a user click or key with omniArtifact.proposeChatDraft(text) to put a selected option, text input, or assembled response in the current chat composer for the user to review and send. No auto-send. Use omniArtifact.call only for exact declared host actions under current tool permissions. Copied, imported, and merged interactions start dormant.",
       "defaultGrant": "auto",
       "actions": {
         "create": {
@@ -410,6 +548,7 @@
             "html": "string",
             "css": "string?",
             "script": "string?",
+            "chatDraft": "boolean?",
             "tools": "object[]?",
             "height": "number?"
           },
@@ -422,20 +561,14 @@
       }
     },
     {
-      "id": "studio.ui",
-      "label": "Creativity workspace",
-      "description": "Open the local, reversible imagination and creativity workspace without granting filesystem, process, network, or source authority.",
-      "defaultGrant": "auto",
+      "id": "studio.configure",
+      "label": "Omni interface settings",
+      "description": "Discover, inspect and change actual app/interface, instance and plugin settings through registered validated services. The dedicated permission applies to all calls. Inspect current revisions first. Source edits, plugin activation and access changes retain exact human review even under Auto/Full. Credentials remain in trusted forms; this is not arbitrary IPC, JavaScript, filesystem or OS access. Queued instance changes are not applied yet. Tool creation uses the existing studio.tools permission and source review.",
+      "defaultGrant": "ask",
       "actions": {
-        "open-creativity": {
-          "input": {},
-          "output": {
-            "workspace": "creativity",
-            "view": "imagine",
-            "local": "boolean",
-            "reversible": "boolean"
-          }
-        }
+        "catalog": { "input": { "prefix": "string?", "includeSchemas": "boolean?" }, "output": { "operations": "array", "registryRevision": "number" } },
+        "inspect": { "input": { "operation": "string", "arguments": "object?" }, "output": { "settings": "object?" } },
+        "change": { "input": { "operation": "string", "arguments": "object" }, "output": { "receipt": "object?" } }
       }
     },
     {
@@ -463,6 +596,46 @@
       }
     },
     {
+      "id": "studio.activity",
+      "label": "Active mode control",
+      "description": "Inspect or change this instance's optional Active mode when requested. Enabling it leaves other instances unchanged, keeps existing tool permissions and never Loads a brain or grants host access. Inspect status before setting the explicit expected state.",
+      "defaultGrant": "ask",
+      "actions": {
+        "status": {
+          "input": {},
+          "output": { "brainId": "string", "enabled": "boolean", "grantsChanged": "false", "modelLoadedByAction": "false" }
+        },
+        "set": {
+          "input": { "enabled": "boolean", "expectedEnabled": "boolean" },
+          "output": { "brainId": "string", "enabled": "boolean", "otherInstancesDeactivated": "number", "grantsChanged": "false", "modelLoadedByAction": "false" }
+        }
+      }
+    },
+    {
+      "id": "studio.resources",
+      "label": "RAM and context settings",
+      "description": "Inspect this instance's current configuration, review a RAM/context change against actual resources, then apply that exact review at a safe boundary. Queued is not applied. Existing context cannot be cropped, no brain is loaded, and settings changes need current permission. Other settings and file management are not supported.",
+      "defaultGrant": "ask",
+      "actions": {
+        "inspect": { "input": {}, "output": { "expectedConfigSha256": "string", "settings": "object" } },
+        "review": { "input": { "expectedConfigSha256": "string", "patch": "object" }, "output": { "reviewId": "string?", "allowed": "boolean", "applied": "false" } },
+        "apply": { "input": { "reviewId": "string", "expectedConfigSha256": "string" }, "output": { "id": "string", "state": "queued|applying|applied|failed|cancelled|interrupted" } },
+        "status": { "input": { "operationId": "string" }, "output": { "state": "queued|applying|applied|failed|cancelled|interrupted" } },
+        "cancel": { "input": { "operationId": "string" }, "output": { "state": "queued|applying|applied|failed|cancelled|interrupted" } }
+      }
+    },
+    {
+      "id": "studio.merge",
+      "label": "Whole-brain merge",
+      "description": "Inspect merge parent identities and prepare an exact-parent whole-brain merge. The user then reviews all destination settings and access in the existing merge panel and explicitly confirms it. Preparation is not completion; status reports the actual operation. No sparse overlay, automatic confirmation, import, export, copy or delete action.",
+      "defaultGrant": "ask",
+      "actions": {
+        "parents": { "input": {}, "output": { "parents": "array", "contentsIncluded": "false" } },
+        "prepare": { "input": { "parents": "object[]", "name": "string" }, "output": { "id": "string", "operationId": "string", "state": "awaiting-human-confirmation" } },
+        "status": { "input": { "reviewId": "string" }, "output": { "state": "string", "progress": "object?" } }
+      }
+    },
+    {
       "id": "brain.history",
       "label": "Conversation history",
       "description": "Read or search this brain's own visible conversation and audited action summaries. It never returns private activations, hidden reasoning, or another brain's history.",
@@ -480,13 +653,64 @@
     },
     {
       "id": "agent.fork",
-      "label": "Subagent fork",
-      "description": "Create up to four isolated cognitive branches, run the objective once in each copied neural state, and return inspectable merge candidates.",
+      "label": "Agents",
+      "description": "Use the same agent system for Omni self-forks or independent helper models. start without backend makes copied-brain workers; backend=helper uses the configured local/API/CLI helper connection. Both use the parent brain's tool permissions, concurrency cap and RCC. External helpers exchange messages/results only and never merge weights. list/status/read/send/steer/continue/stop follow independent helper sessions. Native forks inherit Best Work unless overrides are enabled; retain every child result. Learned-state merges are parent-initiated only when both brains are ready, through the normal same-family merge lifecycle. Human tool approvals remain in the Agents interface; agents cannot approve themselves.",
       "defaultGrant": "ask",
       "actions": {
-        "start": {
-          "input": { "objective": "string", "workers": "number?", "budget": "number?" },
-          "output": { "jobId": "string", "forkIds": "string[]" }
+        "start": { "input": { "objective": "string", "backend": "helper?", "channel": "assistant|reviewer?", "requestId": "string?", "workers": "number?", "bestWorkEnabled": "boolean?" }, "output": { "id": "string?", "forkIds": "string[]?", "state": "string" } },
+        "spawn": { "input": { "objective": "string", "backend": "helper?", "channel": "assistant|reviewer?", "requestId": "string?", "forkFromAgentId": "string?" }, "description": "Native only: choose your own context by default or one of your saved native agents as the source.", "output": { "kind": "native|external", "forkId": "string?", "id": "string?", "jobId": "string?", "state": "string" } },
+        "list": { "input": {}, "output": { "agents": "array" } },
+        "status": { "input": { "agentId": "string" }, "output": { "state": "string" } },
+        "read": { "input": { "agentId": "string" }, "output": { "messages": "array", "tools": "array" } },
+        "wait": { "input": { "agentId": "string?", "jobId": "string?" }, "output": { "state": "string", "reply": "object?", "lastText": "string?" } },
+        "send": { "input": { "agentId": "string", "text": "string", "requestId": "string?" }, "output": { "state": "string" } },
+        "send-parent": { "input": { "text": "string", "requestId": "string?", "forkFrom": "self|parent?" }, "description": "DO NOT use forkFrom for normal messages. With forkFrom, text is an objective asking your parent to spawn a native agent using your own saved native context (self) or its own (parent). Helpers cannot be a native fork source. No direct fork authority is granted.", "output": { "state": "string", "id": "string" } },
+        "inbox": { "input": {}, "output": { "messages": "array" } },
+        "steer": { "input": { "agentId": "string", "text": "string", "requestId": "string?" }, "output": { "state": "string" } },
+        "continue": { "input": { "agentId": "string", "requestId": "string?" }, "output": { "state": "string" } },
+        "stop": { "input": { "agentId": "string" }, "output": { "state": "string" } },
+        "merge": { "input": { "agentId": "string", "requestId": "string?" }, "output": { "id": "string", "state": "queued" } },
+        "merge-status": { "input": { "jobId": "string" }, "output": { "state": "string" } },
+        "native-jobs": { "input": {}, "output": { "jobs": "array" } }
+      }
+    },
+    {
+      "id": "brain.weights",
+      "label": "Weight editing",
+      "description": "Inspect this brain's actual native connections and propose direct weight-space edits as isolated RSI candidates. Auto is on by default. Basic remains plain ternary, Standard retains its 16 strength levels and Ultra its 26 levels; native state and resource validation is authoritative. Inspect first and use actual returned identities. A patch is format omni-weight-patch, version 1, brainId, baseParameterChecksum, edits:[{target,component:weight|bias,offset,values:[{sign:-1|0|1,strength?,resistance?}]}]. Include the actual returned inspectionReceipt objects as inspectionReceipts and use the first receipt's baseParameterChecksum. Native authentication and unchanged-target-page checks then allow unrelated learning to continue while the candidate starts from the current brain. Without receipts the entire parameter checksum must still match. Never fabricate receipts or silently replace changed target values. Basic values contain sign only; richer-format values preserve or explicitly edit the inspected strength/resistance. No arbitrary code, paths or packed-byte writes. Edits do not count as training and remain candidates until real evaluation and current permission allow promotion; improvement is never guaranteed. Assist uses the already configured local/API assistant or reviewer through a dedicated weight-programming session, which can transmit selected learned weights to that configured provider. Normal helper chat remains advisory-only.",
+      "defaultGrant": "auto",
+      "actions": {
+        "inspect": {
+          "input": { "target": "string?", "component": "weight|bias?", "offset": "number?", "count": "number?", "baseParameterChecksum": "string?" },
+          "output": { "format": "omni-weight-inspection", "brainId": "string", "baseParameterChecksum": "string", "scope": "string", "targets": "array?", "values": "array?", "inspectionReceipt": "object?", "offset": "number", "total": "number", "nextOffset": "number?" }
+        },
+        "propose": {
+          "input": { "objective": "string", "weightPatch": "object" },
+          "output": { "format": "omni-native-candidate-tool-job", "id": "string", "state": "string", "candidateId": "string?", "runId": "string?" }
+        },
+        "assist": {
+          "input": { "objective": "string", "channel": "assistant|reviewer?" },
+          "output": { "state": "string", "job": "object?", "summary": "string?" }
+        },
+        "unlearn": {
+          "input": { "target": "string" },
+          "output": { "format": "omni-native-unlearning-job", "id": "string", "state": "string", "erasureProven": "boolean", "persistentCopiesDeleted": "boolean" }
+        },
+        "unlearn-status": {
+          "input": { "jobId": "string" },
+          "output": { "format": "omni-native-unlearning-job", "id": "string", "state": "string", "verification": "object?", "erasureProven": "boolean" }
+        },
+        "unlearn-stop": {
+          "input": { "jobId": "string" },
+          "output": { "format": "omni-native-unlearning-job", "id": "string", "state": "string", "erasureProven": "boolean" }
+        },
+        "native-status": {
+          "input": { "jobId": "string" },
+          "output": { "format": "omni-native-candidate-tool-job", "id": "string", "state": "string", "error": "string?" }
+        },
+        "native-stop": {
+          "input": { "jobId": "string" },
+          "output": { "format": "omni-native-candidate-tool-job", "id": "string", "state": "string", "error": "string?" }
         }
       }
     },
@@ -497,7 +721,7 @@
       "defaultGrant": "off",
       "actions": {
         "propose": {
-          "input": { "objective": "string", "candidateKind": "source|neural|data|substrate|architecture?", "addExperts": "number?", "architectureChange": "object?", "geometryHoldouts": "object?", "recursive": "boolean?", "parentCandidateId": "string?", "provenance": "object?", "tests": "string[]? (source only)", "sourceEdits": "object[]? (source only)", "texts": "string[]?", "sourceIds": "string[]?", "latentReplay": "boolean?", "epochs": "number?", "learningRate": "number?", "objectives": "string[]?" },
+          "input": { "objective": "string", "candidateKind": "source|neural|data|substrate|architecture?", "addExperts": "number?", "architectureChange": "object?", "geometryHoldouts": "object?", "recursive": "boolean?", "parentCandidateId": "string?", "provenance": "object?", "tests": "string[]? (source only)", "sourceEdits": "object[]? (source only)", "texts": "string[]?", "sourceIds": "string[]?", "latentReplay": "boolean?", "nap": "boolean?", "practice": "boolean?", "epochs": "number?", "learningRate": "number?", "objectives": "string[]?" },
           "output": { "format": "omni-native-candidate-tool-job? (native only)", "id": "string? (native job ID)", "state": "string? (native job state)", "runId": "string? (assigned by evaluator)", "candidateId": "string? (assigned by evaluator)", "worktree": "string? (source only)", "diff": "string? (source only)", "checks": "array? (source only)" }
         },
         "native-status": {

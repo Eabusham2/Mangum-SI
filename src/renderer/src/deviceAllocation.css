@@ -32,4 +32,7 @@ ul.device-allocation-warning { padding-left: 28px; }
 .device-allocation-links { margin: 0; padding-left: 18px; }
 .device-allocation-links li { margin: 10px 0; display: grid; gap: 5px; font-size: 12px; overflow-wrap: anywhere; }
 .device-allocation-links :is(span,small) { color: var(--text-2); }
+.device-allocation-server-folders{display:grid;gap:10px;min-width:0;margin-top:12px}
+.device-allocation-server-folders label{display:grid;gap:6px;min-width:0;font-size:12px}
+.device-allocation-server-folders textarea{box-sizing:border-box;width:100%;min-width:0;padding:10px;resize:vertical;color:var(--text);background:var(--canvas);border:1px solid var(--border);border-radius:8px;font:12px/1.5 ui-monospace,monospace}
 @media (max-width: 640px) { .device-allocation-selector { padding: 12px; } .device-allocation-heading { flex-direction: column; } .device-allocation-card { padding: 12px; } }

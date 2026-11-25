@@ -18,6 +18,24 @@ function summary(id: string): BrainSummary {
 }
 
 describe("IdleCognitionScheduler", () => {
+  it("honors a voluntary wait without making the brain busy or changing Active Mode", async () => {
+    let waiting = true;
+    const document = brain("waiting", true);
+    const actions = { idle: vi.fn(async () => ({ brainId: "waiting", ran: false, actions: [] })), isBusy: vi.fn(() => false) };
+    const scheduler = new IdleCognitionScheduler({ list: async () => [summary("waiting")], get: async () => document }, actions,
+      { isSelfWaiting: () => waiting });
+    await scheduler.tick(); expect(actions.idle).not.toHaveBeenCalled();
+    expect(scheduler.status().phase).toBe("paused-self-wait");
+    expect(document.config.idleCognition).toBe(true); expect(actions.isBusy()).toBe(false);
+    waiting = false; await scheduler.tick(); expect(actions.idle).toHaveBeenCalledOnce();
+  });
+
+  it("does not spread one brain's saved wait into a peer's optional lane", async () => {
+    const actions = { idle: vi.fn(async (id: string) => ({ brainId: id, ran: false, actions: [] })) };
+    const scheduler = new IdleCognitionScheduler({ list: async () => [summary("a"), summary("b")], get: async id => brain(id, true) }, actions,
+      { isSelfWaiting: id => id === "a" });
+    await scheduler.tick(); expect(actions.idle).toHaveBeenCalledExactlyOnceWith("b", expect.any(Number), expect.any(AbortSignal));
+  });
   it("delays the first startup cycle so recovery and Build can claim the worker", async () => {
     vi.useFakeTimers();
     try {
@@ -69,7 +87,7 @@ describe("IdleCognitionScheduler", () => {
     });
 
     await expect(scheduler.tick()).resolves.toBeUndefined();
-    expect(repository.list).not.toHaveBeenCalled();
+    expect(repository.list).toHaveBeenCalledOnce();
     expect(actions.idle).not.toHaveBeenCalled();
 
     initializationBusy = false;
@@ -96,7 +114,7 @@ describe("IdleCognitionScheduler", () => {
     });
   });
 
-  it("holds one defensive process lease even when legacy documents have multiple true flags", async () => {
+  it("independently schedules every enabled owner", async () => {
     let clock = 0;
     const documents = new Map([
       ["newest", brain("newest", true)],
@@ -122,13 +140,14 @@ describe("IdleCognitionScheduler", () => {
     await scheduler.tick();
     clock = 2_000;
     await scheduler.tick();
-    expect(actions.idle).toHaveBeenCalledTimes(2);
-    expect(actions.idle).toHaveBeenNthCalledWith(1, "newest", 6);
-    expect(actions.idle).toHaveBeenNthCalledWith(2, "newest", 6);
+    expect(actions.idle).toHaveBeenCalledTimes(4);
+    expect(actions.idle).toHaveBeenNthCalledWith(1, "newest", 6, expect.any(AbortSignal));
+    expect(actions.idle).toHaveBeenNthCalledWith(2, "older", 6, expect.any(AbortSignal));
     expect(scheduler.status().activeModeBrainId).toBe("newest");
+    expect(scheduler.status().activeModeBrainIds).toEqual(["newest", "older"]);
   });
 
-  it("does not fall through to another identity while the active lease is not ready", async () => {
+  it("keeps a ready peer eligible while another owner is initializing", async () => {
     const initializing = brain("initializing-owner", true);
     initializing.readiness = {
       state: "initializing",
@@ -146,11 +165,12 @@ describe("IdleCognitionScheduler", () => {
       ]),
       get: vi.fn(async (id: string) => documents.get(id)!)
     };
-    const actions = { idle: vi.fn() };
+    const actions = { idle: vi.fn(async (brainId: string) => ({ brainId, ran: false, actions: [] })) };
     const scheduler = new IdleCognitionScheduler(repository, actions);
 
-    await expect(scheduler.tick()).resolves.toBeUndefined();
-    expect(actions.idle).not.toHaveBeenCalled();
+    await expect(scheduler.tick()).resolves.toMatchObject({ brainId: "legacy-second-owner" });
+    expect(actions.idle).toHaveBeenCalledOnce();
+    expect(actions.idle).toHaveBeenCalledWith("legacy-second-owner", 6, expect.any(AbortSignal));
     expect(scheduler.status()).toMatchObject({
       phase: "paused-initialization",
       activeModeBrainId: initializing.id
@@ -409,8 +429,12 @@ describe("IdleCognitionScheduler", () => {
       maxDutyCycle: 1
     });
 
-    await expect(scheduler.cancelActive()).resolves.toBe(true);
+    let cancelled = false;
+    const cancellation = scheduler.cancelActive().then(value => { cancelled = true; return value; });
+    await vi.waitFor(() => expect(preemptBackground).toHaveBeenCalledOnce());
+    expect(cancelled).toBe(false);
     expect(preemptBackground).toHaveBeenCalledOnce();
+    expect(preemptBackground).toHaveBeenCalledWith("resident");
     expect(scheduler.status().phase).toBe("cancelling");
 
     clock = 11_000;
@@ -421,6 +445,7 @@ describe("IdleCognitionScheduler", () => {
       actions: []
     });
     await expect(cycle).resolves.toMatchObject({ reason: "foreground-work" });
+    await expect(cancellation).resolves.toBe(true);
     expect(scheduler.status()).toMatchObject({
       phase: "paused-foreground",
       cancellable: false,
@@ -454,5 +479,99 @@ describe("IdleCognitionScheduler", () => {
       cancellable: false
     });
     expect(actions.idle).not.toHaveBeenCalled();
+  });
+
+  it("admits a ready peer while another cycle remains in flight and scopes its cancellation", async () => {
+    let clock = 0;
+    const releases = new Map<string, (result: IdleCycleResult) => void>();
+    const signals = new Map<string, AbortSignal>();
+    const repository = { list: async () => [summary("slow"), summary("peer")],
+      get: async (id: string) => brain(id, true) };
+    const actions = { idle: vi.fn((id: string, _seconds?: number, signal?: AbortSignal) => {
+      signals.set(id, signal!);
+      return new Promise<IdleCycleResult>(resolve => releases.set(id, resolve));
+    }) };
+    const preemptBackground = vi.fn(async () => undefined);
+    const scheduler = new IdleCognitionScheduler(repository, actions, { now: () => clock, intervalMs: 1000, preemptBackground });
+    const first = scheduler.tick();
+    await vi.waitFor(() => expect(releases.size).toBe(2));
+    expect(scheduler.status().activeBrainIds).toEqual(["slow", "peer"]);
+    releases.get("peer")!({ brainId: "peer", ran: true, actions: [] });
+    await vi.waitFor(() => expect(scheduler.status().activeBrainIds).toEqual(["slow"]));
+    clock = 1001;
+    const second = scheduler.tick();
+    await vi.waitFor(() => expect(actions.idle).toHaveBeenCalledTimes(3));
+    expect(actions.idle.mock.calls.map(call => call[0])).toEqual(["slow", "peer", "peer"]);
+    const cancellation = scheduler.cancelActive("slow");
+    await vi.waitFor(() => expect(preemptBackground).toHaveBeenCalledExactlyOnceWith("slow"));
+    expect(signals.get("slow")!.aborted).toBe(true);
+    expect(signals.get("peer")!.aborted).toBe(false);
+    releases.get("slow")!({ brainId: "slow", ran: false, reason: "foreground-work", actions: [] });
+    await cancellation;
+    releases.get("peer")!({ brainId: "peer", ran: true, actions: [] });
+    await Promise.all([first, second]);
+  });
+
+  it("keeps initialization, training, foreground and failure backoff owner-scoped", async () => {
+    let clock = 0;
+    const ids = ["initializing", "training", "busy", "failed", "ready"];
+    const actions = { isBusy: (id: string) => id === "busy", idle: vi.fn(async (id: string) => {
+      if (id === "failed") throw new Error("one worker failed");
+      return { brainId: id, ran: true, actions: [] };
+    }) };
+    const scheduler = new IdleCognitionScheduler({ list: async () => ids.map(summary), get: async id => brain(id, true) }, actions,
+      { now: () => clock, intervalMs: 1000, isInitializationBusy: id => id === "initializing",
+        isLearning: id => id === "training" });
+    await scheduler.tick();
+    clock = 1001; await scheduler.tick();
+    clock = 2002; await scheduler.tick();
+    expect(actions.idle.mock.calls.map(call => call[0])).toEqual(["failed", "ready", "failed", "ready", "ready"]);
+  });
+
+  it("does not deadlock a permissioned action disabling its own optional cycle", async () => {
+    let scheduler: IdleCognitionScheduler;
+    const preemptBackground = vi.fn(async () => undefined);
+    const actions = { idle: vi.fn(async (id: string, _seconds?: number, signal?: AbortSignal) => {
+      await scheduler.cancelActive(id);
+      expect(signal!.aborted).toBe(true);
+      return { brainId: id, ran: true, actions: [] };
+    }) };
+    scheduler = new IdleCognitionScheduler({ list: async () => [summary("self")], get: async () => brain("self", true) }, actions, { preemptBackground });
+    await expect(scheduler.tick()).resolves.toMatchObject({ brainId: "self", ran: true });
+    expect(preemptBackground).toHaveBeenCalledExactlyOnceWith("self");
+  });
+
+  it("does not dispatch after stop while a saved document is still being read", async () => {
+    let release = (_value: BrainDocument): void => undefined;
+    const pending = new Promise<BrainDocument>(resolve => { release = resolve; });
+    const repository = { list: async () => [summary("pending")], get: vi.fn(() => pending) };
+    const actions = { idle: vi.fn() };
+    const scheduler = new IdleCognitionScheduler(repository, actions);
+    const tick = scheduler.tick();
+    await vi.waitFor(() => expect(repository.get).toHaveBeenCalledOnce());
+    scheduler.stop();
+    release(brain("pending", true));
+    await tick;
+    expect(actions.idle).not.toHaveBeenCalled();
+    expect(scheduler.status().phase).toBe("stopped");
+  });
+
+  it("global shutdown cancellation awaits every owned cycle", async () => {
+    const releases = new Map<string, (result: IdleCycleResult) => void>();
+    const actions = { idle: (id: string) => new Promise<IdleCycleResult>(resolve => releases.set(id, resolve)) };
+    const preemptBackground = vi.fn(async () => undefined);
+    const scheduler = new IdleCognitionScheduler({ list: async () => [summary("a"), summary("b")], get: async id => brain(id, true) }, actions, { preemptBackground });
+    const tick = scheduler.tick();
+    await vi.waitFor(() => expect(releases.size).toBe(2));
+    scheduler.stop();
+    let settled = false;
+    const cancellation = scheduler.cancelActive().then(() => { settled = true; });
+    await vi.waitFor(() => expect(preemptBackground).toHaveBeenCalledTimes(2));
+    releases.get("a")!({ brainId: "a", ran: false, actions: [] });
+    await Promise.resolve(); expect(settled).toBe(false);
+    releases.get("b")!({ brainId: "b", ran: false, actions: [] });
+    await Promise.all([tick, cancellation]);
+    expect(settled).toBe(true);
+    expect(scheduler.status().phase).toBe("stopped");
   });
 });

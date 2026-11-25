@@ -1,17 +1,24 @@
 # Executable training-format parsers
 
-Updated 2026-10-15. In Omni AGI Studio, a plugin may attach either an immutable
+In Omni AGI Studio, a plugin may attach either an immutable
 import-free WebAssembly record transformer or one exact reviewed Runtime JS
 stream session to a training format. Both receive host-owned bounded source
 pages and produce verified prepared data before ordinary native learning. They
 are not Node/native modules, setup scripts, direct filesystem/network tools, or
 replacement brain runtimes.
 
+## Use a custom format
+
+Install the add-on that supplies the format, enable it for your brain, and review its parser access in **Tools & permissions**. Select your source through **Learn** or **Training & Evolution**. Studio detects supported formats and reports progress or any approval it needs.
+
+If preparation fails, review the reported format, permissions, memory, or disk problem before retrying. The parser must finish preparing the source before the learning step can use it.
+
+The following sections describe the SDK for add-on authors.
+
 ## Pure WebAssembly declaration and review
 
-`manifest.trainingModules` is optional so canonical packages created before
-this feature retain exactly the same JSON and content hash. An executable
-package declares:
+An executable package can declare `manifest.trainingModules` alongside its
+format and parser capabilities:
 
 ```json
 {
@@ -178,7 +185,7 @@ source with backpressure, rechecks current package/access/source identity,
 admits RAM/disk at each boundary, and closes output plus canonical provenance
 before handing prepared JSONL/archive data to native ingestion.
 
-## Current limits
+## Supported formats and limits
 
 Executable preparation does not prove later neural learning, comprehension,
 retention, or useful automatic parser selection. Runtime media output currently
@@ -186,5 +193,5 @@ supports only the declared image/audio/video MIME list above and its validated
 containers; it is not a general binary decoder or arbitrary codec hook. Custom
 Node/native modules, setup scripts, direct application/decoder internals,
 unreviewed host calls, broader codecs, and unrestricted filesystem/network
-access remain unsupported. Packaged cross-platform and hostile-package
-qualification and trained natural selection remain separate acceptance work.
+access are outside this parser API. Use [trusted backend add-ons](trusted-backend-addons.md)
+for local engine extensions.

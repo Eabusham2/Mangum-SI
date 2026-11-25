@@ -44,6 +44,8 @@ class NeuralConversationLedger:
               ON entries(attention_epoch, sequence DESC);
             """
         )
+        from .unlearning_ledger import initialize_redactions
+        initialize_redactions(self.connection)
         stored = self.connection.execute(
             "SELECT value FROM meta WHERE key='brain_id'"
         ).fetchone()
@@ -117,12 +119,29 @@ class NeuralConversationLedger:
                 payload_sha256 = hashlib.sha256(
                     payload_json.encode("utf-8")
                 ).hexdigest()
+                from .unlearning_fence import read_source_fence
+                fence = read_source_fence(self.brain_id)
+                if fence is not None:
+                    logical = kind + ":" + str(value.get("id", ""))
+                    excluded = next((row for row in reversed(fence["selected"])
+                        if row["store"] == "native-" + kind and row["logicalId"] == logical), None)
+                    if excluded is not None and payload_sha256 != excluded.get("replacementSha256"):
+                        continue
+                    turn = value.get("turn_id", value.get("turnId"))
+                    if turn and any(row.get("turnId") == turn for row in fence["selected"]) and (
+                            excluded is None or payload_sha256 != excluded.get("replacementSha256")):
+                        continue
+                content = value.get("content")
+                if kind == "message" and type(content) is str and self.connection.execute(
+                        "SELECT 1 FROM unlearning_learning_exclusions WHERE source_text_sha256=? LIMIT 1",
+                        (hashlib.sha256(content.encode("utf-8")).hexdigest(),)).fetchone() is not None:
+                    continue
                 existing = self.connection.execute(
-                    "SELECT payload_sha256 FROM entries WHERE entry_key=?",
+                    "SELECT e.payload_sha256,r.current_sha256 FROM entries e LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key WHERE e.entry_key=?",
                     (key,),
                 ).fetchone()
                 if existing is not None:
-                    if str(existing[0]) != payload_sha256:
+                    if payload_sha256 not in {str(existing[0]), str(existing[1])}:
                         raise ValueError("neural conversation idempotency conflict")
                     continue
                 sequence += 1
@@ -244,9 +263,10 @@ class NeuralConversationLedger:
             arguments.append(int(attention_epoch))
         arguments.append(bounded)
         rows = self.connection.execute(
-            "SELECT sequence,kind,payload_json,payload_sha256,row_sha256 "
-            "FROM entries WHERE sequence<? AND kind IN (%s)%s "
-            "ORDER BY sequence DESC LIMIT ?" % (placeholders, epoch_clause),
+            "SELECT e.sequence,e.kind,e.payload_json,COALESCE(r.current_sha256,e.payload_sha256),e.row_sha256 "
+            "FROM entries e LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key "
+            "WHERE e.sequence<? AND kind IN (%s)%s AND COALESCE(r.suppressed,0)=0 "
+            "ORDER BY e.sequence DESC LIMIT ?" % (placeholders, epoch_clause),
             arguments,
         ).fetchall()
         output = []
@@ -276,10 +296,13 @@ class NeuralConversationLedger:
             )
         ]
 
-    def payload_by_id(self, kind: str, identifier: str) -> Optional[Dict[str, Any]]:
+    def payload_by_id(self, kind: str, identifier: str, *, learning: bool = False) -> Optional[Dict[str, Any]]:
         key = "%s:%s" % (kind, str(identifier))
+        if learning and self.connection.execute("SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=? LIMIT 1", (key,)).fetchone():
+            return None
         row = self.connection.execute(
-            "SELECT payload_json,payload_sha256 FROM entries WHERE entry_key=?",
+            "SELECT e.payload_json,COALESCE(r.current_sha256,e.payload_sha256) FROM entries e "
+            "LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key WHERE e.entry_key=? AND COALESCE(r.suppressed,0)=0",
             (key,),
         ).fetchone()
         if row is None:
@@ -289,6 +312,32 @@ class NeuralConversationLedger:
             raise ValueError("neural conversation payload checksum failed")
         value = json.loads(payload_json)
         return dict(value) if isinstance(value, dict) else None
+
+    def entry_reference(self, kind: str, identifier: str) -> Optional[Dict[str, Any]]:
+        """Authenticate one source address without materializing its payload.
+
+        This is a reference to an observed ledger entry, not proof that claims
+        in its text are true. Full chain validation remains the ledger's load
+        boundary; this validates the selected row and its current payload hash.
+        """
+        if kind not in {"message", "trace"} or type(identifier) is not str or not identifier:
+            raise ValueError("neural conversation source address is invalid")
+        if self.connection.execute("SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=? LIMIT 1", (kind + ":" + identifier,)).fetchone() is not None:
+            # A deleted OR explicitly ineligible source cannot mint another
+            # exact causal learning grant. Visible kept fragments stay readable.
+            return None
+        row = self.connection.execute(
+            "SELECT sequence,entry_key,kind,created_at,attention_epoch,payload_sha256,previous_sha256,row_sha256 "
+            "FROM entries WHERE entry_key=?", (kind + ":" + identifier,)).fetchone()
+        if row is None:
+            return None
+        record = dict(zip(("sequence", "entry_key", "kind", "created_at", "attention_epoch",
+            "payload_sha256", "previous_sha256"), row[:7]))
+        if self._row_sha(record) != row[7]:
+            raise ValueError("neural conversation source row checksum failed")
+        return {"sequence": int(row[0]), "sourceRef": str(row[1]),
+            "sourceDigest": str(row[5]), "rowDigest": str(row[7]),
+            "attentionEpoch": int(row[4]), "recordedAt": str(row[3])}
 
     def truncate_after_head(self, sequence: int, head_sha256: str) -> int:
         """Drop only rows appended after a verified pre-turn ledger head.
@@ -328,9 +377,10 @@ class NeuralConversationLedger:
         previous = ZERO_HASH
         expected = 1
         for row in self.connection.execute(
-            """SELECT sequence,entry_key,kind,created_at,attention_epoch,
-              payload_json,payload_sha256,previous_sha256,row_sha256
-              FROM entries ORDER BY sequence"""
+            """SELECT e.sequence,e.entry_key,e.kind,e.created_at,e.attention_epoch,
+              e.payload_json,e.payload_sha256,e.previous_sha256,e.row_sha256,
+              COALESCE(r.current_sha256,e.payload_sha256)
+              FROM entries e LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key ORDER BY e.sequence"""
         ):
             record = {
                 "sequence": int(row[0]),
@@ -345,7 +395,7 @@ class NeuralConversationLedger:
                 record["sequence"] != expected
                 or record["previous_sha256"] != previous
                 or hashlib.sha256(str(row[5]).encode("utf-8")).hexdigest()
-                != record["payload_sha256"]
+                != str(row[9])
                 or self._row_sha(record) != str(row[8])
             ):
                 raise ValueError("neural conversation ledger integrity failed")

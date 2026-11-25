@@ -104,19 +104,23 @@ describe("chat turn presentation state", () => {
     ).toBe("next message already being typed");
   });
 
-  it("queues ordinary Enter during a turn and reserves Ctrl/Cmd Enter for Steer", () => {
+  it("defaults to Steer during a turn and swaps Queue/Steer with Ctrl or Cmd", () => {
     expect(composerSubmitIntent({
       key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, turnActive: true,
       queueAvailable: true, steerAvailable: true
-    })).toBe("queue");
+    })).toBe("steer");
     expect(composerSubmitIntent({
       key: "Enter", shiftKey: false, ctrlKey: true, metaKey: false, turnActive: true,
       queueAvailable: true, steerAvailable: true
-    })).toBe("steer");
+    })).toBe("queue");
     expect(composerSubmitIntent({
       key: "Enter", shiftKey: false, ctrlKey: false, metaKey: true, turnActive: true,
       queueAvailable: true, steerAvailable: true
-    })).toBe("steer");
+    })).toBe("queue");
+    expect(composerSubmitIntent({ key: "Enter", shiftKey: false, ctrlKey: false, metaKey: true, turnActive: true,
+      queueAvailable: true, steerAvailable: true, busyAction: "queue" })).toBe("steer");
+    expect(composerSubmitIntent({ key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, turnActive: true,
+      queueAvailable: true, steerAvailable: true, busyAction: "queue" })).toBe("queue");
     expect(composerSubmitIntent({
       key: "Enter", shiftKey: true, ctrlKey: true, metaKey: false, turnActive: true,
       queueAvailable: true, steerAvailable: true

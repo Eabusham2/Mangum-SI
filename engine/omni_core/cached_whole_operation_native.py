@@ -38,6 +38,38 @@ class CompleteCachedTrial:
     def close(self): self.fork.close(); self.sample = self.rng_state = self.activity = self.observations = None
 
 
+class _PrivateCachedTrialRetirement:
+    """Own the working grant and unpublished cache independently until delivery."""
+
+    def __init__(self, fork=None):
+        self.fork, self.grant = fork, None
+        self.operation_error = self.cleanup_error = None
+
+    def retire_grant(self):
+        if self.grant is not None:
+            self.grant.release()
+            self.grant = None
+
+    def retire(self, *, failed_grant=None):
+        failure = failed_grant
+        if self.fork is not None:
+            try: self.fork.close()
+            except BaseException as error:
+                if failure is None or (isinstance(error, InterruptedError) and not isinstance(failure, InterruptedError)):
+                    failure = error
+            else: self.fork = None
+        if failed_grant is None:
+            try: self.retire_grant()
+            except BaseException as error:
+                if failure is None or (isinstance(error, InterruptedError) and not isinstance(failure, InterruptedError)):
+                    failure = error
+        return failure
+
+    def close(self):
+        failure = self.retire()
+        if failure is not None: raise failure
+
+
 class _Target:
     def __init__(self, ops, candidate, stopped, operation=None):
         from .operation_auto_native import _PerceptionTarget
@@ -68,6 +100,8 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
         self.host, self._template = host, None
 
     def mixed_candidates(self, operation, review, *, current):
+        from .basic_generation import basic_generation_domain
+        if basic_generation_domain(self.brain.decoder) is not None: return []
         from .mixed_region_native import prepare_mixed_operation_candidates
         return prepare_mixed_operation_candidates(self, operation, review, current=current)
 
@@ -102,6 +136,8 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
     def _closure(self):
         from . import model as m, connected_regions as c, liquid as l, spiking as s, sparse_router_state as r, packed_connections as p
         brain = self.brain
+        from .basic_generation import basic_generation_domain
+        basic = basic_generation_domain(brain.decoder)
         roots, regions, decoders, fixed, bindings, visiting = [], [], [], {}, [], set()
         def walk(decoder, path):
             if type(decoder) not in {m.OmniDecoder, c.ConnectedOmniDecoder}: raise ValueError("opaque decoder implementation cannot enter complete Auto")
@@ -138,9 +174,21 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             c.RegionExchange, l.LiquidController, l.CfCCell, l.LTCCell, s.AssociativeSpikingRouter, s.LIFPopulation,
             s.STDPSynapses, r.SparseRouterBlock, p.PooledParallelConnections, p.PackedContactPage,
             torch.nn.Sequential, torch.nn.ModuleList, torch.nn.ModuleDict, torch.nn.SiLU}
+        if (brain.decoder.__dict__.get("_nap_memory_present", False)
+                or brain.decoder.__dict__.get("_standard_nap_memory_present", False)):
+            from .nap_memory import NapMemoryLevel, NapLowRankExpert
+            allowed.update({NapMemoryLevel, NapLowRankExpert})
+        if basic is not None:
+            from .basic_packed_owner import BasicPackedOwner
+            from .basic_tables import BasicPackedEmbedding, require_basic_table
+            from .basic_gains import BasicRMSNorm, BasicPackedScalar, require_basic_gain
+            allowed.update({BasicPackedOwner, BasicPackedEmbedding, BasicRMSNorm, BasicPackedScalar})
         modules, names = {}, {}
         for path, root in roots:
             for suffix, module in root.named_modules():
+                if basic is not None:
+                    if type(module) is BasicPackedEmbedding: require_basic_table(module, kind="embedding")
+                    elif type(module) in (BasicRMSNorm, BasicPackedScalar): require_basic_gain(module)
                 if type(module) not in allowed or any(name in module.__dict__ for name in ("forward", "forward_cached", "causal_step", "causal_summaries", "recurrent")) or any(getattr(module, name, {})
                         for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks")):
                     raise ValueError("unknown decoder module/hook prevents a complete read-only comparison")
@@ -155,6 +203,7 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
         # not another packed owner. Requiring the container itself in the pager
         # would incorrectly make every real ordinary decoder ineligible.
         packed_types = {m.PackedAdaptiveBitLinear, m.PackedAdaptiveTernaryEmbedding, p.PackedContactPage}
+        if basic is not None: packed_types.add(BasicPackedOwner)
         if any(type(module) in packed_types and key not in fixed and (module not in brain.core_pager._owners
                     or getattr(module, "_native_core_pager", None) is not brain.core_pager)
                 for key, module in modules.items()):
@@ -165,9 +214,11 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             if sparse is None or not sparse.ready or sparse._transaction_active or getattr(synapses, "_router_failed_journal", None) is not None:
                 raise ValueError("unfenced/failed recurrent learned owner cannot enter connected Auto")
             if getattr(synapses, "_router_state_pager", None) is None: raise ValueError("connected recurrent storage has no owned pager")
-        return {"roots": roots, "modules": modules, "names": names, "packed": packed, "fixed": fixed,
+        result = {"roots": roots, "modules": modules, "names": names, "packed": packed, "fixed": fixed,
                 "regions": regions, "decoders": decoders, "bindings": bindings,
                 "kind": CACHED_KINDS[1] if type(brain.decoder) is c.ConnectedOmniDecoder else CACHED_KINDS[0]}
+        if basic is not None: result["basicDomain"] = basic
+        return result
 
     def _registry(self):
         closure = self._closure()
@@ -287,7 +338,9 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
                                 ("deviceId", "executionDevice", "memoryGroupId", "budgetBytes", "pageBytes", "partitionMode",
                                  "minimumPackedOwnerBytes", "controlReserveBytes", "transferReserveBytes")}
                                 for pool in getattr(pager, "_retained_context_pools", ())]),
-                            "previousPageTokens": sequence._page_tokens, "ends": list(sequence.ends),
+                            "previousPageTokens": sequence._page_tokens, "ends": (
+                                [end for _, end, _ in sequence._logical_page_groups()]
+                                if getattr(sequence, "_has_split_layout", False) else list(sequence.ends)),
                             "configuredKeyTokens": configured, "maximumSafeKeyTokens": safe})
         return cached_operation_range(length, capacity, rows)
 
@@ -439,6 +492,23 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
     def _placement(self, candidate, operation, stopped, observations=None):
         brain, pager, closure = self.brain, self.brain.core_pager, operation["closure"]
         self.admit_candidate(candidate)
+        if closure.get("basicDomain") is not None:
+            from .basic_generation import basic_cpu_generation
+            activity = self._activities(closure)
+            original = getattr(pager, "_observations", None)
+            capture = observations is not None and isinstance(original, dict)
+            if capture:
+                observations.update({"requests": dict(pager._observation_requests), "scopes": dict(pager._observation_scopes)})
+            try:
+                with basic_cpu_generation(brain, candidate["executionDevice"]):
+                    if capture: pager._observations = {}
+                    yield
+            finally:
+                if capture:
+                    observations["rows"] = pager._observations
+                    pager._observations = original
+                for owner, name, value in activity: setattr(owner, name, value)
+            return
         controls = [(module, dict(module._buffers), dict(module._parameters), getattr(module, "_native_compute_device", None))
                     for key, module in closure["modules"].items() if module not in pager._owners and key not in closure["fixed"]]
         packed = [(module, hasattr(module, "_native_compute_device"), getattr(module, "_native_compute_device", None))
@@ -581,7 +651,8 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
 
     def execute(self, candidate, operation, observer, stopped):
         from .native_token_sampling import sample_native_token
-        fork = transient = None
+        private = _PrivateCachedTrialRetirement()
+        failed_grant = None
         def stage(name):
             if observer is not None: observer.stage_completed(name)
             if stopped.is_set(): raise InterruptedError("complete cached trial stopped at a real stage boundary")
@@ -593,8 +664,8 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             size += int(operation["window"].shape[0] * self.brain.config.vocab_size * 16)
             self.brain.resource_policy.require_device(candidate["executionDevice"], size, "complete cached frontier working/readout")
             if not candidate["executionDevice"].startswith("cuda:"):
-                transient = self.brain.resource_policy.reserve_ram(size, "complete cached frontier transient working/readout")
-            fork = self._fork(operation["cache"], candidate["executionDevice"])
+                private.grant = self.brain.resource_policy.reserve_ram(size, "complete cached frontier transient working/readout")
+            fork = private.fork = self._fork(operation["cache"], candidate["executionDevice"])
             observations = {}
             requests = getattr(self.brain.core_pager, "_observation_requests", {})
             if requests:
@@ -629,12 +700,21 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             stage(CACHED_STAGES[7])
             self.synchronize(candidate["asyncDevices"])
             contract = digest({"cache": self.cache_sha(fork.cache), "activity": self._activity_sha(activity), "sampling": self._sample_sha(sample, rng)})
-            return CompleteCachedTrial(fork, sample, rng, activity, contract, observations)
-        except BaseException:
-            if fork is not None: fork.close()
+            trial = CompleteCachedTrial(fork, sample, rng, activity, contract, observations)
+            try: private.retire_grant()
+            except BaseException as error:
+                failed_grant = error
+                raise
+            if stopped.is_set(): raise InterruptedError("complete cached trial stopped before delivery")
+            return trial
+        except BaseException as error:
+            cleanup = private.retire(failed_grant=failed_grant)
+            if cleanup is not None:
+                private.operation_error, private.cleanup_error = error, cleanup
+                # The observer/journal can raise before consuming this exact
+                # exception, so the existing operation owns the handoff.
+                operation["_failedNativeCachedTrial"] = private
             raise
-        finally:
-            if transient is not None: transient.release()
 
     def output_descriptor(self, trial):
         return {"cacheKind": self._kind(trial.cache), "activity": [[name,

@@ -1,5 +1,6 @@
 import type { WorkingMemoryPlanRequest } from "../shared/types";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
+import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -14,11 +15,14 @@ export function requireWorkingMemoryPlanRequest(
 ): WorkingMemoryPlanRequest {
   if (
     !isRecord(value) ||
+    (value.personalized !== undefined && typeof value.personalized !== "boolean") ||
+    (value.architectureChoice !== undefined &&
+      (typeof value.architectureChoice !== "string" || !["basic", "standard", "ultra"].includes(value.architectureChoice))) ||
     (value.spillPoolSelectionId !== undefined && (typeof value.spillPoolSelectionId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(value.spillPoolSelectionId))) ||
     (value.brainId !== undefined && (typeof value.brainId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value.brainId))) ||
     !["auto", "extended", "manual"].includes(String(value.mode)) ||
     (value.hardwareTier !== undefined &&
-      !["micro", "personal", "gpu", "workstation"].includes(
+      !["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(
         String(value.hardwareTier),
       )) ||
     (value.requestedItems !== undefined &&
@@ -43,8 +47,11 @@ export function requireWorkingMemoryPlanRequest(
   ) {
     throw new Error("Invalid working-memory resource request.");
   }
+  if (value.hardwareTier === "ultra-workstation") requireUltraWorkstationReady();
 
   return {
+    ...(value.personalized !== undefined ? { personalized: value.personalized as boolean } : {}),
+    ...(value.architectureChoice !== undefined ? { architectureChoice: value.architectureChoice as WorkingMemoryPlanRequest["architectureChoice"] } : {}),
     ...(value.spillPoolSelectionId !== undefined ? { spillPoolSelectionId: value.spillPoolSelectionId as string } : {}),
     ...(value.deviceResources !== undefined ? { deviceResources: validateDeviceResourceSettings(value.deviceResources) } : {}),
     mode: value.mode as WorkingMemoryPlanRequest["mode"],

@@ -29,6 +29,18 @@ function sample(
 }
 
 describe("measured training telemetry", () => {
+  it("hides empty and trivial worker fractions without hiding real multisegment learning", () => {
+    for (const totalChunks of [0, 1]) {
+      const telemetry = updateTrainingTelemetry(undefined, sample(1000, 0, 0, {
+        foundation: { batchIndex: 1, batchCount: 1, targetWindowIndex: 1, targetWindowCount: 1,
+          completedTokens: 0, targetTokens: 0, completedChunks: 0, totalChunks }
+      }));
+      const shown = presentTrainingTelemetry(telemetry);
+      expect(shown.stageLabel).toBe("Learning native parameters");
+      expect(shown.throughput).toEqual([]);
+      expect(JSON.stringify(shown)).not.toMatch(/Answering cortex|1\/1|0\s*\/\s*0|chunks/i);
+    }
+  });
   it("sanitizes worker progress without forwarding raw foundation fields", () => {
     expect(
       foundationTelemetrySample({
@@ -407,11 +419,11 @@ describe("measured training telemetry", () => {
     }));
     expect(second.foundation?.tokensPerSecond).toBe(256);
     expect(presentTrainingTelemetry(second)).toMatchObject({
-      stageLabel: "Answering cortex",
+      stageLabel: "Learning native parameters",
       throughput: [
-        "Smoothed avg 256 foundation tokens/s",
-        "window 1/2",
-        "3 / 4 chunks"
+        "Smoothed avg 256 learning tokens/s",
+        "Learning window 1 of 2",
+        "3 of 4 learning segments"
       ]
     });
 
@@ -556,7 +568,7 @@ describe("measured training telemetry", () => {
       checkpointCommitted: true
     }));
     expect(measured.stage).toBe("checkpoint");
-    expect(presentTrainingTelemetry(measured).stageLabel).toBe("Checkpoint commit");
+    expect(presentTrainingTelemetry(measured).stageLabel).toBe("Saving learning");
 
     const recovered = resumeTrainingTelemetry(measured, 10_000);
     expect(recovered.elapsedMs).toBe(measured.elapsedMs);

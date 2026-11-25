@@ -10,6 +10,18 @@ silently enter a different workflow. This exposes existing candidate mechanisms
 to permissioned custom tools/modules, not an arbitrary whole-cortex editor or a
 second intelligence implementation.
 
+Direct connection changes use the separate default-Auto `brain.weights`
+permission and `weights` candidate kind. Native inspection pages expose only
+advertised projection contacts in their actual Basic, Standard or Ultra format.
+An exact-owner/checksum-bound `weightPatch` is applied to the isolated candidate;
+it does not silently train, unpack the brain into a different architecture, or
+reinterpret shared scales and arbitrary tensors as editable contacts. Evaluation
+records direct-patch completion separately from training completion. Existing
+permission and immutable evaluation checks still decide promotion and rollback.
+The same route is available to the brain's learned RSI action selection and to
+an explicitly invoked configured local/API weight-programming helper session.
+See [the integration contract](INTEGRATIONS.md#sparse-connections-and-improvement-candidates).
+
 The proposal returns a durable queued job before waiting for the tracked brain
 writer. `native-status` and `native-stop` use its exact job ID. Real run and
 candidate IDs are attached only after the existing controller creates them.

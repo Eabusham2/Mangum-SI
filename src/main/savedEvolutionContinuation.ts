@@ -6,13 +6,14 @@ import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 
 const id = "[a-f0-9]{32}";
-const baseline = new RegExp(`^evolution-baselines/${id}(?:\\.json|\\.safetensors|\\.trained\\.json|\\.evaluation\\.json|\\.paired-(?:baseline|candidate)\\.jsonl)$`);
-const candidate = new RegExp(`^candidates/${id}/(?:candidate\\.json|geometry-migration\\.json|(?:stable|geometry-insertion|model/engine)/[A-Za-z0-9._/-]+)$`);
+const baseline = new RegExp(`^evolution-baselines/${id}(?:\\.json|\\.safetensors|\\.trained\\.json|\\.evaluation\\.json|\\.nap\\.json|\\.practice\\.json|\\.paired-(?:baseline|candidate)\\.jsonl)$`);
+const candidate = new RegExp(`^candidates/${id}/(?:candidate\\.json|geometry-migration\\.json|(?:stable|geometry-insertion|model/engine)/[A-Za-z0-9._/-]+|nap/private/(?:teacher|dream)-${id}/(?:original|working)/[A-Za-z0-9._/-]+)$`);
+const practiceAttempt = new RegExp(`^candidates/${id}/practice/(?:discovery|rewrite|holdout)-${id}/(?:contract\\.json|outcome\\.json|events/[0-9]{8}\\.json|workspace/[A-Za-z0-9_-]+\\.(?:json|csv))$`);
 
 /** Saved lineage only. No imported record authorizes execution or promotion. */
 export function safeEvolutionContinuationPath(relative: string): boolean {
   return !relative.split("/").some(part => !part || part === "." || part === "..") &&
-    (baseline.test(relative) || candidate.test(relative)) &&
+    (baseline.test(relative) || candidate.test(relative) || practiceAttempt.test(relative)) &&
     !/\.(?:exe|dll|com|bat|cmd|ps1|msi|scr|js|py|pyc|so|dylib)$/i.test(relative);
 }
 
@@ -29,9 +30,28 @@ async function metadata(path: string): Promise<Record<string, unknown>> {
   return value;
 }
 async function fileHash(path: string): Promise<string> {
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("Evolution continuation hash needs a regular owned file.");
   const hash = createHash("sha256");
   for await (const bytes of createReadStream(path, { highWaterMark: 64 * 1024 })) hash.update(bytes);
   return hash.digest("hex");
+}
+
+async function validateNapBinding(files: ReadonlyMap<string, string>, record: Record<string, unknown>, candidateId: string): Promise<void> {
+  if (!Object.hasOwn(record, "napTrainingProofSha256")) return;
+  const source = files.get(`evolution-baselines/${candidateId}.nap.json`);
+  if (typeof record.napTrainingProofSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.napTrainingProofSha256) ||
+      !source || await fileHash(source) !== record.napTrainingProofSha256) {
+    throw new Error("Saved Nap training measurement is unavailable or changed.");
+  }
+}
+async function validatePracticeBinding(files: ReadonlyMap<string, string>, record: Record<string, unknown>, candidateId: string): Promise<void> {
+  if (!Object.hasOwn(record, "practiceTrainingProofSha256")) return;
+  const source = files.get(`evolution-baselines/${candidateId}.practice.json`);
+  if (typeof record.practiceTrainingProofSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.practiceTrainingProofSha256) ||
+      !source || await fileHash(source) !== record.practiceTrainingProofSha256) {
+    throw new Error("Saved autonomous practice training measurement is unavailable or changed.");
+  }
 }
 
 export async function validateEvolutionContinuationFiles(files: ReadonlyMap<string, string>): Promise<void> {
@@ -42,10 +62,24 @@ export async function validateEvolutionContinuationFiles(files: ReadonlyMap<stri
     if (relative.endsWith("/candidate.json")) {
       const record = await metadata(path);
       if (record.kind !== "neural-evolution" || record.id !== relative.split("/")[1]) throw new Error("Saved native candidate identity is invalid.");
+      await validateNapBinding(files, record, record.id as string);
+      await validatePracticeBinding(files, record, record.id as string);
     } else if (relative.startsWith("evolution-baselines/") && relative.endsWith(".json")) {
       const record = await metadata(path);
       const candidateId = relative.split("/")[1]!.slice(0, 32);
       if (record.candidateId !== candidateId) throw new Error("Saved evolution baseline/measurement identity is invalid.");
+      await validateNapBinding(files, record, candidateId);
+      await validatePracticeBinding(files, record, candidateId);
+      if (relative === `evolution-baselines/${candidateId}.nap.json` &&
+          (record.format !== "omni-nap-training-measurement" || record.version !== 1 ||
+           !record.proof || typeof record.proof !== "object" || Array.isArray(record.proof))) {
+        throw new Error("Saved Nap training measurement format is invalid.");
+      }
+      if (relative === `evolution-baselines/${candidateId}.practice.json` &&
+          (record.format !== "omni-autonomous-practice-training-measurement" || record.version !== 1 ||
+           !record.proof || typeof record.proof !== "object" || Array.isArray(record.proof))) {
+        throw new Error("Saved autonomous practice training measurement format is invalid.");
+      }
       if (relative === `evolution-baselines/${candidateId}.json`) {
         const tensors = files.get(`evolution-baselines/${candidateId}.safetensors`);
         if (!tensors || await fileHash(tensors) !== record.anchorTensorSha256) throw new Error("Saved evolution baseline tensor binding is invalid.");

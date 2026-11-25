@@ -25,6 +25,18 @@ describe("per-device allocation review", () => {
     expect(deviceAvailability({ ...topology.devices[4]!, readOnly: true })).toContain("read-only");
     expect(deviceAvailability({ ...topology.devices[4]!, filesystemDeviceId: undefined })).toContain("not verified");
   });
+  it("allows verified shared optional tensor co-processors through the existing controls", () => {
+    const original = deviceTopologyFixture().devices[3]!;
+    const device = { ...original, id: "physical:shared-npu", backend: "npu" as const, executionDevice: "npu:0",
+      nativeComputeSupported: false, tensorStorageSupported: true, unifiedMemory: true,
+      memoryGroupId: "ram:system", totalBytes: 16 * 1024 ** 3, availableBytes: 8 * 1024 ** 3,
+      allocatedBytes: 0, reservedBytes: 0 };
+    expect(deviceAvailability(device)).toBeUndefined();
+    expect(deviceAllocationChoice(device, undefined, "auto", 65).enabled).toBe(true);
+    expect(deviceAllocationChoice(device, { ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allocations: [{ deviceId: device.id,
+      enabled: false, mode: "manual", percent: 37, autoIncrease: false }] }, "auto", 65).enabled).toBe(false);
+    expect(deviceAvailability({ ...device, tensorStorageSupported: false })).toBeDefined();
+  });
   it("labels actual shared pools, missing measurements, per-device controls and transfer links", () => {
     const markup = renderToStaticMarkup(<DeviceAllocationCards topology={deviceTopologyFixture()} ramMode="auto" ramPercent={65} onChange={() => undefined} />);
     expect(markup).toContain("Same physical pool as Unified GPU"); expect(markup).toContain("These bytes are not added together");

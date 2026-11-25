@@ -8,8 +8,12 @@ it("declines one exact pending chat proposal without dispatch, learning, deletio
       id: "execution", toolId: "system.shell", action: "run", state: "approval-required", startedAt: new Date().toISOString(), approvalToken: "exact-token" } };
   const requests = new Map([[event.id, { event, expiresAt: Date.now() + 30000 }]]);
   const invalidateApproval = vi.fn(), record = vi.fn(async () => undefined), publish = vi.fn(), execute = vi.fn();
+  const settle = vi.fn(async () => true), observe = vi.fn();
+  event.neuralActionId = "a".repeat(32);
+  const turn = { brainId: "owner", turnId: "turn", actions: new Map([[event.id, event]]), controller: new AbortController() };
   const controller = Object.assign(Object.create(ChatActionController.prototype), {
-    pendingApprovedActions: requests, tools: { invalidateApproval, execute }, service: { recordConversationActions: record }, publish
+    pendingApprovedActions: requests, activeTurns: new Map([["turn", turn]]), tools: { invalidateApproval, execute },
+    service: { recordConversationActions: record, settleChatActionWithoutResult: settle, observeChatActionResult: observe }, publish
   }) as ChatActionController;
   await expect(controller.declineAction({ brainId: "other", actionEventId: event.id, approvalToken: "exact-token" })).rejects.toThrow(/unavailable/);
   await expect(controller.declineAction({ brainId: "owner", actionEventId: event.id, approvalToken: "wrong-token" })).rejects.toThrow(/unavailable/);
@@ -19,5 +23,7 @@ it("declines one exact pending chat proposal without dispatch, learning, deletio
   expect(result.action.arguments).toEqual({ command: "fixture" }); expect(requests.size).toBe(0);
   expect(invalidateApproval).toHaveBeenCalledWith("owner", "exact-token"); expect(record).toHaveBeenCalledWith("owner", [event]); expect(publish).toHaveBeenCalledTimes(1);
   expect(execute).not.toHaveBeenCalled();
+  expect(settle).toHaveBeenCalledExactlyOnceWith("owner", "turn", event.neuralActionId);
+  expect(observe).not.toHaveBeenCalled();
   await expect(controller.approveAction({ brainId: "owner", actionEventId: event.id, approvalToken: "exact-token" })).rejects.toThrow(/unavailable/);
 });

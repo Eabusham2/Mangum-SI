@@ -7,6 +7,20 @@ const brain = (id: string): BrainSummary => ({ id, name: id, preset: "whole-brai
   concepts: 0, synapses: 0, activeMode: false, generation: 1 });
 
 describe("Home selected-brain management", () => {
+  it("allows only same-architecture parents, with legacy summaries remaining Standard", () => {
+    for (const architectureChoice of ["basic", "standard", "ultra"] as const) {
+      const first = { ...brain("one"), architectureChoice }, second = { ...brain("two"), architectureChoice };
+      expect(librarySelection([first, second], new Set(["one", "two"])).canMerge).toBe(true);
+      for (const other of ["basic", "standard", "ultra"] as const) {
+        if (other === architectureChoice) continue;
+        const mixed = librarySelection([first, { ...second, architectureChoice: other }], new Set(["one", "two"]));
+        expect(mixed.canMerge).toBe(false);
+        expect(mixed.mergeReason).toContain("same architecture");
+      }
+    }
+    expect(librarySelection([brain("old"), { ...brain("new"), architectureChoice: "standard" }], new Set(["old", "new"])).canMerge).toBe(true);
+  });
+
   it("keeps hidden search selections while Select all adds only the current results", () => {
     const first = brain("first"), second = brain("second"), third = brain("third");
     const selected = selectVisibleLibraryBrains(new Set([first.id]), [second]);

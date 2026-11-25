@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import re
+import sys
 import time
 import uuid
 
@@ -239,7 +240,60 @@ class WholePathObservation:
         return {**payload, "receiptSha256": digest(payload)}
 
 
-def select_whole_path_candidate(receipts, *, identity, current_candidate, verify_receipt, minimum_samples=3):
+def select_issued_whole_path(receipts, *, selector, issued, **kwargs):
+    """Authenticate the original measured stream used for a live selection.
+
+    Verify before any selector filtering or fixed-prefix derivation. Ineligible
+    or failed rows still belong to the issued chain; don't buffer them or
+    authenticate a different scan from the one used to choose a candidate.
+    """
+    source = iter(receipts)
+    head, count, exhausted, source_error = "0" * 64, 0, False, None
+
+    def checked_rows():
+        nonlocal head, count, exhausted, source_error
+        try:
+            for row in source:
+                checksum = row.get("receiptSha256") if type(row) is dict else None
+                if not _sha(checksum) or checksum != digest({k: v for k, v in row.items() if k != "receiptSha256"}):
+                    raise RuntimeError("durable observation custody has a corrupt measured receipt")
+                head = digest([head, checksum])
+                count += 1
+                yield row
+            exhausted = True
+        except Exception as error:
+            source_error = error
+            raise
+
+    stream = checked_rows()
+    try:
+        decision = selector(stream, **kwargs)
+        if source_error is not None: raise source_error
+        if not exhausted:
+            if decision["decision"] != "retain-supported-current-fallback":
+                raise RuntimeError("durable observation custody was not fully consumed by selection")
+            # A refused fixed-memory prefix can select a fallback without
+            # reading any evidence. Authenticate the rest of this SAME scan.
+            for _row in stream: pass
+        if not exhausted or (head, count) != issued:
+            raise RuntimeError("durable observation custody differs from live issued evidence")
+        return decision
+    finally:
+        active = sys.exc_info()[1]
+        try:
+            try: stream.close()
+            finally:
+                close = getattr(source, "close", None)
+                if close is not None: close()
+        except BaseException as cleanup:
+            if not isinstance(active, InterruptedError): raise
+            try: active.cleanup_error = cleanup
+            except BaseException: pass
+            raise active from cleanup
+
+
+def select_whole_path_candidate(receipts, *, identity, current_candidate, verify_receipt, minimum_samples=3,
+                                prior_profile_plan_sha256=None):
     """Stream complete receipts; no unbounded latency list or device adoption.
 
     A required caller verifier binds source/local custody. Imported JSON plus a
@@ -252,14 +306,22 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
         raise ValueError("whole-path selection needs its runtime verifier and at least two matched samples")
     key, current_sha = comparison_key(identity), current_candidate["planSha256"]
     groups, ignored, seen_sequence = {}, 0, {}
+    calibration_seen, calibration_invalid, uncalibrated_seen, brackets = False, False, False, {}
     for receipt in receipts:
         try:
             payload = {name: value for name, value in receipt.items() if name != "receiptSha256"}
-            if (not verify_receipt(receipt) or digest(payload) != receipt["receiptSha256"]
-                    or receipt["format"] != "omni-declared-whole-path-observation" or receipt["version"] != 1
+            if not verify_receipt(receipt) or digest(payload) != receipt["receiptSha256"]:
+                ignored += 1
+                continue
+            calibrated = "calibration" in receipt
+            calibration_invalid = calibration_invalid or (calibrated and uncalibrated_seen)
+            calibration_seen = calibration_seen or calibrated
+            uncalibrated_seen = uncalibrated_seen or not calibrated
+            if (receipt["format"] != "omni-declared-whole-path-observation" or receipt["version"] != 1
                     or receipt["origin"] != "runtime-source-callback" or not receipt["eligible"]
                     or receipt["status"] != "completed" or receipt["comparisonKeySha256"] != key
                     or _identity(receipt["identity"]) != identity or not _sha(receipt["outputContractSha256"])):
+                calibration_invalid = calibration_invalid or calibrated
                 ignored += 1
                 continue
             candidate = _candidate(receipt["candidate"])
@@ -281,15 +343,50 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
             # Different outputs cannot win just by finishing less/different work.
             group_key = (candidate["planSha256"], receipt["outputContractSha256"])
             row = groups.setdefault(group_key, {"candidate": candidate, "count": 0, "sum": 0, "min": duration, "max": duration,
-                "evidenceHeadSha256": "0" * 64})
+                "evidenceHeadSha256": "0" * 64, "bracketedSamples": 0})
             if candidate != row["candidate"]:
                 raise ValueError("same plan SHA has contradictory backend evidence")
             row["count"] += 1
             row["sum"] += duration
             row["min"], row["max"] = min(row["min"], duration), max(row["max"], duration)
             row["evidenceHeadSha256"] = digest([row["evidenceHeadSha256"], receipt["receiptSha256"]])
+            if calibrated:
+                marker = receipt["calibration"]
+                from .native_speed_calibration import FORMAT
+                if (not isinstance(marker, dict) or set(marker) != {"format", "version", "round", "position", "baselinePlanSha256"}
+                        or marker["format"] != FORMAT or type(marker["version"]) is not int or marker["version"] != 1
+                        or type(marker["round"]) is not int or marker["round"] < 0
+                        or type(marker["position"]) is not int or marker["position"] < 0
+                        or marker["baselinePlanSha256"] != current_sha):
+                    raise ValueError("invalid source calibration order")
+                order = brackets.setdefault(observer, {"round": 0, "position": -1, "baseline": None, "pending": None})
+                if marker["round"] != order["round"]:
+                    if (marker["round"] != order["round"] + 1 or marker["position"] != 0
+                            or order["pending"] is not None or order["baseline"] is None):
+                        raise ValueError("incomplete calibration round")
+                    order.update(round=marker["round"], position=-1, baseline=None)
+                if marker["position"] != order["position"] + 1:
+                    raise ValueError("missing or reordered calibration control")
+                order["position"] = marker["position"]
+                if candidate == current_candidate:
+                    if order["pending"] is not None:
+                        pending_key = order["pending"]
+                        if pending_key[1] != receipt["outputContractSha256"]:
+                            raise ValueError("calibration control output differs")
+                        groups[pending_key]["bracketedSamples"] += 1
+                        order["pending"] = None
+                    order["baseline"] = receipt["outputContractSha256"]
+                else:
+                    if (order["baseline"] != receipt["outputContractSha256"] or order["pending"] is not None):
+                        raise ValueError("candidate lacks exact preceding baseline")
+                    order["pending"] = group_key
+            elif calibration_seen:
+                calibration_invalid = True
         except (KeyError, TypeError, ValueError):
+            calibration_invalid = calibration_invalid or (isinstance(receipt, dict) and "calibration" in receipt)
             ignored += 1
+    if calibration_seen and any(row["pending"] is not None for row in brackets.values()):
+        calibration_invalid = True
     baseline = [(output, row) for (plan, output), row in groups.items() if plan == current_sha and row["count"] >= minimum_samples
                 and row["candidate"] == current_candidate]
     proposed, reference, selected_output = None, None, None
@@ -298,6 +395,15 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
             if (plan == current_sha or candidate_output != output or row["count"] < minimum_samples
                     or row["max"] >= current["min"]):
                 continue
+            if calibration_seen:
+                # Exact integer comparisons retain nanosecond precision. The
+                # observed baseline spread captures noise/thermal drift; require
+                # >3% latency gain and twice that spread, beyond range dominance.
+                spread = current["max"] - current["min"]
+                margin = max(300, (spread * 20000 + current["min"] - 1) // current["min"])
+                if (calibration_invalid or row["bracketedSamples"] != row["count"]
+                        or row["max"] * 10000 >= current["min"] * (10000 - margin)):
+                    continue
             if proposed is None or row["sum"] * proposed["count"] < proposed["sum"] * row["count"]:
                 proposed, reference, selected_output = row, current, output
     def summary(row):
@@ -312,8 +418,22 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
         "reason": "matched-whole-declared-path-nonoverlapping-observed-latency-ranges" if proposed else "no-matched-admitted-dominant-whole-path-evidence",
         "baselineEvidence": summary(reference), "candidateEvidence": summary(proposed), "outputContractSha256": selected_output,
         "ignoredReceipts": ignored, "minimumSamples": minimum_samples,
+        "calibration": {"baselineBracketed": calibration_seen, "validControls": calibration_seen and not calibration_invalid,
+            "minimumGainBasisPoints": 300 if calibration_seen else None,
+            "noiseDriftMargin": "twice-observed-baseline-latency-spread" if calibration_seen else None},
         "automaticAdoptionPerformed": False, "savedManualRoutesArmed": False,
         "statisticalConfidenceClaimed": False, "neuralQualityMeasured": False}
+    # Retiring an observed persisted hint is stricter than keeping the
+    # incumbent for this request. An incomplete, noisy or unrelated pool
+    # has not disproved the earlier preference. Use the already verified
+    # measurements and only the one candidate whose hint was restored.
+    if (proposed is None and _sha(prior_profile_plan_sha256) and prior_profile_plan_sha256 != current_sha
+            and calibration_seen and not calibration_invalid and not ignored and len(baseline) == 1):
+        output, original = baseline[0]
+        prior = groups.get((prior_profile_plan_sha256, output))
+        if (prior is not None and prior["count"] >= minimum_samples and prior["bracketedSamples"] == prior["count"]
+                and prior["min"] > original["max"]):
+            result["calibration"]["measuredLosingProfilePlanSha256"] = prior_profile_plan_sha256
     return {**result, "proposalSha256": digest(result)}
 
 

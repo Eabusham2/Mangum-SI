@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useWorkspaceDomIds } from "./WorkspaceDomScope";
 import {
   pluginToolId,
   type OmniPluginPackage,
@@ -13,6 +14,8 @@ import { PluginInteractivePanel } from "./PluginInteractivePanel";
 import { PluginPanelHistory } from "./PluginPanelHistory";
 import { PluginThemeChooser } from "./PluginThemes";
 import { PluginRuntimeControls } from "./PluginRuntimeControls";
+import { PluginBackendControls } from "./PluginBackendControls";
+import { PluginApplicationControls } from "./PluginApplicationControls";
 import { PluginModuleAuthoring } from "./PluginModuleAuthoring";
 import { newPluginAuthoringPackage } from "./pluginModuleDraft";
 import "./pluginManager.css";
@@ -55,13 +58,15 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
   onNotice?: (message: string) => void;
   onCapabilitiesChanged?: (pluginId: string) => void;
 }) {
+  const domId = useWorkspaceDomIds();
   const [entries, setEntries] = useState<PluginCatalogEntry[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [loadedPackage, setPackageValue] = useState<OmniPluginPackage>();
   const [loadedAccess, setAccess] = useState<PluginInstanceAccess>();
   const [loadedScope, setLoadedScope] = useState("");
   const [editor, setEditor] = useState(() => JSON.stringify(newPluginAuthoringPackage(), null, 2));
-  const [editBase, setEditBase] = useState("");
+  const [editTarget, setEditTarget] = useState<{ pluginId: string; contentSha256: string }>();
+  const [makerOpen, setMakerOpen] = useState(true), [showPackageJson, setShowPackageJson] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const selected = useMemo(() => entries.find((entry) => entry.pluginId === selectedId), [entries, selectedId]);
@@ -69,6 +74,7 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
   const scopeRef = useRef(scope), brainOwner = useRef(brainId), mounted = useRef(true), running = useRef(false);
   const catalogRead = useRef(0), accessRead = useRef(0), accessDirty = useRef(false);
   const accessDraft = useRef<PluginInstanceAccess | undefined>(undefined);
+  const accessSave = useRef<{ scope: string; refreshRequested: boolean } | undefined>(undefined);
   const readyScope = useRef(""), refreshWhileLoading = useRef(false);
   const changedHandler = useRef(onCapabilitiesChanged);
   scopeRef.current = scope; brainOwner.current = brainId;
@@ -90,8 +96,31 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
     setSelectedId(id);
   };
 
+  const refreshInstanceAccess = async (requestedScope: string, acknowledged?: PluginInstanceAccess): Promise<void> => {
+    if (!api || !brainId || !selected) return;
+    const request = ++accessRead.current;
+    let saved: PluginInstanceAccess | null;
+    try { saved = await api.instance(brainId, selected.pluginId); }
+    catch (failure) {
+      if (!mounted.current || scopeRef.current !== requestedScope || request !== accessRead.current) return;
+      throw failure;
+    }
+    if (!mounted.current || scopeRef.current !== requestedScope || request !== accessRead.current ||
+        saved?.brainId !== brainId || saved.pluginId !== selected.pluginId ||
+        saved.contentSha256 !== selected.activeContentSha256) return;
+    const next = refreshedPluginAccess(accessDraft.current, saved, accessDirty.current);
+    // After our save, a different committed revision is a real intervening
+    // change. Ordinary learning events at the acknowledged revision are not.
+    if (next.conflict || acknowledged && saved.revision !== acknowledged.revision)
+      setError("Plugin access changed elsewhere. Review the current settings before saving again.");
+    accessDirty.current = next.dirty;
+    updateAccess(next.access);
+  };
+
   useEffect(() => { void refresh().catch((failure) => setError(String(failure))); }, [api]);
   useEffect(() => {
+    // A different owner, package version or bridge must not accept an old save.
+    accessSave.current = undefined;
     if (!api || !selected) { setPackageValue(undefined); updateAccess(undefined); setLoadedScope(""); readyScope.current = ""; return; }
     let current = true;
     const requestedScope = scope;
@@ -132,17 +161,13 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
       if (!brainId || !selected || event.brainId !== brainId || event.pluginId !== selected.pluginId ||
           event.contentSha256 !== selected.activeContentSha256) return;
       if (readyScope.current !== requestedScope) { refreshWhileLoading.current = true; return; }
-      const request = ++accessRead.current;
       if (event.type === "instance") changedHandler.current?.(event.pluginId);
-      void api.instance(brainId, selected.pluginId).then(saved => {
-        if (!current || scopeRef.current !== requestedScope || request !== accessRead.current ||
-            saved?.brainId !== brainId || saved.pluginId !== selected.pluginId ||
-            saved.contentSha256 !== selected.activeContentSha256) return;
-        const next = refreshedPluginAccess(accessDraft.current, saved, accessDirty.current);
-        if (next.conflict) setError("Plugin access changed elsewhere. Review the current settings before saving again.");
-        accessDirty.current = next.dirty;
-        updateAccess(next.access);
-      }).catch(failure => { if (current && scopeRef.current === requestedScope) setError(String(failure)); });
+      if (accessSave.current?.scope === requestedScope) {
+        accessSave.current.refreshRequested = true;
+        return;
+      }
+      void refreshInstanceAccess(requestedScope)
+        .catch(failure => { if (current && scopeRef.current === requestedScope) setError(String(failure)); });
     });
     return () => { current = false; unsubscribe(); };
   }, [api, brainId, selected?.pluginId, selected?.activeContentSha256, scope, selectedId]);
@@ -157,19 +182,27 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
     finally { running.current = false; if (mounted.current) setBusy(false); }
   };
   const parseEditor = (): unknown => JSON.parse(editor) as unknown;
+  const beginNew = (paste: boolean) => {
+    setEditor(JSON.stringify(newPluginAuthoringPackage(), null, 2));
+    setEditTarget(undefined); setShowPackageJson(paste); setMakerOpen(true); setError("");
+  };
   const beginEdit = () => {
     if (!packageValue || !selected) return;
     setEditor(JSON.stringify(packageValue, null, 2));
-    setEditBase(selected.activeContentSha256);
+    setEditTarget({ pluginId: selected.pluginId, contentSha256: selected.activeContentSha256 });
+    setShowPackageJson(false); setMakerOpen(true);
   };
 
-  return <section className="plugin-manager" aria-labelledby="plugin-manager-heading">
-    <header><div><h2 id="plugin-manager-heading">Plugins and custom tools</h2>
-      <p>Packages are immutable and declarative. Tool calls still pass both plugin and nested host permissions.</p></div>
-      <button type="button" className="button" disabled={busy} onClick={() => void run(async () => {
+  return <section className="plugin-manager" aria-labelledby={domId("plugin-manager-heading")}>
+    <header><div><h2 id={domId("plugin-manager-heading")}>Plugins and custom tools</h2>
+      <p>Create or paste a plugin, import a package, or export one to share. Enable the modules you want; tools keep your existing permissions.</p></div>
+      <div className="plugin-manager__actions">
+        <button type="button" className="button" disabled={busy} onClick={() => beginNew(false)}>New plugin</button>
+        <button type="button" className="button" disabled={busy} onClick={() => beginNew(true)}>Paste JSON</button>
+        <button type="button" className="button" disabled={busy} onClick={() => void run(async () => {
         const installed = await api.installFile();
         if (installed) { if (installed.installed) onCapabilitiesChanged?.(installed.entry.pluginId); await refresh(installed.entry.pluginId); onNotice?.(`Installed ${installed.entry.name}.`); }
-      })}>Import package</button></header>
+      })}>Import package</button></div></header>
     <div className="plugin-manager__layout">
       <nav aria-label="Installed plugins">
         {entries.length ? entries.map((entry) => <button type="button" key={entry.pluginId}
@@ -191,15 +224,18 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
             })}>Export</button>
           </div>
           <PluginThemeChooser entry={selected} packageValue={packageValue} onNotice={onNotice} />
+          <PluginApplicationControls entry={selected} packageValue={packageValue} pluginsApi={api} disabled={busy} onNotice={onNotice} />
           {brainId && packageValue.manifest.runtimeModules?.length ? <PluginRuntimeControls brainId={brainId}
             entry={selected} packageValue={packageValue} pluginsApi={api} onNotice={onNotice} /> : null}
+          {brainId && packageValue.manifest.backendModules?.length ? <PluginBackendControls brainId={brainId}
+            entry={selected} packageValue={packageValue} access={access} pluginsApi={api} onNotice={onNotice} disabled={busy} /> : null}
           <details><summary>Versions</summary><div className="plugin-manager__versions">{selected.versions.map((version) =>
             <button type="button" className="button" key={version.contentSha256}
               disabled={busy || version.contentSha256 === selected.activeContentSha256}
               onClick={() => void run(async () => { await api.activate(selected.pluginId, version.contentSha256); onCapabilitiesChanged?.(selected.pluginId); await refresh(selected.pluginId); })}>
               {version.version}{version.contentSha256 === selected.activeContentSha256 ? " · active" : " · activate"}
             </button>)}</div></details>
-          {brainId && access ? <fieldset><legend>Access for this instance</legend>
+          {brainId && access ? <fieldset disabled={busy}><legend>Access for this instance</legend>
             {access.semanticLearning ? <div role="status" className="plugin-manager__learning">
               <strong>Capability learning · {access.semanticLearning.state}</strong>
               <p>{access.semanticLearning.state === "complete" ? "The declared documentation and schemas have a committed learning receipt." : access.semanticLearning.state === "running" ? "Learning through the existing loaded brain." : "Queued for an already-loaded brain and a safe learning boundary."}</p>
@@ -223,9 +259,36 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
               </select></label>)}
             <button type="button" className="button button--primary" disabled={busy} onClick={() => void run(async () => {
               const requestedScope = scope;
-              const saved = await api.setInstanceAccess({ ...access, requestId: globalThis.crypto.randomUUID() });
-              onCapabilitiesChanged?.(saved.pluginId);
-              if (mounted.current && scopeRef.current === requestedScope) { accessDirty.current = false; updateAccess(saved); onNotice?.("Plugin access saved."); }
+              const pending = { scope: requestedScope, refreshRequested: false };
+              accessSave.current = pending;
+              // An event read begun before this save cannot overwrite its ACK.
+              accessRead.current++;
+              let acknowledged: PluginInstanceAccess | undefined;
+              try {
+                const saved = await api.setInstanceAccess({ ...access, requestId: globalThis.crypto.randomUUID() });
+                if (saved.brainId !== access.brainId || saved.pluginId !== access.pluginId || saved.contentSha256 !== access.contentSha256)
+                  throw new Error("The plugin access reply belongs to another instance or package version.");
+                acknowledged = saved;
+                onCapabilitiesChanged?.(saved.pluginId);
+                if (mounted.current && scopeRef.current === requestedScope && accessSave.current === pending) {
+                  accessDirty.current = false;
+                  updateAccess(saved);
+                  onNotice?.("Plugin access saved.");
+                }
+              } catch (failure) {
+                if (mounted.current && scopeRef.current === requestedScope && accessSave.current === pending) throw failure;
+              } finally {
+                if (accessSave.current === pending) {
+                  accessSave.current = undefined;
+                  accessRead.current++;
+                  if (pending.refreshRequested && mounted.current && scopeRef.current === requestedScope) {
+                    void refreshInstanceAccess(requestedScope, acknowledged).catch(failure => {
+                      if (mounted.current && scopeRef.current === requestedScope)
+                        setError(acknowledged ? `Plugin access saved, but current settings could not be refreshed: ${String(failure)}` : String(failure));
+                    });
+                  }
+                }
+              }
             })}>Save instance access</button>
           </fieldset> : null}
           {packageValue.manifest.panels.map((panel) => <details key={panel.id}><summary>{panel.title}</summary>
@@ -243,17 +306,17 @@ export function PluginManager({ brainId, api = currentApi(), onNotice, onCapabil
         </> : <p>Select or import a plugin package.</p>}
       </div>
     </div>
-    <details className="plugin-manager__maker" open={!entries.length || Boolean(editBase)}><summary>{editBase ? "Edit package as a new immutable version" : "Plugin maker"}</summary>
-      <PluginModuleAuthoring value={editor} onChange={setEditor} disabled={busy} />
+    <details className="plugin-manager__maker" open={makerOpen} onToggle={event => setMakerOpen(event.currentTarget.open)}><summary>{editTarget ? "Edit package as a new immutable version" : "Plugin maker"}</summary>
+      <PluginModuleAuthoring value={editor} onChange={setEditor} disabled={busy} showPackageJson={showPackageJson} />
       <div className="plugin-manager__actions"><button type="button" className="button button--primary" disabled={busy}
         onClick={() => void run(async () => {
-          const result = editBase && selectedId
-            ? await api.edit(selectedId, editBase, parseEditor())
+          const result = editTarget
+            ? await api.edit(editTarget.pluginId, editTarget.contentSha256, parseEditor())
             : await api.installPackage(parseEditor(), "Plugin maker");
           if (result.installed) onCapabilitiesChanged?.(result.entry.pluginId);
-          setEditBase(""); await refresh(result.entry.pluginId); onNotice?.(`Saved ${result.entry.name} ${result.package.manifest.version}.`);
-        })}>{editBase ? "Save new version" : "Add package"}</button>
-        {editBase ? <button type="button" className="button" onClick={() => setEditBase("")}>Cancel edit</button> : null}</div>
+          setEditTarget(undefined); setMakerOpen(false); await refresh(result.entry.pluginId); onNotice?.(`Saved ${result.entry.name} ${result.package.manifest.version}.`);
+        })}>{editTarget ? "Save new version" : "Add package"}</button>
+        {editTarget ? <button type="button" className="button" disabled={busy} onClick={() => { setEditTarget(undefined); setMakerOpen(false); }}>Cancel edit</button> : null}</div>
     </details>
     {error ? <p className="plugin-manager__error" role="alert">{error}</p> : null}
   </section>;

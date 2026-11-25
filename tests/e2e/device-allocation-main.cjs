@@ -4,6 +4,6 @@ app.setPath("userData", process.env.OMNI_DEVICE_UI_DATA);
 app.whenReady().then(async () => {
   const window = new BrowserWindow({ width: 1200, height: 950, show: false, webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false } });
   await window.loadFile(path.join(process.env.OMNI_DEVICE_UI_REPO, ".runtime/device-allocation-ui/tests/e2e/device-allocation-fixture.html"));
-  window.show();
+  if (process.env.OMNI_DEVICE_UI_HIDDEN !== "1") window.show();
 });
 app.on("window-all-closed", () => app.quit());

@@ -28,16 +28,19 @@ app.whenReady().then(async () => {
   app.setPath("userData", join(directory, "electron-profile"));
   const hash = "a".repeat(64), brainId = "owned-plugin-fixture", published: PluginRuntimePublishedTool[] = [];
   const module = { id: "feature", title: "Owned math feature", description: "No brain or host effects", events: [],
-    ui: { kinds: ["button" as const], slots: ["tools"] }, dynamicTools: true, script: `
+    ui: { kinds: ["button" as const, "interactive-panel" as const], slots: ["tools", "training.after"] }, dynamicTools: true, script: `
 omniRuntime.onDeactivate(() => {});
 omniRuntime.onActivate(async () => {
   await omniRuntime.state.put("isolation", {node:typeof require,process:typeof process,studio:typeof globalThis.omni},0);
   await omniRuntime.registerTool({id:"sum",title:"Owned sum",description:"Pure fixture math",actions:[{id:"add",description:"Add",inputSchema:{type:"object",properties:{a:{type:"number"},b:{type:"number"}},required:["a","b"],additionalProperties:false}}]}, {add: ({a,b})=>({sum:a+b})});
   await omniRuntime.ui.put({id:"button",kind:"button",slot:"tools",title:"Owned fixture",event:"owned"});
+  await omniRuntime.ui.put({id:"feature",kind:"interactive-panel",slot:"training.after",title:"Owned interactive feature",panelId:"counter"});
 });` };
   const plugins = { list: async () => [{ pluginId: "fixture.owned", enabled: true, activeContentSha256: hash, revision: 1 }],
     instance: async () => ({ enabled: true, contentSha256: hash, revision: 1, capabilities: [] }),
-    package: async () => ({ manifest: { runtimeModules: [module] } }), onEvent: () => () => {} } as unknown as PluginService;
+    package: async () => ({ manifest: { runtimeModules: [module], interactivePanels: [{ id: "counter", title: "Owned interactive feature",
+      html: '<button id="increment">Increment</button><output id="count">0</output>', css: "output{font-weight:600}",
+      script: "let count=0;document.querySelector('#increment').addEventListener('click',()=>document.querySelector('#count').textContent=String(++count));", tools: [] }] } }), onEvent: () => () => {} } as unknown as PluginService;
   const resources = new PluginRuntimeResources(async () => {
     const residentBytes = await automationResidentBytes([...app.getAppMetrics().map(row => row.pid), process.pid]); peak = Math.max(peak, residentBytes);
     return { residentBytes, ceilingBytes: 768 * 1024 * 1024, freeBytes: Math.floor(freemem()), heapAvailableBytes: getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed };
@@ -57,10 +60,14 @@ omniRuntime.onActivate(async () => {
     const active = await runtime.activate({ brainId, pluginId: "fixture.owned", contentSha256: hash, moduleId: module.id, expectedCatalogRevision: 1, expectedInstanceRevision: 1, requestId: "owned-human-activation" });
     assert.equal(active.state, "active"); assert.ok(active.processId && active.processId !== process.pid); mark("ready-ack");
     const deadline = performance.now() + 5000;
-    while (!published.length || !(await runtime.contributions(brainId)).length) {
+    while (!published.length || (await runtime.contributions(brainId)).length < 2) {
       if (performance.now() > deadline) throw new Error("Owned activation handlers did not finish.");
       await new Promise(resolve => setTimeout(resolve, 20));
     }
+    const feature = (await runtime.contributions(brainId)).find(row => row.kind === "interactive-panel");
+    assert.equal(feature?.panelId, "counter"); assert.equal(feature?.slot, "training.after");
+    assert.equal(feature?.brainId, brainId); assert.equal(feature?.contentSha256, hash);
+    mark("exact-package-interactive-feature-contributed");
     const store = await PluginRuntimeStore.open(directory, brainId, { readOnly: true });
     assert.ok(store); try { assert.deepEqual(store.value(hash, module.id, "isolation").value, { node: "undefined", process: "undefined", studio: "undefined" }); } finally { store.close(); }
     mark("isolated-state-and-contribution");

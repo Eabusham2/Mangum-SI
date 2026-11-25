@@ -46,12 +46,19 @@ class NativeDecoderExecutionOps:
         return value
 
     def supported(self):
+        from .trusted_backend_extensions import current_backend_fingerprint
+        if current_backend_fingerprint() is not None:
+            return False, "active-backend-extension-requires-ordinary-prefill"
         from .model import OmniDecoder
         brain = self.brain
         if getattr(brain, "_native_execution_restore_required", False):
             return False, "failed-native-placement-restore-requires-explicit-unload"
         if type(brain.decoder) is not OmniDecoder:
             return False, "connected-decoder-awaits-complete-fast-recurrent-owner-fence"
+        from .basic_generation import basic_generation_domain
+        basic = basic_generation_domain(brain.decoder)
+        if basic is not None and canonical_device(brain.device) != "cpu":
+            return False, "basic-native-kernels-retain-their-verified-cpu-home"
         if brain.resource_policy.device_resources is None:
             return False, "measured-decoder-placement-requires-current-per-device-budget-settings"
         if getattr(getattr(brain, "_regional_execution", None), "active", False):
@@ -147,6 +154,11 @@ class NativeDecoderExecutionOps:
                     "slots", "iterations", "query_chunk_slots", "query_chunk_tokens", "key_chunk_tokens", "max_seq_len"}
                 structural = {key: getattr(module, key) for key in sorted(keys)
                               if type(getattr(module, key, None)) in {int, float, str, bool}}
+                if "active_experts" in getattr(module, "_packed_structural_fields", ()):
+                    from .nap_memory import NapMemoryLevel
+                    if type(module) is not NapMemoryLevel:
+                        raise ValueError("decoder registry cannot infer an unrecognized active-expert mask")
+                    structural["active_experts"] = module.active_indices()
                 row = [name, str(id(module)), type(module).__module__ + "." + type(module).__name__, structural,
                     [(key, list(value.shape), str(value.dtype)) for key, value in module._buffers.items()
                      if isinstance(value, torch.Tensor) and key not in module._non_persistent_buffers_set]]
@@ -156,6 +168,14 @@ class NativeDecoderExecutionOps:
 
     def native_state(self, owner_session):
         registry, pager = self._registry()
+        from .basic_generation import basic_generation_signature
+        basic = basic_generation_signature(self.brain.decoder)
+        if basic is not None:
+            # Actual logical radix3 pairs, not disposable physical maps or a legacy strength
+            # inventory or a per-token decoded/whole-weight checksum.
+            return {"kind": "live-owner-epochs", "bindingSha256": digest([registry, basic]),
+                "ownerSessionId": owner_session, "complete": True,
+                "ownerVersions": {row[0]: row[6] for row in basic[7]}}
         # Hash ONLY the small non-pager controls. Actual packed weights use the
         # complete persistent-owner mutation epoch, not a per-token model hash.
         controls = hashlib.sha256()
@@ -207,9 +227,12 @@ class NativeDecoderExecutionOps:
 
     def candidates(self, acknowledge_cuda):
         brain = self.brain
+        from .basic_generation import basic_generation_domain
+        basic = basic_generation_domain(brain.decoder)
         result = []
         for device in brain._regional_topology()["devices"]:
             name = canonical_device(device.get("executionDevice", ""))
+            if basic is not None and name != "cpu": continue
             if device["kind"] not in {"ram", "gpu"} or name != "cpu" and not (name == "mps" or name.startswith("cuda:")):
                 continue
             cuda = name.startswith("cuda:")
@@ -234,7 +257,8 @@ class NativeDecoderExecutionOps:
         return {"ownerId": self.brain.brain_id, "ownerSessionId": owner_session, "workKind": work_kind,
             "stageCoverage": list(stages), **{key: binding[key] for key in ("workloadSha256", "geometrySha256", "policySha256", "topologySha256", "budgetSha256")},
             "samplingContractSha256": digest({"draws": 0, "relativeTolerance": self.relative_tolerance,
-                "absoluteTolerance": self.absolute_tolerance, "returns": ["next-logits", "normalized-last-neural-state"]}),
+                "absoluteTolerance": self.absolute_tolerance, "requiredOutput": "same-typed-bytes",
+                "returns": ["next-logits", "normalized-last-neural-state"]}),
             "cache": {"heat": "warm", "logicalStateSha256": digest({"privateActivity": "empty-each-operation", "returnsToHome": True}),
                 "backendInitialization": "warm"}, "nativeState": self.native_state(owner_session)}
 
@@ -281,6 +305,10 @@ class NativeDecoderExecutionOps:
         return self.brain.resource_policy.reserve_ram((samples + 1) * candidates * 256,
                                                      "decoder calibration receipt identifiers")
 
+    def speed_profile(self, operation, review, candidates):
+        from .native_speed_profile_runtime import make_native_speed_profile
+        return make_native_speed_profile(self, operation, review, candidates)
+
     def reference_output(self, capture, cancelled):
         if cancelled.is_set():
             raise InterruptedError("decoder reference cancelled before compute")
@@ -298,11 +326,13 @@ class NativeDecoderExecutionOps:
             raise InterruptedError("decoder reference cancelled after compute")
         return result
 
-    def output_contract(self, reference):
-        return digest({"referenceLogitsSha256": self._hash_tensor(reference["logits"]),
-            "referenceNeuralStateSha256": self._hash_tensor(reference["state"]),
+    def _readout_contract(self, logits, state):
+        return digest({"logitsSha256": logits, "neuralStateSha256": state,
             "relativeTolerance": self.relative_tolerance, "absoluteTolerance": self.absolute_tolerance,
-            "finiteRequired": True, "exactShapeAndDtype": True, "samplingDraws": 0})
+            "finiteRequired": True, "exactTypedBytesRequired": True, "samplingDraws": 0})
+
+    def output_contract(self, output):
+        return self._readout_contract(self._hash_tensor(output["logits"]), self._hash_tensor(output["state"]))
 
     def compare(self, reference, output):
         differences = {}
@@ -314,9 +344,11 @@ class NativeDecoderExecutionOps:
             equal = finite and bool(torch.allclose(a, b, rtol=self.relative_tolerance, atol=self.absolute_tolerance))
             equivalent = equivalent and equal
             differences[name] = float((a - b).abs().max().item()) if finite else None
+        logits_sha, state_sha = self._hash_tensor(output["logits"]), self._hash_tensor(output["state"])
         return {"equivalent": equivalent, "maximumAbsoluteLogitError": differences["logits"],
             "maximumAbsoluteStateError": differences["state"],
-            "actualLogitsSha256": self._hash_tensor(output["logits"]), "actualNeuralStateSha256": self._hash_tensor(output["state"]),
+            "actualLogitsSha256": logits_sha, "actualNeuralStateSha256": state_sha,
+            "actualOutputContractSha256": self._readout_contract(logits_sha, state_sha),
             "argmaxAgreement": bool(torch.equal(reference["logits"].argmax(-1), output["logits"].argmax(-1))),
             "maximumAbsoluteProbabilityError": float((reference["logits"].float().softmax(-1) - output["logits"].float().softmax(-1)).abs().max().item()) if equivalent else None}
 
@@ -331,6 +363,12 @@ class NativeDecoderExecutionOps:
         return window, cue
 
     def admit_candidate(self, candidate):
+        from .basic_generation import basic_generation_domain
+        if basic_generation_domain(self.brain.decoder) is not None and (
+                canonical_device(candidate["executionDevice"]) != "cpu"
+                or candidate.get("backendMode") not in (None, "native-cpu")
+                or candidate.get("asyncDevices")):
+            raise RuntimeError("Basic decoder execution has only its actual unchanged CPU-home route")
         if candidate.get("backendMode") == "native-mixed-sequential":
             from .mixed_region_native import admit_mixed_candidate
             return admit_mixed_candidate(self, candidate)
@@ -347,6 +385,11 @@ class NativeDecoderExecutionOps:
     def _placement(self, candidate):
         brain, decoder = self.brain, self.brain.decoder
         self.quiescent()
+        from .basic_generation import basic_generation_domain, basic_cpu_generation
+        if basic_generation_domain(decoder) is not None:
+            self.admit_candidate(candidate)
+            with basic_cpu_generation(brain, candidate["executionDevice"]): yield
+            return
         # Hold the SAME original controls for exact rollback, not a learned
         # master/model copy. Packed owners remain under their existing pager.
         roots = tuple(brain._trainable_modules())
@@ -549,6 +592,8 @@ class NativeDecoderExecutionOps:
                 if payload["phase"] == "measured": yield payload["observation"]
 
     def receipt_head(self, job_id):
+        # Compatibility helper for an independent journal inspection. Live
+        # Auto choices instead authenticate the exact stream they select from.
         head, count = "0" * 64, 0
         for receipt in self.receipts(job_id):
             head, count = digest([head, receipt["receiptSha256"]]), count + 1
@@ -558,7 +603,9 @@ class NativeDecoderExecutionOps:
         return self.admit_candidate(candidate)["selection"] == "auto"
 
     def input_may_match(self, capture, window, cue):
-        return (capture is not None and capture["materialized"] and tuple(window.shape) == tuple(capture["window"].shape)
+        from .trusted_backend_extensions import current_backend_fingerprint
+        return (current_backend_fingerprint() is None and capture is not None
+            and capture["materialized"] and tuple(window.shape) == tuple(capture["window"].shape)
             and window.dtype == capture["window"].dtype and str(window.device) == capture["homeDevice"]
             and (cue is None) == (capture["cue"] is None)
             and (cue is None or cue.shape == capture["cue"].shape and cue.dtype == capture["cue"].dtype))

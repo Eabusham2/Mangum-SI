@@ -1,17 +1,29 @@
-import { useEffect, useState } from "react";
+import { createContext, useEffect, useState } from "react";
+import { DEFAULT_BUSY_COMPOSER_ACTION, type BusyComposerAction } from "../../shared/appSettings";
+import { composerBusyAction } from "./chatTurnPresentation";
 import { Icon } from "./icons";
 
-/** One submit action: Send while idle, Queue while busy, modifier+Steer. */
+export const BusyComposerActionContext = createContext<BusyComposerAction>(DEFAULT_BUSY_COMPOSER_ACTION);
+
 export function ComposerSubmitControl({
-  active, stopping, canSend, canSteer, onSend, onSteer, onStop
+  active, stopping, hasText, paused = false, transition, busyAction = DEFAULT_BUSY_COMPOSER_ACTION,
+  canSend, canSteer, onSend, onSteer, onPause, onResume, voiceMode = false, onVoiceMode
 }: {
   active: boolean;
   stopping: boolean;
+  hasText: boolean;
+  paused?: boolean;
+  transition?: "pausing" | "resuming";
+  busyAction?: BusyComposerAction;
   canSend: boolean;
   canSteer: boolean;
   onSend: () => void;
   onSteer: () => void;
-  onStop: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
+  /** Caller proves idle empty text AND no attachments; never infer it from canSend. */
+  voiceMode?: boolean;
+  onVoiceMode?: () => void;
 }) {
   const [modifier, setModifier] = useState(false);
   useEffect(() => {
@@ -32,26 +44,31 @@ export function ComposerSubmitControl({
       window.removeEventListener("blur", clear);
     };
   }, []);
-  const steering = active && canSteer && modifier;
-  const label = active ? steering ? "Steer" : "Queue" : "Send";
+  const steering = active && composerBusyAction(busyAction, modifier, canSteer) === "steer";
+  const voice = !active && !hasText && voiceMode && Boolean(onVoiceMode);
+  const pause = active && !hasText && Boolean(onPause);
+  const resume = !active && !hasText && paused;
+  const submit = (!active || hasText) && (!resume || voice);
+  const modifierHint = canSteer ? ` · hold Ctrl or ⌘ to ${steering ? "queue" : "steer"}` : "";
+  const label = active ? steering ? "Steer" : "Queue" : voice ? "Voice" : "Send";
   return (
     <div className="composer__turn-choices" role="group" aria-label="Message controls">
-      {active ? (
-        <button className="composer__stop-choice" type="button" onClick={onStop}
-          disabled={stopping} aria-label={stopping ? "Stopping current turn" : "Stop current turn"}
-          title="Stop responding; keep the conversation">
-          <Icon name={stopping ? "pulse" : "pause"} size={14} />
-          <span>{stopping ? "Stopping" : "Stop"}</span>
+      {pause || resume ? (
+        <button className="composer__pause-choice" type="button" onClick={pause ? onPause : onResume}
+          disabled={stopping || Boolean(transition) || !(pause ? onPause : onResume)}
+          aria-label={pause ? "Pause current reply" : "Resume paused reply"}
+          title={pause ? "Pause the reply at its next safe checkpoint" : "Continue the saved reply"}>
+          <Icon name={transition ? "pulse" : pause ? "pause-square" : "play"} size={17} />
         </button>
       ) : null}
-      <button className="send-button composer__submit" type="button"
-        aria-label={steering ? "Steer current turn" : active ? "Queue message" : "Send message"}
-        title={steering ? "Guide the current reply" : active ? "Queue message · hold Ctrl or ⌘ to steer" : "Send message"}
-        disabled={!canSend || stopping}
-        onClick={(event) => active && canSteer && (event.ctrlKey || event.metaKey) ? onSteer() : onSend()}>
-        <Icon name={steering ? "arrow" : active ? "chat" : "send"} size={17} />
+      {submit ? <button className="send-button composer__submit" type="button"
+        aria-label={steering ? "Steer current turn" : active ? "Queue message" : voice ? "Start voice chat" : "Send message"}
+        title={active ? `${steering ? "Guide the current reply" : "Queue message"}${modifierHint}` : voice ? "Start voice chat" : "Send message"}
+        disabled={(!voice && !canSend) || stopping || Boolean(transition)}
+        onClick={(event) => voice ? onVoiceMode?.() : active && composerBusyAction(busyAction, event.ctrlKey || event.metaKey, canSteer) === "steer" ? onSteer() : onSend()}>
+        <Icon name={steering ? "steer" : active ? "chat" : voice ? "wave" : "send"} size={17} />
         <span>{label}</span>
-      </button>
+      </button> : null}
     </div>
   );
 }

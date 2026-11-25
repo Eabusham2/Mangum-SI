@@ -51,7 +51,7 @@ were added. A source-matching CPU library rebuild is required.
 - The existing 71-case native-kernel, weighted-router, sparse-router, and
   paging suites passed in 7.988 seconds after the implementation/rebuild.
   They were not repeated during the later targeted continuation.
-- The new 16-case `engine.tests.test_packed_float_recurrence` suite passed in
+- The new 16-case `tests.engine.test_packed_float_recurrence` suite passed in
   1.688 seconds. It includes actual CPU and Metal arithmetic, odd widths,
   strength/resistance separation, double values `1 + 2^-40` and `2^-200`,
   half/bfloat16 dtype retention, reserved padding, empty input dimensions,
@@ -73,33 +73,12 @@ brain loading, user corpus, training curriculum, commit, CI, or release run.
 Run the opt-in comparison with:
 
 ```sh
-PYTHONPATH=engine .venv/bin/python -m engine.tests.benchmark_packed_float_recurrence
+PYTHONPATH=engine .venv/bin/python -m tests.engine.benchmark_packed_float_recurrence
 ```
 
-The benchmark alone retains the former decoded-tile/`torch.mv` path as its
-baseline; it is not a production fallback. Both paths use the same fixed
-67-by-69 activity shape, tile budget, pager, and allocated contacts. Sparse
-cases have five allocated blocks including repeated layers and 12,623 contact
-slots; dense compatibility has 4,623 slots. Both outputs were exactly equal
-for the fixed dyadic activity, and learned-state checksums were unchanged.
-Measurements use one CPU thread, two paired warmups, seven alternating-order
-rounds, and five calls per sample. Raw samples, environment, source hashes,
-and backing/payload byte counts are saved in
-[packed-recurrence-comparison.json](packed-recurrence-comparison.json).
-
-| Case | Tiles/call | Decoded median ms | Packed median ms | Ratio |
-| --- | ---: | ---: | ---: | ---: |
-| Sparse/repeated, RAM, 64 KiB tile budget | 42 | 3.650 | 2.021 | 1.81x |
-| Sparse/repeated, mapped, 64 KiB tile budget | 42 | 7.436 | 5.511 | 1.35x |
-| Sparse/repeated, RAM, 1 MiB tile budget | 5 | 0.897 | 0.754 | 1.19x |
-| Dense compatibility, RAM, 64 KiB tile budget | 28 | 1.794 | 1.014 | 1.77x |
-
-For the 64 KiB sparse cases, the largest raw sign/gain payload was 400 bytes,
-versus 1,280 bytes for the former floating-weight tile alone; at 1 MiB these
-were 5,120 versus 16,384 bytes. Those are actual tensor payload sizes, not
-measured process RSS or whole-call peak memory. Persistent sparse state was
-142,059 bytes in both paths. The mapped case used real file-backed state and
-the pager release path, but OS page cache residency was not controlled; it is
-not a physical cold-disk latency benchmark. These modest fixed-shape results
-do not establish large-brain, device-placement, acquisition, or retention
-performance, and no default sizing/tile policy was changed from them.
+The benchmark retains the decoded-tile/`torch.mv` path only as a comparison
+baseline; it is not a production fallback. It compares equal shapes, activity
+and contact state, records output equality and source-state checksums, and
+reports raw timing samples and backing/payload byte counts. Component timing
+and tensor bytes are distinct from whole-process memory, cold-disk latency
+and trained-model throughput.

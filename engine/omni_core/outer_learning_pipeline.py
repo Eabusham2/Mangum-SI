@@ -278,7 +278,30 @@ def outer_learning_phase(stage):
     def decorate(method):
         @functools.wraps(method)
         def wrapped(owner, *args, **kwargs):
+            _idle_mutation_guard(owner, stage)
             with learning_phase(owner, stage): return method(owner, *args, **kwargs)
+        return wrapped
+    return decorate
+
+
+def _idle_mutation_guard(owner, operation):
+    # Keep cold learning/resource imports free of neural dependencies. Only an
+    # actual retained idle source warrants loading the continuation participant.
+    state = getattr(owner, "__dict__", {})
+    if any(state.get(name) is not None for name in
+            ("_idle_speech_session", "_idle_speech_manifest", "_ultra_idle_speech_manifest", "_standard_idle_checkpoint_fate",
+                "_idle_cognition_handoff_completion")):
+        from .idle_speech import require_idle_mutation_allowed
+        require_idle_mutation_allowed(owner, operation=operation)
+
+
+def idle_mutation_entry(operation):
+    """Guard real, otherwise uncovered entry points before their wrappers run."""
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapped(owner, *args, **kwargs):
+            _idle_mutation_guard(owner, operation)
+            return method(owner, *args, **kwargs)
         return wrapped
     return decorate
 

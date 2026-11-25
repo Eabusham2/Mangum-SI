@@ -1,15 +1,89 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { persistAuthorizedToolIntent } from "../src/main/toolIntentJournal";
+import { persistAuthorizedToolIntent, nativeToolExecutionIdentity, nativeToolInvocationSha256,
+  requireNoUnresolvedNativeToolIntent } from "../src/main/toolIntentJournal";
+import { savedToolIntentFiles } from "../src/main/savedToolIntents";
 import { ToolExecutor } from "../src/main/toolExecutor";
 import type { BrainService, RuntimeJobManager } from "../src/main/brainService";
 import type { ToolExecutionResult, ToolInvocation } from "../src/shared/types";
 import { vi } from "vitest";
 
 describe("durable pre-effect tool intent", () => {
+  it("retains a trusted native claim and refuses an uncertain restart without raw user operands", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "omni-native-intent-")), owner = join(directory, "fixture");
+    await mkdir(owner);
+    try {
+      const invocation = { brainId: "fixture", toolId: "web.fetch", action: "fetch", arguments: { url: "https://private-fixture.invalid" } };
+      const nativeEffect = { format: "omni-main-native-tool-intent" as const, version: 1 as const,
+        brainId: "fixture", chatTurnId: "original-turn", nativeActionId: "a".repeat(32), actionEventId: "original-event",
+        invocationSha256: nativeToolInvocationSha256(invocation) };
+      const executionId = randomUUID();
+      const path = await persistAuthorizedToolIntent(owner, invocation, { id: executionId, requestId: "request", startedAt: new Date().toISOString(),
+        permission: "auto", permissionRevision: "revision", nativeEffect });
+      expect(path).toBe(join(await realpath(owner), "engine", "operational-tool-intents", `${executionId}.json`));
+      const files = await savedToolIntentFiles(join(owner, "engine"));
+      expect(files.size).toBe(2);
+      const claim = JSON.parse(await readFile(files.get(`${nativeToolExecutionIdentity(nativeEffect)}.json`)!, "utf8"));
+      expect(claim.nativeClaim).toMatchObject({ executionId, format: "omni-main-native-tool-intent-claim" });
+      expect(await readFile(path, "utf8")).not.toContain("https://private-fixture.invalid");
+      await expect(requireNoUnresolvedNativeToolIntent(owner, invocation, nativeEffect, async () => undefined)).rejects.toThrow("execution is uncertain");
+      await expect(requireNoUnresolvedNativeToolIntent(owner, { ...invocation, arguments: { url: "https://changed.invalid" } }, nativeEffect,
+        async () => undefined)).rejects.toThrow("changed its operands");
+      await expect(requireNoUnresolvedNativeToolIntent(owner, invocation, { ...nativeEffect, chatTurnId: "another-turn" }, async () => undefined)).resolves.toBeUndefined();
+      await unlink(path);
+      await expect(savedToolIntentFiles(join(owner, "engine"))).rejects.toThrow("lost its exact original authorized intent");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it("claims a native action once across concurrent independently authorized attempts", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "omni-native-intent-race-")), owner = join(directory, "fixture");
+    await mkdir(owner);
+    try {
+      const invocation = { brainId: "fixture", toolId: "web.fetch", action: "fetch", arguments: { url: "https://fixture.invalid" } };
+      const nativeEffect = { format: "omni-main-native-tool-intent" as const, version: 1 as const,
+        brainId: "fixture", chatTurnId: "same-turn", nativeActionId: "b".repeat(32), actionEventId: "event",
+        invocationSha256: nativeToolInvocationSha256(invocation) };
+      const results = await Promise.allSettled([1, 2].map(() => persistAuthorizedToolIntent(owner, invocation,
+        { id: randomUUID(), requestId: "request", startedAt: new Date().toISOString(), permission: "auto", permissionRevision: "revision", nativeEffect })));
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+      expect((await savedToolIntentFiles(join(owner, "engine"))).size).toBe(3); // both attempts + one immutable claim
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it("does not dispatch a native effect again after its outcome spool failed", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "omni-native-intent-dispatch-")), owner = join(directory, "fixture");
+    await mkdir(owner);
+    const service = {
+      repository: { brainDirectory: () => owner },
+      listToolPermissions: async () => [{ toolId: "web.fetch", level: "auto", updatedAt: "revision" }],
+      recoverCompletedNativeEffect: async (invocation: ToolInvocation, source: { turnId: string; neuralActionId: string }) => {
+        await requireNoUnresolvedNativeToolIntent(owner, invocation,
+          { brainId: "fixture", chatTurnId: source.turnId, nativeActionId: source.neuralActionId }, async () => undefined);
+        return undefined;
+      },
+      authorizeInlineImagination: vi.fn(async () => undefined),
+      queueCompletedToolExecution: vi.fn(async () => { throw new Error("inert terminal spool failure"); })
+    } as unknown as BrainService;
+    const executor = new ToolExecutor(service, {} as RuntimeJobManager, undefined, { execute: vi.fn() });
+    vi.spyOn(executor as unknown as { audit(): Promise<void> }, "audit").mockResolvedValue(undefined);
+    const dispatch = vi.spyOn(executor as unknown as { dispatch(): Promise<unknown> }, "dispatch").mockResolvedValue({ inert: true });
+    const invocation = { brainId: "fixture", toolId: "web.fetch", action: "fetch", arguments: { url: "https://fixture.invalid" } };
+    const context = { chatTurnId: "turn", nativeActionId: "c".repeat(32), actionEventId: "event" };
+    try {
+      const first = await executor.execute(invocation, undefined, "request-1", undefined, context);
+      expect(first.state).toBe("complete");
+      expect(first.error).toContain("terminal spool failure");
+      const retry = await executor.execute(invocation, undefined, "request-2", undefined, context);
+      expect(retry).toMatchObject({ state: "failed", error: expect.stringContaining("execution is uncertain") });
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(retry.id).not.toBe(first.id); // attempt/audit ownership is not collapsed
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it("writes a synced independent receipt without retaining raw argument values", async () => {
     const directory = await mkdtemp(join(tmpdir(), "omni-intent-fixture-"));
     try {

@@ -7,6 +7,7 @@ import type {
   ToolPermissionRecord
 } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
+import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
 
 const SAFE_BRAIN_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_REQUEST_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -106,6 +107,17 @@ export class ToolPermissionStore {
   constructor(repositoryRoot: string) {
     this.directory = join(repositoryRoot, ".host-policy");
     this.path = join(this.directory, "tool-permissions.sqlite3");
+  }
+
+  /** Installation-owned path only; no renderer/BEGIN chooses this source. */
+  chatOutputReadPath(): string { return this.path; }
+  readChatOutputSnapshot(read: ChatOutputDocumentRead): ToolPermissionSnapshot {
+    if (!(read instanceof ChatOutputDocumentRead) || read.permissions !== this)
+      throw new Error("Output policy hydration has another actual installation store.");
+    read.requireAdmitted();
+    const snapshot = this.snapshot(read.database("permissions"), read.source.target.brainId);
+    if (!snapshot) throw new Error("Output hydration requires its already initialized saved host policy.");
+    return snapshot;
   }
 
   async initialize(): Promise<void> {

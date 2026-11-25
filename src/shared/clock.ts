@@ -1,4 +1,5 @@
 import type { ScheduledAutomationReference } from "./automation";
+import type { TriggerWatchRuntime, TriggerWatchSpec } from "./triggers";
 /** Operational clocks and scheduled task data; never neural personality instructions. */
 export interface HostClockSnapshot {
   epochMilliseconds: number;
@@ -35,6 +36,8 @@ export interface ScheduleRecord {
   pauseReason?: "user" | "copied-instance";
   pendingPaused?: boolean;
   lineage?: Array<{ brainId: string; scheduleId: string }>;
+  trigger?: TriggerWatchSpec;
+  watchRuntime?: TriggerWatchRuntime;
 }
 
 export interface ScheduledOccurrence {
@@ -52,6 +55,42 @@ export interface ScheduledOccurrence {
   dispatchClaimedAt?: string;
   copiedUnstarted?: boolean;
   originBrainId?: string;
+  /** A self-wait's first wake is quiet; ordinary reminders keep notifications. */
+  selfWaitId?: string;
+}
+
+export const CLOCK_SELF_WAIT_META_KEY = "selfWait";
+export interface ClockSelfWaitAssociation {
+  format: "omni-clock-self-wait"; version: 1; id: string; brainId: string;
+  scheduleId: string; scheduleRevision: number; expectedNextIndex: number;
+  kind: "timer" | "trigger"; statusText?: string; originTurnId?: string;
+  createdAt: string; dormant?: boolean;
+}
+export interface ClockSelfWaitSummary {
+  id: string; brainId: string; scheduleId: string; scheduleRevision: number;
+  originTurnId?: string;
+  kind: "timer" | "trigger"; state: "waiting" | "ready" | "blocked" | "continuing";
+  dueAt?: string; remainingMs?: number; statusText?: string;
+  waitingFor?: ScheduledOccurrence["waitingFor"]; detail?: string;
+}
+export interface ClockSelfWaitReceipt {
+  format: "omni-self-wait"; scheduleId: string; selfWait: ClockSelfWaitSummary;
+}
+/** Portable inert ownership metadata. It cannot grant Load, tool or source access. */
+export function validateClockSelfWaitAssociation(value: unknown, brainId: string): ClockSelfWaitAssociation {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid saved self-wait association.");
+  const row = value as Record<string, unknown>, id = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  if (Object.keys(row).some(key => !["format", "version", "id", "brainId", "scheduleId", "scheduleRevision", "expectedNextIndex", "kind", "statusText", "originTurnId", "createdAt", "dormant"].includes(key)) ||
+      row.format !== "omni-clock-self-wait" || row.version !== 1 || row.brainId !== brainId ||
+      typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id) || typeof row.scheduleId !== "string" || !id.test(row.scheduleId) ||
+      !Number.isSafeInteger(row.scheduleRevision) || Number(row.scheduleRevision) < 1 || !Number.isSafeInteger(row.expectedNextIndex) || Number(row.expectedNextIndex) < 0 ||
+      !["timer", "trigger"].includes(String(row.kind)) || typeof row.createdAt !== "string" || !Number.isFinite(Date.parse(row.createdAt)) ||
+      row.originTurnId !== undefined && (typeof row.originTurnId !== "string" || !id.test(row.originTurnId)) ||
+      row.dormant !== undefined && typeof row.dormant !== "boolean" ||
+      row.statusText !== undefined && (typeof row.statusText !== "string" || row.statusText.includes("\0") || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(row.statusText)) ||
+      row.kind === "trigger" && (typeof row.statusText !== "string" || !row.statusText.trim()))
+    throw new Error("Saved self-wait lost its exact owner, source or occurrence identity.");
+  return row as unknown as ClockSelfWaitAssociation;
 }
 
 export interface ScheduleCreateRequest {
@@ -76,6 +115,7 @@ export interface ClockWorkspaceSnapshot {
   counts: { schedules: number; stopwatches: number; pending: number; reviewRequired: number };
   /** The application must be running; this is not an OS boot/wake guarantee. */
   processResidentRequired: true;
+  selfWait?: ClockSelfWaitSummary;
 }
 export interface ClockWorkspaceEvent { brainId: string; type: "changed"; at: string }
 export interface NativeInferenceRate {

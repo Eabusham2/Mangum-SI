@@ -29,7 +29,7 @@ native("uses actual host/native capture, inherited pause/cold resume and alias-a
     process.stdout.write(`CURRENT_INHERITED_PROOF ${JSON.stringify(value)}\n`);
   };
   const repository = new BrainRepository(root), registry = new SharedResourceRegistry(join(root, "shared-quota.sqlite3"));
-  const engine = new EngineSupervisor({ appPath: process.cwd(), workerPath: join(process.cwd(), "engine/tests/current_inherited_host_worker.py"),
+  const engine = new EngineSupervisor({ appPath: process.cwd(), workerPath: join(process.cwd(), "tests/engine/current_inherited_host_worker.py"),
     pythonCommand: join(process.cwd(), ".venv/bin/python"), sharedResourceLedgerPath: registry.ledgerPath });
   const service = new BrainService(repository, engine, new ResourcePlanner(root), undefined, registry);
   const params = { brainId: "joined", storagePath: join(root, "joined") };

@@ -8,6 +8,8 @@ import { ProcessMemoryOperationError, uncertainMemoryReceipt } from "../src/main
 import { declaredProcessMemoryCapabilityPack } from "../src/main/processMemoryCapabilityPack";
 import { DEFAULT_TOOL_PERMISSIONS } from "../src/main/brainRepository";
 import { PROCESS_MEMORY_FORMAT } from "../src/shared/processMemory";
+import { PROCESS_MEMORY_WORKSPACE_ACTIONS } from "../src/shared/processMemoryWorkspace";
+import { ProcessMemoryWorkspaceError } from "../src/main/processMemoryWorkspace";
 import type { BrainService, RuntimeJobManager } from "../src/main/brainService";
 import type { ToolInvocation, ToolPermissionRecord } from "../src/shared/types";
 
@@ -36,7 +38,7 @@ describe("DMA native tool authority wiring", () => {
   });
   it("reviews every attaching/regions/read/write operation under Auto and binds exact operands", async () => {
     const f = await fixture("auto"), adapter = { execute: vi.fn(async () => ({ syntheticReceipt: true })) }; f.tools.setProcessMemoryService(adapter);
-    for (const action of ["attach", "regions", "read", "write"]) {
+    for (const action of ["attach", "regions", "read", "write", "capture", "context", "write-snapshot"]) {
       const result = await f.execute({ ...f.invocation, action }); expect(result.state).toBe("approval-required");
     }
     expect(adapter.execute).not.toHaveBeenCalled();
@@ -59,8 +61,26 @@ describe("DMA native tool authority wiring", () => {
   it("declares truthful capability teaching with no executed target or hidden grant", () => {
     const pack = declaredProcessMemoryCapabilityPack();
     expect(pack.executedHostActions).toBe(false); expect(pack.rewardModel).toBe(false);
-    expect(pack.schemas[0]?.grant).toBe("off");
-    expect(pack.records.map(row => row.action)).toEqual(["capabilities", "attach", "regions", "read", "write", "detach"]);
+    expect(pack.schemas[0]?.grant).toBe("ask");
+    expect(DEFAULT_TOOL_PERMISSIONS.find(row => row.toolId === "system.memory")?.level).toBe("off");
+    expect(pack.records.map(row => row.action)).toEqual(["capabilities", "attach", "regions", "read", "write", "detach", ...PROCESS_MEMORY_WORKSPACE_ACTIONS]);
+    expect(pack.schemas[0]?.actionInputSchemas?.capture).toMatchObject({ additionalProperties: false,
+      properties: { ranges: { type: "array" } } });
     expect(pack.records.some(row => /not atomic/.test(row.utterance))).toBe(true);
+  });
+  it("passes the exact current authority to workspace work and retains incomplete capture evidence", async () => {
+    const f = await fixture("full"), snapshot = { state: "partial", capturedBytes: 4, expectedBytes: 8 };
+    let entered = false;
+    f.tools.setProcessMemoryService({ execute: async (_id, _action, _args, _request, signal, current) => {
+      expect(current).toBeTypeOf("function"); await current!(); entered = true;
+      await new Promise<void>((_resolve, reject) => signal.addEventListener("abort", () =>
+        reject(new ProcessMemoryWorkspaceError("Capture stopped with retained partial evidence", { snapshot })), { once: true }));
+      return {};
+    } });
+    const pending = f.execute({ ...f.invocation, action: "capture" }, "workspace-capture-fixture");
+    await vi.waitFor(() => expect(entered).toBe(true)); f.setPermission("off");
+    const result = await pending;
+    expect(result.state).toBe("failed"); expect(result.output).toEqual({ snapshot });
+    expect(result.dispatchStarted).toBe(true); expect(f.complete).toHaveBeenCalledWith(result);
   });
 });

@@ -19,5 +19,12 @@ it("routes optional provider metadata and exact durable job controls through pre
   const resolution = { brainId: "brain-a", jobId: "job-a", itemIndex: 2, decision: "skip" as const };
   await api.teacher.resolveUncertain(resolution);
   expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.teacher.resolveUncertain, resolution);
+  const connection = { provider: "lm-studio" as const, endpoint: "http://127.0.0.1:1234/v1" };
+  await api.teacher.status(connection);
+  expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.teacher.status, connection);
+  await api.teacher.saveCredential({ ...connection, apiKey: "fixture-endpoint-key" });
+  expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.teacher.saveCredential, { ...connection, apiKey: "fixture-endpoint-key" });
+  await api.teacher.removeCredential(connection.provider, connection.endpoint);
+  expect(bridge.invoke).toHaveBeenLastCalledWith(IPC.teacher.removeCredential, connection.provider, connection.endpoint);
   expect(api.teacher).not.toHaveProperty("readFile"); expect(api.teacher).not.toHaveProperty("getCredential");
 });

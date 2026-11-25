@@ -127,7 +127,7 @@ class MixedDecoderBlockConsumer:
         self.pool.require(candidate)
     def execute(self, target_consumer, module, method, hidden, args, kwargs):
         import torch
-        from .regional_execution import canonical_device, regional_direct_scope
+        from .regional_execution import _retire_undelivered_regional_result, canonical_device, regional_direct_scope
         from .native_compute_profile import native_projection_tensor_budget
         from .working_attention_paging import PagedTensorSequence
         if self.pool.closed or self.stopped.is_set(): raise InterruptedError("mixed decoder operation stopped")
@@ -157,29 +157,34 @@ class MixedDecoderBlockConsumer:
                     raise RuntimeError("mixed region has an unreviewed floating learned owner")
                 buffers = dict(child._buffers); controls.append((child, buffers))
                 size += sum(value.numel() * value.element_size() * 2 for value in buffers.values() if isinstance(value, torch.Tensor))
-        with brain.resource_policy.reserve_ram(size, "mixed block controls and transfer lifetime"), regional_direct_scope(target_consumer, target):
-            try:
-                for child, _present, _value in hints: child._native_compute_device = torch.device(target)
-                for child, buffers in controls:
-                    for name, value in buffers.items():
-                        if isinstance(value, torch.Tensor) and name != "_next_page": child._buffers[name] = self.ops.move_activity(value, target)
-                width, ff = descriptor["dimensions"], descriptor["feedForward"]
-                count = max(1, hidden.numel() // width)
-                needed = max(native_projection_tensor_budget(count, a, b)["forwardTensorReserveBytes"]
-                             for a, b in ((width, width * 3), (width, ff * 2), (ff, width)))
-                brain.working_attention_pager.admit_compute(needed + hidden.numel() * hidden.element_size() * 4 + 16,
-                    "mixed decoder region complete transient compute", device=torch.device(target))
-                moved = self.ops.move_activity(hidden, target)
-                result = method(module, moved, *args, **kwargs)
-                if self.stopped.is_set(): raise InterruptedError("mixed decoder block stopped after computation")
-                value = result[0] if isinstance(result, tuple) else result
-                value = self.ops.move_activity(value, home)
-                return (value, *result[1:]) if isinstance(result, tuple) else value
-            finally:
-                for child, buffers in controls:
-                    child._buffers.clear(); child._buffers.update(buffers)
-                for child, present, value in hints:
-                    if present: child._native_compute_device = value
-                    else: child.__dict__.pop("_native_compute_device", None)
-                # The containing complete operation restores actual packed
-                # residency/caches after this body and proves its exact state.
+        result = None
+        try:
+            with brain.resource_policy.reserve_ram(size, "mixed block controls and transfer lifetime"), regional_direct_scope(target_consumer, target):
+                try:
+                    for child, _present, _value in hints: child._native_compute_device = torch.device(target)
+                    for child, buffers in controls:
+                        for name, value in buffers.items():
+                            if isinstance(value, torch.Tensor) and name != "_next_page": child._buffers[name] = self.ops.move_activity(value, target)
+                    width, ff = descriptor["dimensions"], descriptor["feedForward"]
+                    count = max(1, hidden.numel() // width)
+                    needed = max(native_projection_tensor_budget(count, a, b)["forwardTensorReserveBytes"]
+                                 for a, b in ((width, width * 3), (width, ff * 2), (ff, width)))
+                    brain.working_attention_pager.admit_compute(needed + hidden.numel() * hidden.element_size() * 4 + 16,
+                        "mixed decoder region complete transient compute", device=torch.device(target))
+                    moved = self.ops.move_activity(hidden, target)
+                    result = method(module, moved, *args, **kwargs)
+                    if self.stopped.is_set(): raise InterruptedError("mixed decoder block stopped after computation")
+                    value = result[0] if isinstance(result, tuple) else result
+                    value = self.ops.move_activity(value, home)
+                    return (value, *result[1:]) if isinstance(result, tuple) else value
+                finally:
+                    for child, buffers in controls:
+                        child._buffers.clear(); child._buffers.update(buffers)
+                    for child, present, value in hints:
+                        if present: child._native_compute_device = value
+                        else: child.__dict__.pop("_native_compute_device", None)
+                    # The containing complete operation restores actual packed
+                    # residency/caches after this body and proves its exact state.
+        except BaseException as error:
+            _retire_undelivered_regional_result(method, result, args, kwargs, error)
+            raise

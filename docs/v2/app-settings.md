@@ -1,0 +1,114 @@
+# Studio settings
+
+## Acceleration
+
+In **Appearance → Performance**, **Acceleration** is an installation-wide
+switch for optional Omni runtime speedups. It applies to local Omni chat,
+native self-forks, and eligible Best Work execution. It keeps your existing
+CPU, GPU, or AI accelerator selection; an unavailable or unqualified fast
+path is never required to run the selected brain. Third-party local assistants
+still execute in their own runtimes.
+
+The choice applies to new native operations. A running operation retains its
+choice until its existing completion or safe pause boundary. Turning it off
+skips optional accelerated routes without disabling the model's architecture,
+learning or self-updates, device allocation, or resource and checkpoint
+safeguards. It does not rewrite a brain or its saved state.
+
+With Acceleration off, Ultra runs the same selected cortical work serially,
+training inputs are prepared in order without background read-ahead, and
+packed CPU and Metal operations use their baseline kernels on the selected
+device where supported. This also keeps Best Work's branches and native
+subagents available.
+
+## Ask a brain to change settings
+
+Enable **Omni interface settings** in that brain’s **Tools & permissions**.
+It starts at **Ask**. **Auto** and **Full** allow ordinary preference changes
+without another app approval; code activation and access changes still require
+review of the exact request.
+
+You can ask naturally, for example:
+
+- “Use the dark graphite appearance and a focused layout.”
+- “Use the platform voice output for this brain.”
+- “Show the current agent and RCC settings before changing them.”
+- “Disable that plugin, or review a new version of it.”
+- “Rename this MCP connection without disconnecting it.”
+
+The model uses the same saved settings services as the interface. Current
+revisions prevent stale changes from overwriting newer choices. Appearance,
+layout, notifications, saved profiles and selected plugin themes synchronize
+with the existing interface rather than replacing it.
+
+`interface.open` can open Home, Conversation, Learn, Brain Map, Tools &
+permissions, Connected apps, Brain settings, Models, Add-ons, Personalization,
+or the Guide. `interface.notify` can show a short notice inside Omni. These
+requests apply only to the currently focused brain. They do not send chat,
+change settings, or click buttons inside a setup form.
+
+## What it can configure
+
+The installed settings catalog includes interface preferences, the current
+brain’s editable configuration and RCC allocation, online learning, Active
+mode, Auto-load, agent limits, voice, question timeouts, tool policies, approval
+timeouts, personalization, linked-vault switches, DMA, recording preferences,
+helper models, background residency, plugins, connection settings and the
+Advanced execution controls.
+
+Plugins can be inspected, edited, enabled, disabled, version-selected and
+configured for the current brain or installation. The review includes source,
+current settings and proposed access. Creating a new plugin/tool still uses
+the existing **Tool maker** permission and its exact-source approval.
+
+Connection operations cover maps, basemaps, calendars, MCP, existing server
+profiles, provider-model catalogs and configured Adobe connections. Secret
+entry, OAuth consent, new authenticated identities and native file/folder
+pickers stay in their trusted setup forms. The model does not receive saved
+API keys, passwords or bearer tokens. Configuring a connection does not grant
+its tools access or bypass operating-system permissions.
+
+For a configured MCP server, the brain can request **Refresh** as
+`mcp.refresh` using the current `mcp.registry` revision. This is a reviewed
+connection action, not sign-in or a grant to use any discovered tools.
+
+This capability does not rewrite private neural state, switch an existing
+brain’s immutable architecture, or silently grant itself permissions. You can
+explicitly approve an exact permission change; the model cannot approve it.
+
+## Queued changes
+
+Changes that need an idle neural owner queue behind the current reply or
+native operation. The reply is not cancelled or restarted. **Queued** does not
+mean **applied**. The activity card exposes the saved operation status and
+recorded result. Source, permission, resource and ownership checks run again
+before the actual effect. A restart does not silently replay an unfinished
+settings change.
+
+Advanced placement controls use the existing genuine device and proposal
+checks; enabling this permission is not proof that a particular accelerator
+is installed, qualified or faster.
+
+## Operation discovery
+
+`studio.configure` provides `catalog`, `inspect` and `change`. The catalog
+returns registered operation IDs and can include their exact input schemas.
+The model can request a prefix such as `interface.`, `brain.`, `plugins.` or
+`mcp.` instead of receiving every setting in each context.
+
+An ordinary interface change looks like:
+
+```json
+{
+  "operation": "interface.update",
+  "arguments": {
+    "expectedRevision": 1,
+    "patch": { "appearance": { "palette": "graphite" } }
+  }
+}
+```
+
+The revision must come from the actual current `interface.get` result. Other
+operations use their advertised current revision, configuration hash or source
+identity. Unknown operations and undeclared fields are rejected; this is not
+an arbitrary JavaScript, IPC or filesystem runner.

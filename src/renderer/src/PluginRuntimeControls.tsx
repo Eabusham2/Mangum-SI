@@ -69,7 +69,7 @@ export function pluginRuntimeActivationReview(input: {
     return { allowed: false, reason: "This module is not part of the current immutable package." };
   }
   if (!entry.enabled || entry.activeContentSha256 !== expectedContentSha256 || entry.activeContentSha256 !== access?.contentSha256) {
-    return { allowed: false, reason: "Enable and review this exact active plugin version first." };
+    return { allowed: false, reason: "Enable this active plugin version first." };
   }
   if (!access?.enabled || access.pluginId !== entry.pluginId || access.brainId !== brainId || access.contentSha256 !== entry.activeContentSha256) {
     return { allowed: false, reason: "Enable this exact plugin version for the current instance first." };
@@ -303,7 +303,7 @@ export function PluginRuntimeControls({ brainId, entry, packageValue, pluginsApi
 
   return <fieldset className="plugin-runtime-controls">
     <legend>Feature runtime</legend>
-    <p>Modules run only after explicit activation in an isolated renderer. Package or access changes stop them and require another review.</p>
+    <p>Activate a module to run it. Package or access changes stop it; activate the selected version again when ready. Host actions use your existing tool permissions.</p>
     {modules.map(module => {
       const session = liveSession(currentSnapshot.sessions, pluginId, contentSha256, module.id);
       const activation = pluginRuntimeActivationReview({ brainId, expectedContentSha256: contentSha256,

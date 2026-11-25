@@ -5,6 +5,12 @@ import { ApiTeacherModelPicker, modelChoicePage, modelDiscoveryIds, modelDiscove
 import type { ApiTeacherModelDiscoveryResult, OmniApi } from "../src/shared/types";
 const result: ApiTeacherModelDiscoveryResult = { format: "omni-api-teacher-model-discovery", version: 1, provider: "openai", requestId: "request-a", sourceEndpoint: "https://api.openai.com/v1/models", discoveredAt: "2026-10-13T00:00:00Z", pageCount: 1, complete: true, generationCompatibilityVerified: false, models: [{ provider: "openai", id: "synthetic-b" }, { provider: "openai", id: "synthetic-a" }, { provider: "openai", id: "synthetic-a" }] };
 describe("provider model picker keeps manual choice and exact request ownership", () => {
+  it("keeps local absolute model paths while hosted model IDs retain their previous validation", () => {
+    const path = "/Users/example/Models/Qwen Local";
+    const local = { ...result, provider: "mlx-lm" as const, models: [{ provider: "mlx-lm" as const, id: path }] };
+    expect(modelDiscoveryIds(local, "mlx-lm", "request-a")).toEqual([path]);
+    expect(() => modelDiscoveryIds({ ...result, models: [{ provider: "openai", id: path }] }, "openai", "request-a")).toThrow();
+  });
   it("lists only complete exact-owner models and never treats listing as compatibility verification", () => {
     expect(modelDiscoveryIds(result, "openai", "request-a")).toEqual(["synthetic-a", "synthetic-b"]);
     for (const changed of [{ ...result, provider: "gemini" }, { ...result, requestId: "other" }, { ...result, complete: false }, { ...result, generationCompatibilityVerified: true }]) expect(() => modelDiscoveryIds(changed as ApiTeacherModelDiscoveryResult, "openai", "request-a")).toThrow();

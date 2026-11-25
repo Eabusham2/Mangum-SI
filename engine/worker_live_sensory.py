@@ -5,7 +5,7 @@ import hashlib
 import threading
 from pathlib import Path
 
-from live_sensory_queue import LIVE_SENSORY_CONTROL, LiveSensoryInbox, capture_permission_hash
+from live_sensory_queue import LIVE_SENSORY_CONTROL, LiveSensoryInbox, capture_permission_hash, weight_inspection_session
 
 
 class LiveSensoryIntegrationFailed(RuntimeError):
@@ -13,6 +13,47 @@ class LiveSensoryIntegrationFailed(RuntimeError):
 
 
 class WorkerLiveSensory:
+    def cancel_weight_inspection_control(self, params):
+        if type(params) is not dict or set(params) != {"brainId", "streamId", "requestId"}:
+            raise ValueError("Weight inspection Stop requires its exact owner and request")
+        with self._live_sensory_lock:
+            inbox = self._live_sensory.get((params["brainId"], params["streamId"]))
+        if inbox is None or not inbox.current():
+            raise ValueError("Weight inspection Stop has no current originating turn")
+        inbox.retire_session(weight_inspection_session(params["requestId"]), "weight-inspection-stopped")
+        return {"cancellationRequested": True, "requestId": params["requestId"]}
+
+    def _native_weight_inspection_result(self, payload, inbox, brain, session_id):
+        from omni_core.weight_space import inspect_weights
+        allowed = {"brainId", "storagePath", "target", "component", "offset", "count", "baseParameterChecksum"}
+        if (set(payload) - allowed or payload.get("brainId") != brain.brain_id
+                or not isinstance(payload.get("storagePath"), str)
+                or Path(payload["storagePath"]).resolve() != brain.storage_path.resolve()):
+            raise ValueError("Weight inspection has another current native owner")
+        result = inspect_weights(brain, target=payload.get("target"), component=payload.get("component", "weight"),
+            offset=payload.get("offset", 0), count=payload.get("count", 128),
+            base_parameter_checksum=payload.get("baseParameterChecksum"),
+            cancelled=lambda: not inbox.current() or inbox.session_retired(session_id))
+        if not inbox.current() or inbox.session_retired(session_id):
+            raise ValueError("Weight inspection turn or request retired before result delivery")
+        return result
+
+    def service_native_weight_inspection(self, brain_id, turn_id):
+        """Read on the generation's existing writer, never the stdin reader."""
+        with self._live_sensory_lock:
+            inbox = self._live_sensory.get((brain_id, turn_id))
+        brain = self.brains.get(brain_id)
+        if inbox is None or brain is None: return
+        while True:
+            item = inbox.take_operation("weight_inspect")
+            if item is None: break
+            try:
+                result = self._native_weight_inspection_result(item.payload(), inbox, brain, item.session_id)
+                inbox.finish(item, result=result)
+            except Exception as error:
+                inbox.finish(item, error={"code": -32000, "message": str(error),
+                    "data": {"liveBrainModified": False, "automaticRetryAllowed": False}})
+
     def initialize_live_sensory(self):
         self._live_sensory_lock = threading.RLock()
         self._live_sensory = {}
@@ -105,7 +146,9 @@ class WorkerLiveSensory:
                         raise ValueError("live capture storage has another native owner")
                     if not inbox.current():
                         raise ValueError("live capture turn retired before integration")
-                    if item.operation == "start_observation":
+                    if item.operation == "weight_inspect":
+                        result = self._native_weight_inspection_result(payload, inbox, authority_brain, item.session_id)
+                    elif item.operation == "start_observation":
                         result = self.start_observation(payload, None)
                     elif item.operation == "resolve_observation_control":
                         integration_started = True  # records owned operational evidence
@@ -132,7 +175,8 @@ class WorkerLiveSensory:
                             8192 + 8 * sum(len(str(value)) for value in (*inbox.owner, item.session_id, episode_id)),
                             "live sensory binding provenance")
                         integration_started = True
-                        observation, refined = brain.condition_live_packet(refined,
+                        from omni_core.ultra_app_activity import native_activity_call
+                        observation, refined = native_activity_call(brain, brain.condition_live_packet, refined,
                             modality=modality, mime_type=mime, payload=data, session_id=item.session_id,
                             sequence=sequence, timestamp_ms=timestamp, retention=session.retention,
                             settings=settings, permission_source=session.permission["source"],

@@ -62,6 +62,33 @@ def weighted_ternary_levels(levels: torch.Tensor, state: torch.Tensor | None) ->
     return (levels.to(torch.int16) * connection_strengths(state)).to(torch.int8)
 
 
+def _contact_cache_tensor_binding(value, shape):
+    if (type(value) is not torch.Tensor or value.device.type != "cpu" or value.dtype != torch.uint8
+            or tuple(value.shape) != shape or not value.is_contiguous()
+            or value.is_conj() or value.is_neg()):
+        raise ValueError("contact derived sort cache lost its exact bounded CPU geometry")
+    storage = value.untyped_storage()
+    return (id(value), storage._cdata, storage.nbytes(), value.storage_offset(),
+        tuple(value.stride()), int(value._version))
+
+
+_CONTACT_CACHE_BINDING_CODE = _contact_cache_tensor_binding.__code__
+_CONTACT_CACHE_BINDING = _contact_cache_tensor_binding
+
+
+def _native_contact_cache(page):
+    # Tensor metadata access itself can be effectful under a user mode or
+    # subclass. Check only exact Python types and Torch's mode stacks before
+    # any shape/storage/stride query; unknown cases keep the original cache.
+    from .exact_prefix_reuse import _modes_clear
+    return (type(page) is PackedContactPage and type(page._record_meta) is torch.Tensor
+        and type(page._sort_order) is torch.Tensor and _modes_clear())
+
+
+_NATIVE_CONTACT_CACHE = _native_contact_cache
+_NATIVE_CONTACT_CACHE_CODE = _native_contact_cache.__code__
+
+
 class PackedContactPage(NativePackedModuleMixin, nn.Module):
     """A bounded page of independent contacts; no Python object per contact.
 
@@ -83,6 +110,7 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
         self.register_buffer("_sort_order", self._native_buffer("_sort_order", (CONTACT_PAGE_CAPACITY, 2), fill=0), persistent=False)
         self._header_version = None
         self._order_version = None
+        self._header_native_binding = self._order_native_binding = None
         self._used = self._live = 0
         self._finish_native_paging()
 
@@ -96,7 +124,10 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
 
     def header(self):
         signature = (id(self._record_meta), int(self._record_meta._version))
-        if signature != self._header_version:
+        native = _native_contact_cache(self)
+        binding = _contact_cache_tensor_binding(self._record_meta, (CONTACT_PAGE_CAPACITY, 10)) if native else None
+        if not native: self._header_native_binding = None
+        if signature != self._header_version or native and binding != self._header_native_binding:
             flags = self._record_meta[:, 1]
             if bool((flags > 2).any()):
                 raise ValueError("contact page contains an invalid presence flag")
@@ -106,6 +137,7 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
                 raise ValueError("contact page has reused or noncontiguous slots")
             self._live = int(flags.eq(1).sum())
             self._header_version = signature
+            self._header_native_binding = binding
         return self._used, self._live
 
     def _record(self, slot):
@@ -151,6 +183,8 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
                 self._used = max(used, slot + 1)
                 self._live = live + int(not remove) - int(was_live)
                 self._header_version = (id(self._record_meta), int(self._record_meta._version))
+                self._header_native_binding = (_contact_cache_tensor_binding(self._record_meta,
+                    (CONTACT_PAGE_CAPACITY, 10)) if _native_contact_cache(self) else None)
 
     @torch.no_grad()
     def truncate(self, used):
@@ -173,12 +207,19 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
 
     def ordered_slots(self):
         signature = (id(self._record_meta), int(self._record_meta._version))
-        if signature != self._order_version:
+        native = _native_contact_cache(self)
+        source = _contact_cache_tensor_binding(self._record_meta, (CONTACT_PAGE_CAPACITY, 10)) if native else None
+        cache = _contact_cache_tensor_binding(self._sort_order, (CONTACT_PAGE_CAPACITY, 2)) if native else None
+        binding = source, cache, getattr(self, "_order_live", None)
+        if not native: self._order_native_binding = None
+        if signature != self._order_version or native and binding != self._order_native_binding:
             pager = self._native_core_pager
             policy = getattr(pager, "shared_resource_policy", None)
             reserve = getattr(policy, "reserve_ram", None)
             lease = reserve(CONTACT_PAGE_CAPACITY * 192 + 4096, "contact page sort scratch") if callable(reserve) else nullcontext()
             with lease:
+                if native and source != _contact_cache_tensor_binding(self._record_meta, (CONTACT_PAGE_CAPACITY, 10)):
+                    raise ValueError("contact records changed during ordered-cache admission")
                 records = [(record[0], record[1], slot) for slot in range(self.header()[0]) if (record := self._record(slot)) is not None]
                 records.sort()
                 order = torch.tensor([slot for _row, _column, slot in records], dtype=torch.int32)
@@ -186,7 +227,11 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
                 self._sort_order[:len(records), 0].copy_((order & 255).to(torch.uint8))
                 self._sort_order[:len(records), 1].copy_((order >> 8).to(torch.uint8))
                 self._order_live = len(records)
+                if native and source != _contact_cache_tensor_binding(self._record_meta, (CONTACT_PAGE_CAPACITY, 10)):
+                    raise ValueError("contact records changed during exact ordered-cache rebuild")
             self._order_version = signature
+            self._order_native_binding = (source,
+                _contact_cache_tensor_binding(self._sort_order, (CONTACT_PAGE_CAPACITY, 2)), len(records)) if native else None
         return self._order_live
 
     def validate_bounded_state_load(self):
@@ -202,6 +247,45 @@ class PackedContactPage(NativePackedModuleMixin, nn.Module):
             raise ValueError("contact page row offset exceeds its indexed bucket")
         if bool(codes.eq(3).any()) or bool((codes[~live] != 1).any()) or bool(self._connection_state.reshape(-1)[~live].ne(0).any()):
             raise ValueError("contact page has invalid signs or nonzero inactive state")
+
+
+from .exact_prefix_reuse import _callable_state as _native_callable_state
+_CONTACT_SORT_METHODS = ("__getattribute__", "__getattr__", "__setattr__", "__delattr__",
+    "__init__", "header", "_record", "ordered_slots", "_packed_residency_scope",
+    "write", "truncate", "validate_bounded_state_load")
+_CONTACT_SORT_SOURCE = {name: (getattr(PackedContactPage, name),
+    _native_callable_state(getattr(PackedContactPage, name))) for name in _CONTACT_SORT_METHODS}
+
+
+def canonical_contact_sort_cache(page, field):
+    """Only this pristine derived cache may leave a learned-source epoch."""
+    if (type(page) is not PackedContactPage or field != "_sort_order"
+            or _native_contact_cache is not _NATIVE_CONTACT_CACHE
+            or _native_contact_cache.__code__ is not _NATIVE_CONTACT_CACHE_CODE
+            or not _native_contact_cache(page)): return False
+    for name, (original, state) in _CONTACT_SORT_SOURCE.items():
+        if name in vars(page) or getattr(PackedContactPage, name) is not original: return False
+        actual = _native_callable_state(original)
+        if len(actual) != len(state): return False
+        for old, current in zip(state, actual):
+            if (old[0]() is not current[0]() or old[1] is not current[1] or old[2:4] != current[2:4]
+                    or len(old[4]) != len(current[4])): return False
+            for left, right in zip(old[4], current[4]):
+                if (left[0] != right[0] or (left[1] != right[1] if left[0] == "literal"
+                        else left[1]() is None or left[1]() is not right[1]())): return False
+    if (page._non_persistent_buffers_set != {"_sort_order"}
+            or type(page._native_cached_buffers) is not frozenset
+            or page._native_cached_buffers != frozenset({"_sort_order"})
+            or _contact_cache_tensor_binding is not _CONTACT_CACHE_BINDING
+            or _contact_cache_tensor_binding.__code__ is not _CONTACT_CACHE_BINDING_CODE):
+        return False
+    try: _contact_cache_tensor_binding(page._sort_order, (CONTACT_PAGE_CAPACITY, 2))
+    except (ValueError, RuntimeError): return False
+    return True
+
+
+_CANONICAL_CONTACT_SORT_CACHE = canonical_contact_sort_cache
+_CANONICAL_CONTACT_SORT_CODE = canonical_contact_sort_cache.__code__
 
 
 class PooledParallelConnections(NativePackedModuleMixin, nn.Module):
@@ -550,3 +634,7 @@ class PooledParallelConnections(NativePackedModuleMixin, nn.Module):
                 self._retire_page(key)
             self._set_counter(0)
             raise
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

@@ -24,6 +24,7 @@ from .bounded_tensor_io import BoundedTensorFile, atomic_save_tensors_bounded
 FORMAT = "omni-core-delta-resume-1"
 CHUNK_BYTES = 64 * 1024
 _FLAGS = ("connection_state", "structural_state", "logical_columns", "implicit_zero_birth")
+_BASIC_FLAGS = ("basic_encoding", "basic_stream", "basic_scale_name", "basic_scale_sha256", "basic_logical_count")
 _FILES = ("controls.safetensors", "changed.sqlite")
 
 
@@ -78,7 +79,13 @@ def _rows(database, descriptors):
         indices.frombytes(positions)
         if list(indices) != sorted(set(indices)) or any(index >= 4096 or block * 4096 + index >= item["elements"] for index in indices):
             raise ValueError("diagnostic original offsets exceed their named owner")
-        if not item.get("connection_state") and not item.get("structural_state") and any((code >> shift) & 3 == 3 for code in codes for shift in (0, 2, 4, 6)):
+        if item.get("basic_encoding"):
+            from .basic_ternary_layout import BASIC_TERNARY_FORMAT
+            if (item["basic_encoding"] != BASIC_TERNARY_FORMAT or item.get("basic_stream") not in ("weights", "bias")
+                    or not _sha(item.get("basic_scale_sha256")) or type(item.get("basic_logical_count")) is not int
+                    or item["basic_logical_count"] < 1):
+                raise ValueError("diagnostic Basic baseline has another actual canonical stream type")
+        elif not item.get("connection_state") and not item.get("structural_state") and any((code >> shift) & 3 == 3 for code in codes for shift in (0, 2, 4, 6)):
             raise ValueError("diagnostic baseline contains a reserved ternary sign")
         yield key, block, positions, codes
 
@@ -108,6 +115,7 @@ def export_journal_state(journal, destination, *, binding_id):
         else:
             descriptor.update(shape=list(item["shape"]), elements=item["elements"])
             descriptor.update((flag, item[flag]) for flag in _FLAGS if flag in item)
+            descriptor.update((flag, item[flag]) for flag in _BASIC_FLAGS if flag in item)
             if item.get("implicit_zero_birth"):
                 parent = names.get(id(item["birth_parent"]))
                 if parent is None:
@@ -231,7 +239,7 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
             module = named.get(descriptor.get('owner'))
             if module is not item['module'] or descriptor.get('class') != _class_name(module) or descriptor.get('kind') != item['kind'] or descriptor.get('name') != item['name']:
                 raise ValueError("diagnostic original owner identity changed")
-            permitted = {'key', 'kind', 'owner', 'class', 'name', 'shape', 'dtype'} if item['kind'] == 'control' else {'key', 'kind', 'owner', 'class', 'name', 'shape', 'elements', *_FLAGS, 'birthParent', 'birthKey'}
+            permitted = {'key', 'kind', 'owner', 'class', 'name', 'shape', 'dtype'} if item['kind'] == 'control' else {'key', 'kind', 'owner', 'class', 'name', 'shape', 'elements', *_FLAGS, *_BASIC_FLAGS, 'birthParent', 'birthKey'}
             if not set(descriptor) <= permitted:
                 raise ValueError("diagnostic owner has unsupported metadata")
             if item['kind'] == 'control':
@@ -251,6 +259,9 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
                 for flag in ('connection_state', 'structural_state', 'logical_columns'):
                     if descriptor.get(flag, False) != item.get(flag, False):
                         raise ValueError("diagnostic packed owner representation changed")
+                for flag in _BASIC_FLAGS:
+                    if descriptor.get(flag) != item.get(flag):
+                        raise ValueError("diagnostic Basic radix3/scaled physical baseline changed")
                 if 'implicit_zero_birth' in descriptor and type(descriptor['implicit_zero_birth']) is not bool:
                     raise ValueError("diagnostic sparse birth flag is invalid")
                 if descriptor.get('implicit_zero_birth'):
@@ -322,6 +333,9 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
         finally:
             database.close()
         # No loaded neural bytes or owner counters have been modified.
+        if any(item.get("basic_encoding") for item in journal.original.values()):
+            from .basic_parameter_diagnostics import attach_basic_journal
+            attach_basic_journal(journal)
         _OBSERVERS.set((*_OBSERVERS.get(), journal))
         call = _CALL.get()
         if call is not None: call.append(journal)

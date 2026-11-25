@@ -46,7 +46,7 @@ function validateRow(row: PersistedTaskAttachmentRow, brainId: string): void {
   }
   if (!SAFE_ID.test(row.id) || row.brain_id !== brainId || !SAFE_ID.test(row.request_id) ||
       !Number.isSafeInteger(row.request_index) || row.request_index < 0 || !SHA256.test(row.content_sha256) ||
-      !SHA256.test(row.manifest_sha256) || !Number.isSafeInteger(row.bytes) || row.bytes < 1 ||
+      !SHA256.test(row.manifest_sha256) || !Number.isSafeInteger(row.bytes) || row.bytes < 0 ||
       !MIME.test(row.mime_type) || !["file", "image", "audio", "video"].includes(row.kind) ||
       typeof row.display_name !== "string" || !row.display_name || row.display_name.length > 512 ||
       sha256(row.source_json) !== row.source_sha256 || !["staged", "bound", "retired"].includes(row.state) ||

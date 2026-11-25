@@ -1,0 +1,39 @@
+{
+  "format": "omni-native-origin-material-inventory",
+  "version": 1,
+  "curriculumId": "omni-local-capability-curriculum-5",
+  "curriculumSha256": "1580d5513347e2f91ee289e0888d00513e58b19babeaa47681c5de8ea19f0b53",
+  "basis": "unique-source-records-not-derived-training-views",
+  "serialization": "canonical-json-lines-utf8",
+  "sourceTextNormalization": "line-endings-to-lf",
+  "groups": [
+    {
+      "id": "action-examples",
+      "records": 34,
+      "bytes": 2127,
+      "sha256": "a9e8c45636be69bce3139100a4e5be5d6296c9f51b9fc56dc0777e086eb09092"
+    },
+    {
+      "id": "tool-trajectories",
+      "records": 27,
+      "bytes": 6118,
+      "sha256": "91526efbe220f5c74fc752e67f9e418852e777761ba49e0c62c88511e0b77bb3"
+    },
+    {
+      "id": "negative-tool-examples",
+      "records": 6,
+      "bytes": 510,
+      "sha256": "44509fa3d1d8990c8873ba29ed927c6137ed0839282ff6c232b12f2eddc1dcad"
+    }
+  ],
+  "sourceFiles": [
+    {
+      "path": "engine/omni_core/native_curriculum.py",
+      "sha256": "7b7a22278965e7c26357e8673010e0b7e901f4ca6acfd7550a56a74aa8bc1556"
+    },
+    {
+      "path": "engine/omni_core/ground_up.py",
+      "sha256": "55c684584491dfc625e488fa159ac8d20ec5afc65da1eb63b0732fbfc96b9a57"
+    }
+  ]
+}

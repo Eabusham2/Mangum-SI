@@ -3,6 +3,7 @@
 Pure protocol helpers. No model loading, OS pinning or hard RSS guarantee.
 """
 import json
+import re
 import threading
 
 
@@ -48,6 +49,55 @@ def decoded_request_bound(raw):
         elif byte == 44: size += 32; scalar = False
         elif byte in b" \t\r\n]}": scalar = False
         elif not scalar: size += 64; scalar = True
+    return size
+
+
+_REQUEST_STRING_DELIMITER = re.compile(rb'["\\]')
+LARGE_REQUEST_BOUND_BYTES = 32768
+
+
+def decoded_request_bound_spans(raw, search=_REQUEST_STRING_DELIMITER.search, view_bytes=memoryview,
+                                minimum=min, literal=decoded_request_bound):
+    """Same bound for immutable bytes after the transport's callback check."""
+    end = len(raw)
+    # A small bounded probe avoids the alternate scanner on typical dense
+    # escaped/structured frames. This selects work only, never changes the bound.
+    midpoint = end // 2
+    if search(raw, midpoint, minimum(midpoint + 512, end)) is not None:
+        return literal(raw)
+    size, quoted, escaped, scalar = 4096 + 12 * end, False, False, False
+    with view_bytes(raw) as view:
+        start = 0
+        while start < end:
+            # Use the original transitions for all syntax/escape bytes and
+            # for dense frames. The view never copies any request bytes.
+            stop = minimum(start + 4096, end)
+            for byte in view[start:stop]:
+                if quoted:
+                    if escaped: escaped = False
+                    elif byte == 92: escaped = True
+                    elif byte == 34: quoted = False
+                    continue
+                if byte == 34:
+                    quoted = True; size += 96; scalar = False
+                elif byte == 123: size += 384; scalar = False
+                elif byte == 91: size += 128; scalar = False
+                elif byte == 58: size += 192; scalar = False
+                elif byte == 44: size += 32; scalar = False
+                elif byte in b" \t\r\n]}": scalar = False
+                elif not scalar: size += 64; scalar = True
+            start = stop
+            if quoted and not escaped:
+                while start < end:
+                    # Every non-delimiter byte here is already charged by
+                    # length and changes no state, even if JSON later rejects
+                    # it. Bound each native scan; never hold a second buffer.
+                    stop = minimum(start + 16384, end)
+                    delimiter = search(raw, start, stop)
+                    if delimiter is not None:
+                        start = delimiter.start()
+                        break
+                    start = stop
     return size
 
 

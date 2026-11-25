@@ -3,6 +3,7 @@ import { McpTaskCustodyError } from "./mcpTaskFailure";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import Ajv from "ajv";
 import Ajv2019 from "ajv/dist/2019.js";
@@ -18,7 +19,7 @@ import type {
 import type { BrainService, ExternalToolSchema } from "./brainService";
 import type { SecureSecretStore } from "./secureSecretStore";
 import {
-  McpRegistryStore, attachMcpInstance, mcpAccess, updateMcpAccess,
+  McpRegistryStore, attachMcpInstance, attachMcpFork, mcpForkLineage, mcpServerVisible, mcpAccess, updateMcpAccess,
   type McpRegistryDocument, type McpRegistryServer
 } from "./mcpRegistry";
 import { readMcpRpcResponse, parseMcpRpcMessages, McpResumableStreamError, type McpRpcMessage } from "./mcpStream";
@@ -26,7 +27,12 @@ import { readMcpEvents, McpEventStreamIoError, type McpSseEvent } from "./mcpEve
 import { McpLegacySseSession } from "./mcpLegacySse";
 import { McpRequestDeadline } from "./mcpRequestDeadline";
 import { McpOAuthService } from "./mcpOAuth";
+import { GOOGLE_WORKSPACE_ACCOUNT, GOOGLE_WORKSPACE_PRODUCTS, GOOGLE_WORKSPACE_RESOURCE,
+  googleWorkspaceHasAccess, type GoogleWorkspaceClient } from "./googleWorkspaceMcp";
 import type { McpCredentialUpdate, McpOAuthStart, McpOAuthStatus } from "../shared/mcpAuth";
+import { requireStageableMcpPreset, reviewedMcpEndpoint } from "../shared/mcpPresets";
+import { McpPresetCatalog } from "./mcpPresetCatalog";
+import type { McpLibraryEntry, McpLibraryStageResult } from "../shared/mcpLibrary";
 import { mcpEnvironment, mcpEnvironmentKey } from "./mcpEnvironment";
 import type { ToolExecutionContext } from "./learningExecutionContext";
 import type { McpElicitationResult, McpRequestOrigin } from "../shared/mcpInteractions";
@@ -64,6 +70,19 @@ interface StoredMcpServer {
   tools: McpToolSummary[];
   capabilities?: McpNegotiatedCapabilities;
   namespaceId?: string;
+}
+
+/** Stable configuration only; no tools, live sessions, raw keys or environment values. */
+export interface McpSettingsSnapshot {
+  expectedSettingsSha256: string;
+  enabled: boolean;
+  instanceEnabled: boolean;
+  servers: Array<{ id: string; label: string; transport: "http" | "stdio"; endpoint: string;
+    enabled: boolean; defaultEnabled: boolean; scope: "all" | "instance"; accessOverride: "inherit" | "on" | "off";
+    environmentKeys: string[]; toolSchemaSha256: string }>;
+}
+export interface McpSettingsExpected {
+  brainId: string; settingsSha256: string; assertCurrent?(): Promise<void>;
 }
 
 interface JsonRpcResponse {
@@ -121,6 +140,8 @@ interface McpActiveCall {
 export interface McpExecutionContext extends Pick<ToolExecutionContext, "chatTurnId" | "actionEventId" | "mcpAppViewId"> {
   requestId?: string;
   requireCurrentPermission?: () => Promise<void>;
+  /** Main's ToolExecutor only, after its inherited policy/approval check. */
+  permissionCeilingValidated?: true;
 }
 interface McpRpcContext extends McpExecutionContext {
   beforeSend?: () => Promise<void>;
@@ -165,6 +186,18 @@ const MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+/** JSON metadata only; object key order is not a remote schema replacement. */
+function triggerCanonical(value: unknown): string {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("MCP source contains non-JSON numeric metadata.");
+  if (Array.isArray(value)) return `[${value.map(item => triggerCanonical(item ?? null)).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).sort()
+    .filter(key => (value as Record<string, unknown>)[key] !== undefined)
+    .map(key => `${JSON.stringify(key)}:${triggerCanonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) throw new Error("MCP source contains invalid metadata.");
+  return encoded;
 }
 
 function runtimeKey(brainId: string, serverId: string): string {
@@ -236,6 +269,21 @@ function validateHttpUrl(value: unknown): string {
     throw new Error("MCP endpoints require HTTPS, except loopback HTTP servers.");
   }
   return url.toString();
+}
+
+function catalogEndpoint(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 2048 || /[{}\\\x00-\x20\x7f]|%7[bBdD]/.test(value)) return;
+  const checked = reviewedMcpEndpoint(value);
+  if (!checked) return;
+  const host = new URL(checked).hostname.toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "");
+  if (isIP(host) || !host.includes(".") || /(?:^|\.)(?:localhost|local|internal|lan|home|test|invalid|onion)$/.test(host)) return;
+  return checked;
+}
+
+function catalogEndpointIdentity(value: string): string {
+  const url = new URL(value);
+  url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  return url.href;
 }
 
 function namespaceTool(brainId: string, serverId: string, remoteName: string): string {
@@ -477,6 +525,9 @@ export class McpClientService {
   private document: McpRegistryDocument = { format: "omni-mcp-registry", version: 2, enabled: true, servers: [], instances: [] };
   private mutationQueue: Promise<void> = Promise.resolve();
   private readonly oauth: McpOAuthService;
+  private readonly presetCatalog: McpPresetCatalog;
+  private googleWorkspaceLogin?: McpRuntime;
+  private googleWorkspaceDiscovery?: Promise<void>;
   private readonly capabilityListeners = new Set<(event: McpCapabilityEvent) => void>();
   private sessionTransportsEnabled = false;
   private hostInteractions: McpHostInteractions = {};
@@ -496,11 +547,12 @@ export class McpClientService {
       "learnStructuredExperience" |
       "listToolPermissions" |
       "setToolPermission"
-    > & Partial<Pick<BrainService, "ensureToolPermission">>,
+    > & Partial<Pick<BrainService, "ensureToolPermission" | "repository">>,
     private readonly fetcher: FetchLike = fetch,
-    authOptions: Partial<ConstructorParameters<typeof McpOAuthService>[1]> = {}
+    private readonly authOptions: Partial<ConstructorParameters<typeof McpOAuthService>[1]> & { googleWorkspace?: GoogleWorkspaceClient } = {}
   ) {
     this.registryStore = new McpRegistryStore(registryPath);
+    this.presetCatalog = new McpPresetCatalog(fetcher);
     this.oauth = new McpOAuthService(secrets, { ...authOptions, fetcher,
       openBrowser: authOptions.openBrowser ?? (async () => { throw new Error("Browser sign-in is unavailable on this host."); }),
       onChange: (id, status) => {
@@ -508,15 +560,99 @@ export class McpClientService {
         else if (status.state === "authorized" && this.oauthAccountChanges.delete(id)) {
           // Interactive account replacement is not a same-account token refresh.
           // No old session/root/view authority may follow the new vault account.
-          for (const runtime of this.runtimes.values()) if (runtime.config.id === id) {
+          for (const runtime of this.runtimes.values()) if (this.authKey(runtime.config.id) === id) {
             this.endHttpSession(runtime); runtime.controller.abort(new Error("The MCP account changed; reconnect and review disclosures explicitly."));
             runtime.legacySse?.stop(); runtime.legacySse = undefined; runtime.initialized = false; runtime.sessionId = undefined;
             runtime.protocolVersion = undefined; runtime.capabilities = undefined; runtime.pagination?.clear(); this.loseSubscriptions(runtime);
+            if (id === GOOGLE_WORKSPACE_ACCOUNT) runtime.refresh = undefined;
             if (this.isEnabled(runtime)) runtime.controller = new AbortController(); runtime.summary = this.summary(runtime.config, false);
           }
         } else if (["none", "error", "required"].includes(status.state)) this.oauthAccountChanges.delete(id);
+        if (id === GOOGLE_WORKSPACE_ACCOUNT && status.state !== "authorizing") {
+          const source = this.googleWorkspaceLogin;
+          this.googleWorkspaceLogin = undefined;
+          if (source && status.state === "authorized") {
+            const operation = this.discoverGoogleWorkspace(source.config.brainId, status);
+            this.googleWorkspaceDiscovery = operation;
+            void operation.finally(() => {
+              if (this.googleWorkspaceDiscovery === operation) this.googleWorkspaceDiscovery = undefined;
+            }).catch(() => undefined);
+          }
+        }
         try { authOptions.onChange?.(id, status); } catch { /* status observers cannot change completed account publication */ }
       } });
+  }
+
+  catalog() { return this.presetCatalog.read(); }
+
+  /** Existing app-wide definitions are browseable without attaching or revealing any brain. */
+  globalLibraryEntries(): McpLibraryEntry[] {
+    return this.document.servers.filter(server => !server.onlyBrainId).map(server => {
+      const url = catalogEndpoint(server.url);
+      return { id: `configured:${server.id}`, label: server.label, transport: server.transport,
+        description: "Saved connection on this device. Change its access in Connected apps.",
+        source: "configured", sources: ["configured"], configured: true, registryNames: [], packages: [], canStage: false,
+        ...(url ? { url } : {}) };
+    });
+  }
+
+  /** Called only with Main's reviewed catalog entry. Save a definition, never a handshake or a tool grant. */
+  async stageLibraryConnection(entry: McpLibraryEntry, assertCurrent?: () => Promise<void>): Promise<Extract<McpLibraryStageResult, { serverId: string }>> {
+    const url = entry.canStage && entry.transport === "http" && !entry.configured ? catalogEndpoint(entry.url) : undefined;
+    if (!url) throw new Error("Choose a reviewed public HTTPS endpoint to add; this listing requires manual setup.");
+    const endpoint = catalogEndpointIdentity(url), label = safeLabel(entry.label);
+    return this.serialize(async () => {
+      await assertCurrent?.();
+      const existing = this.document.servers.find(server => {
+        const current = !server.onlyBrainId && server.transport === "http" ? catalogEndpoint(server.url) : undefined;
+        return current && catalogEndpointIdentity(current) === endpoint;
+      });
+      if (existing) return { state: "already-added", serverId: existing.id };
+      const base = `library-${createHash("sha256").update(endpoint).digest("hex").slice(0, 24)}`;
+      const id = this.document.servers.some(server => server.id === base) ? `${base}-${randomUUID().slice(0, 8)}` : base;
+      const next = structuredClone(this.document);
+      next.servers.push({ id, label, transport: "http", url, tools: [], enabled: true, defaultEnabled: false,
+        credentialId: `mcp:registry:${id}`, namespaceByBrain: {} });
+      await this.publish(next, assertCurrent);
+      return { state: "staged", serverId: id };
+    });
+  }
+
+  /** Save a reviewed connection for this brain only. No handshake, process, auth or fallthrough to custom setup. */
+  async stagePreset(brainId: string, presetId: string, expected: McpSettingsExpected) {
+    safeId(brainId, "brain id");
+    const preset = requireStageableMcpPreset(presetId);
+    if (expected.brainId !== brainId) throw new Error("MCP approval belongs to a different brain.");
+    return this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
+      const existing = this.document.servers.find(server => server.transport === "http" &&
+        mcpServerVisible(this.document, brainId, server) && reviewedMcpEndpoint(server.url) === reviewedMcpEndpoint(preset.url));
+      if (existing) return { state: "already-added" as const, serverId: existing.id,
+        connected: this.runtimes.get(runtimeKey(brainId, existing.id))?.initialized ?? false };
+      const base = `catalog-${preset.id}`;
+      const id = this.document.servers.some(server => server.id === base) ? `${base}-${randomUUID().slice(0, 8)}` : base;
+      const next = structuredClone(this.document);
+      attachMcpInstance(next, brainId);
+      next.lastConfiguredBrainId = brainId;
+      next.servers.push({ id, label: preset.label, transport: "http", url: preset.url, tools: [], enabled: true,
+        defaultEnabled: true, onlyBrainId: brainId, credentialId: `mcp:registry:${id}`, namespaceByBrain: {} });
+      await this.publish(next, expected.assertCurrent);
+      return { state: "staged" as const, serverId: id, connected: false };
+    });
+  }
+
+  private authKey(serverId: string): string {
+    return this.document.servers.some(server => server.id === serverId && server.googleWorkspace)
+      ? GOOGLE_WORKSPACE_ACCOUNT : serverId;
+  }
+
+  private async serverAuthStatus(runtime: McpRuntime): Promise<McpOAuthStatus> {
+    const id = this.authKey(runtime.config.id), status = await this.oauth.status(id);
+    if (id === GOOGLE_WORKSPACE_ACCOUNT && status.state === "authorized" &&
+      !googleWorkspaceHasAccess(runtime.config.url!, status.scopes)) {
+      return { state: "required", error: "This Google service was not approved on the sign-in screen." };
+    }
+    return status;
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -696,7 +832,7 @@ export class McpClientService {
     this.requireInteractionOrigin(origin);
     const runtime = this.runtimes.get(runtimeKey(origin.brainId, origin.serverId))!, definition = this.definition(origin.serverId), connectionId = runtime.hostConnectionId;
     const [bearer, encodedEnvironment, encodedOAuth] = await Promise.all([this.secrets.get(definition.credentialId),
-      this.secrets.get(mcpEnvironmentKey(definition.id)), this.oauth.credentialSnapshot(definition.id)]);
+      this.secrets.get(mcpEnvironmentKey(definition.id)), this.oauth.credentialSnapshot(this.authKey(definition.id))]);
     this.requireInteractionOrigin(origin);
     if (this.runtimes.get(runtimeKey(origin.brainId, origin.serverId)) !== runtime || runtime.hostConnectionId !== connectionId) throw new Error("MCP diagnostics lost their exact source while reading secret snapshots.");
     const environment = mcpEnvironment(encodedEnvironment ? JSON.parse(encodedEnvironment) : undefined), oauth = encodedOAuth ? record(JSON.parse(encodedOAuth)) : {};
@@ -856,7 +992,7 @@ export class McpClientService {
     const keep = new Set<string>();
     for (const instance of this.document.instances) {
       for (const server of this.document.servers) {
-        if (server.onlyBrainId && server.onlyBrainId !== instance.brainId) continue;
+        if (!mcpServerVisible(this.document, instance.brainId, server)) continue;
         const key = runtimeKey(instance.brainId, server.id);
         keep.add(key);
         const boundRuntime = this.runtimes.get(key);
@@ -915,12 +1051,16 @@ export class McpClientService {
       this.brain.unregisterExternalToolSchemas(this.boundTools(runtime.config).map((tool) => tool.id));
       this.runtimes.delete(key);
     }
+    this.oauth.revalidate(GOOGLE_WORKSPACE_ACCOUNT);
     this.inputValidators.clear();
   }
 
-  private async publish(document: McpRegistryDocument): Promise<void> {
-    await this.registryStore.save(document);
-    this.document = document;
+  private async publish(document: McpRegistryDocument, assertCurrent?: () => Promise<void>): Promise<void> {
+    const settingsRevision = (this.document.settingsRevision ?? 0) + 1;
+    if (!Number.isSafeInteger(settingsRevision)) throw new Error("MCP settings revision exceeds exact storage.");
+    const next = { ...document, settingsRevision };
+    await this.registryStore.save(next, assertCurrent);
+    this.document = next;
     this.syncRuntimes();
   }
 
@@ -939,15 +1079,101 @@ export class McpClientService {
     }
   }
 
-  async configure(request: McpRegistryUpdateRequest): Promise<void> {
+  /** Trusted self-fork task preparation. Rebind metadata and permission levels,
+   * never a live MCP session/account token, before the child's neural writer. */
+  forkParentFor(brainId: string): string | undefined {
+    safeId(brainId, "brain id");
+    return this.document.instances.find(instance => instance.brainId === brainId)?.forkParentBrainId;
+  }
+
+  async prepareForkTools(parentBrainId: string, brainId: string, signal: AbortSignal,
+    requireCurrent: () => Promise<void>): Promise<void> {
+    safeId(parentBrainId, "parent brain id"); safeId(brainId, "brain id");
+    signal.throwIfAborted(); await requireCurrent(); signal.throwIfAborted();
     await this.serialize(async () => {
       const next = structuredClone(this.document);
+      attachMcpFork(next, brainId, parentBrainId);
+      for (const server of next.servers) {
+        if (!mcpServerVisible(next, brainId, server)) continue;
+        if (!Object.hasOwn(server.namespaceByBrain, brainId)) server.namespaceByBrain[brainId] =
+          Object.hasOwn(server.namespaceByBrain, parentBrainId) ? server.namespaceByBrain[parentBrainId]! : server.id;
+      }
+      if (JSON.stringify(next) !== JSON.stringify(this.document)) await this.publish(next, async () => {
+        signal.throwIfAborted(); await requireCurrent(); signal.throwIfAborted();
+      });
+    });
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.config.brainId !== brainId || !this.isEnabled(runtime)) continue;
+      signal.throwIfAborted(); await requireCurrent();
+      await this.ensurePermissions(brainId, this.boundTools(runtime.config));
+    }
+    signal.throwIfAborted(); await requireCurrent(); signal.throwIfAborted();
+  }
+
+  private settingsProjection(brainId: string): McpSettingsSnapshot {
+    const instance = this.document.instances.find(value => value.brainId === brainId);
+    const servers = this.document.servers.filter(server => mcpServerVisible(this.document, brainId, server))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    const hashInput = { settingsRevision: this.document.settingsRevision ?? 0, enabled: this.document.enabled, instanceEnabled: instance?.enabled ?? true,
+      servers: servers.map(server => ({ id: server.id, label: server.label, transport: server.transport,
+        url: server.url ?? null, command: server.command ?? null, args: server.args ?? [], enabled: server.enabled,
+        defaultEnabled: server.defaultEnabled, onlyBrainId: server.onlyBrainId ?? null, credentialId: server.credentialId,
+        environmentKeys: [...(server.environmentKeys ?? [])].sort(), namespace: server.namespaceByBrain[brainId] ?? null,
+        accessOverride: instance?.overrides[server.id] ?? "inherit", tools: server.tools })) };
+    const endpoint = (server: McpRegistryServer): string => {
+      if (!server.url) return server.command ?? "";
+      try { const value = new URL(server.url); value.username = ""; value.password = ""; value.search = ""; value.hash = ""; return value.href; }
+      catch { return "Configured HTTP endpoint"; }
+    };
+    return { expectedSettingsSha256: createHash("sha256").update(JSON.stringify(hashInput)).digest("hex"),
+      enabled: this.document.enabled, instanceEnabled: instance?.enabled ?? true,
+      servers: servers.map(server => ({ id: server.id, label: server.label, transport: server.transport,
+        endpoint: endpoint(server), enabled: server.enabled, defaultEnabled: server.defaultEnabled,
+        scope: server.onlyBrainId ? "instance" : "all", accessOverride: instance?.overrides[server.id] ?? "inherit",
+        environmentKeys: [...(server.environmentKeys ?? [])].sort(),
+        toolSchemaSha256: createHash("sha256").update(JSON.stringify(server.tools)).digest("hex") })) };
+  }
+
+  async settingsSnapshot(brainId: string): Promise<McpSettingsSnapshot> {
+    safeId(brainId, "brain id");
+    await this.attachBrain(brainId);
+    return this.serialize(async () => this.settingsProjection(brainId));
+  }
+
+  private async requireExpectedSettings(expected?: McpSettingsExpected): Promise<void> {
+    if (!expected) return;
+    safeId(expected.brainId, "brain id");
+    if (!/^[a-f0-9]{64}$/.test(expected.settingsSha256)) throw new Error("Inspect current MCP settings before changing them.");
+    await expected.assertCurrent?.();
+    if (this.settingsProjection(expected.brainId).expectedSettingsSha256 !== expected.settingsSha256)
+      throw new Error("MCP settings changed after inspection; inspect and review them again.");
+  }
+
+  async configure(request: McpRegistryUpdateRequest, expected?: McpSettingsExpected): Promise<void> {
+    await this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
+      const next = structuredClone(this.document);
       updateMcpAccess(next, request);
-      await this.publish(next);
+      await this.publish(next, expected?.assertCurrent);
     });
     for (const runtime of this.runtimes.values()) {
       if (this.isEnabled(runtime)) await this.ensurePermissions(runtime.config.brainId, this.boundTools(runtime.config));
     }
+  }
+
+  /** Display metadata only: do not retire a session, change source or read credentials. */
+  async rename(brainId: string, serverId: string, label: string, expected?: McpSettingsExpected): Promise<McpSettingsSnapshot> {
+    safeId(brainId, "brain id"); safeId(serverId, "server id");
+    if (typeof label !== "string" || !label.trim() || label.trim().length > 256 || /[\0\r\n]/.test(label)) throw new Error("Enter a plain MCP server label.");
+    return this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
+      const server = this.document.servers.find(value => value.id === serverId);
+      if (!server || server.onlyBrainId && server.onlyBrainId !== brainId) throw new Error("This MCP server is not available to the requesting brain.");
+      const next = structuredClone(this.document);
+      next.servers.find(value => value.id === serverId)!.label = label.trim();
+      await this.publish(next, expected?.assertCurrent);
+      return this.settingsProjection(brainId);
+    });
   }
 
   /** New merged identity never inherits last-instance defaults or credential access. */
@@ -987,13 +1213,20 @@ export class McpClientService {
   }
 
   private async ensurePermissions(brainId: string, tools: readonly McpToolSummary[]): Promise<void> {
+    const inherited = await this.forkPermissionCeilings(brainId, tools);
+    const current = inherited ? await this.brain.listToolPermissions(brainId) : undefined;
+    if (inherited && current) for (const tool of tools) {
+      if (!inherited.has(tool.id)) continue;
+      const level = inherited.get(tool.id) ?? "off", prior = current.find(permission => permission.toolId === tool.id);
+      if (prior && this.permissionRank(prior.level) > this.permissionRank(level)) await this.brain.setToolPermission(brainId, tool.id, level);
+    }
     if (!this.brain.ensureToolPermission) {
       // Compatibility for dependency-injected unit doubles only. Production
       // BrainService always exposes the atomic host-policy insertion below.
       const permissions = await this.brain.listToolPermissions(brainId);
       for (const tool of tools) {
         if (!permissions.some((permission) => permission.toolId === tool.id)) {
-          await this.brain.setToolPermission(brainId, tool.id, "ask");
+          await this.brain.setToolPermission(brainId, tool.id, inherited?.get(tool.id) ?? "ask");
         }
       }
       return;
@@ -1002,10 +1235,108 @@ export class McpClientService {
       await this.brain.ensureToolPermission(
         brainId,
         tool.id,
-        "ask",
+        inherited?.get(tool.id) ?? "ask",
         `mcp-ensure-${createHash("sha256").update(`${brainId}\0${tool.id}`).digest("hex")}`
       );
     }
+  }
+
+  private permissionRank(level: string): number { return ["off", "ask", "auto", "full"].indexOf(level); }
+
+  /** Source permissions remain authoritative even after the child was copied.
+   * Missing source IDs are Off, never an inferred new grant. */
+  private async forkPermissionCeilings(brainId: string, tools: readonly McpToolSummary[]): Promise<Map<string, import("../shared/types").ToolPermissionLevel> | undefined> {
+    const ancestors = mcpForkLineage(this.document, brainId).slice(1);
+    if (!ancestors.length) return undefined;
+    const ceilings = new Map<string, import("../shared/types").ToolPermissionLevel>();
+    for (const tool of tools) ceilings.set(tool.id, "full");
+    const identities = new Map<string, { serverId: string; remote: string }>();
+    const remoteIdentity = (tool: McpToolSummary): string => JSON.stringify([tool.remoteName, tool.clientOperation ?? null]);
+    for (const runtime of this.runtimes.values()) if (runtime.config.brainId === brainId) {
+      const server = this.document.servers.find(server => server.id === runtime.config.id);
+      for (const tool of this.boundTools(runtime.config)) {
+        identities.set(tool.id, { serverId: runtime.config.id, remote: remoteIdentity(tool) });
+        if (server?.onlyBrainId === brainId) ceilings.delete(tool.id);
+      }
+    }
+    for (const ancestor of ancestors) {
+      const permissions = new Map((await this.brain.listToolPermissions(ancestor.brainId)).map(permission => [permission.toolId, permission.level]));
+      const parentTools = new Map<string, Map<string, string>>();
+      for (const runtime of this.runtimes.values()) if (runtime.config.brainId === ancestor.brainId) {
+        parentTools.set(runtime.config.id, new Map(this.boundTools(runtime.config).map(tool => [remoteIdentity(tool), tool.id])));
+      }
+      for (const tool of tools) {
+        if (!ceilings.has(tool.id)) continue;
+        const identity = identities.get(tool.id), parentToolId = identity && parentTools.get(identity.serverId)?.get(identity.remote);
+        const server = identity && this.document.servers.find(server => server.id === identity.serverId);
+        // A server explicitly created/granted to the fork has its own user
+        // selection. Do not mistake the ancestor's lack of that new server for
+        // revocation of an inherited parent connection.
+        if (server?.onlyBrainId && !mcpForkLineage(this.document, ancestor.brainId).some(item => item.brainId === server.onlyBrainId)) continue;
+        const level = parentToolId ? permissions.get(parentToolId) ?? "off" : "off";
+        if (this.permissionRank(level) < this.permissionRank(ceilings.get(tool.id)!)) ceilings.set(tool.id, level);
+      }
+    }
+    return ceilings;
+  }
+
+  private async requireForkToolPermission(brainId: string, tool: McpToolSummary, ceilingValidated = false): Promise<void> {
+    const ceilings = await this.forkPermissionCeilings(brainId, [tool]);
+    if (!ceilings?.has(tool.id)) return;
+    const ceiling = ceilings.get(tool.id) ?? "off";
+    const level = (await this.brain.listToolPermissions(brainId)).find(permission => permission.toolId === tool.id)?.level ?? "off";
+    if (ceiling === "off" || level === "off" || !ceilingValidated && this.permissionRank(level) > this.permissionRank(ceiling)) {
+      throw new Error("The fork's source MCP permission changed. Continue at a fresh task boundary before requesting this tool again.");
+    }
+  }
+
+  /** Host dispatcher ceiling, including source policy revisions so an old
+   * approval cannot survive an ancestor's Off/Ask/Auto/Full transition. */
+  async forkToolPermission(brainId: string, toolId: string): Promise<{ level: import("../shared/types").ToolPermissionLevel; revision: string } | undefined> {
+    if (!toolId.startsWith("mcp.")) return undefined;
+    const runtime = [...this.runtimes.values()].find(candidate => candidate.config.brainId === brainId &&
+      this.boundTools(candidate.config).some(tool => tool.id === toolId));
+    const tool = runtime && this.boundTools(runtime.config).find(tool => tool.id === toolId);
+    const lineage = mcpForkLineage(this.document, brainId);
+    if (!runtime || !tool || lineage.length < 2) return undefined;
+    const server = this.definition(runtime.config.id);
+    if (server.onlyBrainId === brainId) return undefined;
+    let level: import("../shared/types").ToolPermissionLevel = "full";
+    const sources: Array<{ brainId: string; toolId: string | null; revision: string | number; level: string }> = [];
+    for (const ancestor of lineage.slice(1)) {
+      if (server.onlyBrainId && !mcpForkLineage(this.document, ancestor.brainId).some(item => item.brainId === server.onlyBrainId)) continue;
+      const parentRuntime = this.runtimes.get(runtimeKey(ancestor.brainId, runtime.config.id));
+      const parentTool = parentRuntime && this.boundTools(parentRuntime.config).find(candidate =>
+        candidate.remoteName === tool.remoteName && candidate.clientOperation === tool.clientOperation);
+      const snapshot = this.brain.repository?.toolPermissionSnapshot
+        ? await this.brain.repository.toolPermissionSnapshot(ancestor.brainId) : undefined;
+      const records = snapshot?.records ?? await this.brain.listToolPermissions(ancestor.brainId);
+      const sourceLevel = parentTool ? records.find(permission => permission.toolId === parentTool.id)?.level ?? "off" : "off";
+      if (this.permissionRank(sourceLevel) < this.permissionRank(level)) level = sourceLevel;
+      sources.push({ brainId: ancestor.brainId, toolId: parentTool?.id ?? null,
+        revision: snapshot?.revision ?? sha256(JSON.stringify(records)), level: sourceLevel });
+    }
+    if (!mcpAccess(this.document, brainId, server).effectiveEnabled) level = "off";
+    return { level, revision: sha256(JSON.stringify({ brainId, toolId, sources, settingsRevision: this.document.settingsRevision ?? 0 })) };
+  }
+
+  /** Source policy observers can retire exact descendant protocols immediately,
+   * without connecting a server, reading a model or broadening other brains. */
+  affectedForkTools(parentBrainId: string, parentToolId: string): Array<{ brainId: string; toolId: string }> {
+    if (!parentToolId.startsWith("mcp.")) return [];
+    const parentRuntime = [...this.runtimes.values()].find(candidate => candidate.config.brainId === parentBrainId &&
+      this.boundTools(candidate.config).some(tool => tool.id === parentToolId));
+    const parentTool = parentRuntime && this.boundTools(parentRuntime.config).find(tool => tool.id === parentToolId);
+    if (!parentRuntime || !parentTool) return [];
+    const affected: Array<{ brainId: string; toolId: string }> = [];
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.config.id !== parentRuntime.config.id || runtime.config.brainId === parentBrainId ||
+        !mcpForkLineage(this.document, runtime.config.brainId).slice(1).some(instance => instance.brainId === parentBrainId)) continue;
+      const tool = this.boundTools(runtime.config).find(candidate => candidate.remoteName === parentTool.remoteName &&
+        candidate.clientOperation === parentTool.clientOperation);
+      if (tool) affected.push({ brainId: runtime.config.brainId, toolId: tool.id });
+    }
+    return affected;
   }
 
   private registerSchemas(tools: readonly McpToolSummary[]): void {
@@ -1013,6 +1344,7 @@ export class McpClientService {
       tools.filter(tool => tool.actions.length && mcpToolUi(tool).visibility.includes("model")).map((tool): ExternalToolSchema => ({
         id: tool.id,
         actions: tool.actions,
+        actionTitles: tool.actions.includes("call") ? { call: tool.title || tool.remoteName } : {},
         inputSchema: tool.inputSchema,
         ...(tool.actionInputSchemas ? { actionInputSchemas: tool.actionInputSchemas } : {})
       }))
@@ -1033,6 +1365,7 @@ export class McpClientService {
       connected,
       tools: this.boundTools(config).map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema } })),
       credentialConfigured: false,
+      ...(definition?.googleWorkspace ? { googleWorkspace: true as const } : {}),
       registryId: config.id,
       scope: definition?.onlyBrainId ? "instance" : "all",
       ...(definition?.onlyBrainId ? { ownerBrainId: definition.onlyBrainId } : {}),
@@ -1048,14 +1381,7 @@ export class McpClientService {
   async list(brainId: string): Promise<McpServerSummary[]> {
     await this.attachBrain(brainId);
     const values = [...this.runtimes.values()].filter((runtime) => runtime.config.brainId === brainId);
-    return Promise.all(values.map(async (runtime) => ({
-      ...runtime.summary,
-      ...this.observedCapabilities(runtime),
-      credentialConfigured: await this.secrets.has(this.definition(runtime.config.id).credentialId) ||
-        await this.secrets.has(mcpEnvironmentKey(runtime.config.id)) ||
-        (await this.oauth.status(runtime.config.id)).state === "authorized",
-      ...(runtime.config.transport === "http" ? { authentication: await this.oauth.status(runtime.config.id) } : {})
-    })));
+    return Promise.all(values.map(runtime => this.runtimeSummary(runtime)));
   }
 
   private validateRequest(request: McpServerRegistrationRequest): StoredMcpServer {
@@ -1111,8 +1437,65 @@ export class McpClientService {
     return { ...base, tools };
   }
 
-  async add(request: McpServerRegistrationRequest): Promise<McpServerSummary> {
+  /** Install the fixed first-party endpoints atomically; no handshake before consent. */
+  async connectGoogleWorkspace(brainId: string): Promise<McpOAuthStatus> {
+    safeId(brainId, "brain id");
+    if (!this.authOptions.googleWorkspace) throw new Error("Google Workspace sign-in is not configured for this Omni build.");
     const runtime = await this.serialize(async () => {
+      const next = structuredClone(this.document);
+      const instance = attachMcpInstance(next, brainId);
+      if (!next.enabled || !instance.enabled) throw new Error("Enable Connected apps for this instance before signing in.");
+      let added = false;
+      for (const { id, url, label } of GOOGLE_WORKSPACE_PRODUCTS) {
+        const existing = next.servers.find(server => server.id === id);
+        if (existing?.googleWorkspace) continue;
+        if (existing) throw new Error(`The existing MCP connection ${id} conflicts with Google Workspace.`);
+        next.servers.push({ id, url, label, transport: "http", tools: [], enabled: true, defaultEnabled: true,
+          credentialId: `mcp:registry:${id}`, namespaceByBrain: {}, googleWorkspace: true });
+        added = true;
+      }
+      const enabled = next.servers.find(server => server.googleWorkspace && mcpAccess(next, brainId, server).effectiveEnabled);
+      if (!enabled) throw new Error("Enable at least one Google Workspace service for this instance before signing in.");
+      if (added || !this.document.instances.some(entry => entry.brainId === brainId)) {
+        next.lastConfiguredBrainId = brainId;
+        await this.publish(next);
+      }
+      return this.runtimes.get(runtimeKey(brainId, enabled.id))!;
+    });
+    return this.beginGoogleWorkspace(runtime);
+  }
+
+  private async beginGoogleWorkspace(runtime: McpRuntime): Promise<McpOAuthStatus> {
+    const client = this.authOptions.googleWorkspace;
+    if (!client) throw new Error("Google Workspace sign-in is not configured for this Omni build.");
+    if (this.googleWorkspaceLogin) throw new Error("Google Workspace already has a pending sign-in.");
+    this.googleWorkspaceLogin = runtime;
+    try {
+      return await this.oauth.begin(GOOGLE_WORKSPACE_ACCOUNT, GOOGLE_WORKSPACE_RESOURCE, client,
+        () => this.requireEnabled(runtime));
+    } catch (error) {
+      if (this.googleWorkspaceLogin === runtime) this.googleWorkspaceLogin = undefined;
+      throw error;
+    }
+  }
+
+  private async discoverGoogleWorkspace(brainId: string, status: McpOAuthStatus): Promise<void> {
+    await Promise.all([...this.runtimes.values()].filter(runtime => runtime.config.brainId === brainId &&
+      this.authKey(runtime.config.id) === GOOGLE_WORKSPACE_ACCOUNT && this.isEnabled(runtime) &&
+      googleWorkspaceHasAccess(runtime.config.url!, status.scopes)).map(async runtime => {
+      const published = runtime.controller;
+      try { await this.refreshRuntime(runtime, false); }
+      catch {
+        if (runtime.controller === published && !published.signal.aborted) {
+          runtime.summary = this.summary(runtime.config, false, "Google did not connect this service. Check its Google Cloud setup and use Refresh to try again.");
+        }
+      }
+    }));
+  }
+
+  async add(request: McpServerRegistrationRequest, expected?: McpSettingsExpected): Promise<McpServerSummary> {
+    const runtime = await this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
       const config = this.validateRequest(request);
       if (request.scope !== undefined && !["all", "instance"].includes(request.scope)) throw new Error("Invalid MCP server scope.");
       if (request.defaultEnabled !== undefined && typeof request.defaultEnabled !== "boolean") throw new Error("Invalid MCP server default.");
@@ -1136,7 +1519,7 @@ export class McpClientService {
         ...(Object.keys(environment).length ? { environmentKeys: Object.keys(environment).sort() } : {}) });
       for (const id of disabledBrainIds) attachMcpInstance(next, id).overrides[config.id] = "off";
       try {
-        await this.publish(next);
+        await this.publish(next, expected?.assertCurrent);
       } catch (error) {
         await this.secrets.remove(credentialId);
         await this.secrets.remove(mcpEnvironmentKey(config.id));
@@ -1174,9 +1557,10 @@ export class McpClientService {
     }
   }
 
-  async remove(brainId: string, serverId: string): Promise<boolean> {
+  async remove(brainId: string, serverId: string, expected?: McpSettingsExpected): Promise<boolean> {
     safeId(brainId, "brain id"); safeId(serverId, "server id");
     return this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
       const server = this.document.servers.find((candidate) => candidate.id === serverId);
       if (!server) return false;
       if (server.onlyBrainId && server.onlyBrainId !== brainId) throw new Error("This MCP server belongs to another instance.");
@@ -1185,10 +1569,13 @@ export class McpClientService {
       for (const instance of next.instances) {
         delete instance.overrides[serverId]; delete instance.learnedSchemas[serverId];
       }
-      await this.publish(next);
+      await this.publish(next, expected?.assertCurrent);
       await this.secrets.remove(server.credentialId);
       await this.secrets.remove(mcpEnvironmentKey(server.id));
       await this.oauth.forget(server.id);
+      if (server.googleWorkspace && !next.servers.some(candidate => candidate.googleWorkspace)) {
+        await this.oauth.forget(GOOGLE_WORKSPACE_ACCOUNT);
+      }
       return true;
     });
   }
@@ -1203,6 +1590,7 @@ export class McpClientService {
     await this.attachBrain(brainId);
     await this.serialize(async () => {
       const server = this.definition(serverId);
+      if (server.googleWorkspace) throw new Error("Manage these credentials from the Google Workspace account section.");
       if (server.onlyBrainId && server.onlyBrainId !== brainId) throw new Error("This MCP server belongs to another instance.");
       if ((server.transport === "http" && environment !== undefined) || (server.transport === "stdio" && input.bearerToken !== undefined)) throw new Error("Use the credential type for this server's transport.");
       const key = server.transport === "http" ? server.credentialId : mcpEnvironmentKey(serverId);
@@ -1303,7 +1691,8 @@ export class McpClientService {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        if (method === "initialize" && !sessionId && [400, 404, 405].includes(response.status)) {
+        if (method === "initialize" && !sessionId && [400, 404, 405].includes(response.status) &&
+          this.authKey(runtime.config.id) !== GOOGLE_WORKSPACE_ACCOUNT) {
           const legacy: McpLegacySseSession = new McpLegacySseSession({ endpoint, fetcher: this.fetcher,
             maximumBytes: MAX_MCP_MESSAGE_BYTES, signal: runtime.controller.signal,
             headers: async () => { const current = await this.tokenFor(runtime); return {
@@ -1704,9 +2093,26 @@ export class McpClientService {
     return this.refreshRuntime(runtime);
   }
 
-  private async refreshRuntime(runtime: McpRuntime, learn = true): Promise<McpServerSummary> {
+  /** The model may already hold its chat writer. Discover now; prepare learnt
+   * schemas and default Ask access at the next ordinary preparation boundary. */
+  async refreshFromSettings(brainId: string, serverId: string, expected: McpSettingsExpected): Promise<McpServerSummary> {
+    if (expected.brainId !== brainId) throw new Error("The reviewed MCP settings belong to another brain.");
+    const key = runtimeKey(safeId(brainId, "brain id"), safeId(serverId, "server id"));
+    const runtime = await this.serialize(async () => {
+      await this.requireExpectedSettings(expected);
+      const value = this.runtimes.get(key);
+      if (!value) throw new Error("MCP server was not found for this brain.");
+      this.requireEnabled(value);
+      return value;
+    });
+    await expected.assertCurrent?.();
+    this.requireEnabled(runtime);
+    return this.refreshRuntime(runtime, false, expected);
+  }
+
+  private async refreshRuntime(runtime: McpRuntime, learn = true, expected?: McpSettingsExpected): Promise<McpServerSummary> {
     if (!runtime.refresh) {
-      const operation = this.discoverRuntime(runtime);
+      const operation = this.discoverRuntime(runtime, expected);
       runtime.refresh = operation;
       void operation.finally(() => {
         if (runtime.refresh === operation) runtime.refresh = undefined;
@@ -1726,7 +2132,7 @@ export class McpClientService {
     return this.runtimeSummary(runtime);
   }
 
-  private async discoverRuntime(runtime: McpRuntime): Promise<McpServerSummary> {
+  private async discoverRuntime(runtime: McpRuntime, expected?: McpSettingsExpected): Promise<McpServerSummary> {
     this.requireEnabled(runtime);
     const { brainId, id: serverId } = runtime.config;
     const signal = runtime.controller.signal;
@@ -1735,11 +2141,12 @@ export class McpClientService {
     const capabilities = negotiatedMcpCapabilities(runtime.capabilities);
     await this.serialize(async () => {
       signal.throwIfAborted();
+      await this.requireExpectedSettings(expected);
       this.requireEnabled(runtime);
       const next = structuredClone(this.document);
       const definition = next.servers.find((server) => server.id === serverId)!;
       definition.tools = tools; definition.capabilities = capabilities;
-      await this.publish(next);
+      await this.publish(next, expected?.assertCurrent);
     });
     runtime.toolsDirty = revision !== (runtime.toolRevision ?? 0);
     return this.runtimeSummary(runtime);
@@ -1765,17 +2172,23 @@ export class McpClientService {
   }
 
   private async runtimeSummary(runtime: McpRuntime): Promise<McpServerSummary> {
+    const authentication = runtime.config.transport === "http" ? await this.serverAuthStatus(runtime) : undefined;
     return { ...runtime.summary, tools: structuredClone(runtime.summary.tools),
       ...this.observedCapabilities(runtime),
       credentialConfigured: await this.secrets.has(this.definition(runtime.config.id).credentialId) ||
         await this.secrets.has(mcpEnvironmentKey(runtime.config.id)) ||
-        (await this.oauth.status(runtime.config.id)).state === "authorized",
-      ...(runtime.config.transport === "http" ? { authentication: await this.oauth.status(runtime.config.id) } : {}) };
+        authentication?.state === "authorized",
+      ...(authentication ? { authentication } : {}) };
   }
 
   private async tokenFor(runtime: McpRuntime): Promise<string | undefined> {
     this.requireEnabled(runtime);
-    const token = runtime.config.transport === "http" ? await this.oauth.accessToken(runtime.config.id, runtime.config.url!, () => this.requireEnabled(runtime), runtime.controller.signal) : undefined;
+    const id = this.authKey(runtime.config.id);
+    const token = runtime.config.transport === "http" ? await this.oauth.accessToken(id, runtime.config.url!, () => this.requireEnabled(runtime), runtime.controller.signal) : undefined;
+    if (id === GOOGLE_WORKSPACE_ACCOUNT) {
+      if (!token) throw new McpAuthenticationRequiredError();
+      return token;
+    }
     return token ?? this.secrets.get(this.definition(runtime.config.id).credentialId);
   }
 
@@ -1785,25 +2198,30 @@ export class McpClientService {
     return runtime;
   }
   async authStatus(brainId: string, serverId: string): Promise<McpOAuthStatus> {
-    await this.attachBrain(brainId); return this.oauth.status(this.authRuntime(brainId, serverId).config.id);
+    await this.attachBrain(brainId);
+    const id = this.authKey(this.authRuntime(brainId, serverId).config.id);
+    if (id === GOOGLE_WORKSPACE_ACCOUNT) await this.googleWorkspaceDiscovery;
+    return this.oauth.status(id);
   }
   async authorize(brainId: string, serverId: string, input: McpOAuthStart): Promise<McpOAuthStatus> {
     await this.attachBrain(brainId);
     const runtime = this.authRuntime(brainId, serverId);
     this.requireEnabled(runtime);
+    if (this.authKey(serverId) === GOOGLE_WORKSPACE_ACCOUNT) return this.beginGoogleWorkspace(runtime);
     return this.oauth.begin(serverId, runtime.config.url!, input, () => this.requireEnabled(runtime));
   }
   cancelAuthorization(brainId: string, serverId: string): boolean {
     const runtime = this.authRuntime(brainId, serverId);
-    return this.oauth.cancel(runtime.config.id);
+    return this.oauth.cancel(this.authKey(runtime.config.id));
   }
   async disconnectAuthorization(brainId: string, serverId: string): Promise<void> {
     const runtime = this.authRuntime(brainId, serverId);
+    const id = this.authKey(runtime.config.id);
     // Disconnect is permitted even when this connection is switched off.
-    const revocation = this.oauth.disconnect(runtime.config.id, runtime.config.url!, () => undefined)
+    const revocation = this.oauth.disconnect(id, id === GOOGLE_WORKSPACE_ACCOUNT ? GOOGLE_WORKSPACE_RESOURCE : runtime.config.url!, () => undefined)
       .then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
     await this.secrets.remove(this.definition(serverId).credentialId);
-    for (const bound of this.runtimes.values()) if (bound.config.id === serverId) {
+    for (const bound of this.runtimes.values()) if (this.authKey(bound.config.id) === id) {
       this.endHttpSession(bound);
       bound.controller.abort(new Error("The MCP account was disconnected."));
       bound.legacySse?.stop(); bound.legacySse = undefined;
@@ -1901,6 +2319,61 @@ export class McpClientService {
     return [...this.runtimes.values()].some((runtime) => this.isEnabled(runtime) &&
       this.boundTools(runtime.config).some((tool) => tool.id === toolId)
     );
+  }
+
+  private triggerSourceSnapshot(brainId: string, toolId: string): {
+    serverId: string; credentialId: string; value: string;
+  } {
+    if (!this.document.instances.some(instance => instance.brainId === brainId)) {
+      throw new Error("The MCP trigger source is not configured for this instance.");
+    }
+    const matches = this.document.servers.flatMap(server => {
+      const namespace = Object.hasOwn(server.namespaceByBrain, brainId) ? server.namespaceByBrain[brainId]! : server.id;
+      // Use persisted declarations, not boundTools' session-dependent task
+      // wrappers. Reconnect/Unload must not change an unchanged source schema.
+      const tools = [...this.toolsFor(brainId, server), ...mcpClientOperationTools(server.capabilities,
+        identity => namespaceClientOperation(brainId, namespace, identity))];
+      return tools.filter(tool => tool.id === toolId).map(tool => ({ server, tool, namespace }));
+    });
+    if (matches.length !== 1) throw new Error("The exact MCP trigger source was removed or belongs to another instance.");
+    const { server, tool, namespace } = matches[0]!;
+    const access = mcpAccess(this.document, brainId, server);
+    if (!access.effectiveEnabled) throw new Error(access.disabledReason ?? "MCP trigger source is disabled.");
+    if (this.oauthAccountChanges.has(this.authKey(server.id)) || [...this.runtimes.values()].some(runtime =>
+      runtime.config.id === server.id && runtime.credentialsUpdating)) {
+      throw new Error("MCP trigger credentials are changing. Retry after the update finishes.");
+    }
+    return { serverId: server.id, credentialId: server.credentialId, value: triggerCanonical({
+      format: "omni-mcp-trigger-source", version: 1, brainId, serverId: server.id, namespace,
+      transport: server.transport, url: server.url ?? null, command: server.command ?? null,
+      args: server.args ?? [], environmentKeys: [...(server.environmentKeys ?? [])].sort(),
+      credentialId: server.credentialId, onlyBrainId: server.onlyBrainId ?? null,
+      tool: { id: tool.id, remoteName: tool.remoteName, inputSchema: tool.inputSchema,
+        outputSchema: tool.outputSchema ?? null, actionInputSchemas: tool.actionInputSchemas ?? null,
+        actions: tool.actions, taskSupport: tool.taskSupport ?? null,
+        annotations: tool.annotations ?? null, clientOperation: tool.clientOperation ?? null }
+    }) };
+  }
+
+  /** Stable, installation-authenticated source metadata. Never connects, logs in, or loads a brain. */
+  async triggerSourceIdentity(brainId: string, toolId: string): Promise<string | undefined> {
+    if (!/^mcp\.[a-f0-9]{8}\./.test(toolId)) return undefined;
+    safeId(brainId, "brain id");
+    const source = this.triggerSourceSnapshot(brainId, toolId);
+    const credentials = async (): Promise<string> => triggerCanonical(await Promise.all([
+      this.secrets.revision(source.credentialId), this.secrets.revision(mcpEnvironmentKey(source.serverId)),
+      this.oauth.authorizationIdentity(this.authKey(source.serverId))
+    ]));
+    const before = await credentials();
+    if (this.triggerSourceSnapshot(brainId, toolId).value !== source.value) {
+      throw new Error("The MCP trigger source configuration or schema changed while reading its identity.");
+    }
+    const after = await credentials();
+    const current = this.triggerSourceSnapshot(brainId, toolId);
+    if (current.value !== source.value || current.credentialId !== source.credentialId || before !== after) {
+      throw new Error("The MCP trigger source or credential authority changed while reading its identity.");
+    }
+    return sha256(triggerCanonical({ source: source.value, authority: after }));
   }
 
   private taskSchemaSha(tool: McpToolSummary): string {
@@ -2063,6 +2536,20 @@ export class McpClientService {
     callerBrainId?: string,
     context?: McpExecutionContext
   ): Promise<unknown> {
+    const runtime = [...this.runtimes.values()].find(candidate => this.boundTools(candidate.config).some(tool => tool.id === toolId));
+    const tool = runtime && this.boundTools(runtime.config).find(candidate => candidate.id === toolId);
+    if (runtime && tool && mcpForkLineage(this.document, runtime.config.brainId).length > 1) {
+      if (callerBrainId !== runtime.config.brainId || !context?.requireCurrentPermission) throw new Error("Fork MCP tools require their own current action/permission lease.");
+      const current = async (): Promise<void> => {
+        signal.throwIfAborted(); await context.requireCurrentPermission!();
+        await this.requireForkToolPermission(runtime.config.brainId, tool, context.permissionCeilingValidated === true);
+        await context.requireCurrentPermission!(); signal.throwIfAborted(); this.requireEnabled(runtime);
+      };
+      await current();
+      const guarded: McpRpcContext = { ...context, requireCurrentPermission: current, beforeSend: current };
+      const result = await this.executeCurrent(toolId, action, args, signal, callerBrainId, false, guarded);
+      await current(); return result;
+    }
     return this.executeCurrent(toolId, action, args, signal, callerBrainId, false, context);
   }
 

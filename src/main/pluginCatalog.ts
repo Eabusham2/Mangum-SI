@@ -31,6 +31,9 @@ import {
 import type { PluginTrainingParserFormat, ToolPermissionLevel } from "../shared/types";
 import { inspectPluginWasmModule } from "./pluginWasmModule";
 import { normalizePluginRuntimeModule } from "./pluginRuntimeValidation";
+import { normalizePluginBackendModule } from "./pluginBackendValidation";
+import { normalizePluginApplicationModule } from "./pluginApplicationValidation";
+import { normalizeToolIcon } from "../shared/toolIcons";
 import { sqliteFilename } from "./sqliteFilename";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -208,7 +211,7 @@ function capability(value: unknown, index: number): PluginCapabilityDeclaration 
 function toolAction(value: unknown, toolIndex: number, actionIndex: number): PluginToolAction {
   const label = `manifest.tools[${toolIndex}].actions[${actionIndex}]`;
   const row = object(value, label);
-  exactKeys(row, ["id", "title", "description", "inputSchema", "delegate"], label);
+  exactKeys(row, ["id", "title", "description", "icon", "inputSchema", "delegate"], label);
   const id = requiredString(row.id, `${label}.id`, 128);
   if (!ACTION_ID.test(id)) throw new Error(`${label}.id is invalid.`);
   const delegate = object(row.delegate, `${label}.delegate`);
@@ -241,6 +244,7 @@ function toolAction(value: unknown, toolIndex: number, actionIndex: number): Plu
     id,
     ...(row.title === undefined ? {} : { title: requiredString(row.title, `${label}.title`, 256) }),
     ...(row.description === undefined ? {} : { description: requiredString(row.description, `${label}.description`, 2_000) }),
+    ...(row.icon === undefined ? {} : { icon: normalizeToolIcon(row.icon) }),
     ...(inputSchema ? { inputSchema } : {}),
     delegate: { toolId, action, arguments: { forward, ...(constants ? { constants } : {}) } }
   };
@@ -249,7 +253,7 @@ function toolAction(value: unknown, toolIndex: number, actionIndex: number): Plu
 function tool(value: unknown, index: number): PluginToolDefinition {
   const label = `manifest.tools[${index}]`;
   const row = object(value, label);
-  exactKeys(row, ["id", "title", "description", "actions"], label);
+  exactKeys(row, ["id", "title", "description", "icon", "actions"], label);
   const id = requiredString(row.id, `${label}.id`, 64);
   if (!LOCAL_ID.test(id)) throw new Error(`${label}.id must be lowercase letters, digits, and hyphens.`);
   if (!Array.isArray(row.actions) || !row.actions.length) throw new Error(`${label}.actions are required.`);
@@ -259,6 +263,7 @@ function tool(value: unknown, index: number): PluginToolDefinition {
     id,
     title: requiredString(row.title, `${label}.title`, 256),
     description: requiredString(row.description, `${label}.description`, 2_000),
+    ...(row.icon === undefined ? {} : { icon: normalizeToolIcon(row.icon) }),
     actions
   };
 }
@@ -409,7 +414,7 @@ export function normalizePluginPackage(value: unknown): OmniPluginPackage {
   }
   const source = object(root.manifest, "Plugin manifest");
   exactKeys(source, ["id", "version", "name", "description", "author", "license", "homepage", "documentation",
-    "capabilities", "tools", "panels", "interactivePanels", "runtimeModules", "themes", "trainingModules", "trainingFormats"], "Plugin manifest");
+    "capabilities", "tools", "panels", "interactivePanels", "runtimeModules", "backendModules", "applicationModules", "themes", "trainingModules", "trainingFormats"], "Plugin manifest");
   const id = requiredString(source.id, "Plugin id", 128).toLowerCase();
   const version = requiredString(source.version, "Plugin version", 128);
   if (!PLUGIN_ID.test(id) || !SEMVER.test(version)) throw new Error("Plugin id or semantic version is invalid.");
@@ -428,11 +433,21 @@ export function normalizePluginPackage(value: unknown): OmniPluginPackage {
     throw new Error("Plugin manifest trainingModules must be an array when present.");
   }
   if (source.runtimeModules !== undefined && !Array.isArray(source.runtimeModules)) throw new Error("Plugin runtimeModules must be an array when present.");
+  if (source.backendModules !== undefined && (!Array.isArray(source.backendModules) || source.backendModules.length > 32))
+    throw new Error("Plugin backendModules must be an array of at most 32 immutable native modules when present.");
+  if (source.applicationModules !== undefined && (!Array.isArray(source.applicationModules) || source.applicationModules.length > 32))
+    throw new Error("Plugin applicationModules must be an array of at most 32 immutable application modules when present.");
   const capabilities = (source.capabilities as unknown[]).map(capability);
   const tools = (source.tools as unknown[]).map(tool);
   const panels = (source.panels as unknown[]).map(panel);
   const interactivePanels = (source.interactivePanels as unknown[] | undefined)?.map(interactivePanel) ?? [];
   const runtimeModules = (source.runtimeModules as unknown[] | undefined)?.map(normalizePluginRuntimeModule) ?? [];
+  const backendModules = (source.backendModules as unknown[] | undefined)?.map(normalizePluginBackendModule) ?? [];
+  const applicationModules = (source.applicationModules as unknown[] | undefined)?.map(normalizePluginApplicationModule) ?? [];
+  if (backendModules.reduce((bytes, module) => bytes + Buffer.byteLength(module.source), 0) > 8 * 1024 * 1024)
+    throw new Error("Plugin native backend source exceeds the bounded package transfer allowance.");
+  if (applicationModules.reduce((bytes, module) => bytes + Buffer.byteLength(module.source), 0) > 8 * 1024 * 1024)
+    throw new Error("Plugin application source exceeds the bounded package transfer allowance.");
   const themes = (source.themes as unknown[]).map(theme);
   const trainingModules = (source.trainingModules as unknown[] | undefined)?.map(trainingModule) ?? [];
   const trainingFormats = (source.trainingFormats as unknown[]).map(trainingFormat);
@@ -441,6 +456,8 @@ export function normalizePluginPackage(value: unknown): OmniPluginPackage {
   unique(panels, (item) => item.id, "Plugin panels");
   unique(interactivePanels, (item) => item.id, "Plugin interactive panels");
   unique(runtimeModules, (item) => item.id, "Plugin runtime modules");
+  unique(backendModules, (item) => item.id, "Plugin backend modules");
+  unique(applicationModules, (item) => item.id, "Plugin application modules");
   if (new Set([...panels.map((item) => item.id), ...interactivePanels.map((item) => item.id)]).size !==
       panels.length + interactivePanels.length) {
     throw new Error("Static and interactive plugin panel ids must be distinct.");
@@ -508,6 +525,8 @@ export function normalizePluginPackage(value: unknown): OmniPluginPackage {
     panels,
     ...(source.interactivePanels === undefined ? {} : { interactivePanels }),
     ...(source.runtimeModules === undefined ? {} : { runtimeModules }),
+    ...(source.backendModules === undefined ? {} : { backendModules }),
+    ...(source.applicationModules === undefined ? {} : { applicationModules }),
     themes,
     ...(source.trainingModules === undefined ? {} : { trainingModules }),
     trainingFormats
@@ -631,6 +650,22 @@ export class PluginCatalog {
           PRIMARY KEY (plugin_id, version),
           UNIQUE (plugin_id, content_sha256),
           FOREIGN KEY (plugin_id) REFERENCES plugins(plugin_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS model_tool_packages (
+          plugin_id TEXT PRIMARY KEY,
+          brain_id TEXT NOT NULL,
+          content_sha256 TEXT NOT NULL,
+          installed_at TEXT NOT NULL,
+          FOREIGN KEY (plugin_id, content_sha256) REFERENCES plugin_versions(plugin_id, content_sha256) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS model_tool_inheritance (
+          brain_id TEXT NOT NULL,
+          plugin_id TEXT NOT NULL,
+          content_sha256 TEXT NOT NULL,
+          source_brain_id TEXT NOT NULL,
+          inherited_at TEXT NOT NULL,
+          PRIMARY KEY (brain_id, plugin_id),
+          FOREIGN KEY (plugin_id, content_sha256) REFERENCES plugin_versions(plugin_id, content_sha256) ON DELETE CASCADE
         ) STRICT;
         CREATE TABLE IF NOT EXISTS plugin_instances (
           brain_id TEXT NOT NULL,
@@ -763,6 +798,49 @@ export class PluginCatalog {
   }
 
   async install(value: unknown, sourceLabel = "local package"): Promise<PluginInstallResult> {
+    return this.installOwned(value, sourceLabel);
+  }
+
+  /** Only Main's approved model-tool publication path creates this marker.
+   * Package JSON, imports and source labels cannot claim ownership. */
+  async installModelTool(brainId: string, value: unknown, sourceLabel = "Approved model tool"): Promise<PluginInstallResult> {
+    return this.installOwned(value, sourceLabel, safeBrainId(brainId));
+  }
+
+  async modelTools(brainId: string): Promise<Array<{ pluginId: string; contentSha256: string }>> {
+    safeBrainId(brainId); await this.initialize();
+    return this.database(database => (database.prepare("SELECT plugin_id,content_sha256 FROM model_tool_packages WHERE brain_id=? UNION SELECT plugin_id,content_sha256 FROM model_tool_inheritance WHERE brain_id=? ORDER BY plugin_id")
+      .all(brainId, brainId) as unknown as Array<{ plugin_id: string; content_sha256: string }>).map(row => ({ pluginId: row.plugin_id, contentSha256: row.content_sha256 })));
+  }
+
+  async ownsModelTool(brainId: string, pluginId: string, contentSha256: string): Promise<boolean> {
+    safeBrainId(brainId); safePluginId(pluginId); await this.initialize();
+    return this.database(database => !!database.prepare("SELECT 1 FROM model_tool_packages WHERE brain_id=? AND plugin_id=? AND content_sha256=? UNION SELECT 1 FROM model_tool_inheritance WHERE brain_id=? AND plugin_id=? AND content_sha256=?")
+      .get(brainId, pluginId, contentSha256, brainId, pluginId, contentSha256));
+  }
+
+  /** Trusted same-device copy only; imported packages/labels cannot mint this marker. */
+  async inheritModelTool(sourceBrainId: string, targetBrainId: string, pluginId: string, contentSha256: string): Promise<void> {
+    safeBrainId(sourceBrainId); safeBrainId(targetBrainId); safePluginId(pluginId); await this.initialize();
+    if (sourceBrainId === targetBrainId) throw new Error("Model-tool inheritance requires a different target brain.");
+    this.database(database => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const source = database.prepare("SELECT 1 FROM model_tool_packages WHERE brain_id=? AND plugin_id=? AND content_sha256=? UNION SELECT 1 FROM model_tool_inheritance WHERE brain_id=? AND plugin_id=? AND content_sha256=?")
+          .get(sourceBrainId, pluginId, contentSha256, sourceBrainId, pluginId, contentSha256);
+        if (source) {
+          const previous = database.prepare("SELECT content_sha256 FROM model_tool_inheritance WHERE brain_id=? AND plugin_id=?")
+            .get(targetBrainId, pluginId) as { content_sha256: string } | undefined;
+          if (previous && previous.content_sha256 !== contentSha256) throw new Error("Inherited model-tool source changed.");
+          database.prepare("INSERT OR IGNORE INTO model_tool_inheritance(brain_id,plugin_id,content_sha256,source_brain_id,inherited_at) VALUES(?,?,?,?,?)")
+            .run(targetBrainId, pluginId, contentSha256, sourceBrainId, new Date().toISOString());
+        }
+        database.exec("COMMIT");
+      } catch (error) { database.exec("ROLLBACK"); throw error; }
+    });
+  }
+
+  private async installOwned(value: unknown, sourceLabel: string, modelOwner?: string): Promise<PluginInstallResult> {
     await this.initialize();
     const prepared = canonicalPluginPackage(value);
     const label = requiredString(sourceLabel, "Plugin source label", 512);
@@ -771,6 +849,13 @@ export class PluginCatalog {
     return this.database((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
+        if (modelOwner !== undefined) {
+          const owner = database.prepare("SELECT brain_id,content_sha256 FROM model_tool_packages WHERE plugin_id=?")
+            .get(prepared.package.manifest.id) as { brain_id: string; content_sha256: string } | undefined;
+          const occupied = database.prepare("SELECT 1 FROM plugins WHERE plugin_id=?").get(prepared.package.manifest.id);
+          if (owner ? owner.brain_id !== modelOwner || owner.content_sha256 !== prepared.sha256 : occupied)
+            throw new Error("The model tool package identity is already owned by another publication or a manual package.");
+        }
         const existing = database.prepare(
           "SELECT content_sha256 FROM plugin_versions WHERE plugin_id = ? AND version = ?"
         ).get(prepared.package.manifest.id, prepared.package.manifest.version) as { content_sha256: string } | undefined;
@@ -795,6 +880,8 @@ export class PluginCatalog {
             prepared.package.parentSha256 ?? null, now, label);
           installed = true;
         }
+        if (modelOwner !== undefined) database.prepare("INSERT OR IGNORE INTO model_tool_packages(plugin_id,brain_id,content_sha256,installed_at) VALUES(?,?,?,?)")
+          .run(prepared.package.manifest.id, modelOwner, prepared.sha256, now);
         const entry = this.entry(database, prepared.package.manifest.id);
         database.exec("COMMIT");
         return { entry, package: prepared.package, contentSha256: prepared.sha256, installed };
@@ -848,14 +935,22 @@ export class PluginCatalog {
     return this.install({ ...candidate, parentSha256: baseContentSha256 }, `edit of ${id}@${base.manifest.version}`);
   }
 
-  async activate(pluginId: string, contentSha256: string): Promise<PluginCatalogEntry> {
+  async activate(pluginId: string, contentSha256: string, expectedRevision?: number,
+    onAuthorizedCommit?: () => void): Promise<PluginCatalogEntry> {
     await this.initialize();
+    if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1))
+      throw new Error("Plugin activation requires a valid expected catalog revision.");
     const id = safePluginId(pluginId);
     const selected = await this.package(id, contentSha256);
     const now = new Date().toISOString();
     return this.database((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
+        if (expectedRevision !== undefined && this.entry(database, id).revision !== expectedRevision)
+          throw new Error("Plugin selection changed before activation; retain the newer selection.");
+        // Main-only lifecycle admission: a stale reviewed selection must not
+        // cancel the current version's work before its CAS has succeeded.
+        onAuthorizedCommit?.();
         const revision = this.nextRevision(database);
         // New code/data never inherits global execution. The user must enable
         // this exact immutable version after reviewing it.
@@ -877,7 +972,8 @@ export class PluginCatalog {
     enabled: boolean,
     expectedContentSha256: string,
     expectedRevision: number,
-    semanticExperienceSha256?: string
+    semanticExperienceSha256?: string,
+    onAuthorizedCommit?: () => void
   ): Promise<PluginCatalogEntry> {
     await this.initialize();
     const id = safePluginId(pluginId);
@@ -893,6 +989,7 @@ export class PluginCatalog {
         if (current.activeContentSha256 !== expectedContentSha256 || current.revision !== expectedRevision) {
           throw new Error("The active plugin version changed; review its exact current hash before enabling it.");
         }
+        onAuthorizedCommit?.();
         if (current.enabled !== enabled) {
           const revision = this.nextRevision(database), now = new Date().toISOString();
           database.prepare("UPDATE plugins SET enabled = ?, revision = ?, updated_at = ? WHERE plugin_id = ?")
@@ -948,7 +1045,9 @@ export class PluginCatalog {
 
   async setInstanceAccess(
     request: PluginInstanceAccessRequest,
-    semanticExperienceSha256?: string
+    semanticExperienceSha256?: string,
+    expectedPublication?: { catalogRevision: number; instanceRevision: number | null },
+    onAuthorizedCommit?: () => void
   ): Promise<PluginInstanceAccess> {
     await this.initialize();
     const brainId = safeBrainId(request.brainId), pluginId = safePluginId(request.pluginId);
@@ -969,6 +1068,10 @@ export class PluginCatalog {
         if (current.activeContentSha256 !== request.contentSha256) {
           throw new Error("Plugin instance access lost its reviewed active version before publication.");
         }
+        if (expectedPublication && (current.revision !== expectedPublication.catalogRevision
+            || (this.instanceInDatabase(database, brainId, pluginId)?.revision ?? null) !== expectedPublication.instanceRevision))
+          throw new Error("Model tool package or instance selection changed before publication; retain the newer selection.");
+        onAuthorizedCommit?.();
         const revision = this.nextRevision(database), now = new Date().toISOString();
         database.prepare(`
           INSERT INTO plugin_instances
@@ -1116,6 +1219,7 @@ export class PluginCatalog {
         database.prepare("DELETE FROM plugin_instances WHERE brain_id=?").run(target);
         database.prepare("DELETE FROM plugin_semantic_learning WHERE brain_id=?").run(target);
         database.prepare("DELETE FROM plugin_portable_selections WHERE brain_id=?").run(target);
+        database.prepare("DELETE FROM model_tool_inheritance WHERE brain_id=?").run(target);
         this.nextRevision(database);
         database.exec("COMMIT");
       } catch (error) { database.exec("ROLLBACK"); throw error; }

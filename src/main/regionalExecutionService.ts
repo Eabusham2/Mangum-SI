@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { EngineRequestContext } from "./engineSupervisor";
+import { guardedExecutionDispatch, guardedExecutionMetadata } from "./executionSettingsAuthority";
 import type { DeviceResourceSettings, DeviceResourceTopology, RegionalExecutionReview, RegionalExecutionStatus } from "../shared/deviceResources";
 import type { RegionalExecutionApi, RegionalExecutionPrepared } from "../shared/regionalExecution";
 import { validateDeviceResourceTopology } from "./deviceResourcePlan";
@@ -51,6 +52,9 @@ export class RegionalExecutionService implements RegionalExecutionApi {
   private readonly generations = new Map<string, object>();
   private readonly reviews = new Map<string, ReviewLease>();
   constructor(private readonly dependencies: Dependencies) {}
+  private dispatch<T>(method: string, params: Record<string, unknown>, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    return guardedExecutionDispatch((checked, origin) => this.dependencies.dispatch<T>(method, params, checked, origin), signal, context);
+  }
 
   forget(brainId?: string): void {
     if (brainId === undefined) { this.generations.clear(); this.reviews.clear(); return; }
@@ -81,9 +85,9 @@ export class RegionalExecutionService implements RegionalExecutionApi {
     if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0 || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 || count > 256)
       throw new Error("Regional descriptors use a nonnegative cursor and 1–256 records per page; all regions remain pageable.");
     const { owner, generation, context } = await this.capture(brainId), signal = new AbortController().signal;
-    const topology = validateDeviceResourceTopology(await this.dependencies.topology(owner, signal, context));
+    const topology = validateDeviceResourceTopology(await guardedExecutionMetadata((checked, origin) => this.dependencies.topology(owner, checked, origin), signal, context));
     await context.beforeDispatch?.();
-    const review = await this.dependencies.dispatch<RegionalExecutionReview>("regional_execution_prepare",
+    const review = await this.dispatch<RegionalExecutionReview>("regional_execution_prepare",
       { brainId, storagePath: owner.storagePath, start, count, topology }, signal, context);
     await context.beforeDispatch?.();
     if (review?.format !== "omni-manual-regional-execution-review" || review.version !== 1 || review.ownerId !== brainId
@@ -104,7 +108,7 @@ export class RegionalExecutionService implements RegionalExecutionApi {
   }
   async status(brainId: string): Promise<RegionalExecutionStatus> {
     identity(brainId); const { owner, context } = await this.capture(brainId);
-    const result = await this.dependencies.dispatch<RegionalExecutionStatus>("regional_execution_status",
+    const result = await this.dispatch<RegionalExecutionStatus>("regional_execution_status",
       { brainId, storagePath: owner.storagePath }, new AbortController().signal, context);
     await context.beforeDispatch?.(); return checkedStatus(result, brainId);
   }
@@ -118,7 +122,7 @@ export class RegionalExecutionService implements RegionalExecutionApi {
     }
     this.reviews.delete(reviewId); // An uncertain ACK is resolved by Status, never an automatic second activation.
     const review = lease.review;
-    const result = await this.dependencies.dispatch<RegionalExecutionStatus>("regional_execution_activate", { brainId, storagePath: owner.storagePath,
+    const result = await this.dispatch<RegionalExecutionStatus>("regional_execution_activate", { brainId, storagePath: owner.storagePath,
       reviewed: { policySha256: review.policySha256, topologyIdentitySha256: review.topologyIdentitySha256, registrySha256: review.registrySha256, topology: review.topology } },
       new AbortController().signal, { ...context, label: "Activating reviewed manual regional execution" });
     return checkedStatus(result, brainId);
@@ -127,7 +131,7 @@ export class RegionalExecutionService implements RegionalExecutionApi {
     const row = exact(input, ["brainId", "epoch"]), brainId = identity(row.brainId);
     if (row.epoch !== undefined && (typeof row.epoch !== "string" || !row.epoch || row.epoch.includes("\0"))) throw new Error("Invalid regional activation epoch.");
     const { owner, context } = await this.capture(brainId);
-    const result = await this.dependencies.dispatch<RegionalExecutionStatus>("regional_execution_deactivate", { brainId, storagePath: owner.storagePath,
+    const result = await this.dispatch<RegionalExecutionStatus>("regional_execution_deactivate", { brainId, storagePath: owner.storagePath,
       ...(row.epoch === undefined ? {} : { epoch: row.epoch }) }, new AbortController().signal, { ...context, label: "Deactivating manual regional execution" });
     this.forgetReviews(brainId); return checkedStatus(result, brainId);
   }

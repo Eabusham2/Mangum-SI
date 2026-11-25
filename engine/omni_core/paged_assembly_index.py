@@ -288,6 +288,9 @@ class PagedAssemblyIndex:
     configured reserve; the estimates include SQLite and Python overhead.
     """
 
+    _storage_profile = _FORMAT
+    _record_encoder = staticmethod(_record_payload)
+
     def __init__(
         self,
         path: Path,
@@ -391,6 +394,15 @@ class PagedAssemblyIndex:
                 existing = connection.execute(
                     "SELECT value FROM index_metadata WHERE key = 'store_id'"
                 ).fetchone()
+                explicit_profile = connection.execute(
+                    "SELECT value FROM index_metadata WHERE key='explicit_storage_profile'"
+                ).fetchone()
+                if explicit_profile is not None and explicit_profile[0] != self._storage_profile:
+                    raise ValueError("paged assembly explicit storage profile differs")
+                if self._storage_profile != _FORMAT and explicit_profile is None:
+                    if version != 0:
+                        raise ValueError("an Ultra assembly profile cannot adopt a native index")
+                    connection.execute("INSERT INTO index_metadata VALUES('explicit_storage_profile',?)", (self._storage_profile,))
                 if existing is None:
                     if version != 0:
                         raise ValueError("paged assembly index store identity is missing")
@@ -756,7 +768,7 @@ class PagedAssemblyIndex:
         *same live* all-ID vector table in this SQLite transaction.
         """
 
-        identifier, fingerprint, payload, digest = _record_payload(record)
+        identifier, fingerprint, payload, digest = self._record_encoder(record)
         vector = (
             _packed_payload(packed_vector, self.dimensions)[0]
             if packed_vector is not None
@@ -1660,7 +1672,7 @@ class PagedAssemblyBatch:
         try:
             if self._checkpoint_written:
                 raise ValueError("assembly batch cursor hint must be final")
-            identifier, fingerprint, payload, digest = _record_payload(record)
+            identifier, fingerprint, payload, digest = self.index._record_encoder(record)
             vector = (
                 _packed_payload(packed_vector, self.index.dimensions)[0]
                 if packed_vector is not None else None

@@ -163,6 +163,12 @@ class ConnectedExperienceTransaction:
         "attention_legacy_raw_active", "attention_active_neuron_ids", "attention_recalled_assembly_ids",
         "attention_eligible_synapse_ids", "_last_recall_audit")
 
+    def __new__(cls, brain):
+        if cls is ConnectedExperienceTransaction and getattr(getattr(brain, "config", None), "hardware_tier", None) == "ultra-workstation":
+            from .ultra_connected_transaction import UltraConnectedExperienceTransaction
+            return UltraConnectedExperienceTransaction(brain)
+        return super().__new__(cls)
+
     def __init__(self, brain):
         self.brain = brain
         self.connected = brain._connected_regions
@@ -183,6 +189,9 @@ class ConnectedExperienceTransaction:
         self.state_controls = {}
         self.layout = None
         self._publication_boundary = False
+        self._finalization_publication = None
+        self._finalization_rollback_done = False
+        self._finalization_settled = False
 
     def _reserve_memory(self, count, label):
         from .offload import NeuralStateResourcePause
@@ -292,6 +301,8 @@ class ConnectedExperienceTransaction:
             memory._weighted_representation_cache = None
 
     def _rollback(self):
+        if self._finalization_publication is not None:
+            self._finalization_publication.require_old_transaction(self)
         for participant in self.databases.values():
             participant.connection.rollback()
         for journal, state, generation in reversed(self.router_journals):
@@ -338,10 +349,48 @@ class ConnectedExperienceTransaction:
                 self.brain._connected_recovery_required = True
             raise
 
+    def retain_finalization_publication(self, owner):
+        """Keep THESE beforeimages across actual ordinary FILE uncertainty.
+
+        This accepts only the private original session's preallocated fate
+        actor, never an error attribute/JSON flag or a general caller callback.
+        It does not admit another operation or change any mutation authority.
+        """
+        from .connected_execution import ConnectedFinalizationPublication
+        if (type(owner) is not ConnectedFinalizationPublication or _ACTIVE.get() is not self
+                or self._token is None):
+            raise TypeError("regional publication retention requires its actual prepared ordinary finalizer")
+        owner.require_transaction(self)
+        if self._finalization_publication not in (None, owner):
+            raise RuntimeError("regional transaction already has another original publication fate")
+        self._finalization_publication = owner
+
+    def settle_finalization_publication(self, owner):
+        if self._finalization_settled: return
+        if self._finalization_publication is not owner:
+            raise ValueError("regional finalization cannot retire another transaction")
+        fate = owner.require_transaction_fate(self)
+        if fate != "selected" and not self._finalization_rollback_done:
+            self._rollback()
+            self._finalization_rollback_done = True
+        self.close()
+        self._finalization_settled = True
+
     def __exit__(self, kind, value, traceback):
         if self._token is not None:
             _ACTIVE.reset(self._token)
             self._token = None
+        if self._finalization_settled: return False
+        if self._finalization_publication is not None:
+            owner = self._finalization_publication
+            owner.require_transaction(self)
+            if owner.transaction_exit_fate(self) in ("unknown", "retained"):
+                # The real brain.json may already select this turn. Neither
+                # rollback nor close is safe until its pinned FILE fate resolves.
+                return False
+            self.settle_finalization_publication(owner)
+            owner.transaction_settled(self)
+            return False
         try:
             if kind is not None or any(owner.abort_only for owner in self.databases.values()):
                 self._rollback()
@@ -378,6 +427,9 @@ class ConnectedExperienceTransaction:
         return False
 
     def close(self):
+        if self._finalization_settled: return
+        if self._finalization_publication is not None:
+            self._finalization_publication.require_transaction_fate(self)
         if self._token is not None:
             _ACTIVE.reset(self._token)
             self._token = None
@@ -396,3 +448,8 @@ class ConnectedExperienceTransaction:
         if self.directory is not None and self.directory.is_dir():
             shutil.rmtree(self.directory)
         self.directory = None
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

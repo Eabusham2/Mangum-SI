@@ -14,7 +14,8 @@ describe("instance voice controls without capture or models", () => {
     const html = renderToStaticMarkup(<VoiceRoutingControls snapshot={snapshot} callActive={false}
       utteranceActive={false} onSave={async () => undefined} />);
     expect(html).toContain("This brain’s raw audio input"); expect(html).toContain("This brain’s audio output");
-    expect(html).toContain("Automatic · platform recognition"); expect(html).toContain("Automatic · by measured size");
+    expect(html).toContain("Automatic · by measured size and speed"); expect(html).toContain("Automatic · by measured size");
+    expect(html).toContain("200 tokens/sec"); expect(html).toContain("30 minutes");
     expect(html).toContain("platform speech through 200B"); expect(html).toContain("No verified count yet.");
     expect(html).not.toContain("neuralListening"); expect(html).not.toContain("getUserMedia");
   });

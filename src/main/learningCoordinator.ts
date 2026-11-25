@@ -17,6 +17,7 @@ import { declaredLearningCapabilityPack, LEARNING_CAPABILITY_PACK, learningCapab
 import type { LearningExecutionContext } from "./learningExecutionContext";
 import { committedNativeLearningTask, factCheckNativeTask } from "./learningNativeTask";
 import { InstanceContinuationDetachedError } from "./instanceContinuationDetached";
+import type { BuildResourceSelectionStore } from "./buildResourceSelections";
 
 export interface LearningSourceControl {
   jobId: string;
@@ -32,6 +33,7 @@ export interface LearningCoordinatorOptions {
   reserveWrite(directory: string, bytes: number): Promise<void>;
   manifest(brainId: string, manifestId: string): Promise<DatasetManifest>;
   prepare(brainId: string, paths: string[], signal: AbortSignal): Promise<DatasetManifest>;
+  selectedResources?: Pick<BuildResourceSelectionStore, "get" | "claimForLearning" | "releaseLearningClaim" | "commitManifest" | "complete">;
   ingest(brainId: string, manifestId: string, epochs: number, control: LearningSourceControl): Promise<{ coverage: TrainingCoverage; paused: boolean; pauseReason?: string }>;
   crawl(request: WebCrawlRequest, control: LearningSourceControl, policy: WebCrawlControl): Promise<WebCrawlResult>;
   questions: UserQuestionService;
@@ -54,11 +56,12 @@ function text(value: unknown, label: string, empty = false): string {
 }
 function sourceInput(value: unknown): LearningInput {
   const raw = object(value, "learning source");
-  const allowed = raw.kind === "text" ? ["kind", "text", "name"] : raw.kind === "dataset" ? ["kind", "manifestId"] :
+  const allowed = raw.kind === "text" ? ["kind", "text", "name"] : raw.kind === "dataset" ? ["kind", "manifestId"] : raw.kind === "selection" ? ["kind", "selectionId"] :
     raw.kind === "web" ? ["kind", "url", "followLinks", "followExternalLinks", "respectRobots", "quarantine", "maxPages", "maxDepth"] : [];
   if (!allowed.length || Object.keys(raw).some(key => !allowed.includes(key))) throw new Error("Learning sources are text, selected dataset manifests, or web URLs; raw file paths are not grants.");
   if (raw.kind === "text") return { kind: "text", text: text(raw.text, "text to learn"), ...(raw.name === undefined ? {} : { name: text(raw.name, "source name") }) };
   if (raw.kind === "dataset") return { kind: "dataset", manifestId: learningId(raw.manifestId, "selected dataset manifest") };
+  if (raw.kind === "selection") return { kind: "selection", selectionId: learningId(raw.selectionId, "selected learning material") };
   for (const field of ["followLinks", "followExternalLinks", "respectRobots", "quarantine"]) if (raw[field] !== undefined && typeof raw[field] !== "boolean") throw new Error("Invalid web learning switch.");
   for (const field of ["maxPages", "maxDepth"]) if (raw[field] !== undefined && (!Number.isSafeInteger(raw[field]) || Number(raw[field]) < (field === "maxDepth" ? 0 : 1))) throw new Error("Invalid optional web stop condition.");
   return { ...raw, kind: "web", url: normalizeLearningUrl(raw.url) } as Extract<LearningInput, { kind: "web" }>;
@@ -252,6 +255,13 @@ export class LearningCoordinator {
         const label = `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""} · ${manifest.discoveredFiles.toLocaleString()} files`;
         sources.push({ id: sourceId, kind: "dataset", label, state: "pending", manifestId: input.manifestId,
           spec: { kind: "dataset", manifestId: input.manifestId, manifestSha256: manifest.manifestHash } });
+      } else if (input.kind === "selection") {
+        const selection = await this.options.selectedResources?.get(input.selectionId);
+        if (!selection) throw new Error("The selected learning material is no longer available.");
+        if (selection.state !== "selected" && (selection.brainId !== brainId || selection.learningTaskId !== id))
+          throw new Error("Another Build or Learn task already owns this selected material.");
+        sources.push({ id: sourceId, kind: "selection", label: selection.label, state: "pending",
+          spec: { kind: "selection", selectionId: input.selectionId } });
       } else sources.push({ id: sourceId, kind: "web", label: input.url, state: "pending", crawlId: sourceId.slice(0, 32), spec: { ...input } });
     }
     const createdAt = new Date().toISOString();
@@ -261,7 +271,21 @@ export class LearningCoordinator {
       sources: [], epochs, pendingQuestions: [], traversalComplete: false, phase: "queued", label: kind === "fact-check" ? "Selected claims queued for checking" : "Selected sources queued for learning" };
     if (policyParentTaskId) task.policy = makeWebLearningPolicy(store.get(policyParentTaskId).policy.constraints, instructions, 1, createdAt);
     const claims: FactCheckClaim[] = rawClaims.map((claim, index) => ({ ...claim, id: learningHash({ id, index, claim }), state: "pending", evidence: [], findings: [] }));
-    const result = this.emit(store.create(task, sources, claims), "created");
+    const provisional: string[] = [];
+    let saved: LearningTask;
+    try {
+      for (const source of sources) if (source.kind === "selection") {
+        const selectionId = learningId(source.spec.selectionId, "selected learning material");
+        const before = await this.options.selectedResources!.get(selectionId);
+        await this.options.selectedResources!.claimForLearning(selectionId, brainId, id);
+        if (before?.state === "selected") provisional.push(selectionId);
+      }
+      saved = store.create(task, sources, claims);
+    } catch (error) {
+      for (const selectionId of provisional) await this.options.selectedResources!.releaseLearningClaim(selectionId, brainId, id).catch(() => undefined);
+      throw error;
+    }
+    const result = this.emit(saved, "created");
     this.launch(brainId, id); return result;
   }
   private async writeText(directory: string, relativePath: string, value: string): Promise<void> {
@@ -349,6 +373,19 @@ export class LearningCoordinator {
               result: { crawlId: result.crawlId, visited: result.visited, skipped: result.skipped, resultLog: result.resultLog, warnings: result.warnings } });
           } else {
             let manifestId = source.manifestId;
+            if (!manifestId && source.kind === "selection") {
+              if (store.get(active.taskId).inheritedFrom) throw new Error("The inherited selected material needs its original prepared snapshot; parent selection IDs are not new file grants.");
+              const selections = this.options.selectedResources;
+              if (!selections) throw new Error("Selected learning material is unavailable in this runtime.");
+              const selectionId = learningId(source.spec.selectionId, "selected learning material");
+              const selection = await selections.claimForLearning(selectionId, active.brainId, active.taskId);
+              const manifest = selection.manifestId ? await this.options.manifest(active.brainId, selection.manifestId)
+                : await this.options.prepare(active.brainId, selection.paths, signal);
+              if (manifest.brainId !== active.brainId) throw new Error("Selected source manifest belongs to another instance.");
+              await selections.commitManifest(selectionId, manifest.id);
+              manifestId = manifest.id;
+              source = store.updateSource(active.taskId, source.id, { manifestId, spec: { ...source.spec, manifestSha256: manifest.manifestHash } });
+            }
             if (!manifestId) {
               const relativePath = source.spec.relativePath;
               if (typeof relativePath !== "string" || !/^inputs\/[a-f0-9]{64}\.txt$/.test(relativePath)) throw new Error("Learning source spool is invalid.");
@@ -363,6 +400,11 @@ export class LearningCoordinator {
             const manifest = await this.options.manifest(active.brainId, manifestId);
             if (manifest.brainId !== active.brainId || manifest.manifestHash !== source.spec.manifestSha256) throw new Error("Selected source manifest changed before resume.");
             const result = await this.options.ingest(active.brainId, manifestId, store.get(active.taskId).epochs, control);
+            if (source.kind === "selection" && result.coverage.complete && !result.paused && !store.get(active.taskId).inheritedFrom) {
+              const selectionId = learningId(source.spec.selectionId, "selected learning material");
+              await this.options.selectedResources!.claimForLearning(selectionId, active.brainId, active.taskId);
+              await this.options.selectedResources!.complete(selectionId);
+            }
             source = store.updateSource(active.taskId, source.id, { coverage: result.coverage,
               state: result.coverage.complete && !result.paused ? "complete" : "paused", error: result.pauseReason });
           }

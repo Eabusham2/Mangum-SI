@@ -84,13 +84,13 @@ first slice does not claim regional training or enable a new default backend.
 
 ## New evidence only
 
-- `engine/tests/test_manual_regional_execution.py`: **9/9, 0.020 s**, inert
+- `tests/engine/test_manual_regional_execution.py`: **9/9, 0.020 s**, inert
   tensors/blocks, actual decorator and extracted real pager `use` transitions.
   Covers two distinct target IDs, exact roundtrips/bytes, stable learned fixture
   bytes, preserved cache identity, pressure/cancel/partial-copy failure, stale
   lease refusal, direct/fallback distinction, dormant deepcopy and shared-group
   admission. No Torch import or neural object was constructed.
-- `engine/tests/test_manual_regional_boundaries.py`: first **3/3, 0.046 s**;
+- `tests/engine/test_manual_regional_boundaries.py`: first **3/3, 0.046 s**;
   separate new stale-inference/training case **1/1, 0.023 s**. Constructor-free
   extracted production methods cover actual target-GPU admission, Metal index
   normalization, loaded-only worker delegation and training inapplicability.
@@ -105,5 +105,5 @@ first slice does not claim regional training or enable a new default backend.
 Main/preload/IPC/advanced UI composition is now source-integrated; its separate
 focused host/control tests and bounded synthetic Electron flow are recorded in
 `manual-regional-host-ui.md`. This does not supply native hardware proof. The
-new-brain/merged-resume proof remains deferred by the user. Broader R1 requirements
-and actual hardware/service qualification remain in `device-source-readiness.md`.
+new-brain/merged-resume proof remains deferred by the user. See
+[device resources](device-resources.md) for the resource and device contracts.

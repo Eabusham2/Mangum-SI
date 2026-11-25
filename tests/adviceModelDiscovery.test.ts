@@ -32,6 +32,41 @@ async function setup(fetcher: typeof fetch) {
   return { service, values, secrets, client, configure, request };
 }
 
+it("discovers Groq online models only on explicit request with the advice key and exact owner", async () => {
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    expect(String(input)).toBe("https://api.groq.com/openai/v1/models");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer gsk_advice_fixture_123456");
+    return json({ object: "list", data: [{ id: "chosen-groq-model", owned_by: "provider", context_window: 2048, max_completion_tokens: 512 }] });
+  });
+  const f = await setup(fetcher);
+  await f.service.saveCredential({ provider: "groq", credential: "gsk_advice_fixture_123456" });
+  await f.configure("groq"); expect(fetcher).not.toHaveBeenCalled();
+  const request = await f.request("groq-list"), result = await f.service.discoverModels("one", request);
+  expect(result).toMatchObject({ provider: "groq", brainId: "one", channel: "assistant", pageCount: 1, complete: true,
+    generationCompatibilityVerified: false, sourceEndpoint: "https://api.groq.com/openai/v1/models",
+    models: [{ provider: "groq", id: "chosen-groq-model", inputTokenLimit: 2048, outputTokenLimit: 512 }] });
+  expect((await f.service.settings("one")).assistant.model).toBe("");
+  expect(f.secrets.get.mock.calls.some(([id]) => id.startsWith("teacher:"))).toBe(false);
+  expect(f.client.stream).not.toHaveBeenCalled(); f.service.close();
+});
+
+it("retires Groq discovery after key rotation and never publishes credential-bearing model metadata", async () => {
+  let release!: (response: Response) => void;
+  const fetcher = vi.fn<typeof fetch>(async () => new Promise<Response>(resolve => { release = resolve; }));
+  const f = await setup(fetcher);
+  await f.service.saveCredential({ provider: "groq", credential: "gsk_old_fixture_123456" }); await f.configure("groq");
+  const pending = f.service.discoverModels("one", await f.request("old-groq-key"));
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  await f.service.saveCredential({ provider: "groq", credential: "gsk_new_fixture_654321" });
+  release(json({ object: "list", data: [{ id: "stale-model" }] }));
+  await expect(pending).rejects.toThrow(/credential changed|cancelled/i); f.service.close();
+  const echoed = await setup(vi.fn(async () => json({ object: "list", data: [{ id: "gsk_echoed_fixture_123456" }] })) as typeof fetch);
+  await echoed.service.saveCredential({ provider: "groq", credential: "gsk_echoed_fixture_123456" }); await echoed.configure("groq");
+  const attempt = echoed.service.discoverModels("one", await echoed.request("bad-metadata"));
+  await expect(attempt).rejects.toThrow(/included a credential/);
+  await expect(attempt).rejects.not.toThrow("gsk_echoed_fixture_123456"); echoed.service.close();
+});
+
 it("advice catalog uses its own opaque device key and exact saved channel/revision, never teacher credentials or context", async () => {
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     expect(String(input)).toContain("https://openrouter.ai/api/v1/models/user?");
@@ -65,7 +100,7 @@ it("exact queued Stop prevents dispatch and custom Ollama metadata destination c
   await expect(pending).rejects.toThrow(/cancelled|retired/i); expect(f.client.stream).not.toHaveBeenCalled(); f.service.close();
 });
 
-it("retires in-flight account discovery on key change and preserves generic-local manual semantics", async () => {
+it("retires in-flight account discovery on key change and discovers explicit generic-local model lists without another provider key", async () => {
   let release!: (response: Response) => void;
   const fetcher = vi.fn<typeof fetch>(async () => new Promise<Response>(resolve => { release = resolve; }));
   const f = await setup(fetcher); await f.service.saveCredential({ provider: "openrouter", credential: "old-advice-key" }); await f.configure("openrouter");
@@ -73,6 +108,10 @@ it("retires in-flight account discovery on key change and preserves generic-loca
   await f.service.saveCredential({ provider: "openrouter", credential: "new-advice-key" }); release(json({ data: [{ id: "old-catalog" }] }));
   await expect(pending).rejects.toThrow(/credential changed|cancelled/i);
   await f.configure("openai-compatible-local", "http://127.0.0.1:8080/v1");
-  await expect(f.service.discoverModels("one", await f.request("generic"))).rejects.toThrow(/manual model IDs/);
-  expect(fetcher).toHaveBeenCalledTimes(1); f.service.close();
+  fetcher.mockResolvedValueOnce(json({ data: [{ id: "installed-local" }] }));
+  const listed = await f.service.discoverModels("one", await f.request("generic"));
+  expect(listed.models).toContainEqual(expect.objectContaining({ id: "installed-local" }));
+  expect(listed.sourceEndpoint).toBe("http://127.0.0.1:8080/v1/models");
+  expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get("authorization")).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(2); f.service.close();
 });

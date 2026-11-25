@@ -1,5 +1,27 @@
 # Bounded file reading, search, and task handoff
 
+## Reviewing tool activity in chat
+
+Chat activity names the operation and selected file instead of showing only
+generic file access. Expand a read to review its recorded content and byte
+range, a search to see its returned entries, or a command to see its output.
+Agent activity reports the recorded outcomes, including work paused for more
+allocation; a finished tool request does not imply its objective was completed.
+
+After a successful text write, **View changes** compares the captured previous
+contents with the text written by that operation. It does not reopen the path
+or grant file access. Old activity without a captured comparison cannot acquire
+a historical diff from today's file. Pending, failed and stopped actions do not
+claim successful edits.
+
+Complete text sides up to 64 KiB can be captured. Large, binary, unreadable or
+concurrently changed previous files explicitly report why a complete comparison
+is unavailable. Long diffs show at most 600 rows and name the omitted count;
+long read/command displays are also explicitly shortened. These are display
+limits, not limits on model replies or an assertion that an unread tail was read.
+
+## Internal file-service contract
+
 Internal source contract and focused evidence, October 15, 2026. This implements
 the file-tool portion of R053/R163, including the request to “search tool for file
 or read file all or segment or use imported file in cmd terminal.” It is not a

@@ -1,0 +1,89 @@
+[
+  {
+    "architecture": "OmniCortex",
+    "externalPretrainedWeights": false,
+    "format": "omni-main-selected-native-architecture",
+    "formatVersion": 3,
+    "hardwareTier": "ultra-workstation",
+    "inventory": {
+      "corticalControlHeaderBytes": 44,
+      "corticalCreditRemainderBytes": 15360,
+      "corticalReadoutBytesPerToken": 256,
+      "creditRemainderBytes": 2956270,
+      "freshMemoryRows": 0,
+      "freshRouterActivityBytes": 1056,
+      "freshRouterContacts": 0,
+      "learnedCellControlBytes": 7680,
+      "learnedCellControlCount": 7680,
+      "logicalParameters": 1478135,
+      "maximumPackedOwnerBytes": 720896,
+      "minimumCorticalCursorBytes": 25864,
+      "minimumPackedTileBytes": 11264,
+      "minimumPackedTileScratchBytes": 5677056,
+      "ownerMetadataReserveBytes": 2703360,
+      "packedConnectionBytes": 2032874,
+      "packedLearnedStateBytes": 2040554,
+      "packedResistanceBytes": 739128,
+      "packedSignBytes": 369649,
+      "packedStrengthBytes": 924097,
+      "projectionOwners": 154,
+      "regionalHeadOwners": 14,
+      "rowStabilityBytes": 19430
+    },
+    "qualityEvidence": "unmeasured-native-quality-deferred",
+    "runtimeProfile": "native-ultra26-overlapping-cortex-v1",
+    "sha256": "ccbd3b1e35fb3a984e731219c83a3336c8e71b8eb4d77ee9f24734e181b27869",
+    "shape": {
+      "audioSamples": 256, "dModel": 64, "feedForward": 192, "imageSize": 16,
+      "layers": 2, "liquidMode": "cfc", "modalityChannels": 16, "nHeads": 4,
+      "routerNeurons": 64, "videoFrames": 4, "vocabSize": 261, "vsaDimensions": 256,
+      "workingMemoryItems": 32768, "workspaceLatents": 8192
+    },
+    "sizing": { "policy": "fixture", "selectedSystemRamBudgetBytes": 8589934592 }
+  },
+  {
+    "architecture": "OmniCortex",
+    "externalPretrainedWeights": false,
+    "format": "omni-main-selected-native-architecture",
+    "formatVersion": 3,
+    "hardwareTier": "ultra-workstation",
+    "inventory": {
+      "corticalControlHeaderBytes": 44,
+      "corticalCreditRemainderBytes": 1920,
+      "corticalReadoutBytesPerToken": 32,
+      "creditRemainderBytes": 448658,
+      "freshMemoryRows": 0,
+      "freshRouterActivityBytes": 144,
+      "freshRouterContacts": 0,
+      "learnedCellControlBytes": 960,
+      "learnedCellControlCount": 960,
+      "logicalParameters": 224329,
+      "maximumPackedOwnerBytes": 135300,
+      "minimumCorticalCursorBytes": 6824,
+      "minimumPackedTileBytes": 11264,
+      "minimumPackedTileScratchBytes": 5677056,
+      "ownerMetadataReserveBytes": 2637824,
+      "packedConnectionBytes": 309006,
+      "packedLearnedStateBytes": 309966,
+      "packedResistanceBytes": 112413,
+      "packedSignBytes": 56260,
+      "packedStrengthBytes": 140333,
+      "projectionOwners": 150,
+      "regionalHeadOwners": 14,
+      "rowStabilityBytes": 2577
+    },
+    "qualityEvidence": "unmeasured-native-quality-deferred",
+    "runtimeProfile": "native-ultra26-overlapping-cortex-v1",
+    "sha256": "6585f0dfdc42d8da44cb0332fde92151ff2b73f0194c2710e40987643aa27342",
+    "shape": {
+      "audioSamples": 12, "dModel": 8, "feedForward": 19, "imageSize": 8,
+      "layers": 1, "liquidMode": "ltc", "modalityChannels": 3, "nHeads": 2,
+      "routerNeurons": 7, "videoFrames": 3, "vocabSize": 261, "vsaDimensions": 17,
+      "workingMemoryItems": 33, "workspaceLatents": 8
+    },
+    "sizing": {
+      "label": "مرحبا 🌱", "maximumSafeInteger": 9007199254740991,
+      "policy": "fixture-unicode", "": "private-use", "😀": "unicode keys remain canonical"
+    }
+  }
+]

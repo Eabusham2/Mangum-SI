@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import type { InstanceLifecycleState } from "../../shared/instanceLifecycle";
 import type { InstanceLifecycleApi, InstanceLoadFit } from "../../shared/instanceLifecycleApi";
 import "./instanceLifecycle.css";
+import { useWorkspacePresentation } from "./WorkspaceDomScope";
 
 const labels: Record<InstanceLifecycleState["phase"], string> = { unloaded: "Unloaded", checking: "Checking resources", loading: "Loading",
   loaded: "Loaded", suspending: "Waiting to unload", suspended: "Paused · unloaded", resuming: "Resuming saved turn", error: "Needs attention" };
@@ -10,6 +11,7 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
   brainId: string; name: string; api?: InstanceLifecycleApi; onState(state: InstanceLifecycleState): void;
   onEditSettings(): void; reviewRequest?: number;
 }) {
+  const presentation = useWorkspacePresentation();
   const [state, setState] = useState<InstanceLifecycleState>();
   const [fit, setFit] = useState<InstanceLoadFit>();
   const [open, setOpen] = useState(false), [waiting, setWaiting] = useState(false), [busy, setBusy] = useState(false);
@@ -50,7 +52,9 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
         const next = await api.lifecycle(brainId);
         if (currentGeneration !== generation.current) return;
         update(next);
-        if (initial && next.phase !== "loaded") { setOpen(true); setWaiting(next.autoLoad && next.resumeCompatibility?.compatible !== false); }
+        if (initial && next.phase !== "loaded" && !(next.phase === "suspended" && next.learnedRuntimeResident)) {
+          setOpen(true); setWaiting(next.autoLoad && next.resumeCompatibility?.compatible !== false);
+        }
       } catch (reason) { if (currentGeneration === generation.current) setError(reason instanceof Error ? reason.message : "Lifecycle status is unavailable."); }
       finally { if (currentGeneration === generation.current) timer = window.setTimeout(() => void refresh(false), 2500); }
     };
@@ -60,9 +64,10 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
   useEffect(() => { if (reviewRequest) setOpen(true); }, [reviewRequest]);
   useEffect(() => {
     const element = dialog.current;
-    if (open && element && !element.open) element.showModal();
-    else if (!open && element?.open) element.close();
-  }, [open]);
+    const present = open && presentation.visible && presentation.focused;
+    if (present && element && !element.open) element.showModal();
+    else if (!present && element?.open) element.close();
+  }, [open, presentation.visible, presentation.focused]);
   useEffect(() => {
     if (!api || !open) return;
     let active = true, timer: number | undefined;
@@ -100,7 +105,8 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
     finally { if (generation.current === currentGeneration) setBusy(false); }
   };
   return <div className="instance-lifecycle-controls">
-    <span role="status">{state ? state.phase === "unloaded" && state.learnedRuntimeResident ? "Unload incomplete · work still active" : labels[state.phase] : api ? "Checking instance…" : "Design preview"}</span>
+    <span role="status">{state ? state.phase === "suspended" && state.learnedRuntimeResident ? "Reply paused" :
+      state.phase === "unloaded" && state.learnedRuntimeResident ? "Unload incomplete · work still active" : labels[state.phase] : api ? "Checking instance…" : "Design preview"}</span>
     <button type="button" className="button" disabled={!api || busy || Boolean(transition)} onClick={() => state?.phase === "loaded" || state?.phase === "suspending" ? void unload() : setOpen(true)}>
       {state?.phase === "loaded" ? "Unload" : state?.phase === "suspending" ? "Retry unload" : "Load / review fit"}
     </button>

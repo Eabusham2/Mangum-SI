@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   declaredDocumentationCurriculumPack,
@@ -33,8 +34,8 @@ describe("versioned ordinary documentation curriculum", () => {
     const pack = declaredDocumentationCurriculumPack();
     expect(pack).toMatchObject({
       format: "omni-ordinary-document-curriculum",
-      version: 24,
-      id: "omni-v2-user-documentation-24",
+      version: 47,
+      id: "omni-v2-user-documentation-35",
       ordinaryNeuralLearning: true,
       hiddenPrompt: false,
       behavioralPersona: false,
@@ -43,25 +44,54 @@ describe("versioned ordinary documentation curriculum", () => {
       executedHostActions: false
     });
     expect(pack.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(new Set(pack.records.map(record => record.id)).size).toBe(pack.records.length);
     expect(pack.records.map((record) => record.id)).toEqual([
       "user-guide",
       "integrations",
       "plugins",
+      "app-settings",
       "html-artifacts",
       "executable-training-parsers",
       "managed-environments",
       "clipboard",
-      "api-teacher-model-discovery"
+      "api-teacher-model-discovery",
+      "adobe-connected-apps",
+      "administrator-access",
+      "model-catalog", "brain-abilities", "training", "learning", "navigation", "skill-learning", "user-profile", "agent-forks", "agent-model-connections", "remote-hosting", "google-cloud-tpu", "integrated-accelerators", "calendars", "everyday-utilities", "mobile-companions", "trusted-backend-addons", "full-app-plugins", "cooperative-projection", "mcp", "event-triggers"
     ]);
     for (const record of pack.records) {
       expect(record.contentSha256).toBe(sha256(record.content));
       expect(record.bytes).toBe(Buffer.byteLength(record.content));
-      expect(record.content).toContain("Omni AGI Studio");
+      expect(record.name).toContain("Omni AGI Studio");
+      expect(record.content.trim().length).toBeGreaterThan(0);
       expect(record).not.toHaveProperty("toolId");
       expect(record).not.toHaveProperty("action");
       expect(record).not.toHaveProperty("successfulOutcome");
     }
     expect(declaredDocumentationCurriculumPack()).toEqual(pack);
+    const abilities = pack.records.find(record => record.id === "brain-abilities")!.content;
+    const nativeModel = readFileSync(resolve(import.meta.dirname, "../engine/omni_core/model.py"), "utf8");
+    const actionKinds = nativeModel.match(/ACTION_KINDS = \(([\s\S]+?)\n\)/)?.[1];
+    expect(actionKinds).toBeDefined();
+    for (const [, kind] of actionKinds!.matchAll(/"([a-z]+)"/g)) {
+      expect(abilities.includes(`\`${kind}\``), `Built-in action ${kind} must be explained`).toBe(true);
+    }
+    expect(abilities).toContain("same saved brain");
+    expect(abilities).toContain("illustrative situations, not records of completed actions");
+    expect(pack.records.find(record => record.id === "user-profile")!.content).toContain("Exports from other AI interfaces…");
+    const plugins = pack.records.find(record => record.id === "plugins")!.content;
+    expect(plugins).toContain("`studio.tools`");
+    expect(plugins).toContain("Create and activate require your explicit approval");
+    expect(plugins).toContain("full\nplugin SDK");
+    expect(plugins).toContain("installed dormant");
+    const triggers = pack.records.find(record => record.id === "event-triggers")!;
+    expect(triggers.path).toBe("docs/v2/event-triggers.md");
+    expect(triggers.content).toBe(`${readFileSync(resolve(import.meta.dirname, "../docs/v2/event-triggers.md"), "utf8").replace(/\r\n?/g, "\n").trim()}\n`);
+    expect(triggers.content).toContain("watch-sources");
+    expect(triggers.content).toContain("retrySafe");
+    expect(triggers.content).toContain("polling pauses with `approval-required`");
+    expect(triggers.content).toContain("defaults to false for polled tool/app sources");
+    expect(triggers.content).toContain("defaults to true for live topics");
   });
 
   it("commits exact per-content receipts and safely deduplicates a lost acknowledgement", async () => {

@@ -101,13 +101,15 @@
 		100000000000000000000005 /* OmniCompanionTests */ = {
 			isa = PBXGroup;
 			children = (100000000000000000000108 /* GatewayClientTests.swift */,);
-			path = OmniCompanionTests;
+			name = OmniCompanionTests;
+			path = ../../tests/mobile/ios/unit;
 			sourceTree = "<group>";
 		};
 		100000000000000000000006 /* OmniCompanionUITests */ = {
 			isa = PBXGroup;
 			children = (100000000000000000000109 /* CompanionSmokeTests.swift */,);
-			path = OmniCompanionUITests;
+			name = OmniCompanionUITests;
+			path = ../../tests/mobile/ios/ui;
 			sourceTree = "<group>";
 		};
 		100000000000000000000007 /* Legal */ = {

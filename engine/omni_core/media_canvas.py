@@ -64,20 +64,29 @@ class _Grid:
         if self.size > (1 << 63) - 1: raise ValueError("media canvas exceeds the platform file offset range")
         self.handle = self.lease = self.path = None
         self.closed, self._lock = False, threading.RLock()
+        self._inherited_storage = None
+        from .media_artifact_operation import inherited_media_storage
+        inherited = inherited_media_storage(self, self.size, "canvas")
+        if inherited is not None: _track(self)  # Actual effects custody already exists before this first allocator callback.
         try:
             self.check()
             placed = policy.allocate_spill_file(self.size, "native media overlap activity", ".activity", cancelled=self.check)
             if placed is not None:
                 self.lease, self.path = placed, Path(placed.path)
-                descriptor = placed.open(os.O_RDWR)
+                if inherited is not None: inherited.bind_reservation(self.lease, self.path)
+                else: descriptor = placed.open(os.O_RDWR)
             else:
                 directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
                 self.path = directory / (uuid.uuid4().hex + ".activity")
-                self.lease = policy.reserve_spill(self.size, "native media overlap activity")
-                self.lease.bind_path(self.path)
-                descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            self.handle = os.fdopen(descriptor, "r+b", buffering=0)
+                self.lease = (inherited.admit_spill("backing", self.size, "native media overlap activity") if inherited is not None else
+                    policy.reserve_spill(self.size, "native media overlap activity"))
+                if inherited is not None: inherited.bind_reservation(self.lease, self.path)
+                else:
+                    self.lease.bind_path(self.path)
+                    descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            self.handle = inherited.open_backing() if inherited is not None else os.fdopen(descriptor, "r+b", buffering=0)
             opened = os.fstat(self.handle.fileno()); self.identity = (opened.st_dev, opened.st_ino)
+            if inherited is not None: inherited.require_write(self)
             self.handle.truncate(self.size)
             self.lease.commit(path=self.path, promised_bytes=self.size, retain_open_backing=True)
         except BaseException:
@@ -86,6 +95,9 @@ class _Grid:
     def check(self):
         if self.closed: raise RuntimeError("media activity canvas is closed")
         if self.cancelled is not None and self.cancelled(): raise InterruptedError("media canvas stopped at an I/O boundary")
+        if self._inherited_storage is not None:
+            from .media_artifact_operation import require_inherited_media_storage_write
+            require_inherited_media_storage_write(self)
 
     def _verify(self):
         self.check()
@@ -131,12 +143,15 @@ class _Grid:
                 if math.prod(shape) != value.numel(): raise ValueError("media region payload does not match its exact slices")
                 self.check(); self.handle.seek(position)
                 raw = flat[offset:offset+count].view(torch.uint8).numpy().tobytes()
+                if self._inherited_storage is not None: self._inherited_storage.require_write(self)
                 written = self.handle.write(raw)
                 if written != len(raw): raise RuntimeError("media canvas row write was incomplete")
                 offset += count
             self.lease.refresh_physical()
 
     def close(self):
+        from .media_artifact_operation import close_inherited_media_storage
+        if close_inherited_media_storage(self): return
         if self.closed: return
         self.closed = True
         if self.handle is not None: self.handle.close(); self.handle = None

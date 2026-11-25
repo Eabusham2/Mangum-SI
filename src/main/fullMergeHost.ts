@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, rm } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { BrainDocument, ConversationLedgerSummary, ActionEvent, ChatMessage, ThoughtTrace, JournalEntry, TrainingSource } from "../shared/types";
@@ -13,6 +13,15 @@ import { captureMcpTaskCustody } from "./mcpTaskCustody";
 import { MCP_TASK_DIRECTORY } from "./mcpTaskStore";
 import { adoptFullMergeMcpTasks } from "./fullMergeMcpTasks";
 import { sqliteBackupFilename, sqliteFilename } from "./sqliteFilename";
+import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
+import { verifyUltraConnectedOrigin } from "./ultraConnectedOrigin";
+import { readWholeBrainCatalogMetadata, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
+import { brainArchitectureChoice } from "../shared/brainArchitecture";
+import { basicCheckpointSource, checkedBasicCheckpointBinding } from "./basicCheckpoint";
+import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
+import { canonicalBasicData } from "./basicNativeArchitecture";
+import { basicCatalogDataDigest } from "./wholeBrainCatalogPortability";
+import { basicIdentityLinks } from "./basicIdentityTransport";
 
 export function mergeCanonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(mergeCanonical).join(",")}]`;
@@ -37,10 +46,103 @@ export async function fullMergeFileHash(path: string, signal?: AbortSignal): Pro
   return digest.digest("hex");
 }
 
+/** Stream actual immutable FILE identities, not a giant path list or a
+ * caller-supplied verified flag. Directory times may change during an honest
+ * read-only SQLite open; inode/type and every surviving file remain bound. */
+async function basicOriginFingerprint(origin: string, signal?: AbortSignal): Promise<string> {
+  const digest = createHash("sha256");
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    const info = await lstat(directory, { bigint: true });
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Basic7 immutable origin has an unsafe directory.");
+    digest.update(canonicalBasicData([prefix, String(info.dev), String(info.ino), String(info.mode)]));
+    const entries = await opendir(directory, { bufferSize: 32 });
+    for await (const entry of entries) {
+      signal?.throwIfAborted();
+      const path = join(directory, entry.name), relativePath = prefix + entry.name;
+      const stat = await lstat(path, { bigint: true });
+      if (stat.isSymbolicLink()) throw new Error("Basic7 immutable origin contains a symbolic FILE path.");
+      if (stat.isDirectory()) await visit(path, relativePath + "/");
+      else if (stat.isFile()) digest.update(canonicalBasicData([relativePath, String(stat.dev), String(stat.ino),
+        String(stat.mode), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)]));
+      else throw new Error("Basic7 immutable origin contains a nonregular FILE.");
+    }
+  };
+  await visit(origin, "");
+  return digest.digest("hex");
+}
+
+async function verifyBasicConnectedOrigin(engine: string, brainId: string, metadata: Record<string, unknown>, metadataSha256: string,
+  options: WholeBrainCatalogReadOptions & { allowAncestralIdentity?: boolean }): Promise<Record<string, unknown>> {
+  const native = validateBasicConnectedArchitectureDescriptor(record(metadata.config).native_architecture);
+  if (metadata.brain_id !== brainId || metadata.ultra_connected !== undefined)
+    throw new Error("Basic7 origin verification belongs to another actual Root architecture/identity.");
+  const origin = join(engine, "origin"), before = await basicOriginFingerprint(origin, options.signal);
+  const loaded = await readWholeBrainCatalogMetadata(join(origin, "connected-origin.json"), options), marker = record(loaded.value);
+  const keys = ["format", "version", "brainId", "descriptorSha256", "architectureSha256", "runtimeAdoptionSha256", "parameterChecksum",
+    "metadataSha256", "basicState", "roles", "initialCurriculumRerun", "source", "sha256"];
+  const { sha256, ...body } = marker;
+  if (Object.keys(marker).length !== keys.length || keys.some(key => !Object.hasOwn(marker, key))
+    || body.format !== "omni-basic-connected-native-origin" || body.version !== 1
+    || typeof body.brainId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.brainId)
+    || body.brainId !== brainId && !options.allowAncestralIdentity
+    || body.descriptorSha256 !== native.connectedDescriptorSha256 || body.architectureSha256 !== native.sha256
+    || body.initialCurriculumRerun !== false || body.source !== "complete-native-parent-state-and-new-connection-owners"
+    || [body.runtimeAdoptionSha256, body.parameterChecksum, body.metadataSha256, sha256].some(value => typeof value !== "string" || !HASH.test(value))
+    || hash(canonicalBasicData(body)) !== sha256) throw new Error("Basic7 immutable MSS origin marker failed its exact DATA/raw seal.");
+  const binding = checkedBasicCheckpointBinding(body.basicState);
+  const saved = await readWholeBrainCatalogMetadata(join(origin, "brain.json"), options);
+  const savedMetadata = record(saved.value), savedNative = validateBasicConnectedArchitectureDescriptor(record(savedMetadata.config).native_architecture);
+  if (hash(saved.raw) !== body.metadataSha256 || savedMetadata.brain_id !== body.brainId || savedNative.sha256 !== native.sha256
+    || record(savedMetadata.connected_regions).sha256 !== body.descriptorSha256
+    || record(savedMetadata.connected_runtime_adoption).sha256 !== body.runtimeAdoptionSha256
+    || basicCatalogDataDigest(metadata.basicBirth) !== basicCatalogDataDigest(savedMetadata.basicBirth))
+    throw new Error("Basic7 immutable origin lost its actual metadata/constructor/runtime association.");
+  const runtime = await lstat(join(origin, "connected-runtime.sqlite3"));
+  if (!runtime.isFile() || runtime.isSymbolicLink()) throw new Error("Basic7 immutable origin omitted its actual runtime provenance FILE.");
+  if (body.brainId !== brainId) {
+    // The existing option permits only this actual immutable ancestry; it is
+    // not itself evidence that an unrelated host owns another brain's origin.
+    const links = basicIdentityLinks(metadata), ids = new Set(links.flatMap(link => [link.sourceId, link.targetId]));
+    if (!ids.has(body.brainId) || basicCatalogDataDigest(metadata.basicBirth) !== basicCatalogDataDigest(savedMetadata.basicBirth))
+      throw new Error("Basic7 ancestral origin has no exact original birth/identity association.");
+    const current = await basicCheckpointSource(engine, brainId, options);
+    if (current.metadataSha256 !== metadataSha256) throw new Error("Basic7 current identity source changed during origin verification.");
+  }
+  const proof = await basicCheckpointSource(origin, body.brainId, options);
+  if (proof.metadataSha256 !== body.metadataSha256 || proof.parameterChecksum !== body.parameterChecksum
+    || canonicalBasicData(proof.basicState) !== canonicalBasicData(binding)) throw new Error("Basic7 origin differs from its actual selected MSS/complete RNG-bank FILE proof.");
+  const pointer = record(savedMetadata.mutable_state), expectedManifest = `generations/${binding.stateGeneration}/manifest.json`;
+  if (pointer.generationManifest !== expectedManifest || pointer.generationManifestSha256 !== binding.generationManifestSha256)
+    throw new Error("Basic7 origin role manifest is not its exact selected immutable generation.");
+  const manifestPath = join(origin, "state", expectedManifest);
+  const generation = record((await readWholeBrainCatalogMetadata(manifestPath, options,
+    { bytes: (await lstat(manifestPath)).size, sha256: binding.generationManifestSha256 })).value);
+  const actualRoles = record(generation.roles), roles = record(body.roles);
+  if (Object.keys(roles).sort().join(",") !== "core,optimizer,plasticity") throw new Error("Basic7 origin has another exact MSS role set.");
+  for (const name of ["core", "plasticity", "optimizer"]) {
+    const role = record(roles[name]), actual = record(actualRoles[name]);
+    if (Object.keys(role).sort().join(",") !== "bytes,sha256" || !Number.isSafeInteger(role.bytes) || Number(role.bytes) < 10
+      || role.sha256 !== actual.sha256 || role.bytes !== actual.bytes) throw new Error("Basic7 origin changed its actual original role hash/extent.");
+  }
+  await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options,
+    { bytes: (await lstat(join(engine, "brain.json"))).size, sha256: metadataSha256 });
+  if (await basicOriginFingerprint(origin, options.signal) !== before) throw new Error("Basic7 immutable origin changed across its actual FILE verification.");
+  // Deliberately no weaker new cache: only actual FILE proof is returned.
+  // Legacy/Ultra caches remain unchanged; a compact witness cache is separate.
+  return marker;
+}
+
 /** Native marker contains only integers, strings and booleans; no float canonicalization. */
 export async function verifyConnectedNativeOrigin(engine: string, brainId: string,
-  options: { allowAncestralIdentity?: boolean } = {}): Promise<Record<string, unknown>> {
-  const metadata = record(JSON.parse(await readFile(join(engine, "brain.json"), "utf8")));
+  options: WholeBrainCatalogReadOptions & { allowAncestralIdentity?: boolean } = {}): Promise<Record<string, unknown>> {
+  const loaded = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options), metadata = record(loaded.value);
+  const config = metadata.config && typeof metadata.config === "object" && !Array.isArray(metadata.config) ? metadata.config as Record<string, unknown> : undefined;
+  if (config?.native_architecture && typeof config.native_architecture === "object" && !Array.isArray(config.native_architecture)
+    && (config.native_architecture as Record<string, unknown>).formatVersion === 7)
+    return verifyBasicConnectedOrigin(engine, brainId, metadata, hash(loaded.raw), options);
+  if (metadata.ultra_connected !== undefined || config?.hardware_tier === "ultra-workstation") {
+    return { ...await verifyUltraConnectedOrigin(engine, brainId, options) };
+  }
   const descriptor = record(metadata.connected_regions);
   const origin = join(engine, "origin");
   for (const path of [origin, join(origin, "packed-ternary")]) {
@@ -90,7 +192,12 @@ export function validateFullMergeReview(request: FullMergeStartRequest): void {
   if (!request || typeof request.name !== "string" || !request.name.trim() || !request.config ||
       typeof request.config !== "object" || Array.isArray(request.config)) throw new Error("Review the complete destination settings.");
   const policy = request?.accessPolicy;
-  if (!["micro", "personal", "gpu", "workstation"].includes(request?.hardwareTier)) throw new Error("Review the destination hardware tier and RAM policy.");
+  if (!["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(request?.hardwareTier)) throw new Error("Review the destination hardware tier and RAM policy.");
+  const architecture = brainArchitectureChoice({ ...request.config, hardwareTier: request.hardwareTier });
+  if ((architecture === "ultra") !== (request.hardwareTier === "ultra-workstation")) {
+    throw new Error("The reviewed hardware dispatch must match the preserved brain architecture.");
+  }
+  if (request.hardwareTier === "ultra-workstation") requireUltraWorkstationReady();
   if (request.spillPoolSelectionId !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(request.spillPoolSelectionId)) throw new Error("Invalid destination spill selection.");
   if (request.config.deviceResources?.storageDirectories?.length && !request.spillPoolSelectionId) throw new Error("Choose destination spill drives locally; parent drive permissions are not inherited.");
   if (!policy || policy.credentials !== "none" || policy.mcp !== "disabled" || !Array.isArray(policy.toolPermissions)) {
@@ -112,6 +219,10 @@ export function validateFullMergeReview(request: FullMergeStartRequest): void {
 /** Includes host receipts, native cursors, and WAL bytes, not only neural weights. */
 export async function sealFullMergeParent(root: string, brain: BrainDocument, signal?: AbortSignal,
   reserve?: (bytes: number) => Promise<void>, admit?: (bytes: number, purpose: string) => Promise<void> | void): Promise<FullMergeParentSeal> {
+  const native = record((await readWholeBrainCatalogMetadata(join(root, "engine", "brain.json"), { signal, admit })).value);
+  if (brainArchitectureChoice(native.config) !== brainArchitectureChoice(brain.config)) {
+    throw new Error("The parent host and native architecture metadata disagree; merging cannot reinterpret it.");
+  }
   const digest = createHash("sha256");
   const visit = async (directory: string): Promise<void> => {
     for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -316,6 +427,8 @@ export async function adoptFullMergeHostState(input: FullMergeAssemblyInput, sha
       if (typeof value === "string" && /(?:^id$|Id$)/.test(key)) return db.prepare("SELECT destination_id FROM identities WHERE parent_id=? AND source_id=?").get(parentId, value)?.destination_id ?? value;
       return value;
     };
+    // Report the verified ledger once at the end, not after each single-row
+    // commit. Keep each row's transaction and original cancellation boundary.
     for (const row of db.prepare("SELECT * FROM records WHERE kind IN ('message','trace','action','journal','training-source') ORDER BY sequence").iterate()) {
       input.signal?.throwIfAborted();
       const original = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
@@ -334,14 +447,14 @@ export async function adoptFullMergeHostState(input: FullMergeAssemblyInput, sha
           value.mergeSource = { ...record(value.mergeSource), originalState: value.state };
           value.state = "stopped";
         }
-        conversation.append([{ kind: "action", value: value as unknown as ActionEvent }]);
+        conversation.appendRows([{ kind: "action", value: value as unknown as ActionEvent }]);
       } else if (row.kind === "message") {
         // Immutable attribution names the original App/source owner. It is not
         // a root execution ID or authority to resume an imported request.
         for (const key of ["inputProvenance", "input_provenance"]) if (Object.hasOwn(original, key)) value[key] = original[key];
         if (value.inputReceipt) { record(value.mergeSource).originalInputReceipt = original.inputReceipt; delete value.inputReceipt; }
-        conversation.append([{ kind: "message", value: value as unknown as ChatMessage }]);
-      } else if (row.kind === "trace") conversation.append([{ kind: "trace", value: value as unknown as ThoughtTrace }]);
+        conversation.appendRows([{ kind: "message", value: value as unknown as ChatMessage }]);
+      } else if (row.kind === "trace") conversation.appendRows([{ kind: "trace", value: value as unknown as ThoughtTrace }]);
       else if (row.kind === "journal") activity.appendJournals([value as unknown as JournalEntry]);
       else {
         if (original.blobHash !== undefined) {

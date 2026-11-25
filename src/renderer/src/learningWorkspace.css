@@ -4,7 +4,8 @@
 .learning-workspace__form, .learning-workspace__task { min-width: 0; padding: 20px; }
 .learning-workspace form { display: grid; gap: 14px; min-width: 0; }
 .learning-workspace label { display: grid; gap: 6px; color: var(--text-2); min-width: 0; }
-.learning-workspace :is(textarea, input:not([type="checkbox"]), select) { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 11px; color: var(--text-1); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--control-radius); font: inherit; }
+.learning-workspace :is(textarea, input:not([type="checkbox"]):not([type="radio"]), select) { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px 11px; color: var(--text-1); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--control-radius); font: inherit; }
+.learning-workspace .initial-learning-materials label { display: flex; }
 .learning-workspace textarea { resize: vertical; min-height: 60px; }
 .learning-workspace__actions, .learning-workspace__checks { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .learning-workspace__checks { margin-top: 12px; }

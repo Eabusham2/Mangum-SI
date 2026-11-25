@@ -1,0 +1,49 @@
+import type { ArchitectureChoice, HardwareTier, WorkingMemoryPlanRequest, WorkingMemoryResourcePlan } from "../../shared/types";
+
+export type BuilderHardwareChoice = "auto" | Exclude<HardwareTier, "ultra-workstation">;
+
+/** Auto sizes the chosen architecture; it never selects another architecture. */
+export function builderArchitectureRequest(architectureChoice: ArchitectureChoice,
+  hardware: BuilderHardwareChoice, detectedTier?: HardwareTier): {
+    architectureChoice: ArchitectureChoice; hardwareTier?: HardwareTier;
+  } {
+  if (architectureChoice === "ultra") return { architectureChoice, hardwareTier: "ultra-workstation" };
+  const hardwareTier = hardware === "auto" ? detectedTier : hardware;
+  if (hardwareTier === "ultra-workstation") throw new Error("Device Auto cannot switch the selected brain to Ultra.");
+  return { architectureChoice, hardwareTier };
+}
+
+/** A fresh build must not reuse a stale plan or a saved connected descriptor. */
+export function builderPlanMatchesArchitecture(choice: ArchitectureChoice, formatVersion?: number): boolean {
+  return formatVersion === ({ basic: 6, standard: 5, ultra: 3 } as const)[choice];
+}
+
+export interface BuilderResourcePlanResult {
+  requestKey: string;
+  plan: WorkingMemoryResourcePlan | null;
+  pending: boolean;
+  error: string;
+}
+
+/** Local freshness only, never a resource/descriptor admission receipt.
+ * Use the EXACT request sent to Main, including every active manual override.
+ */
+export function builderResourcePlanRequestKey(request: WorkingMemoryPlanRequest): string {
+  return JSON.stringify(request);
+}
+
+/** Edits invalidate the old result during render, BEFORE a debounced effect.
+ * A late response can only describe its own input and cannot enable Create.
+ */
+export function currentBuilderResourcePlan(choice: ArchitectureChoice, requestKey: string | null,
+  result: BuilderResourcePlanResult | null): { plan: WorkingMemoryResourcePlan | null; pending: boolean; error: string } {
+  const current = requestKey !== null && result?.requestKey === requestKey ? result : null;
+  const matches = current?.plan && builderPlanMatchesArchitecture(choice, current.plan.nativeArchitecture?.formatVersion);
+  return {
+    plan: matches
+      ? current.plan : null,
+    pending: requestKey !== null && (current?.pending ?? true),
+    error: current?.error || (current?.plan && !current.pending && !matches
+      ? "The returned resource plan does not match the selected architecture. Change the selection to retry." : "")
+  };
+}

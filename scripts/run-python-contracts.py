@@ -11,18 +11,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    "engine/tests/test_native_compute_tensor_bytes.py",
-    "engine/tests/test_manual_regional_execution.py",
-    "engine/tests/test_manual_regional_boundaries.py",
-    "engine/tests/test_whole_path_memory_scheduler.py",
-    "engine/tests/test_reply_execution_planner.py",
-    "engine/tests/test_mixed_region_schedule.py",
-    "engine/tests/test_outer_learning_pipeline.py",
-    "engine/tests/test_native_kernel_packaging_integrity.py",
-    "engine/tests/test_retained_context_capacity.py",
-    "engine/tests/test_ponder_episode_provenance.py",
-    "engine/tests/test_stdio_shutdown_reserve.py",
-    "engine/tests/test_live_sensory_handoff.py",
+    "tests/engine/test_native_compute_tensor_bytes.py",
+    "tests/engine/test_manual_regional_execution.py",
+    "tests/engine/test_manual_regional_boundaries.py",
+    "tests/engine/test_whole_path_memory_scheduler.py",
+    "tests/engine/test_reply_execution_planner.py",
+    "tests/engine/test_mixed_region_schedule.py",
+    "tests/engine/test_outer_learning_pipeline.py",
+    "tests/engine/test_native_kernel_packaging_integrity.py",
+    "tests/engine/test_retained_context_capacity.py",
+    "tests/engine/test_ponder_episode_provenance.py",
+    "tests/engine/test_stdio_shutdown_reserve.py",
+    "tests/engine/test_live_sensory_handoff.py",
+    "tests/engine/test_teach_fact.py",
 )
 FORBIDDEN = ("torch", "tensorflow", "jax", "mlx", "transformers", "safetensors", "omni_core")
 

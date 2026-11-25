@@ -36,7 +36,12 @@ describe("typed native geometry and observed recursive reassessment", () => {
     expect(service).toContain('"resize-width", "repartition-heads"');
     expect(service).toContain("properties.geometryHoldouts");
     expect(controller).toContain("geometryHoldouts: cleanGeometryHoldouts(action.arguments.geometryHoldouts)");
-    expect(workspace).toContain('value="resize-width"');
+    // The unified workspace already used a shared goal and collapsed real-data
+    // declarations before Nap; geometry remains a typed native request, not a
+    // separate geometry picker in this surface.
+    expect(workspace).toContain("buildEvolutionStartRequest({");
+    expect(workspace).toContain("geometryHoldouts: holdoutJson.trim()");
+    expect(workspace).toContain("JSON.parse(holdoutJson)");
     expect(workspace).toContain("Real held-out files (JSON declarations)");
   });
 

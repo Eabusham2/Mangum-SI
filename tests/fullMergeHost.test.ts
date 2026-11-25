@@ -10,8 +10,9 @@ import { ConversationLedger } from "../src/main/conversationLedger";
 import { ArtifactIndexStore } from "../src/main/artifactIndexStore";
 import { UserQuestionService } from "../src/main/userQuestions";
 import { savedUserQuestionFiles } from "../src/main/userQuestionPortability";
-import { fullMergeFileHash, mergeCanonical } from "../src/main/fullMergeHost";
-import { DEFAULT_CONFIG, type ActionEvent } from "../src/shared/types";
+import { adoptFullMergeHostState, fullMergeFileHash, mergeCanonical } from "../src/main/fullMergeHost";
+import type { FullMergeAssemblyInput, FullMergeStoredFile } from "../src/main/fullBrainMerge";
+import { DEFAULT_CONFIG, type ActionEvent, type ChatMessage, type ThoughtTrace } from "../src/shared/types";
 import type { FullMergeStartRequest } from "../src/shared/fullMerge";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 
@@ -26,6 +27,81 @@ afterEach(async () => {
 const hash = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
 const timestamp = "2026-10-01T00:00:00.000Z";
 const writeJson = async (path: string, value: unknown) => writeFile(path, JSON.stringify(value));
+
+it("projects exact host-only merge history with one final summary and preserves the per-row Stop boundary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-host-history-only-")); cleanup.push(root);
+  const parents = ["first-parent", "second-parent"].map(brainId =>
+    ({ brainId, name: brainId, ancestry: [], generationSha256: hash(brainId) }));
+  const sources = new Map<string, FullMergeStoredFile[]>();
+  for (const { brainId } of parents) {
+    const parent = join(root, brainId);
+    const ledger = await ConversationLedger.open(parent, brainId);
+    const reply = { id: `${brainId}-reply`, role: "brain", turnId: `${brainId}-turn`,
+      content: "Hello 🧠. The later suffix doesn't belong to the anchor.", createdAt: timestamp, attentionEpoch: 4 } satisfies ChatMessage;
+    const cut = "Hello 🧠.".length;
+    const action: ActionEvent = { id: `${brainId}-action`, brainId, chatTurnId: reply.turnId,
+      replyAnchor: { turnId: reply.turnId, messageId: reply.id, utf16Offset: cut, prefixSha256: hash(reply.content.slice(0, cut)) },
+      action: { kind: "tool", source: "brain", toolId: "fixture", action: "read", arguments: { opaqueId: "don't change" } },
+      state: "complete", createdAt: timestamp, updatedAt: timestamp };
+    const trace: ThoughtTrace = { id: `${brainId}-trace`, createdAt: timestamp, input: "fixture trace", seed: 1,
+      runtime: "adaptive-core", activatedConcepts: [], recalledIdeas: [],
+      driveScores: { novelty: 0, coherence: 0, curiosity: 0 }, branches: 1, selectedBranch: 0, steps: [], note: "fixture" };
+    try {
+      const conversation = ledger.append([{ kind: "message", value: reply }, { kind: "action", value: action }, { kind: "trace", value: trace }]);
+      await writeJson(join(parent, "brain.json"), { conversation });
+    } finally { ledger.close(); }
+    const path = "conversation/ledger.sqlite3", raw = await readFile(join(parent, path));
+    sources.set(brainId, [{ parentId: brainId, path, mode: 0o600, bytes: raw.length, sha256: hash(raw) }]);
+  }
+  const input: FullMergeAssemblyInput = {
+    targetBrainId: "host-merge-target", targetDirectory: join(root, "success"),
+    request: { operationId: "host-only-fixture", parentIds: parents.map(parent => parent.brainId), name: "Host merge",
+      config: DEFAULT_CONFIG },
+    parents, files: id => sources.get(id ?? "") ?? [], blobPath: () => { throw new Error("No blob should be read"); },
+    materializeParent: async id => join(root, id), reserve: async () => undefined, checkpoint: async () => undefined
+  };
+  await mkdir(join(input.targetDirectory, "merge"), { recursive: true });
+  const originalSummary = ConversationLedger.prototype.summary;
+  const projectionSummaries: number[] = [];
+  const summaryProbe = vi.spyOn(ConversationLedger.prototype, "summary").mockImplementation(function (this: ConversationLedger) {
+    const summary = originalSummary.call(this);
+    if (this.brainId === input.targetBrainId) projectionSummaries.push(summary.totalEntries);
+    return summary;
+  });
+  try {
+    const result = await adoptFullMergeHostState(input);
+    expect(projectionSummaries.filter(count => count > 0)).toEqual([6]);
+    expect(result).toMatchObject({ messageCount: 2, actionCount: 2, traceCount: 2, totalEntries: 6, attentionEpoch: 4 });
+    const ledger = await ConversationLedger.open(input.targetDirectory, input.targetBrainId);
+    try {
+      expect(ledger.integrity()).toEqual(result);
+      const entries = ledger.recentEvidence();
+      expect(entries.map(entry => entry.kind)).toEqual(["message", "action", "trace", "message", "action", "trace"]);
+      for (let index = 0; index < entries.length; index += 3) {
+        const message = entries[index]!.message!, action = entries[index + 1]!.action!;
+        expect(action.brainId).toBe(input.targetBrainId);
+        expect(entries[index + 2]?.trace?.input).toBe("fixture trace");
+        expect(action.replyAnchor).toMatchObject({ messageId: message.id, turnId: message.turnId,
+          prefixSha256: hash(message.content.slice(0, action.replyAnchor!.utf16Offset)) });
+      }
+    } finally { ledger.close(); }
+  } finally { summaryProbe.mockRestore(); }
+
+  const controller = new AbortController(), stop = new Error("fixture stop after first original row commit");
+  const originalAppend = ConversationLedger.prototype.appendRows;
+  const appendProbe = vi.spyOn(ConversationLedger.prototype, "appendRows").mockImplementation(function (this: ConversationLedger, rows) {
+    originalAppend.call(this, rows);
+    if (this.brainId === input.targetBrainId) controller.abort(stop);
+  });
+  const stopped = { ...input, targetDirectory: join(root, "stopped"), signal: controller.signal };
+  try {
+    await mkdir(join(stopped.targetDirectory, "merge"), { recursive: true });
+    await expect(adoptFullMergeHostState(stopped)).rejects.toBe(stop);
+    const partial = await ConversationLedger.open(stopped.targetDirectory, input.targetBrainId);
+    try { expect(partial.integrity()).toMatchObject({ totalEntries: 1, messageCount: 1, actionCount: 0 }); }
+    finally { partial.close(); }
+  } finally { appendProbe.mockRestore(); }
+});
 
 async function nativeFixture(root: string, id: string, name: string, parents?: Array<{ brainId: string }>) {
   const engine = join(root, "engine");

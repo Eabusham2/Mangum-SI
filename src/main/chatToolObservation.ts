@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import type { ActionEvent } from "../shared/types";
 import { actualTerminalToolOutcome } from "./completedActionEvidence";
+import { isBestWorkDeferredAgent } from "./bestWorkDeferredEffect";
+import { checkedUltraToolTiming, ultraToolTimingCanonical, type UltraToolTiming } from "../shared/ultraToolTiming";
+import { nativeImaginationObservationPointer } from "./nativeImaginationReceive";
 
 export interface ChatToolObservation {
   format: "omni-chat-tool-observation-v1";
@@ -15,6 +18,7 @@ export interface ChatToolObservation {
   payloadJson: string;
   payloadSha256: string;
   observationId: string;
+  ultraTiming?: Readonly<UltraToolTiming>;
 }
 
 /** Admission to a reader-side inbox is not proof of neural consumption. */
@@ -38,6 +42,26 @@ const hash = (value: string): string => createHash("sha256").update(value, "utf8
 const identity = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !value.includes("\0");
 const canonicalToolId = (value: string | undefined): string | undefined => value === "windows.files" ? "system.files" :
   value === "windows.powershell" ? "system.shell" : value;
+
+export function isSelectedQueuedEvolution(action: ActionEvent["action"]): boolean {
+  const { arguments: args } = action;
+  return action.source === "brain" && action.bestWorkInlineResult === true && action.bestWorkDeferredResult !== true &&
+    action.kind === "evolve" && action.action === "propose" && typeof args.objective === "string" &&
+    !!args.objective.trim() && !args.objective.includes("\0") && (
+    action.toolId === "brain.weights" && !!args.weightPatch && typeof args.weightPatch === "object" && !Array.isArray(args.weightPatch) ||
+    action.toolId === "source.self-modify" && args.candidateKind === "neural" && args.practice === true && !Object.hasOwn(args, "sourceEdits"));
+}
+
+/** Route eligibility only, never effect permission or a consumption receipt.
+ * Native imagination stays an `imagine` action, not a renamed tool. Its real
+ * terminal execution must still pass the same host/output/source checks. */
+export function liveNeuralObservationAction(action: ActionEvent["action"]): boolean {
+  return isBestWorkDeferredAgent(action) || isSelectedQueuedEvolution(action) || action.kind === "tool" || action.kind === "imagine" &&
+    action.toolId === "modality.imagine" && action.action === "generate" ||
+    action.source === "brain" && action.bestWorkInlineResult === true && (
+      action.kind === "agent" && action.toolId === "agent.fork" && action.action === "start" && action.arguments.backend === "helper" ||
+      action.kind === "learn" && action.arguments.inputs != null);
+}
 
 function jsonEstimate(value: unknown, path = new Set<object>()): number {
   if (value === null || typeof value === "boolean") return 5;
@@ -88,15 +112,21 @@ export function createChatToolObservation(
   admit: (estimatedAllocationBytes: number) => boolean
 ): ChatToolObservation | undefined {
   const execution = event.execution;
-  if (event.brainId !== brainId || event.action.kind !== "tool" || !["complete", "failed"].includes(event.state) ||
+  if (event.brainId !== brainId || !liveNeuralObservationAction(event.action) || !["complete", "failed"].includes(event.state) ||
       event.cancellationRequested || !event.neuralActionId || !/^[a-f0-9]{32}$/.test(event.neuralActionId) ||
-      !actualTerminalToolOutcome(execution) || !execution.finishedAt) return undefined;
+      !actualTerminalToolOutcome(execution) || event.state !== execution.state || !execution.finishedAt) return undefined;
   const toolId = event.action.toolId, action = event.action.action;
   const completedAt = execution.finishedAt;
   if (![brainId, turnId, event.id, execution.id, toolId, action, completedAt].every(identity) ||
       canonicalToolId(execution.toolId) !== canonicalToolId(toolId) || execution.action !== action || !Number.isFinite(Date.parse(completedAt)) ||
       execution.output !== output) throw new Error("Live tool observation lost its exact completed execution binding.");
-  const data = { ...(output === undefined ? { outputPresent: false } : { outputPresent: true, output }),
+  // A genuine native artifact already has an admitted immutable result file
+  // and exact host evidence. Do not duplicate its possibly huge canonical
+  // JSON/data URL into the live control channel. This small pointer is DATA;
+  // the worker must resolve its actual same-session committed file holder.
+  const observedOutput = event.action.kind === "imagine" && toolId === "modality.imagine" && action === "generate"
+      && execution.state === "complete" ? nativeImaginationObservationPointer(output) ?? output : output;
+  const data = { ...(observedOutput === undefined ? { outputPresent: false } : { outputPresent: true, output: observedOutput }),
     ...(execution.state === "failed" ? { executionState: "failed", dispatchStarted: true,
       ...(typeof execution.error === "string" ? { executionError: execution.error } : {}) } : {}) };
   // Both canonical payload and escaped RPC frame coexist briefly. Resource
@@ -107,9 +137,11 @@ export function createChatToolObservation(
   const payloadJson = canonicalJson(data), payloadSha256 = hash(payloadJson);
   const observation = { format: "omni-chat-tool-observation-v1" as const, brainId, turnId,
     neuralActionId: event.neuralActionId, actionEventId: event.id, executionId: execution.id,
-    toolId: toolId!, action: action!, completedAt, payloadJson, payloadSha256 };
+    toolId: toolId!, action: action!, completedAt, payloadJson, payloadSha256,
+    ...(execution.ultraTiming === undefined ? {} : { ultraTiming: checkedUltraToolTiming(execution.ultraTiming, { brainId, executionId: execution.id }) }) };
   return { ...observation, observationId: hash([observation.format, brainId, turnId, event.neuralActionId,
-    event.id, execution.id, toolId!, action!, completedAt, payloadSha256].join("\0")) };
+    event.id, execution.id, toolId!, action!, completedAt, payloadSha256,
+    ...(observation.ultraTiming ? [ultraToolTimingCanonical(observation.ultraTiming)] : [])].join("\0")) };
 }
 
 export function observationReceipt(value: unknown, expected: ChatToolObservation): ChatToolObservationReceipt {

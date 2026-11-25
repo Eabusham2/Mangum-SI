@@ -92,6 +92,26 @@ describe("ToolExecutor release gates", () => {
     );
   }
 
+  it("captures only main-selected Ultra native dispatch time and leaves ordinary terminal receipts unchanged", async () => {
+    await setPermission("system.files", "full");
+    service.ultraNativeToolTimingEnabled = vi.fn(async () => true);
+    service.authorizeInlineImagination = vi.fn(async () => undefined);
+    vi.spyOn(executor as unknown as { audit(...args: unknown[]): Promise<void> }, "audit").mockResolvedValue(undefined);
+    const dispatch = vi.spyOn(executor as unknown as { dispatch(...args: unknown[]): Promise<unknown> }, "dispatch")
+      .mockResolvedValue({ actual: "inert dispatch seam" });
+    const context = { actionEventId: "event", chatTurnId: "turn", nativeActionId: "a".repeat(32) };
+    const invocation = { brainId: brain.id, toolId: "system.files", action: "read", arguments: { path: "inert" } };
+    const completed = vi.fn(async () => undefined);
+    const timed = await executor.execute(invocation, undefined, "turn", completed, context);
+    expect(timed.state).toBe("complete");
+    expect(timed.ultraTiming).toMatchObject({ brainId: brain.id, executionId: timed.id });
+    expect(timed.ultraTiming!.elapsedMicros).toBe(timed.ultraTiming!.completedMicros - timed.ultraTiming!.dispatchMicros);
+    service.ultraNativeToolTimingEnabled = vi.fn(async () => false);
+    const ordinary = await executor.execute(invocation, undefined, "turn", completed, context);
+    expect(ordinary.state).toBe("complete"); expect(ordinary).not.toHaveProperty("ultraTiming");
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it("blocks Off tools before dispatch and records a failed audit event", async () => {
     const target = join(temporaryRoot, "off-secret.txt");
     await writeFile(target, "must not be returned");
@@ -119,6 +139,20 @@ describe("ToolExecutor release gates", () => {
       paths: { path: target },
       error: "This tool is disabled for the current brain."
     });
+  });
+
+  it("opens a side chat only for a current native chat action", async () => {
+    const open = vi.fn(async () => ({ opened: true as const, sideChatId: "private-panel" }));
+    service.authorizeInlineImagination = vi.fn(async () => undefined);
+    vi.spyOn(executor as unknown as { audit(...args: unknown[]): Promise<void> }, "audit").mockResolvedValue(undefined);
+    executor.setSideChatOpener(open);
+    const invocation = { brainId: brain.id, toolId: "studio.side-chat", action: "open", arguments: { question: "Question" } };
+    expect((await executor.execute(invocation)).state).toBe("failed");
+    expect(open).not.toHaveBeenCalled();
+    const result = await executor.execute(invocation, undefined, "turn", vi.fn(async () => undefined),
+      { actionEventId: "event", chatTurnId: "turn", nativeActionId: "c".repeat(32) });
+    expect(result.state, result.error).toBe("complete");
+    expect(open).toHaveBeenCalledExactlyOnceWith(brain.id, "Question");
   });
 
   it("uses a visible thirty-second Ask approval window by default", async () => {
@@ -400,7 +434,7 @@ describe("ToolExecutor release gates", () => {
     expect(JSON.stringify(detail)).not.toContain("private phrase");
   });
 
-  it("opens the local creativity workspace without external authority and audits it", async () => {
+  it("rejects retired creativity navigation without producing a workspace result", async () => {
     const execution = await executor.execute({
       brainId: brain.id,
       toolId: "studio.ui",
@@ -411,23 +445,19 @@ describe("ToolExecutor release gates", () => {
     expect(execution).toMatchObject({
       toolId: "studio.ui",
       action: "open-creativity",
-      state: "complete",
-      output: {
-        workspace: "creativity",
-        view: "imagine",
-        local: true,
-        reversible: true
-      }
+      state: "failed",
+      error: expect.stringContaining("workspace was retired")
     });
+    expect(execution.output).toBeUndefined();
     expect(execution.approvalToken).toBeUndefined();
     const saved = await repository.get(brain.id);
     expect(saved.journal?.at(-1)).toMatchObject({
       kind: "tool",
-      summary: "studio.ui.open-creativity: complete."
+      summary: "studio.ui.open-creativity: failed."
     });
     expect(saved.traces.at(-1)?.steps).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ stage: "tool-permission", value: "complete" }),
+        expect.objectContaining({ stage: "tool-permission", value: "failed" }),
         expect.objectContaining({
           stage: "tool-invocation",
           detail: expect.stringContaining("studio.ui.open-creativity")

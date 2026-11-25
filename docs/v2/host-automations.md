@@ -2,9 +2,8 @@
 
 ## Contract and scope
 
-R164 in REQUEST_VERBATIM.md and T1.5 in FEATURE_MATRIX.md ask for reusable,
-timed, stimulus-driven actions that do not wait for neural decoding. The host
-now interprets an explicit versioned action file through the existing
+Reusable, timed, stimulus-driven actions can run without waiting for neural
+decoding. The host interprets an explicit versioned action file through the existing
 ToolExecutor. It does not load a brain, fabricate a neural tool turn, install a
 hidden task prompt, replace Active mode, or introduce another model.
 
@@ -15,6 +14,8 @@ and the narrow existing IPC/repository/learning-workspace hooks.
 
 The supported interpreter has sequential typed tool steps, delegated scripts,
 timed waits, conditions, and explicit input/event/prior-result data references.
+Model-authored [event watches](event-triggers.md) can hand observed events to
+an activated action file through the existing schedule delivery.
 An existing shell, code, MCP or plugin adapter can be a step; it keeps that
 adapter's actual current policy. `script-delegate` is a descriptive style, not
 a second unpermissioned runner or a grant to call arbitrary host APIs.
@@ -195,11 +196,6 @@ Recorded verification, not trained-model qualification:
   one targeted case; the two affected service/portability files passed19/19.
   Final Node TypeScript and whitespace checks passed at this handoff. No old
   native Load/curriculum fixture was repeated.
-- Root separately reports eight presentation/draft checks, Web TypeScript,
-  and [synthetic native-Electron UI checks](action-plugin-ui-visual.md),
-  including pending step75, outer/nested approval, schedule edit/decline and
-  explicitly acknowledged Skip. Synthetic host gateways do not prove real
-  provider cancellation or native learned tool authorship.
 
 Remaining distinct qualifications: real OS/provider/plugin cancellation and
 third-party effect deduplication, packaged Windows/Linux process measurements,

@@ -19,6 +19,7 @@
 .plugin-manager__error { padding:10px 12px; color:var(--text); background:color-mix(in srgb, var(--danger) 18%, var(--surface)); border-radius:8px; overflow-wrap:anywhere; }
 .plugin-approval-review { display:grid; gap:8px; min-width:0; padding:10px; border:1px solid var(--accent); border-radius:8px; background:var(--accent-soft); }
 .plugin-approval-review pre { box-sizing:border-box; max-width:100%; max-height:220px; margin:0; padding:9px; overflow:auto; color:var(--text); background:var(--canvas); border-radius:6px; font:12px/1.45 ui-monospace, monospace; }
+.plugin-approval-review code { overflow-wrap:anywhere; }
 @media (max-width:720px) { .plugin-manager__layout { grid-template-columns:minmax(0, 1fr); } .plugin-manager select { width:100%; margin-left:0; } .plugin-manager label { align-items:flex-start; flex-direction:column; } }
 @container (max-width:720px) { .plugin-manager__layout { grid-template-columns:minmax(0,1fr); } .plugin-manager select { width:100%; margin-left:0; } .plugin-manager label { align-items:flex-start; flex-direction:column; } }
 .plugin-manager label.plugin-manager__check { flex-direction:row; align-items:flex-start; }

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { InheritedTaskFileAdoptionReceipt, InheritedTaskFileReadResult, InheritedTaskFileReference,
   InheritedTaskFileReview, InheritedTaskFileReviewBody } from "../shared/inheritedTaskFiles";
 import type { ChatMessage, ToolPermissionRecord } from "../shared/types";
-import type { ChatTaskAttachmentHandle } from "../shared/taskAttachments";
+import type { ChatTaskAttachmentHandle, ChatTaskMediaSelection } from "../shared/taskAttachments";
 import { TaskAttachmentStore, taskAttachmentManifestSha256, canonicalTaskAttachmentValue, validatedTaskAttachmentSource } from "./taskAttachmentStore";
 import { TaskAttachmentReadVerifier } from "./taskAttachmentReadVerifier";
 import { InheritedTaskFileReviewStore, inheritedTaskReviewFingerprint } from "./inheritedTaskFileReviewStore";
@@ -116,9 +116,9 @@ export class InheritedTaskFiles {
   async reviewedAccess(brainId: string, turnId: string, action: string, args: Record<string, unknown>,
     signal?: AbortSignal): Promise<{ revision: string } | undefined> {
     const lease = this.leases.get(key(brainId, turnId));
-    if (!lease || !["list", "read"].includes(action)) return undefined;
+    if (!lease || !["list", "read", "inspect"].includes(action)) return undefined;
     await this.recheck(lease, undefined, signal);
-    if (action === "read") {
+    if (action === "read" || action === "inspect") {
       const attachmentId = typeof args.attachmentId === "string" ? args.attachmentId
         : lease.closure.files.length === 1 ? lease.closure.files[0]!.row.id : undefined;
       const file = lease.closure.files.find(file => file.row.id === attachmentId);
@@ -127,7 +127,7 @@ export class InheritedTaskFiles {
     }
     return { revision: inheritedTaskFileHash({ reviewSha256: lease.receipt.reviewSha256,
       receiptSha256: lease.receipt.receiptSha256, executionId: lease.context.executionId,
-      turnId, action, attachmentId: action === "read" ? args.attachmentId ?? null : null }) };
+      turnId, action, attachmentId: action !== "list" ? args.attachmentId ?? null : null }) };
   }
   /** Trusted-user metadata lookup only. Never exposed as a model tool, file-byte read, binding or adoption. */
   async historicalFileHandlesForUser(brainId: string, attachmentIds: readonly string[]): Promise<ChatTaskAttachmentHandle[]> {
@@ -196,6 +196,27 @@ export class InheritedTaskFiles {
           ![lease.context.frontier.turnId, lease.context.sourceTurnId].includes(message.inputReceipt.turnId))) throw new Error("Inherited task attachment presentation changed its original accepted input.");
     const taskAttachmentIds = handles.map(handle => handle.id);
     return { ...message, taskAttachmentIds, ...(message.inputReceipt ? { inputReceipt: { ...message.inputReceipt, taskAttachmentIds } } : {}) };
+  }
+
+  async inspect(brainId: string, turnId: string, attachmentId: string, signal?: AbortSignal):
+    Promise<Pick<ChatTaskMediaSelection, "attachment" | "inheritedTask">> {
+    const lease = this.leases.get(key(brainId, turnId)), file = lease?.closure.files.find(file => file.row.id === attachmentId);
+    if (!lease || !file) throw new Error("This retired media is not disclosed and adopted for the actual current inherited task.");
+    await this.recheck(lease, file, signal);
+    const current = publicHandle(file.row);
+    if (!["image", "audio", "video"].includes(current.kind)) throw new Error("Inspect selects one whole attached image, audio clip, or video; use read for file bytes.");
+    const path = join(this.options.root(brainId), "attachments", "blobs", `${file.row.content_sha256}.data`);
+    await this.verifier.withVerifiedFile({ path, contentSha256: file.row.content_sha256, bytes: file.row.bytes,
+      authorityKey: inheritedTaskFileHash({ brainId, executionId: lease.context.executionId, reviewSha256: lease.receipt.reviewSha256,
+        inputSha256: lease.context.inputSha256, manifestSha256: file.row.manifest_sha256, sourceSha256: file.row.source_sha256 }) },
+    () => this.recheck(lease, file, signal), async () => undefined, signal);
+    await this.recheck(lease, file, signal);
+    return { attachment: { brainId, turnId: file.disclosure.originalBinding.turnId, attachmentId: current.id,
+      displayName: current.displayName, kind: current.kind, mimeType: current.mimeType,
+      contentSha256: current.contentSha256, manifestSha256: current.manifestSha256, bytes: current.bytes,
+      relativePath: `attachments/blobs/${current.contentSha256}.data` },
+    inheritedTask: { executionId: lease.context.executionId, reviewSha256: lease.receipt.reviewSha256,
+      originalBinding: structuredClone(file.disclosure.originalBinding), custody: "retired" } };
   }
 
   async read(brainId: string, turnId: string, attachmentId: string, offset = 0, maxBytes = 64 * 1024, signal?: AbortSignal, entryPath?: string): Promise<InheritedTaskFileReadResult> {

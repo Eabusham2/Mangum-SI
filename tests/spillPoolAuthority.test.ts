@@ -118,3 +118,33 @@ it("uses the same exact float signature as the native quota consumer", () => {
   expect(spillSelectionSignature({ deviceId: "storage:a", enabled: true, mode: "manual", percent: 37.5, autoIncrease: false }))
     .toBe("native-spill-selection-1:1bee182426d8261e2e7dab20a3fd03738032066a13b15018711acddfe3b14e23");
 });
+
+it("refreshes actual drive placement rates from read/write observations without new grants", async () => {
+  const { authority, paths, topology, reader } = await fixture();
+  await authority.selected([paths[0]!], topology, "brain");
+  const measured = { bytesPerSecond: 1200, sampleBytes: 4096, runs: 3, medianNanoseconds: 1000,
+    measuredAt: topology.measuredAt, scope: "durable-file-write" as const };
+  for (const device of topology.devices) {
+    device.measurement = measured;
+    device.readMeasurement = { ...measured, bytesPerSecond: 600, scope: "file-read" };
+  }
+  await authority.observeVolumes(topology);
+  expect(reader.prepare("SELECT rate FROM drive_pools WHERE path=?").get(paths[0]!)?.rate).toBe(400);
+  expect(reader.prepare("SELECT * FROM drive_pools").all()).toHaveLength(1);
+  expect(reader.prepare("SELECT * FROM drive_access").all()).toHaveLength(1);
+  // Discovery without a new sample preserves the useful observed rate.
+  for (const device of topology.devices) { delete device.measurement; delete device.readMeasurement; }
+  await authority.observeVolumes(topology);
+  expect(reader.prepare("SELECT rate FROM drive_pools").get()?.rate).toBe(400);
+});
+
+it("does not apply a fast observation to a replaced backing directory", async () => {
+  const { authority, paths, topology, reader } = await fixture();
+  await authority.selected([paths[0]!], topology, "brain");
+  const row = reader.prepare("SELECT backing_path FROM drive_pools").get() as { backing_path: string };
+  await rename(row.backing_path, `${row.backing_path}-old`); await mkdir(row.backing_path);
+  topology.devices[0]!.measurement = { bytesPerSecond: 1_000_000, sampleBytes: 4096, runs: 3,
+    medianNanoseconds: 1000, measuredAt: topology.measuredAt, scope: "durable-file-write" };
+  await authority.observeVolumes(topology);
+  expect(reader.prepare("SELECT rate FROM drive_pools").get()?.rate).toBe(0);
+});

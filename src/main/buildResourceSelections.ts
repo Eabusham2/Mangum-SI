@@ -13,6 +13,8 @@ export interface StoredBuildResourceSelection extends BuildResourceSelection {
   brainId?: string;
   runtimeJobId?: string;
   manifestId?: string;
+  /** A later Learn task owns the same source custody as an initial Build. */
+  learningTaskId?: string;
 }
 
 interface StoredSelectionDocument {
@@ -23,7 +25,7 @@ interface StoredSelectionDocument {
 function cloneSelection(
   selection: StoredBuildResourceSelection
 ): StoredBuildResourceSelection {
-  return { ...selection, paths: [...selection.paths] };
+  return { ...selection, paths: [...selection.paths], ...(selection.starterMaterial ? { starterMaterial: { ...selection.starterMaterial } } : {}) };
 }
 
 function validateSelection(value: unknown): StoredBuildResourceSelection {
@@ -31,12 +33,16 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
     throw new Error("A pending Build resource is invalid.");
   }
   const selection = value as Record<string, unknown>;
+  const starter = selection.starterMaterial as Record<string, unknown> | undefined;
   if (
     typeof selection.id !== "string" ||
     !SAFE_ID.test(selection.id) ||
     !["files", "folder"].includes(String(selection.kind)) ||
     typeof selection.label !== "string" ||
     !selection.label.trim() ||
+    (starter !== undefined && (!starter || typeof starter !== "object" || Array.isArray(starter) ||
+      Object.keys(starter).sort().join(",") !== "id,tier" || typeof starter.id !== "string" ||
+      !SAFE_ID.test(starter.id) || !["small", "medium", "large"].includes(String(starter.tier)))) ||
     selection.label.length > 512 ||
     !Number.isSafeInteger(selection.itemCount) ||
     Number(selection.itemCount) < 1 ||
@@ -64,7 +70,9 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
     (selection.runtimeJobId !== undefined &&
       (typeof selection.runtimeJobId !== "string" || !SAFE_ID.test(selection.runtimeJobId))) ||
     (selection.manifestId !== undefined &&
-      (typeof selection.manifestId !== "string" || !SAFE_ID.test(selection.manifestId)))
+      (typeof selection.manifestId !== "string" || !SAFE_ID.test(selection.manifestId))) ||
+    (selection.learningTaskId !== undefined &&
+      (typeof selection.learningTaskId !== "string" || !SAFE_ID.test(selection.learningTaskId)))
   ) {
     throw new Error("A pending Build resource is invalid.");
   }
@@ -73,7 +81,7 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
   const runtimeJobId = selection.runtimeJobId as string | undefined;
   const manifestId = selection.manifestId as string | undefined;
   if (
-    (state === "selected" && (brainId || runtimeJobId || manifestId)) ||
+    (state === "selected" && (brainId || runtimeJobId || manifestId || selection.learningTaskId)) ||
     (state !== "selected" && !brainId) ||
     (state === "retryable" && runtimeJobId) ||
     ((state === "training" || state === "complete") && !manifestId)
@@ -84,6 +92,7 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
     id: selection.id,
     kind: selection.kind as BuildResourceSelection["kind"],
     label: selection.label,
+    ...(starter ? { starterMaterial: { id: String(starter.id), tier: starter.tier as import("../shared/starterMaterials").StarterMaterialTier } } : {}),
     itemCount: Number(selection.itemCount),
     ...(selection.bytes !== undefined ? { bytes: Number(selection.bytes) } : {}),
     ...(selection.fileCount !== undefined
@@ -97,7 +106,8 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
     ...(runtimeJobId
       ? { runtimeJobId }
       : {}),
-    ...(manifestId ? { manifestId } : {})
+    ...(manifestId ? { manifestId } : {}),
+    ...(selection.learningTaskId ? { learningTaskId: selection.learningTaskId as string } : {})
   };
 }
 
@@ -127,6 +137,7 @@ export class BuildResourceSelectionStore {
         brainId: _brainId,
         runtimeJobId: _runtimeJobId,
         manifestId: _manifestId,
+        learningTaskId: _learningTaskId,
         ...selection
       }) => ({
         ...selection
@@ -161,9 +172,21 @@ export class BuildResourceSelectionStore {
     return deleted;
   }
 
+  /** Atomically retire only unclaimed selections; initial learning retains its source custody. */
+  async deleteSelected(id: string): Promise<StoredBuildResourceSelection | undefined> {
+    await this.initialize();
+    const selection = this.selections.get(id);
+    if (!selection) return undefined;
+    if (selection.state !== "selected") throw new Error("Initial learning already owns this material; it cannot be detached now.");
+    this.selections.delete(id);
+    await this.persist();
+    return cloneSelection(selection);
+  }
+
   async claim(id: string, brainId: string): Promise<StoredBuildResourceSelection> {
     if (!SAFE_ID.test(brainId)) throw new Error("Invalid Build brain id.");
     return this.update(id, (selection) => {
+      if (selection.learningTaskId) throw new Error("A Learn task already owns this selected material.");
       if (
         selection.state !== "selected" &&
         (selection.state !== "preparing" || selection.brainId !== brainId)
@@ -176,6 +199,26 @@ export class BuildResourceSelectionStore {
         brainId,
         updatedAt: new Date().toISOString()
       };
+    });
+  }
+
+  async claimForLearning(id: string, brainId: string, taskId: string): Promise<StoredBuildResourceSelection> {
+    if (!SAFE_ID.test(brainId) || !SAFE_ID.test(taskId)) throw new Error("Invalid learning source owner.");
+    return this.update(id, selection => {
+      if (selection.state !== "selected" && (selection.brainId !== brainId || selection.learningTaskId !== taskId))
+        throw new Error("Another Build or Learn task already owns this selected material.");
+      return { ...selection, brainId, learningTaskId: taskId,
+        state: selection.state === "selected" ? "preparing" : selection.state, updatedAt: new Date().toISOString() };
+    });
+  }
+
+  /** Only a failed task admission can return its never-prepared new claim. */
+  async releaseLearningClaim(id: string, brainId: string, taskId: string): Promise<void> {
+    await this.update(id, selection => {
+      if (selection.brainId !== brainId || selection.learningTaskId !== taskId || selection.state !== "preparing" || selection.manifestId || selection.runtimeJobId)
+        throw new Error("The learning source claim is no longer provisional.");
+      const { brainId: _brainId, learningTaskId: _taskId, ...retained } = selection;
+      return { ...retained, state: "selected", updatedAt: new Date().toISOString() };
     });
   }
 

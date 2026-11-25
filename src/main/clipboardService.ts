@@ -142,7 +142,7 @@ export class ClipboardService {
       const monitor = setInterval(() => { void this.dependencies.checkResources(brainId, maximum * 12 + 32 * 1024 * 1024, "isolated host clipboard read", pids).catch(error => controller.abort(error)); }, 100); monitor.unref();
       try {
         const page = await this.dependencies.host.read(continued ? { afterBytes: continued.offset, prefixSha256: continued.prefixSha256! } : undefined, maximum,
-          { signal, onSpawn: pid => { pids.push(pid); void this.dependencies.checkResources(brainId, maximum * 12 + 32 * 1024 * 1024, "host clipboard helper", pids).catch(error => controller.abort(error)); } });
+          { brainId, signal, onSpawn: pid => { pids.push(pid); void this.dependencies.checkResources(brainId, maximum * 12 + 32 * 1024 * 1024, "host clipboard helper", pids).catch(error => controller.abort(error)); } });
         await requireCurrent(); const provenance = { kind: "host-os-clipboard" as const, capturedAt: page.capturedAt, adapter: page.adapter };
         const receipt: ClipboardReadReceipt = { format: CLIPBOARD_FORMAT, version: 1, action: "read", requestId, scope, state: page.complete ? "complete" : "partial", contentType: "text/plain",
           text: page.text, chunkBytes: page.bytes, chunkSha256: page.chunkSha256, complete: page.complete, provenance,
@@ -172,7 +172,7 @@ export class ClipboardService {
       const monitor = setInterval(() => { void this.dependencies.checkResources(brainId, payload.contentBytes * 6 + 32 * 1024 * 1024, "isolated host clipboard mutation", pids).catch(error => controller.abort(error)); }, 100); monitor.unref();
       let result;
       try {
-        const hostContext = { signal, onSpawn: (pid: number): void => { pids.push(pid); void this.dependencies.checkResources(brainId, payload.contentBytes * 6 + 32 * 1024 * 1024, "host clipboard helper", pids).catch(error => controller.abort(error)); },
+        const hostContext = { brainId, signal, onSpawn: (pid: number): void => { pids.push(pid); void this.dependencies.checkResources(brainId, payload.contentBytes * 6 + 32 * 1024 * 1024, "host clipboard helper", pids).catch(error => controller.abort(error)); },
           onRetainedHolder: (holder: HostClipboardHolderLease): void => this.retainHolder(brainId, payload.contentBytes, holder), beforeDispatch: async (): Promise<void> => {
           await requireCurrent(); const journal = await ClipboardStore.open(root, brainId); try { journal.dispatched(requestId); dispatched = true; } finally { journal.close(); } await requireCurrent(); } };
         result = action === "write" ? await this.dependencies.host.write(text, hostContext) : await this.dependencies.host.clear(hostContext);

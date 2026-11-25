@@ -18,6 +18,8 @@ const DOCUMENT_AND_DATASET_EXTENSIONS = [
   "odp",
   "txt",
   "md",
+  "canvas",
+  "base",
   "mdx",
   "rst",
   "html",
@@ -35,6 +37,7 @@ const DOCUMENT_AND_DATASET_EXTENSIONS = [
   "sqlite3",
   "db",
   "zip",
+  "skill",
   "tar",
   "tgz",
   "gz",
@@ -61,7 +64,8 @@ const DOCUMENT_AND_DATASET_EXTENSIONS = [
   "scss",
   "yaml",
   "yml",
-  "toml"
+  "toml", "markdown", "sh", "bash", "zsh", "fish", "ps1", "psm1",
+  "rb", "r", "lua", "pl", "ini", "cfg", "conf", "svg", "xml", "tex"
 ] as const;
 
 export const IMAGE_UPLOAD_EXTENSIONS = [
@@ -130,7 +134,7 @@ export const EXPERIENCE_UPLOADS: Record<
   ExperienceUploadDescriptor
 > = {
   files: {
-    title: "Choose documents, datasets, code, images, audio, or video to learn",
+    title: "Choose documents, datasets, skills, code, images, audio, or video to learn",
     filterName: "Supported learning material",
     extensions: [...new Set([
       ...DOCUMENT_AND_DATASET_EXTENSIONS,
@@ -138,7 +142,7 @@ export const EXPERIENCE_UPLOADS: Record<
       ...AUDIO_UPLOAD_EXTENSIONS,
       ...VIDEO_UPLOAD_EXTENSIONS
     ])],
-    shortLabel: "files and media"
+    shortLabel: "files, media and skills"
   },
   images: {
     title: "Choose images to learn",

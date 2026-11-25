@@ -4,8 +4,11 @@ import hashlib
 import json
 import math
 import re
+import sys
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache, wraps
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -14,10 +17,14 @@ from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .acceleration import acceleration_enabled
 from .config import OmniConfig
+from .native_projection_construction import construct_native_projection, construct_native_cortical_region, native_neural_activity
 from .native_action_protocol import structural_schema, validate_structural_value
 from .utf8_text_boundary import Utf8TextBoundary
-from .generation_cursor import NativeGenerationCursor, NativeGenerationSuspended
+from .generation_cursor import NativeGenerationCursor, NativeGenerationSuspended, validate_exact_memory_context
+from .generation_invocation import GenerationMetadataOwner
+from .ponder_frontier import NativeActivitySuspended
 from .working_attention_paging import (
     PagedTensorSequence,
     SavedActivityTensor,
@@ -33,9 +40,11 @@ from .native_core_paging import (
     current_native_core_pager,
     paged_projection_call,
 )
-from .packed_collective_hooks import defer_packed_rows, packed_row_owner, current_packed_row_owner, packed_derivative_collective_active
+from .packed_collective_hooks import (defer_packed_rows, packed_row_owner, current_packed_row_owner,
+    packed_derivative_collective_active, capture_packed_derivative_binding, activate_packed_derivative_binding)
 from .parameter_diagnostics import packed_diagnostic_write
 from .packed_connections import (
+    CONTACT_ROW_BUCKET,
     CONNECTION_STATE_VERSION,
     CONNECTION_STRENGTH_MAX,
     connection_strengths,
@@ -45,14 +54,52 @@ from .packed_connections import (
     PooledParallelConnections,
 )
 from .packed_native_kernel import packed_forward_i8, packed_input_gradient_f32
+from . import packed_native_kernel as _packed_kernel
+from . import standard_cpu_swiglu as _paired_swiglu
+from . import standard_metal_residual_rms as _residual_rms
+from . import standard_metal_rotary as _paired_rotary
 from .regional_execution import regional_block_call
 from .decoder_path_execution import capture_decoder_prefill, measured_isolated_prefill
+from .exact_prefix_reuse import restore_exact_prefill, remember_exact_prefill
+from .prefix_feature_bank import begin_feature_prefill
+from .cached_activity_snapshot import retire_activity_siblings
 from .cached_decoder_execution import cached_sampling_operation
 from .cached_whole_operation_auto import reusable_cached_sampling_operation
 from .prefill_whole_operation_auto import full_prefix_sampling_operation
 from .forward_whole_operation_auto import measured_full_forward
-from .native_token_sampling import sample_native_token
+from .native_token_sampling import sample_native_token, single_token_host_read
 from .reply_execution_planner import dispatch_reply_sample, world_callback
+from .expert_activation import (EXPERT_ACTIVATION_POLICY, overlapping_expert_gates,
+    expert_activation_selection, _ADDITIONAL_EXPERT_SAMPLING)
+from .residual_loop import (current_layer_loop_policy, decoder_layer_loop_policy, layer_loop_identity,
+    layer_loop_scope, run_cached_layer_stack, run_full_layer_stack)
+
+
+_NATIVE_PACKED_INITIALIZATION = ContextVar("omni_native_packed_initialization_generator", default=None)
+
+
+def _ultra_decoder_read(method):
+    """Opt-in real domain compute lease; ordinary tiers import no Ultra code."""
+    @wraps(method)
+    def scoped(self, *args, **kwargs):
+        if hasattr(self, "_ultra_native_cortical_registry"):
+            from .ultra_native_cortical_runtime import execution_read
+            with execution_read(self, kind="forward"):
+                return method(self, *args, **kwargs)
+        return method(self, *args, **kwargs)
+    return scoped
+
+
+@contextmanager
+def native_packed_initialization(generator):
+    """Explicit opt-in local constructor RNG; ordinary tiers keep their draws."""
+    if not isinstance(generator, torch.Generator) or generator.device.type != "cpu":
+        raise ValueError("native packed initialization needs an owned CPU generator")
+    token = _NATIVE_PACKED_INITIALIZATION.set(generator)
+    try:
+        yield
+    finally:
+        _NATIVE_PACKED_INITIALIZATION.reset(token)
 
 
 ACTION_KINDS = (
@@ -534,6 +581,62 @@ def _quantize_activation_int8(
     return quantized, scale
 
 
+_ORIGINAL_ROUTE_QUANTIZER = _quantize_activation_int8
+_ROUTER_PROJECTION_GROUP = ContextVar("omni_private_router_projection_group", default=None)
+
+
+class _RouterProjectionGroup:
+    # TensorFold's grouped routed rows stage their common activity once.
+    # Here only the short-lived input encoding is shared; the individual
+    # packed leaves still run their own exact owner reads, contacts and output.
+    __slots__ = ("inputs", "projection", "version", "encoding", "quiet")
+
+    def __init__(self, inputs, quiet):
+        self.inputs, self.quiet = inputs, quiet
+        self.projection = self.version = self.encoding = None
+
+    def encode(self, inputs, owner):
+        if (inputs is not self.inputs or owner is not self.projection
+                or _quantize_activation_int8 is not _ORIGINAL_ROUTE_QUANTIZER or not self.quiet()):
+            self.encoding = None
+            return _quantize_activation_int8(inputs)
+        version = inputs._version
+        if self.version != version or self.encoding is None:
+            self.version, self.encoding = version, _quantize_activation_int8(inputs)
+        return self.encoding
+
+
+def _packed_router_logits(projections, inputs):
+    if (not acceleration_enabled() or torch.is_grad_enabled() or _ROUTER_PROJECTION_GROUP.get() is not None
+            or len(projections) < 3 or type(inputs) is not torch.Tensor or inputs.ndim != 2
+            or inputs.is_inference() or inputs.dtype != torch.float32 or not 0 < inputs.numel() <= 16384
+            or inputs.device.type not in {"cpu", "mps", "cuda", "xpu"}
+            or any(type(projection) is not PackedAdaptiveBitLinear or projection.out_features != 1
+                for projection in projections)):
+        return torch.cat([projection(inputs) for projection in projections], dim=-1)
+    from .exact_prefix_reuse import _autocast_active, _modes_clear
+    from .trusted_backend_extensions import ordinary_native_observers_qualified
+
+    def quiet():
+        return (ordinary_native_observers_qualified() and sys.getprofile() is None and sys.gettrace() is None
+            and getattr(sys, "monitoring", None) is None and _modes_clear() and not _autocast_active()
+            and torch.autograd.forward_ad._current_level < 0 and not torch.autograd._profiler_enabled())
+
+    if not quiet():
+        return torch.cat([projection(inputs) for projection in projections], dim=-1)
+    group = _RouterProjectionGroup(inputs, quiet)
+    token = _ROUTER_PROJECTION_GROUP.set(group)
+    try:
+        outputs = []
+        for projection in projections:
+            group.projection = projection
+            outputs.append(projection(inputs))
+        return torch.cat(outputs, dim=-1)
+    finally:
+        group.encoding = group.projection = None
+        _ROUTER_PROJECTION_GROUP.reset(token)
+
+
 PACKED_INTEGER_INPUT_BLOCK = 256
 
 
@@ -541,10 +644,120 @@ PACKED_INTEGER_INPUT_BLOCK = 256
 
 def _native_packed_projection(function, activity, signs, states, width, rows, owner, *, transpose=False):
     """Direct packed backend, or an admitted raw-packed CPU transfer tile."""
+    accelerated = acceleration_enabled()
+    if accelerated and owner is not None and "_owned_staged_readout_projection" in vars(owner):
+        from .staged_readout_projection import prepared_readout_projection
+        prepared = prepared_readout_projection(function, activity, signs, states, width, rows, owner, transpose=transpose)
+        if prepared is not None: return prepared
+    if accelerated and owner is not None and not transpose and activity.device.type == "cuda":
+        # Only the measured cached-layer owner may retain the integer rows on
+        # CUDA/ROCm. Unqualified, ordinary and floating operations stay literal.
+        resident = sys.modules.get(__package__ + ".cached_decoder_native")
+        if resident is not None:
+            projected = resident.maybe_resident_cached_projection(function, activity, signs, states, width, rows,
+                owner, transpose=transpose)
+            if projected is not None:
+                return projected
+    _auto_policy = getattr(getattr(owner, "_native_core_pager", None), "shared_resource_policy", None)
+    _measure_original = False
+    _routing_allowed = True
+    if accelerated and owner is not None and (getattr(_auto_policy, "_cooperative_projection_auto", False)
+                                              or getattr(_auto_policy, "_cooperative_cpu_winners", False)):
+        from .operation_auto_registry import PRIVATE_OPERATION
+        from .regional_execution import _ACTIVE_REGIONAL
+        from .trusted_backend_extensions import current_backend_fingerprint
+        private_operation = PRIVATE_OPERATION.get()
+        if private_operation and getattr(_auto_policy, "_cooperative_projection_auto", False) is True:
+            # Only an explicitly opened fitted scope loads this module. The
+            # private guard stays active; this cannot train or re-price a plan.
+            fitted = sys.modules.get(__package__ + ".fitted_standard_projection")
+            if fitted is not None:
+                selected = fitted.replay_fitted_projection(function, activity, signs, states,
+                    width, rows, owner, transpose=transpose)
+                if selected is not None: return selected
+        _routing_allowed = (not private_operation and _ACTIVE_REGIONAL.get() is None
+                            and current_backend_fingerprint() is None)
+        _routing_manager = getattr(_auto_policy, "device_resources", None)
+        if _routing_allowed and _routing_manager is not None:
+            _routing_allowed = ((_routing_manager.settings.get("regionalExecution") or {}).get("enabled") is not True)
+            _provider = getattr(_routing_manager, "regional_execution_provider", None)
+            if _routing_allowed and callable(_provider):
+                _routing_allowed = _provider().get("active") is not True
+    if accelerated and owner is not None and getattr(_auto_policy, "_cooperative_projection_auto", False) is True:
+        from .packed_native_kernel import is_original_standard_operator
+        from .operation_auto_registry import PRIVATE_OPERATION
+        from .trusted_backend_extensions import current_backend_fingerprint
+        _measure_original = (_routing_allowed and not PRIVATE_OPERATION.get() and current_backend_fingerprint() is None
+                             and is_original_standard_operator(function))
+    if _measure_original:
+        hint = owner.__dict__.get("_cooperative_cpu_projection")
+        if (activity.device.type == "cpu" and hint is not None
+                and hint.get("measured_search") is not None and hint["policy"] is _auto_policy
+                and hint.get("cpu_row_workers", 1) == 1
+                and (hint.get("cpu_row_allowance") is None or hint["cpu_row_allowance"] == torch.get_num_threads())
+                and hint["settings"] is _auto_policy.device_resources.settings
+                and hint["pager"] is owner._native_core_pager
+                and hint["geometry"] == (activity.shape[0], width, rows)
+                and hint["function"] is function and hint["code"] is getattr(function, "__code__", None)
+                and hint.get("dtype", torch.int8) == activity.dtype
+                and hint.get("transpose", False) == transpose and hint["uses"] < hint["cadence"]):
+            hint["uses"] += 1
+            # Stay inside the original chosen CPU row. Do not move any
+            # audits, Stop, or live contact reads ahead of other rows.
+            if (_packed_kernel._STANDARD_DECODE_TARGET and hint.get("cpu_only_leaf") is True
+                    and rows == PACKED_TERNARY_OUTPUT_BLOCK and hint["geometry"][0] == 1
+                    and function is _packed_kernel._ORIGINAL_STANDARD_I8_OPERATOR
+                    and (leaf_rows := _packed_kernel._STANDARD_CPU_ONLY_AUTO_LEAF_OUTPUTS.get(width)) is not None
+                    and type(owner) is PackedAdaptiveBitLinear
+                    and leaf_rows == owner.out_features):
+                return function(activity, signs, states, width, rows, validate_reserved=False, _cpu_only_auto_leaf=True)
+            return function(activity, signs, states, width, rows, validate_reserved=False)
+        if hint is not None and hint.get("measured_search") is not None:
+            state = hint["measured_search"].states.get(hint["measured_key"])
+            if state is not None:
+                state["uses"] = state["cadence"]
+        from .standard_measured_projection import maybe_standard_measured_projection
+        projected = maybe_standard_measured_projection(function, activity, signs, states, width, rows, owner, transpose=transpose)
+        if projected is not None:
+            return projected
+    if accelerated and owner is not None and activity.device.type == "cpu" and not transpose:
+        _graph_policy = getattr(getattr(owner, "_native_core_pager", None), "shared_resource_policy", None)
+        _graph_manager = getattr(_graph_policy, "device_resources", None)
+        if _routing_allowed and getattr(_graph_policy, "_cooperative_cpu_winners", False):
+            _fast_cpu = owner.__dict__.get("_cooperative_cpu_projection")
+            if (_fast_cpu is not None and _fast_cpu["policy"] is _graph_policy
+                    and _fast_cpu.get("cpu_row_workers", 1) == 1
+                    and (_fast_cpu.get("cpu_row_allowance") is None or _fast_cpu["cpu_row_allowance"] == torch.get_num_threads())
+                    and _fast_cpu["settings"] is _graph_manager.settings
+                    and _fast_cpu["pager"] is owner._native_core_pager
+                    and _fast_cpu["geometry"] == (activity.shape[0], width, rows)
+                    and _fast_cpu["function"] is function and _fast_cpu["code"] is getattr(function, "__code__", None)
+                    and getattr(function, "__name__", None) == "packed_forward_i8" and activity.dtype == torch.int8
+                    and _fast_cpu["uses"] < _fast_cpu["cadence"]):
+                _fast_cpu["uses"] += 1
+                return function(activity, signs, states, width, rows, validate_reserved=False)
+        _automatic_cooperation = _routing_allowed and getattr(_graph_policy, "_cooperative_projection_auto", False) is True
+        if _automatic_cooperation and getattr(function, "__name__", None) == "packed_forward_i8" and activity.dtype == torch.int8:
+            from .cooperative_projection import maybe_cooperative_projection
+            projected = maybe_cooperative_projection(function, activity, signs, states, width, rows, owner, transpose=transpose)
+            if projected is not None:
+                return projected
+        if not _automatic_cooperation and _graph_manager is not None and any(entry.get("enabled") is True
+                and str(entry.get("deviceId", "")).startswith("graphnpu:")
+                for entry in _graph_manager.settings.get("allocations", ())):
+            # A graph allocation can offer a measured route, but a declined
+            # candidate must not issue an unmeasured direct NPU projection.
+            from .cooperative_projection import maybe_cooperative_projection
+            projected = maybe_cooperative_projection(function, activity, signs, states, width, rows, owner, transpose=transpose)
+            if projected is not None:
+                return projected
     try:
         return function(activity, signs, states, width, rows, validate_reserved=False)
     except NotImplementedError:
-        if activity.device.type == "cpu":
+        if activity.device.type in {"cpu", "npu", "tpu", "lpu", "xpu"}:
+            # Optional native targets must use their actually qualified packed
+            # operation. A later unsupported invocation cannot turn into CPU
+            # arithmetic while the selected backend remains labelled native.
             raise
     pager = getattr(owner, "_native_core_pager", None)
     policy = getattr(pager, "shared_resource_policy", None)
@@ -575,6 +788,223 @@ def _native_packed_projection(function, activity, signs, states, width, rows, ow
     return result
 
 
+_ORDINARY_PACKED_PROJECTION = _native_packed_projection
+_ORDINARY_PACKED_PROJECTION_CODE = _native_packed_projection.__code__
+_ORDINARY_PACKED_PROJECTION_ADDRESS = id(_ORDINARY_PACKED_PROJECTION_CODE)
+
+
+# Native grouping qualification is retained as a research seam, not a
+# production offer: a live library audit can change a not-yet-run block.
+# The B1 geometry includes vocabulary, QKV and feed-forward projections.
+_METAL_DECODE_GEOMETRIES = frozenset(((768, 256), (1024, 512), (4096, 256), (4096, 512), (4096, 1024),
+    (512, 261), (672, 261), (768, 261), (1024, 261), (2048, 261), (4096, 261),
+    (256, 768), (384, 1152), (512, 1536), (672, 2016), (768, 2304), (1024, 3072),
+    (256, 256), (384, 384), (512, 512), (672, 672), (768, 768), (1024, 1024),
+    (256, 1536), (384, 2304), (512, 3072), (672, 4032), (768, 4608), (1024, 6144),
+    (1152, 384), (1536, 512), (2016, 672), (2304, 768), (3072, 1024)))
+_METAL_BIAS_ONLY_DECODE_GEOMETRIES = frozenset(((384, 1152), (512, 3072), (672, 2016), (1024, 1024)))
+_METAL_SPARSE_DECODE_GEOMETRIES = frozenset(((672, 2016), (512, 3072)))
+# Measured short prompts: all of these stay below the SIMD-matrix selector's
+# eight-sample entry. Each tuple is (samples, input width, output rows).
+_METAL_SHORT_PREFILL_GEOMETRIES = frozenset((samples, columns, rows)
+    for samples in (2, 4, 7) for width in (256, 672, 1024)
+    for columns, rows in ((width, width), (width, width * 3), (width, width * 6), (width * 3, width)))
+_CPU_GROUPED_DECODE_GEOMETRIES = frozenset(((2048, 1024), (2048, 2048),
+    (2688, 2048), (4096, 2048), (4096, 4096),
+    (512, 1536), (768, 2304), (1024, 3072),
+    # On these measured one-token SwiGLU shapes, group only the up projection.
+    (320, 1920), (384, 2304), (512, 3072), (640, 3840),
+    # Width 672 uses the exact 32-input native tail; the square did not win.
+    (672, 2016), (672, 4032), (2016, 672)))
+# New measured shapes use the startup witness, not an audited code read.
+_CPU_GROUPED_DECODE_QUIET_GEOMETRIES = frozenset(((1280, 3840), (1280, 1280),
+    (1536, 1536), (2304, 768), (3072, 1024), (2048, 4096), (2688, 2688), (3200, 3200), (3840, 1280),
+    (1024, 6144), (1536, 9216), (2048, 6144), (2048, 12288), (4096, 12288),
+    (384, 1152), (640, 1920), (1536, 4608), (6144, 2048),
+    # Complete B1 SwiGLU: group up only at 448/576, both at the wider sizes.
+    (448, 2688), (576, 3456), (896, 5376), (2688, 896),
+    (960, 5760), (2880, 960), (1152, 6912), (3456, 1152),
+    # Measured complete native QKV and rotary paths, including the 32-column
+    # remainder and a grown QKV with two bounded output panels.
+    (416, 1248), (448, 1344), (480, 1440), (544, 1632), (576, 1728),
+    (608, 1824), (704, 2112), (896, 2688), (960, 2880), (1792, 5376),
+    (2304, 6912), (2688, 8064), (3072, 9216)))
+# Measured complete CPU prefill paths: (samples, input width, output rows).
+# For the 256-row QKV shape, one physical batch beat two 128-row batches
+# with bit-identical QKV and rotary output. Logical prefill cuts stay fixed.
+_CPU_TILED_PREFILL_GEOMETRIES = frozenset(((128, 512, 1536),
+    (32, 1024, 3072), (64, 1024, 3072), (128, 1024, 3072), (256, 1024, 3072),
+    (16, 1536, 4608), (32, 1536, 4608), (128, 1536, 4608),
+    (32, 2048, 6144), (16, 3072, 9216), (32, 3072, 9216),
+    (64, 3072, 9216), (128, 3072, 9216), (32, 4096, 12288),
+    # These 512/1024-width feed-forward blocks win with both projections.
+    (64, 512, 3072), (64, 1536, 512), (128, 512, 3072), (128, 1536, 512),
+    (32, 1024, 6144), (32, 3072, 1024), (64, 1024, 6144), (64, 3072, 1024),
+    (128, 1024, 6144), (128, 3072, 1024),
+    # Keep the original down path at these larger hidden geometries.
+    (16, 1536, 9216), (32, 1536, 9216), (64, 1536, 9216),
+    (16, 2048, 12288), (32, 2048, 12288),
+    (16, 3072, 18432), (32, 3072, 18432), (16, 4096, 24576), (32, 4096, 24576),
+    # Square attention output: measured with the other prefill gates active.
+    (128, 1024, 1024), (128, 1536, 1536), (32, 3072, 3072),
+    (32, 4096, 4096)))
+_METAL_DECODE_TORCH = (torch.Tensor, torch.tensor, torch.empty, torch.cat, torch.Tensor.__getitem__)
+_METAL_DECODE_OPERATOR = packed_forward_i8
+_METAL_DECODE_DUMP = getattr(torch._C, "_dispatch_dump_table", None)
+
+
+@lru_cache(maxsize=1)
+def _metal_decode_profile():
+    import platform
+    from .execution_compatibility import _darwin_hardware_value
+    return (sys.platform == "darwin" and sys.version_info[:3] == (3, 11, 9)
+        and sys.implementation.name == "cpython" and platform.machine() == "arm64"
+        and platform.mac_ver()[0] == "26.3" and _darwin_hardware_value("machdep.cpu.brand_string") == "Apple M1"
+        and torch.__version__ == "2.10.0" and torch.version.git_version == "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0")
+
+
+def _metal_decode_dispatch_is_stock():
+    # The fused launch removes repeated creation of input views, output and
+    # descriptor tensors. A dispatcher registration can observe those even
+    # without an active dispatch mode, so qualify the actual backend rows.
+    dump = _METAL_DECODE_DUMP
+    if dump is None or torch._C._dispatch_dump_table is not dump:
+        return False
+    for op, key, row in (
+        ("aten::slice.Tensor", "MPS", "RegisterCompositeExplicitAutograd_0.cpp:10288 [default backend kernel]"),
+        ("aten::as_strided", "MPS", "RegisterMPS_0.cpp:3037 [kernel]"),
+        ("aten::lift_fresh", "MPS", "RegisterCompositeExplicitAutograd_0.cpp:14773 [default backend kernel]"),
+        ("aten::lift_fresh", "CPU", "RegisterCompositeExplicitAutograd_0.cpp:14773 [default backend kernel]"),
+        ("aten::empty.memory_format", "MPS", "RegisterMPS_0.cpp:7544 [kernel]"),
+        ("aten::cat", "MPS", "RegisterMPS_0.cpp:4551 [kernel]"),
+    ):
+        if not any(line.startswith(key + ": registered at ") and line.endswith("/" + row)
+                for line in dump(op).splitlines()):
+            return False
+    return True
+
+
+def _stock_metal_decode_owner(activity, packed, states, owner, width, rows, *, clean_run=False):
+    """Qualify the real resident owner and ordinary native observer boundary."""
+    import gc
+    from torch.utils._python_dispatch import _get_current_dispatch_mode
+    from . import jsonl_span_runtime
+    from .native_core_paging import NativeCorePager
+    from .offload import ResourcePolicy
+    from .operation_auto_registry import PRIVATE_OPERATION
+    from .regional_execution import _ACTIVE_REGIONAL
+    from .trusted_backend_extensions import ordinary_native_observers_qualified
+
+    if (sys.getprofile is not jsonl_span_runtime.PROFILE or sys.gettrace is not jsonl_span_runtime.TRACE
+            or jsonl_span_runtime.profile() is not None or jsonl_span_runtime.trace() is not None
+            or gc.callbacks or _get_current_dispatch_mode() is not None or torch.overrides._get_current_function_mode_stack()
+            or torch._C._are_functorch_transforms_active() or torch.autograd._profiler_enabled()
+            or torch.jit.is_tracing() or torch.jit.is_scripting() or torch.compiler.is_compiling()
+            or not ordinary_native_observers_qualified() or not _metal_decode_profile()
+            or type(owner) is not PackedAdaptiveBitLinear or owner.training or current_packed_row_owner() is not owner
+            or PRIVATE_OPERATION.get() or _ACTIVE_REGIONAL.get() is not None
+            or "_owned_staged_readout_projection" in vars(owner)
+            or type(activity) is not _METAL_DECODE_TORCH[0] or type(packed) is not _METAL_DECODE_TORCH[0]
+            or type(states) is not _METAL_DECODE_TORCH[0]
+            or (torch.Tensor, torch.tensor, torch.empty, torch.cat, torch.Tensor.__getitem__) != _METAL_DECODE_TORCH
+            or packed_forward_i8 is not _METAL_DECODE_OPERATOR
+            or _packed_kernel.packed_forward_i8 is not _METAL_DECODE_OPERATOR
+            or not jsonl_span_runtime.matches(_ORDINARY_PACKED_PROJECTION, id(_ORDINARY_PACKED_PROJECTION_CODE))):
+        return None
+    short_prefill = activity.shape[0] != 1
+    if short_prefill and (owner.has_bias or (activity.shape[0], width, rows) not in _METAL_SHORT_PREFILL_GEOMETRIES):
+        return None
+    pager = owner._native_core_pager
+    policy = pager.shared_resource_policy if type(pager) is NativeCorePager else None
+    if (type(policy) is not ResourcePolicy or getattr(policy, "_cooperative_projection_auto", False)
+            or getattr(policy, "_cooperative_cpu_winners", False)):
+        return None
+    manager = policy.device_resources
+    if manager is not None and (callable(getattr(manager, "regional_execution_provider", None))
+            or (manager.settings.get("regionalExecution") or {}).get("enabled") is True):
+        return None
+    registered = pager._owners.get(owner)
+    if (registered is None or not registered.loaded or registered.pins <= 0 or registered.device != activity.device
+            or owner._buffers.get("_packed_forward_weight") is not packed or owner._buffers.get("_connection_state") is not states):
+        return None
+    parallel = owner.parallel_connections
+    if (type(parallel) is not PooledParallelConnections or type(parallel._by_bucket) is not dict
+            or "iter_parallel_connection_records" in vars(owner) or "iter_records" in vars(parallel) or "_geometry" in vars(parallel)):
+        return None
+    if not clean_run and parallel._by_bucket:
+        # This weight pass reads only the "w" buckets. Retain the separate
+        # original bias projection and its "b" cursors, grants and Stop.
+        if short_prefill or (width, rows) not in _METAL_BIAS_ONLY_DECODE_GEOMETRIES:
+            return None
+        keys = tuple(parallel._by_bucket)
+        if len(keys) != 1 or type(keys[0]) is not tuple or len(keys[0]) != 2:
+            return None
+        role, bucket = keys[0]
+        if type(role) is not str or role != "b" or type(bucket) is not int or bucket != 0:
+            return None
+    for namespace, name, fn, code, address in _METAL_DECODE_DEFINITIONS:
+        if getattr(namespace, name) is not fn or not jsonl_span_runtime.matches(fn, address):
+            return None
+    if (getattr(PackedAdaptiveBitLinear, "iter_parallel_connection_records") is not _METAL_DECODE_DEFINITIONS[1][2]
+            or not _metal_decode_dispatch_is_stock() or jsonl_span_runtime.profile() is not None
+            or jsonl_span_runtime.trace() is not None or _get_current_dispatch_mode() is not None):
+        return None
+    return parallel
+
+
+def _try_single_launch_metal_decode(activity, packed, states, owner, width, rows):
+    """Use one exact integer projection grid per qualified owner."""
+    if _stock_metal_decode_owner(activity, packed, states, owner, width, rows) is None:
+        return None
+    try:
+        if activity.shape[0] != 1:
+            return packed_forward_i8(activity, packed, states, width, rows, validate_reserved=False,
+                                     _audited_row_block=PACKED_TERNARY_OUTPUT_BLOCK)
+        return packed_forward_i8(activity, packed, states, width, rows, validate_reserved=False,
+                                 _grouped_decode=not owner.has_bias)
+    except NotImplementedError:
+        return None  # Ordinary per-block dispatch retains the existing fallback.
+
+
+def _try_clean_metal_weight_run(activity, packed, states, owner, width, rows, start):
+    # Group only whole stock row-block boundaries between weight contacts.
+    # Every contact-bearing block still does its original projection and
+    # ordered cursor admissions before the next launch group can begin.
+    parallel = owner.parallel_connections
+    buckets = parallel._by_bucket
+    end = rows
+    has_weights = False
+    for key in buckets:
+        if type(key) is not tuple or len(key) != 2 or type(key[0]) is not str or type(key[1]) is not int:
+            return None
+        role, bucket = key
+        if role == "b" and bucket == 0:
+            continue
+        if role != "w" or not 0 <= bucket < rows or bucket % CONTACT_ROW_BUCKET:
+            return None
+        has_weights = True
+        block = bucket // PACKED_TERNARY_OUTPUT_BLOCK * PACKED_TERNARY_OUTPUT_BLOCK
+        if start <= block < end:
+            end = block
+    if not has_weights or end - start < 4 * PACKED_TERNARY_OUTPUT_BLOCK:
+        return None
+    if _stock_metal_decode_owner(activity, packed, states, owner, width, rows, clean_run=True) is not parallel:
+        return None
+    try:
+        return end, packed_forward_i8(activity, packed[start:end], states[start:end], width, end - start,
+                                     validate_reserved=False, _audited_row_block=PACKED_TERNARY_OUTPUT_BLOCK)
+    except NotImplementedError:
+        return None
+
+
+_METAL_DECODE_DEFINITIONS = tuple((namespace, name, fn, code, id(code)) for namespace, name in (
+    (_packed_kernel, "packed_forward_i8"),
+    (_PackedRowMetaplasticity, "iter_parallel_connection_records"),
+    (PooledParallelConnections, "iter_records"), (PooledParallelConnections, "_geometry"),
+    (_packed_kernel, "_metal_arguments"),
+) for fn in (getattr(namespace, name),) for code in (fn.__code__,))
+
+
 def _packed_ternary_forward(
     inputs: torch.Tensor,
     packed: torch.Tensor,
@@ -584,29 +1014,90 @@ def _packed_ternary_forward(
     connection_state: Optional[torch.Tensor] = None,
     connection_owner=None,
     connection_offset: int = 0,
+    *,
+    _paired=None,
 ) -> torch.Tensor:
     if inputs.shape[-1] != int(in_features):
         raise ValueError("packed ternary input width is invalid")
-    quantized, activation_scale = _quantize_activation_int8(inputs)
+    accelerated = acceleration_enabled()
+    group = _ROUTER_PROJECTION_GROUP.get() if accelerated else None
+    quantized, activation_scale = (_quantize_activation_int8(inputs) if group is None else
+        group.encode(inputs, connection_owner))
     flat = quantized.reshape(-1, int(in_features)).contiguous()
-    blocks: List[torch.Tensor] = []
-    for start in range(0, int(out_features), PACKED_TERNARY_OUTPUT_BLOCK):
-        end = min(int(out_features), start + PACKED_TERNARY_OUTPUT_BLOCK)
-        state = None if connection_state is None else connection_state[start:end]
-        signs = packed[start:end]
-        output = _native_packed_projection(packed_forward_i8, flat, signs, state,
-            int(in_features), end - start, connection_owner)
-        if connection_owner is not None:
-            for _key, row, column, sign, strength in connection_owner.iter_parallel_connection_records(start=start + connection_offset, end=end + connection_offset):
-                gain = ((sign & 3) - 1) * ((strength & 15) + 1)
-                if gain:
-                    output[:, row - start - connection_offset].add_(flat[:, column].to(torch.int64) * gain)
-        blocks.append(output)
-    integer_output = torch.cat(blocks, dim=-1).reshape(
+    if accelerated and _paired is not None:
+        raw = _paired_swiglu.maybe_raw(_paired, inputs, flat, activation_scale, packed,
+            weight_scale, connection_state, connection_owner, in_features, out_features, connection_offset)
+        if raw is not None:
+            return raw
+    optional_native = flat.device.type in {"npu", "tpu", "lpu", "xpu"}
+    if optional_native:
+        from .optional_packed_kernels import (packed_add_contact_column, packed_integer_cat,
+            packed_integer_to_float)
+    scope = nullcontext(None)
+    tiled_width = int(in_features)
+    if (accelerated and tiled_width in (2048, 4096)
+            and ((tiled_batch := flat.shape[0]) >= 128
+                or (tiled_batch in (64, 96) and type(out_features) is int and out_features >= 2048))
+            and flat.device.type == "cpu"
+            and _native_packed_projection is _ORDINARY_PACKED_PROJECTION):
+        if tiled_width == 4096 and tiled_batch >= 128:
+            # Keep the established 4096 route's literal code read.
+            stock_projection = _native_packed_projection.__code__ is _ORDINARY_PACKED_PROJECTION_CODE
+        else:
+            # 2048 and smaller 4096 batches did not emit this code audit.
+            # Use the existing startup witness, or leave the route literal.
+            from . import jsonl_span_runtime
+            stock_projection = jsonl_span_runtime.matches(
+                _ORDINARY_PACKED_PROJECTION, _ORDINARY_PACKED_PROJECTION_ADDRESS)
+        if stock_projection:
+            from .standard_cpu_tiled_i8 import qualified_geometry, workspace
+            if qualified_geometry(flat, int(in_features), int(out_features)):
+                scope = workspace(flat, inputs, connection_owner, packed_forward_i8)
+    elif (accelerated and flat.shape[0] >= 16 and _packed_kernel._STANDARD_DECODE_TARGET and type(out_features) is int
+            and (flat.shape[0], tiled_width, out_features) in _CPU_TILED_PREFILL_GEOMETRIES
+            and flat.device.type == "cpu" and _native_packed_projection is _ORDINARY_PACKED_PROJECTION):
+        from . import jsonl_span_runtime
+        if jsonl_span_runtime.matches(_ORDINARY_PACKED_PROJECTION, _ORDINARY_PACKED_PROJECTION_ADDRESS):
+            from .standard_cpu_tiled_i8 import workspace
+            scope = workspace(flat, inputs, connection_owner, packed_forward_i8, extra_prefill=True)
+    whole = None
+    # Keep the original Metal row/contact interleave. Even a plain CPython
+    # audit hook on id(native_library) can add a contact or write a packed
+    # weight within this call. Replaying id() lookups ahead of one grouped
+    # projection does not preserve those edits or the affected row's result.
+    if (accelerated and _packed_kernel._STANDARD_DECODE_TARGET and flat.device.type == "cpu" and flat.shape[0] == 1
+            and connection_offset == 0 and _paired is None
+            and ((in_features, out_features) in _CPU_GROUPED_DECODE_GEOMETRIES
+                or (in_features, out_features) in _CPU_GROUPED_DECODE_QUIET_GEOMETRIES)
+            and _native_packed_projection is _ORDINARY_PACKED_PROJECTION):
+        from .standard_cpu_tiled_i8 import grouped_decode_i8
+        whole = grouped_decode_i8(flat, packed, connection_state, connection_owner, int(in_features), int(out_features))
+    blocks: List[torch.Tensor] = [] if whole is None else [whole]
+    with scope as tiled:
+        for start in range(0, int(out_features), PACKED_TERNARY_OUTPUT_BLOCK) if whole is None else ():
+            end = min(int(out_features), start + PACKED_TERNARY_OUTPUT_BLOCK)
+            state = None if connection_state is None else connection_state[start:end]
+            signs = packed[start:end]
+            output = None if tiled is None else tiled.project(flat, signs, state, int(in_features), end - start)
+            if output is None:
+                output = _native_packed_projection(packed_forward_i8, flat, signs, state,
+                    int(in_features), end - start, connection_owner)
+            if connection_owner is not None:
+                for _key, row, column, sign, strength in connection_owner.iter_parallel_connection_records(start=start + connection_offset, end=end + connection_offset):
+                    gain = ((sign & 3) - 1) * ((strength & 15) + 1)
+                    if gain:
+                        local_row = row - start - connection_offset
+                        if optional_native:
+                            packed_add_contact_column(output, local_row, flat[:, column], gain)
+                        else:
+                            output[:, local_row].add_(flat[:, column].to(torch.int64) * gain)
+            blocks.append(output)
+    integer_output = (packed_integer_cat(blocks, dim=-1) if optional_native else torch.cat(blocks, dim=-1)).reshape(
         *inputs.shape[:-1], int(out_features)
     )
+    floating_output = packed_integer_to_float(integer_output) if optional_native else integer_output.float()
     return (
-        integer_output.float()
+        floating_output
         * activation_scale
         * weight_scale.detach().float()
     ).to(inputs.dtype)
@@ -647,20 +1138,26 @@ class _PackedOnlyTernaryLinear(torch.autograd.Function):
         out_features: int,
         module: "PackedAdaptiveBitLinear",
         autograd_trigger: torch.Tensor,
+        _paired=None,
     ) -> torch.Tensor:
         ctx.in_features = int(in_features)
         ctx.out_features = int(out_features)
         ctx.module = module
+        ctx.packed_backward_binding = capture_packed_derivative_binding(module)
         # Keep only the module owner. A saved accelerator packed reference
         # would silently defeat layer eviction for the entire backward graph.
         # The online rule already uses mutable current synapses, not a dense
         # frozen forward-weight shadow.
         ctx.save_for_backward(inputs)
-        output = _packed_ternary_forward(
-            inputs, packed, ctx.in_features, ctx.out_features, scale,
-            module._connection_state,
-            module,
-        )
+        if _paired is None:
+            output = _packed_ternary_forward(
+                inputs, packed, ctx.in_features, ctx.out_features, scale, module._connection_state, module,
+            )
+        else:
+            output = _packed_ternary_forward(
+                inputs, packed, ctx.in_features, ctx.out_features, scale, module._connection_state, module,
+                _paired=_paired,
+            )
         if module.has_bias:
             output = output + (
                 module.effective_weighted_bias().to(output.dtype)
@@ -671,7 +1168,8 @@ class _PackedOnlyTernaryLinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
         (inputs,) = ctx.saved_tensors
-        with ctx.module._packed_residency_scope(grad_output.device):
+        with activate_packed_derivative_binding(ctx.packed_backward_binding, ctx.module), \
+                ctx.module._packed_residency_scope(grad_output.device):
             grad_input = _packed_ternary_input_gradient(
                 grad_output,
                 ctx.module.packed_forward_weight(),
@@ -687,7 +1185,8 @@ class _PackedOnlyTernaryLinear(torch.autograd.Function):
                     grad_output,
                     ctx.module.online_learning_rate,
                 )
-        return grad_input, None, None, None, None, None, None
+        ordinary = (grad_input, None, None, None, None, None, None)
+        return ordinary + (None,) if len(ctx.needs_input_grad) == 8 else ordinary
 
 
 class PackedAdaptiveBitLinear(_PackedRowMetaplasticity, nn.Module):
@@ -775,9 +1274,13 @@ class PackedAdaptiveBitLinear(_PackedRowMetaplasticity, nn.Module):
             with torch.no_grad():
                 for start in range(0, self.out_features, PACKED_TERNARY_OUTPUT_BLOCK):
                     end = min(self.out_features, start + PACKED_TERNARY_OUTPUT_BLOCK)
-                    levels = torch.randint(
-                        -1, 2, (end - start, self.in_features), dtype=torch.int8
-                    )
+                    if _NATIVE_PACKED_INITIALIZATION.get() is None:
+                        levels = torch.randint(
+                            -1, 2, (end - start, self.in_features), dtype=torch.int8
+                        )
+                    else:
+                        levels = torch.randint(-1, 2, (end - start, self.in_features), dtype=torch.int8,
+                                               generator=_NATIVE_PACKED_INITIALIZATION.get())
                     self._packed_forward_weight[start:end].copy_(
                         pack_ternary_weight(levels)
                     )
@@ -1120,6 +1623,13 @@ class PackedAdaptiveBitLinear(_PackedRowMetaplasticity, nn.Module):
 
     @paged_projection_call
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        if self.__dict__.get("_standard_swiglu_up") and not self.training and not torch.is_grad_enabled():
+            paired = _paired_swiglu.request_for(self)
+            if paired is not None:
+                return _PackedOnlyTernaryLinear.apply(
+                    inputs, self.packed_forward_weight(), self._packed_forward_scale,
+                    self.in_features, self.out_features, self, self._autograd_trigger.detach(), paired,
+                )
         return _PackedOnlyTernaryLinear.apply(
             inputs,
             self.packed_forward_weight(),
@@ -1261,6 +1771,19 @@ def packed_online_step(
     projection. The total logical size is checked before any allocation. An
     exception discards all pending derivatives; no packed code is changed.
     """
+    roots = tuple(roots)
+    from .basic_packed_owner import BasicPackedOwner
+    if any(type(module) is BasicPackedOwner for root in roots for module in root.modules()):
+        from .basic_learning import basic_packed_online_step
+        with basic_packed_online_step(roots, max_scratch_synapses=max_scratch_synapses) as basic_step:
+            yield basic_step
+        return
+    if any(hasattr(module, "_ultra_native_owner_registry")
+           for root in roots for module in root.modules()):
+        from .ultra_native_learning import ultra_packed_online_step
+        with ultra_packed_online_step(roots, max_scratch_synapses=max_scratch_synapses) as native_step:
+            yield native_step
+        return
     projections: List[PackedAdaptiveBitLinear] = []
     seen: set[int] = set()
     for root in roots:
@@ -1439,9 +1962,11 @@ class PackedAdaptiveTernaryEmbedding(_PackedRowMetaplasticity, nn.Module):
                     for start in range(0, self.num_embeddings, PACKED_TERNARY_OUTPUT_BLOCK):
                         end = min(self.num_embeddings, start + PACKED_TERNARY_OUTPUT_BLOCK)
                         levels = (
-                            torch.randint(
+                            (torch.randint(
                                 -1, 2, (end - start, self.embedding_dim), dtype=torch.int8
-                            )
+                            ) if _NATIVE_PACKED_INITIALIZATION.get() is None else
+                            torch.randint(-1, 2, (end - start, self.embedding_dim), dtype=torch.int8,
+                                          generator=_NATIVE_PACKED_INITIALIZATION.get()))
                             if initial_level is None
                             else torch.full(
                                 (end - start, self.embedding_dim),
@@ -2464,9 +2989,13 @@ class _PackedAdaptiveConvBase(_PackedRowMetaplasticity, nn.Module):
             with torch.no_grad():
                 for start in range(0, self._matrix_rows, PACKED_TERNARY_OUTPUT_BLOCK):
                     end = min(self._matrix_rows, start + PACKED_TERNARY_OUTPUT_BLOCK)
-                    levels = torch.randint(
-                        -1, 2, (end - start, self._matrix_width), dtype=torch.int8
-                    )
+                    if _NATIVE_PACKED_INITIALIZATION.get() is None:
+                        levels = torch.randint(
+                            -1, 2, (end - start, self._matrix_width), dtype=torch.int8
+                        )
+                    else:
+                        levels = torch.randint(-1, 2, (end - start, self._matrix_width), dtype=torch.int8,
+                                               generator=_NATIVE_PACKED_INITIALIZATION.get())
                     self._packed_forward_weight[start:end].copy_(
                         pack_ternary_weight(levels)
                     )
@@ -2913,6 +3442,9 @@ TERNARY_PROJECTION_TYPES = PACKED_AUTHORITATIVE_PROJECTION_TYPES
 
 
 def packed_runtime_status(module: nn.Module) -> Dict[str, object]:
+    if hasattr(module, "_ultra_native_owner_registry"):
+        from .ultra_native_runtime import ultra_native_runtime_audit
+        return ultra_native_runtime_audit(module)
     packed_linear = 0
     packed_convolution = 0
     authoritative_linear = 0
@@ -2932,6 +3464,11 @@ def packed_runtime_status(module: nn.Module) -> Dict[str, object]:
     ]
     dense_bf16_linear_materialized = False
     for name, child in module.named_modules():
+        if getattr(child, "_ultra_packed_authority", False):
+            # An unregistered byte authority must not disappear from a legacy
+            # Tensor-only census and falsely report complete zero-owner state.
+            from .ultra_native_runtime import ultra_native_runtime_audit
+            return ultra_native_runtime_audit(module)
         if isinstance(child, PACKED_AUTHORITATIVE_PROJECTION_TYPES):
             # Inspect actual storage, not a constant "no master" flag. Native
             # projection owners keep only three floating scalar controls; a
@@ -3006,6 +3543,7 @@ def require_packed_runtime_complete(module: nn.Module) -> Dict[str, object]:
                     *status["denseEmbeddingBlockers"],
                     *status["residentFloatMasterBlockers"],
                     *status["floatingLearnedParameterBlockers"],
+                    *status.get("unsupportedPackedOwners", ()),
                 ]
             )
         )
@@ -3013,6 +3551,10 @@ def require_packed_runtime_complete(module: nn.Module) -> Dict[str, object]:
 
 
 class RMSNorm(nn.Module):
+    def __new__(cls, *arguments, **keywords):
+        replacement = construct_native_projection(cls, arguments, keywords)
+        return super().__new__(cls) if replacement is NotImplemented else replacement
+
     def __init__(self, dimensions: int, eps: float = 1e-6):
         super().__init__()
         # The identity is fixed; the only adaptive channel gain is an exact
@@ -3036,6 +3578,10 @@ class RMSNorm(nn.Module):
 
 class PackedAdaptiveTernaryScalar(nn.Module):
     """Small packed adaptive correction to a fixed decoder residual gain."""
+
+    def __new__(cls, *arguments, **keywords):
+        replacement = construct_native_projection(cls, arguments, keywords)
+        return super().__new__(cls) if replacement is NotImplemented else replacement
 
     def __init__(self, base: float, *, digits: int = 16, digit_scale: float = 0.025):
         super().__init__()
@@ -3090,6 +3636,9 @@ class RotaryEmbedding(nn.Module):
     def configure_max_seq_len(self, max_seq_len: int) -> None:
         """Change capacity without eagerly materializing positional state."""
 
+        from .basic_brain_controls import basic_rotary_configure
+        if basic_rotary_configure(self, max_seq_len): return
+
         value = max(1, int(max_seq_len))
         self.max_seq_len = value
         if self.cached_seq_len > value:
@@ -3099,6 +3648,8 @@ class RotaryEmbedding(nn.Module):
             self.sin = self.sin[:value].contiguous()
 
     def _ensure_cache(self, sequence: int, device: torch.device) -> None:
+        from .basic_brain_controls import basic_rotary_ensure
+        if basic_rotary_ensure(self, sequence, device): return
         sequence = int(sequence)
         if sequence > self.max_seq_len:
             raise ValueError(
@@ -3155,6 +3706,10 @@ class RotaryEmbedding(nn.Module):
             )
             return result.flatten(-2)
 
+        if acceleration_enabled() and type(query) is torch.Tensor and query.device.type == "mps":
+            paired = _paired_rotary.maybe_rotate_pair(query, key, cos, sin, rotate)
+            if paired is not None:
+                return paired
         return rotate(query), rotate(key)
 
 
@@ -3164,9 +3719,22 @@ class _AttentionInferenceCache:
     value: Any
 
     def close(self) -> None:
-        for source in (self.key, self.value):
-            if isinstance(source, PagedTensorSequence):
-                source.close()
+        retire_activity_siblings(source for source in (self.key, self.value) if isinstance(source, PagedTensorSequence))
+
+
+def _retire_undelivered_block_cache(result, args, kwargs, error):
+    """Own only a fresh, exact paged pair until the regional return delivers."""
+    if len(result) != 2 or kwargs.get("cache", args[0] if args else None) is not None:
+        return  # Paged continuation mutates/returns its caller-owned cache.
+    cache = result[1]
+    if (type(cache) is _AttentionInferenceCache and type(cache.key) is PagedTensorSequence
+            and type(cache.value) is PagedTensorSequence):
+        retire_activity_siblings((cache.key, cache.value), operation_error=error)
+
+
+# This is a native owner identity check, not a dependency on every method of
+# the pager class. The actual pager's live callbacks are witnessed separately.
+_FIXED_KV_PAGER_TYPES = (WorkingAttentionPager,)
 
 
 class CausalSelfAttention(nn.Module):
@@ -3240,16 +3808,39 @@ class CausalSelfAttention(nn.Module):
             pager = cache.key.pager
         if pager is not None:
             if cache is None:
-                key_pages = pager.sequence(key)
+                key_pages = value_pages = None
                 try:
-                    value_pages = pager.sequence(value)
-                except BaseException:
-                    key_pages.close()
+                    if (type(pager) is _FIXED_KV_PAGER_TYPES[0] and key.device.type in ("cpu", "mps")
+                            and value.device.type == key.device.type and pager._supports_fixed_kv_tail()):
+                        key_pages = pager.sequence(key, _fixed_tail=True)
+                        value_pages = pager.sequence(value, _fixed_tail=True)
+                    else:
+                        key_pages = pager.sequence(key)
+                        value_pages = pager.sequence(value)
+                    cache = _AttentionInferenceCache(key_pages, value_pages)
+                    attended = self._attend(query, cache.key, cache.value, position_offset)
+                    return attended, cache
+                except BaseException as error:
+                    # A failed sequence build may already own a refused
+                    # rollback. Do not retry it here or substitute the pager,
+                    # which can also contain unrelated borrowed sequences.
+                    pending = None
+                    if key_pages is not None and value_pages is None:
+                        try:
+                            owner = getattr(error, "retirement_owner", None)
+                            if type(owner) is PagedTensorSequence and owner.pager is pager and owner is not key_pages:
+                                pending = owner
+                        except BaseException:
+                            pass  # Inspecting cleanup metadata cannot replace the original failure.
+                    retire_activity_siblings((key_pages, value_pages), operation_error=error, deferred_owner=pending)
                     raise
-                cache = _AttentionInferenceCache(key_pages, value_pages)
             elif isinstance(cache.key, PagedTensorSequence):
-                cache.key.append(key)
-                cache.value.append(value)
+                if not (type(pager) is _FIXED_KV_PAGER_TYPES[0] and (
+                        pager.append_fixed_kv_pair(cache.key, cache.value, key, value)
+                        or pager.append_shared_kv_pair(cache.key, cache.value, key, value)
+                        or pager.append_hot_kv_pair(cache.key, cache.value, key, value))):
+                    cache.key.append(key)
+                    cache.value.append(value)
             else:
                 raise RuntimeError("working attention pager changed within a live cache")
             attended = self._attend(query, cache.key, cache.value, position_offset)
@@ -3270,10 +3861,26 @@ class SwiGLU(nn.Module):
         super().__init__()
         self.up = PackedAdaptiveBitLinear(dimensions, hidden_dimensions * 2)
         self.down = PackedAdaptiveBitLinear(hidden_dimensions, dimensions)
+        if (_paired_swiglu.SUPPORTED and type(self) is SwiGLU and type(self.up) is PackedAdaptiveBitLinear
+                and (dimensions, hidden_dimensions) in _paired_swiglu.PACKED_GEOMETRIES):
+            self._standard_swiglu_batches = _paired_swiglu.PACKED_GEOMETRIES[dimensions, hidden_dimensions]
+            self.up._standard_swiglu_up = True
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        gate, value = self.up(hidden).chunk(2, dim=-1)
-        return self.down(F.silu(gate) * value)
+        activation = None
+        batches = self.__dict__.get("_standard_swiglu_batches")
+        if batches and acceleration_enabled() and _paired_swiglu.SUPPORTED and type(hidden) is torch.Tensor and hidden.ndim >= 1:
+            samples = hidden.numel() // max(1, hidden.shape[-1])
+            if samples in batches:
+                activation = _paired_swiglu.maybe_activation(self, hidden)
+        if activation is None:
+            gate, value = self.up(hidden).chunk(2, dim=-1)
+            activation = F.silu(gate) * value
+        output = self.down(activation)
+        if "nap_levels" not in self._modules:
+            return output
+        from .nap_memory import apply_nap_memory
+        return apply_nap_memory(self, output, inputs=hidden)
 
 
 class DecoderBlock(nn.Module):
@@ -3286,22 +3893,43 @@ class DecoderBlock(nn.Module):
 
     @regional_block_call
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        hidden = hidden + self.attention(self.attention_norm(hidden))
-        hidden = hidden + self.feed_forward(self.feed_forward_norm(hidden))
+        attended = self.attention(self.attention_norm(hidden))
+        hidden, normalized = self._attention_epilogue(hidden, attended)
+        fed = self.feed_forward(normalized)
+        del normalized
+        hidden = hidden + fed
         return hidden
 
-    @regional_block_call
+    def _attention_epilogue(self, hidden, attended):
+        if acceleration_enabled() and type(hidden) is torch.Tensor and hidden.device.type == "mps":
+            fused = _residual_rms.maybe_residual_rms(self.feed_forward_norm, hidden, attended)
+            if fused is not None:
+                return fused
+        hidden = hidden + attended
+        return hidden, self.feed_forward_norm(hidden)
+
+    @regional_block_call(retire_unreturned=_retire_undelivered_block_cache)
     def forward_cached(
         self,
         hidden: torch.Tensor,
         cache: Optional[_AttentionInferenceCache] = None,
     ) -> Tuple[torch.Tensor, _AttentionInferenceCache]:
-        attended, cache = self.attention.forward_cached(
+        attended, next_cache = self.attention.forward_cached(
             self.attention_norm(hidden), cache
         )
-        hidden = hidden + attended
-        hidden = hidden + self.feed_forward(self.feed_forward_norm(hidden))
-        return hidden, cache
+        try:
+            hidden, normalized = self._attention_epilogue(hidden, attended)
+            fed = self.feed_forward(normalized)
+            del normalized
+            hidden = hidden + fed
+            return hidden, next_cache
+        except BaseException as error:
+            # The block owns fresh pages until return; the previous cache,
+            # if reused, still belongs to the caller's generation scope.
+            if (next_cache is not cache and isinstance(next_cache, _AttentionInferenceCache)
+                    and isinstance(next_cache.key, PagedTensorSequence)):
+                retire_activity_siblings((next_cache.key, next_cache.value), operation_error=error)
+            raise
 
 
 class TernaryExpert(nn.Module):
@@ -3359,6 +3987,9 @@ class _SequentialWorkspaceSummary(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, summary_gradient: torch.Tensor):
+        if hasattr(ctx.workspace, "_ultra_native_owner_registry"):
+            from .ultra_native_learning import ultra_workspace_summary_backward
+            return ultra_workspace_summary_backward(ctx, summary_gradient)
         saved = ctx.saved_tensors
         inputs = saved[0]
         saved_mask = saved[1]
@@ -3479,9 +4110,8 @@ class _WorkspaceInferenceChunk:
     weighted_values: Any
 
     def close(self) -> None:
-        for value in (self.queries, self.mass, self.weighted_values):
-            if isinstance(value, SavedActivityTensor):
-                value.close()
+        retire_activity_siblings(value for value in (self.queries, self.mass, self.weighted_values)
+                                 if isinstance(value, SavedActivityTensor))
 
 
 class GlobalWorkspace(nn.Module):
@@ -3518,6 +4148,20 @@ class GlobalWorkspace(nn.Module):
 
     def _latent_rows(self, start: int, end: int) -> torch.Tensor:
         """Decode only the active slot rows, not the full learned table."""
+        if hasattr(self, "_ultra_native_owner_registry"):
+            from .ultra_native_runtime import ultra_native_owners
+            from .ultra_torch import UltraPackedEmbedding
+            owners = ultra_native_owners(self)
+            if not isinstance(self.latent_table, UltraPackedEmbedding) or not any(
+                    owner is self.latent_table.owner for owner in owners):
+                raise ValueError("Ultra workspace latent table lacks its canonical packed owner")
+            indexes = torch.arange(int(start), int(end), dtype=torch.long,
+                                   device=self.latent_table.owner._autograd_trigger.device)
+            return self.latent_table(indexes)
+        from .basic_tables import basic_table_range_rows
+        basic_rows = basic_table_range_rows(self.latent_table, start, end, torch.device("cpu"))
+        if basic_rows is not NotImplemented:
+            return basic_rows
         pager = getattr(self.latent_table, "_native_core_pager", None)
         device = (
             self.latent_table._native_compute_device
@@ -3797,6 +4441,13 @@ class GlobalWorkspace(nn.Module):
             inputs, attention_mask
         )
         chunk_slots = max(1, int(self.query_chunk_slots))
+        from .basic_generation import basic_generation_domain
+        if basic_generation_domain(self) is not None:
+            # Basic's real operators already save bounded activity through
+            # the original Step/pager. Legacy no-grad/replay would suppress
+            # their issued bindings and replay a different learning protocol.
+            self.last_chunk_backward_mode = "basic-native-saved-activity" if torch.is_grad_enabled() else "basic-native-no-grad"
+            return self._ordered_summary(inputs, attention_mask)
         parameters = tuple(self.parameters())
         sequential_backward = (
             torch.is_grad_enabled()
@@ -3913,7 +4564,11 @@ class ToolRouteHead(nn.Module):
         found = (self.route_keys == key).all(dim=-1).nonzero().flatten()
         return int(found[0].item()) if found.numel() else None
 
+    @native_neural_activity
     def register_route(self, tool_id: str, action: str) -> int:
+        from .basic_brain_controls import basic_register_tool_route
+        basic = basic_register_tool_route(self, tool_id, action)
+        if basic is not NotImplemented: return basic
         existing = self.route_index(tool_id, action)
         if existing is not None:
             return existing
@@ -4055,6 +4710,8 @@ class ToolRouteHead(nn.Module):
         }
 
     def prepare_bounded_state_load(self, specs, prefix: str) -> None:
+        if "_ultra_native_activity_lock" in self.__dict__:
+            raise RuntimeError("Ultra tool-route state requires its typed joint neural restore")
         pager = getattr(self.query, "_native_core_pager", None)
         if pager is not None and pager.reserve_admission is not None:
             required = sum(specs[prefix + name].byte_count
@@ -4077,6 +4734,8 @@ class ToolRouteHead(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):
+        if "_ultra_native_activity_lock" in self.__dict__:
+            raise RuntimeError("Ultra tool-route state requires its typed joint neural restore")
         # The learned schema registry grows only when independent typed training
         # evidence introduces a route. All state is still tensor-checkpointed.
         for name in ("route_keys", "route_features", "experience_event_keys"):
@@ -4124,7 +4783,11 @@ class ActionArgumentHead(nn.Module):
         self.register_buffer("route_keys", torch.empty((0, 32), dtype=torch.uint8))
         self.register_buffer("grounded_route_updates", torch.empty((0,), dtype=torch.long))
 
+    @native_neural_activity
     def register_route(self, tool_id: str, action: str) -> int:
+        from .basic_brain_controls import basic_register_argument_route
+        basic = basic_register_argument_route(self, tool_id, action)
+        if basic is not NotImplemented: return basic
         key = torch.tensor(
             list(ToolRouteHead.identity(tool_id, action)),
             dtype=torch.uint8, device=self.route_keys.device,
@@ -4221,10 +4884,10 @@ class ActionArgumentHead(nn.Module):
             raise ValueError("action argument target is empty")
         pager = current_working_attention_pager()
         if pager is not None:
-            pager.admit_compute(
-                (len(encoded) + 1) * (12 * self.dimensions + 4 * self.output_count) * 4,
-                "bounded typed-argument teacher forcing", device=neural_state.device,
-            )
+            amount = (len(encoded) + 1) * (12 * self.dimensions + 4 * self.output_count) * 4
+            from .basic_tool_learning import basic_argument_teacher_forcing_admission
+            if not basic_argument_teacher_forcing_admission(self, pager, amount):
+                pager.admit_compute(amount, "bounded typed-argument teacher forcing", device=neural_state.device)
         device = neural_state.device
         prefixes = torch.tensor(
             [[self.start_id, *encoded]], dtype=torch.long, device=device,
@@ -4344,6 +5007,8 @@ class ActionArgumentHead(nn.Module):
 
     def prepare_bounded_state_load(self, specs, prefix: str) -> None:
         pager = getattr(self.condition, "_native_core_pager", None)
+        if "_ultra_native_activity_lock" in self.__dict__:
+            raise RuntimeError("Ultra action-argument state requires its typed joint neural restore")
         if pager is not None and pager.reserve_admission is not None:
             required = sum(specs[prefix + name].byte_count
                            for name in ("route_keys", "grounded_route_updates")
@@ -4366,6 +5031,8 @@ class ActionArgumentHead(nn.Module):
         self, state_dict, prefix, local_metadata, strict,
         missing_keys, unexpected_keys, error_msgs,
     ):
+        if "_ultra_native_activity_lock" in self.__dict__:
+            raise RuntimeError("Ultra action-argument state requires its typed joint neural restore")
         keys = state_dict.get(prefix + "route_keys")
         updates = state_dict.get(prefix + "grounded_route_updates")
         if (
@@ -4400,13 +5067,10 @@ class _DecoderInferenceCache:
     neural_state: Optional[torch.Tensor] = None
 
     def close(self) -> None:
-        for chunk in self.workspace:
-            chunk.close()
-        for layer in self.attention:
-            layer.close()
+        retire_activity_siblings((*self.workspace, *self.attention))
 
 
-class OmniDecoder(nn.Module):
+class OmniDecoder(GenerationMetadataOwner, nn.Module):
     """A compact, from-scratch autoregressive decoder.
 
     It has no system prompt, preference head, reward model, or pretrained
@@ -4417,6 +5081,15 @@ class OmniDecoder(nn.Module):
     def __init__(self, config: OmniConfig):
         super().__init__()
         config.validate()
+        self._initialize_decoder_source(config)
+
+    def _initialize_decoder_source(self, config: OmniConfig):
+        """One deterministic source body shared by validated construction.
+
+        Public construction validates before entering. The explicit Ultra
+        source uses its exact private active-host proof, never a caller flag.
+        Keep allocation order unchanged: it defines private RNG/owner identity.
+        """
         self.config = config
         self.native_core_pager = current_native_core_pager()
         self.embedding = PackedAdaptiveTernaryEmbedding(
@@ -4447,14 +5120,25 @@ class OmniDecoder(nn.Module):
         self.expert_prototypes = nn.ModuleList()
         # Operational metadata only; never serialized in the neural state.
         self.last_generation_cache_mode = "not-started"
+        self.last_generation_self_wait_id = None
         self.tool_route_head = ToolRouteHead(config.d_model)
         self.action_argument_head = ActionArgumentHead(config.d_model)
+        cortical_region = construct_native_cortical_region(config.d_model)
+        if cortical_region is not None:
+            self._ultra_cortical_region = cortical_region
 
     @property
     def expert_count(self) -> int:
         return len(self.experts)
 
     def grow_expert(self, prototype: Optional[torch.Tensor] = None) -> int:
+        from .basic_native_factory import basic_domain_for_module
+        if basic_domain_for_module(self)is not None:
+            from .basic_brain_growth import grow_basic_expert
+            return grow_basic_expert(self, prototype)
+        if hasattr(self, "_ultra_native_owner_registry"):
+            from .ultra_native_growth import grow_ultra_expert
+            return grow_ultra_expert(self, prototype)
         scope = (self.native_core_pager.construction(
             from_checkpoint=bool(self.embedding._native_loading_checkpoint)
         ) if self.native_core_pager is not None else nullcontext())
@@ -4462,6 +5146,13 @@ class OmniDecoder(nn.Module):
             return self._grow_expert_impl(prototype)
 
     def _grow_expert_impl(self, prototype: Optional[torch.Tensor] = None) -> int:
+        from .basic_native_factory import basic_domain_for_module
+        if basic_domain_for_module(self) is not None:
+            from .basic_brain_growth import grow_basic_expert
+            return grow_basic_expert(self, prototype)
+        if hasattr(self, "_ultra_native_owner_registry"):
+            from .ultra_native_growth import grow_ultra_expert
+            return grow_ultra_expert(self, prototype)
         device = (self.embedding._native_compute_device if self.native_core_pager is not None
                   else self.embedding.packed_forward_weight().device)
         # Dynamic growth uses the same model storage owner as construction.
@@ -4471,6 +5162,11 @@ class OmniDecoder(nn.Module):
         ) if self.native_core_pager is not None else nullcontext())
         with pager_scope:
             expert = TernaryExpert(self.config.d_model, max(16, self.config.d_ff // 2))
+            if not expert.network.down._native_loading_checkpoint:
+                # Keep inward activity learnable while adding no outward
+                # residual yet. Independent gates cannot renormalize existing
+                # experts when this zero-output capacity is appended.
+                expert.network.down.fill_ternary_(0)
             expert.to(device)
         if prototype is None:
             prototype = torch.randn(self.config.d_model, device=device)
@@ -4510,7 +5206,18 @@ class OmniDecoder(nn.Module):
         pooled_hidden: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if not self.experts:
+            self.last_expert_activation = {
+                "policy": EXPERT_ACTIVATION_POLICY, "totalExperts": 0,
+                "scheduledExperts": 0, "skippedExperts": 0,
+                "mode": "no-experts", "fixedTopK": None, "regionsRemoved": False,
+            }
             return hidden, None
+        pager = self._working_pager()
+        if pager is not None:
+            pager.admit_compute(
+                65536 + len(self.experts) * 1024 + int(hidden.shape[0]) * len(self.experts) * 32,
+                "overlapping expert route and support metadata", device=hidden.device,
+            )
         if pooled_hidden is None:
             if attention_mask is None:
                 pooled_hidden = hidden.mean(dim=1)
@@ -4523,29 +5230,47 @@ class OmniDecoder(nn.Module):
                     dim=1
                 ).clamp_min(1.0)
         pooled = F.normalize(pooled_hidden, dim=-1)
-        routing_logits = torch.cat(
-            [route(pooled) for route in self.expert_prototypes], dim=-1
-        )
-        baseline = int(getattr(self.config, "expert_routing_baseline_count", -1))
-        if baseline < 0:
-            routing = F.softmax(routing_logits, dim=-1)
-        else:
-            if baseline > len(self.experts):
-                raise ValueError("expert routing baseline exceeds existing experts")
-            old = F.softmax(routing_logits[:, :baseline], dim=-1) if baseline else routing_logits[:, :0]
-            added = torch.sigmoid(routing_logits[:, baseline:])
-            routing = torch.cat((old, added), dim=-1)
+        routing_logits = _packed_router_logits(self.expert_prototypes, pooled)
+        routing = overlapping_expert_gates(routing_logits)
+        nap_sampling = _ADDITIONAL_EXPERT_SAMPLING.get()
+        if nap_sampling is not None:
+            routing = nap_sampling.apply(self, routing)
+        learning = torch.is_grad_enabled()
+        active_indices, activation_mask = expert_activation_selection(routing, gradient_enabled=learning,
+            check_cancelled=pager.check_cancelled if pager is not None and not learning else None)
+        self.last_expert_activation = {
+            "policy": EXPERT_ACTIVATION_POLICY, "totalExperts": len(self.experts),
+            "scheduledExperts": len(active_indices), "skippedExperts": len(self.experts) - len(active_indices),
+            "mode": "dense-surrogate-learning" if learning else "sparse-batch-union",
+            "fixedTopK": None, "regionsRemoved": False,
+        }
+        if not active_indices:
+            return hidden, routing
         # Expert count is resource-governed, not a tensor-axis RAM multiplier.
         # Saved-activity hooks handle training intermediates; inference keeps
         # one residual at a time instead of stacking E complete token windows.
+        from .parallel_experts import expert_residual
+        admitted = expert_residual(self, hidden, routing, TernaryExpert,
+            active_indices=active_indices, activation_mask=activation_mask)
+        if admitted is not None:
+            return hidden + admitted, routing
         mixed = torch.zeros_like(hidden)
-        for index, expert in enumerate(self.experts):
-            mixed = mixed + expert(hidden) * routing[:, index, None, None]
+        for index in active_indices:
+            if pager is not None:
+                pager.check_cancelled()
+            mixed = mixed + self.experts[index](hidden) * routing[:, index, None, None]
         return hidden + mixed, routing
 
     @torch.no_grad()
     def grow_depth(self, add_layers: int) -> List[int]:
         """Append learnable zero-residual blocks without changing old heads."""
+        from .basic_native_factory import basic_domain_for_module
+        if basic_domain_for_module(self) is not None:
+            from .basic_brain_growth import grow_basic_depth
+            return grow_basic_depth(self, add_layers)
+        if hasattr(self, "_ultra_native_owner_registry"):
+            from .ultra_native_growth import grow_ultra_depth
+            return grow_ultra_depth(self, add_layers)
         if isinstance(add_layers, bool) or not isinstance(add_layers, int) or add_layers < 1:
             raise ValueError("depth additions must be a positive integer")
         device = self.embedding._native_compute_device if self.native_core_pager is not None else self.embedding.packed_forward_weight().device
@@ -4569,6 +5294,9 @@ class OmniDecoder(nn.Module):
     def configure_working_attention(self, pager: WorkingAttentionPager) -> None:
         """Attach the shared operational activity budget, not learned state."""
         self.working_attention_pager = pager
+        if "standard_regional" in self._modules:
+            from .standard_native_factory import bind_standard_working_pager
+            bind_standard_working_pager(self, pager)
         # Recurrent slots remain intact; only the concurrently active slot
         # chunk follows the compute reservation. No learned slots are removed.
         max_slots = max(1, pager.device_tile_budget_bytes // max(1, 64 * self.config.d_model))
@@ -4630,6 +5358,7 @@ class OmniDecoder(nn.Module):
         return min(preferred, maximum)
 
     @measured_full_forward
+    @_ultra_decoder_read
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -4668,6 +5397,15 @@ class OmniDecoder(nn.Module):
         use_global_workspace: Optional[bool] = None,
         attention_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
+        loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
+        from .basic_generation import basic_generation_domain
+        basic_domain = basic_generation_domain(self)
+        standard_regional = None
+        if "standard_regional" in self._modules:
+            from .standard_regional import standard_regional_for
+            standard_regional = standard_regional_for(self)
+        if loop_policy is not None and (self.training or torch.is_grad_enabled()):
+            raise RuntimeError("middle-layer looping is inference-only")
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape [batch, sequence]")
         if attention_mask is not None:
@@ -4699,6 +5437,8 @@ class OmniDecoder(nn.Module):
 
         embedded = self.embedding(input_ids)
         hidden = embedded
+        ultra_cortical = hasattr(self, "_ultra_cortical_region")
+        ultra_feedback = torch.zeros_like(hidden) if ultra_cortical else None
         workspace_latents = None
         # The default language path and token generation both use the same
         # loss-trained, prefix-causal workspace. An explicit True additionally
@@ -4711,6 +5451,8 @@ class OmniDecoder(nn.Module):
             hidden = hidden + self.workspace_strength() * (
                 workspace_summary
             )
+            if ultra_cortical:
+                ultra_feedback = ultra_feedback + self.workspace_strength() * workspace_summary
         if use_global_workspace is True:
             workspace_latents, _ = self.global_workspace(
                 embedded, attention_mask=attention_mask
@@ -4720,33 +5462,57 @@ class OmniDecoder(nn.Module):
                 memory_bias = memory_bias.unsqueeze(0)
             projected = self.memory_projection(memory_bias).unsqueeze(1)
             hidden = hidden + self.memory_strength() * projected
+            if ultra_cortical:
+                ultra_feedback = ultra_feedback + self.memory_strength() * projected
 
-        for block in self.blocks:
-            if self.training and self.config.gradient_checkpointing:
-                working_pager = self._working_pager()
-                # Backward recomputation runs after forward's ContextVar scope
-                # has exited. Restore the exact pager for both passes: otherwise
-                # attention changes from paged saved state to ordinary tensors,
-                # breaking checkpoint metadata and memory admission.
-                contexts = (lambda pager=working_pager: (pager.activate(), pager.activate())) \
-                    if working_pager is not None else (lambda: (nullcontext(), nullcontext()))
-                from .training_randomness import training_wave_active
-                hidden = checkpoint(
-                    block,
-                    hidden,
-                    use_reentrant=False,
-                    # This declared block has no stochastic forward layer.
-                    # Whole learner waves use explicit home generators; the
-                    # checkpoint must not temporarily reset process RNG there.
-                    preserve_rng_state=not training_wave_active(),
-                    context_fn=contexts,
-                )
-            else:
-                hidden = block(hidden)
-        hidden, routing = self._apply_experts(
-            hidden,
-            attention_mask=attention_mask,
-        )
+        # Only the explicitly declared new-Standard owner consumes this
+        # prefix-causal input/workspace/memory context. Old format2 decoders
+        # have no such module and retain their exact existing computation.
+        standard_context = hidden if standard_regional is not None else None
+
+        if loop_policy is not None:
+            def apply_depth(value, index, slots):
+                value, layer = self.blocks[index].forward_cached(value, slots.get(0, index))
+                slots.set(0, index, layer)
+                return value
+            hidden = run_full_layer_stack(self, hidden, depth=len(self.blocks), group_depths=[len(self.blocks)],
+                apply_depth=apply_depth, policy=loop_policy, pager=self._working_pager())
+        else:
+            for block in self.blocks:
+                if self.training and self.config.gradient_checkpointing and basic_domain is None:
+                    working_pager = self._working_pager()
+                    # Backward recomputation runs after forward's ContextVar scope
+                    # has exited. Restore the exact pager for both passes: otherwise
+                    # attention changes from paged saved state to ordinary tensors,
+                    # breaking checkpoint metadata and memory admission.
+                    contexts = (lambda pager=working_pager: (pager.activate(), pager.activate())) \
+                        if working_pager is not None else (lambda: (nullcontext(), nullcontext()))
+                    from .training_randomness import training_wave_active
+                    hidden = checkpoint(
+                        block,
+                        hidden,
+                        use_reentrant=False,
+                        # This declared block has no stochastic forward layer.
+                        # Whole learner waves use explicit home generators; the
+                        # checkpoint must not temporarily reset process RNG there.
+                        preserve_rng_state=not training_wave_active(),
+                        context_fn=contexts,
+                    )
+                else:
+                    hidden = block(hidden)
+        if standard_regional is not None:
+            from .standard_regional import causal_standard_experts
+            hidden, routing = causal_standard_experts(self, hidden, attention_mask=attention_mask)
+            hidden = standard_regional(hidden, context=standard_context, attention_mask=attention_mask)
+        elif ultra_cortical:
+            from .ultra_native_cortical_runtime import causal_experts, cortical_hidden
+            hidden, routing = causal_experts(self, hidden, attention_mask=attention_mask)
+            hidden = cortical_hidden(self, hidden, attention_mask=attention_mask, feedback=ultra_feedback)
+        else:
+            hidden, routing = self._apply_experts(
+                hidden,
+                attention_mask=attention_mask,
+            )
         hidden = self.final_norm(hidden)
         logits = self.language_head(hidden)
         action_logits = self.action_policy(hidden)
@@ -4767,6 +5533,14 @@ class OmniDecoder(nn.Module):
                 labels[:, 1:].contiguous().view(-1),
                 ignore_index=0,
             )
+            if basic_domain is not None and torch.is_grad_enabled():
+                # These are real returned native branches, not new losses.
+                # A zero scalar adjoint also closes their actual bindings
+                # when a language-only caller consumes just output['loss'].
+                for auxiliary in (action_logits, workspace_latents):
+                    if auxiliary is not None:
+                        zero = auxiliary[(0,) * auxiliary.ndim] if auxiliary.numel() else auxiliary.sum()
+                        loss = loss + zero * 0.0
             output["loss"] = loss
         return output
 
@@ -4796,6 +5570,7 @@ class OmniDecoder(nn.Module):
             block_tokens = self._prefill_block_tokens(input_ids.shape[0])
             keys: Optional[PagedTensorSequence] = None
             values: Optional[PagedTensorSequence] = None
+            operation_error = None
             try:
                 for start in range(0, input_ids.shape[1], block_tokens):
                     pager.admit_compute(
@@ -4830,17 +5605,19 @@ class OmniDecoder(nn.Module):
                 if summary is None:
                     raise RuntimeError("global workspace has no latent slots")
                 return summary / float(self.global_workspace.slots)
+            except BaseException as error:
+                operation_error = error
+                raise
             finally:
-                if keys is not None:
-                    keys.close()
-                if values is not None:
-                    values.close()
+                retire_activity_siblings((keys, values), operation_error=operation_error)
 
     def _generation_signature(
-        self, memory_bias: Optional[torch.Tensor]
+        self, memory_bias: Optional[torch.Tensor], *, learned_only: bool = False
     ) -> Optional[Tuple[Any, ...]]:
         """Invalidate local inference state after learning or cue replacement."""
 
+        from .basic_generation import basic_generation_signature
+        basic_signature = basic_generation_signature(self)
         memory_signature = None
         if memory_bias is not None:
             try:
@@ -4867,13 +5644,20 @@ class OmniDecoder(nn.Module):
             for block in self.blocks
         )
         native_pager = getattr(self, "native_core_pager", None)
-        packed_signature = (
-            (id(native_pager), int(native_pager.mutation_revision))
+        from .packed_connections import (canonical_contact_sort_cache, _CANONICAL_CONTACT_SORT_CACHE,
+            _CANONICAL_CONTACT_SORT_CODE)
+        canonical_sort_guard = (canonical_contact_sort_cache is _CANONICAL_CONTACT_SORT_CACHE
+            and canonical_contact_sort_cache.__code__ is _CANONICAL_CONTACT_SORT_CODE)
+        packed_signature = basic_signature if basic_signature is not None else (
+            (id(native_pager), int(native_pager.learning_revision if learned_only else native_pager.mutation_revision))
             if native_pager is not None
             else tuple(
                 (name, id(value), int(value._version))
                 for name, value in self.named_buffers()
-                if any(part in name for part in (
+                if not (canonical_sort_guard and name.endswith("._sort_order")
+                    and canonical_contact_sort_cache(self.get_submodule(name.rpartition(".")[0]), "_sort_order"))
+                if (not learned_only or name.rsplit(".", 1)[-1] not in self.get_submodule(name.rpartition(".")[0])._non_persistent_buffers_set)
+                and any(part in name for part in (
                     "_packed_forward_weight", "_packed_forward_bias", "_packed_forward_scale",
                     "_packed_bias", "_row_stability", "_bias_row_stability",
                     "_connection_state", "_bias_connection_state",
@@ -4890,7 +5674,9 @@ class OmniDecoder(nn.Module):
                         "partitionMode", "minimumPackedOwnerBytes", "controlReserveBytes", "transferReserveBytes"))
                   for pool in getattr(working_pager, "_retained_context_pools", ())),
         )
-        return (
+        signature = (
+            EXPERT_ACTIVATION_POLICY,
+            tuple((id(expert), id(route)) for expert, route in zip(self.experts, self.expert_prototypes)),
             parameters,
             packed_signature,
             rotary,
@@ -4904,6 +5690,18 @@ class OmniDecoder(nn.Module):
             # learned state. Activation/deactivation itself refuses live caches.
             getattr(self.native_core_pager, "regional_execution_epoch", None),
         )
+        if hasattr(self, "_ultra_native_owner_registry"):
+            # Only the explicit fresh Ultra factory installs this registry.
+            # Its packed byte generations are not legacy Tensor buffers, so
+            # their learning/restore epochs must retire cached activations too.
+            # Ordinary tiers keep the exact existing signature representation.
+            from .ultra_native_runtime import ultra_generation_signature
+            signature = ("ultra-native-generation-v1", ultra_generation_signature(self), signature)
+        if "standard_regional" in self._modules:
+            from .standard_regional import standard_regional_for
+            signature = ("standard-regional-generation-v1", standard_regional_for(self).generation_signature(), signature)
+        policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
+        return signature if policy is None else ("middle-layer-loop-v1", layer_loop_identity(), signature)
 
     @capture_decoder_prefill
     def _generation_step(
@@ -4912,6 +5710,14 @@ class OmniDecoder(nn.Module):
         memory_bias: Optional[torch.Tensor],
         cache: Optional[_DecoderInferenceCache],
     ) -> Tuple[torch.Tensor, Optional[_DecoderInferenceCache]]:
+        if hasattr(self, "_ultra_native_cortical_registry"):
+            from .ultra_native_cortical_runtime import generation_trial
+            with generation_trial(self, window, cache) as trial:
+                pager = self._working_pager()
+                with pager.activate() if pager is not None else nullcontext():
+                    logits, result_cache = self._generation_step_bounded(window, memory_bias, cache)
+                trial.attach(self.last_generation_neural_state, result_cache)
+                return logits, result_cache
         pager = self._working_pager()
         if pager is None:
             return self._generation_step_bounded(window, memory_bias, cache)
@@ -4925,6 +5731,18 @@ class OmniDecoder(nn.Module):
         it only for the exact tested input/cue/state and returns home-device
         logits/state with no retained KV. Cached continuation never calls it.
         """
+        if "standard_regional" in self._modules:
+            from .standard_regional_generation import generation_step
+            logits, cache = generation_step(self, window, memory_bias, None)
+            try: return logits, self.last_generation_neural_state
+            finally: cache.close()
+        if hasattr(self, "_ultra_native_cortical_registry"):
+            from .ultra_native_cortical_runtime import generation_trial
+            with generation_trial(self, window) as trial:
+                output = self.forward(window, memory_bias=memory_bias)
+                state = output["hidden"][:, -1].detach().clone()
+                trial.attach(state, None)
+                return output["logits"][:, -1], state
         def reference():
             output = self.forward(window, memory_bias=memory_bias)
             return output["logits"][:, -1], output["hidden"][:, -1].detach().clone()
@@ -4941,8 +5759,9 @@ class OmniDecoder(nn.Module):
         Earlier block states are prefix-causal. Growable experts are applied
         after the blocks and route using the complete prefix, so their route
         must be recomputed from the cached pre-expert hidden sum each step.
-        This private cache belongs only to ``generate``'s append-only loop;
-        it is not a reusable prefix/session cache for unrelated input tensors.
+        This private cache belongs to ``generate``'s append-only loop. A
+        separately owned request-local Basic wave may fork an exactly matched
+        pure prefix; it never reuses an unrelated session or chosen answer.
 
         Evicting a token changes the workspace summary of *every* retained
         token, in addition to rebasing RoPE positions. Dropping one KV entry
@@ -4950,6 +5769,9 @@ class OmniDecoder(nn.Module):
         again. Model/cue mutations likewise require a fresh prefill.
         """
 
+        if "standard_regional" in self._modules:
+            from .standard_regional_generation import generation_step
+            return generation_step(self, window, memory_bias, cache)
         if torch.is_grad_enabled():
             raise RuntimeError("decoder inference cache requires no_grad")
         if (
@@ -4980,84 +5802,146 @@ class OmniDecoder(nn.Module):
         ):
             cache.close()
             cache = None
-        workspace_cache = [] if cache is None else cache.workspace
-        attention_cache = [] if cache is None else cache.attention
-        memory_hidden = None if cache is None else cache.memory_hidden
-        if cache is None and memory_bias is not None:
+        ultra_cortical = hasattr(self, "_ultra_cortical_region")
+        fresh_prefix = cache is None
+        accelerate_prefix = fresh_prefix and acceleration_enabled()
+        features = begin_feature_prefill(self, window, memory_bias, signature, "ultra") if accelerate_prefix and ultra_cortical else None
+        reused_features = features is not None and features.reused
+        reused_prefix = (features.cache if reused_features else restore_exact_prefill(self, window, memory_bias, signature)
+            if accelerate_prefix and not ultra_cortical else None)
+        source_cache = reused_prefix if reused_prefix is not None else cache
+        workspace_cache = [] if source_cache is None else source_cache.workspace
+        attention_cache = [] if source_cache is None else source_cache.attention
+        memory_hidden = None if source_cache is None else source_cache.memory_hidden
+        if features is not None: features.pure_begin()
+        if source_cache is None and memory_bias is not None:
             cue = memory_bias.unsqueeze(0) if memory_bias.ndim == 1 else memory_bias
             memory_hidden = self.memory_strength() * self.memory_projection(cue).unsqueeze(1)
-        hidden_sum = None if cache is None else cache.hidden_sum
-        first = cache is None
-        start = 0 if first else length - 1
+        hidden_sum = None if source_cache is None or reused_features else source_cache.hidden_sum
+        first = source_cache is None
+        start = reused_prefix.length if reused_prefix is not None else 0 if first else length - 1
+        if reused_prefix is not None and not reused_features:
+            # Private checkpoints hold the last PRE-expert feature, not a
+            # normalized result, language logits, token or regional trial.
+            hidden = reused_prefix.neural_state
         block_tokens = self._prefill_block_tokens(window.shape[0])
         pager = self._working_pager()
-        # Only a token block, the fixed-size running hidden sum and pageable
-        # prefix sufficient statistics survive a prefill iteration. No full
-        # context hidden/logits/projection or full accelerator keys are made.
+        loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
+        if loop_policy is not None:
+            block_tokens = 1
+            if first: attention_cache = [None] * len(self.blocks)
+        if features is not None: features.pure_end()
+        replay_rows = iter(features.replay()) if reused_features else None
+        def prefill_positions():
+            if reused_features:
+                yield from (row[0] for row in features.materialized.rows)
+                yield from range(features.prefix_length, length, block_tokens)
+            else: yield from range(start, length, block_tokens)
+        positions = prefill_positions()
+        # Ordinary prefill retains a token block, running sum and pageable
+        # sufficient statistics. The optional separately admitted feature bank
+        # owns chunked copies, never a contiguous full-hidden master, logits,
+        # learned-weight mirror or complete accelerator key tensor.
         try:
-            for position in range(start, length, block_tokens):
-                if pager is not None:
-                    pager.admit_compute(
-                        self._prefill_block_bytes(window.shape[0], min(block_tokens, length - position)),
-                        "streamed prefill token block", device=window.device,
-                    )
-                hidden = self.embedding(window[:, position:position + block_tokens])
-                if first:
-                    summary = self.global_workspace.causal_summaries(hidden, _inference_cache=workspace_cache)
+            for position in positions:
+                replayed_chunk = replay_rows is not None and position < features.prefix_length
+                if replayed_chunk:
+                    _position, _count, (hidden, _context, ultra_feedback) = next(replay_rows)
                 else:
-                    summary = self.global_workspace.causal_step(hidden, workspace_cache)
-                hidden = hidden + self.workspace_strength() * summary
-                if memory_hidden is not None:
-                    hidden = hidden + memory_hidden
-                for index, block in enumerate(self.blocks):
-                    layer = None if first else attention_cache[index]
-                    hidden, layer = block.forward_cached(hidden, layer)
+                    if reused_features: features.start_tail()
+                    if features is not None: features.pure_begin()
+                    if pager is not None:
+                        pager.admit_compute(
+                            self._prefill_block_bytes(window.shape[0], min(block_tokens, length - position)),
+                            "streamed prefill token block", device=window.device,
+                        )
+                    hidden = self.embedding(window[:, position:position + block_tokens])
                     if first:
-                        attention_cache.append(layer)
+                        summary = self.global_workspace.causal_summaries(hidden, _inference_cache=workspace_cache)
                     else:
-                        attention_cache[index] = layer
+                        summary = self.global_workspace.causal_step(hidden, workspace_cache)
+                    hidden = hidden + self.workspace_strength() * summary
+                    ultra_feedback = self.workspace_strength() * summary if ultra_cortical else None
+                    if memory_hidden is not None:
+                        hidden = hidden + memory_hidden
+                        if ultra_cortical:
+                            ultra_feedback = ultra_feedback + memory_hidden
+                    if loop_policy is not None:
+                        def apply_depth(value, index, slots):
+                            value, layer = self.blocks[index].forward_cached(value, slots.get(0, index))
+                            slots.set(0, index, layer)
+                            return value
+                        hidden = run_cached_layer_stack(self, hidden, depth=len(self.blocks), groups=[attention_cache],
+                            apply_depth=apply_depth, policy=loop_policy, pager=pager)
+                    else:
+                        for index, block in enumerate(self.blocks):
+                            layer = None if first else attention_cache[index]
+                            hidden, layer = block.forward_cached(hidden, layer)
+                            if first:
+                                attention_cache.append(layer)
+                            else:
+                                attention_cache[index] = layer
+                if features is not None and not replayed_chunk: features.pure_end()
+                previous_sum = hidden_sum
                 contribution = hidden.sum(dim=1)
                 hidden_sum = contribution if hidden_sum is None else hidden_sum + contribution
+                if features is not None and not replayed_chunk:
+                    features.capture(position, hidden, feedback=ultra_feedback)
+                    features.checkpoint(position + hidden.shape[1], workspace_cache, attention_cache, hidden_sum, memory_hidden)
+                if accelerate_prefix and not ultra_cortical:
+                    from .exact_prefix_reuse import remember_intermediate_prefill
+                    remember_intermediate_prefill(self, window, memory_bias, signature, workspace_cache,
+                        attention_cache, hidden_sum, memory_hidden, hidden, position + hidden.shape[1])
+                if ultra_cortical:
+                    from .ultra_native_cortical_runtime import causal_experts, cortical_hidden
+                    value, _ = causal_experts(self, hidden, previous_sum=previous_sum, previous_count=position)
+                    ultra_hidden = cortical_hidden(self, value, feedback=ultra_feedback, position=position)
                 first = False
-                if pager is not None:
+                if pager is not None and not replayed_chunk:
                     pager.note_prefill(hidden.shape[1])
-        except BaseException:
-            for chunk in workspace_cache:
-                chunk.close()
-            for layer in attention_cache:
-                layer.close()
-            raise
-        pooled_hidden = hidden_sum / float(length)
-        try:
-            hidden, _ = self._apply_experts(
-                hidden[:, -1:], pooled_hidden=pooled_hidden
-            )
+            if features is not None: features.finish(workspace_cache, attention_cache, hidden_sum, memory_hidden)
+            if accelerate_prefix and not ultra_cortical:
+                remember_exact_prefill(self, window, memory_bias, signature, workspace_cache,
+                    attention_cache, hidden_sum, memory_hidden, hidden)
+            pooled_hidden = hidden_sum / float(length)
+            if ultra_cortical:
+                hidden = ultra_hidden[:, -1:]
+            else:
+                hidden, _ = self._apply_experts(
+                    hidden[:, -1:], pooled_hidden=pooled_hidden
+                )
             normalized = self.final_norm(hidden)
             neural_state = normalized[:, -1].detach().clone()
             self.last_generation_neural_state = neural_state
             logits = self.language_head(normalized)[:, -1]
-        except BaseException:
-            for chunk in workspace_cache:
-                chunk.close()
-            for layer in attention_cache:
-                layer.close()
+            result_cache = _DecoderInferenceCache(
+                length, signature, workspace_cache, attention_cache, hidden_sum, memory_hidden, neural_state)
+            if features is not None: features.deliver_cache()
+        except BaseException as error:
+            # A restored feature attempt owns the exact same cache until
+            # delivery; do not close its children through two owners.
+            if reused_features and features.cache is source_cache and not features._cache_delivered:
+                owners = (features,)
+            else:
+                owners = (*workspace_cache, *attention_cache, features)
+            retire_activity_siblings(owners, operation_error=error)
             raise
-        return logits, _DecoderInferenceCache(
-            length,
-            signature,
-            workspace_cache,
-            attention_cache,
-            hidden_sum,
-            memory_hidden,
-            neural_state,
-        )
+        if features is not None:
+            try:
+                features.close()
+            except BaseException as error:
+                # The caller cannot acquire the result if feature cleanup
+                # interrupts delivery. Retire the already transferred cache.
+                retire_activity_siblings((result_cache,), operation_error=error)
+                raise
+        return logits, result_cache
 
     @torch.no_grad()
     def generate(
         self,
         input_ids: torch.Tensor,
         memory_bias: Optional[torch.Tensor] = None,
-        max_new_tokens: int = 48,
+        max_new_tokens: Optional[int] = None,
         temperature: float = 0.9,
         top_k: int = 40,
         noise: float = 0.0,
@@ -5074,7 +5958,24 @@ class OmniDecoder(nn.Module):
         resume_cursor: Any = None,
         allow_cached_execution: bool = False,
         cached_cancelled: Optional[Callable[[], bool]] = None,
+        layer_loop=None,
+        _ultra_working_source=None,
+        _idle_presentation_owner=None,
+        _standard_best_pick_binding=None,
     ) -> Tuple[torch.Tensor, List[float]]:
+        if _standard_best_pick_binding is not None:
+            from .standard_regional_generation import StandardBestPickBinding
+            from .standard_connected_runtime import ConnectedStandardBestPickBinding, connected_standard_routes
+            if "standard_regional" in self._modules:
+                if type(_standard_best_pick_binding) is not StandardBestPickBinding: raise ValueError("generation cannot infer a Standard Best Pick scope")
+            elif not connected_standard_routes(self) or type(_standard_best_pick_binding) is not ConnectedStandardBestPickBinding:
+                raise ValueError("generation cannot infer a connected Standard Best Pick scope")
+            _standard_best_pick_binding.require(self)
+        if _ultra_working_source is not None:
+            from .ultra_working_continuation import UltraWorkingSource
+            if (not hasattr(self, "_ultra_native_cortical_registry") or type(_ultra_working_source) is not UltraWorkingSource
+                    or _ultra_working_source.owner.root() is not self):
+                raise ValueError("generation cannot substitute another native working-source owner")
         if input_ids.ndim != 2 or input_ids.shape[1] < 1:
             raise ValueError("generation input must be a non-empty [batch, sequence]")
         if input_ids.shape[1] > self.config.max_seq_len:
@@ -5083,19 +5984,20 @@ class OmniDecoder(nn.Module):
         self.last_generation_stop_reason = "not-started"
         pager = self._working_pager()
         owner: List[Optional[_DecoderInferenceCache]] = [None]
-        stop_requested = lambda: bool(
-            (cancelled is not None and cancelled())
-            or (steer_check is not None and steer_check())
-        )
+        # Steer settles at the real pre-forward/pre-sample boundary below.
+        # Treating it as a pager abort can unwind before an exact resumed
+        # cursor is adopted, or discard an already-emitted live prefix.
+        # Explicit hard cancellation retains its existing separate semantics.
+        stop_requested = lambda: bool(cancelled is not None and cancelled())
         scope = pager.activate(stop_requested) if pager is not None else nullcontext()
+        presentation_scope = nullcontext(None)
+        if _idle_presentation_owner is not None:
+            from .idle_speech import IdleSpeechSession
+            if type(_idle_presentation_owner) is not IdleSpeechSession or _idle_presentation_owner.brain.decoder is not self:
+                raise ValueError("generation presentation requires its actual idle session")
+            presentation_scope = _idle_presentation_owner.presentation_scope(self)
         try:
-            with scope:
-                if pager is not None:
-                    pager.admit_compute(
-                        3 * (input_ids.numel() + max(1, int(max_new_tokens)) * input_ids.shape[0]) * input_ids.element_size(),
-                        "generation token input/output reservation",
-                        device=input_ids.device,
-                    )
+            with scope, presentation_scope as presentation:
                 return self._generate_scoped(
                     input_ids, memory_bias, max_new_tokens, temperature, top_k,
                     noise, seed, printable_only, token_callback, cancelled,
@@ -5104,6 +6006,10 @@ class OmniDecoder(nn.Module):
                     conditioning_callback=conditioning_callback,
                     suspension_check=suspension_check, resume_cursor=resume_cursor,
                     allow_cached_execution=allow_cached_execution, cached_cancelled=cached_cancelled,
+                    layer_loop=layer_loop,
+                    **({"_idle_presentation_boundary": presentation} if presentation is not None else {}),
+                    **({"_ultra_working_source": _ultra_working_source} if _ultra_working_source is not None else {}),
+                    **({"_standard_best_pick_binding": _standard_best_pick_binding} if _standard_best_pick_binding is not None else {}),
                 )
         except WorkingAttentionCancelled:
             # Cancellation before any sample or prefill mutation.
@@ -5135,10 +6041,117 @@ class OmniDecoder(nn.Module):
 
     @torch.no_grad()
     def _generate_scoped_iter(
+        self, *args, **kwargs,
+    ):
+        from .generation_history import GenerationHistoryAdmission
+        if "_history_admission" in kwargs:
+            raise ValueError("generation history admission is invocation-owned")
+        history = GenerationHistoryAdmission(self._working_pager())
+        kwargs["_history_admission"] = history
+        # A caller can narrow this authority, never opt back in while Off.
+        allow_acceleration = (kwargs.get("allow_cached_execution") and acceleration_enabled()
+            and not kwargs.get("_defer_forward") and kwargs.get("resume_cursor") is None)
+        if not allow_acceleration:
+            kwargs["allow_cached_execution"] = False
+        if "standard_regional" in self._modules:
+            from .standard_regional_generation import drive_generation
+            binding = kwargs.pop("_standard_best_pick_binding", None)
+            from .staged_readout_round import _MEASURED_LOOKUP, StandardLookupPricing
+            from .reply_execution_planner import current_reply_planner
+            staged_owner = None
+            if allow_acceleration and (
+                    type(vars(self).get(_MEASURED_LOOKUP)) is StandardLookupPricing
+                    or current_reply_planner(self) is not None):
+                staged_owner = [None]
+                kwargs["_standard_staged_owner"] = staged_owner
+            try: return (yield from drive_generation(self, self._generate_scoped_iter_impl(*args, **kwargs),
+                binding=binding, resume_cursor=kwargs.get("resume_cursor"), _staged_owner=staged_owner))
+            finally: history.close()
+        from .standard_connected_runtime import connected_standard_routes
+        if connected_standard_routes(self):
+            from .standard_connected_runtime import drive_generation
+            binding = kwargs.pop("_standard_best_pick_binding", None)
+            try: return (yield from drive_generation(self, self._generate_scoped_iter_impl(*args, **kwargs),
+                binding=binding, resume_cursor=kwargs.get("resume_cursor")))
+            finally: history.close()
+        portable = [None] if allow_acceleration else None
+        if portable is not None:
+            kwargs["_portable_lookahead_owner"] = portable
+
+        def retire_portable():
+            if portable is not None and portable[0] is not None:
+                portable[0].close()
+                portable[0] = None
+
+        if not hasattr(self, "_ultra_native_cortical_registry"):
+            try:
+                return (yield from self._generate_scoped_iter_impl(*args, **kwargs))
+            finally:
+                try: retire_portable()
+                finally: history.close()
+        from .generation_invocation import GenerationInvocation, GenerationMetadataOwner, current_generation_invocation
+        from .ultra_native_cortical_runtime import ACTIVITY_FIELD
+        from .ultra_app_activity import native_module_activity_scope
+        from .ultra_device_sampling import device_sampling_scope, close_device_samplers
+        private_samplers = []
+        source = kwargs.pop("_ultra_working_source", None)
+        if source is not None:
+            from .ultra_working_continuation import UltraWorkingSource
+            if type(source) is not UltraWorkingSource or source.owner.root() is not self:
+                raise ValueError("Ultra visible generation needs its exact owned working source")
+        frame = current_generation_invocation()
+        owned = frame is None
+        if owned:
+            frame = GenerationInvocation((name, owner) for name, owner in self.named_modules()
+                if isinstance(owner, GenerationMetadataOwner))
+        if source is not None:
+            existing = getattr(frame, "ultra_working_source", None)
+            if existing is not None and existing is not source:
+                raise ValueError("Ultra generation frame already belongs to another working source")
+            frame.ultra_working_source = source
+        iterator = self._generate_scoped_iter_impl(*args, **kwargs)
+        suspended = False
+        try:
+            while True:
+                try:
+                    if source is not None: source.validate(self)
+                    with native_module_activity_scope(self), device_sampling_scope(private_samplers), frame.activate():
+                        event = next(iterator)
+                except StopIteration as stopped:
+                    return stopped.value
+                yield event
+        except NativeGenerationSuspended:
+            # The exact paused cursor, not a second accepted-stream adoption,
+            # owns this frontier until the original invocation resumes.
+            suspended = True
+            raise
+        finally:
+            with native_module_activity_scope(self):
+                try:
+                    try:
+                        with frame.activate():
+                            try: iterator.close()
+                            finally: retire_portable()
+                    finally:
+                        if owned:
+                            for key, owner in frame.owners.items():
+                                for field, value in frame.state_for(owner).items():
+                                    if field != ACTIVITY_FIELD:
+                                        setattr(owner, field, value)
+                            try:
+                                if source is not None and not suspended: source.publish(self, frame)
+                            finally:
+                                frame.close_ultra_activity()
+                finally:
+                    try: close_device_samplers(private_samplers)
+                    finally: history.close()
+
+    @torch.no_grad()
+    def _generate_scoped_iter_impl(
         self,
         input_ids: torch.Tensor,
         memory_bias: Optional[torch.Tensor] = None,
-        max_new_tokens: int = 48,
+        max_new_tokens: Optional[int] = None,
         temperature: float = 0.9,
         top_k: int = 40,
         noise: float = 0.0,
@@ -5158,6 +6171,13 @@ class OmniDecoder(nn.Module):
         resume_cursor: Any = None,
         allow_cached_execution: bool = False,
         cached_cancelled: Optional[Callable[[], bool]] = None,
+        _defer_forward: bool = False,
+        _frontier_owner=None,
+        layer_loop=None,
+        _history_admission=None,
+        _idle_presentation_boundary=None,
+        _standard_staged_owner=None,
+        _portable_lookahead_owner=None,
     ) -> Tuple[torch.Tensor, List[float]]:
         """Sample from the decoder with invocation-local inference state.
 
@@ -5169,16 +6189,35 @@ class OmniDecoder(nn.Module):
         """
 
         self.eval()
+        if _idle_presentation_boundary is not None:
+            from .idle_speech import IdlePresentationOwner
+            if type(_idle_presentation_boundary) is not IdlePresentationOwner:
+                raise ValueError("generation cannot substitute an idle presentation callback")
+            _idle_presentation_boundary.require(self)
+        layer_loop = decoder_layer_loop_policy(self, layer_loop)
         self.last_generation_cache_mode = "not-started"
+        self.last_generation_self_wait_id = None
         generated = input_ids
         inference_cache: Optional[_DecoderInferenceCache] = None
         entropies: List[float] = []
-        generator = torch.Generator(device=input_ids.device)
-        generator.manual_seed(int(seed))
+        input_device_type = input_ids.device.type
+        if input_device_type != "cpu" and hasattr(self, "_ultra_native_cortical_registry"):
+            from .ultra_device_sampling import private_generator_for_module
+            generator = private_generator_for_module(self, input_ids.device, int(seed), cancelled=cancelled)
+        else:
+            generator = torch.Generator(device=input_ids.device)
+            generator.manual_seed(int(seed))
+        has_external_controls = cancelled is not None or steer_check is not None or cached_cancelled is not None
         cancelled = world_callback(cancelled or (lambda: False))
         token_callback, activity_callback = world_callback(token_callback), world_callback(activity_callback)
+        bind_ponder_prefix = getattr(activity_callback, "bind_best_work_ponder_prefix", None)
+        clear_ponder_prefix = getattr(activity_callback, "clear_best_work_ponder_prefix", None)
+        borrow_ponder_prefix = callable(bind_ponder_prefix) and callable(clear_ponder_prefix)
         steer_check, conditioning_callback = world_callback(steer_check), world_callback(conditioning_callback)
         suspension_check = world_callback(suspension_check)
+        authenticate_tool_result = getattr(conditioning_callback, "authenticate_best_work_tool_result", None)
+        reconsider_tool_result = getattr(activity_callback, "reconsider_best_work_tool_result", None)
+        reroute_tool_results = not _defer_forward and callable(authenticate_tool_result) and callable(reconsider_tool_result)
 
         # Keep the existing public keyword for callers, but constrain only
         # text wire syntax: all valid Unicode scalars and natural initial EOS.
@@ -5186,17 +6225,87 @@ class OmniDecoder(nn.Module):
         text_boundaries = [Utf8TextBoundary() for _ in range(input_ids.shape[0])] if printable_only else None
         last_text_boundary = int(input_ids.shape[1])
         emission_start = last_text_boundary
-        token_budget = max(1, int(max_new_tokens))
+        token_budget = None if max_new_tokens is None else max(1, int(max_new_tokens))
         self.last_generation_tool_observations = []
         self.last_generation_sensory_observations = []
         self.last_generation_observations = []
+        self.last_generation_exact_memory_context = []
+        self.last_generation_layer_loop = None
         resumed_conditioning = None
         window_start = 0
+        exact_context_tokens = None
+        exact_context_proof = None
+        pending_activity = None
 
         sampling_options = {"temperature": float(temperature), "top_k": int(top_k), "noise": float(noise),
                             "seed": int(seed), "printable_only": bool(printable_only), "use_cache": bool(use_cache),
                             "token_budget": token_budget, "context_capacity": int(self.config.max_seq_len)}
+        from .standard_connected_runtime import connected_standard_routes
+        connected_standard = bool(connected_standard_routes(self))
+        portable_ultra = hasattr(self, "_ultra_native_cortical_registry")
+        portable_allowed = (_portable_lookahead_owner is not None and use_cache and not _defer_forward
+            and resume_cursor is None and layer_loop is None and _idle_presentation_boundary is None)
+        staged_pricing, staged_flags, staged_self_wait_owner = None, None, None
+        staged_calibration, staged_sample_key = None, None
+        staged_price_attempted = False
+        if (_standard_staged_owner is not None and use_cache and not connected_standard
+                and not _defer_forward and resume_cursor is None and layer_loop is None and input_device_type in {"cpu", "mps", "cuda"}
+                and input_ids.shape[0] == 1 and activity_callback is None and conditioning_callback is None
+                and suspension_check is None and token_callback is None and _idle_presentation_boundary is None):
+            from .staged_readout_round import _MEASURED_LOOKUP, StandardLookupPricing
+            from .chat_self_wait import _CONTROL
+            from .reply_execution_planner import ReplyControlFlags, ReplyExecutionPlanner, current_reply_planner
+            measured = vars(self).get(_MEASURED_LOOKUP)
+            staged_sample_key = (float(temperature), int(top_k), float(noise), int(seed), bool(printable_only))
+            staged_self_wait_owner = _CONTROL.get()
+            controlled = has_external_controls or staged_self_wait_owner is not None
+            planner = current_reply_planner(self)
+            if controlled:
+                flags = planner.flags if type(planner) is ReplyExecutionPlanner else None
+                if (type(flags) is ReplyControlFlags and flags.brain.decoder is self and flags.current()
+                        and (staged_self_wait_owner is None or staged_self_wait_owner[0] is flags.session)):
+                    staged_flags = flags
+                    staged_calibration = planner
+            if (type(measured) is StandardLookupPricing and (not controlled or staged_flags is not None)
+                    and measured._live_sampling == staged_sample_key):
+                staged_pricing = measured
+
+        def discard_staged():
+            if _standard_staged_owner is not None and _standard_staged_owner[0] is not None:
+                _standard_staged_owner[0].close()
+                _standard_staged_owner[0] = None
+
+        if layer_loop is not None: sampling_options["layer_loop"] = dict(layer_loop)
+        if "standard_regional" in self._modules:
+            from .standard_regional_generation import current_best_pick
+            binding = current_best_pick(self)
+            sampling_options["standardBestPickBranchId"] = None if binding is None else binding.require(self)
+        elif connected_standard:
+            from .standard_connected_runtime import current_best_pick
+            binding = current_best_pick(self)
+            sampling_options["standardBestPickBranchId"] = None if binding is None else binding.require(self)
         if resume_cursor is not None:
+            if connected_standard:
+                from .standard_connected_runtime import ConnectedStandardActivity
+                cohort = getattr(resume_cursor, "connected_standard_activity", None)
+                if type(cohort) is not ConnectedStandardActivity or cohort.root() is not self:
+                    raise ValueError("connected Standard continuation needs its exact verified leaf cohort")
+            elif hasattr(resume_cursor, "connected_standard_activity"):
+                raise ValueError("native worker cannot ignore connected Standard continuation state")
+            if "standard_regional" in self._modules:
+                from .standard_regional_generation import StandardGenerationActivity
+                activity = getattr(resume_cursor, "standard_activity", None)
+                if type(activity) is not StandardGenerationActivity or activity.root() is not self:
+                    raise ValueError("Standard continuation needs its exact verified regional activity")
+            elif hasattr(resume_cursor, "standard_activity"):
+                raise ValueError("native worker cannot ignore Standard regional continuation state")
+            if hasattr(self, "_ultra_native_cortical_registry"):
+                from .ultra_native_cortical_runtime import UltraGenerationActivity
+                activity = getattr(resume_cursor, "ultra_activity", None)
+                if type(activity) is not UltraGenerationActivity or activity.root() is not self:
+                    raise ValueError("Ultra continuation needs its exact verified bound cortical activity")
+            elif hasattr(resume_cursor, "ultra_activity"):
+                raise ValueError("ordinary native worker cannot ignore Ultra cortical continuation state")
             resume_cursor.validate(input_ids, sampling_options)
             generated, memory_bias, inference_cache = resume_cursor.generated, resume_cursor.memory_bias, resume_cursor.cache
             entropies = list(resume_cursor.entropies)
@@ -5205,14 +6314,133 @@ class OmniDecoder(nn.Module):
             last_text_boundary, emission_start = resume_cursor.last_text_boundary, resume_cursor.emission_start
             resumed_conditioning = resume_cursor.resumed_conditioning
             window_start = resume_cursor.window_start
+            exact_context_tokens = resume_cursor.exact_context_tokens
+            exact_context_proof = resume_cursor.exact_context_proof
+            pending_activity = getattr(resume_cursor, "pending_activity", None)
+            resume_cursor.pending_activity = None
             for name, value in resume_cursor.metadata.items():
                 setattr(self, name, value)
             if _cache_owner is not None:
                 _cache_owner[0] = inference_cache
             resume_cursor.cache = None
+            if hasattr(self, "_ultra_native_cortical_registry"):
+                from .ultra_native_cortical_runtime import UltraGenerationActivity, ACTIVITY_FIELD
+                from .generation_invocation import current_generation_invocation
+                activity = getattr(resume_cursor, "ultra_activity", None)
+                if type(activity) is not UltraGenerationActivity:
+                    raise ValueError("Ultra continuation needs its exact verified bound cortical activity")
+                frame = current_generation_invocation()
+                source = getattr(frame, "ultra_working_source", None)
+                if source is not None and (activity.source_namespace != source.namespace or
+                        activity.source_prefix != tuple(identity for _token, identity in source.prefix)):
+                    raise ValueError("Ultra resumed activity differs from its exact original working source")
+                prior = frame.state_for(self).get(ACTIVITY_FIELD)
+                frame.state_for(self)[ACTIVITY_FIELD] = activity
+                if prior is not None and prior is not activity:
+                    prior.close()
+                del resume_cursor.ultra_activity
+            if "standard_regional" in self._modules:
+                from .standard_regional_generation import ACTIVITY_FIELD
+                from .generation_invocation import current_generation_invocation
+                frame = current_generation_invocation()
+                activity = resume_cursor.standard_activity
+                prior = frame.state_for(self).get(ACTIVITY_FIELD)
+                frame.state_for(self)[ACTIVITY_FIELD] = activity
+                if prior is not None and prior is not activity: prior.close()
+                del resume_cursor.standard_activity
+            if connected_standard:
+                from .standard_connected_runtime import ACTIVITY_FIELD
+                from .generation_invocation import current_generation_invocation
+                frame = current_generation_invocation()
+                cohort = resume_cursor.connected_standard_activity
+                prior = frame.state_for(self).get(ACTIVITY_FIELD)
+                frame.state_for(self)[ACTIVITY_FIELD] = cohort
+                if prior is not None and prior is not cohort: prior.close()
+                del resume_cursor.connected_standard_activity
 
-        while generated.shape[1] - input_ids.shape[1] < token_budget:
+        def context_revision():
+            # Hash only on an actual admission, in bounded CPU transfer chunks.
+            # Values are byte-token IDs, never a generated-text approximation.
+            digest = hashlib.sha256(json.dumps({"capacity": int(self.config.max_seq_len),
+                "inputLength": int(input_ids.shape[1]), "retainedStart": window_start,
+                "generatedLength": int(generated.shape[1])}, sort_keys=True).encode())
+            for offset in range(window_start, int(generated.shape[1]), 8192):
+                digest.update(generated[:, offset:offset + 8192].detach().cpu().contiguous().numpy().tobytes())
+            return digest.hexdigest()
+
+        def adopt_pending_exact():
+            nonlocal exact_context_tokens, exact_context_proof, inference_cache, window_start
+            take = getattr(conditioning_callback, "take_exact_memory_context", None)
+            if not callable(take): return False
+            retained = int(generated.shape[1]) - window_start
+            admission = take(retained_tokens=retained, max_context_tokens=int(self.config.max_seq_len),
+                device=input_ids.device, context_revision=context_revision)
+            if admission is None: return False
+            previous = exact_context_tokens, exact_context_proof
+            try:
+                tokens, proof = admission.tokens, admission.proof
+                validate_exact_memory_context(tokens, proof, input_ids=input_ids,
+                    context_capacity=int(self.config.max_seq_len), retained_tokens=retained)
+                # Retain the owning tensor itself: its finalizer owns the live
+                # allocation lease. Do not detach into an unowned view.
+                exact_context_tokens, exact_context_proof = tokens, dict(proof)
+                exact_context_proof["nativeDecodingUsed"] = False
+                if inference_cache is not None:
+                    inference_cache.close(); inference_cache = None
+                    if _cache_owner is not None: _cache_owner[0] = None
+                note_occupancy = getattr(conditioning_callback, "note_context_occupancy", None)
+                if callable(note_occupancy):
+                    note_occupancy(retained + int(tokens.shape[1]))
+                world_callback(admission.commit)()
+                return True
+            except BaseException as error:
+                exact_context_tokens, exact_context_proof = previous
+                note_occupancy = getattr(conditioning_callback, "note_context_occupancy", None)
+                try:
+                    if callable(note_occupancy):
+                        note_occupancy(retained + (0 if previous[0] is None else int(previous[0].shape[1])))
+                except BaseException as metadata_error:
+                    # Metadata failure cannot leave the original RPC pending
+                    # or replace the actual commit/ownership failure.
+                    if callable(getattr(error, "add_note", None)):
+                        error.add_note("Context occupancy rollback also failed: " + type(metadata_error).__name__)
+                try:
+                    world_callback(admission.reject)(error)
+                except BaseException as rejection_error:
+                    if callable(getattr(error, "add_note", None)):
+                        error.add_note("Exact context rejection delivery also failed: " + type(rejection_error).__name__)
+                raise
+            finally:
+                admission.release()
+
+        from .chat_self_wait import self_wait_requested, self_wait_publication, self_wait_superseding_control
+        def live_conditioning(value):
+            if not isinstance(value, Mapping) or "memoryBias" not in value:
+                return None, []
+            refined = value["memoryBias"]
+            if not isinstance(refined, torch.Tensor) or refined.ndim not in {1, 2} or \
+                    refined.device != input_ids.device or not bool(torch.isfinite(refined).all()) or \
+                    (memory_bias is not None and refined.shape[-1] != memory_bias.shape[-1]) or \
+                    (refined.ndim == 2 and refined.shape[0] not in {1, input_ids.shape[0]}):
+                raise ValueError("live observation supplied invalid native conditioning")
+            bindings = list(value.get("observationBindings", []))
+            if not bindings or any(not isinstance(item, Mapping) or
+                    not isinstance(item.get("observationId"), str) for item in bindings):
+                raise ValueError("live observation conditioning lacks its exact bindings")
+            return refined, bindings
+
+        while token_budget is None or generated.shape[1] - input_ids.shape[1] < token_budget:
+            if self_wait_requested():
+                self.last_generation_stop_reason = "self-wait"
+                break
+            if _idle_presentation_boundary is not None:
+                _idle_presentation_boundary.boundary(self, generated, emission_start, last_text_boundary)
             step = int(generated.shape[1] - input_ids.shape[1])
+            exact_count = 0 if exact_context_tokens is None else int(exact_context_tokens.shape[1])
+            window_start = max(window_start, int(generated.shape[1]) - (int(self.config.max_seq_len) - exact_count))
+            note_occupancy = getattr(conditioning_callback, "note_context_occupancy", None)
+            if callable(note_occupancy):
+                note_occupancy(int(generated.shape[1]) - window_start + exact_count)
             if suspension_check is not None and suspension_check():
                 # Ponder/search may already have admitted sensory input
                 # before any real forward. Persist its exact bias+proof, not
@@ -5225,85 +6453,441 @@ class OmniDecoder(nn.Module):
                     input_length=input_ids.shape[1], memory_bias=memory_bias, cache=inference_cache,
                     entropies=entropies, generator=generator, text_boundaries=text_boundaries,
                     last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
-                    options=sampling_options, decoder=self, resumed_conditioning=retained_conditioning, window_start=window_start))
+                    options=sampling_options, decoder=self, resumed_conditioning=retained_conditioning, window_start=window_start,
+                    exact_context_tokens=exact_context_tokens, exact_context_proof=exact_context_proof,
+                    pending_activity=pending_activity))
             if steer_check is not None and steer_check():
                 self.last_generation_stop_reason = "steered"
                 break
             if cancelled():
                 self.last_generation_stop_reason = "cancelled"
                 break
+            if _history_admission is not None:
+                from .offload import NeuralStateResourcePause
+                try:
+                    _history_admission.ensure_next(generated, step, token_budget)
+                except NeuralStateResourcePause as error:
+                    # Ask the existing owner boundary to service its pending
+                    # control state, then preserve this exact pre-forward
+                    # frontier. No action, sampler draw or output is replayed.
+                    if suspension_check is not None: suspension_check()
+                    cursor = NativeGenerationCursor.capture(generated=generated,
+                        input_length=input_ids.shape[1], memory_bias=memory_bias, cache=inference_cache,
+                        entropies=entropies, generator=generator, text_boundaries=text_boundaries,
+                        last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
+                        options=sampling_options, decoder=self, resumed_conditioning=resumed_conditioning, window_start=window_start,
+                        exact_context_tokens=exact_context_tokens, exact_context_proof=exact_context_proof,
+                        pending_activity=pending_activity)
+                    suspended = NativeGenerationSuspended(cursor)
+                    suspended.resource_pause = error
+                    raise suspended from error
+            adopt_pending_exact()
             pending_observation_bindings = []
+            peek_best_work_wait = getattr(activity_callback, "peek_best_work_wait", None)
+            take_best_work_wait = getattr(activity_callback, "take_best_work_wait", None)
+            wait_for_best_work_action = getattr(conditioning_callback, "wait_for_best_work_action", None)
+            if callable(peek_best_work_wait) and callable(take_best_work_wait) and callable(wait_for_best_work_action):
+                action_id = peek_best_work_wait()
+                if action_id is not None:
+                    # A resumed sensory binding is prior evidence, not the
+                    # selected action's return. Carry it into the same wait.
+                    prior_bias, prior_bindings = live_conditioning(resumed_conditioning)
+                    selected_conditioning = wait_for_best_work_action(action_id,
+                        memory_bias if prior_bias is None else prior_bias, step,
+                        service_exact_context=adopt_pending_exact, suspension_check=suspension_check)
+                    if selected_conditioning is None:
+                        # Pause before an outcome: the same action still owns
+                        # the wait, and the reader still owns any inbox evidence.
+                        if suspension_check is None:
+                            raise RuntimeError("Best Work wait yielded without a suspension owner")
+                        continue
+                    if take_best_work_wait() != action_id:
+                        raise RuntimeError("Best Work wait no longer owns the selected action")
+                    if selected_conditioning:
+                        if prior_bindings:
+                            selected_bias, selected_bindings = live_conditioning(selected_conditioning)
+                            if selected_bias is not None:
+                                resumed_conditioning = {"memoryBias": selected_bias,
+                                    "observationBindings": prior_bindings + selected_bindings}
+                        else:
+                            resumed_conditioning = selected_conditioning
+                    if (cancelled() or steer_check is not None and steer_check() or self_wait_requested()
+                            or suspension_check is not None and suspension_check()):
+                        # If conditioning won the race, checkpoint it at the
+                        # original speech frontier instead of draining twice.
+                        continue
             if conditioning_callback is not None or resumed_conditioning is not None:
                 conditioning = resumed_conditioning or conditioning_callback(memory_bias, step)
                 resumed_conditioning = None
                 if isinstance(conditioning, Mapping) and "memoryBias" in conditioning:
-                    refined = conditioning["memoryBias"]
-                    if not isinstance(refined, torch.Tensor) or refined.ndim not in {1, 2} or \
-                            refined.device != input_ids.device or not bool(torch.isfinite(refined).all()) or \
-                            (memory_bias is not None and refined.shape[-1] != memory_bias.shape[-1]) or \
-                            (refined.ndim == 2 and refined.shape[0] not in {1, input_ids.shape[0]}):
-                        raise ValueError("live observation supplied invalid native conditioning")
-                    pending_observation_bindings = list(conditioning.get("observationBindings", []))
-                    if not pending_observation_bindings or any(not isinstance(item, Mapping) or
-                            not isinstance(item.get("observationId"), str) for item in pending_observation_bindings):
-                        raise ValueError("live observation conditioning lacks its exact bindings")
+                    refined, pending_observation_bindings = live_conditioning(conditioning)
                     memory_bias = refined.detach()
                     if inference_cache is not None:
                         inference_cache.close()
                         inference_cache = None
                         if _cache_owner is not None: _cache_owner[0] = None
-            window_start = max(window_start, int(generated.shape[1]) - self.config.max_seq_len)
+            apply_directions = getattr(activity_callback, "apply_best_work_directions", None)
+            if callable(apply_directions):
+                steered_bias = apply_directions(memory_bias, step)
+                if steered_bias is not None:
+                    memory_bias = steered_bias
+                    if inference_cache is not None:
+                        inference_cache.close()
+                        inference_cache = None
+                        if _cache_owner is not None: _cache_owner[0] = None
+            apply_best_work_feedback = getattr(activity_callback, "apply_best_work_feedback", None)
+            if pending_activity is None and callable(apply_best_work_feedback):
+                ended_bias = apply_best_work_feedback(memory_bias)
+                if ended_bias is not None:
+                    memory_bias = ended_bias
+                    if inference_cache is not None:
+                        inference_cache.close()
+                        inference_cache = None
+                        if _cache_owner is not None: _cache_owner[0] = None
+            exact_count = 0 if exact_context_tokens is None else int(exact_context_tokens.shape[1])
+            window_start = max(window_start, int(generated.shape[1]) - (int(self.config.max_seq_len) - exact_count))
             window = generated[:, window_start:]
-            original_cache = inference_cache
-            sampling = {"temperature": temperature, "top_k": top_k, "noise": noise,
-                        "text_boundaries": text_boundaries, "remaining_tokens": token_budget - step}
-            def record_forward(cache, neural_state, *, mode=None):
-                nonlocal inference_cache
-                inference_cache = cache
-                if _cache_owner is not None: _cache_owner[0] = cache
-                self.last_generation_neural_state = neural_state
-                cache_mode = mode or ("paged-incremental-v2" if cache is not None and self._working_pager() is not None
-                                      else "incremental-v1" if cache is not None else "full-prefix-fallback")
-                # Genuine caller boundary ONCE, never in private trials.
-                for binding in pending_observation_bindings:
-                    observed = {**dict(binding), "generationStep": int(step), "tokenOffset": int(step), "nativeDecodingUsed": True}
-                    self.last_generation_observations.append(observed)
-                    target = self.last_generation_sensory_observations if binding.get("observationKind") == "live-sensory" else self.last_generation_tool_observations
-                    target.append(observed)
-                if self.last_generation_cache_mode == "not-started": self.last_generation_cache_mode = cache_mode
-                elif self.last_generation_cache_mode != cache_mode: self.last_generation_cache_mode = "mixed"
-                if cancelled():
-                    self.last_generation_stop_reason = "cancelled"
-                    return False
-                return True
-            def ordinary_cached(*, serve_boundary=True):
-                nonlocal inference_cache
-                logits, cache = self._generation_step(window, memory_bias, original_cache)
-                if serve_boundary:
-                    if not record_forward(cache, self.last_generation_neural_state): return None
-                else:
-                    # A genuine boundary already ran. Do not repeat a world
-                    # control callback if its RNG was unexpectedly replaced.
+            exact_window_retirement = None
+            if exact_context_tokens is not None:
+                # Exact evidence is a separate input lane, not assistant output.
+                # The original speech frontier/budget and UTF8 publication stay
+                # unchanged. Every captured byte remains in each working window.
+                policy = getattr(self._working_pager(), "resource_policy", None)
+                if not callable(getattr(policy, "reserve_ram", None)):
+                    raise ValueError("exact memory context has no current input-allocation owner")
+                joined_bytes = (exact_count + int(window.shape[1])) * int(window.shape[0]) * window.element_size()
+                from .generation_history import ExactWindowRetirement
+                exact_window_retirement = ExactWindowRetirement()
+                exact_window_lease = policy.reserve_ram(joined_bytes + 65536, "exact memory joined input window")
+                exact_window_retirement.lease = exact_window_lease
+                try:
+                    if input_ids.device.type != "cpu":
+                        policy.require_device(input_ids.device, joined_bytes, "exact memory input window device admission")
+                    window = torch.cat((exact_context_tokens, window), dim=1)
+                    exact_window_lease.mark_allocated(joined_bytes)
+                except BaseException as error:
+                    exact_window_retirement.retire(error)
+                    raise
+            try:
+                original_cache = inference_cache
+                fresh_tool_bindings = []
+                sampling = {"temperature": temperature, "top_k": top_k, "noise": noise,
+                            "text_boundaries": text_boundaries, "remaining_tokens": 4 if token_budget is None else token_budget - step}
+                def record_forward(cache, neural_state, *, mode=None):
+                    nonlocal inference_cache
+                    if connected_standard:
+                        from .standard_connected_runtime import commit_generation_result
+                        commit_generation_result(neural_state)
+                    if "standard_regional" in self._modules:
+                        from .standard_regional_generation import commit_generation_result
+                        commit_generation_result(neural_state)
+                    if hasattr(self, "_ultra_native_cortical_registry"):
+                        from .ultra_native_cortical_runtime import commit_generation_result
+                        commit_generation_result(neural_state)
                     inference_cache = cache
                     if _cache_owner is not None: _cache_owner[0] = cache
-                return sample_native_token(logits, generator, **sampling)
-            def ordinary_uncached():
-                logits, self.last_generation_neural_state = self._isolated_generation_logits(window, memory_bias)
-                return sample_native_token(logits, generator, **sampling) if record_forward(
-                    None, self.last_generation_neural_state, mode="full-prefix-reference") else None
-            try:
-                sampled = dispatch_reply_sample(self, use_cache=use_cache, resumed=resume_cursor is not None,
-                    allowed=allow_cached_execution, window=window, cue=memory_bias, cache=original_cache,
-                    generator=generator, sampling=sampling, flags_cancelled=cached_cancelled,
-                    before_sample=world_callback(record_forward),
-                    cached=reusable_cached_sampling_operation, prefix=full_prefix_sampling_operation,
-                    one_shot=cached_sampling_operation, ordinary=ordinary_cached if use_cache else ordinary_uncached,
-                    ordinary_after_boundary=lambda: ordinary_cached(serve_boundary=False))
-            except WorkingAttentionCancelled:
-                self.last_generation_stop_reason = "steered" if steer_check is not None and steer_check() else "cancelled"
-                break
+                    self.last_generation_neural_state = neural_state
+                    exact_context_used = exact_context_proof is not None and not exact_context_proof.get("nativeDecodingUsed")
+                    if exact_context_used:
+                        exact_context_proof["nativeDecodingUsed"] = True
+                        self.last_generation_exact_memory_context.append({**exact_context_proof,
+                            "generationStep": int(step), "separateInputLane": True})
+                    if exact_context_used or pending_observation_bindings:
+                        best_work_world_changed = getattr(activity_callback, "best_work_world_changed", None)
+                        if callable(best_work_world_changed): best_work_world_changed()
+                    cache_mode = mode or ("paged-incremental-v2" if cache is not None and self._working_pager() is not None
+                                          else "incremental-v1" if cache is not None else "full-prefix-fallback")
+                    # Genuine caller boundary ONCE, never in private trials.
+                    previously_used = ({item["observationId"] for item in self.last_generation_tool_observations}
+                        if reroute_tool_results and pending_observation_bindings else ())
+                    for binding in pending_observation_bindings:
+                        observed = {**dict(binding), "generationStep": int(step), "tokenOffset": int(step), "nativeDecodingUsed": True}
+                        self.last_generation_observations.append(observed)
+                        target = self.last_generation_sensory_observations if binding.get("observationKind") == "live-sensory" else self.last_generation_tool_observations
+                        target.append(observed)
+                        if (reroute_tool_results and target is self.last_generation_tool_observations
+                                and binding["observationId"] not in previously_used):
+                            fresh_tool_bindings.append(binding)
+                    if self.last_generation_cache_mode == "not-started": self.last_generation_cache_mode = cache_mode
+                    elif self.last_generation_cache_mode != cache_mode: self.last_generation_cache_mode = "mixed"
+                    if cancelled():
+                        self.last_generation_stop_reason = "cancelled"
+                        return False
+                    return True
+                def ordinary_cached(*, serve_boundary=True):
+                    nonlocal inference_cache
+                    from .exact_prefix_reuse import ordinary_prefix_forward
+                    with layer_loop_scope(layer_loop), ordinary_prefix_forward(self, window, memory_bias, original_cache):
+                        logits, cache = self._generation_step(window, memory_bias, original_cache)
+                    if serve_boundary:
+                        if not record_forward(cache, self.last_generation_neural_state): return None
+                    else:
+                        # A genuine boundary already ran. Do not repeat a world
+                        # control callback if its RNG was unexpectedly replaced.
+                        inference_cache = cache
+                        if _cache_owner is not None: _cache_owner[0] = cache
+                    return sample_native_token(logits, generator, **sampling)
+                def ordinary_uncached():
+                    with layer_loop_scope(layer_loop):
+                        logits, self.last_generation_neural_state = self._isolated_generation_logits(window, memory_bias)
+                    return sample_native_token(logits, generator, **sampling) if record_forward(
+                        None, self.last_generation_neural_state, mode="full-prefix-reference") else None
+                # A language candidate is speculative until the independent
+                # native activity channel has chosen whether to speak. Latent
+                # Ponder may replace its cue without publishing that old token.
+                speech_rng_state = (generator.get_state() if activity_callback is not None or
+                    callable(getattr(conditioning_callback, "take_exact_memory_context", None)) else None)
+                try:
+                    staged_target, stage_eligible = None, False
+                    if connected_standard:
+                        from .standard_connected_runtime import invocation_activity
+                        invocation_activity(self).prepare(window, generated_length=int(generated.shape[1]),
+                            window_start=window_start, exact_count=exact_count, exact_proof=exact_context_proof, cue=memory_bias)
+                    if "standard_regional" in self._modules:
+                        from .standard_regional_generation import invocation_activity
+                        stage_boundary = ((staged_pricing is not None or staged_calibration is not None)
+                            and not window_start and not exact_count
+                            and not pending_observation_bindings and pending_activity is None
+                            and _CONTROL.get() is staged_self_wait_owner
+                            and (staged_flags is None or not staged_flags.is_set()))
+                        stage_eligible = (stage_boundary and staged_pricing is not None
+                            and vars(self).get(_MEASURED_LOOKUP) is staged_pricing)
+                        if (stage_eligible and _standard_staged_owner[0] is not None
+                                and _standard_staged_owner[0]._pricing_revision == staged_pricing._revision):
+                            staged_target = _standard_staged_owner[0].deliver_to_generation(window,
+                                cue=memory_bias, retained_cache=original_cache)
+                        if staged_target is None:
+                            discard_staged()
+                            activity = invocation_activity(self)
+                            activity.prepare(window, generated_length=int(generated.shape[1]),
+                                window_start=window_start, exact_count=exact_count, exact_proof=exact_context_proof, cue=memory_bias)
+                            # Only a real already-authorized private Auto phase
+                            # may price a fresh frontier. No opaque callback or
+                            # second trial attempt belongs to this boundary.
+                            can_price = (stage_boundary and staged_pricing is None
+                                and staged_calibration is not None and not staged_price_attempted
+                                and original_cache is None)
+                            if (stage_boundary and not activity.cycle and activity.binding is None
+                                    and (token_budget is None or text_boundaries is not None)
+                                    and (can_price or stage_eligible and staged_pricing._width == window.shape[1]
+                                        and staged_pricing._retained == (original_cache is not None))):
+                                from .generation_forward import NativeForwardRequest
+                                from .native_draft_lookup import MAX_DEPTH
+                                from .offload import NeuralStateResourcePause
+                                from .staged_readout_round import StandardReadoutRound
+
+                                request = None
+                                try:
+                                    request = NativeForwardRequest(self, window, memory_bias, original_cache, use_cache=True)
+                                    boundary = None if text_boundaries is None else text_boundaries[0]
+                                    remaining = None if token_budget is None else token_budget - step
+                                    if can_price:
+                                        staged_price_attempted = True
+                                        if staged_calibration.private_allowed():
+                                            stage_eligible = True  # Clean Stop during the measured trial uses the same fallback.
+                                            from .standard_staged_pricing import maybe_price_standard_lookup
+                                            measured = maybe_price_standard_lookup(request, generator, sampling=sampling,
+                                                live_sampling=staged_sample_key, remaining_tokens=remaining,
+                                                stop_event=staged_flags)
+                                            if (type(measured) is StandardLookupPricing
+                                                    and vars(self).get(_MEASURED_LOOKUP) is measured
+                                                    and _CONTROL.get() is staged_self_wait_owner):
+                                                staged_pricing = measured
+                                    candidate = (None if staged_pricing is None else
+                                        StandardReadoutRound.from_lookup(request, depth=MAX_DEPTH,
+                                            stop_event=staged_flags, pricing=staged_pricing, stop_after_eos=True,
+                                            text_boundary=boundary, remaining_tokens=remaining))
+                                    if candidate is not None:
+                                        _standard_staged_owner[0] = candidate
+                                        staged_target = candidate.deliver_to_generation(window,
+                                            cue=memory_bias, retained_cache=original_cache)
+                                        if staged_target is None: discard_staged()
+                                except (ValueError, NeuralStateResourcePause, NotImplementedError) as error:
+                                    if any(getattr(error, field, None) is not None for field in
+                                            ("staged_retirement_owner", "retirement_owner", "cache_fork_retirement_owner")):
+                                        raise
+                                    discard_staged()
+                                finally:
+                                    if request is not None and _standard_staged_owner[0] is None:
+                                        request.close()
+                    portable_frontier = (portable_allowed and not window_start and not exact_count
+                        and not pending_observation_bindings and pending_activity is None)
+                    portable_target = None
+                    draft = _portable_lookahead_owner[0] if _portable_lookahead_owner is not None else None
+                    if draft is not None:
+                        if portable_frontier and draft.cue is memory_bias:
+                            try: portable_target = draft.take(window, original_cache)
+                            except ValueError as error:
+                                if getattr(error, "retirement_owner", None) is not None: raise
+                        if portable_target is None:
+                            draft.close()
+                            _portable_lookahead_owner[0] = None
+                    if portable_ultra and portable_target is None:
+                        from .ultra_native_cortical_runtime import invocation_activity
+                        invocation_activity(self).prepare(window, generated_length=int(generated.shape[1]),
+                            window_start=window_start, exact_count=exact_count, exact_proof=exact_context_proof,
+                            observations=tuple(binding["observationId"] for binding in pending_observation_bindings))
+                    if portable_target is not None:
+                        logits, completed_cache, neural_state = portable_target
+                        try:
+                            permitted = record_forward(completed_cache, neural_state)
+                        finally:
+                            if inference_cache is not completed_cache: completed_cache.close()
+                        if original_cache is not None: original_cache.close()
+                        sampled = sample_native_token(logits, generator, **sampling) if permitted else None
+                    elif staged_target is not None:
+                        logits, completed_cache, neural_state = staged_target
+                        try:
+                            permitted = record_forward(completed_cache, neural_state)
+                        finally:
+                            if inference_cache is not completed_cache and completed_cache is not None:
+                                completed_cache.close()
+                        candidate = _standard_staged_owner[0]
+                        candidate.retire_replaced_cache(original_cache)
+                        if permitted:
+                            candidate.start_next_keep()
+                        sampled = sample_native_token(logits, generator, **sampling) if permitted else None
+                        if sampled is None or not candidate.generation_accepts_next(int(sampled[0].item())):
+                            discard_staged()
+                    elif pending_activity is not None:
+                        # Exact private Ponder resume starts after the already
+                        # completed forward/sample. Never rerun that prefix or draw
+                        # another speculative speech token merely to reach activity.
+                        sampled = (pending_activity["token"], pending_activity["logProbability"], pending_activity["entropy"])
+                        speech_rng_state = pending_activity["speechRngState"]
+                        pending_activity = None
+                    elif _defer_forward:
+                        # Only an invocation-owned private search may split pure
+                        # decoder work from owner-only sampling/activity. No world
+                        # callback or generator execution is handed to a worker.
+                        from .generation_forward import NativeForwardRequest
+                        if _frontier_owner is not None:
+                            previous_frontier = _frontier_owner[0]
+                            if previous_frontier is not None and previous_frontier.retire_discarded_forward_snapshot(inference_cache):
+                                _frontier_owner[0] = None
+                                del previous_frontier
+                            _frontier_owner[0] = NativeGenerationCursor.capture(generated=generated,
+                                input_length=input_ids.shape[1], memory_bias=memory_bias, cache=inference_cache,
+                                entropies=entropies, generator=generator, text_boundaries=text_boundaries,
+                                last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
+                                options=sampling_options, decoder=self, resumed_conditioning=resumed_conditioning, window_start=window_start,
+                                exact_context_tokens=exact_context_tokens, exact_context_proof=exact_context_proof)
+                        request = NativeForwardRequest(self, window, memory_bias, original_cache, use_cache=use_cache, layer_loop=layer_loop,
+                            prefix_coordinates=(window_start, exact_count,
+                                None if exact_context_proof is None else exact_context_proof["contextRevision"]))
+                        try:
+                            yield {"step": step, "internal": True, "forwardRequest": request}
+                            logits, completed_cache, neural_state = request.take()
+                            sampled = (sample_native_token(logits, generator, **sampling)
+                                if record_forward(completed_cache, neural_state,
+                                    mode=None if use_cache else "full-prefix-reference") else None)
+                        finally:
+                            request.close()
+                    else:
+                        sampled = dispatch_reply_sample(self, use_cache=use_cache, resumed=resume_cursor is not None,
+                            allowed=allow_cached_execution and layer_loop is None and not hasattr(self, "_ultra_native_cortical_registry") and "standard_regional" not in self._modules and not connected_standard, window=window, cue=memory_bias, cache=original_cache,
+                            generator=generator, sampling=sampling, flags_cancelled=cached_cancelled,
+                            before_sample=world_callback(record_forward),
+                            cached=reusable_cached_sampling_operation, prefix=full_prefix_sampling_operation,
+                            one_shot=cached_sampling_operation, ordinary=ordinary_cached if use_cache else ordinary_uncached,
+                            ordinary_after_boundary=lambda: ordinary_cached(serve_boundary=False))
+                    if (portable_frontier and sampled is not None and _portable_lookahead_owner[0] is None
+                            and inference_cache is not None and text_boundaries is not None and len(text_boundaries) == 1):
+                        from .portable_lookahead import maybe_native_lookahead
+                        _portable_lookahead_owner[0] = maybe_native_lookahead(self, window, memory_bias, inference_cache,
+                            sampled[0], text_boundaries[0], None if token_budget is None else token_budget - step,
+                            ultra=portable_ultra)
+                except WorkingAttentionCancelled as error:
+                    discard_staged()
+                    if exact_window_retirement is not None:
+                        exact_window_retirement.handled_stop = error
+                    self.last_generation_stop_reason = "steered" if steer_check is not None and steer_check() else "cancelled"
+                    break
+                except InterruptedError as error:
+                    if _standard_staged_owner is None or not stage_eligible:
+                        raise
+                    if getattr(error, "staged_retirement_owner", None) is not None:
+                        raise
+                    discard_staged()
+                    if self_wait_requested():
+                        self.last_generation_stop_reason = "self-wait"
+                        break
+                    if steer_check is not None and steer_check():
+                        self.last_generation_stop_reason = "steered"
+                        break
+                    if cancelled():
+                        self.last_generation_stop_reason = "cancelled"
+                        break
+                    if staged_flags is None or not staged_flags.is_set():
+                        raise
+                    # An event owner that is no longer qualified cannot make
+                    # the private result visible. Re-enter the ordinary lane.
+                    staged_pricing = None
+                    continue
+                except Exception as error:
+                    discard_staged()
+                    if "standard_regional" in self._modules or connected_standard:
+                        from .standard_regional import StandardRegionalCleanupError
+                        from .offload import NeuralStateResourcePause
+                        if isinstance(error, (StandardRegionalCleanupError, NeuralStateResourcePause)):
+                            if connected_standard:
+                                from .standard_connected_runtime import invocation_activity
+                                invocation_activity(self).settle_unselected()
+                            if inference_cache is not None: inference_cache.close(); inference_cache = None
+                            if _cache_owner is not None: _cache_owner[0] = None
+                            retained_conditioning = ({"memoryBias": memory_bias,
+                                "observationBindings": list(pending_observation_bindings)}
+                                if pending_observation_bindings else resumed_conditioning)
+                            cursor = NativeGenerationCursor.capture(generated=generated,
+                                input_length=input_ids.shape[1], memory_bias=memory_bias, cache=None,
+                                entropies=entropies, generator=generator, text_boundaries=text_boundaries,
+                                last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
+                                options=sampling_options, decoder=self, resumed_conditioning=retained_conditioning,
+                                window_start=window_start, exact_context_tokens=exact_context_tokens,
+                                exact_context_proof=exact_context_proof, pending_activity=pending_activity,
+                                transfer_ultra_activity=True)
+                            suspended = NativeGenerationSuspended(cursor)
+                            suspended.resource_pause = error
+                            raise suspended from error
+                    if hasattr(self, "_ultra_native_cortical_registry"):
+                        from .ultra_temporal import UltraTemporalPause, UltraTemporalCleanupError
+                        from .offload import NeuralStateResourcePause
+                        if isinstance(error, (UltraTemporalPause, UltraTemporalCleanupError, NeuralStateResourcePause)):
+                            # The real accepted cortical frontier is transferred,
+                            # not copied while allocation is already refused. A
+                            # partial private candidate never becomes accepted.
+                            if inference_cache is not None:
+                                inference_cache.close()
+                                inference_cache = None
+                            if _cache_owner is not None: _cache_owner[0] = None
+                            retained_conditioning = ({"memoryBias": memory_bias,
+                                "observationBindings": list(pending_observation_bindings)}
+                                if pending_observation_bindings else resumed_conditioning)
+                            cursor = NativeGenerationCursor.capture(generated=generated,
+                                input_length=input_ids.shape[1], memory_bias=memory_bias, cache=None,
+                                entropies=entropies, generator=generator, text_boundaries=text_boundaries,
+                                last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
+                                options=sampling_options, decoder=self, resumed_conditioning=retained_conditioning,
+                                window_start=window_start, exact_context_tokens=exact_context_tokens,
+                                exact_context_proof=exact_context_proof, pending_activity=pending_activity,
+                                transfer_ultra_activity=True)
+                            suspended = NativeGenerationSuspended(cursor)
+                            suspended.resource_pause = error
+                            raise suspended from error
+                    raise
+            except BaseException as error:
+                if exact_window_retirement is not None:
+                    cleanup, exact_window_retirement = exact_window_retirement, None
+                    cleanup.retire(error)
+                raise
+            finally:
+                if exact_window_retirement is not None:
+                    exact_window_retirement.retire()
             if sampled is None: break
             token, selected_log_probability, entropy_value = sampled
+            if self_wait_requested():
+                self.last_generation_stop_reason = "self-wait"
+                break
             # The activity channel is an actual live native hidden state,
             # never response prose or a second model/backend. A Steer arriving
             # before this safe boundary cannot publish another token/action.
@@ -5312,9 +6896,43 @@ class OmniDecoder(nn.Module):
                 break
             if activity_callback is not None:
                 try:
-                    directive = activity_callback(self.last_generation_neural_state, step, entropy_value)
+                    directive = None
+                    action_id = authenticate_tool_result(fresh_tool_bindings) if fresh_tool_bindings else None
+                    if action_id is not None:
+                        refined = reconsider_tool_result(self.last_generation_neural_state, memory_bias, step, action_id)
+                        if refined is not None:
+                            directive = {"memoryBias": refined, "recomputeBeforeSpeech": True}
+                        elif suspension_check is not None and suspension_check():
+                            # The result and its first actual use are already
+                            # retained. Resume the original sample, not a
+                            # second comparison or an early external action.
+                            raise NativeActivitySuspended()
+                    if directive is None:
+                        # Lend the real activity the exact history and public
+                        # position only while evaluating this original sample.
+                        try:
+                            if borrow_ponder_prefix:
+                                bind_ponder_prefix(generated, emission_start, input_ids.shape[1], step)
+                            directive = activity_callback(self.last_generation_neural_state, step, entropy_value)
+                        finally:
+                            if borrow_ponder_prefix:
+                                clear_ponder_prefix()
+                except NativeActivitySuspended:
+                    pending_activity = {"step": int(step), "token": token.detach(),
+                        "logProbability": float(selected_log_probability), "entropy": float(entropy_value),
+                        "speechRngState": speech_rng_state}
+                    raise NativeGenerationSuspended(NativeGenerationCursor.capture(generated=generated,
+                        input_length=input_ids.shape[1], memory_bias=memory_bias, cache=inference_cache,
+                        entropies=entropies, generator=generator, text_boundaries=text_boundaries,
+                        last_text_boundary=last_text_boundary, emission_start=emission_start, token_budget=token_budget,
+                        options=sampling_options, decoder=self, resumed_conditioning=resumed_conditioning, window_start=window_start,
+                        exact_context_tokens=exact_context_tokens, exact_context_proof=exact_context_proof,
+                        pending_activity=pending_activity))
                 except WorkingAttentionCancelled:
                     self.last_generation_stop_reason = "steered" if steer_check is not None and steer_check() else "cancelled"
+                    break
+                if self_wait_requested():
+                    self.last_generation_stop_reason = "self-wait"
                     break
                 if isinstance(directive, Mapping) and directive.get("yield") == "steered":
                     self.last_generation_stop_reason = "steered"
@@ -5337,6 +6955,32 @@ class OmniDecoder(nn.Module):
                         inference_cache.close()
                         inference_cache = None
                         if _cache_owner is not None: _cache_owner[0] = None
+                    if directive.get("recomputeBeforeSpeech") is True:
+                        if connected_standard:
+                            from .standard_connected_runtime import invocation_activity
+                            invocation_activity(self).internal_cycle()
+                        if "standard_regional" in self._modules:
+                            from .standard_regional_generation import invocation_activity
+                            invocation_activity(self).internal_cycle()
+                        if hasattr(self, "_ultra_native_cortical_registry"):
+                            from .ultra_native_cortical_runtime import invocation_activity
+                            invocation_activity(self).internal_cycle()
+                        # No text, entropy entry or output-budget charge for
+                        # private computation. Recompute the same real prefix
+                        # under the refined cue. Restore sampling RNG so an
+                        # unspoken byte is not an invisible random draw.
+                        generator.set_state(speech_rng_state)
+                        recompute_directions = getattr(activity_callback, "recompute_best_work_directions", None)
+                        if callable(recompute_directions): recompute_directions(step)
+                        yield {"step": step, "entropy": entropy_value,
+                            "internal": True, "terminal": False}
+                        continue
+                has_best_work_wait = getattr(activity_callback, "has_best_work_wait", None)
+                if callable(wait_for_best_work_action) and callable(has_best_work_wait) and has_best_work_wait():
+                    # The current sample preceded the tool result. Do not
+                    # expose it or advance sampling until the live owner waits.
+                    generator.set_state(speech_rng_state)
+                    continue
             if steer_check is not None and steer_check():
                 self.last_generation_stop_reason = "steered"
                 break
@@ -5344,31 +6988,57 @@ class OmniDecoder(nn.Module):
             if bool((token == 2).all()) and callable(await_evidence):
                 # Only natural EOS waits for already requested world evidence.
                 # Explicit human/native Stop was checked above and is immediate.
-                resumed_conditioning = await_evidence(memory_bias, step)
+                adopted_while_waiting = [False]
+                def service_exact_context():
+                    if adopt_pending_exact(): adopted_while_waiting[0] = True
+                # Only the exact-context-capable wrapper receives the keyword;
+                # old providers and private candidates keep their old protocol.
+                if callable(getattr(conditioning_callback, "take_exact_memory_context", None)):
+                    resumed_conditioning = await_evidence(memory_bias, step, service_exact_context=service_exact_context)
+                else:
+                    resumed_conditioning = await_evidence(memory_bias, step)
+                if adopted_while_waiting[0]:
+                    if speech_rng_state is not None: generator.set_state(speech_rng_state)
+                    continue
                 if isinstance(resumed_conditioning, Mapping) and "memoryBias" in resumed_conditioning:
                     # The speculative EOS is not published or counted. Same
                     # exact prefix resumes under real observation conditioning.
                     continue
                 resumed_conditioning = None
-            entropies.append(entropy_value)
-            generated = torch.cat([generated, token], dim=1)
-            if text_boundaries is not None:
-                for boundary, value in zip(text_boundaries, token.detach().cpu().reshape(-1).tolist()):
-                    boundary.accept(value)
-                if all(boundary.complete for boundary in text_boundaries):
-                    last_text_boundary = int(generated.shape[1])
-                    if token_callback is not None:
-                        token_callback(generated[:, emission_start:last_text_boundary].detach().cpu(), step, entropy_value)
-                    emission_start = last_text_boundary
-            elif token_callback is not None:
-                token_callback(
-                    token.detach().cpu(),
-                    step,
-                    entropies[-1],
-                )
-            terminal = bool((token == 2).all())
-            if terminal:
-                self.last_generation_stop_reason = "learned-boundary"
+            # Append and publish under the exact reader's short fence. Main's
+            # quiet ACK cannot race a token into the retained/published prefix.
+            # No inference, external wait or generator yield owns this fence.
+            with self_wait_publication() as publish:
+                if not publish:
+                    explicit = self_wait_superseding_control()
+                    # A later human Stop/Steer wins without reopening the
+                    # already acknowledged quiet publication fence. A late
+                    # Suspend saves this completed prefix in the caller's
+                    # existing pending-finalization Source, before learning.
+                    self.last_generation_stop_reason = explicit if explicit in {"cancelled", "steered"} else "self-wait"
+                    break
+                generated = torch.cat([generated, token], dim=1)
+                if _history_admission is not None: _history_admission.bind(generated)
+                entropies.append(entropy_value)
+                if text_boundaries is not None:
+                    host_token = (single_token_host_read(token, text_boundaries, generated, emission_start)
+                        if token_callback is not None and input_device_type != "cpu" else None)
+                    wire_ids = (token.detach().cpu() if host_token is None else host_token).reshape(-1).tolist()
+                    for boundary, value in zip(text_boundaries, wire_ids):
+                        boundary.accept(value)
+                    if all(boundary.complete for boundary in text_boundaries):
+                        last_text_boundary = int(generated.shape[1])
+                        if token_callback is not None:
+                            emitted = generated[:, emission_start:last_text_boundary].detach().cpu() if host_token is None else host_token
+                            token_callback(emitted, step, entropy_value)
+                            del emitted
+                        emission_start = last_text_boundary
+                    del host_token, wire_ids
+                elif token_callback is not None:
+                    token_callback(token.detach().cpu(), step, entropies[-1])
+                terminal = bool((token == 2).all())
+                if terminal:
+                    self.last_generation_stop_reason = "learned-boundary"
             # No pager/context scope is entered here: each caller's advance
             # owns its scope and exits it before another branch can run.
             yield {"step": step, "entropy": entropy_value,
@@ -5386,3 +7056,13 @@ class OmniDecoder(nn.Module):
             generated = generated[:, :last_text_boundary]
             entropies = entropies[:-dropped]
         return generated, entropies
+
+
+# Preserve native callable/code provenance before any plugin or RSI override.
+# Unknown/replaced operators retain ordinary execution, not cached side effects.
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module, _register_canonical_pure
+_paired_swiglu.bind_original_model(sys.modules[__name__])
+_residual_rms.bind_original_norm(RMSNorm)
+_register_pure_module(globals())
+_register_canonical_pure(nn.Module, nn.ModuleList, nn.ModuleDict, nn.ParameterList,
+    nn.Sequential, nn.Identity, nn.SiLU, nn.Dropout)

@@ -167,6 +167,10 @@ def _validate_cursor_coverage(
     cursor_fields = {"committedRecords", "recordPrefixSha256"}
     if isinstance(cursor_value, Mapping) and "activeRecordWindowSha256" in cursor_value:
         cursor_fields.add("activeRecordWindowSha256")
+    if isinstance(cursor_value, Mapping) and "activeMediaWindowSha256" in cursor_value:
+        cursor_fields.add("activeMediaWindowSha256")
+    if {"activeRecordWindowSha256", "activeMediaWindowSha256"}.issubset(cursor_fields):
+        raise JointGenerationError("cursor cannot mix text and original media windows")
     cursor = _fields(
         cursor_value, cursor_fields, "cursor",
     )
@@ -174,6 +178,8 @@ def _validate_cursor_coverage(
     _hash(cursor["recordPrefixSha256"], "record prefix")
     if "activeRecordWindowSha256" in cursor:
         _hash(cursor["activeRecordWindowSha256"], "active record window")
+    if "activeMediaWindowSha256" in cursor:
+        _hash(cursor["activeMediaWindowSha256"], "active media window")
     if (
         cursor["committedRecords"] == 0
         and cursor["recordPrefixSha256"] != EMPTY_RECORD_PREFIX_SHA256
@@ -204,7 +210,7 @@ def _validate_cursor_coverage(
     ):
         raise JointGenerationError("record coverage is incomplete")
     if coverage["sourceStreamExhausted"]:
-        if "activeRecordWindowSha256" in cursor:
+        if "activeRecordWindowSha256" in cursor or "activeMediaWindowSha256" in cursor:
             raise JointGenerationError("exhausted source still has an active record window")
         if (
             coverage["expectedRecords"] is not None

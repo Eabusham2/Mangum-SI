@@ -15,6 +15,7 @@ import type {
   ExternalAdviceEvent,
   ExternalAdviceHistoryPage,
   ExternalAdviceHistoryQuery,
+  ExternalAdviceLegacyConnection,
   ExternalAdviceModelDiscoveryInput,
   ExternalAdviceModelDiscoveryResult,
   ExternalAdviceModelDiscoveryCancellation,
@@ -27,18 +28,22 @@ import type {
   ExternalAdviceSettings,
   ExternalAdviceStartInput
 } from "../shared/externalAdvice";
+import { APP_MODEL_CONNECTIONS_ID } from "../shared/externalAdvice";
 import type { ActionReviewInvocation, ActionReviewerApprovalReview } from "../shared/actionReviewer";
 import type { SecureSecretStore } from "./secureSecretStore";
 import { ExternalAdviceClient, externalAdviceLoopbackEndpoint, type ExternalAdviceClientRequest } from "./externalAdviceClient";
-import { apiTeacherProvider, ollamaLoopbackEndpoint, ollamaLocalModelId } from "./apiTeacherProviders";
+import { ollamaLoopbackEndpoint, ollamaLocalModelId } from "./apiTeacherProviders";
 import { ApiTeacherModelDiscoveryService } from "./apiTeacherModelDiscovery";
 import type { ApiTeacherModelDiscoveryRequest } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
+import { MODEL_PROVIDERS, isCliModelProvider, modelProvider, modelProviderEndpoint, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
+import { modelProviderCredentialSlot } from "./modelProviderCredentials";
+import type { ExternalAgentModelSession, ExternalAgentModelTurnInput, ExternalAgentModelTurnResult } from "../shared/externalAgents";
 
 export const EXTERNAL_ADVICE_RELATIVE_PATH = "external-advice/workspace.sqlite3";
 export const EXTERNAL_ADVICE_FORMAT = "omni-external-advice-workspace-1";
 export const EXTERNAL_ADVICE_REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const PROVIDERS: readonly ExternalAdviceProvider[] = ["openai", "anthropic", "gemini", "openrouter", "ollama", "openai-compatible-local"];
+const PROVIDERS: readonly ExternalAdviceProvider[] = MODEL_PROVIDERS.map(value => value.id);
 const CHANNELS: readonly ExternalAdviceChannel[] = ["assistant", "reviewer"];
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 const SHA = /^[a-f0-9]{64}$/;
@@ -47,8 +52,11 @@ const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const MAX_HISTORY_PAGE_BYTES = 64 * 1024 * 1024;
 const RESPONSE_BATCH_BYTES = 64 * 1024;
 const RESPONSE_BATCH_MS = 500;
+const APP_ASSISTANT_REQUEST_BYTES = 16 * 1024;
+const APP_ASSISTANT_RESPONSE_BYTES = 8 * 1024;
 const MIN_SQLITE_WRITE_ESTIMATE = 512 * 1024;
 const DEVICE_FORMAT = "omni-external-advice-device-credentials-1";
+const CONNECTIONS_FORMAT = "omni-app-model-connections-1";
 const TERMINAL = new Set(["complete", "cancelled", "failed"]);
 
 const schema = new Map(Object.entries({
@@ -82,25 +90,49 @@ export interface ExternalAdviceServiceOptions {
   ): Promise<ExternalAdviceSelectedContext>;
   /** Production injects the shared disk-floor/resource admission. Omission fails closed. */
   admitWrite?(brainId: string, additionalBytes: number, signal: AbortSignal): Promise<void>;
+  /** App-owned configuration writes, independent of any brain/allocation. */
+  admitDeviceWrite?(additionalBytes: number): Promise<void>;
   now?: () => Date;
   uuid?: () => string;
   monotonicNow?: () => number;
   /** Injected HTTP for tests; never contacted until explicit model discovery. */
   discoveryFetch?: typeof fetch;
+  agentTurn?(request: ExternalAdviceClientRequest, input: ExternalAgentModelTurnInput, signal: AbortSignal,
+    onDelta?: (delta: string) => void | Promise<void>): Promise<ExternalAgentModelTurnResult>;
 }
 
-interface DeviceCredentialRecord { id: string; revision: number }
+interface DeviceCredentialRecord { id: string; revision: number; provider?: ExternalAdviceProvider; endpoint?: string }
 interface DeviceDocument {
   format: typeof DEVICE_FORMAT;
   version: 1;
   revision: number;
-  credentials: Partial<Record<ExternalAdviceProvider, DeviceCredentialRecord>>;
+  credentials: Record<string, DeviceCredentialRecord>;
+}
+interface AppConnectionsDocument {
+  format: typeof CONNECTIONS_FORMAT;
+  version: 1;
+  revision: number;
+  updatedAt: string;
+  configuredChannels: ExternalAdviceChannel[];
+  assistant: ExternalAdviceChannelConfiguration;
+  reviewer: ExternalAdviceChannelConfiguration;
+  legacyConnections: ExternalAdviceLegacyConnection[];
+}
+interface AdviceConfigurationSnapshot {
+  revision: number;
+  globalRevision: number;
+  localRevision: number;
+  updatedAt: string;
+  assistant: ExternalAdviceChannelConfiguration;
+  reviewer: ExternalAdviceChannelConfiguration;
+  connectionScope?: "app";
 }
 
 interface ActiveAdvice {
   brainId: string;
   channel: ExternalAdviceChannel;
   provider: ExternalAdviceProvider;
+  credentialSlot?: string;
   controller: AbortController;
   promise: Promise<ExternalAdviceRequest>;
 }
@@ -111,6 +143,24 @@ interface ActiveAdviceDiscovery {
   wire?: ApiTeacherModelDiscoveryRequest;
   cancelled: boolean;
   promise: Promise<ExternalAdviceModelDiscoveryResult>;
+}
+
+/** Provider output remains a proposal; only the separate weight tool owns effects. */
+export interface WeightProgrammingProviderSession {
+  readonly brainId: string;
+  readonly channel: ExternalAdviceChannel;
+  readonly provider: ExternalAdviceProvider;
+  readonly model: string;
+  assertCurrent(): Promise<void>;
+  complete(prompt: string): Promise<ExternalAdviceReviewReceipt>;
+  close(): void;
+}
+interface ActiveWeightProgrammingSession {
+  brainId: string;
+  channel: ExternalAdviceChannel;
+  provider: ExternalAdviceProvider;
+  credentialSlot?: string;
+  close(reason?: unknown): void;
 }
 
 export interface ExternalAdviceWorkspaceInventory {
@@ -204,12 +254,13 @@ function contextSelection(value: ExternalAdviceContextSelection): ExternalAdvice
 
 function configuration(value: ExternalAdviceChannelConfiguration): ExternalAdviceChannelConfiguration {
   const row = object(value, "External-advice configuration");
-  known(row, ["enabled", "provider", "model", "endpoint", "maxOutputTokens", "context"], "External-advice configuration");
+  known(row, ["enabled", "provider", "model", "endpoint", "cliExecutable", "localResidentBytes", "maxOutputTokens", "context"], "External-advice configuration");
   if (typeof value.enabled !== "boolean") throw new Error("External-advice configuration is invalid.");
   const selectedProvider = provider(value.provider), selectedModel = value.model;
-  if (typeof selectedModel !== "string" || selectedModel.length > 200 || selectedModel && !MODEL.test(selectedModel) || value.enabled && !selectedModel) {
+  if (typeof selectedModel !== "string" || value.enabled && !selectedModel) {
     throw new Error("Enter a valid manual external-advice model ID before enabling this channel.");
   }
+  if (selectedModel) modelProviderModelId(selectedProvider, selectedModel);
   if (!Number.isSafeInteger(value.maxOutputTokens) || value.maxOutputTokens < 1 || value.maxOutputTokens > 65_536) {
     throw new Error("External-advice output tokens must be between 1 and 65,536.");
   }
@@ -220,9 +271,22 @@ function configuration(value: ExternalAdviceChannelConfiguration): ExternalAdvic
   } else if (selectedProvider === "openai-compatible-local") {
     if (value.endpoint !== undefined && value.endpoint !== "") endpoint = externalAdviceLoopbackEndpoint(value.endpoint);
     if (value.enabled && !endpoint) throw new Error("Enter an explicit loopback endpoint before enabling local external advice.");
-  } else if (value.endpoint !== undefined) throw new Error("Remote provider endpoints are fixed and cannot be overridden.");
+  } else if (providerEndpointConfigurable(selectedProvider)) endpoint = modelProviderEndpoint(selectedProvider, value.endpoint);
+  else if (value.endpoint !== undefined) throw new Error("Remote provider endpoints are fixed and cannot be overridden.");
+  if (value.cliExecutable !== undefined && (!isCliModelProvider(selectedProvider) || typeof value.cliExecutable !== "string" ||
+      !value.cliExecutable.trim() || value.cliExecutable.length > 4096 || /[\0\r\n]/.test(value.cliExecutable))) throw new Error("Choose an explicit installed CLI executable, not a shell command.");
+  if (value.localResidentBytes !== undefined && (modelProvider(selectedProvider).kind === "api" || !Number.isSafeInteger(value.localResidentBytes) ||
+      value.localResidentBytes < 0 || modelProvider(selectedProvider).kind === "local" && value.localResidentBytes === 0))
+    throw new Error("Local helper reservation must be a positive safe byte count for a local server or CLI; it is not measured residency.");
   return { enabled: value.enabled, provider: selectedProvider, model: selectedModel,
-    ...(endpoint ? { endpoint } : {}), maxOutputTokens: value.maxOutputTokens, context: contextSelection(value.context) };
+    ...(endpoint ? { endpoint } : {}), ...(value.cliExecutable ? { cliExecutable: value.cliExecutable.trim() } : {}),
+    ...(value.localResidentBytes !== undefined ? { localResidentBytes: value.localResidentBytes } : {}),
+    maxOutputTokens: value.maxOutputTokens, context: contextSelection(value.context) };
+}
+
+/** Reuse exact existing validation before a reviewed settings change revokes a channel. */
+export function validateExternalAdviceConfiguration(value: ExternalAdviceChannelConfiguration): ExternalAdviceChannelConfiguration {
+  return configuration(value);
 }
 
 function defaultConfiguration(): ExternalAdviceChannelConfiguration {
@@ -236,7 +300,8 @@ function schemaSql(value: unknown): string {
 
 function requestIntent(value: ExternalAdviceRequest): Record<string, unknown> {
   return { id: value.id, brainId: value.brainId, channel: value.channel, provider: value.provider, model: value.model,
-    ...(value.endpoint ? { endpoint: value.endpoint } : {}), prompt: value.prompt, requestText: value.requestText,
+    ...(value.endpoint ? { endpoint: value.endpoint } : {}), ...(value.cliExecutable ? { cliExecutable: value.cliExecutable } : {}),
+    ...(value.localResidentBytes !== undefined ? { localResidentBytes: value.localResidentBytes } : {}), prompt: value.prompt, requestText: value.requestText,
     context: value.context, settingsRevision: value.settingsRevision, authorityRevision: value.authorityRevision,
     authorityOwnerEpoch: value.authorityOwnerEpoch, contextSha256: value.contextSha256, previewSha256: value.previewSha256,
     maxOutputTokens: value.maxOutputTokens };
@@ -244,7 +309,8 @@ function requestIntent(value: ExternalAdviceRequest): Record<string, unknown> {
 
 function previewIntent(value: ExternalAdviceRequest, owner: string): Record<string, unknown> {
   return { format: "omni-external-advice-preview", version: 1, brainId: owner, channel: value.channel, provider: value.provider,
-    model: value.model, ...(value.endpoint ? { endpoint: value.endpoint } : {}), prompt: value.prompt, requestText: value.requestText,
+    model: value.model, ...(value.endpoint ? { endpoint: value.endpoint } : {}), ...(value.cliExecutable ? { cliExecutable: value.cliExecutable } : {}),
+    ...(value.localResidentBytes !== undefined ? { localResidentBytes: value.localResidentBytes } : {}), prompt: value.prompt, requestText: value.requestText,
     context: value.context, settingsRevision: value.settingsRevision, authorityRevision: value.authorityRevision,
     authorityOwnerEpoch: value.authorityOwnerEpoch, contextSha256: value.contextSha256, maxOutputTokens: value.maxOutputTokens,
     advisoryOnly: true, automaticLearning: false };
@@ -385,7 +451,7 @@ function validatedContext(value: ExternalAdviceSelectedContext, owner: string, s
 
 export function validateExternalAdviceRequest(value: unknown, owner: string, inheritedSource?: unknown): ExternalAdviceRequest {
   const raw = object(value, "External-advice history row");
-  known(raw, ["format", "version", "id", "brainId", "channel", "provider", "model", "endpoint", "state", "prompt", "requestText", "context",
+  known(raw, ["format", "version", "id", "brainId", "channel", "provider", "model", "endpoint", "cliExecutable", "localResidentBytes", "state", "prompt", "requestText", "context",
     "response", "responseCredentialRedactions", "error", "createdAt", "updatedAt", "settingsRevision", "authorityRevision", "authorityOwnerEpoch", "contextSha256", "previewSha256",
     "requestSha256", "maxOutputTokens", "providerRequestId", "finishReason", "advisoryOnly", "automaticLearning", "hostActionAuthority",
     "credentialsStoredInBrain", "inheritedFrom"], "External-advice history row");
@@ -400,9 +466,13 @@ export function validateExternalAdviceRequest(value: unknown, owner: string, inh
     brainId(row.inheritedFrom.brainId); externalAdviceRequestId(row.inheritedFrom.requestId); sha(row.inheritedFrom.sha256, "Inherited external-advice receipt hash");
     contextOwner = row.inheritedFrom.brainId;
   }
-  if (!MODEL.test(row.model)) throw new Error("External-advice history model is invalid.");
+  modelProviderModelId(row.provider, row.model);
   if (row.provider === "ollama") { ollamaLoopbackEndpoint(row.endpoint); ollamaLocalModelId(row.model); }
-  else if (row.provider === "openai-compatible-local") externalAdviceLoopbackEndpoint(row.endpoint); else if (row.endpoint !== undefined) throw new Error("External-advice history has an unexpected remote endpoint.");
+  else if (row.provider === "openai-compatible-local") externalAdviceLoopbackEndpoint(row.endpoint);
+  else if (providerEndpointConfigurable(row.provider)) modelProviderEndpoint(row.provider, row.endpoint);
+  else if (row.endpoint !== undefined) throw new Error("External-advice history has an unexpected remote endpoint.");
+  if (row.cliExecutable !== undefined && (!isCliModelProvider(row.provider) || typeof row.cliExecutable !== "string" || !row.cliExecutable.trim() || row.cliExecutable.length > 4096 || /[\0\r\n]/.test(row.cliExecutable))) throw new Error("Invalid CLI executable in advice history.");
+  if (row.localResidentBytes !== undefined && (modelProvider(row.provider).kind === "api" || !Number.isSafeInteger(row.localResidentBytes) || row.localResidentBytes < 0 || modelProvider(row.provider).kind === "local" && row.localResidentBytes === 0)) throw new Error("Invalid local-model reservation in advice history.");
   safeText(row.prompt, "External-advice history prompt", 1024 * 1024); safeText(row.requestText, "External-advice history request");
   safeText(row.response, "External-advice history response", MAX_TEXT_BYTES, true);
   if (row.responseCredentialRedactions !== undefined && (!Number.isSafeInteger(row.responseCredentialRedactions) || row.responseCredentialRedactions < 0)) {
@@ -645,7 +715,7 @@ export async function validateExternalAdviceDatabaseFile(path: string, owner: st
 
 function authority(value: ExternalAdviceDeviceAuthority, owner: string, selectedChannel: ExternalAdviceChannel): ExternalAdviceDeviceAuthority {
   if (!value || value.brainId !== owner || value.channel !== selectedChannel || typeof value.enabled !== "boolean" ||
-      typeof value.ownerEpoch !== "string" || !value.ownerEpoch || value.ownerEpoch.length > 256 || !Number.isSafeInteger(value.revision) || value.revision < 1) {
+      typeof value.ownerEpoch !== "string" || !value.ownerEpoch || value.ownerEpoch.length > 256 || !Number.isSafeInteger(value.revision) || value.revision < 0 || value.revision === 0 && (value.enabled || value.ownerEpoch !== "unactivated")) {
     throw new Error("External-advice device authority is invalid or belongs to another instance.");
   }
   return value;
@@ -653,21 +723,25 @@ function authority(value: ExternalAdviceDeviceAuthority, owner: string, selected
 
 function cleanRemoteError(value: unknown): string {
   return (value instanceof Error ? value.message : String(value)).replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
-    .replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/[\r\n\0]+/g, " ").slice(0, 1_000);
+    .replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/\bou-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/[\r\n\0]+/g, " ").slice(0, 1_000);
 }
 
 /** Persistent advisory history plus current, installation-owned provider authority. */
 export class ExternalAdviceService extends EventEmitter {
   private readonly active = new Map<string, ActiveAdvice>();
+  private appAssistant?: { controller: AbortController; credentialSlot?: string };
   private readonly initializing = new Set<string>();
   private readonly retirements = new Map<string, Promise<{ requestIds: string[]; error: string } | undefined>>();
   private readonly now: () => Date;
   private readonly uuid: () => string;
   private readonly monotonicNow: () => number;
   private deviceQueue: Promise<void> = Promise.resolve();
-  private credentialEpoch = new Map<ExternalAdviceProvider, number>();
+  private connectionsQueue: Promise<void> = Promise.resolve();
+  private credentialEpoch = new Map<string, number>();
   private readonly discoveries = new Map<string, ActiveAdviceDiscovery>();
+  private readonly weightProgrammingSessions = new Set<ActiveWeightProgrammingSession>();
   private readonly modelDiscovery: ApiTeacherModelDiscoveryService;
+  private modelCatalogRecorder?: (result: ExternalAdviceModelDiscoveryResult, requireCurrent: () => Promise<void>) => Promise<void>;
   private discoveryClosed = false;
 
   constructor(
@@ -679,13 +753,20 @@ export class ExternalAdviceService extends EventEmitter {
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.modelDiscovery = new ApiTeacherModelDiscoveryService({ get: async id => {
       if (!id.startsWith("teacher:")) throw new Error("Invalid advice discovery credential alias.");
-      const selected = apiTeacherProvider(id.slice("teacher:".length));
-      return (await this.credential(selected)).value;
+      const slot = id.slice("teacher:".length);
+      if (!slot.includes(":")) return (await this.credential(provider(slot))).value;
+      await this.deviceQueue;
+      const record = (await this.readDevice()).credentials[slot];
+      if (!record) return /^openai-compatible-local:[a-f0-9]{64}$/.test(slot) ? (await this.credential("openai-compatible-local")).value : undefined;
+      return this.secrets.get(record.id);
     } }, options.discoveryFetch ?? fetch);
   }
 
   private activeKey(owner: string, id: string): string { return `${brainId(owner)}:${externalAdviceRequestId(id)}`; }
-  private async root(owner: string): Promise<string> { return this.options.brainRoot(brainId(owner)); }
+  private async root(owner: string): Promise<string> {
+    if (owner === APP_MODEL_CONNECTIONS_ID) throw new Error("App model connections are not a brain and cannot execute, retain history or select context.");
+    return this.options.brainRoot(brainId(owner));
+  }
   private persistenceSignal(): AbortSignal { return new AbortController().signal; }
   private sqliteWriteEstimate(payloadBytes: number): number {
     const estimate = payloadBytes * 4 + 256 * 1024;
@@ -706,6 +787,100 @@ export class ExternalAdviceService extends EventEmitter {
   private timestamp(): string { return this.now().toISOString(); }
   private devicePath(): string { return join(this.options.deviceDirectory, "external-advice-device.json"); }
 
+  private connectionsPath(): string { return join(this.options.deviceDirectory, "external-model-connections.json"); }
+  private connectionsMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.connectionsQueue.then(operation, operation);
+    this.connectionsQueue = result.then(() => undefined, () => undefined); return result;
+  }
+  private async readConnections(): Promise<AppConnectionsDocument> {
+    const file = await lstat(this.connectionsPath()).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+    if (!file) return { format: CONNECTIONS_FORMAT, version: 1, revision: 1, updatedAt: new Date(0).toISOString(),
+      configuredChannels: [], assistant: defaultConfiguration(), reviewer: defaultConfiguration(), legacyConnections: [] };
+    if (!file.isFile() || file.isSymbolicLink() || file.size > MAX_RECORD_BYTES) throw new Error("App model connections must be a private regular configuration file.");
+    const row = object(JSON.parse(await readFile(this.connectionsPath(), "utf8")), "App model connections");
+    known(row, ["format", "version", "revision", "updatedAt", "configuredChannels", "assistant", "reviewer", "legacyConnections"], "App model connections");
+    if (row.format !== CONNECTIONS_FORMAT || row.version !== 1 || !Number.isSafeInteger(row.revision) || Number(row.revision) < 1 ||
+        !Array.isArray(row.configuredChannels) || new Set(row.configuredChannels).size !== row.configuredChannels.length || !Array.isArray(row.legacyConnections))
+      throw new Error("App model connections are invalid.");
+    const legacyConnections = row.legacyConnections.map(value => {
+      const legacy = object(value, "Saved legacy model connection"); known(legacy, ["brainId", "channel", "configuration"], "Saved legacy model connection");
+      return { brainId: brainId(legacy.brainId), channel: channel(legacy.channel), configuration: configuration(legacy.configuration as ExternalAdviceChannelConfiguration) };
+    });
+    return { format: CONNECTIONS_FORMAT, version: 1, revision: Number(row.revision), updatedAt: safeTime(row.updatedAt, "App model connection timestamp"),
+      configuredChannels: row.configuredChannels.map(channel), assistant: configuration(row.assistant as ExternalAdviceChannelConfiguration),
+      reviewer: configuration(row.reviewer as ExternalAdviceChannelConfiguration), legacyConnections };
+  }
+  private async writeConnections(value: AppConnectionsDocument): Promise<void> {
+    const payload = externalAdviceCanonical(value);
+    if (Buffer.byteLength(payload) > MAX_RECORD_BYTES) throw new Error("App model connection settings exceed the storage record budget.");
+    if (!this.options.admitDeviceWrite) throw new Error("App model connection storage admission is unavailable.");
+    await this.options.admitDeviceWrite(Buffer.byteLength(payload) * 2 + 16 * 1024);
+    await mkdir(this.options.deviceDirectory, { recursive: true, mode: 0o700 });
+    const directory = await lstat(this.options.deviceDirectory);
+    if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("App model connection directory must be private and local.");
+    const existing = await lstat(this.connectionsPath()).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+    if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new Error("App model connection settings must be a private regular file.");
+    const temporary = `${this.connectionsPath()}.${this.uuid()}.tmp`;
+    try { await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600, flag: "wx" }); await rename(temporary, this.connectionsPath()); }
+    finally { await rm(temporary, { force: true }).catch(() => undefined); }
+  }
+  private async rememberLegacy(owner: string, snapshot: AdviceConfigurationSnapshot): Promise<void> {
+    // Keep every previously saved choice as a restore option, never select an
+    // arbitrary brain as the winner of an installation-wide migration.
+    if (snapshot.localRevision <= 1 || !this.options.admitDeviceWrite) return;
+    await this.connectionsMutation(async () => {
+      const document = await this.readConnections(); let changed = false;
+      for (const selected of CHANNELS) {
+        const config = snapshot[selected]; if (externalAdviceCanonical(config) === externalAdviceCanonical(defaultConfiguration())) continue;
+        if (document.configuredChannels.includes(selected) &&
+            externalAdviceCanonical({ ...config, enabled: document[selected].enabled }) === externalAdviceCanonical(document[selected])) continue;
+        const legacy = { brainId: owner, channel: selected, configuration: config };
+        if (document.legacyConnections.some(row => externalAdviceCanonical(row) === externalAdviceCanonical(legacy))) continue;
+        document.legacyConnections.push(legacy); changed = true;
+      }
+      if (changed) await this.writeConnections(document);
+    });
+  }
+  private async configurationSnapshot(owner: string, rememberLegacy = false): Promise<AdviceConfigurationSnapshot> {
+    await this.connectionsQueue; const global = await this.readConnections();
+    if (owner === APP_MODEL_CONNECTIONS_ID) return { revision: global.revision, globalRevision: global.revision, localRevision: 1, updatedAt: global.updatedAt,
+      assistant: global.assistant, reviewer: global.reviewer, connectionScope: "app" };
+    const store = await this.store(owner); let local: AdviceConfigurationSnapshot;
+    try { local = { revision: store.settingsRevision(), globalRevision: global.revision, localRevision: store.settingsRevision(), updatedAt: store.settingsUpdatedAt(),
+      assistant: store.configuration("assistant"), reviewer: store.configuration("reviewer") }; } finally { store.close(); }
+    if (rememberLegacy) await this.rememberLegacy(owner, local);
+    const revision = local.revision + global.revision - 1;
+    if (!Number.isSafeInteger(revision)) throw new Error("App model connection revision exhausted.");
+    return { ...local, revision, updatedAt: global.updatedAt > local.updatedAt ? global.updatedAt : local.updatedAt,
+      ...(global.configuredChannels.length ? { connectionScope: "app" as const } : {}),
+      ...Object.fromEntries(global.configuredChannels.map(selected => [selected, { ...global[selected], enabled: global[selected].enabled && local[selected].enabled }])) };
+  }
+  async globalSettings(): Promise<ExternalAdviceSettings> {
+    await this.connectionsQueue; const global = await this.readConnections();
+    return { format: "omni-external-advice-settings", version: 1, brainId: APP_MODEL_CONNECTIONS_ID,
+      revision: global.revision, updatedAt: global.updatedAt, assistant: global.assistant, reviewer: global.reviewer,
+      connectionScope: "app", legacyConnections: global.legacyConnections, deviceAuthorityRequired: true, credentialsStoredInBrain: false };
+  }
+  async configureGlobal(input: ExternalAdviceConfigureInput, assertCurrent?: () => Promise<void>): Promise<ExternalAdviceSettings> {
+    known(object(input, "App model connection"), ["channel", "configuration", "expectedRevision"], "App model connection");
+    const selected = channel(input.channel), clean = configuration(input.configuration);
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) throw new Error("App model connection expected revision is invalid.");
+    await this.connectionsMutation(async () => {
+      await assertCurrent?.(); const document = await this.readConnections();
+      if (document.revision !== input.expectedRevision) throw new Error("App model connection settings changed; review the current revision.");
+      if (!Number.isSafeInteger(document.revision + 1)) throw new Error("App model connection revision exhausted.");
+      document[selected] = clean; document.revision += 1; document.updatedAt = this.timestamp();
+      if (!document.configuredChannels.includes(selected)) document.configuredChannels.push(selected);
+      await assertCurrent?.(); await this.writeConnections(document);
+      this.appAssistant?.controller.abort(new Error("App model connection changed."));
+      for (const session of this.weightProgrammingSessions) session.close(new Error("App model connection changed."));
+      for (const active of this.active.values()) active.controller.abort(new Error("App model connection changed."));
+      for (const active of this.discoveries.values()) this.cancelDiscovery(active);
+      this.emit("settings-changed");
+    });
+    return this.globalSettings();
+  }
+
   private async readDevice(): Promise<DeviceDocument> {
     let parsed: unknown;
     try {
@@ -721,11 +896,20 @@ export class ExternalAdviceService extends EventEmitter {
     }
     const credentials: DeviceDocument["credentials"] = {};
     for (const [key, item] of Object.entries(row.credentials)) {
-      const selected = provider(key); if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("External-advice device credential map is invalid.");
+      const selected = provider(key.split(":")[0]); if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("External-advice device credential map is invalid.");
       const value = item as DeviceCredentialRecord;
-      known(item as unknown as Record<string, unknown>, ["id", "revision"], "External-advice device credential record");
+      known(item as unknown as Record<string, unknown>, ["id", "revision", "provider", "endpoint"], "External-advice device credential record");
       if (typeof value.id !== "string" || !/^external-advice:[A-Za-z0-9-]{36}$/.test(value.id) || !Number.isSafeInteger(value.revision) || value.revision < 1) throw new Error("External-advice device credential map is invalid.");
-      credentials[selected] = { id: value.id, revision: value.revision };
+      if (key.includes(":")) {
+        if (value.provider !== selected || typeof value.endpoint !== "string" || modelProviderCredentialSlot(selected, value.endpoint) !== key)
+          throw new Error("External-advice endpoint credential scope is invalid.");
+        credentials[key] = { id: value.id, revision: value.revision, provider: selected, endpoint: value.endpoint };
+      } else {
+        if (value.endpoint !== undefined || value.provider !== undefined ||
+            providerEndpointConfigurable(selected) && selected !== "openai-compatible-local" && selected !== "ollama")
+          throw new Error("A configurable model key must be bound to its exact endpoint.");
+        credentials[key] = { id: value.id, revision: value.revision };
+      }
     }
     return { format: DEVICE_FORMAT, version: 1, revision: Number(row.revision), credentials };
   }
@@ -744,18 +928,25 @@ export class ExternalAdviceService extends EventEmitter {
     const result = this.deviceQueue.then(operation, operation); this.deviceQueue = result.then(() => undefined, () => undefined); return result;
   }
 
-  private abortProvider(selected: ExternalAdviceProvider, reason: string): void {
-    for (const active of this.active.values()) if (active.provider === selected) active.controller.abort(new Error(reason));
-    if (selected !== "openai-compatible-local") this.modelDiscovery.credentialChanged(selected);
-    for (const active of this.discoveries.values()) if (!active.provider || active.provider === selected) this.cancelDiscovery(active);
+  private abortProvider(selected: ExternalAdviceProvider, reason: string, slot = selected as string): void {
+    if (this.appAssistant?.credentialSlot === slot) this.appAssistant.controller.abort(new Error(reason));
+    for (const session of this.weightProgrammingSessions) if (session.provider === selected && (session.credentialSlot ?? selected) === slot) session.close(new Error(reason));
+    for (const active of this.active.values()) if (active.provider === selected && (active.credentialSlot ?? selected) === slot) active.controller.abort(new Error(reason));
+    if (slot === selected && !isCliModelProvider(selected)) this.modelDiscovery.credentialChanged(selected);
+    for (const active of this.discoveries.values()) {
+      if (slot === selected ? !active.provider || active.provider === selected
+        : active.wire && active.provider === selected && modelProviderCredentialSlot(selected, active.wire.endpoint) === slot) this.cancelDiscovery(active);
+    }
   }
 
   private abortChannel(owner: string, selected: ExternalAdviceChannel, reason: string): void {
+    for (const session of this.weightProgrammingSessions) if (session.brainId === owner && session.channel === selected) session.close(new Error(reason));
     for (const active of this.active.values()) if (active.brainId === owner && active.channel === selected) active.controller.abort(new Error(reason));
     for (const active of this.discoveries.values()) if (active.brainId === owner && active.channel === selected) this.cancelDiscovery(active);
   }
 
   private abortBrain(owner: string, reason: string): void {
+    for (const session of this.weightProgrammingSessions) if (session.brainId === owner) session.close(new Error(reason));
     for (const active of this.active.values()) if (active.brainId === owner) active.controller.abort(new Error(reason));
     for (const active of this.discoveries.values()) if (active.brainId === owner) this.cancelDiscovery(active);
   }
@@ -773,7 +964,7 @@ export class ExternalAdviceService extends EventEmitter {
     for (const credential of credentials) {
       if (!credential) continue; const pieces = text.split(credential); if (pieces.length > 1) { count += pieces.length - 1; text = pieces.join("[REDACTED]"); }
     }
-    text = text.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,})\b/g, () => { count += 1; return "[REDACTED]"; });
+    text = text.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|ou-[A-Za-z0-9_-]{12,})\b/g, () => { count += 1; return "[REDACTED]"; });
     return { text, count };
   }
 
@@ -813,41 +1004,53 @@ export class ExternalAdviceService extends EventEmitter {
 
   async credentialStatus(): Promise<ExternalAdviceCredentialStatus[]> {
     await this.deviceQueue; const document = await this.readDevice();
-    return Promise.all(PROVIDERS.map(async (selected) => {
-      const record = document.credentials[selected], configured = Boolean(record && await this.secrets.has(record.id));
-      return { provider: selected, configured, required: selected !== "openai-compatible-local" && selected !== "ollama",
-        persistence: configured ? this.secrets.persistence() : "none", revision: record?.revision ?? this.credentialEpoch.get(selected) ?? 0 };
+    const selections = PROVIDERS.map(selected => ({ provider: selected, endpoint: modelProvider(selected).endpointMode === "loopback" && selected !== "ollama" && selected !== "openai-compatible-local"
+      ? modelProviderEndpoint(selected) : undefined }));
+    for (const record of Object.values(document.credentials)) if (record.provider && record.endpoint &&
+        !selections.some(value => value.provider === record.provider && value.endpoint === record.endpoint)) selections.push({ provider: record.provider, endpoint: record.endpoint });
+    return Promise.all(selections.map(async ({ provider: selected, endpoint }) => {
+      const slot = selected === "openai-compatible-remote" && endpoint === undefined ? selected : modelProviderCredentialSlot(selected, endpoint);
+      const record = document.credentials[slot], configured = Boolean(record && await this.secrets.has(record.id));
+      return { provider: selected, ...(endpoint ? { endpoint } : {}), configured, required: modelProvider(selected).key === "required",
+        persistence: configured ? this.secrets.persistence() : "none", revision: record?.revision ?? this.credentialEpoch.get(slot) ?? 0 };
     }));
   }
 
   async saveCredential(input: ExternalAdviceCredentialSaveInput): Promise<ExternalAdviceCredentialStatus[]> {
+    known(object(input, "External-advice credential"), ["provider", "endpoint", "credential"], "External-advice credential");
     const selected = provider(input?.provider); safeText(input?.credential, "External-advice credential", 64_000);
     if (selected === "ollama") throw new Error("Local Ollama uses no API key; configure its local model and endpoint instead.");
+    if (["none", "cli"].includes(modelProvider(selected).key)) throw new Error("This connection does not accept API keys; use its server/CLI-owned authentication.");
+    if (!providerEndpointConfigurable(selected) && input.endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
+    const slot = modelProviderCredentialSlot(selected, input.endpoint), scoped = slot !== selected;
+    const endpoint = scoped ? modelProviderEndpoint(selected, input.endpoint) : undefined;
     await this.deviceMutation(async () => {
-      const document = await this.readDevice(), previous = document.credentials[selected], id = `external-advice:${this.uuid()}`;
+      const document = await this.readDevice(), previous = document.credentials[slot], id = `external-advice:${this.uuid()}`;
       await this.secrets.set(id, input.credential);
       try {
         const revision = (previous?.revision ?? 0) + 1;
-        document.credentials[selected] = { id, revision }; document.revision += 1; await this.writeDevice(document);
-        this.credentialEpoch.set(selected, revision); this.abortProvider(selected, "The provider credential changed during external advice.");
+        document.credentials[slot] = { id, revision, ...(endpoint ? { provider: selected, endpoint } : {}) }; document.revision += 1; await this.writeDevice(document);
+        this.credentialEpoch.set(slot, revision); this.abortProvider(selected, "The provider credential changed during external advice.", slot);
       } catch (error) { await this.secrets.remove(id).catch(() => undefined); throw error; }
       if (previous) await this.secrets.remove(previous.id).catch(() => undefined);
     });
     return this.credentialStatus();
   }
 
-  async removeCredential(value: ExternalAdviceProvider): Promise<ExternalAdviceCredentialStatus[]> {
-    const selected = provider(value);
+  async removeCredential(value: ExternalAdviceProvider, endpoint?: string): Promise<ExternalAdviceCredentialStatus[]> {
+    const selected = provider(value), slot = modelProviderCredentialSlot(selected, endpoint);
+    if (!providerEndpointConfigurable(selected) && endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
     await this.deviceMutation(async () => {
-      const document = await this.readDevice(), previous = document.credentials[selected];
-      if (previous) { delete document.credentials[selected]; document.revision += 1; await this.writeDevice(document); await this.secrets.remove(previous.id).catch(() => undefined); }
-      const revision = (previous?.revision ?? this.credentialEpoch.get(selected) ?? 0) + 1; this.credentialEpoch.set(selected, revision);
-      this.abortProvider(selected, "The provider credential was removed during external advice.");
+      const document = await this.readDevice(), previous = document.credentials[slot];
+      if (previous) { delete document.credentials[slot]; document.revision += 1; await this.writeDevice(document); await this.secrets.remove(previous.id).catch(() => undefined); }
+      const revision = (previous?.revision ?? this.credentialEpoch.get(slot) ?? 0) + 1; this.credentialEpoch.set(slot, revision);
+      this.abortProvider(selected, "The provider credential was removed during external advice.", slot);
     });
     return this.credentialStatus();
   }
 
   private discoveryKey(owner: string, selected: ExternalAdviceChannel, id: string): string { return `${brainId(owner)}:${selected}:${externalAdviceRequestId(id)}`; }
+  setModelCatalogRecorder(recorder: NonNullable<ExternalAdviceService["modelCatalogRecorder"]>): void { this.modelCatalogRecorder = recorder; }
   private cancelDiscovery(active: ActiveAdviceDiscovery): void {
     active.cancelled = true;
     if (active.wire) this.modelDiscovery.cancel(active.wire);
@@ -872,6 +1075,12 @@ export class ExternalAdviceService extends EventEmitter {
     });
     this.discoveries.set(key, active); return active.promise;
   }
+  discoverGlobalModels(input: ExternalAdviceModelDiscoveryInput): Promise<ExternalAdviceModelDiscoveryResult> {
+    return this.discoverModels(APP_MODEL_CONNECTIONS_ID, input);
+  }
+  cancelGlobalModelDiscovery(input: Pick<ExternalAdviceModelDiscoveryInput, "channel" | "requestId">): ExternalAdviceModelDiscoveryCancellation {
+    return this.cancelModelDiscovery(APP_MODEL_CONNECTIONS_ID, input);
+  }
   cancelModelDiscovery(owner: string, input: Pick<ExternalAdviceModelDiscoveryInput, "channel" | "requestId">): ExternalAdviceModelDiscoveryCancellation {
     owner = brainId(owner); const selected = channel(input?.channel), id = externalAdviceRequestId(input?.requestId);
     known(object(input, "Advice discovery Stop"), ["channel", "requestId"], "Advice discovery Stop");
@@ -882,29 +1091,39 @@ export class ExternalAdviceService extends EventEmitter {
   private async runModelDiscovery(active: ActiveAdviceDiscovery): Promise<ExternalAdviceModelDiscoveryResult> {
     const current = () => { if (active.cancelled) throw new Error("Advice model discovery was cancelled or retired."); };
     current(); let config: ExternalAdviceChannelConfiguration;
-    const store = await this.store(active.brainId);
-    try {
-      current();
-      if (store.settingsRevision() !== active.settingsRevision) throw new Error("Advice discovery settings revision is stale.");
-      config = store.configuration(active.channel);
-    } finally { store.close(); }
-    if (config.provider === "openai-compatible-local") throw new Error("This generic local provider uses manual model IDs; no catalog endpoint is assumed.");
+    const settings = await this.configurationSnapshot(active.brainId); current();
+    if (settings.revision !== active.settingsRevision) throw new Error("Advice discovery settings revision is stale.");
+    config = settings[active.channel];
+    if (isCliModelProvider(config.provider)) throw new Error("CLI model choices use the CLI's own configuration or a manually maintained model catalog, not HTTP discovery.");
+    if (config.provider === "openai-compatible-local" && !config.endpoint) throw new Error("Save this generic local server's explicit endpoint before requesting its model list.");
     active.provider = config.provider;
-    const credential = await this.credential(config.provider); current();
+    const credential = await this.credential(config.provider, config.endpoint); current();
     if (credential.revision !== active.credentialRevision) throw new Error("Advice discovery credential revision is stale.");
     active.wire = { provider: config.provider, requestId: externalAdviceSha256(this.discoveryKey(active.brainId, active.channel, active.requestId)),
-      ...(config.provider === "ollama" ? { endpoint: ollamaLoopbackEndpoint(config.endpoint) } : {}) };
+      ...(providerEndpointConfigurable(config.provider) ? { endpoint: config.endpoint } : {}) };
     const result = await this.modelDiscovery.discover(active.wire); current();
-    const checked = await this.store(active.brainId);
-    try {
-      current(); const now = checked.configuration(active.channel);
-      if (checked.settingsRevision() !== active.settingsRevision || now.provider !== config.provider || now.endpoint !== config.endpoint) throw new Error("Advice discovery owner/provider/endpoint settings changed before publication.");
-    } finally { checked.close(); }
-    const fresh = await this.credential(config.provider); current();
+    const checked = await this.configurationSnapshot(active.brainId); current(); const now = checked[active.channel];
+    if (checked.revision !== active.settingsRevision || now.provider !== config.provider || now.endpoint !== config.endpoint) throw new Error("Advice discovery owner/provider/endpoint settings changed before publication.");
+    const fresh = await this.credential(config.provider, config.endpoint); current();
     if (fresh.revision !== active.credentialRevision) throw new Error("Advice discovery credential changed before publication.");
-    return { ...result, requestId: active.requestId, brainId: active.brainId, channel: active.channel,
+    const published: ExternalAdviceModelDiscoveryResult = { ...result, requestId: active.requestId, brainId: active.brainId, channel: active.channel,
       settingsRevision: active.settingsRevision, credentialRevision: active.credentialRevision,
-      ...(config.provider === "ollama" ? { endpoint: config.endpoint } : {}) };
+      ...(providerEndpointConfigurable(config.provider) ? { endpoint: config.endpoint } : {}) };
+    const requireCurrent = async (): Promise<void> => {
+      current(); const checked = await this.configurationSnapshot(active.brainId); current(); const latest = checked[active.channel];
+      if (checked.revision !== active.settingsRevision || latest.provider !== config.provider || latest.endpoint !== config.endpoint) throw new Error("Advice discovery owner/provider/endpoint changed before catalog publication.");
+      const credential = await this.credential(config.provider, config.endpoint); current();
+      if (credential.revision !== active.credentialRevision) throw new Error("Advice discovery credential changed before catalog publication.");
+    };
+    if (this.modelCatalogRecorder) {
+      try { await this.modelCatalogRecorder(published, requireCurrent); }
+      catch (error) { await requireCurrent(); let detail = error instanceof Error ? error.message : "catalog storage unavailable";
+        if (credential.value) detail = detail.split(credential.value).join("[REDACTED]");
+        published.catalogWarning = `Provider list loaded; its saved catalog observation was not retained: ${detail.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]").replace(/\bgsk_[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/\bou-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]").replace(/[\r\n\0]/g, " ").slice(0, 500)}`;
+      }
+      await requireCurrent();
+    }
+    return published;
   }
 
   /** Durable, advisory-only ActionReviewer history. It grants nothing and teaches nothing. */
@@ -929,32 +1148,52 @@ export class ExternalAdviceService extends EventEmitter {
   }
 
   async settings(owner: string): Promise<ExternalAdviceSettings> {
-    owner = brainId(owner); const store = await this.store(owner);
-    try {
-      const [assistantAuthority, reviewerAuthority] = await Promise.all([this.authority(owner, "assistant"), this.authority(owner, "reviewer")]);
-      return { format: "omni-external-advice-settings", version: 1, brainId: owner, revision: store.settingsRevision(), updatedAt: store.settingsUpdatedAt(),
-        assistant: store.configuration("assistant"), reviewer: store.configuration("reviewer"),
-        deviceAuthority: { assistant: assistantAuthority.enabled, reviewer: reviewerAuthority.enabled },
-        deviceAuthorityRequired: true, credentialsStoredInBrain: false };
-    } finally { store.close(); }
+    owner = brainId(owner); if (owner === APP_MODEL_CONNECTIONS_ID) throw new Error("Use app model connection settings, not a brain session.");
+    const snapshot = await this.configurationSnapshot(owner, true);
+    const [assistantAuthority, reviewerAuthority] = await Promise.all([this.authority(owner, "assistant"), this.authority(owner, "reviewer")]);
+    return { format: "omni-external-advice-settings", version: 1, brainId: owner, revision: snapshot.revision, updatedAt: snapshot.updatedAt,
+      assistant: snapshot.assistant, reviewer: snapshot.reviewer, ...(snapshot.connectionScope ? { connectionScope: snapshot.connectionScope } : {}),
+      deviceAuthority: { assistant: assistantAuthority.enabled, reviewer: reviewerAuthority.enabled },
+      deviceAuthorityRequired: true, credentialsStoredInBrain: false };
   }
 
-  async configure(owner: string, input: ExternalAdviceConfigureInput): Promise<ExternalAdviceSettings> {
+  async configure(owner: string, input: ExternalAdviceConfigureInput, assertCurrent?: () => Promise<void>): Promise<ExternalAdviceSettings> {
+    await assertCurrent?.();
     owner = brainId(owner); const selected = channel(input?.channel), clean = configuration(input?.configuration);
     if (!Number.isSafeInteger(input?.expectedRevision) || input.expectedRevision < 1) throw new Error("External-advice expected revision is invalid.");
+    const current = await this.configurationSnapshot(owner), global = await this.readConnections();
+    if (current.globalRevision !== global.revision) throw new Error("App model connections changed; review their current settings.");
+    if (current.revision !== input.expectedRevision) throw new Error("External-advice settings changed; review the current revision.");
+    if (global.configuredChannels.includes(selected) && externalAdviceCanonical({ ...clean, enabled: global[selected].enabled }) !== externalAdviceCanonical(global[selected]))
+      throw new Error("Model connections are app-wide. Change the provider/model in Model connections on the home page.");
     const signal = this.persistenceSignal(); await this.admitWrite(owner, Buffer.byteLength(externalAdviceCanonical(clean)), signal);
     // The portable settings revision covers both channels. Conservatively stop
     // every request for this brain rather than let the other channel wait under
     // a superseded global revision.
     this.abortBrain(owner, "External-advice settings changed during this request.");
-    const store = await this.store(owner, signal); try { store.configure(selected, clean, input.expectedRevision, this.timestamp()); } finally { store.close(); }
+    const store = await this.store(owner, signal); try {
+      await assertCurrent?.();
+      const latest = await this.readConnections();
+      if (latest.revision !== global.revision) throw new Error("App model connections changed; review their current settings.");
+      // Retain a valid credential-free snapshot for portable history, but its
+      // provider fields are never authoritative over an app-owned connection.
+      store.configure(selected, clean, current.localRevision, this.timestamp());
+    } finally { store.close(); }
     return this.settings(owner);
+  }
+
+  /** Public brain form changes activation only, never a shared endpoint/model. */
+  async configureBrainActivation(owner: string, input: ExternalAdviceConfigureInput): Promise<ExternalAdviceSettings> {
+    const current = await this.settings(owner), selected = channel(input?.channel), clean = configuration(input?.configuration);
+    if (externalAdviceCanonical({ ...clean, enabled: current[selected].enabled }) !== externalAdviceCanonical(current[selected]))
+      throw new Error("Model connections are app-wide. Change the provider/model from the home page.");
+    return this.configure(owner, { ...input, configuration: clean });
   }
 
   private async previewWithAuthority(owner: string, input: ExternalAdvicePreviewInput, signal: AbortSignal): Promise<ExternalAdvicePreview> {
     owner = brainId(owner); const selected = channel(input?.channel), rawPrompt = safeText(input?.prompt, "External-advice prompt", 1024 * 1024);
-    const store = await this.store(owner); let config: ExternalAdviceChannelConfiguration, settingsRevision: number;
-    try { config = store.configuration(selected); settingsRevision = store.settingsRevision(); } finally { store.close(); }
+    if (owner === APP_MODEL_CONNECTIONS_ID) throw new Error("App model connections cannot execute without a brain.");
+    const snapshot = await this.configurationSnapshot(owner), config = snapshot[selected], settingsRevision = snapshot.revision;
     if (!config.enabled) throw new Error(`External-advice ${selected} is disabled in this brain's portable settings.`);
     const currentAuthority = await this.authority(owner, selected); signal.throwIfAborted();
     if (!currentAuthority.enabled) throw new Error(`External-advice ${selected} is not enabled for this brain on the current device.`);
@@ -976,7 +1215,8 @@ export class ExternalAdviceService extends EventEmitter {
     if (Buffer.byteLength(requestText) > MAX_TEXT_BYTES) throw new Error("External-advice preview exceeds the 4 MiB provider-request budget.");
     const contextSha256 = externalAdviceSha256(externalAdviceCanonical(selectedContext));
     const body = { format: "omni-external-advice-preview" as const, version: 1 as const, brainId: owner, channel: selected,
-      provider: config.provider, model: config.model, ...(config.endpoint ? { endpoint: config.endpoint } : {}), prompt, requestText,
+      provider: config.provider, model: config.model, ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+      ...(config.cliExecutable ? { cliExecutable: config.cliExecutable } : {}), ...(config.localResidentBytes !== undefined ? { localResidentBytes: config.localResidentBytes } : {}), prompt, requestText,
       context: selectedContext, settingsRevision, authorityRevision: currentAuthority.revision, authorityOwnerEpoch: currentAuthority.ownerEpoch,
       contextSha256, maxOutputTokens: config.maxOutputTokens, advisoryOnly: true as const, automaticLearning: false as const };
     return { ...body, sha256: externalAdviceSha256(externalAdviceCanonical(body)) };
@@ -986,30 +1226,29 @@ export class ExternalAdviceService extends EventEmitter {
     return this.previewWithAuthority(owner, input, signal);
   }
 
-  private async credential(selected: ExternalAdviceProvider): Promise<{ value?: string; revision: number }> {
-    if (selected === "ollama") return { revision: this.credentialEpoch.get(selected) ?? 0 };
-    await this.deviceQueue; const document = await this.readDevice(), record = document.credentials[selected];
+  private async credential(selected: ExternalAdviceProvider, endpoint?: string): Promise<{ value?: string; revision: number }> {
+    const slot = modelProviderCredentialSlot(selected, endpoint);
+    if (["none", "cli"].includes(modelProvider(selected).key)) return { revision: this.credentialEpoch.get(slot) ?? 0 };
+    await this.deviceQueue; const document = await this.readDevice(), record = document.credentials[slot];
     if (!record) {
-      if (selected === "openai-compatible-local") return { revision: this.credentialEpoch.get(selected) ?? 0 };
+      if (modelProvider(selected).key === "optional") return { revision: this.credentialEpoch.get(slot) ?? 0 };
       throw new Error(`No ${selected} external-advice credential is configured.`);
     }
     const value = await this.secrets.get(record.id); if (!value) throw new Error(`The ${selected} external-advice credential is unavailable in this OS account/session.`);
-    this.credentialEpoch.set(selected, record.revision); return { value, revision: record.revision };
+    this.credentialEpoch.set(slot, record.revision); return { value, revision: record.revision };
   }
 
   private async assertCurrent(request: ExternalAdviceRequest, credentialRevision: number, signal: AbortSignal): Promise<void> {
-    signal.throwIfAborted(); const store = await this.store(request.brainId);
-    try {
-      const current = store.configuration(request.channel);
-      if (store.settingsRevision() !== request.settingsRevision || !current.enabled || current.provider !== request.provider || current.model !== request.model ||
+    signal.throwIfAborted(); const settings = await this.configurationSnapshot(request.brainId), current = settings[request.channel];
+      if (settings.revision !== request.settingsRevision || !current.enabled || current.provider !== request.provider || current.model !== request.model ||
           current.endpoint !== request.endpoint || current.maxOutputTokens !== request.maxOutputTokens ||
+          current.cliExecutable !== request.cliExecutable || current.localResidentBytes !== request.localResidentBytes ||
           externalAdviceCanonical(current.context) !== externalAdviceCanonical(request.context.selection)) throw new Error("External-advice settings changed during this request.");
-    } finally { store.close(); }
     const currentAuthority = await this.authority(request.brainId, request.channel); signal.throwIfAborted();
     if (!currentAuthority.enabled || currentAuthority.revision !== request.authorityRevision || currentAuthority.ownerEpoch !== request.authorityOwnerEpoch) {
       throw new Error("External-advice device authority changed during this request.");
     }
-    if ((this.credentialEpoch.get(request.provider) ?? credentialRevision) !== credentialRevision) throw new Error("External-advice credential changed during this request.");
+    if ((this.credentialEpoch.get(modelProviderCredentialSlot(request.provider, request.endpoint)) ?? credentialRevision) !== credentialRevision) throw new Error("External-advice credential changed during this request.");
   }
 
   private async persistRequest(request: ExternalAdviceRequest, signal: AbortSignal): Promise<void> {
@@ -1028,14 +1267,17 @@ export class ExternalAdviceService extends EventEmitter {
     this.emit("event", event);
   }
 
-  private async begin(preview: ExternalAdvicePreview, id: string, externalSignal?: AbortSignal): Promise<{ request: ExternalAdviceRequest; promise: Promise<ExternalAdviceRequest> }> {
+  private async begin(preview: ExternalAdvicePreview, id: string, externalSignal?: AbortSignal,
+    requireCurrent?: () => Promise<void>): Promise<{ request: ExternalAdviceRequest; promise: Promise<ExternalAdviceRequest> }> {
+    externalSignal?.throwIfAborted(); if (requireCurrent) await requireCurrent(); externalSignal?.throwIfAborted();
     id = externalAdviceRequestId(id); const key = this.activeKey(preview.brainId, id);
     if (this.active.has(key) || this.initializing.has(key)) throw new Error("This external-advice request is already active.");
     this.initializing.add(key);
     try {
     const createdAt = this.timestamp();
     const seed = { format: "omni-external-advice-request" as const, version: 1 as const, id, brainId: preview.brainId, channel: preview.channel,
-      provider: preview.provider, model: preview.model, ...(preview.endpoint ? { endpoint: preview.endpoint } : {}), state: "queued" as const,
+      provider: preview.provider, model: preview.model, ...(preview.endpoint ? { endpoint: preview.endpoint } : {}),
+      ...(preview.cliExecutable ? { cliExecutable: preview.cliExecutable } : {}), ...(preview.localResidentBytes !== undefined ? { localResidentBytes: preview.localResidentBytes } : {}), state: "queued" as const,
       prompt: preview.prompt, requestText: preview.requestText, context: preview.context, response: "", createdAt, updatedAt: createdAt,
       settingsRevision: preview.settingsRevision, authorityRevision: preview.authorityRevision, authorityOwnerEpoch: preview.authorityOwnerEpoch,
       contextSha256: preview.contextSha256, previewSha256: preview.sha256, advisoryOnly: true as const, automaticLearning: false as const,
@@ -1049,21 +1291,24 @@ export class ExternalAdviceService extends EventEmitter {
         throw new Error("External-advice request is already pending recovery and cannot be replayed.");
       }
       await this.admitWrite(preview.brainId, Buffer.byteLength(externalAdviceCanonical(request)), persistenceSignal);
+      externalSignal?.throwIfAborted(); if (requireCurrent) await requireCurrent(); externalSignal?.throwIfAborted();
       previous = store.request(id); if (previous) throw new Error("External-advice request ownership changed during write admission; review current history.");
       store.putRequest(request);
     } finally { store.close(); }
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort(externalSignal?.reason ?? new Error("External-advice request was cancelled."));
     if (externalSignal) { if (externalSignal.aborted) onExternalAbort(); else externalSignal.addEventListener("abort", onExternalAbort, { once: true }); }
-    const promise = this.run(request, controller).finally(() => {
+    const promise = this.run(request, controller, requireCurrent).finally(() => {
       this.active.delete(key); externalSignal?.removeEventListener("abort", onExternalAbort);
     });
-    this.active.set(key, { brainId: preview.brainId, channel: preview.channel, provider: preview.provider, controller, promise });
+    this.active.set(key, { brainId: preview.brainId, channel: preview.channel, provider: preview.provider,
+      credentialSlot: modelProviderCredentialSlot(preview.provider, preview.endpoint), controller, promise });
     this.publish(request); return { request: JSON.parse(JSON.stringify(request)), promise };
     } finally { this.initializing.delete(key); }
   }
 
-  private async run(request: ExternalAdviceRequest, controller: AbortController): Promise<ExternalAdviceRequest> {
+  private async run(request: ExternalAdviceRequest, controller: AbortController,
+    requireCurrent?: () => Promise<void>): Promise<ExternalAdviceRequest> {
     let responseCredentials: string[] = [], secretTail = "", receivedResponse = request.response;
     let responseRedactions = request.responseCredentialRedactions ?? 0, lastCheckpoint = this.monotonicNow(), forcedFailure: unknown;
     const projected = (): ExternalAdviceRequest => ({ ...request, response: receivedResponse, updatedAt: this.timestamp(),
@@ -1084,18 +1329,22 @@ export class ExternalAdviceService extends EventEmitter {
       this.publish(request);
     };
     try {
-      const credential = await this.credential(request.provider); responseCredentials = await this.knownCredentials();
+      const credential = await this.credential(request.provider, request.endpoint); responseCredentials = await this.knownCredentials();
       await this.assertCurrent(request, credential.revision, controller.signal);
+      if (requireCurrent) await requireCurrent(); controller.signal.throwIfAborted();
       const streaming: ExternalAdviceRequest = { ...request, state: "streaming", updatedAt: this.timestamp() };
       await this.persistRequest(streaming, controller.signal); Object.assign(request, streaming); lastCheckpoint = this.monotonicNow(); this.publish(request);
-      const clientRequest: ExternalAdviceClientRequest = { provider: request.provider, model: request.model, ...(request.endpoint ? { endpoint: request.endpoint } : {}),
+      const clientRequest: ExternalAdviceClientRequest = { brainId: request.brainId, provider: request.provider, model: request.model, ...(request.endpoint ? { endpoint: request.endpoint } : {}),
+        ...(request.cliExecutable ? { cliExecutable: request.cliExecutable } : {}), ...(request.localResidentBytes !== undefined ? { localResidentBytes: request.localResidentBytes } : {}),
         text: request.requestText, maxOutputTokens: request.maxOutputTokens, ...(credential.value ? { credential: credential.value } : {}) };
+      if (requireCurrent) await requireCurrent(); controller.signal.throwIfAborted();
       const result = await this.client.stream(clientRequest, async (delta) => {
         const arrivedBeforeAbort = !controller.signal.aborted; if (arrivedBeforeAbort) secretTail += delta;
-        try { await this.assertCurrent(request, credential.revision, controller.signal); await receive(undefined, false, true, controller.signal); }
+        try { await this.assertCurrent(request, credential.revision, controller.signal); if (requireCurrent) await requireCurrent(); controller.signal.throwIfAborted(); await receive(undefined, false, true, controller.signal); }
         catch (error) { if (!controller.signal.aborted) { forcedFailure = error; controller.abort(error); } throw error; }
       }, controller.signal);
       await this.assertCurrent(request, credential.revision, controller.signal); await receive(undefined, true, false, controller.signal);
+      if (requireCurrent) await requireCurrent(); controller.signal.throwIfAborted();
       if (receivedResponse !== this.redact(result.text, responseCredentials).text) throw new Error("External-advice streamed text differs from its redacted terminal result.");
       const complete: ExternalAdviceRequest = { ...projected(), state: "complete",
         ...(result.providerRequestId ? { providerRequestId: result.providerRequestId } : {}),
@@ -1134,6 +1383,194 @@ export class ExternalAdviceService extends EventEmitter {
     const started = await this.begin(preview, this.uuid(), signal), request = await started.promise;
     if (request.state !== "complete") throw new Error(request.error ?? `External review ended ${request.state}.`);
     return { request, text: request.response, advisoryOnly: true, hostActionAuthority: false };
+  }
+
+  /** Explicit app UI actions may use the installation link without selecting
+   * a brain, reading task context, recording history, or granting model tools. */
+  async completeAppAssistant(prompt: string, signal: AbortSignal, expectedRevision?: number): Promise<string> {
+    const text = safeText(prompt, "App helper input", APP_ASSISTANT_REQUEST_BYTES);
+    signal.throwIfAborted();
+    if (this.discoveryClosed) throw new Error("The app helper model connection is closed.");
+    if (this.appAssistant) throw new Error("The app helper is already handling a request. Try again when it finishes.");
+    const active: NonNullable<ExternalAdviceService["appAssistant"]> = { controller: new AbortController() };
+    this.appAssistant = active;
+    const combined = AbortSignal.any([signal, active.controller.signal]);
+    let redactKeys: string[] = [];
+    try {
+      const { assistant: config, revision } = await this.globalSettings();
+      combined.throwIfAborted();
+      if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error("App model connection changed. Start a new MCP Library AI search.");
+      if (!config.enabled || !config.model) throw new Error("Enable a Helper model in Model Connections before using the MCP Library AI Finder.");
+      if (modelProvider(config.provider).kind === "local" && !config.localResidentBytes) {
+        throw new Error("Set the local Helper model's memory reservation in Model Connections before using the MCP Library AI Finder.");
+      }
+      const slot = modelProviderCredentialSlot(config.provider, config.endpoint); active.credentialSlot = slot;
+      const credential = await this.credential(config.provider, config.endpoint);
+      if (credential.value) redactKeys = [credential.value];
+      redactKeys = [...new Set([...await this.knownCredentials(), ...redactKeys])].sort((left, right) => right.length - left.length);
+      const current = async () => {
+        combined.throwIfAborted();
+        if ((await this.globalSettings()).revision !== revision) throw new Error("App model connection changed.");
+        if ((this.credentialEpoch.get(slot) ?? credential.revision) !== credential.revision) throw new Error("The app helper credential changed.");
+        combined.throwIfAborted();
+      };
+      await current();
+      const safePrompt = safeText(this.redact(text, redactKeys).text, "App helper input", APP_ASSISTANT_REQUEST_BYTES);
+      let streamedBytes = 0;
+      const result = await this.client.stream({ scope: "app-assistant", provider: config.provider, model: config.model,
+        ...(config.endpoint ? { endpoint: config.endpoint } : {}), ...(config.cliExecutable ? { cliExecutable: config.cliExecutable } : {}),
+        ...(config.localResidentBytes !== undefined ? { localResidentBytes: config.localResidentBytes } : {}),
+        ...(credential.value ? { credential: credential.value } : {}), text: safePrompt, maxOutputTokens: Math.min(config.maxOutputTokens, 1_024) }, delta => {
+        combined.throwIfAborted(); streamedBytes += Buffer.byteLength(delta);
+        if (streamedBytes > APP_ASSISTANT_RESPONSE_BYTES) throw new Error("The app helper response exceeded its transfer budget.");
+      }, combined);
+      await current();
+      return safeText(this.redact(result.text, redactKeys).text, "App helper response", APP_ASSISTANT_RESPONSE_BYTES);
+    } catch (error) {
+      throw new Error(cleanRemoteError(this.redact(error instanceof Error ? error.message : String(error), redactKeys).text));
+    } finally {
+      this.appAssistant = undefined;
+    }
+  }
+
+  /** Main-only structured agent port. The caller must separately admit an
+   * external-agent job and dispatch every requested tool through host policy. */
+  async openAgentSession(owner: string, selected: ExternalAdviceChannel = "assistant",
+    signal: AbortSignal = new AbortController().signal, requireCurrent: () => Promise<void> = async () => undefined): Promise<ExternalAgentModelSession> {
+    owner = brainId(owner); selected = channel(selected);
+    if (owner === APP_MODEL_CONNECTIONS_ID) throw new Error("External agents require a brain owner and its permissions/allocation.");
+    signal.throwIfAborted(); await requireCurrent(); signal.throwIfAborted();
+    const transport = this.options.agentTurn;
+    if (!transport || this.discoveryClosed) throw new Error("Structured external-agent transport is unavailable.");
+    const snapshot = await this.configurationSnapshot(owner), config = snapshot[selected], revision = snapshot.revision;
+    const authority = await this.authority(owner, selected);
+    if (!config.enabled || !authority.enabled) throw new Error("Enable this saved model connection on the current device before using it for an agent.");
+    const credential = await this.credential(config.provider, config.endpoint), controller = new AbortController();
+    let closed = false, busy = false;
+    const current = async () => {
+      signal.throwIfAborted(); controller.signal.throwIfAborted();
+      if (closed || this.discoveryClosed || this.options.agentTurn !== transport) throw new Error("External-agent model session is closed or changed.");
+      await requireCurrent();
+      const latest = await this.configurationSnapshot(owner);
+      if (latest.revision !== revision || externalAdviceCanonical(latest[selected]) !== externalAdviceCanonical(config))
+        throw new Error("Saved model connection changed during this agent session.");
+      const grant = await this.authority(owner, selected), key = await this.credential(config.provider, config.endpoint);
+      if (!grant.enabled || grant.revision !== authority.revision || grant.ownerEpoch !== authority.ownerEpoch || key.revision !== credential.revision)
+        throw new Error("Model connection authority or credential changed during this agent session.");
+      signal.throwIfAborted(); controller.signal.throwIfAborted(); await requireCurrent();
+    };
+    const active: ActiveWeightProgrammingSession = { brainId: owner, channel: selected, provider: config.provider, credentialSlot: modelProviderCredentialSlot(config.provider, config.endpoint),
+      close: (reason = new Error("External-agent model session closed.")) => {
+        if (closed) return; closed = true; controller.abort(reason);
+        signal.removeEventListener("abort", abort); this.weightProgrammingSessions.delete(active);
+      } };
+    const abort = () => active.close(signal.reason);
+    signal.addEventListener("abort", abort, { once: true }); this.weightProgrammingSessions.add(active);
+    try { await current(); } catch (error) { active.close(error); throw error; }
+    const kind = modelProvider(config.provider).kind;
+    return { channel: selected, provider: config.provider, model: config.model, kind,
+      localResidentBytes: kind === "api" ? 0 : kind === "cli" ? Math.max(config.localResidentBytes ?? 0, 512 * 1024 ** 2) : config.localResidentBytes ?? null,
+      maxOutputTokens: config.maxOutputTokens,
+      ...(kind !== "cli" ? { resourceKey: externalAdviceSha256(externalAdviceCanonical({ provider: config.provider, model: config.model,
+        endpoint: config.endpoint ?? null, executable: config.cliExecutable ?? null })) } : {}),
+      assertCurrent: current, close: () => active.close(),
+      turn: async (input, turnSignal, onDelta) => {
+        if (busy) throw new Error("External-agent turns for one model session must be sequential.");
+        busy = true;
+        try {
+          await current(); turnSignal.throwIfAborted();
+          const keys = await this.knownCredentials(), safeInput = this.redactReviewJson(input, keys) as unknown as ExternalAgentModelTurnInput;
+          const request: ExternalAdviceClientRequest = { provider: config.provider, model: config.model, text: "",
+            maxOutputTokens: config.maxOutputTokens, ...(config.endpoint ? { endpoint: config.endpoint } : {}),
+            ...(config.cliExecutable ? { cliExecutable: config.cliExecutable } : {}),
+            ...(config.localResidentBytes !== undefined ? { localResidentBytes: config.localResidentBytes } : {}),
+            ...(credential.value ? { credential: credential.value } : {}) };
+          let tail = "";
+          const emit = async (text: string, flush = false) => {
+            tail += text;
+            const cleaned = this.redact(tail, keys).text;
+            const retain = flush ? 0 : Math.max(128, ...keys.map(key => key.length - 1));
+            const boundary = Math.max(0, cleaned.length - retain);
+            const visible = cleaned.slice(0, boundary); tail = cleaned.slice(boundary);
+            if (visible && onDelta) await onDelta(visible);
+          };
+          const result = await transport(request, safeInput, AbortSignal.any([signal, controller.signal, turnSignal]), async delta => {
+            await current(); turnSignal.throwIfAborted(); await emit(delta);
+          });
+          await current(); turnSignal.throwIfAborted(); await emit("", true);
+          const identities = [result.providerRequestId, ...result.toolCalls.flatMap(call => [call.id, call.toolId, call.action, call.providerMetadata?.thoughtSignature])];
+          if (keys.some(key => key && identities.some(identity => typeof identity === "string" && identity.includes(key))))
+            throw new Error("A model tool-call identity contains configured credential material and cannot be retained safely.");
+          return { ...result, text: this.redact(result.text, keys).text, ...(result.finishReason ? { finishReason: this.redact(result.finishReason, keys).text } : {}),
+            toolCalls: result.toolCalls.map(call => ({ ...call, arguments: this.redactReviewJson(call.arguments, keys) as Record<string, unknown> })) };
+        } finally { busy = false; }
+      } };
+  }
+
+  /** Main-only weight-programming transport. Enabling advice alone cannot invoke it. */
+  async openWeightProgrammingSession(owner: string, selected: ExternalAdviceChannel, requestId: string,
+    signal: AbortSignal, requireCurrent: () => Promise<void>): Promise<WeightProgrammingProviderSession> {
+    owner = brainId(owner); selected = channel(selected); requestId = externalAdviceRequestId(requestId);
+    if (owner === APP_MODEL_CONNECTIONS_ID) throw new Error("Weight programming requires a brain owner and its permissions/allocation.");
+    if (typeof requireCurrent !== "function") throw new Error("Weight programming needs current host permission authority.");
+    signal.throwIfAborted(); await requireCurrent(); signal.throwIfAborted();
+    if (this.discoveryClosed) throw new Error("External-advice service is closed.");
+    const snapshot = await this.configurationSnapshot(owner), config = snapshot[selected], settingsRevision = snapshot.revision;
+    if (!config.enabled) throw new Error(`External-advice ${selected} is disabled in this brain's settings.`);
+    const initialAuthority = await this.authority(owner, selected);
+    if (!initialAuthority.enabled) throw new Error(`External-advice ${selected} is not enabled for this brain on this device.`);
+    const credential = await this.credential(config.provider, config.endpoint);
+    const controller = new AbortController(); let closed = false, busy = false, step = 0;
+    const current = async (): Promise<void> => {
+      signal.throwIfAborted(); controller.signal.throwIfAborted();
+      if (closed || this.discoveryClosed) throw new Error("Weight-programming helper session is closed.");
+      await requireCurrent(); controller.signal.throwIfAborted(); signal.throwIfAborted();
+      const latest = await this.configurationSnapshot(owner);
+        if (latest.revision !== settingsRevision || externalAdviceCanonical(latest[selected]) !== externalAdviceCanonical(config)) {
+          throw new Error("Weight-programming helper settings changed; start a new session.");
+        }
+      const grant = await this.authority(owner, selected);
+      if (!grant.enabled || grant.revision !== initialAuthority.revision || grant.ownerEpoch !== initialAuthority.ownerEpoch) {
+        throw new Error("Weight-programming helper device authority changed.");
+      }
+      const freshCredential = await this.credential(config.provider, config.endpoint);
+      if (freshCredential.revision !== credential.revision) throw new Error("Weight-programming helper credential changed.");
+      signal.throwIfAborted(); controller.signal.throwIfAborted(); await requireCurrent();
+      signal.throwIfAborted(); controller.signal.throwIfAborted();
+    };
+    const active: ActiveWeightProgrammingSession = { brainId: owner, channel: selected, provider: config.provider, credentialSlot: modelProviderCredentialSlot(config.provider, config.endpoint),
+      close: (reason = new Error("Weight-programming helper session ended.")) => {
+        if (closed) return; closed = true; controller.abort(reason);
+        signal.removeEventListener("abort", onAbort); this.weightProgrammingSessions.delete(active);
+      } };
+    const onAbort = (): void => active.close(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.weightProgrammingSessions.add(active);
+    try { await current(); } catch (error) { active.close(error); throw error; }
+    return { brainId: owner, channel: selected, provider: config.provider, model: config.model,
+      assertCurrent: current, close: () => active.close(),
+      complete: async (prompt: string): Promise<ExternalAdviceReviewReceipt> => {
+        if (busy) throw new Error("Weight-programming helper steps must be sequential.");
+        busy = true;
+        try {
+          await current();
+          const ordinal = ++step;
+          const tagged = `Omni weight-programming session ${requestId}; step ${ordinal}.\n` +
+            "This response is a typed proposal, not execution authority. Only the separately permissioned host weight tool may act on it.\n\n" + prompt;
+          const preview = await this.previewWithAuthority(owner, { channel: selected,
+            prompt: safeText(tagged, "Weight-programming helper prompt", 1024 * 1024) }, controller.signal);
+          await current();
+          if (preview.settingsRevision !== settingsRevision || preview.authorityRevision !== initialAuthority.revision ||
+              preview.authorityOwnerEpoch !== initialAuthority.ownerEpoch || preview.provider !== config.provider || preview.model !== config.model) {
+            throw new Error("Weight-programming helper selection changed before dispatch.");
+          }
+          const id = `weight-${externalAdviceSha256(externalAdviceCanonical({ owner, requestId, step: ordinal }))}`;
+          const started = await this.begin(preview, id, controller.signal, current), request = await started.promise;
+          await current();
+          if (request.state !== "complete") throw new Error(request.error ?? `Weight-programming helper ended ${request.state}.`);
+          return { request, text: request.response, advisoryOnly: true, hostActionAuthority: false };
+        } finally { busy = false; }
+      } };
   }
 
   private activeIds(owner: string): string[] {
@@ -1185,6 +1622,7 @@ export class ExternalAdviceService extends EventEmitter {
 
   async suspend(owner: string): Promise<void> {
     owner = brainId(owner); const active = [...this.active.values()].filter((entry) => entry.brainId === owner);
+    for (const session of this.weightProgrammingSessions) if (session.brainId === owner) session.close(new Error("Weight programming was suspended with this brain."));
     const discoveries = [...this.discoveries.values()].filter(entry => entry.brainId === owner);
     for (const entry of discoveries) this.cancelDiscovery(entry);
     for (const entry of active) entry.controller.abort(new Error("External advice was suspended with this brain."));
@@ -1203,9 +1641,15 @@ export class ExternalAdviceService extends EventEmitter {
   onEvent(listener: (event: ExternalAdviceEvent) => void): () => void {
     this.on("event", listener); return () => { this.off("event", listener); };
   }
+  onSettingsChanged(listener: () => void): () => void {
+    this.on("settings-changed", listener); return () => { this.off("settings-changed", listener); };
+  }
+  notifySettingsChanged(): void { this.emit("settings-changed"); }
 
   close(): void {
     this.discoveryClosed = true;
+    this.appAssistant?.controller.abort(new Error("External-advice service closed."));
+    for (const session of this.weightProgrammingSessions) session.close(new Error("External-advice service closed."));
     for (const active of this.active.values()) active.controller.abort(new Error("External-advice service closed."));
     for (const active of this.discoveries.values()) this.cancelDiscovery(active);
     this.modelDiscovery.close();

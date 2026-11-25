@@ -48,7 +48,9 @@ class NativeActionEmissionLedger:
         self.stop_selected = False
 
     def register(self, action: Mapping[str, Any], *, step: int, phase: str,
-                 parent_ponder_action_id=None) -> Optional[Dict[str, Any]]:
+                 parent_ponder_action_id=None, decision_index=None) -> Optional[Dict[str, Any]]:
+        if decision_index is not None and (type(decision_index) is not int or decision_index < 0):
+            raise ValueError("native decision index must be a nonnegative integer")
         if parent_ponder_action_id is not None:
             if (parent_ponder_action_id != self.active_ponder_action_id or action.get("kind") == "ponder"
                     or not any(value.get("actionId") == parent_ponder_action_id and value.get("kind") == "ponder"
@@ -59,9 +61,12 @@ class NativeActionEmissionLedger:
             # Repeated external effects remain exactly-once, but an internal
             # Ponder choice at a new real prefix is a new computation. Keep
             # replay of that exact decision idempotent, not the whole turn.
-            fingerprint = hashlib.sha256(json.dumps(
-                [fingerprint, int(step), str(phase)], separators=(",", ":")
-            ).encode()).hexdigest()
+            identity = [fingerprint, int(step), str(phase)]
+            if decision_index is not None:
+                # Several genuine latent decisions may precede the next
+                # speech byte. A token offset is not a cognition clock.
+                identity.append(decision_index)
+            fingerprint = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
         if fingerprint in self.actions or action.get("kind") != "ponder" and fingerprint in self.effect_fingerprints:
             return None
         result = dict(action)
@@ -71,6 +76,8 @@ class NativeActionEmissionLedger:
             "selectionStep": int(step),
             "selectionPhase": str(phase),
         })
+        if decision_index is not None:
+            result["selectionDecision"] = decision_index
         if parent_ponder_action_id is not None:
             result["parentPonderActionId"] = parent_ponder_action_id
         self.actions[fingerprint] = result
@@ -78,8 +85,8 @@ class NativeActionEmissionLedger:
         if action.get("kind") != "ponder": self.effect_fingerprints.add(fingerprint)
         return result
 
-    def ponder_episode(self, action, emit=None):
-        return NativePonderEpisode(self, action, emit)
+    def ponder_episode(self, action, emit=None, *, suspension_type=None):
+        return NativePonderEpisode(self, action, emit, suspension_type=suspension_type)
 
     def suspension_state(self):
         if self.active_ponder_action_id is not None:

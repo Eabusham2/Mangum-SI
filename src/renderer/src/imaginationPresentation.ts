@@ -5,6 +5,7 @@ import type {
   ModalityPreview,
   RuntimeJob
 } from "../../shared/types";
+import { measuredProgressPercent } from "../../shared/measuredProgress";
 
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -201,7 +202,7 @@ export function imaginationRevisionCopy(
   if (presentation.revision === undefined) return presentation.statusLabel;
   const progress = presentation.progress === undefined
     ? ""
-    : ` · ${Math.round(presentation.progress * 100)}%`;
+    : ` · ${measuredProgressPercent(presentation.progress)}%`;
   return `Live decoder r${presentation.revision}${progress} · ${presentation.statusLabel}`;
 }
 

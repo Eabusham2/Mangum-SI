@@ -1,4 +1,12 @@
-import type { ToolExecutionResult } from "../../shared/types";
+import type { ActionEvent, ToolExecutionResult } from "../../shared/types";
+
+/** A settled dispatch may have parked child work, not completed its objective. */
+export function agentForkActionLabel(event: Pick<ActionEvent, "action" | "execution">): string | undefined {
+  if (event.action.toolId !== "agent.fork" || event.execution?.toolId !== "agent.fork") return undefined;
+  const output = event.execution.output;
+  if (!output || typeof output !== "object" || Array.isArray(output) || (output as Record<string, unknown>).state !== "paused") return undefined;
+  return "Agent work paused · review allocation or agent settings";
+}
 
 export class AgentForkSubmissionGate {
   private running = false;

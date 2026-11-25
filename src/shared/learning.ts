@@ -43,6 +43,7 @@ export interface WebSourceProvenance {
 export type LearningInput =
   | { kind: "text"; text: string; name?: string }
   | { kind: "dataset"; manifestId: string }
+  | { kind: "selection"; selectionId: string }
   | { kind: "web"; url: string; followLinks?: boolean; followExternalLinks?: boolean; respectRobots?: boolean; quarantine?: boolean; maxPages?: number; maxDepth?: number };
 
 export interface SpecificLearnRequest {

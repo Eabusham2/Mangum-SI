@@ -22,13 +22,18 @@ from pathlib import Path
 
 import torch
 
+from .acceleration import acceleration_enabled
 from .decoder_execution_native import _tensor_guard
 from .operation_auto_policy import OperationAutoRestoreRequired
 from .operation_auto_registry import PRIVATE_OPERATION, TRAINING_KINDS, TRAINING_STAGES
 from .operation_transfer_observation import recurrent_transfer_observation
 from .training_cow import TrainingNamespace, PrivateTrainingSQLite, private_training_diagnostics, training_owner_read_only
 from .training_randomness import TrainingRandomScope, current_rng_state, training_execution
+from .basic_learning import actual_training_rng_state, actual_training_random_scope
+from .basic_training_namespace import actual_training_namespace, BasicTrainingNamespace
 from .whole_path_execution import COUNTERS, digest, select_whole_path_candidate
+from .native_speed_calibration import calibration_rounds
+from .native_speed_profiles import prepare_speed_profile, record_speed_profile, speed_profile_selector
 from .whole_path_scheduler import select_complete_operation, qualification_allowed, owned_operation_choice
 from .outer_learning_pipeline import genuine_learning_operation
 from .window_wave_buffer import PreparedWindowWave
@@ -46,12 +51,13 @@ def _local_world_size():
 
 def capture_training_intent(brain, job_id, source=None):
     """A current live review is intent, never restart-persistent authority."""
-    controller = getattr(brain, "_native_operation_auto", None)
     value = {"format": "omni-native-training-job-intent", "version": 1,
         "jobId": str(job_id), "ownerId": brain.brain_id, "worldSize": _local_world_size(),
         "enabled": False, "reason": "no-explicit-current-operation-Auto-review"}
+    if not acceleration_enabled(): return {**value, "reason": "app-acceleration-off"}, None
     if not job_id: return {**value, "reason": "actual-app-job-identity-required"}, None
     if value["worldSize"] != 1: return {**value, "reason": "no-reviewed-cross-rank-whole-wave-protocol"}, None
+    controller = getattr(brain, "_native_operation_auto", None)
     if controller is None: return value, None
     with controller._lock:
         active = (not controller._closed and not controller._cancel.is_set() and not controller._active
@@ -81,8 +87,9 @@ def capture_training_intent(brain, job_id, source=None):
 def training_job(brain, job_id, source=None):
     intent, authority = capture_training_intent(brain, job_id, source)
     # Source-free per-attempt provenance, not another neural generation or a
-    # resumable capability token. Read-back never arms/restores this policy.
-    if job_id:
+    # resumable capability token. Off cannot select this path or be paused by
+    # its optional provenance I/O. Ordinary learner receipts are untouched.
+    if job_id and acceleration_enabled():
         from .persistence import atomic_write_json
         path = Path(brain.storage_path)/"engine"/"native-operation-jobs"/(digest([job_id, uuid.uuid4().hex])+".json")
         brain.resource_policy.require_disk(len(json.dumps(intent))*3+65536, "native learner job provenance")
@@ -325,25 +332,35 @@ class NativeTrainingWaveOps:
         self.brain.resource_policy.require_disk(131072, "private whole learner namespace")
         root.mkdir(parents=True, exist_ok=True)
         home, attention = self.brain.device, self.brain.working_attention_pager
-        random = TrainingRandomScope(home, baseline_rng, transfer=self.move, cancelled=flags.is_set,
+        random = actual_training_random_scope(self.brain, baseline_rng, transfer=self.move, cancelled=flags.is_set,
             reserve_conversion=lambda size: self.brain.resource_policy.reserve_ram(size, "whole learner input dtype activity"))
         token = PRIVATE_OPERATION.set(True)
         try:
             with tempfile.TemporaryDirectory(prefix="wave-", dir=root) as directory, ExitStack() as stack:
-                namespace = stack.enter_context(TrainingNamespace(self.brain, closure["modules"].values(), directory,
+                namespace = stack.enter_context(actual_training_namespace(self.brain, closure["modules"].values(), directory,
                     self.brain.resource_policy, flags.is_set, mutable_controls=closure.get("mutableControls")))
                 stage(TRAINING_STAGES[0])
-                private_attention = WorkingAttentionPager(Path(directory)/"activity",
-                    resident_budget_bytes=attention.resident_budget_bytes, scratch_budget_bytes=attention.scratch_budget_bytes,
-                    device_tile_budget_bytes=attention.device_tile_budget_bytes, resource_policy=self.brain.resource_policy,
-                    page_tokens=attention.page_tokens, compute_device=torch.device(candidate["executionDevice"]))
-                stack.callback(private_attention.close); self.brain.working_attention_pager = private_attention
+                if type(namespace) is BasicTrainingNamespace:
+                    if torch.device(candidate["executionDevice"]).type != "cpu":
+                        raise ValueError("Basic private packed learning currently has only its actual CPU compute route")
+                    # The issued Basic domain already owns this exact activity
+                    # pager. Do not silently replace it after binding the
+                    # source or create a second unjoined private pager.
+                    private_attention = namespace.working
+                else:
+                    private_attention = WorkingAttentionPager(Path(directory)/"activity",
+                        resident_budget_bytes=attention.resident_budget_bytes, scratch_budget_bytes=attention.scratch_budget_bytes,
+                        device_tile_budget_bytes=attention.device_tile_budget_bytes, resource_policy=self.brain.resource_policy,
+                        page_tokens=attention.page_tokens, compute_device=torch.device(candidate["executionDevice"]))
+                    stack.callback(private_attention.close)
+                self.brain.working_attention_pager = private_attention
                 for module in closure["modules"].values():
                     if getattr(module, "working_attention_pager", None) is attention:
                         module.working_attention_pager = private_attention
                 effects = PrivateWaveEffects(directory, self.brain.resource_policy, flags.is_set)
                 stack.callback(effects.close); self.brain.events = effects
-                graph = stack.enter_context(self._private_graph(closure, namespace, directory, flags))
+                graph = stack.enter_context(namespace.graph_scope(self, closure, directory, flags)
+                    if type(namespace) is BasicTrainingNamespace else self._private_graph(closure, namespace, directory, flags))
                 stack.enter_context(private_training_diagnostics(namespace.pager, namespace.controls))
                 private_epochs = namespace.pager.observe_learning_owners(list(namespace.pager.sources))
                 stack.callback(private_epochs.close)
@@ -364,18 +381,20 @@ class NativeTrainingWaveOps:
                     state = self.state(closure["learningRoots"], flags)
                     graph_state = [self.graph_guard(closure, flags), graph.summary()]
                     effect_state = effects.summary()
-                    contract = digest([state, report, random.summary(), effect_state, graph_state, wave.identity])
+                    private_rng_summary = random.summary()
+                    contract = digest([state, report, private_rng_summary, effect_state, graph_state, wave.identity])
                     stage(TRAINING_STAGES[4])
                 finally:
                     target.active = False; _ACTIVE_REGIONAL.reset(active)
-            counters = namespace.pager.execution_counters()
+            counters = (namespace.execution_counters() if type(namespace) is BasicTrainingNamespace
+                else namespace.pager.execution_counters())
             for key in counters: self.total[key] += counters[key]
             self.total["attentionReadBytes"] += private_attention._metrics["bytesRead"]
             self.total["attentionWriteBytes"] += private_attention._metrics["bytesWritten"]
             stage(TRAINING_STAGES[5])
-            if not torch.equal(current_rng_state(home), baseline_rng):
+            if not torch.equal(actual_training_rng_state(self.brain), baseline_rng):
                 raise RuntimeError("live learner RNG changed outside its private generator scope")
-            return {"contract": contract, "state": state, "report": report, "rng": random.summary(), "graph": graph_state, "effects": effect_state}
+            return {"contract": contract, "state": state, "report": report, "rng": private_rng_summary, "graph": graph_state, "effects": effect_state}
         finally: PRIVATE_OPERATION.reset(token)
 
     @contextmanager
@@ -488,7 +507,13 @@ class _PreparedWave:
                             block = max(1, min(size, 262144)//value.element_size())
                             for start in range(0, value.numel(), block):
                                 if flags.is_set(): raise InterruptedError("whole learner input hash stopped")
-                                raw = flat[start:start+block].to("cpu").contiguous().numpy().tobytes(); hasher.update(raw)
+                                raw = flat[start:start+block].to("cpu").contiguous().numpy().tobytes()
+                                try:
+                                    hasher.update(raw)
+                                finally:
+                                    # Retire the ordinary copied bytes within their RAM lease, even on Stop.
+                                    if type(raw) is bytes:
+                                        del raw
                     shape = json.dumps([list(ids.shape), list(cue.shape)], separators=(",", ":")).encode()
                     geometries.update(len(shape).to_bytes(8, "little")); geometries.update(shape)
                     # The common spill container has a typed noise column.
@@ -560,7 +585,7 @@ def _consume_prepared(brain, experiences, schedule, job, controller):
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="wave-", dir=root) as directory:
             wave = _PreparedWave(brain, experiences, schedule, directory, flags)
-            rng = current_rng_state(brain.device).clone()
+            rng = actual_training_rng_state(brain).clone()
             registry = ops.registry()
             # Native owner epochs are a live serial fence, not a saved model.
             scope = brain.core_pager.observe_learning_owners([value for value in closure["modules"].values() if value in brain.core_pager._owners])
@@ -575,14 +600,21 @@ def _consume_prepared(brain, experiences, schedule, job, controller):
                     **{key: review["binding"][key] for key in ("policySha256", "topologySha256", "budgetSha256")},
                     "cache": {"heat": "cold", "logicalStateSha256": digest([registry, "private-first-use-native-copies"]), "backendInitialization": "warm"},
                     "nativeState": state}
-                baseline, receipts, issued, issued_count = None, [], "0"*64, 0
+                baseline, issued, issued_count = None, "0" * 64, 0
                 candidates = [review["currentCandidate"], *[item for item in review["candidates"] if item != review["currentCandidate"]]]
-                for sample in range(-1, controller._samples):
-                    for index, candidate in enumerate(candidates):
+                # Each measured receipt is persisted under the existing row
+                # grant; only its issue-time chain survives between trials.
+                profile = prepare_speed_profile(controller.ops, {"identity": identity, "closure": closure,
+                    "forwardGeometry": {"preparedShapeSha256": wave.identity["geometrySha256"],
+                        "schedule": wave.identity["schedule"],
+                        "preparedStorage": "sqlite" if wave.wave.database is not None else "ram"}}, review, candidates)
+                for sample, ordered in calibration_rounds(candidates, review["currentCandidate"], controller._samples,
+                        preferred_plan_sha=None if profile is None else profile.preferred_plan_sha):
+                    for index, candidate, calibration in ordered:
                         current()
                         if scope.snapshot() != state["ownerVersions"] or ops.graph_guard(closure, flags) != graph_before:
                             raise OperationAutoRestoreRequired("original learner owner/RNG changed before canonical publication")
-                        if not torch.equal(current_rng_state(brain.device), rng):
+                        if not torch.equal(actual_training_rng_state(brain), rng):
                             raise RuntimeError("original learner RNG advanced outside the private operation")
                         with controller._lock:
                             controller._phase = "qualifying"
@@ -608,22 +640,24 @@ def _consume_prepared(brain, experiences, schedule, job, controller):
                                 status="cancelled" if failure and flags.is_set() else "failed" if failure else "completed",
                                 error=type(failure).__name__ if failure else None)
                         receipt["exactCompleteLearnerStateAndRngEquality"] = failure is None
+                        receipt["calibration"] = calibration
                         receipt["receiptSha256"] = digest({key: value for key, value in receipt.items() if key != "receiptSha256"})
                         controller.ops.append_receipt(receipt_id, {"phase": "warmup" if sample < 0 else "measured", "observation": receipt,
                             "jobProvenanceSha256": digest(job["intent"]), "originalLearningWasCommitted": False})
                         if sample >= 0:
-                            receipts.append(receipt)
-                            issued, issued_count = digest([issued, receipt["receiptSha256"]]), issued_count+1
+                            issued, issued_count = digest([issued, receipt["receiptSha256"]]), issued_count + 1
+                        del receipt
                         if failure is not None: raise failure
-                decision = select_complete_operation(controller, receipts, selector=select_whole_path_candidate, identity=identity, current_candidate=controller.primitive(review["currentCandidate"]),
-                    minimum_samples=controller._samples, verify_receipt=lambda row: row["observerId"] == controller.recorder.observer_id)
-                if controller.ops.receipt_head(receipt_id) != (issued, issued_count):
-                    raise RuntimeError("whole learner issued receipt head changed")
+                decision = select_complete_operation(controller, controller.ops.receipts(receipt_id),
+                    selector=speed_profile_selector(profile, select_whole_path_candidate), issued=(issued, issued_count), identity=identity,
+                    current_candidate=controller.primitive(review["currentCandidate"]), minimum_samples=controller._samples,
+                    verify_receipt=lambda row: row["observerId"] == controller.recorder.observer_id)
                 current()
                 selected = review["currentCandidate"]
                 if decision["decision"] == "propose-at-quiescence":
                     selected = next(value for value in candidates if value["planSha256"] == decision["proposedCandidate"]["planSha256"])
                     if not controller.ops.auto_allowed(selected): selected = review["currentCandidate"]
+                record_speed_profile(profile, decision, selected)
                 shape = digest([registry, wave.identity["geometrySha256"], schedule])
                 operation = {"identity": identity, "planContract": {
                     "numericGate": "exact-prepared-wave-native-state-rng-and-effects-equality",
@@ -645,7 +679,7 @@ def _consume_prepared(brain, experiences, schedule, job, controller):
                 with controller._lock: controller._committing = True
                 with owned_operation_choice(controller, identity, selected), \
                         genuine_learning_operation(brain, controller, identity, selected), \
-                        TrainingRandomScope(brain.device, rng, transfer=ops.move, cancelled=controller.ops.parent_cancelled,
+                        actual_training_random_scope(brain, rng, transfer=ops.move, cancelled=controller.ops.parent_cancelled,
                         reserve_conversion=lambda size: brain.resource_policy.reserve_ram(size, "whole learner input dtype activity")).activate() as random, \
                         training_execution(selected["executionDevice"], private=False, batches=wave.batches), \
                         recurrent_transfer_observation(ops.recurrent_transfer), \

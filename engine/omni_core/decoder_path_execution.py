@@ -10,12 +10,14 @@ import copy
 import contextvars
 import functools
 import re
+import sys
 import threading
 import uuid
 import weakref
 
+from .acceleration import acceleration_enabled
 from .whole_path_execution import (WholePathRecorder, apply_whole_path_proposal,
-    comparison_key, digest, select_whole_path_candidate)
+    comparison_key, digest, select_issued_whole_path, select_whole_path_candidate)
 
 WORK_KIND = "native.decoder.prefill-next-logits-isolated-cache"
 STAGES = ["exact-placement-admission", "input-and-cue-transfer", "native-prefill",
@@ -35,6 +37,8 @@ def bind_decoder_execution(decoder, consumer):
 def capture_decoder_prefill(method):
     @functools.wraps(method)
     def wrapped(decoder, window, memory_bias, cache):
+        if not acceleration_enabled():
+            return method(decoder, window, memory_bias, cache)
         reference = _CONSUMERS.get(decoder)
         consumer = None if reference is None else reference()
         if consumer is None or _REPLAY.get() or cache is not None:
@@ -50,6 +54,8 @@ def measured_isolated_prefill(decoder, window, memory_bias, fallback):
     A different input/state or absent lease retains its original full-forward
     path. Cached continuation, connected decoders and media never call this.
     """
+    if not acceleration_enabled():
+        return fallback()
     reference = _CONSUMERS.get(decoder)
     consumer = None if reference is None else reference()
     if consumer is None or _REPLAY.get():
@@ -64,9 +70,9 @@ class DecoderPathExecution:
 
     Required ops: supported, quiescent, retain_input, release_input,
     materialize_input, describe_input, binding, candidates, identity,
-    pure_scope, reference_output, execute, compare, release_output,
+    pure_scope, reference_output, execute, output_contract, compare, release_output,
     observation_resources, synchronize, counters, append_receipt,
-    receipts(job_id), receipt_head(job_id), admit_candidate, auto_allowed.
+    receipts(job_id), admit_candidate, auto_allowed.
     Durable receipts use the owner's existing EventLog; active authority does
     not. All neural callbacks run only on the serialized owner lane.
     """
@@ -251,8 +257,12 @@ class DecoderPathExecution:
                     contract = self.ops.output_contract(reference)
                     identity = self.ops.identity(self._review["binding"], self.owner_session, WORK_KIND, STAGES)
                     candidates = self._review["candidates"]
+                    baseline_sha = self._review["currentCandidate"]["planSha256"]
+                    rejected = {}
                     for sample in range(-1, samples_per_candidate):
                         for index, candidate in enumerate(candidates):
+                            plan_sha = candidate["planSha256"]
+                            if plan_sha in rejected: continue
                             self._check_current()
                             self.ops.quiescent()
                             with self._lock:
@@ -260,6 +270,7 @@ class DecoderPathExecution:
                                     "sample": max(0, sample + 1), "samplesPerCandidate": samples_per_candidate,
                                     "stage": "warming" if sample < 0 else "measuring"}
                             output, observation, receipt, failure, checked = None, None, None, None, None
+                            numerical_mismatch = None
                             observed_identity = identity if sample >= 0 else {**identity,
                                 "cache": {**identity["cache"], "backendInitialization": "unknown"}}
                             with self.ops.observation_resources(candidate, identity["budgetSha256"]) as resources:
@@ -270,9 +281,14 @@ class DecoderPathExecution:
                                     checked = self.ops.compare(reference, output)
                                     max_logits = max(max_logits, checked["maximumAbsoluteLogitError"] or 0.0)
                                     max_state = max(max_state, checked["maximumAbsoluteStateError"] or 0.0)
-                                    if not checked["equivalent"]:
-                                        raise RuntimeError("actual native output is outside the unchanged float32 equivalence contract")
+                                    checked["bitwiseEquivalent"] = checked.get("actualOutputContractSha256") == contract
                                     self._check_current()
+                                    if not checked["equivalent"]:
+                                        numerical_mismatch = "actual native output is outside the unchanged float32 equivalence contract"
+                                    elif not checked["bitwiseEquivalent"]:
+                                        numerical_mismatch = "actual native output differs in typed bytes from the original no-cache readout"
+                                    if numerical_mismatch is not None:
+                                        failure = RuntimeError(numerical_mismatch)
                                 except BaseException as error:
                                     failure = error
                                 finally:
@@ -282,9 +298,8 @@ class DecoderPathExecution:
                                         output_contract_sha256=contract if failure is None else None,
                                         status="cancelled" if isinstance(failure, InterruptedError) else "failed" if failure else "completed",
                                         error=type(failure).__name__ if failure else None)
-                                    # Preserve actual numerical evidence, including differing
-                                    # raw output hashes. Contract SHA is the CHECKED tolerance
-                                    # contract, never a claim of bit-identical CPU/Metal logits.
+                                    # Keep tolerance diagnostics even when the exact typed-byte
+                                    # contract rejected this observation.
                                     receipt["outputEquivalence"] = checked
                                     receipt["receiptSha256"] = digest({key: value for key, value in receipt.items() if key != "receiptSha256"})
                             # Warm-up is preserved but never included in selection.
@@ -295,14 +310,23 @@ class DecoderPathExecution:
                                 issued_count += 1
                                 with self._lock: self._measured += 1
                             if failure is not None:
-                                raise failure
+                                if numerical_mismatch is None or plan_sha == baseline_sha:
+                                    raise failure
+                                expected = {"failed", "sampling-output-contract-unverified"}
+                                if sample < 0: expected.add("cache-or-initialization-state-unproven")
+                                if set(receipt["ineligibleReasons"]).difference(expected):
+                                    raise RuntimeError("numerical mismatch also failed a native calibration boundary") from failure
+                                # The failed candidate is retired and its evidence persisted.
+                                # Recheck live authority before treating only this plan as rejected.
+                                self._check_current()
+                                rejected[plan_sha] = numerical_mismatch
                     with self._lock: self._progress["stage"] = "selecting"
-                    comparison = select_whole_path_candidate(self.ops.receipts(job_id), identity=identity,
+                    comparison = select_issued_whole_path(self.ops.receipts(job_id),
+                        selector=select_whole_path_candidate, issued=(issued_head, issued_count), identity=identity,
                         current_candidate=self._primitive(self._review["currentCandidate"]),
-                        verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id,
+                        verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id
+                            and row["candidate"]["planSha256"] not in rejected,
                         minimum_samples=samples_per_candidate)
-                    if self.ops.receipt_head(job_id) != (issued_head, issued_count):
-                        raise RuntimeError("durable observation custody differs from this live operation's issued evidence")
                     self._check_current()
                     if comparison["decision"] == "propose-at-quiescence":
                         selected = next(item for item in candidates if item["planSha256"] == comparison["proposedCandidate"]["planSha256"])
@@ -316,7 +340,8 @@ class DecoderPathExecution:
                             if self._cancel.is_set(): raise InterruptedError("decoder proposal was stopped")
                             self._proposal = {"public": public, "comparison": comparison, "identity": identity,
                                 "binding": copy.deepcopy(reviewed), "candidate": selected}
-                    self.ops.append_receipt(job_id, {"operationId": operation_id, "phase": "selection", "comparison": comparison})
+                    self.ops.append_receipt(job_id, {"operationId": operation_id, "phase": "selection",
+                        "comparison": comparison, "rejectedNumericalPlans": rejected})
                     with self._lock:
                         if self._cancel.is_set(): raise InterruptedError("decoder selection was stopped")
                         self._phase = "proposal" if self._proposal else "prepared"
@@ -401,27 +426,66 @@ class DecoderPathExecution:
             return fallback()
         self.ops.quiescent()
         token = _REPLAY.set(True)
+        output = None
         try:
             # Same actual declared operation and source admission path used in
             # calibration, never a global backend preference or retained cache.
+            exact = False
             try:
                 with self.ops.pure_scope(self._cancel):
                     output = self.ops.execute(lease["candidate"], self._capture, None, self._cancel)
+                    if not self._cancel.is_set():
+                        try:
+                            exact = self.ops.output_contract(output) == lease["public"]["outputContractSha256"]
+                        except InterruptedError:
+                            raise  # A real request Stop is not a failed optional checksum.
+                        except (MemoryError, OSError, RuntimeError, ValueError):
+                            exact = False  # A refused optional proof must not block the ordinary path.
             except InterruptedError:
-                self._lease = None
-                return fallback()  # Calibration Stop must not stop normal chat.
-            if self._cancel.is_set():
-                self.ops.release_output(output)
-                self._lease = None
-                return fallback()
-            if self._fresh_binding() != lease["binding"]:
-                self.ops.release_output(output)
-                self._lease = None
-                raise RuntimeError("exact isolated-prefill owner changed during consumption")
-            with self._lock: self._adopted += 1
-            return self.ops.consumer_result(output)
+                if not self._cancel.is_set(): raise
+                exact = False  # Calibration Stop must not stop normal chat.
+            if exact and not self._cancel.is_set():
+                if self._fresh_binding() != lease["binding"]:
+                    if not self._cancel.is_set():
+                        raise RuntimeError("exact isolated-prefill owner changed during consumption")
+                elif self._lease is lease and not self._cancel.is_set():
+                    consumed, output = output, None
+                    result = self.ops.consumer_result(consumed)
+                    # The flags-only Stop lane can revoke the lease during the
+                    # checksum, fresh binding, or candidate output retirement.
+                    with self._lock:
+                        if self._lease is lease and not self._cancel.is_set():
+                            self._adopted += 1
+                            return result
+                    result = consumed = None
+            with self._lock:
+                if self._lease is lease:
+                    self._lease = None
+                    self._phase, self._reason = "prepared", "exact-output-contract-no-longer-verifiable"
+            if output is not None:
+                retired, output = output, None
+                self.ops.release_output(retired)
+            return fallback()  # Keep the original recursion guard over the ordinary body.
+        except BaseException:
+            with self._lock:
+                if self._lease is lease: self._lease = None
+            raise
         finally:
-            _REPLAY.reset(token)
+            try:
+                if output is not None:
+                    stopped = sys.exc_info()[1]
+                    try:
+                        self.ops.release_output(output)
+                    except BaseException as cleanup:
+                        if not isinstance(stopped, InterruptedError): raise
+                        try:
+                            stopped.cleanup_error = cleanup
+                            stopped.retirement_owner = output
+                        except BaseException:
+                            pass  # Never replace the original Stop while adding diagnostics.
+                        raise stopped from cleanup
+            finally:
+                _REPLAY.reset(token)
 
     def close(self):
         self._cancel.set()
@@ -431,3 +495,8 @@ class DecoderPathExecution:
             self._closed = True
             self._lease = self._proposal = self._review = None
             self._phase, self._reason = "cancelled", "loaded-owner-closed-no-authority-restored"
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

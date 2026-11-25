@@ -1,16 +1,98 @@
 # Separate assistant and pre-action reviewer
 
-R236 and R094 are implemented additively in the existing Electron application.
-They do not replace OmniCortex, import foundation weights, teach it implicitly,
-or supply behavioral prompts to its native decoder. Both channels default off.
+Connect another model for separate advice, pre-action review, or an explicit
+tool-using agent. These connections do not replace OmniCortex or import another
+model's weights. Assistant and reviewer channels default off.
+
+## Connect a model
+
+Open **Assistant & reviewer**, choose a provider, then save the channel settings.
+The same saved connection can be used for ordinary advice or selected for an
+external agent; there is no second provider/key configuration.
+
+Hosted options include OpenAI, Anthropic, Gemini, OpenRouter, **OpenUncensored**, Groq and **Z.ai
+(GLM)**. **Custom HTTPS compatible API** accepts an explicit public HTTPS base
+URL for an OpenAI-compatible service. Custom destinations are checked against
+the host's network policy, and credentials are never followed across redirects.
+Z.ai uses its general API endpoint, not a Coding Plan endpoint; enter the model
+ID from your account because no undocumented model-list API is assumed.
+
+Local presets include **Ollama**, **MLX LM** (including served Qwen models),
+**LM Studio**, **oMLX**, **TensorFold**, **PrismML/Bonsai compatible server**,
+**BitNet compatible server**, **llama.cpp**, **vLLM**, **LocalAI** and **SGLang**.
+Start the compatible server separately and enter its actual loopback base URL.
+Presets do not install an engine, download weights, start a server, or verify
+that a particular model is supported. Server ports are editable. A loopback
+server can itself forward data, so use a server you trust.
+
+Refresh a supported server's model list explicitly, choose a saved catalog
+entry, or enter an exact model ID. Names/path IDs returned by compatible local
+servers remain identifiers, not permission to access your computer's files.
+New endpoint-configurable connection keys are stored for their normalized API
+base URL: changing the destination does not reuse a key from another endpoint.
+Existing fixed-provider and legacy generic-local key slots remain compatible.
+
+## CLI-owned sign-in
+
+**Claude CLI**, **Codex CLI** and **OpenCode** use an installed CLI and its own
+authentication. Set an executable if it is not on PATH, then choose **Check CLI
+sign-in** or **Sign in with Claude / ChatGPT**. Login starts only when requested;
+open a displayed sign-in URL yourself. Omni does not copy account tokens or
+replay CLI authentication as API keys. CLI availability and account access are
+not guaranteed by selecting the preset. Codex's response-budget field is a host
+hint, not an invented precise CLI output-token limit.
+
+## Run the saved helper as an agent
+
+After saving and enabling the connection on this device, enter an objective and
+choose **Run as agent**. Unsaved settings and keys must be resolved first.
+The existing Agents panel opens for its messages, steering, tools and approvals.
+Every host tool still uses this brain's current permissions; a foreign model's
+proposal is never an approval token. Ordinary helper advice remains independent
+and does not execute requested host tools.
+
+For a local server, set a conservative **Local helper RAM reservation** before
+using the connection. This is a user allocation, not measured model residency.
+Local helper chat, weight assistance and agents share this brain's RCC; unknown
+local residency is not treated as zero. Each CLI process reserves at least
+512 MiB independently; this is not a model-weight measurement. Ordinary advice
+and weight assistance do not consume a spawned-agent slot.
+
+Provider references: [Z.ai HTTP API](https://docs.z.ai/guides/develop/http/introduction),
+[OpenUncensored API](https://openuncensored.com/docs),
+[MLX LM server](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md),
+[oMLX](https://github.com/jundot/omlx),
+[LM Studio server](https://lmstudio.ai/docs/developer/core/server), and
+[TensorFold API](https://github.com/ashhart/TensorFold/blob/main/docs/api.md).
+
+## Groq online
+
+Groq is available as a separate online assistant or action reviewer. Open
+**Execution host → Groq online · optional assistant → Configure Groq assistant**
+from a selected brain, or choose **Groq (online LPU)** in the existing assistant
+panel. This opens a draft; it does not change a saved provider until you choose
+**Save assistant settings**.
+
+Add your Groq key under **Your provider key**, save the settings, and explicitly
+refresh the model list or enter a model ID. Review the shared context before
+sending. Keys stay in this installation's secret store, outside brain exports.
+Requests use Groq's fixed HTTPS service and can incur provider charges.
+
+Groq runs its hosted models, not your native Omni brain. It does not add local
+RAM/VRAM, change your execution host, replace the brain, or train it implicitly.
+To run your own brain remotely, use the separate [full-host server](remote-hosting.md)
+controls. Groq is not an API teacher/distillation provider in this version.
+
+Protocol: [Groq chat completions](https://console.groq.com/docs/api-reference#chat-create),
+[available models](https://console.groq.com/docs/models).
 
 ## Implementation
 
-- `externalAdviceClient.ts`: five explicit text-only provider adapters, bounded
+- `externalAdviceClient.ts`: explicit text-only provider adapters, bounded
   streaming and terminal validation, cancellation, a killable 120-second default
   deadline, redirect/tool/fallback refusal. OpenAI uses Responses with `store:false`;
-  Anthropic uses Messages; Gemini uses streamGenerateContent; OpenRouter and an
-  explicit loopback local server use chat-completion streams. No real provider,
+  Anthropic uses Messages; Gemini uses streamGenerateContent; OpenRouter, Groq,
+  Ollama and an explicit loopback local server use chat-completion streams. No real provider,
   account, key or local model was used for these checks.
 - `externalAdviceService.ts`: separate channel configuration, explicit request
   preview, settings/context/device revision fencing, partial-history custody,

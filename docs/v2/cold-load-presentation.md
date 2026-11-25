@@ -124,7 +124,7 @@ capability, connected-parent or exact inherited-cursor acceptance.
 The reviewed command was:
 
 ```sh
-PYTHONPATH=engine OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -u engine/tests/probe_tiny_load_summary.py --root /private/tmp/omni-native-cold-load-retry-kFufNq --source-root /private/tmp/omni-native-cold-load-1X9Hkx
+PYTHONPATH=engine OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -u tests/engine/probe_tiny_load_summary.py --root /private/tmp/omni-native-cold-load-retry-kFufNq --source-root /private/tmp/omni-native-cold-load-1X9Hkx
 ```
 
 The standard-library custody helper made an exact independent-file copy of

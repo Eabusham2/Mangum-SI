@@ -85,7 +85,7 @@ def spatial_starts(canvas, height, width, patch, overlap):
 
 def generate_file_canvas(hub, plan, idea, seed, canvas, preview_callback, cancel_check, resource_watermark):
     from .modalities import _blend_weight, _check_cancelled, _derived_seed, _positioned_idea, _should_publish
-    from .media_randomness import media_generator
+    from .media_randomness import media_generator, media_generator_lifetime
     modality, total, completed = plan.modality, plan.work_units, 0
     def tick():
         _check_cancelled(cancel_check)
@@ -100,7 +100,8 @@ def generate_file_canvas(hub, plan, idea, seed, canvas, preview_callback, cancel
         for index, start in enumerate(axis_starts(plan.total_samples, window, plan.temporal_overlap)):
             tick(); positioned = _positioned_idea(idea, start / float(max(1, plan.total_samples-window)))
             if carry is not None: positioned = F.normalize(.82 * positioned + .18 * carry, dim=-1)
-            chunk = hub.audio.generate(positioned, media_generator(idea.device, _derived_seed(seed, start)), cancel_check=cancel_check)
+            with media_generator_lifetime(media_generator(idea.device, _derived_seed(seed, start), cancelled=lambda: _check_cancelled(cancel_check))) as generator:
+                chunk = hub.audio.generate(positioned, generator, cancel_check=cancel_check)
             carry = hub.audio.encode(chunk.unsqueeze(1)).detach()
             length = min(window, plan.total_samples-start)
             canvas.add((slice(0, idea.shape[0]), slice(start, start+length)), chunk[:, :length], weight[:length])
@@ -126,8 +127,10 @@ def generate_file_canvas(hub, plan, idea, seed, canvas, preview_callback, cancel
                     if modality == "video": coordinates = (frame / float(max(1, plan.total_frames-temporal_window)), *coordinates)
                     positioned = _positioned_idea(idea, *coordinates)
                     if carry is not None: positioned = F.normalize(.84 * positioned + .16 * carry, dim=-1)
-                    generator = media_generator(idea.device, _derived_seed(seed, *((frame,) if modality == "video" else ()), top, left))
-                    unit = getattr(hub, modality).generate(positioned, generator, cancel_check=cancel_check)
+                    generator = media_generator(idea.device, _derived_seed(seed, *((frame,) if modality == "video" else ()), top, left),
+                        cancelled=lambda: _check_cancelled(cancel_check))
+                    with media_generator_lifetime(generator):
+                        unit = getattr(hub, modality).generate(positioned, generator, cancel_check=cancel_check)
                     height, width = min(patch, plan.height-top), min(patch, plan.width-left)
                     region = (slice(0, idea.shape[0]), slice(0, 3))
                     weight = spatial_weight[:height, :width]

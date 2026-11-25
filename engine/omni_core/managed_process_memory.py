@@ -1,7 +1,8 @@
 """Bounded managed-family RSS sampling, not OS-enforced memory isolation.
 
-Only the trusted desktop launcher sets OMNI_MEMORY_OWNER_PID. Standalone CLI
-defaults to its own PID and descendants, never the parent terminal/SSH shell.
+Only the trusted desktop launcher sets OMNI_MEMORY_OWNER_PID and its optional
+brain-worker-family scope. Standalone CLI defaults to its own PID and descendants,
+never the parent terminal/SSH shell. Brain scope also measures the full app family.
 RSS sums conservatively double-count pages shared by managed processes.
 """
 
@@ -12,6 +13,8 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Tuple
@@ -27,12 +30,14 @@ class ProcessRow:
     pid: int
     parent_pid: int
     rss_bytes: Optional[int]
+    birth_token: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class ProcessTable:
     rows: Mapping[int, ProcessRow]
     rss_reader: Optional[Callable[[int], int]] = None
+    present_pids: Optional[frozenset[int]] = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,13 @@ class ManagedMemorySample:
     sample_age_seconds: float = 0.0
     sample_started_ns: Optional[int] = None
     owned_pids: Tuple[int, ...] = ()
+    global_rss_bytes: Optional[int] = None
+    global_root_pid: Optional[int] = None
+    global_process_count: int = 0
+    global_verified: Optional[bool] = None
+    global_owned_pids: Tuple[int, ...] = ()
+    owner_inventory_sequence: Optional[int] = None
+    retired_helper_count: int = 0
 
 
 def parse_posix_process_table(payload: bytes) -> ProcessTable:
@@ -200,14 +212,25 @@ def _windows_table() -> ProcessTable:
 
 class ManagedProcessMemorySampler:
     def __init__(self, *, worker_pid: Optional[int] = None, owner_pid: Optional[str] = None,
-                 provider: Optional[Callable[[], ProcessTable]] = None, now: Callable[[], float] = time.monotonic):
+                 owner_scope: Optional[str] = None, owner_worker_pid: Optional[str] = None,
+                 provider: Optional[Callable[[], ProcessTable]] = None, now: Callable[[], float] = time.monotonic,
+                 owner_inventory_provider: Optional[Callable[[], object]] = None):
         self.worker_pid = os.getpid() if worker_pid is None else worker_pid
         configured = os.environ.get("OMNI_MEMORY_OWNER_PID") if owner_pid is None else owner_pid
         valid = configured is None or (configured.isdecimal() and len(configured) <= 10 and 1 <= int(configured) <= (1 << 31) - 1)
-        self.root_pid = int(configured) if configured is not None and valid else self.worker_pid
-        self.invalid_owner = not valid
-        self.scope = "managed-app-process-family" if configured is not None else "standalone-process-family"
+        configured_scope = os.environ.get("OMNI_MEMORY_OWNER_SCOPE") if owner_scope is None else owner_scope
+        scope_valid = configured_scope in (None, "app-family", "brain-worker-family")
+        self.brain_scope = configured_scope == "brain-worker-family"
+        self.global_root_pid = int(configured) if configured is not None and valid else self.worker_pid
+        worker_root = os.environ.get("OMNI_MEMORY_BRAIN_WORKER_PID") if owner_worker_pid is None else owner_worker_pid
+        worker_root_valid = worker_root is None or (worker_root.isdecimal() and len(worker_root) <= 10 and 1 <= int(worker_root) <= (1 << 31) - 1)
+        self.root_pid = (int(worker_root) if worker_root is not None and worker_root_valid else self.worker_pid) if self.brain_scope else self.global_root_pid
+        self.invalid_owner = (not valid or not scope_valid or self.brain_scope and
+            (configured is None or not worker_root_valid or self.root_pid == self.global_root_pid))
+        self.scope = ("managed-brain-worker-process-family" if self.brain_scope else
+                      "managed-app-process-family" if configured is not None else "standalone-process-family")
         self.provider, self.now = provider, now
+        self.owner_inventory_provider = owner_inventory_provider
         self._sample: Optional[ManagedMemorySample] = None
         self._at = float("-inf")
         self._lock = threading.Lock()
@@ -215,24 +238,69 @@ class ManagedProcessMemorySampler:
     def sample(self, *, force: bool = False) -> ManagedMemorySample:
         with self._lock:
             now = self.now()
-            if not force and self._sample is not None and now - self._at < SAMPLE_INTERVAL_SECONDS:
-                return ManagedMemorySample(**{**self._sample.__dict__, "cached": True, "sample_age_seconds": max(0.0, now - self._at)})
             try:
                 sample_started_ns = time.time_ns()
                 if self.invalid_owner:
                     raise ValueError("managed process memory owner is invalid")
+                inventory = None
+                if self.brain_scope:
+                    from .owner_process_inventory import read_owner_process_inventory
+                    inventory_reader = self.owner_inventory_provider or read_owner_process_inventory
+                    inventory = inventory_reader()
+                    if inventory.root_pid != self.global_root_pid:
+                        raise ValueError("managed process custody has a different main root")
+                if (not force and self._sample is not None and now - self._at < SAMPLE_INTERVAL_SECONDS
+                        and (inventory is None or self._sample.owner_inventory_sequence == inventory.sequence)):
+                    return ManagedMemorySample(**{**self._sample.__dict__, "cached": True, "sample_age_seconds": max(0.0, now - self._at)})
                 if self.provider is not None:
                     table = self.provider()
+                elif self.brain_scope:
+                    from managed_memory_inventory import observe_managed_memory
+                    frame = observe_managed_memory(self.global_root_pid, required_pids=(self.root_pid, self.worker_pid))
+                    table = ProcessTable({pid: ProcessRow(pid, row.parent_pid, row.rss_bytes, row.birth_token)
+                        for pid, row in frame.rows.items()}, present_pids=frame.present_pids)
                 elif os.name == "nt":
                     table = _windows_table()
                 elif sys.platform == "darwin":
-                    table = _darwin_table(self.root_pid)
+                    table = _darwin_table(self.global_root_pid)
                 else:
                     table = _posix_table()
+                if self.brain_scope and table.rss_reader is not None:
+                    reader, measured = table.rss_reader, {}
+                    def read_once(pid):
+                        if pid not in measured:
+                            measured[pid] = reader(pid)
+                        return measured[pid]
+                    table = ProcessTable(table.rows, read_once, table.present_pids)
                 sample = managed_family_sample(table, self.root_pid, self.worker_pid, self.scope)
-            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+                if self.brain_scope:
+                    # Both roots must be proven from the same process inventory.
+                    # The global family must actually contain this worker, not
+                    # merely be another valid process with a plausible RSS.
+                    global_sample = managed_family_sample(table, self.global_root_pid, self.worker_pid, "managed-app-process-family")
+                    from .owner_process_inventory import combined_owner_pids
+                    owned, retired = combined_owner_pids(inventory,
+                        rows={pid: table.rows[pid] for pid in global_sample.owned_pids},
+                        present_pids=table.present_pids, worker_root_pid=self.root_pid)
+                    # Main publication must not change across the OS read. A
+                    # stale older frame never overwrites a newer custody epoch.
+                    current = inventory_reader()
+                    if (current.session, current.sequence, current.payload_hash) != (inventory.session, inventory.sequence, inventory.payload_hash):
+                        raise ValueError("managed process custody changed during observation")
+                    own_rss = sum((table.rows[pid].rss_bytes if table.rows[pid].rss_bytes is not None else table.rss_reader(pid)) for pid in owned)
+                    sample = ManagedMemorySample(**{**sample.__dict__,
+                        "rss_bytes": own_rss, "process_count": len(owned), "owned_pids": owned,
+                        "owner_inventory_sequence": inventory.sequence, "retired_helper_count": retired,
+                        "global_rss_bytes": global_sample.rss_bytes,
+                        "global_root_pid": global_sample.root_pid,
+                        "global_process_count": global_sample.process_count,
+                        "global_verified": global_sample.verified,
+                        "global_owned_pids": global_sample.owned_pids})
+            except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error, subprocess.SubprocessError):
                 sample = ManagedMemorySample(None, None, self.root_pid, 0, False, self.scope,
-                    error="managed process family residency unavailable; admission must pause")
+                    error="managed process family residency unavailable; admission must pause",
+                    global_root_pid=self.global_root_pid if self.brain_scope else None,
+                    global_verified=False if self.brain_scope else None)
             sample = ManagedMemorySample(**{**sample.__dict__, "sample_duration_ms": max(0.0, (self.now() - now) * 1000), "sample_started_ns": sample_started_ns})
             self._sample, self._at = sample, now
             return sample
@@ -241,15 +309,19 @@ class ManagedProcessMemorySampler:
 _default_sampler: Optional[ManagedProcessMemorySampler] = None
 _default_sampler_key = None
 _default_lock = threading.Lock()
+_default_sampler_pin = None
 
 
 def default_managed_process_sampler() -> ManagedProcessMemorySampler:
-    global _default_sampler, _default_sampler_key
-    key = (os.getpid(), os.environ.get("OMNI_MEMORY_OWNER_PID"))
+    global _default_sampler, _default_sampler_key, _default_sampler_pin
+    key = (os.getpid(), os.environ.get("OMNI_MEMORY_OWNER_PID"), os.environ.get("OMNI_MEMORY_OWNER_SCOPE"),
+           os.environ.get("OMNI_MEMORY_BRAIN_WORKER_PID"), os.environ.get("OMNI_MEMORY_OWNER_SESSION"),
+           os.environ.get("OMNI_MEMORY_BRAIN_OWNER_ID"), os.environ.get("OMNI_SHARED_RESOURCE_LEDGER"))
     with _default_lock:
         if key != _default_sampler_key:
             _default_sampler = ManagedProcessMemorySampler()
             _default_sampler_key = key
+            _default_sampler_pin = (weakref.ref(_default_sampler), key)
         return _default_sampler
 
 
@@ -309,3 +381,8 @@ def native_family_memory_containment(
     except (OSError, ValueError):
         pass
     return result
+
+_DIRECT_ACTIVITY_SAMPLER_CLOCK = ManagedProcessMemorySampler.__init__.__kwdefaults__["now"]
+from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
+_register_direct_native_helpers(globals())
+

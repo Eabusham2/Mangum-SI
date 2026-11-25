@@ -103,7 +103,7 @@ function normalizeFoundation(value: unknown): InitialFoundationPlan {
   const hardwareTier = String(input.hardwareTier) as HardwareTier;
   const origin = String(input.origin) as InitialFoundationPlan["origin"];
   if (
-    !["micro", "personal", "gpu", "workstation"].includes(hardwareTier) ||
+    !["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(hardwareTier) ||
     origin !== "ground-up" ||
     Object.hasOwn(input, "foundationModelId") ||
     !Array.isArray(input.modalities) ||

@@ -27,6 +27,21 @@ class RootOwnedObservationInbox:
     def close(self):
         self.inbox.close()
 
+    def wake(self):
+        self.inbox.wake()
+
+    def settle_without_result(self, root_action_id):
+        if type(root_action_id) is not str or not re.fullmatch(r"[a-f0-9]{32}", root_action_id):
+            raise ValueError("invalid terminal action correlation")
+        source = self.execution.source_actions.get(root_action_id)
+        aliases = getattr(self.execution, "aliases", None)
+        if source is not None and source.get("bestWorkDeferredResult") is True and aliases is not None:
+            alias = aliases.get(source["actionId"])
+            if alias is None or (alias["rootBrainId"], alias["rootTurnId"], alias["rootExecutionId"]) != (
+                    self.execution.root.brain_id, self.execution.root_turn_id, self.execution.entry["id"]):
+                return False  # A current-root decline cannot settle another root's selected Spawn.
+        return source is not None and self.inbox.settle_without_result(source["actionId"])
+
 
 class WorkerLifecycle:
     def reviewed_execution_runtime_config(self, brain, raw, *, store=None):
@@ -164,6 +179,11 @@ class WorkerLifecycle:
             if any(session.brain_id == identifier for session in self._observation_sessions.values()):
                 return {**self.instance_status(params), "unloaded": False,
                     "waitingFor": {"kind": "external-effect", "label": "Disconnect the live sensory session before unloading; reconnect explicitly after Load"}}
+        replacement = params.get("nativeEvolutionBoundary")
+        replacement_ack = None
+        if replacement is not None:
+            from omni_core.ultra_native_evolution import validate_suspend_boundary
+            replacement = validate_suspend_boundary(brain, replacement, current)
         pending = params.get("pendingObservations", [])
         if not isinstance(pending, list):
             raise ValueError("pending suspended observations must be a list")
@@ -194,6 +214,9 @@ class WorkerLifecycle:
                     if not previously_paused:
                         clock.resume()
                     raise
+            if replacement is not None:
+                from omni_core.ultra_native_evolution import saved_suspend_boundary
+                replacement_ack = saved_suspend_boundary(brain, replacement)
             cancel_samples = getattr(self, "cancel_native_mcp_for_brain", None)
             if callable(cancel_samples): cancel_samples(identifier, "instance-unloaded")
             brain.close()
@@ -202,10 +225,11 @@ class WorkerLifecycle:
         self._release_owner_lease(identifier)
         output_leases = getattr(self, "_spontaneous_output_leases", None)
         temporary_media = output_leases.discard_brain(identifier) if output_leases is not None else {"complete": True, "preservedUnverifiedJobIds": []}
-        return {**self.instance_status(params), "unloaded": True, "temporaryMediaCleanup": temporary_media}
+        return {**self.instance_status(params), "unloaded": True, "temporaryMediaCleanup": temporary_media,
+            **({"nativeEvolutionBoundary": replacement_ack} if replacement_ack is not None else {})}
 
     @staticmethod
-    def _merge_suspended_observations(worker_state, pending, brain):
+    def _merge_suspended_observations(worker_state, pending, brain, *, settled_without_result=()):
         policy = getattr(brain, "resource_policy", None)
         reserve = getattr(policy, "reserve_ram", None)
         inbox = ChatToolObservationInbox.from_suspension_state(worker_state["inbox"],
@@ -215,23 +239,52 @@ class WorkerLifecycle:
             for observation in pending:
                 if not inbox.offer(observation).get("accepted"):
                     raise ValueError("suspended observation could not be admitted; original checkpoint retained")
+            for action_id in settled_without_result:
+                if not inbox.settle_without_result(action_id):
+                    raise ValueError("refused action lost its exact retained wait owner")
             return {**worker_state, "inbox": inbox.suspension_state()}
         finally:
             inbox.close()
 
     def resume_chat(self, params, request_id=None):
         from worker import RpcFault
+        from omni_core.best_work_boundary import best_work_deferred_request_flags
+        try:
+            deferred_spawn_enabled, deferred_start_enabled = best_work_deferred_request_flags(params)
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        self._require_pending_idle_output_settled(params)
         if any(key in params for key in ("input", "text", "message")):
             raise RpcFault(-32602, "Resume uses the owned checkpoint, never a new input-bearing chat")
         identifier = self._brain_id(params)
         brain = self.brains.get(identifier)
         if brain is None:
             raise RpcFault(-32004, "Explicit Load is required before continuing a saved turn")
-        store = self._execution_store(params, brain=brain)
-        checkpoint_id = params.get("checkpointId")
-        if not isinstance(checkpoint_id, str) or not re.fullmatch(r"[a-f0-9]{32}", checkpoint_id):
-            raise RpcFault(-32602, "Resume requires its exact native checkpoint identity")
-        saved = store.current(checkpoint_id)
+        from omni_core.chat_saved_origin_refusal import saved_origin_refusal_attempt
+        attempt = saved_origin_refusal_attempt(self, brain, params, request_id)
+        try:
+            store = self._execution_store(params, brain=brain)
+            checkpoint_id = params.get("checkpointId")
+            if not isinstance(checkpoint_id, str) or not re.fullmatch(r"[a-f0-9]{32}", checkpoint_id):
+                raise RpcFault(-32602, "Resume requires its exact native checkpoint identity")
+            if attempt is not None: attempt.bind_store(store)
+            saved = store.current(checkpoint_id)
+            # Only this Main-correlated pre-decode prefix may qualify a
+            # refusal. Historical materialization, restore and _chat are
+            # OUTSIDE it and can never emit its settled-cleanup witness.
+            if attempt is not None: store.require_supported_frontier(saved)
+        except BaseException as error:
+            refusal = None if attempt is None else attempt.refusal(error)
+            if refusal is not None:
+                raise RpcFault(-32026, "Saved execution was refused before source restoration or finalization.",
+                    {"chatOutputSavedOriginRefusal": refusal}) from error
+            if attempt is not None and (attempt.reserve_unresolved or attempt.leases): error.retirement_owner = attempt
+            raise
+        finally:
+            if attempt is not None and not attempt.finish_prefix():
+                # An uncertain own reservation remains pinned and cannot be
+                # called a settled refusal or silently replaced by a Load.
+                pass
         turn_id = saved["frontier"]["turnId"]
         if params.get("streamId", turn_id) != turn_id:
             raise RpcFault(-32602, "Resume stream differs from the saved native turn")
@@ -248,6 +301,24 @@ class WorkerLifecycle:
             raise RpcFault(-32602, "pendingObservations must be a list")
         if pending:
             saved = store.update_worker(saved["checkpointId"], self._merge_suspended_observations(saved["worker"], pending, brain))
+        from omni_core.best_work_boundary import best_work_deferred_action_enabled, pending_best_work_deferred_action
+        deferred = pending_best_work_deferred_action(saved["worker"])
+        if deferred is not None:
+            settlements = params.get("pendingNoResultActions", [])
+            if (not isinstance(settlements, list) or any(type(action_id) is not str
+                    or re.fullmatch(r"[a-f0-9]{32}", action_id) is None for action_id in settlements)):
+                raise RpcFault(-32602, "pending action completions require exact ids on a saved chat")
+            if deferred not in settlements:
+                # A host retry/restart has no authority to send a second copy
+                # of the proposal. Hold the original durable speech frontier
+                # until its actual outcome (or exact no-result) is admitted.
+                action = next(action for action in saved["worker"]["actions"] if action.get("actionId") == deferred)
+                if not best_work_deferred_action_enabled(action, spawn=deferred_spawn_enabled, start=deferred_start_enabled):
+                    raise RpcFault(-32602, "This saved Best Work handoff still awaits its selected action outcome")
+                return {"brainId": identifier, "turnId": turn_id, "inputSha256": saved["frontier"]["inputSha256"],
+                    "suspended": True, "turnCommitted": False, "resume": saved["frontier"], "bestWorkEffectActionId": deferred}
+            saved = store.update_worker(saved["checkpointId"], self._merge_suspended_observations(saved["worker"], (), brain,
+                settled_without_result=(deferred,)))
         manifest, payload, reader = store.restore(brain, saved["checkpointId"])
         from worker import ChatSteeringState
         key = (identifier, turn_id)
@@ -256,6 +327,9 @@ class WorkerLifecycle:
             reserved = self._chat_steering.get(key)
             if reserved is not None:
                 if reserved.claimed or reserved.request_id != str(request_id or ""):
+                    from omni_core.chat_finalization import NativeChatFinalizationCursor
+                    cursor = payload.get("cursor")
+                    if type(cursor) is NativeChatFinalizationCursor: cursor.close()
                     reader.close(); payload["context"]["before_parameters"].close()
                     raise RpcFault(-32602, "The retained turn already has an active worker owner")
                 session = reserved
@@ -268,8 +342,13 @@ class WorkerLifecycle:
                 store.finish(manifest["checkpointId"], turn_id=turn_id)
             return result
         finally:
-            reader.close()
-            payload["context"]["before_parameters"].close()
+            from omni_core.chat_finalization import NativeChatFinalizationCursor, retained_restored_finalization
+            retained = retained_restored_finalization(brain, payload, reader)
+            if retained is None:
+                cursor = payload.get("cursor")
+                if type(cursor) is NativeChatFinalizationCursor: cursor.close()
+                reader.close()
+                payload["context"]["before_parameters"].close()
             close_samples = getattr(self, "close_native_mcp_turn", None)
             if callable(close_samples): close_samples(identifier, turn_id)
             with self._steering_lock:
@@ -279,6 +358,7 @@ class WorkerLifecycle:
 
     def resume_inherited_chat(self, params, request_id=None):
         """Continue an adopted frontier via its registered regional owners."""
+        self._require_pending_idle_output_settled(params)
         from worker import ChatSteeringState, RpcFault
         from omni_core.connected_execution import ConnectedExecutionQueue
         if any(key in params for key in ("input", "text", "message")):
@@ -303,6 +383,13 @@ class WorkerLifecycle:
                     session = reserved; session.claimed = True
                 self._chat_steering[key] = session
             try:
+                if getattr(execution.brain.config, "hardware_tier", None) == "ultra-workstation":
+                    from omni_core.ultra_connected_execution import UltraInheritedExecutionSession
+                    if type(execution) is not UltraInheritedExecutionSession:
+                        raise ValueError("native inherited dispatch requires its exact retained session owner")
+                    with execution.invocation():
+                        return self._chat({**params, "streamId": turn_id}, request_id, session.requested.is_set,
+                            resume_payload=execution.payload, resume_manifest=execution.manifest, execution_session=execution)
                 return self._chat({**params, "streamId": turn_id}, request_id, session.requested.is_set,
                     resume_payload=execution.payload, resume_manifest=execution.manifest, execution_session=execution)
             finally:
@@ -325,7 +412,35 @@ class WorkerLifecycle:
         storage = self._storage(params, identifier)
         _lease, acquired = self._owner_lease(identifier, storage)
         try:
-            return stop_unloaded_connected_execution(storage, identifier, params.get("executionId"), self._stdio_resource_policy())
+            policy = self._stdio_resource_policy()
+            path = storage / "engine" / "brain.json"
+            from omni_core.ultra_state_store import _safe_ancestors, _regular, _json
+            _safe_ancestors(path.parent)
+            info = path.lstat(); _regular(info)
+            with policy.reserve_ram(info.st_size * 40 + 65536, "unloaded inherited Stop exact saved RCC metadata"):
+                raw = path.read_bytes()
+                saved = _json(raw, 128)
+                after = path.lstat()
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    raise ValueError("unloaded inherited Stop saved allocation changed during its bounded read")
+                config = saved.get("config") or {}
+                if config.get("hardware_tier") == "ultra-workstation":
+                    from omni_core.ultra_complete_state import validate_parent
+                    from omni_core.offload import ResourcePolicy
+                    validate_parent(saved, identifier)
+                    policy = ResourcePolicy(storage,
+                        ram_reserve_bytes=config.get("ram_reserve_bytes", 0), disk_reserve_bytes=config.get("disk_reserve_bytes", 0),
+                        system_ram_share_percent=config.get("system_ram_share_percent", 0),
+                        storage_bytes_per_second=config.get("storage_bytes_per_second", 0), hardware_tier="ultra-workstation",
+                        include_accelerator_memory=False, shared_resource_owner_id=identifier,
+                        shared_storage_pool_bytes=config.get("storage_pool_bytes", 0),
+                        device_resource_settings=config.get("device_resource_settings"))
+                # The typed native publisher reopens/owns its own source
+                # metadata under this same saved allocation; no uncharged
+                # second decoded tree survives the protocol-read window.
+                del config, saved, raw
+            return stop_unloaded_connected_execution(storage, identifier, params.get("executionId"), policy)
         finally:
             if acquired: self._release_owner_lease(identifier)
 

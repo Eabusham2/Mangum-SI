@@ -2,13 +2,18 @@
 
 ## Exact default
 
-The 200B boundary applies to **output**, not microphone input:
-
 - Auto output uses platform TTS through **200,000,000,000** measured logical
   neural parameters, inclusive. Strictly above that count it requests the same
   brain's audio region.
-- Auto input remains platform speech recognition. Input and output each retain
-  an independent `auto`, `platform`, or `native` choice.
+- Auto input selects direct microphone audio when the brain is **above 200B**
+  measured parameters, supports raw audio chat, and has averaged at least
+  **200 generated tokens/sec** over the last **30 minutes** on this host.
+  Otherwise Auto input uses platform speech recognition. Input and output each
+  retain an independent `auto`, `platform`, or `native` choice.
+- The average weights native turn measurements by their measured output time,
+  not idle time between replies. At least two seconds of total measurement
+  are needed; imported history or data before app restart cannot qualify this
+  host. The route is chosen when a call starts, never changed mid-call.
 - Parameter count is not an audio-quality certificate. Unavailable requested
   native output remains unavailable; the application does not silently switch
   to platform TTS. Learned speech quality is reported separately.
@@ -108,11 +113,8 @@ do not establish that a 200B brain or trained speech capability was exercised.
 
 The root Call integration now uses per-instance preferences and current
 metadata-only capabilities before Start, with stale instance/Unload guards.
-Four new presentation/strict-legacy cases passed. A bounded synthetic Electron
-interaction check covers independent A/B choices, unavailable native output,
-missing-count Auto, active control locks and320px light reflow; see
-[voice-attachment-ui-visual.md](voice-attachment-ui-visual.md). This is not a
-real capture or voice acceptance claim. Genuine direct audio conversation,
+Four new presentation/strict-legacy cases passed. These do not establish real
+capture or voice acceptance. Genuine direct audio conversation,
 packaged capture/playback and service/platform-dependent behavior remain
 separate integration gates. No real capture, voice, model, corpus training,
 CI or release run was performed for these preference/UI slices.

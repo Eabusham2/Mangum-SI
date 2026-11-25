@@ -51,6 +51,7 @@ export interface InstanceLifecycleApi extends InheritedTaskFilesApi {
   loadFit(brainId: string): Promise<InstanceLoadFit>;
   load(request: InstanceLoadRequest): Promise<InstanceLifecycleState>;
   unload(request: InstanceUnloadRequest): Promise<InstanceLifecycleState>;
+  pauseTurn?(request: { brainId: string; turnId: string }): Promise<boolean>;
   setAutoLoad(request: InstanceAutoLoadRequest): Promise<InstanceLifecycleState>;
   resumePresentation(brainId: string): Promise<InstanceResumeAttachment | null>;
   resumeTurn(request: { brainId: string; checkpointId: string }): Promise<ChatResult>;

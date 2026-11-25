@@ -8,8 +8,12 @@ it("uses the reviewed available RAM pool in production composition without raisi
   const start = source.indexOf("const runtimeMemory = new PluginRuntimeResources"), end = source.indexOf("const runtimeProcesses", start);
   const composition = source.slice(start, end);
   expect(start >= 0 && end > start).toBe(true);
-  expect(composition.includes("freeBytes: envelope.availableSafeRamBytes")).toBe(true);
-  expect(composition.includes("Math.min(envelope.systemRamBudgetBytes, selected ?? envelope.systemRamBudgetBytes)")).toBe(true);
+  expect(composition.includes("Math.min(envelope.availableSafeRamBytes")).toBe(true);
+  expect(composition.includes("sharedHostMemoryReading")).toBe(true);
+  expect(composition.includes("ownerMaximumBytes: envelope.systemRamBudgetBytes")).toBe(true);
+  expect(composition.includes("sharedHostTransferMemoryReading")).toBe(true);
+  expect(composition.includes("current.activeRuntimeBudgets")).toBe(true);
+  expect(composition.includes("Math.min(envelope.systemRamBudgetBytes, selected ?? envelope.systemRamBudgetBytes)")).toBe(false);
   expect(composition.includes("heapAvailableBytes:")).toBe(true);
   expect(composition.includes("freeBytes: Math.floor(freemem())")).toBe(false);
 });
@@ -34,7 +38,10 @@ it("counts measured renderer residency without duplicating its startup estimate 
   let reading = { residentBytes: 20 * mib, ceilingBytes: 160 * mib, freeBytes: 200 * mib, heapAvailableBytes: 200 * mib };
   const resources = new PluginRuntimeResources(async () => reading);
   const lease = await resources.admit("brain", 32);
+  expect(resources.ownedProcessRevision).toBe(0);
   reading = { ...reading, residentBytes: 70 * mib }; await lease.check(100);
+  expect(resources.ownedProcessRevision).toBe(1); await lease.check(100); expect(resources.ownedProcessRevision).toBe(1);
   reading = { ...reading, residentBytes: 159 * mib };
   await expect(lease.check(100)).rejects.toThrow("selected app RAM"); await lease.release();
+  expect(resources.ownedProcessRevision).toBe(2); await lease.release(); expect(resources.ownedProcessRevision).toBe(2);
 });

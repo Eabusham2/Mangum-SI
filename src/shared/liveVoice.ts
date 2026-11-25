@@ -210,6 +210,8 @@ export interface LiveVoiceSynthesisAdapter {
 export interface LiveVoiceChatAdapter {
   send(brainId: string, transcript: string, turnId: string): Promise<ChatResult>;
   sendAudio?(brainId: string, input: import("./nativeAudioChat").NativeAudioChatRequest, turnId: string): Promise<ChatResult>;
+  /** A stale voice generation discards its actual received desktop copy. */
+  discardOutputCopy?(result: ChatResult): Promise<void>;
   cancel(brainId: string, turnId: string): Promise<number>;
   subscribe?(listener: (event: ChatStreamEvent) => void): () => void;
 }

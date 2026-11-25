@@ -1,22 +1,54 @@
 # Omni AGI Android companion
 
-This native Android app is a companion to the running Studio, not a second model. After an explicit pairing from **Device & runtime → Phone companion**, it uses the desktop process's existing `BrainService`, `ChatActionController`, neural worker, continuous conversation, tool permissions, and audit stream.
+Chat with your Studio brain from an Android device. The companion supports streamed replies, earlier history, queued messages, Stop, and file learning.
 
-## Build
+For everyday setup, follow the [pairing and companion guide](../../docs/v2/mobile-companions.md).
 
-JDK 17 and Android SDK 35 are required.
+## Build from source
+
+Install JDK 17 and Android SDK 35. From this directory:
 
 ```sh
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-The installable, debug-signed APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The root Android workflow also creates an API 35 emulator, connects through Android's `10.0.2.2` host route, pairs, streams a chat turn, and uploads a 2 MiB experience without buffering the whole source in the protocol.
+The debug-signed APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Pairing boundary
+From the repository root, the equivalent commands are:
 
-- Loopback/emulator access is the default.
-- Physical-phone LAN access must be enabled explicitly in Studio. Protocol v2 advertises only HTTPS LAN addresses carrying Studio's SHA-256 certificate pin in the URL fragment.
-- The Android client accepts cleartext HTTP only for loopback or the `10.0.2.2` emulator route. LAN HTTPS must include the exact Studio pin; redirects cannot downgrade it.
-- The token is stored only in Android private preferences. Studio persists only its SHA-256 digest.
-- A pairing never exports model weights, tool credentials, or an `.omni` bundle.
-- Uploaded files stream to a temporary disk file, pass through the same complete dataset ingestion transaction, and are removed from staging afterward.
+```sh
+npm run test:android
+npm run package:android:debug
+```
+
+## Connect during development
+
+In Studio, open **Settings → Phone companion** and choose **Pair a phone**.
+
+- An Android emulator reaches the host through `10.0.2.2`; use the displayed emulator address.
+- A physical phone needs **Allow phones on this trusted local network** enabled. Copy the complete HTTPS address, including its certificate pin after `#`.
+- Enter the one-time code before it expires.
+
+The app stores its pairing token in Android private preferences. Studio retains a digest of the token. Revocation is available in Studio's **Paired devices** list.
+
+## Protocol
+
+The client uses response schema 1 and companion protocol 2. Chat frames must match the active brain and turn and carry increasing sequence numbers. A terminal receipt completes the stream; a connection loss without one leaves the turn unconfirmed.
+
+History uses the returned `beforeSequence` cursor. Empty pages can still have an older cursor because the host ledger also contains actions.
+
+Queue entries belong to their original brain. Stop requests wait for the host's outcome; interrupted or suspended work retains queued text. Back returns to the connection overview with the session retained.
+
+**Learn** uploads selected material through the host learning pipeline. It accepts documents, media, ZIP and `.skill` files and displays warnings returned by Studio. Desktop-only actions are listed in the [companion guide](../../docs/v2/mobile-companions.md#actions-to-complete-in-studio).
+
+## Test fixtures
+
+The retained suites live under [`tests/mobile/android/`](../../tests/mobile/android/): JVM tests in `unit/`, emulator/device tests in `instrumented/`, and the gateway contract suite in `ci/`. Gradle uses these source directories for its existing test tasks.
+
+`CompanionProtocolTest` and `CompanionSmokeTest` require the Android SDK and an emulator or device. The local fixture gateway in `ci/fake_gateway.py` supplies deterministic protocol responses without running a brain. Its tests cover transport and client behavior; model learning and real-device acceptance are separate checks.
+
+Run the pure gateway contract suite from the repository root:
+
+```sh
+python3 -m unittest discover -s tests/mobile/android/ci -p 'test_*.py'
+```

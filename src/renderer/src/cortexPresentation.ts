@@ -9,22 +9,28 @@ export function cortexRecordLabel(record: CortexPage["records"][number]): string
   if ("module" in record) return `${record.module} · ${record.field} · ${record.role}`;
   if ("tokenId" in record) return `${record.position}: token ${record.tokenId} · ${record.kind}`;
   if ("sourceIndex" in record) {
+    if (record.sourceNeuronId && record.targetNeuronId) return `${record.sourceNeuronId} → ${record.targetNeuronId}${contactLabel(record)}`;
     const from = record.sourceAxis === "constant-one" ? "constant 1" : `tensor column ${record.sourceIndex}`;
     return `${from} → ${record.targetAxis === "output-row" ? "output" : "tensor row"} ${record.targetIndex}${contactLabel(record)}`;
   }
+  if ("code" in record) return `${record.circuitRole} · ${record.controlFamily} · cell ${record.column}: code ${record.code} · learning remainder ${record.remainder}`;
   if ("column" in record) return `row ${record.row}, column ${record.column}${contactLabel(record)}`;
   return `Stored row ${record.row}`;
 }
 
-function contactLabel(record: Pick<CortexElement, "strength" | "resistance" | "effectiveContribution" | "isRepeatedContact" | "ordinal"> & { value?: number }): string {
+function contactLabel(record: Pick<CortexElement, "strength" | "resistance" | "sharedScale" | "effectiveContribution" | "effectiveGain" | "isRepeatedContact" | "ordinal"> & { value?: number }): string {
   const sign = record.value === undefined ? "" : `: ${record.value > 0 ? "+1" : record.value}`;
   return sign + (record.strength === undefined ? "" : ` × ${record.strength}`) +
+    (record.sharedScale === undefined ? "" : ` × shared scale ${record.sharedScale}`) +
+    (record.effectiveGain === undefined ? "" : ` · RMS gain ${record.effectiveGain}`) +
     (record.resistance === undefined ? "" : ` · resistance ${record.resistance}`) +
     (record.effectiveContribution === undefined ? "" : ` · contribution ${record.effectiveContribution}`) +
     (record.isRepeatedContact ? ` · repeated contact ${record.ordinal}` : "");
 }
 
 export function cortexInventoryLabel(page: CortexPage): string {
+  if (page.source === "committed-basic-native-cortex") return `${page.logicalParameters.toLocaleString()} used logical parameters · ${(page.inventory?.allocatedLogicalParameters ?? page.logicalParameters).toLocaleString()} allocated slots · ${(page.inventory?.sharedScaleBytes ?? 0).toLocaleString()} shared-scale bytes (not neurons)`;
+  if (page.source === "committed-ultra-store2-cortex") return `${page.logicalParameters.toLocaleString()} base parameter slots · ${page.inventory?.repeatedLiveContacts?.toLocaleString() ?? "unreported"} repeated contacts · ${(page.inventory?.controlValues ?? 0).toLocaleString()} neuron controls`;
   if (page.logicalInventoryComplete) return `${page.logicalParameters.toLocaleString()} logical base parameter slots`;
   const inventory = page.inventory;
   if (!inventory) return `${page.logicalParameters.toLocaleString()} known parameter slots · incomplete inventory`;
@@ -38,7 +44,9 @@ export function cortexActivityViewport(
 ): CortexActivityQuery | null {
   const size = descriptor.outputSize;
   if (!descriptor.available || !descriptor.outputAxis || !Number.isSafeInteger(size) || size! < 1) return null;
-  const contacts = page.records.filter((record): record is CortexElement => "row" in record && "column" in record);
+  if (selected.field === "control") return null;
+  if (page.source === "committed-basic-native-cortex" && (selected.sourceKind === "memory-vector" || selected.sourceKind === "memory-contact")) return null;
+  const contacts = page.records.filter((record): record is CortexElement => "row" in record && "column" in record && "value" in record);
   const link = page.records.find((record) => "sourceIndex" in record);
   let start = 0;
   let count = page.returned || query.pageSize || 64;

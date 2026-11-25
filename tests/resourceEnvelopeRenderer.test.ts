@@ -110,18 +110,19 @@ describe("renderer resource envelope", () => {
     expect(app.match(/Measured RAM-copy throughput/g)?.length).toBeGreaterThanOrEqual(2);
     expect(app.match(/Measured durable storage-write throughput/g)?.length).toBeGreaterThanOrEqual(2);
     expect(app).toContain("Custom cap warnings");
-    expect(app).toContain("Change this instance&apos;s active context");
+    expect(app).toContain("<h2>Working memory</h2>");
     expect(app).toContain("Choose up to the live physical/model maximum");
-    expect(app).toContain("One reusable pool covers the largest active instance");
-    expect(app).toContain('aria-label="Active context tokens"');
+    expect(app).toContain("One shared pool covers model overflow, learning, saved state, and growth.");
+    expect(app).toContain('aria-label="Working-memory tokens"');
     expect(app).toContain('aria-label="Shared pool capacity"');
     expect(app).toContain("storageSliderMinimumGiB");
     expect(app).toContain("storageSliderUnavailable");
-    expect(app).toContain("Saved context and cortex capacity are derived from physical RAM");
+    expect(app).toContain("contextFloorTokens > contextMaximumTokens");
     expect(app).toContain("Temporarily occupied by other apps");
     expect(app.includes("RAM first")).toBe(true);
     expect(app).toContain("Core, active-context, and neural-memory placement");
-    expect(app).toContain("All initial learned weights use 2-bit packed ternary codes");
+    // Encoding enforcement is verified by native contracts, not a forced
+    // explanatory footnote the user explicitly removed from the interface.
     expect(app).toContain("contextCapacityBandStyle(memoryPlan)");
     expect(app).not.toContain("maximum 100% of the currently safe pool");
     expect(presentation).toContain(STORAGE_BOUNDARY_COPY);

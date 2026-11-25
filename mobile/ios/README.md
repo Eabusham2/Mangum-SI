@@ -1,34 +1,34 @@
 # Omni AGI Companion for iPhone and iPad
 
-This native SwiftUI client connects to the opt-in companion gateway in Omni AGI Studio. It does **not** embed, download, or fork a second model. The desktop and iOS client use the same brain identity, continuous chat, mutable neural state, learned tools, permissions, and audited actions.
+Use your Studio brain from a native SwiftUI app. The companion supports streamed chat, earlier history, message queues, Stop requests, and file learning.
 
-## Pairing
+Follow the [companion guide](../../docs/v2/mobile-companions.md) to pair a device, use the controls, and troubleshoot a connection.
 
-1. Open **Phone companion** in the desktop Run surface.
-2. Enable LAN access only on a trusted network when pairing a physical iPhone or iPad.
-3. Enter one of the displayed addresses and the six-digit one-time code.
-4. Revoke the device from Studio at any time.
+## Development requirements
 
-The bearer credential is stored in the device Keychain. Studio stores only its SHA-256 digest. HTTP is restricted to loopback. Every LAN address is HTTPS and includes Studio's out-of-band SHA-256 certificate pin in its URL fragment; normal requests and streamed uploads both enforce that pin without sending it over the network.
+Use macOS with a full Xcode installation and the required iOS SDK. Command Line Tools alone cannot build or run the iOS app.
 
-The app supports continuous history, streamed chat, queueing while a turn is active, cancellation, and file/image/audio/video attachment learning. Attachments are uploaded from disk rather than encoded into JSON or copied into a mobile model.
-
-## Build and test
-
-Accept the installed Xcode license and select Xcode first:
+Select Xcode and accept its license if your installation requires it:
 
 ```bash
 sudo xcodebuild -license accept
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+From the repository root:
+
+```bash
 npm run test:ios
 npm run package:ios:simulator
 ```
 
-CI boots an iPhone simulator, runs unit and UI tests against the same deterministic gateway protocol used by Android, and emits an unsigned IPA. An unsigned IPA is a build artifact for inspection or later signing; iOS will not install it directly.
+Artifacts are written beneath `release/mobile/`.
 
-## Custom-signed IPA
+## Install on a physical device
 
-Apple requires an appropriate developer account, certificate, App ID, registered devices for development/ad-hoc distribution, and a matching provisioning profile. Automatic signing:
+A physical iPhone or iPad requires Apple signing and provisioning. An unsigned IPA can be inspected or signed later but cannot be installed directly.
+
+For automatic signing with your developer team:
 
 ```bash
 OMNI_IOS_TEAM_ID=YOURTEAMID \
@@ -36,7 +36,7 @@ OMNI_IOS_ALLOW_PROVISIONING_UPDATES=1 \
 npm run package:ios:signed
 ```
 
-Manual signing:
+For manual signing:
 
 ```bash
 OMNI_IOS_TEAM_ID=YOURTEAMID \
@@ -46,4 +46,22 @@ OMNI_IOS_PROVISIONING_PROFILE="Your Ad Hoc Profile" \
 npm run package:ios:signed
 ```
 
-Artifacts are written beneath `release/mobile/`. Credentials and provisioning profiles are never added to the repository or `.omni` exports.
+Use a certificate, App ID, and provisioning profile appropriate to your distribution method and devices. Keep signing credentials and profiles outside the repository.
+
+## Connection and client behavior
+
+Open **Settings → Phone companion** in Studio, allow phones on the trusted local network, and enter the complete displayed address and one-time code in the app. The pairing token is stored in Keychain. LAN requests use HTTPS pinned to the certificate carried in the address; HTTP is limited to loopback.
+
+The client uses response schema 1 and protocol 2. It checks each chat event against the active brain, turn, and sequence. A stream interrupted before its terminal receipt remains unconfirmed. Queued messages remain available after Stop or an interruption.
+
+**Learn** uploads source material, including ZIP and `.skill` bundles, to Studio. Tool approvals, structured questions, Steer, and suspended-turn Resume are handled in Studio. Back or swipe-back returns to the connection overview with the shared session retained.
+
+## Test fixtures
+
+The retained suites live under [`tests/mobile/ios/`](../../tests/mobile/ios/):
+
+- `contracts/CompanionContractChecks.swift` exercises the client and view model with an inert gateway and in-memory preferences. It can run with the macOS Swift SDK without writing Keychain credentials.
+- `contracts/CompanionProtocolSmoke.swift` exercises URLSession against the local deterministic gateway.
+- `unit/` and `ui/` contain the Xcode project's unit and UI tests, which require the iOS SDK and simulator. The existing scheme still includes both test targets.
+
+Host Swift and fixture checks cover client contracts. They do not build an iOS package or demonstrate model learning.

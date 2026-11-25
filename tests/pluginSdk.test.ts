@@ -11,6 +11,7 @@ import { PluginService } from "../src/main/pluginService";
 import { pluginSemanticLearningExperience } from "../src/main/pluginSemanticLearning";
 import { DatasetManifestStore } from "../src/main/dataIngestion";
 import { ToolExecutor } from "../src/main/toolExecutor";
+import { FileToolService } from "../src/main/fileToolService";
 import {
   OMNI_PLUGIN_FORMAT,
   OMNI_PLUGIN_FORMAT_VERSION,
@@ -265,7 +266,7 @@ describe("versioned plugin catalog", () => {
 
     const executable = packageFixture("2.0.0");
     executable.manifest.trainingFormats[0]!.parser = { kind: "javascript", format: "jsonl" } as never;
-    await expect(store.install(executable)).rejects.toThrow(/built-in streaming format/i);
+    await expect(store.install(executable)).rejects.toThrow(/parser contains unsupported fields: format/i);
   });
 
   it("queues immutable plugin documentation and schemas without waiting for the neural writer", async () => {
@@ -422,12 +423,14 @@ describe("versioned plugin catalog", () => {
 
 describe("plugin nested ToolExecutor authority", () => {
   const roots: string[] = [];
+  const fileServices: FileToolService[] = [];
   afterEach(async () => {
+    for (const files of fileServices.splice(0)) await files.close();
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
   it("shows the exact nested Ask operation and invalidates approval across catalog changes", async () => {
-    const root = await mkdtemp(join(tmpdir(), "omni-plugin-executor-"));
+    const root = await realpath(await mkdtemp(join(tmpdir(), "omni-plugin-executor-")));
     roots.push(root);
     const repository = new BrainRepository(join(root, "brains"));
     await repository.initialize();
@@ -449,6 +452,20 @@ describe("plugin nested ToolExecutor authority", () => {
     const executor = new ToolExecutor(service, {
       generate: vi.fn(() => { throw new Error("Unexpected modality job."); })
     } as unknown as RuntimeJobManager, undefined, undefined, undefined, undefined, plugins);
+    // Match Main's required bounded-file-service composition. Permission and
+    // package revision checks still come from the real ToolExecutor context.
+    const files = new FileToolService({
+      root: async id => { expect(id).toBe(brain.id); await repository.get(id, false); return repository.brainDirectory(id); },
+      readTask: async () => { throw new Error("This fixture grants no task-attachment read."); },
+      attachmentPermission: async () => { throw new Error("This fixture grants no task-attachment permission."); },
+      assertTaskSource: async () => { throw new Error("This fixture has no task source."); },
+      checkResources: async (id, bytes) => {
+        expect(id).toBe(brain.id); expect(Number.isSafeInteger(bytes)).toBe(true);
+        expect(bytes).toBeGreaterThan(0); expect(bytes).toBeLessThanOrEqual(2 * 1024 * 1024);
+      },
+      reserveWrite: async () => { throw new Error("This read-only fixture grants no file-write budget."); }
+    });
+    fileServices.push(files); executor.setFileToolService(files);
     vi.spyOn(executor as unknown as { audit(...args: unknown[]): Promise<void> }, "audit").mockResolvedValue(undefined);
     const target = join(repository.brainDirectory(brain.id), "note.txt");
     await writeFile(target, "nested permission content");

@@ -14,6 +14,13 @@ REVIEWED_RUNTIME_KEYS = frozenset({"name", "contextWindowTokens", "memoryOffload
     "memoryResidentItems", "memoryOffloadSlowdownPercent", "storageBytesPerSecond", "workingMemoryMode",
     "extendedWorkingMemory", "systemRamMode", "systemRamSharePercent", "deviceResources"})
 
+# The exact dataclass fields the existing resource-only translator may alter.
+# Saved-source consumers can compare the remaining immutable config without
+# granting a constructor from this DATA compatibility declaration.
+REVIEWED_CONFIG_FIELDS=frozenset({"max_seq_len","storage_pool_bytes","memory_offload_bytes",
+    "working_attention_scratch_budget_bytes","memory_resident_items","system_ram_share_percent",
+    "working_memory_mode","extended_working_memory","storage_bytes_per_second","device_resource_settings"})
+
 
 def apply_runtime_load_config(config, raw, *, minimum_context_tokens=0):
     if raw is None:

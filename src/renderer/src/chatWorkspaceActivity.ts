@@ -1,4 +1,4 @@
-import type { ChatQueueState, RuntimeJob } from "../../shared/types";
+import type { ChatOutputRecoveryStreamEvent, ChatQueueState, RuntimeJob } from "../../shared/types";
 
 export type ChatWorkspaceTurnPhase =
   | "idle"
@@ -6,6 +6,8 @@ export type ChatWorkspaceTurnPhase =
   | "responding"
   | "reply-complete-learning"
   | "action-result-learning";
+
+export type BestWorkAgentRamRecovery = Pick<ChatOutputRecoveryStreamEvent, "brainId" | "turnId">;
 
 export interface ChatWorkspaceActivitySnapshot {
   turnActive: boolean;
@@ -16,6 +18,8 @@ export interface ChatWorkspaceActivitySnapshot {
   /** Completed text has no generation controls while optional work continues. */
   postReplyWork?: number;
   queue?: ChatQueueState;
+  /** Presentation only, from the current turn's scoped pre-Core hold notice. */
+  bestWorkRamRecovery?: BestWorkAgentRamRecovery;
 }
 
 export const EMPTY_CHAT_WORKSPACE_ACTIVITY: ChatWorkspaceActivitySnapshot = {

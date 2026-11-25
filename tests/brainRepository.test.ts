@@ -1323,7 +1323,7 @@ describe("BrainRepository lifecycle", () => {
       .toMatchObject({ bestWorkEnabled: false, bestWorkExplorationBranches: 16 });
   });
 
-  it("switches the single persisted Active Mode lease visibly and atomically", async () => {
+  it("changes only the selected independent Active Mode owner", async () => {
     const first = await repository.create({
       ...DEFAULT_CONFIG,
       name: "First active mind"
@@ -1340,16 +1340,22 @@ describe("BrainRepository lifecycle", () => {
       enabled: true,
       activeBrainId: second.id,
       brain: { id: second.id, config: { idleCognition: true } },
-      deactivated: [{ id: first.id, name: first.name }]
+      deactivated: []
     });
     await expect(repository.get(first.id)).resolves.toMatchObject({
-      config: { idleCognition: false }
+      config: { idleCognition: true }
     });
     expect((await repository.list()).map(({ id, activeMode }) => ({ id, activeMode })))
       .toEqual(expect.arrayContaining([
-        { id: first.id, activeMode: false },
+        { id: first.id, activeMode: true },
         { id: second.id, activeMode: true }
       ]));
+    const restarted = new BrainRepository(repository.root);
+    await restarted.migrateIndependentActiveMode();
+    expect((await restarted.get(first.id)).config.idleCognition).toBe(true);
+    expect((await restarted.get(second.id)).config.idleCognition).toBe(true);
+    await restarted.setActiveMode(first.id, false);
+    expect((await restarted.get(second.id)).config.idleCognition).toBe(true);
   });
 
   it("collapses legacy multi-active files to the newest single owner", async () => {
@@ -1370,7 +1376,10 @@ describe("BrainRepository lifecycle", () => {
     newer.updatedAt = "2026-09-12T00:00:00.000Z";
     await repository.save(newer, false);
 
-    const repaired = await repository.reconcileActiveModeLease();
+    // Simulate a pre-upgrade installation, before the independent-policy marker.
+    await rm(join(repository.root, ".active-mode-policy.json"));
+    const upgraded = new BrainRepository(repository.root);
+    const repaired = await upgraded.migrateIndependentActiveMode();
     expect(repaired).toMatchObject({
       activeBrainId: newer.id,
       deactivated: [{ id: older.id, name: older.name }]
@@ -1381,6 +1390,33 @@ describe("BrainRepository lifecycle", () => {
     await expect(repository.get(newer.id)).resolves.toMatchObject({
       config: { idleCognition: true }
     });
+  });
+
+  it("serializes first-upgrade migration before independent choices from another repository object", async () => {
+    const older = await repository.create({ ...DEFAULT_CONFIG, name: "Old default", idleCognition: false });
+    const newer = await repository.create({ ...DEFAULT_CONFIG, name: "Prior active", idleCognition: false });
+    const dormant = await repository.create({ ...DEFAULT_CONFIG, name: "Explicitly inactive", idleCognition: false });
+    for (const [document, updatedAt] of [[older, "2026-09-11T00:00:00.000Z"], [newer, "2026-09-12T00:00:00.000Z"]] as const) {
+      document.config.idleCognition = true; document.updatedAt = updatedAt;
+      await repository.save(document, false);
+    }
+    await rm(join(repository.root, ".active-mode-policy.json"));
+    const upgrading = new BrainRepository(repository.root), independent = new BrainRepository(repository.root);
+    let release = (): void => undefined;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const save = upgrading.save.bind(upgrading);
+    const write = vi.spyOn(upgrading, "save").mockImplementation(async (...args) => { await held; return save(...args); });
+    const migration = upgrading.migrateIndependentActiveMode();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    let selected = false;
+    const choice = independent.setActiveMode(older.id, true).then(result => { selected = true; return result; });
+    await Promise.resolve(); expect(selected).toBe(false);
+    release(); await Promise.all([migration, choice]);
+    const restarted = new BrainRepository(repository.root);
+    await restarted.migrateIndependentActiveMode();
+    expect((await restarted.get(older.id)).config.idleCognition).toBe(true);
+    expect((await restarted.get(newer.id)).config.idleCognition).toBe(true);
+    expect((await restarted.get(dormant.id)).config.idleCognition).toBe(false);
   });
 
   it("idempotently promotes concurrent immutable blobs and rejects a corrupt winner", async () => {
@@ -2297,6 +2333,7 @@ describe("BrainRepository lifecycle", () => {
         name: brain.name,
         config: {},
         expert_count: 0,
+        recent_token_context: [259, 65, 260, 66, 2],
         substrate: { persistence: substratePointer },
         mutable_state: mutableState.pointer
       })
@@ -2325,7 +2362,7 @@ describe("BrainRepository lifecycle", () => {
     const fork = await repository.fork(brain.id, "Ada branch");
     const forkEngine = JSON.parse(
       await readFile(join(repository.brainDirectory(fork.id), "engine", "brain.json"), "utf8")
-    ) as { brain_id: string; name: string };
+    ) as { brain_id: string; name: string; recent_token_context: number[] };
 
     expect(fork.lineage.parentId).toBe(brain.id);
     expect(fork.config.idleCognition).toBe(false);
@@ -2341,6 +2378,7 @@ describe("BrainRepository lifecycle", () => {
     expect(fork.lineage.rootId).toBe(brain.id);
     expect(forkEngine.brain_id).toBe(fork.id);
     expect(forkEngine.name).toBe("Ada branch");
+    expect(forkEngine.recent_token_context).toEqual([259, 65, 260, 66, 2]);
     const forkArtifactStore = await ArtifactIndexStore.open(
       join(repository.brainDirectory(fork.id), "engine", "artifacts"),
       fork.id
@@ -2364,6 +2402,19 @@ describe("BrainRepository lifecycle", () => {
     await expect(
       readFile(join(repository.brainDirectory(fork.id), "engine", "origin", "core.safetensors"))
     ).resolves.toBeInstanceOf(Buffer);
+
+    const agentEngine = join(repository.brainDirectory(fork.id), "engine", "brain.json");
+    const nextContext = [259, 67, 260, 68, 2];
+    await writeFile(`${agentEngine}.fixture`, JSON.stringify({ ...forkEngine, recent_token_context: nextContext }));
+    await rename(`${agentEngine}.fixture`, agentEngine);
+    const newAgent = await repository.forkAgentContext(brain.id, fork.id, "From requesting agent", {
+      signal: new AbortController().signal, checkpoint: async () => undefined, checkDisk: async () => safeDiskTelemetry()
+    });
+    expect(newAgent.lineage).toMatchObject({ parentId: brain.id, rootId: brain.id });
+    expect(JSON.parse(await readFile(join(repository.brainDirectory(newAgent.id), "engine", "brain.json"), "utf8"))).toMatchObject({
+      brain_id: newAgent.id, recent_token_context: nextContext
+    });
+    expect(JSON.parse(await readFile(join(engine, "brain.json"), "utf8")).recent_token_context).toEqual([259, 65, 260, 66, 2]);
 
     const visibleBeforeFailure = (await repository.list()).map((item) => item.id).sort();
     const cloneFailure = vi
@@ -3122,6 +3173,22 @@ describe("BrainRepository lifecycle", () => {
     ).rejects.toMatchObject({ name: "AbortError" });
     expect((await readdir(snapshots)).sort()).toEqual(before);
     await expect(repository.listSnapshots(brain.id)).resolves.toEqual([]);
+  });
+
+  it("rejects an unrelated native birth declaration in an ordinary recovery point", async () => {
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Unrelated birth declaration" });
+    await materializeNativeEngineFixture(repository, brain);
+    const before = await readFile(join(repository.brainDirectory(brain.id), "engine", "brain.json"));
+    const snapshot = await repository.snapshot(brain.id, "ordinary source");
+    const base = join(repository.brainDirectory(brain.id), "snapshots", snapshot.id);
+    const summaryPath = join(repository.brainDirectory(brain.id), "snapshots", `${snapshot.id}.meta.json`);
+    const summary = JSON.parse(await readFile(summaryPath, "utf8"));
+    summary.savedContinuation ??= { version: 1, componentPaths: [] };
+    summary.savedContinuation.componentPaths.push("engine/ultra-connected-origin.json");
+    await writeFile(join(base, "engine", "ultra-connected-origin.json"), "{}");
+    await writeFile(summaryPath, JSON.stringify(summary));
+    await expect(repository.restoreSnapshot(brain.id, snapshot.id)).rejects.toThrow(/unrelated native merged origin/i);
+    expect(await readFile(join(repository.brainDirectory(brain.id), "engine", "brain.json"))).toEqual(before);
   });
 
   it.each(["current", "origin"] as const)(

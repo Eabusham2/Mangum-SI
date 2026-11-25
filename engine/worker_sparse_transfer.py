@@ -29,7 +29,7 @@ class WorkerSparseTransfer:
                 policy.require_disk(size * 2, label)
                 if storage is not None:
                     import shutil
-                    floor = max(20 * (1 << 30), int(policy.disk_reserve_bytes))
+                    floor = max(0, int(policy.configured_disk_reserve))
                     if shutil.disk_usage(storage).free - size * 2 < floor:
                         raise OSError("Sparse transfer waits for its actual destination drive reserve")
             yield cancelled, reserve

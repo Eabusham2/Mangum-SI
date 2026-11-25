@@ -30,11 +30,19 @@ function sameRendererDocument(requestingUrl?: string, currentUrl?: string): bool
   }
 }
 
+/** A device fix is allowed only while an approved main-owned one-shot request is pending. */
+export function allowTrustedStudioLocation(request: Omit<StudioMediaPermissionRequest, "mediaTypes"> & { approvedRequestPending: boolean }): boolean {
+  return request.permission === "geolocation" && request.approvedRequestPending && request.isMainFrame &&
+    request.trustedWebContentsId !== undefined && request.requestingWebContentsId === request.trustedWebContentsId &&
+    sameRendererDocument(request.requestingUrl, request.currentRendererUrl);
+}
+
 /**
  * The studio's default Electron session denies every permission except an
  * explicit microphone/camera request made by the loaded top-level studio
  * renderer. Subframes, navigated pages, empty/unknown device sets, and every
- * other permission stay denied. Chromium and the OS still present their
+ * other permission stay denied by this media helper. The separate location
+ * gate additionally requires a live approved one-shot request. Chromium and the OS still present their
  * device choices when the person starts Live Voice or Live Perception.
  */
 export function allowTrustedStudioMedia(

@@ -23,6 +23,7 @@ val prepareOmniComplianceAssets by tasks.registering(Sync::class) {
 android {
     namespace = "ai.omniagi.companion"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "ai.omniagi.companion"
@@ -54,6 +55,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     sourceSets.getByName("main").assets.srcDir(generatedComplianceAssets)
+    sourceSets.getByName("test").java.setSrcDirs(
+        listOf(repositoryRoot.resolve("tests/mobile/android/unit/java"))
+    )
+    sourceSets.getByName("androidTest").java.setSrcDirs(
+        listOf(repositoryRoot.resolve("tests/mobile/android/instrumented/java"))
+    )
     packaging {
         // Preserve dependency license resources. Omni's complete, canonical
         // notice set is also embedded under assets/legal for deterministic

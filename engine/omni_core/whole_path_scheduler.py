@@ -14,15 +14,16 @@ import uuid
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 
+from .acceleration import acceleration_enabled
 from .operation_auto_registry import PRIVATE_OPERATION
-from .whole_path_execution import comparison_key, digest
+from .whole_path_execution import comparison_key, digest, select_issued_whole_path
 
 _CURRENT = ContextVar("omni_actual_owned_whole_path", default=None)
 _WORLD_BARRIER = ContextVar("omni_actual_world_effect_barrier", default=0)
 _CHOICE = ContextVar("omni_actual_prepared_operation_choice", default=None)
 _QUALIFICATION_GATE = ContextVar("omni_actual_request_qualification_gate", default=None)
 _WORK = {"chat", "resume_chat", "resume_inherited_chat", "consolidate_chat_learning", "learn_action_result",
-    "learn_tool_route_outcome", "learn_capability_pack", "rebind_learning_source", "train", "ingest", "idle_cycle",
+    "learn_tool_route_outcome", "learn_capability_pack", "rebind_learning_source", "train", "ingest", "teach_fact", "idle_cycle",
     "feedback", "observe_packet", "generate_modality", "generate_neural_speech", "full_merge_activate_ingestion",
     "evolution_propose", "evolution_evaluate", "evolution_promote", "evolution_rollback", "checkpoint", "snapshot",
     "evolution.propose", "evolution.evaluate", "evolution.promote", "evolution.rollback"}
@@ -35,7 +36,7 @@ def current_owned_path():
 
 
 def qualification_allowed():
-    if PRIVATE_OPERATION.get() or _WORLD_BARRIER.get(): return False
+    if not acceleration_enabled() or PRIVATE_OPERATION.get() or _WORLD_BARRIER.get(): return False
     gate = _QUALIFICATION_GATE.get()
     try: return gate is None or bool(gate())
     except Exception: return False
@@ -138,7 +139,7 @@ def owned_operation_choice(controller, prepared_identity, exact_candidate):
 def owned_request_path(brain, operation, request_id):
     controller = getattr(brain, "_native_operation_auto", None)
     scheduler = getattr(getattr(controller, "ops", None), "whole_path_scheduler", None)
-    if operation not in _WORK or scheduler is None or not scheduler.ops.armed():
+    if not acceleration_enabled() or operation not in _WORK or scheduler is None or not scheduler.ops.armed():
         token = _CURRENT.set(None)
         try: yield
         finally: _CURRENT.reset(token)
@@ -166,10 +167,11 @@ def owned_memory_effect(stage):
     return decorate
 
 
-def select_complete_operation(controller, receipts, *, selector, **kwargs):
+def select_complete_operation(controller, receipts, *, selector, issued=None, **kwargs):
     scheduler = getattr(controller.ops, "whole_path_scheduler", None)
-    if scheduler is None: return selector(receipts, **kwargs)
-    return scheduler.select(receipts, selector=selector, **kwargs)
+    select = selector if scheduler is None else functools.partial(scheduler.select, selector=selector)
+    if issued is None: return select(receipts, **kwargs)
+    return select_issued_whole_path(receipts, selector=select, issued=issued, **kwargs)
 
 
 class _Path:
@@ -379,3 +381,8 @@ class WholePathScheduler:
             result["aggregateScheduleRefused"] = type(error).__name__ + ":" + str(error)
             result["proposalSha256"] = digest({key: value for key, value in result.items() if key != "proposalSha256"})
             return result
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

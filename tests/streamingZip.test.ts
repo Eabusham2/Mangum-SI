@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -73,6 +73,45 @@ describe("streaming ZIP/ZIP64 container", () => {
         { name: "../outside.bin", contents: Buffer.from([1]) }
       ])
     ).rejects.toThrow(/Unsafe path/);
+  });
+
+  it("keeps archive bytes identical across streamed CRC blocks and a short tail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-streaming-checksum-"));
+    roots.push(root);
+    const payload = Buffer.alloc(256 * 1024 + 23);
+    for (let i = 0; i < payload.length; i++) payload[i] = ((37 * i) ^ (i >>> 7)) & 0xff;
+    const sourcePath = join(root, "payload.bin");
+    await writeFile(sourcePath, payload);
+    const streamedPath = join(root, "streamed.omni");
+    const inMemoryPath = join(root, "in-memory.omni");
+    await writeStreamingZip(streamedPath, [{ name: "data.bin", sourcePath }]);
+    await writeStreamingZip(inMemoryPath, [{ name: "data.bin", contents: payload }]);
+    expect((await readFile(streamedPath)).equals(await readFile(inMemoryPath))).toBe(true);
+    const extracted = await extractStreamingZip(streamedPath, join(root, "extracted"));
+    expect((await readFile(extracted.entries.get("data.bin")!.path)).equals(payload)).toBe(true);
+  });
+
+  it("retires its private export folder when the output file cannot be opened", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-streaming-open-error-"));
+    roots.push(root);
+    const destination = join(root, "x".repeat(277) + ".omni");
+    await expect(writeStreamingZip(destination, [{ name: "source.txt", contents: Buffer.from("fixture") }]))
+      .rejects.toThrow();
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it("retires its private import folder when the selected archive disappears before opening", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-streaming-input-open-error-"));
+    roots.push(root);
+    const chosen = join(root, "chosen.omni");
+    const moved = join(root, "moved.omni");
+    const staging = join(root, "extract");
+    await writeStreamingZip(chosen, [{ name: "source.txt", contents: Buffer.from("fixture") }]);
+    await expect(extractStreamingZip(chosen, staging, {
+      checkDisk: async () => { await rename(chosen, moved); }
+    })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readdir(staging)).toEqual([]);
+    expect(await readFile(moved)).not.toHaveLength(0);
   });
 
   it("reads a ZIP64 end record without materializing a central directory", async () => {

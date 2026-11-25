@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { splitPublicReplyAtActions, verifyReplyActionLocations, type PublicReplySource } from "../src/renderer/src/chatReplyProjection";
+import { liveReplyVerificationExtent, splitPublicReplyAtActions, stillMatchesVerifiedReplyPrefix,
+  verifyReplyActionLocations, type PublicReplySource, type VerifiedReplyLocation } from "../src/renderer/src/chatReplyProjection";
 import type { ActionEvent } from "../src/shared/types";
 
 const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -32,6 +33,40 @@ describe("exact public-reply action projection", () => {
     expect((await verifyReplyActionLocations("owner", [source()], [ponder], hash)).size).toBe(0);
     expect((await verifyReplyActionLocations("owner", [{ ...value, turnId: "other" }], [ponder], hash)).size).toBe(0);
     expect((await verifyReplyActionLocations("owner", [value], [action("bound")], hash)).size).toBe(0);
+  });
+
+  it("keeps live verification inputs stable after the last anchor while retaining the whole displayed reply", async () => {
+    const opening = "A🧠";
+    const live = action("live", opening, true), saved = action("saved");
+    const foreign = { ...action("foreign", "unrelated", true), brainId: "another brain" };
+    const extent = liveReplyVerificationExtent("owner", "turn", [live, saved, foreign]);
+    expect(extent).toBe(opening.length + 1);
+    expect(liveReplyVerificationExtent("owner", "turn", [saved, foreign])).toBe(0);
+    let proofText: string | undefined, digestCalls = 0;
+    let previous = new Map<string, VerifiedReplyLocation>();
+    const sha = async (value: string) => { digestCalls += 1; return hash(value); };
+    for (const full of [opening, `${opening} `, `${opening} body`, `${opening} body continues.`]) {
+      const nextProofText = full.slice(0, extent);
+      if (nextProofText !== proofText) {
+        proofText = nextProofText;
+        previous = await verifyReplyActionLocations("owner", [source(), source(proofText, true)], [live, saved, foreign], sha);
+      }
+      expect(previous).toEqual(await verifyReplyActionLocations("owner", [source(), source(full, true)], [live, saved, foreign], hash));
+      const split = splitPublicReplyAtActions(full, [live], new Map([["live", previous.get("live")!.utf16Offset]]));
+      expect(split.pieces.flatMap(piece => piece.kind === "text" ? [piece.text] : []).join("")).toBe(full);
+    }
+    expect(digestCalls).toBe(4); // Two real prefix states; no new SHA work for the following frames.
+  });
+
+  it("retires a previously valid live anchor when the next unit completes a surrogate pair", async () => {
+    const left = "A\ud83e", completed = `${left}\udde0 rest of the reply`;
+    const event = action("at split", left, true), extent = liveReplyVerificationExtent("owner", "turn", [event]);
+    const prior = source(left.slice(0, extent), true), next = source(completed.slice(0, extent), true);
+    expect((await verifyReplyActionLocations("owner", [prior], [event], hash)).has(event.id)).toBe(true);
+    expect(stillMatchesVerifiedReplyPrefix(next, prior, left.length)).toBe(false);
+    expect((await verifyReplyActionLocations("owner", [next], [event], hash)).has(event.id)).toBe(false);
+    expect(stillMatchesVerifiedReplyPrefix(source(`${left}x`, true), prior, left.length)).toBe(true);
+    expect(stillMatchesVerifiedReplyPrefix({ ...prior, turnId: "other" }, prior, left.length)).toBe(false);
   });
 
   it("rejects wrong brain/turn/message identities and unchanged-looking but different text", async () => {

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { validateScheduledAutomationReference } from "./automationFormat";
 import type { ClockPage, ClockPageQuery, ScheduleRecord, ScheduledOccurrence, StopwatchLap, StopwatchRecord } from "../shared/clock";
 import { sqliteFilename } from "./sqliteFilename";
+import { validateTriggerWatchRuntime, validateTriggerWatchSpec } from "../shared/triggers";
 
 export const CLOCK_RELATIVE_PATH = "clock/workspace.sqlite3";
 export const clockHash = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -45,6 +46,11 @@ export function validateScheduleRecord(value: unknown, brainId: string): Schedul
   if (row.repeatMs !== undefined) clockMilliseconds(row.repeatMs, 1);
   if (row.kind === "event") clockText(row.eventKey, "an event key");
   else if (row.dueAt === undefined) throw new Error("A timed schedule has no deadline.");
+  if (row.trigger !== undefined) {
+    validateTriggerWatchSpec(row.trigger);
+    if (row.kind !== "event" || row.eventKey !== `trigger.${row.id}`) throw new Error("A watch must retain its own event namespace.");
+  }
+  if (row.watchRuntime !== undefined) { if (row.trigger === undefined) throw new Error("Watch state has no trigger owner."); validateTriggerWatchRuntime(row.watchRuntime); }
   return row as unknown as ScheduleRecord;
 }
 export function validateStopwatchRecord(value: unknown, brainId: string): StopwatchRecord {
@@ -91,7 +97,9 @@ export class ClockStore {
           CREATE TABLE IF NOT EXISTS laps(watch_id TEXT NOT NULL,number INTEGER NOT NULL,elapsed_ms REAL NOT NULL,lap_ms REAL NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(watch_id,number));
           CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY,sha256 TEXT NOT NULL,result TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS rates(turn_id TEXT PRIMARY KEY,payload TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS events(event_key TEXT NOT NULL,event_id TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(event_key,event_id));`);
+          CREATE TABLE IF NOT EXISTS events(event_key TEXT NOT NULL,event_id TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(event_key,event_id));
+          CREATE TABLE IF NOT EXISTS watch_items(schedule_id TEXT NOT NULL,generation TEXT NOT NULL,source_revision TEXT NOT NULL,item_id TEXT NOT NULL,sha256 TEXT NOT NULL,matched INTEGER NOT NULL,PRIMARY KEY(schedule_id,generation,source_revision,item_id));
+          CREATE TABLE IF NOT EXISTS watch_observations(schedule_id TEXT NOT NULL,generation TEXT NOT NULL,observation_id TEXT NOT NULL,sha256 TEXT NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(schedule_id,generation,observation_id));`);
         db.prepare("INSERT OR IGNORE INTO meta VALUES('format','omni-clock-workspace-1')").run();
         db.prepare("INSERT OR IGNORE INTO meta VALUES('brainId',?)").run(brainId);
       }

@@ -8,7 +8,7 @@ import type { BrainStorageOperationEvent } from "../src/shared/types";
 
 it("renders nonterminal 99 percent with measured elapsed and a phase estimate instead of false completion", () => {
   const html = renderToStaticMarkup(<BuildProgressStatus progress={{ sequence: 9, phase: "packing", progress: 1, label: "Packing", elapsedMs: 30000 }} />);
-  expect(html).toContain("99%"); expect(html).toContain("30s elapsed"); expect(html).toContain("Estimating remaining time · Packing");
+  expect(html).toContain("99.99%"); expect(html).toContain("30s elapsed"); expect(html).toContain("Estimating remaining time · Packing");
   expect(html).not.toContain("Durably complete");
   const storage = { state: "running", phase: "finalizing", elapsedMs: 60000 } as BrainStorageOperationEvent;
   expect(renderToStaticMarkup(<dl><StorageOperationTiming operation={storage} /></dl>)).toContain("Estimating remaining time · Finalizing");

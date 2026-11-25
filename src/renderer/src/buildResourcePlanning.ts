@@ -1,3 +1,6 @@
+import { INITIAL_WEB_CRAWL_RESERVE_BYTES } from "../../shared/buildLearningMaterial";
+export { INITIAL_WEB_CRAWL_RESERVE_BYTES } from "../../shared/buildLearningMaterial";
+
 export const GIB_BYTES = 1_073_741_824;
 
 /**
@@ -5,8 +8,6 @@ export const GIB_BYTES = 1_073_741_824;
  * never enters the device planner as zero; the shared pool can then grow or
  * pause transactionally as the persisted frontier discovers more material.
  */
-export const INITIAL_WEB_CRAWL_RESERVE_BYTES = GIB_BYTES;
-
 export interface BuildResourcePlanningInput {
   kind: string;
   bytes?: number;
@@ -23,3 +24,4 @@ export function plannedTrainingSourceBytes(
     return total + (Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes) : 0);
   }, 0);
 }
+

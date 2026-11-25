@@ -52,7 +52,7 @@ CPU-tile route; unsupported native CUDA remains visibly unsupported.
 Separate transfer-rate identity checks retain measurements only for the same
 physical interface/route and never overwrite fresher readings. They do not
 prove a device's speed. The corrected int64/contact-state accounting and native
-consumer evidence remain in `device-source-readiness.md`.
+consumer contracts are described in [device resources](device-resources.md).
 
 ## Numbered native Electron UI flow
 

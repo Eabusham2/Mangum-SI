@@ -1,6 +1,8 @@
 """Pure arithmetic inventory and canonical trusted native shape descriptors.
 
-No Torch, model constructor, data read, or quality/throughput measurement.
+Legacy arithmetic imports no Torch/model constructor or measurement. Basic6
+validation lazily derives actual metadata-only constructor plans (Torch type
+imports, never neural root allocation), rather than reusing legacy counts.
 Packed bytes use the actual projection row layout, including skinny biases.
 """
 
@@ -35,7 +37,8 @@ def packed_learning_scratch_bytes(rows: int, width: int) -> int:
 
 
 def native_core_inventory(shape: Mapping[str, Any], router_storage_layout=None,
-                          inventory_version: int = NATIVE_INVENTORY_VERSION) -> dict[str, int]:
+                          inventory_version: int = NATIVE_INVENTORY_VERSION,
+                          observe_projection=None) -> dict[str, int]:
     if type(inventory_version) is not int or inventory_version not in {1, 2}:
         raise ValueError("unsupported native inventory version")
     weighted = inventory_version == 2
@@ -54,6 +57,12 @@ def native_core_inventory(shape: Mapping[str, Any], router_storage_layout=None,
         counts["maximumUpdateScratchBytes"] = 0
 
     def matrix(width, rows, bias=0, *, table=False, repeat=1):
+        # A trusted Ultra sizing consumer can reuse the actual constructor
+        # layout rather than duplicating it. No v1/v2 inventory field, count
+        # or canonical descriptor hash changes when this observer is omitted.
+        if observe_projection is not None:
+            observe_projection({"inputFeatures": width, "outputFeatures": rows,
+                                "biasColumns": bias, "table": table, "repeat": repeat})
         parameters = width * rows + bias
         packed = rows * ((width + 3) // 4) + (bias + 3) // 4
         counts["logicalParameters"] += repeat * parameters
@@ -181,28 +190,12 @@ def native_core_inventory(shape: Mapping[str, Any], router_storage_layout=None,
     return counts
 
 
-def native_architecture_sha256(descriptor: Mapping[str, Any]) -> str:
-    payload = {key: value for key, value in descriptor.items() if key != "sha256"}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
-
-
-def validate_native_architecture(descriptor: Mapping[str, Any]) -> dict[str, Any]:
-    if (not isinstance(descriptor, Mapping) or descriptor.get("format") != "omni-main-selected-native-architecture"
-        or type(descriptor.get("formatVersion")) is not int or descriptor.get("formatVersion") not in {1, 2}):
-        raise ValueError("invalid main-selected native architecture descriptor")
-    if descriptor.get("architecture") != "OmniCortex" or descriptor.get("externalPretrainedWeights") is not False:
-        raise ValueError("native architecture cannot name external/foundation weights")
-    if "foundationModelId" in descriptor or "foundation_model_id" in descriptor:
-        raise ValueError("native architecture cannot name external/foundation weights")
-    shape = descriptor.get("shape")
-    inventory = descriptor.get("inventory")
-    if not isinstance(shape, Mapping) or not isinstance(inventory, Mapping):
-        raise ValueError("native architecture shape/inventory is missing")
+def validate_native_shape(shape: Mapping[str, Any]) -> dict[str, Any]:
+    """One constructor-shape contract shared by every descriptor version."""
     required = ("dModel", "layers", "feedForward", "nHeads", "vsaDimensions", "routerNeurons",
                 "modalityChannels", "imageSize", "audioSamples", "videoFrames", "workingMemoryItems",
                 "workspaceLatents", "vocabSize")
-    if any(isinstance(shape.get(key), bool) or not isinstance(shape.get(key), int)
+    if not isinstance(shape, Mapping) or any(isinstance(shape.get(key), bool) or not isinstance(shape.get(key), int)
            or not 1 <= shape[key] <= (1 << 53) - 1 for key in required):
         raise ValueError("native architecture shape must contain positive safe integers")
     if set(shape) != {*required, "liquidMode"}:
@@ -214,6 +207,40 @@ def validate_native_architecture(descriptor: Mapping[str, Any]) -> dict[str, Any
         or shape.get("liquidMode") not in {"cfc", "ltc"}
         or shape["workspaceLatents"] != max(8, shape["workingMemoryItems"] // 4)):
         raise ValueError("native architecture shape violates the constructor contract")
+    return dict(shape)
+
+
+def native_architecture_sha256(descriptor: Mapping[str, Any]) -> str:
+    payload = {key: value for key, value in descriptor.items() if key != "sha256"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def validate_native_architecture(descriptor: Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] == 7:
+        from .basic_connected_layout import validate_basic_connected_architecture
+        return validate_basic_connected_architecture(descriptor)
+    if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] == 6:
+        from .basic_native_architecture import validate_basic_native_architecture
+        return validate_basic_native_architecture(descriptor)
+    if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] == 5:
+        from .standard_native_architecture import validate_standard_native_architecture
+        return validate_standard_native_architecture(descriptor)
+    if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] in {3, 4}:
+        from .ultra_native_architecture import validate_ultra_native_architecture
+        return validate_ultra_native_architecture(descriptor)
+    if (not isinstance(descriptor, Mapping) or descriptor.get("format") != "omni-main-selected-native-architecture"
+        or type(descriptor.get("formatVersion")) is not int or descriptor.get("formatVersion") not in {1, 2}):
+        raise ValueError("invalid main-selected native architecture descriptor")
+    if descriptor.get("architecture") != "OmniCortex" or descriptor.get("externalPretrainedWeights") is not False:
+        raise ValueError("native architecture cannot name external/foundation weights")
+    if "foundationModelId" in descriptor or "foundation_model_id" in descriptor:
+        raise ValueError("native architecture cannot name external/foundation weights")
+    shape = descriptor.get("shape")
+    inventory = descriptor.get("inventory")
+    if not isinstance(shape, Mapping) or not isinstance(inventory, Mapping):
+        raise ValueError("native architecture shape/inventory is missing")
+    validate_native_shape(shape)
     sizing_value = descriptor.get("sizing")
     actual = native_core_inventory(shape, sizing_value.get("routerStorageLayout") if isinstance(sizing_value, Mapping) else None,
                                    inventory_version=descriptor["formatVersion"])

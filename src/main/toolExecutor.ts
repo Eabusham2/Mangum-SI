@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { MapAdapterError, type MapsService } from "./mapsService";
+import { CalendarEffectError, type CalendarService } from "./calendarService";
 import { MapBasemapError, type MapBasemapService } from "./mapBasemapService";
 import { McpTaskCustodyError, mcpTaskReceiptFromFailure } from "./mcpTaskFailure";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -7,6 +8,12 @@ import { isUtf8 } from "node:buffer";
 import { FileToolEffectError, type FileToolService } from "./fileToolService";
 import { normalizeConceptIdView } from "../shared/conceptIdView";
 import { isNativeCandidateKind } from "../shared/nativeCandidateTool";
+import { isNativeUnlearningAction } from "../shared/nativeUnlearning";
+import { checkedVoiceTranscriptText, VOICE_TRANSCRIPT_ACTION, VOICE_TRANSCRIPT_TOOL, type VoiceTranscriptReceipt } from "../shared/voiceTranscript";
+import { SIDE_CHAT_TOOL } from "../shared/sideChat";
+import { automationCanonical } from "./automationFormat";
+import { ModelToolPublicationError } from "./modelToolService";
+import { publishedPonderHistoryFields } from "./historyPonderReports";
 import {
   lstat,
   mkdir,
@@ -39,6 +46,9 @@ import type {
 } from "../shared/types";
 import { requireDiskWrite } from "./diskSpace";
 import type { BrainStorageOperationHooks } from "./brainStorageOperations";
+import { AgentForkCapacityError, type AgentForkLease, type AgentForkService } from "./agentForkService";
+import { AgentChildOutput, AgentParentOutputPending, AgentParentOutputScope, requireAgentParentActionContext,
+  requireAgentParentOutputScope } from "./agentOutputTransfer";
 import {
   assertSafeRemoteUrl,
   readResponseBounded,
@@ -71,13 +81,16 @@ import {
   type DeviceInputResult
 } from "./deviceInput";
 import { withBrainWrite } from "./brainWriteCoordinator";
-import { persistAuthorizedToolIntent } from "./toolIntentJournal";
+import { persistAuthorizedToolIntent, nativeToolInvocationSha256, originalAuthorizedToolIntentReceipt } from "./toolIntentJournal";
+import { requireWellFormedAgentObjective, type AgentOperationPlan } from "./agentOperationJournal";
 import type { ToolPreferencesStore } from "./toolPreferences";
 import type { UserQuestionService } from "./userQuestions";
 import type { UserQuestionRequest } from "../shared/userQuestions";
 import type { LearningCoordinator } from "./learningCoordinator";
 import type { SpecificLearnRequest, FactCheckRequest, FactCheckReviewRequest, LearningTaskSteerRequest } from "../shared/learning";
-import type { LearningExecutionContext, ToolExecutionContext } from "./learningExecutionContext";
+import type { AwaitNativeCandidateReplyCommit, LearningExecutionContext, ToolExecutionContext } from "./learningExecutionContext";
+import { requireBestWorkDeferredEffect, type BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
+import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
 import { decideWebSource, normalizeLearningUrl, publicationFromHtml, webUrlWithinScope } from "./webLearningPolicy";
 import type {
   PluginApprovalReview,
@@ -85,6 +98,7 @@ import type {
 } from "../shared/plugins";
 import { AssemblyExecutionError } from "./assemblyRuntime";
 import { ProcessMemoryOperationError } from "./processMemoryBridge";
+import { ProcessMemoryWorkspaceError } from "./processMemoryWorkspace";
 import { ClipboardOperationError } from "./clipboardService";
 import { htmlImageCandidates, searchImageCandidates } from "./webImageReferences";
 import { ActionReviewer, actionReviewerProposalSha256, type ActionReviewerProposal } from "./actionReviewer";
@@ -92,6 +106,19 @@ import type { ActionReviewerApprovalReview } from "../shared/actionReviewer";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import { checkedApiTeacherToolCommand, executeApiTeacherTool, type ApiTeacherToolService } from "./apiTeacherTool";
 import type { SystemStatsSnapshot } from "../shared/systemStats";
+import { ELEVATION_PERMISSION_ID } from "../shared/elevation";
+import { ElevationOperationError, SystemElevationService } from "./elevationService";
+import type { ActiveModeToolService } from "./activeModeTool";
+import type { ChatWorkspaceControlService } from "./chatWorkspaceControlService";
+import { studioSettingsReviewFingerprint, type StudioSettingsService } from "./studioSettingsService";
+import { AdobeDocumentEffectError, type AdobeDocumentService } from "./adobeDocumentService";
+import { CreativeCloudEffectError, type CreativeCloudService } from "./creativeCloudService";
+import { adobeRequiredToolIds } from "../shared/adobeDocuments";
+import { creativeCloudRequiredToolIds } from "../shared/creativeCloud";
+import type { IntegrationResources } from "./integrationResources";
+import { beginUltraToolDispatch, finishUltraToolDispatch } from "./ultraToolTiming";
+import type { LinkedObsidianVaultService } from "./linkedObsidianVault";
+import { profileRecord } from "../shared/userProfile";
 
 export interface ExternalToolBridge {
   hasTool(toolId: string): boolean;
@@ -103,6 +130,8 @@ export interface ExternalToolBridge {
     callerBrainId?: string,
     context?: Partial<Pick<ToolExecutionContext, "chatTurnId" | "actionEventId" | "mcpAppViewId">> & {
       requestId?: string; requireCurrentPermission?: () => Promise<void>
+      /** Main-only: the current dispatcher lease includes inherited policy. */
+      permissionCeilingValidated?: true;
     }
   ): Promise<unknown>;
 }
@@ -110,6 +139,13 @@ export interface ExternalToolBridge {
 export interface CustomToolResolver {
   /** Non-plugin tools return undefined; unavailable plugin tools reject visibly. */
   resolve(invocation: ToolInvocation): Promise<PluginResolvedInvocation | undefined>;
+}
+
+/** Model-authored additions stay inert until one exact human approval. */
+export interface ModelToolService {
+  prepare(brainId: string, args: Record<string, unknown>, action?: "create" | "activate"): Promise<unknown>;
+  execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string,
+    signal: AbortSignal, requireCurrentPermission: () => Promise<void>): Promise<unknown>;
 }
 
 export interface AutomationToolService {
@@ -122,7 +158,8 @@ export interface AutomationToolService {
   ): Promise<unknown>;
 }
 export interface ProcessMemoryToolService {
-  execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string, signal: AbortSignal): Promise<unknown>;
+  execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string, signal: AbortSignal,
+    assertCurrent?: () => Promise<void>, nativeOwner?: { turnId: string; neuralActionId: string }): Promise<unknown>;
 }
 export interface ClipboardToolService {
   execute(brainId: string, toolId: "studio.clipboard" | "system.clipboard", action: string,
@@ -208,9 +245,41 @@ interface Approval {
   expiresAt: number;
 }
 
-interface PermissionDecision {
+export interface PermissionDecision {
   level: ToolPermissionLevel;
   revision: string;
+}
+
+export interface AgentChatRunnerContext {
+  parentBrainId: string;
+  rootBrainId: string;
+  bestWorkEnabled: boolean;
+  bestWorkExplorationBranches: number;
+  /** Main-issued transfer owner; never copied from model arguments. */
+  output?: AgentChildOutput;
+}
+export type AgentChildRunResult = ChatResult | AgentChildOutput | {
+  state: "parked";
+  forkId: string;
+  turnId: string;
+  reason: string;
+  checkpointId?: string;
+};
+
+/** Readable correlations are not authority: only the private row issuer is. */
+export interface AgentParentExecution {
+  readonly executor: ToolExecutor; readonly service: BrainService; readonly executionId: string; readonly requestId: string;
+  readonly parentBrainId: string; readonly parentTurnId: string; readonly parentActionEventId: string;
+  readonly parentNativeActionId: string | null;
+}
+type AgentExecutionState = { row?: object; invocation?: ToolInvocation; context?: ToolExecutionContext;
+  scope?: AgentParentOutputScope; intentPath?: string; intentSha256?: string; operationPlan?: AgentOperationPlan; dispatchCurrent?: () => Promise<void>;
+  retained: boolean; retired: boolean; leases: Set<AgentForkLease> };
+const agentParentExecutions = new WeakMap<AgentParentExecution, AgentExecutionState>();
+export function requireAgentParentExecution(value: AgentParentExecution, scope?: AgentParentOutputScope): void {
+  const state = agentParentExecutions.get(value);
+  if (!state?.row || !(value.executor instanceof ToolExecutor)) throw new Error("Agent parent execution has no private authorized ToolExecutor issuer.");
+  value.executor.requireAgentParentExecutionRow(value, state.row, scope);
 }
 
 class ToolDispatchFailure extends Error {
@@ -254,6 +323,12 @@ interface SourceEditLineageRecord {
 
 function sha256(contents: Buffer | string): string {
   return createHash("sha256").update(contents).digest("hex");
+}
+
+function modelToolReviewFingerprint(review: unknown): string {
+  const serialized = JSON.stringify(review);
+  if (serialized === undefined) throw new Error("Model-tool approval review must contain its exact JSON definition.");
+  return sha256(automationCanonical(JSON.parse(serialized)));
 }
 
 function argumentString(
@@ -372,14 +447,18 @@ function boundedTimeout(value: unknown, fallback = 60_000): number {
 
 function riskyInvocation(toolId: string, action: string): boolean {
   return (
-    (["system.files", "windows.files"].includes(toolId) && ["write", "materialize-task"].includes(action)) ||
-    ["system.shell", "windows.powershell"].includes(toolId) ||
+    (["system.files", "windows.files"].includes(toolId) && ["write", "materialize-task", "attach"].includes(action)) ||
+    (toolId === "user.vault" && action === "write") ||
+    (["system.shell", "windows.powershell"].includes(toolId) && action === "run") ||
     toolId === "code.execute" ||
     (toolId === "data.distill-local" && ["start", "resume"].includes(action)) ||
     (toolId === "data.distill-api" && ["start", "resume", "discover-models"].includes(action)) ||
+    (toolId === "adobe.document" && ["submit", "export-file"].includes(action)) ||
+    (toolId === "adobe.creative-cloud" && ["create-library", "rename-library", "create-color", "archive-element"].includes(action)) ||
     (toolId === "brain.substrate" && action === "apply") ||
+    (toolId === "studio.resources" && action === "apply") ||
     (toolId === "system.clipboard" && ["read", "write", "clear"].includes(action)) ||
-    (toolId === "system.memory" && ["attach", "regions", "read", "write"].includes(action)) ||
+    (toolId === "system.memory" && ["attach", "regions", "read", "write", "capture", "context", "write-snapshot"].includes(action)) ||
     (["runtime.sandbox", "runtime.vm"].includes(toolId) && ["create", "load", "run", "stop"].includes(action)) ||
     (toolId === "code.assembly" && ["compile", "run"].includes(action)) ||
     toolId === "browser.automation" ||
@@ -396,6 +475,22 @@ function canonicalSystemInvocation(invocation: ToolInvocation): ToolInvocation {
       ? "system.shell"
       : invocation.toolId;
   return toolId === invocation.toolId ? invocation : { ...invocation, toolId };
+}
+
+/** Additional current host policies are ANDed, never substituted for the tool grant. */
+export function supplementalPermissionIds(invocation: ToolInvocation): string[] {
+  if (invocation.toolId === "studio.configure" && typeof invocation.arguments.operation === "string" && invocation.arguments.operation.startsWith("profile."))
+    return ["user.info"];
+  if (invocation.toolId === "user.vault" && invocation.action !== "status") return ["system.files"];
+  if (invocation.toolId === "adobe.document") return adobeRequiredToolIds(invocation.action).filter(id => id !== invocation.toolId);
+  if (invocation.toolId === "adobe.creative-cloud") return creativeCloudRequiredToolIds(invocation.action).filter(id => id !== invocation.toolId);
+  return ["system.shell", "windows.powershell"].includes(invocation.toolId) && invocation.action === "run" && invocation.arguments.elevated === true
+    ? [ELEVATION_PERMISSION_ID]
+    : [];
+}
+
+function supplementedAuthority(revision: string, additional: readonly { toolId: string; level: ToolPermissionLevel; revision: string }[]): string {
+  return additional.length ? sha256(JSON.stringify({ primary: revision, supplementalPermissions: additional })) : revision;
 }
 
 function toolCancellationError(): Error {
@@ -693,6 +788,8 @@ export function parsePublicSearchRss(value: string, limit = 10): PublicSearchRes
 }
 
 export class ToolExecutor {
+  private sideChatOpener?: (brainId: string, question?: string) => Promise<{ sideChatId: string; opened: true }>;
+  setSideChatOpener(opener: NonNullable<ToolExecutor["sideChatOpener"]>): void { this.sideChatOpener = opener; }
   private actionReviewer?: ActionReviewer;
   private disposeActionReviewerSubscription?: () => void;
   /** Trusted main composition only. An adviser never receives tool authority. */
@@ -706,6 +803,7 @@ export class ToolExecutor {
   private invalidateReviewerState(brainId?: string): void {
     void this.sparseSubstrateService?.authorityChanged?.(brainId).catch(() => undefined);
     void this.nativeCandidateToolService?.authorityChanged?.(brainId).catch(() => undefined);
+    void this.nativeUnlearningService?.authorityChanged?.(brainId).catch(() => undefined);
     for (const [token, approval] of this.approvals) if (brainId === undefined || approval.brainId === brainId) this.approvals.delete(token);
     for (const execution of this.activeExecutions.values()) if ((brainId === undefined || execution.brainId === brainId) &&
       !execution.dispatchStarted && !execution.controller.signal.aborted) execution.controller.abort(new Error("Reviewer owner/configuration changed before dispatch; review the current action again."));
@@ -716,13 +814,35 @@ export class ToolExecutor {
   setProcessMemoryService(service: ProcessMemoryToolService): void { this.processMemoryService = service; }
   private mapsService?: Pick<MapsService, "execute">;
   setMapsService(service: Pick<MapsService, "execute">): void { this.mapsService = service; }
+  private locationService?: Pick<import("./locationService").LocationService, "execute">;
+  setLocationService(service: NonNullable<ToolExecutor["locationService"]>): void { this.locationService = service; }
+  private calendarService?: Pick<CalendarService, "execute">;
+  setCalendarService(service: NonNullable<ToolExecutor["calendarService"]>, resources: Pick<IntegrationResources, "run">): void {
+    this.calendarService = service; this.integrationResources = resources;
+  }
+  private utilityService?: Pick<import("./utilityService").UtilityService, "execute">;
+  setUtilityService(service: NonNullable<ToolExecutor["utilityService"]>): void { this.utilityService = service; }
   private mapBasemapService?: Pick<MapBasemapService, "execute">;
   setMapBasemapService(service: Pick<MapBasemapService, "execute">): void { this.mapBasemapService = service; }
   private clockService?: import("./clockService").ClockService;
   setClockService(clock: import("./clockService").ClockService): void { this.clockService = clock; }
+  private modelToolService?: ModelToolService;
+  setModelToolService(service: ModelToolService): void { this.modelToolService = service; }
   private learningCoordinator?: LearningCoordinator;
   private localTeacherService?: import("./localTeacherService").LocalTeacherToolService;
   private apiTeacherService?: ApiTeacherToolService;
+  private activeModeService?: ActiveModeToolService;
+  setActiveModeService(service: ActiveModeToolService): void { this.activeModeService = service; }
+  private workspaceControls?: ChatWorkspaceControlService;
+  setWorkspaceControls(service: ChatWorkspaceControlService): void { this.workspaceControls = service; }
+  private studioConfiguration?: StudioSettingsService;
+  setStudioSettingsService(service: StudioSettingsService): void { this.studioConfiguration = service; }
+  private adobeDocuments?: Pick<AdobeDocumentService, "execute">;
+  private creativeCloud?: Pick<CreativeCloudService, "execute">;
+  private integrationResources?: Pick<IntegrationResources, "run">;
+  setAdobeServices(documents: NonNullable<ToolExecutor["adobeDocuments"]>, creativeCloud: NonNullable<ToolExecutor["creativeCloud"]>, resources: NonNullable<ToolExecutor["integrationResources"]>): void {
+    this.adobeDocuments = documents; this.creativeCloud = creativeCloud; this.integrationResources = resources;
+  }
   private systemStatsService?: { snapshot(brainId: string, signal: AbortSignal, requireCurrent: () => Promise<void>): Promise<SystemStatsSnapshot> };
   setApiTeacherService(service: ApiTeacherToolService): void { this.apiTeacherService = service; }
   setSystemStatsService(service: NonNullable<ToolExecutor["systemStatsService"]>): void { this.systemStatsService = service; }
@@ -732,18 +852,134 @@ export class ToolExecutor {
   private nativeCandidateToolService?: Pick<import("./nativeCandidateToolService").NativeCandidateToolService, "execute"> &
     Partial<Pick<import("./nativeCandidateToolService").NativeCandidateToolService, "authorityChanged">>;
   setNativeCandidateToolService(service: NonNullable<ToolExecutor["nativeCandidateToolService"]>): void { this.nativeCandidateToolService = service; }
-  private runtimeAdmissionGuard?: () => void;
+  private weightSpaceToolService?: Pick<import("./weightSpaceToolService").WeightSpaceToolService, "execute">;
+  setWeightSpaceToolService(service: NonNullable<ToolExecutor["weightSpaceToolService"]>): void { this.weightSpaceToolService = service; }
+  private nativeUnlearningService?: Pick<import("./nativeUnlearningService").NativeUnlearningService, "execute"> &
+    Partial<Pick<import("./nativeUnlearningService").NativeUnlearningService, "authorityChanged" | "cancel" | "settle">>;
+  setNativeUnlearningService(service: NonNullable<ToolExecutor["nativeUnlearningService"]>): void { this.nativeUnlearningService = service; }
+  private runtimeAdmissionGuard?: (brainId?: string) => void;
+  private toolPermissionCeiling?: (brainId: string, toolId: string) => Promise<PermissionDecision | undefined>;
+  /** Trusted host inheritance only; never accepts renderer/model grants. */
+  setToolPermissionCeiling(resolve: NonNullable<ToolExecutor["toolPermissionCeiling"]>): void { this.toolPermissionCeiling = resolve; }
   /** Main-only destination policy gate, not a serialized permission token. */
-  setRuntimeAdmissionGuard(guard: () => void): void { this.runtimeAdmissionGuard = guard; }
+  setRuntimeAdmissionGuard(guard: (brainId?: string) => void): void { this.runtimeAdmissionGuard = guard; }
   setLocalTeacherService(service: import("./localTeacherService").LocalTeacherToolService): void { this.localTeacherService = service; }
   setLearningCoordinator(learning: LearningCoordinator): void { this.learningCoordinator = learning; }
   private questionService?: UserQuestionService;
   setQuestionService(questions: UserQuestionService): void { this.questionService = questions; }
-  private agentChatRunner?: (brainId: string, objective: string, signal: AbortSignal, turnId: string) => Promise<ChatResult>;
+  private agentChatRunner?: (brainId: string, objective: string, signal: AbortSignal, turnId: string,
+    context?: AgentChatRunnerContext) => Promise<AgentChildRunResult>;
 
   /** Trusted main composition only; no renderer setter or behavior prompt. */
   setAgentChatRunner(runner: NonNullable<ToolExecutor["agentChatRunner"]>): void {
     this.agentChatRunner = runner;
+  }
+  private agentForkService?: Pick<AgentForkService, "acquire" | "rootFor">;
+  private externalAgentCommand?: (brainId: string, action: string, args: Record<string, unknown>, signal: AbortSignal,
+    current: () => Promise<void>, requestId: string, bestWorkDeferredEffect?: BestWorkDeferredEffect, helperAgentId?: string) => Promise<unknown>;
+  setExternalAgentCommand(command: NonNullable<ToolExecutor["externalAgentCommand"]>): void { this.externalAgentCommand = command; }
+  /** Shared installation-owned family admission; never a renderer option. */
+  setAgentForkService(service: Pick<AgentForkService, "acquire" | "rootFor">): void { this.agentForkService = service; }
+  private agentParentTransferEnabled = false;
+  /** Main composition only; no IPC/config option enables unfinished custody. */
+  setAgentParentTransferEnabled(enabled: boolean): void { this.agentParentTransferEnabled = enabled === true; }
+  private readonly agentParentOutputs = new Map<string, { execution: AgentParentExecution; scope: AgentParentOutputScope; row: object }>();
+  private readonly agentParentForkLeases = new WeakMap<AgentForkLease, AgentParentExecution>();
+  requireAgentParentExecutionRow(execution: AgentParentExecution, row: object, scope?: AgentParentOutputScope): void {
+    const state = agentParentExecutions.get(execution), live = this.activeExecutions.get(execution.executionId),
+      retained = this.agentParentOutputs.get(execution.executionId), invocation = state?.invocation, context = state?.context;
+    if (!state || !invocation || !context || execution.executor !== this || execution.service !== this.service || state.row !== row || state.retired ||
+        scope && state.scope !== scope ||
+        !(live === row && live?.agentParentExecution === execution || state.retained && retained?.row === row && retained.execution === execution && retained.scope === state.scope) ||
+        invocation.brainId !== execution.parentBrainId || invocation.toolId !== "agent.fork" || invocation.action !== "start" ||
+        context.chatTurnId !== execution.parentTurnId || context.actionEventId !== execution.parentActionEventId ||
+        (context.nativeActionId ?? null) !== execution.parentNativeActionId)
+      throw new Error("Agent parent output lost its exact authorized live or retained execution/context.");
+    requireAgentParentActionContext(context);
+  }
+  requireAgentParentOutputCustody(execution: AgentParentExecution, scope: AgentParentOutputScope): void {
+    requireAgentParentOutputScope(scope);
+    const state = agentParentExecutions.get(execution), live = this.activeExecutions.get(execution.executionId),
+      retained = this.agentParentOutputs.get(execution.executionId);
+    if (!state || state.retired || execution.executor !== this || state.scope !== scope ||
+        !(live === state.row && live?.agentParentExecution === execution || state.retained && retained?.execution === execution && retained.scope === scope))
+      throw new Error("Agent output cleanup has another actual retained executor owner.");
+  }
+  agentParentContext(execution: AgentParentExecution, scope?: AgentParentOutputScope): ToolExecutionContext {
+    if (scope) this.requireAgentParentOutputCustody(execution, scope);
+    else requireAgentParentExecution(execution);
+    return agentParentExecutions.get(execution)!.context!;
+  }
+  agentOperationPlan(execution: AgentParentExecution, scope: AgentParentOutputScope): AgentOperationPlan {
+    this.requireAgentParentOutputCustody(execution, scope);
+    const plan = agentParentExecutions.get(execution)?.operationPlan;
+    if (!plan) throw new Error("Agent operation has no privately frozen original request plan.");
+    this.requireAgentOperationPlan(execution, scope, plan); return plan;
+  }
+  requireAgentOperationPlan(execution: AgentParentExecution, scope: AgentParentOutputScope, plan: AgentOperationPlan): void {
+    requireAgentParentExecution(execution, scope);
+    const state = agentParentExecutions.get(execution), args = state?.invocation?.arguments;
+    if (state?.operationPlan !== plan || state.intentPath !== plan.intentPath || state.intentSha256 !== plan.intentSha256 || args !== plan.originalArguments ||
+        Object.keys(args).join(",") !== plan.argumentKeys.join(",") || Object.getOwnPropertySymbols(args).length ||
+        Object.values(Object.getOwnPropertyDescriptors(args)).some(field => !("value" in field)) ||
+        args.objective !== plan.objective || args.workers !== plan.workersArgument || args.bestWorkEnabled !== plan.bestWorkOverride)
+      throw new Error("Agent operation changed its actual original authorized input/worker plan.");
+  }
+  async requireAgentOperationDispatch(execution: AgentParentExecution, scope: AgentParentOutputScope): Promise<void> {
+    requireAgentParentExecution(execution, scope);
+    const state = agentParentExecutions.get(execution);
+    if (!state?.dispatchCurrent || !state.context) throw new Error("Agent operation lost its actual new-dispatch authority.");
+    await state.dispatchCurrent(); requireAgentParentExecution(execution, scope);
+    requireAgentParentActionContext(state.context, true);
+  }
+  retainAgentParentOutput(execution: AgentParentExecution, scope: AgentParentOutputScope): void {
+    requireAgentParentOutputScope(scope); requireAgentParentExecution(execution);
+    const state = agentParentExecutions.get(execution)!;
+    if (state.scope || scope.execution !== execution || this.agentParentOutputs.has(execution.executionId))
+      throw new Error("Agent execution already owns another output transfer.");
+    state.scope = scope;
+    if (!state.row) throw new Error("Agent execution lost its original active row before custody publication.");
+    this.agentParentOutputs.set(execution.executionId, { execution, scope, row: state.row });
+  }
+  discardUnallocatedCheckpointOutput(execution: AgentParentExecution, scope: AgentParentOutputScope): void {
+    scope.requireUnallocatedCheckpointPreparation();
+    const state = agentParentExecutions.get(execution);
+    if (scope.execution !== execution || !state || state.leases.size)
+      throw new Error("Cannot discard a checkpoint batch with an actual acquired child lease.");
+    this.retireAgentParentOutput(execution, scope);
+    state.scope = undefined; // The ordinary terminal failure owns no Scope.
+  }
+  async closeStoppedAgentCheckpointLeases(execution: AgentParentExecution, scope: AgentParentOutputScope): Promise<void> {
+    execution.service.requireStoppedAgentCheckpointOutput(scope);
+    this.requireAgentParentOutputCustody(execution, scope);
+    const state = agentParentExecutions.get(execution)!;
+    if (!state.retained || this.activeExecutions.has(execution.executionId))
+      throw new Error("Stopped checkpoint still owns an active agent batch.");
+    for (const lease of state.leases) {
+      await lease.release({ closeChild: true });
+      state.leases.delete(lease);
+    }
+  }
+  retireAgentParentOutput(execution: AgentParentExecution, scope: AgentParentOutputScope): void {
+    requireAgentParentOutputScope(scope);
+    const state = agentParentExecutions.get(execution), held = this.agentParentOutputs.get(execution.executionId);
+    if (!state || execution.executor !== this || state.scope !== scope || !state.retired && held?.scope !== scope)
+      throw new Error("Agent parent retirement has another actual retained executor owner.");
+    state.retired = true; this.agentParentOutputs.delete(execution.executionId);
+    // Keep only the tiny exact retirement identity for ACK retry. The row and
+    // context otherwise retain the Controller/event/aggregate output graph
+    // even after Core's actual no-future-copy boundary ended its RAM phases.
+    state.row = undefined; state.invocation = undefined; state.context = undefined; state.intentPath = undefined; state.intentSha256 = undefined;
+    state.operationPlan = undefined; state.dispatchCurrent = undefined; state.leases.clear();
+  }
+  requireAgentParentForkLease(execution: AgentParentExecution, lease: AgentForkLease): void {
+    requireAgentParentExecution(execution);
+    if (this.agentParentForkLeases.get(lease) !== execution) throw new Error("Agent output cannot borrow a foreign or reconstructed fork lease.");
+  }
+  agentParentOutputFor(result: ToolExecutionResult): AgentParentOutputScope | undefined {
+    const held = this.agentParentOutputs.get(result.id);
+    if (!held) return undefined;
+    held.scope.requireTerminal(result, result.output); return held.scope;
   }
   private automationService?: AutomationToolService;
   private environmentService?: EnvironmentToolService;
@@ -751,6 +987,19 @@ export class ToolExecutor {
   private taskAttachmentService?: Pick<import("./taskAttachmentService").TaskAttachmentService, "execute"> &
     Partial<Pick<import("./taskContinuationAttachments").TaskContinuationAttachments, "reviewedAccess">>;
   private fileToolService?: FileToolService;
+  private userProfileService?: Pick<import("./userProfileService").UserProfileService, "getUserInfo">;
+  private linkedVault?: Pick<LinkedObsidianVaultService, "status" | "read" | "write" | "accessRevision">;
+  setLinkedVault(service: NonNullable<ToolExecutor["linkedVault"]>): void { this.linkedVault = service; }
+  setUserProfileService(service: Pick<import("./userProfileService").UserProfileService, "getUserInfo">): void {
+    this.userProfileService = service;
+  }
+  private systemAppsService?: { list(brainId: string, signal: AbortSignal, requireCurrentPermission: () => Promise<void>): Promise<unknown> };
+  setSystemAppsService(service: NonNullable<ToolExecutor["systemAppsService"]>): void {
+    this.systemAppsService = service;
+  }
+  private elevationService: Pick<SystemElevationService, "execute" | "capabilities"> = new SystemElevationService();
+  /** Trusted main composition and inert process-fixture injection only. */
+  setElevationService(service: Pick<SystemElevationService, "execute" | "capabilities">): void { this.elevationService = service; }
   setFileToolService(service: FileToolService): void { this.fileToolService = service; }
   private webImageService?: import("./webImageService").WebImageService;
   setWebImageService(service: import("./webImageService").WebImageService): void { this.webImageService = service; }
@@ -795,6 +1044,7 @@ export class ToolExecutor {
       dispatchStarted: boolean;
       settled: Promise<void>;
       resolveSettled(): void;
+      agentParentExecution?: AgentParentExecution;
     }
   >();
 
@@ -833,9 +1083,9 @@ export class ToolExecutor {
     return this.preferencesStore?.get() ?? { approvalTimeoutSeconds: 30 };
   }
 
-  async setPreferences(value: ToolRuntimePreferences): Promise<ToolRuntimePreferences> {
+  async setPreferences(value: ToolRuntimePreferences, options?: { expectedApprovalTimeoutSeconds: number; assertCurrent(): Promise<void> }): Promise<ToolRuntimePreferences> {
     if (!this.preferencesStore) throw new Error("Tool preferences are unavailable.");
-    return this.preferencesStore.set(value);
+    return this.preferencesStore.set(value, options);
   }
 
   async execute(
@@ -845,6 +1095,9 @@ export class ToolExecutor {
     onCompleted?: (result: ToolExecutionResult) => Promise<void>,
     context?: ToolExecutionContext
   ): Promise<ToolExecutionResult> {
+    // Capture before origin/permission/plugin awaits. A later human input can
+    // supersede this invocation even before its saved wait marker exists.
+    const selfWaitEpoch = this.clockService?.getSelfWaitEpoch?.(invocation.brainId);
     // Imported brains can still emit historical protocol IDs. Canonicalize
     // once before permission, approval, execution, result, and learning audit
     // so aliases cannot leak back into new visible/deep experience.
@@ -878,7 +1131,7 @@ export class ToolExecutor {
     if (originSignal?.aborted) abortFromOrigin();
     const requireCurrentOrigin = async (): Promise<void> => {
       controller.signal.throwIfAborted();
-      this.runtimeAdmissionGuard?.();
+      this.runtimeAdmissionGuard?.(invocation.brainId);
       if (!origin) return;
       originSignal!.throwIfAborted();
       if (origin.revision !== originRevision || origin.assertCurrent !== originAssert || origin.signal !== originSignal) {
@@ -886,7 +1139,7 @@ export class ToolExecutor {
       }
       await originAssert!.call(origin);
       controller.signal.throwIfAborted(); originSignal!.throwIfAborted();
-      this.runtimeAdmissionGuard?.();
+      this.runtimeAdmissionGuard?.(invocation.brainId);
       if (origin.revision !== originRevision || origin.assertCurrent !== originAssert || origin.signal !== originSignal) {
         throw new Error("Action origin authority changed during authorization.");
       }
@@ -905,25 +1158,28 @@ export class ToolExecutor {
       resolveSettled
     });
     let dispatchStarted = false;
+    let agentExecution: AgentParentExecution | undefined;
+    let ultraDispatch: ReturnType<typeof beginUltraToolDispatch> | undefined;
     const retainAndAuditTerminal = async (result: ToolExecutionResult): Promise<void> => {
       if (result.state === "complete" || result.dispatchStarted === true) {
         try {
-          if (result.state === "complete") await context?.learning?.observe(invocation, result);
+          if (result.state === "complete" && !isNativeUnlearningAction(invocation) && invocation.toolId !== VOICE_TRANSCRIPT_TOOL)
+            await context?.learning?.observe(invocation, result);
           if (onCompleted) await onCompleted(result);
           else await this.service.queueCompletedToolExecution(invocation, result,
-            invocation.toolId === "web.fetch" && invocation.action === "inspect-image" ? context?.chatTurnId :
-              typeof invocation.arguments.chatTurnId === "string" ? invocation.arguments.chatTurnId : undefined,
-            invocation.toolId === "web.fetch" && invocation.action === "inspect-image" ? context?.actionEventId : undefined);
+            context?.chatTurnId, context?.actionEventId);
         } catch (error) {
           result.error = `${result.error ? `${result.error}; ` : ""}Actual outcome retention needs attention: ${error instanceof Error ? error.message : String(error)}`;
         }
       }
+      // Raw-call text belongs in chat history, not a second tool-audit copy.
+      if (invocation.toolId === VOICE_TRANSCRIPT_TOOL) return;
       void this.audit(invocation, result).catch((error: unknown) => {
         result.error = `${result.error ? `${result.error}; ` : ""}Post-attempt audit pending: ${error instanceof Error ? error.message : String(error)}`;
       });
     };
     try {
-      if (context?.chatTurnId && context.nativeActionId) {
+      if (context?.chatTurnId && context.nativeActionId && invocation.toolId !== VOICE_TRANSCRIPT_TOOL) {
         const retained = await this.service.recoverCompletedNativeEffect?.(invocation,
           { turnId: context.chatTurnId, neuralActionId: context.nativeActionId });
         if (retained) {
@@ -936,6 +1192,15 @@ export class ToolExecutor {
       const rawResolvedPlugin = await this.customTools?.resolve(invocation);
       const resolvedPlugin = rawResolvedPlugin ? structuredClone(rawResolvedPlugin) : undefined;
       const effectiveInvocation = resolvedPlugin?.nested ?? invocation;
+      let transcriptText: string | undefined;
+      if (effectiveInvocation.toolId === VOICE_TRANSCRIPT_TOOL) {
+        if (resolvedPlugin || effectiveInvocation.action !== VOICE_TRANSCRIPT_ACTION || !context?.nativeActionId ||
+          !context.currentVoiceTranscriptSource || !onCompleted)
+          throw new Error("Only the brain handling a native microphone utterance can save its voice transcript.");
+        transcriptText = checkedVoiceTranscriptText(effectiveInvocation.arguments.text);
+        if (Object.keys(effectiveInvocation.arguments).length !== 1 || !transcriptText)
+          throw new Error("A voice transcript needs only the nonempty words heard in this clip.");
+      }
       if (resolvedPlugin) {
         this.activeExecutions.get(id)?.permissionToolIds.add(effectiveInvocation.toolId);
       }
@@ -943,20 +1208,45 @@ export class ToolExecutor {
       const nestedPermissionDecision = resolvedPlugin
         ? await this.invocationPermission(effectiveInvocation, context?.chatTurnId, controller.signal)
         : undefined;
+      const supplementalIds = supplementalPermissionIds(effectiveInvocation);
+      for (const toolId of supplementalIds) this.activeExecutions.get(id)?.permissionToolIds.add(toolId);
+      const supplemental = await Promise.all(supplementalIds.map(async toolId => ({ toolId, ...await this.permission(invocation.brainId, toolId) })));
+      const timedUltraNative = context?.nativeActionId && await this.service.ultraNativeToolTimingEnabled?.(invocation.brainId, context.chatTurnId);
       await requireCurrentOrigin();
       controller.signal.throwIfAborted();
       const permission = permissionDecision.level;
-      if (permission === "off" || nestedPermissionDecision?.level === "off") {
+      if (permission === "off" || nestedPermissionDecision?.level === "off" || supplemental.some(value => value.level === "off")) {
         // A denied use is also an explicit revocation boundary. Otherwise an
         // Ask token could survive Off, become valid again after Ask is
         // restored, and resurrect authority the user already withdrew.
         this.revokeApprovals(invocation.brainId, invocation.toolId);
         if (resolvedPlugin) this.revokeApprovals(invocation.brainId, effectiveInvocation.toolId);
+        for (const toolId of supplementalIds) this.revokeApprovals(invocation.brainId, toolId);
+        const deniedSupplement = supplemental.find(value => value.level === "off");
+        if (deniedSupplement) throw new Error(deniedSupplement.toolId === ELEVATION_PERMISSION_ID
+          ? "Administrator access is Off for this brain. Ordinary shell permission is not administrator authority."
+          : `The required ${deniedSupplement.toolId} capability is disabled for this brain; the connected app cannot bypass it.`);
         throw new Error(resolvedPlugin && nestedPermissionDecision?.level === "off"
           ? `The plugin's nested ${effectiveInvocation.toolId}.${effectiveInvocation.action} capability is disabled for this brain.`
           : "This tool is disabled for the current brain.");
       }
-      const authorityRevision = resolvedPlugin
+      if (effectiveInvocation.toolId === "studio.tools") {
+        if (effectiveInvocation.brainId !== invocation.brainId) throw new Error("Model-tool review and publication must belong to the same brain.");
+        if (!["create", "activate", "list"].includes(effectiveInvocation.action)) throw new Error("Model tool authoring supports create, activate and list.");
+        if (!this.modelToolService) throw new Error("Model-authored tool creation is unavailable.");
+      }
+      const modelToolAction = effectiveInvocation.toolId === "studio.tools" && ["create", "activate"].includes(effectiveInvocation.action)
+        ? effectiveInvocation.action as "create" | "activate" : undefined;
+      const modelToolService = modelToolAction ? this.modelToolService : undefined;
+      const preparedModelToolReview = modelToolAction
+        ? structuredClone(await modelToolService!.prepare(invocation.brainId, effectiveInvocation.arguments, modelToolAction)) : undefined;
+      const preparedModelToolFingerprint = modelToolAction ? modelToolReviewFingerprint(preparedModelToolReview) : undefined;
+      const settingsService = effectiveInvocation.toolId === "studio.configure" ? this.studioConfiguration : undefined;
+      if (effectiveInvocation.toolId === "studio.configure" && !settingsService) throw new Error("Permissioned app settings are unavailable.");
+      const preparedSettingsReview = settingsService ? await settingsService.prepare(invocation.brainId,
+        effectiveInvocation.action, effectiveInvocation.arguments, controller.signal, requireCurrentOrigin) : undefined;
+      const preparedSettingsFingerprint = preparedSettingsReview ? studioSettingsReviewFingerprint(preparedSettingsReview) : undefined;
+      const primaryAuthorityRevision = resolvedPlugin
         ? sha256(JSON.stringify({
             pluginId: resolvedPlugin.pluginId,
             contentSha256: resolvedPlugin.contentSha256,
@@ -971,6 +1261,11 @@ export class ToolExecutor {
             nestedPermissionRevision: nestedPermissionDecision!.revision
           }))
         : permissionDecision.revision;
+      const policyAuthorityRevision = supplementedAuthority(primaryAuthorityRevision, supplemental);
+      const authorityRevision = preparedModelToolFingerprint !== undefined
+        ? sha256(JSON.stringify({ policyRevision: policyAuthorityRevision, modelToolReviewSha256: preparedModelToolFingerprint }))
+        : preparedSettingsFingerprint !== undefined
+          ? sha256(JSON.stringify({ policyRevision: policyAuthorityRevision, settingsReviewSha256: preparedSettingsFingerprint })) : policyAuthorityRevision;
       // Re-read host policy/resolution after review and at every subsequent
       // authorization/effect boundary. The review itself cannot grant access.
       const requireCurrentPermission = async (): Promise<void> => {
@@ -978,34 +1273,63 @@ export class ToolExecutor {
         const currentResolved = await this.customTools?.resolve(invocation);
         const current = await this.invocationPermission(invocation, context?.chatTurnId, controller.signal);
         const currentNested = currentResolved ? await this.invocationPermission(currentResolved.nested, context?.chatTurnId, controller.signal) : undefined;
-        const currentAuthorityRevision = currentResolved ? sha256(JSON.stringify({
+        const currentPrimaryRevision = currentResolved ? sha256(JSON.stringify({
           pluginId: currentResolved.pluginId, contentSha256: currentResolved.contentSha256,
           catalogRevision: currentResolved.catalogRevision, instanceRevision: currentResolved.instanceRevision,
           outerToolId: invocation.toolId, outerAction: invocation.action, outerPermissionRevision: current.revision,
           nestedToolId: currentResolved.nested.toolId, nestedAction: currentResolved.nested.action,
           nestedArgumentsSha256: currentResolved.nestedArgumentsSha256, nestedPermissionRevision: currentNested!.revision
         })) : current.revision;
+        const currentSupplementalIds = supplementalPermissionIds(currentResolved?.nested ?? invocation);
+        const currentSupplemental = await Promise.all(currentSupplementalIds.map(async toolId => ({ toolId, ...await this.permission(invocation.brainId, toolId) })));
+        const currentPolicyRevision = supplementedAuthority(currentPrimaryRevision, currentSupplemental);
+        let currentAuthorityRevision = currentPolicyRevision;
+        if (modelToolAction) {
+          if (this.modelToolService !== modelToolService) throw new Error("Model-tool authoring service changed before publication; review again.");
+          const currentReview = await modelToolService!.prepare(invocation.brainId, effectiveInvocation.arguments, modelToolAction);
+          currentAuthorityRevision = sha256(JSON.stringify({ policyRevision: currentPolicyRevision,
+            modelToolReviewSha256: modelToolReviewFingerprint(currentReview) }));
+        }
+        if (preparedSettingsFingerprint !== undefined) {
+          if (this.studioConfiguration !== settingsService) throw new Error("The app settings service changed; inspect and review again.");
+          // The target's expected revision is checked again before dispatch.
+          // Once dispatched, the operation's own commit/CAS barrier owns it;
+          // its successful write must not invalidate its own authorization.
+          const currentReview = !dispatchStarted ? await settingsService!.prepare(invocation.brainId,
+            effectiveInvocation.action, effectiveInvocation.arguments, controller.signal, requireCurrentOrigin) : preparedSettingsReview;
+          currentAuthorityRevision = sha256(JSON.stringify({ policyRevision: currentPolicyRevision,
+            settingsReviewSha256: currentReview ? studioSettingsReviewFingerprint(currentReview) : null }));
+        }
         if (current.level === "off" || current.level !== permission || currentNested?.level === "off" ||
-          currentNested?.level !== nestedPermissionDecision?.level || Boolean(currentResolved) !== Boolean(resolvedPlugin) || currentAuthorityRevision !== authorityRevision) {
+          currentNested?.level !== nestedPermissionDecision?.level || currentSupplemental.some(value => value.level === "off") ||
+          Boolean(currentResolved) !== Boolean(resolvedPlugin) || currentAuthorityRevision !== authorityRevision) {
           this.revokeApprovals(invocation.brainId, invocation.toolId);
           if (resolvedPlugin) this.revokeApprovals(invocation.brainId, effectiveInvocation.toolId);
+          for (const toolId of supplementalIds) this.revokeApprovals(invocation.brainId, toolId);
           throw new Error("Tool permission changed before dispatch; review the current access setting and retry.");
         }
         await requireCurrentOrigin();
       };
-      const outsideAutomaticFileScope =
-        (permission === "auto" || nestedPermissionDecision?.level === "auto") &&
-        ["system.files", "windows.files"].includes(effectiveInvocation.toolId) &&
+      if (modelToolAction) {
+        await requireCurrentPermission();
+        controller.signal.throwIfAborted();
+      }
+      const outsideAutomaticFileScope = effectiveInvocation.toolId !== "user.vault" &&
+        ((permission === "auto" || nestedPermissionDecision?.level === "auto") &&
+          ["system.files", "windows.files"].includes(effectiveInvocation.toolId) ||
+          supplemental.some(value => value.toolId === "system.files" && value.level === "auto")) &&
         !(await this.insideAutomaticFileScope(invocation.brainId, effectiveInvocation.arguments));
       const autonomousEvolutionExperiment =
         !resolvedPlugin &&
-        invocation.toolId === "source.self-modify" &&
-        ["propose", "diff", "test"].includes(invocation.action);
+        (invocation.toolId === "source.self-modify" && ["propose", "diff", "test"].includes(invocation.action) ||
+          invocation.toolId === "brain.weights" && invocation.action === "propose");
       // Resolving an automation attempt whose effect is unknown is an
       // explicit human acknowledgement, not ordinary model/tool authority.
       // Require the exact one-use ToolExecutor approval even when the current
       // outer (or plugin-nested) policy is Auto or Full.
       const requiresExplicitHumanReview =
+        preparedSettingsReview?.requiresHumanReview === true ||
+        (effectiveInvocation.toolId === "studio.tools" && ["create", "activate"].includes(effectiveInvocation.action)) ||
         (effectiveInvocation.toolId === "studio.automation" &&
           ["review", "approve"].includes(effectiveInvocation.action)) ||
         (effectiveInvocation.toolId === "data.distill-api" && effectiveInvocation.action === "resolve-uncertain");
@@ -1013,7 +1337,8 @@ export class ToolExecutor {
         requiresExplicitHumanReview ||
         (permission === "ask" && !autonomousEvolutionExperiment) ||
         (nestedPermissionDecision?.level === "ask") ||
-        ((permission === "auto" || nestedPermissionDecision?.level === "auto") &&
+        supplemental.some(value => value.level === "ask" || value.level === "auto" && value.toolId === ELEVATION_PERMISSION_ID) ||
+        ((permission === "auto" || nestedPermissionDecision?.level === "auto" || supplemental.some(value => value.level === "auto")) &&
           (riskyInvocation(effectiveInvocation.toolId, effectiveInvocation.action) || outsideAutomaticFileScope));
       const pluginReview: PluginApprovalReview | undefined = resolvedPlugin
         ? {
@@ -1029,15 +1354,19 @@ export class ToolExecutor {
             },
             permissionSources: [
               { toolId: invocation.toolId, level: permission, inherited: false },
-              { toolId: effectiveInvocation.toolId, level: nestedPermissionDecision!.level, inherited: true }
+              { toolId: effectiveInvocation.toolId, level: nestedPermissionDecision!.level, inherited: true },
+              ...supplemental.map(({ toolId, level }) => ({ toolId, level, inherited: true }))
             ]
           }
         : undefined;
-      const reviewer = this.actionReviewer;
+      // A local call transcript never goes to an external review model.
+      const reviewAllowed = invocation.toolId !== VOICE_TRANSCRIPT_TOOL;
+      const reviewer = reviewAllowed ? this.actionReviewer : undefined;
       const reviewerSnapshot = reviewer ? await reviewer.snapshot(invocation.brainId, controller.signal) : undefined;
       const proposal: ActionReviewerProposal = { invocation, ...(resolvedPlugin ? { resolvedInvocation: effectiveInvocation } : {}),
         permissionRevision: authorityRevision, permissionLevels: [{ toolId: invocation.toolId, level: permission },
-          ...(nestedPermissionDecision ? [{ toolId: effectiveInvocation.toolId, level: nestedPermissionDecision.level }] : [])],
+          ...(nestedPermissionDecision ? [{ toolId: effectiveInvocation.toolId, level: nestedPermissionDecision.level }] : []),
+          ...supplemental.map(({ toolId, level }) => ({ toolId, level }))],
         requestId, chatTurnId: context?.chatTurnId, actionEventId: context?.actionEventId };
       const approvalRevision = reviewerSnapshot
         ? sha256(JSON.stringify({ authorityRevision, reviewerRevision: reviewerSnapshot.bindingRevision, proposalSha256: actionReviewerProposalSha256(proposal) }))
@@ -1047,7 +1376,7 @@ export class ToolExecutor {
       if (reviewer && reviewerSnapshot?.configuration.enabled && !actionReview) actionReview = await reviewer.inspect(proposal, reviewerSnapshot, controller.signal);
       if (actionReview) base.actionReview = structuredClone(actionReview);
       const requireCurrentReviewer = async (): Promise<void> => {
-        if (this.actionReviewer !== reviewer) throw new Error("Reviewer changed before dispatch; review the current action again.");
+        if (reviewAllowed && this.actionReviewer !== reviewer) throw new Error("Reviewer changed before dispatch; review the current action again.");
         if (reviewer && reviewerSnapshot) await reviewer.assertCurrent(invocation.brainId, reviewerSnapshot, controller.signal);
       };
       await requireCurrentPermission();
@@ -1057,6 +1386,14 @@ export class ToolExecutor {
       controller.signal.throwIfAborted();
       const needsApproval = policyNeedsApproval || actionReview?.verdict === "ask";
       if (needsApproval && !approved) {
+        let modelToolReview: unknown;
+        if (effectiveInvocation.toolId === "studio.tools" && ["create", "activate"].includes(effectiveInvocation.action)) {
+          modelToolReview = { kind: effectiveInvocation.action === "create" ? "model-tool-addition" : "model-tool-activation",
+            review: preparedModelToolReview,
+            ...(pluginReview ? { pluginReview } : {}) };
+          await requireCurrentPermission();
+          controller.signal.throwIfAborted();
+        }
         const approvalToken = randomUUID();
         const expiresAt = Date.now() + this.preferences().approvalTimeoutSeconds * 1_000;
         this.approvals.set(approvalToken, {
@@ -1066,16 +1403,23 @@ export class ToolExecutor {
           action: invocation.action,
           argumentSha256: sha256(JSON.stringify(invocation.arguments)),
           permissionRevision: approvalRevision,
-          permissionToolIds: resolvedPlugin
-            ? [invocation.toolId, effectiveInvocation.toolId]
-            : [invocation.toolId],
+          permissionToolIds: [invocation.toolId, ...(resolvedPlugin ? [effectiveInvocation.toolId] : []), ...supplementalIds],
           ...(actionReview ? { actionReview: structuredClone(actionReview) } : {}),
           expiresAt
         });
         return {
           ...base,
           state: "approval-required",
-          ...(pluginReview ? { output: pluginReview } : {}),
+          ...(modelToolReview !== undefined ? { output: modelToolReview } : preparedSettingsReview ? { output: {
+            ...preparedSettingsReview, ...(pluginReview ? { pluginReview } : {})
+          } } : pluginReview ? { output: pluginReview } : supplemental.length ? { output: {
+            kind: supplementalIds.includes(ELEVATION_PERMISSION_ID) ? "administrator-access" : "connected-app-access",
+            ...(supplementalIds.includes(ELEVATION_PERMISSION_ID) ? { osConsentRequired: true } : {}),
+            permissionSources: [{ toolId: invocation.toolId, level: permission }, ...supplemental.map(({ toolId, level }) => ({ toolId, level }))],
+            detail: supplementalIds.includes(ELEVATION_PERMISSION_ID)
+              ? "Approve this exact elevated command in Omni, then respond to the OS consent dialog. Stop cannot guarantee undoing or terminating an already elevated action."
+              : "Approve this exact connected-app operation under each required capability. Linking an account does not grant web or computer-file access."
+          } } : {}),
           approvalToken,
           approvalExpiresAt: new Date(expiresAt).toISOString()
         };
@@ -1097,12 +1441,17 @@ export class ToolExecutor {
           requestId,
           startedAt,
           permission:
-            requiresExplicitHumanReview || actionReview?.verdict === "ask" || permission === "ask" || nestedPermissionDecision?.level === "ask"
+            needsApproval || permission === "ask"
               ? "ask"
-              : permission === "auto" || nestedPermissionDecision?.level === "auto"
+              : permission === "auto" || nestedPermissionDecision?.level === "auto" || supplemental.some(value => value.level === "auto")
                 ? "auto"
                 : "full",
           permissionRevision: authorityRevision,
+          ...(context?.chatTurnId && context.nativeActionId ? { nativeEffect: {
+            format: "omni-main-native-tool-intent" as const, version: 1 as const, brainId: invocation.brainId,
+            chatTurnId: context.chatTurnId, nativeActionId: context.nativeActionId, actionEventId: context.actionEventId,
+            invocationSha256: nativeToolInvocationSha256(invocation)
+          } } : {}),
           ...(resolvedPlugin ? {
             resolvedPlugin: {
               pluginId: resolvedPlugin.pluginId,
@@ -1125,10 +1474,42 @@ export class ToolExecutor {
       controller.signal.throwIfAborted();
       let output: unknown;
       try {
+        const selectedHandoff = context?.bestWorkDeferredEffect;
+        if (selectedHandoff) {
+          if (resolvedPlugin || !bestWorkDeferredAgentProtocol({ ...effectiveInvocation, kind: "agent" }) ||
+              selectedHandoff.brainId !== invocation.brainId ||
+              selectedHandoff.turnId !== context?.chatTurnId || selectedHandoff.actionId !== context?.nativeActionId) {
+            throw new Error("Best Work action handoff does not match the authorized native self-fork.");
+          }
+          requireBestWorkDeferredEffect(selectedHandoff, true);
+        }
+        if (effectiveInvocation.toolId === "agent.fork" && effectiveInvocation.action === "start" && effectiveInvocation.arguments.backend !== "helper") {
+          if (!this.agentParentTransferEnabled && !(selectedHandoff && this.service.bestWorkCheckpointStartAvailable()))
+            throw new Error("Agent output transfer is not yet enabled at this Main owner; no child was created.");
+          if (invocation.toolId !== "agent.fork" || !context?.chatTurnId) throw new Error("Agent output transfer requires its actual parent chat action context.");
+          requireAgentParentActionContext(context, true);
+          const row = this.activeExecutions.get(id);
+          if (!row || row.agentParentExecution) throw new Error("Agent output has no exact active execution row.");
+          agentExecution = Object.freeze({ executor: this, service: this.service, executionId: id, requestId,
+            parentBrainId: invocation.brainId, parentTurnId: context.chatTurnId, parentActionEventId: context.actionEventId,
+            parentNativeActionId: context.nativeActionId ?? null });
+          const originalIntent = originalAuthorizedToolIntentReceipt(invocation, id, intentPath);
+          agentParentExecutions.set(agentExecution, { row, invocation, context, intentPath, intentSha256: originalIntent.sha256,
+            retained: false, retired: false, leases: new Set() });
+          row.agentParentExecution = agentExecution;
+        }
+        // A renderer/model argument cannot turn this on. The main service
+        // resolves the genuine selected brain tier at its current owner.
+        if (timedUltraNative) ultraDispatch = beginUltraToolDispatch(invocation.brainId, id);
         dispatchStarted = true;
         const active = this.activeExecutions.get(id);
         if (active) active.dispatchStarted = true;
-        output = await this.dispatch(
+        if (transcriptText !== undefined) {
+          const source = context!.currentVoiceTranscriptSource!();
+          if (source.brainId !== invocation.brainId || source.turnId !== context!.chatTurnId)
+            throw new Error("The spoken transcript is bound to a different turn.");
+          output = { ...source, format: "omni-voice-transcript", version: 1, text: transcriptText } satisfies VoiceTranscriptReceipt;
+        } else output = await this.dispatch(
           effectiveInvocation,
           controller.signal,
           requestId,
@@ -1150,16 +1531,25 @@ export class ToolExecutor {
           resolvedPlugin ? sha256(JSON.stringify({ pluginId: resolvedPlugin.pluginId, contentSha256: resolvedPlugin.contentSha256,
             catalogRevision: resolvedPlugin.catalogRevision, instanceRevision: resolvedPlugin.instanceRevision,
             outerToolId: invocation.toolId, outerPermissionRevision: permissionDecision.revision,
-            nestedToolId: effectiveInvocation.toolId, nestedPermissionRevision: nestedPermissionDecision!.revision })) : permissionDecision.revision
+            nestedToolId: effectiveInvocation.toolId, nestedPermissionRevision: nestedPermissionDecision!.revision,
+            supplementalPermissions: supplemental })) : authorityRevision,
+          context?.nativeActionId,
+          agentExecution,
+          selfWaitEpoch,
+          selectedHandoff,
+          context?.awaitNativeCandidateReplyCommit,
+          context?.helperAgentId
         );
       } catch (error) {
-        if (controller.signal.aborted && !(error instanceof AssemblyExecutionError) && !(error instanceof ProcessMemoryOperationError) && !(error instanceof ClipboardOperationError) && !(error instanceof FileToolEffectError) && !(error instanceof McpTaskCustodyError)) throw toolCancellationError();
+        if (error instanceof AgentParentOutputPending) throw error;
+        if (controller.signal.aborted && !(error instanceof ToolDispatchFailure) && !(error instanceof ElevationOperationError) && !(error instanceof AssemblyExecutionError) && !(error instanceof ProcessMemoryOperationError) && !(error instanceof ClipboardOperationError) && !(error instanceof FileToolEffectError) && !(error instanceof McpTaskCustodyError)) throw toolCancellationError();
         throw error;
       }
       const result: ToolExecutionResult = {
         ...base,
         state: "complete",
         dispatchStarted: true,
+        ...(ultraDispatch ? { ultraTiming: finishUltraToolDispatch(ultraDispatch) } : {}),
         finishedAt: new Date().toISOString(),
         output
       };
@@ -1167,29 +1557,40 @@ export class ToolExecutor {
       // before a whole-brain audit can wait behind the live chat write lock.
       // Neither Stop nor audit failure may turn this into an unperformed
       // effect or cause it to execute a second time.
+      if (agentExecution) agentParentExecutions.get(agentExecution)?.scope?.terminal(result);
       await retainAndAuditTerminal(result);
       return result;
     } catch (error) {
+      if (error instanceof AgentParentOutputPending) throw error;
       const taskReceipt = mcpTaskReceiptFromFailure(error, invocation.brainId, invocation.toolId);
       const result: ToolExecutionResult = {
         ...base,
         state: "failed",
         ...(error instanceof AssemblyExecutionError ? { output: error.receipt } : {}),
+        ...(error instanceof ElevationOperationError ? { output: error.receipt } : {}),
         ...(error instanceof ProcessMemoryOperationError ? { output: error.receipt } : {}),
         ...(error instanceof ClipboardOperationError ? { output: error.receipt } : {}),
         ...(error instanceof FileToolEffectError ? { output: error.receipt } : {}),
         ...(taskReceipt ? { mcpTaskReceipt: taskReceipt, output: taskReceipt } : {}),
         ...(dispatchStarted ? { dispatchStarted: true } : {}),
+        ...(ultraDispatch ? { ultraTiming: finishUltraToolDispatch(ultraDispatch) } : {}),
         finishedAt: new Date().toISOString(),
         ...(error instanceof ToolDispatchFailure ? { output: error.output } : {}),
         error: error instanceof Error ? error.message : String(error)
       };
+      if (agentExecution) agentParentExecutions.get(agentExecution)?.scope?.terminal(result);
       await retainAndAuditTerminal(result);
       return result;
     } finally {
       originSignal?.removeEventListener("abort", abortFromOrigin);
       const execution = this.activeExecutions.get(id);
       if (execution) {
+        if (agentExecution) {
+          const state = agentParentExecutions.get(agentExecution)!;
+          // Fixed original continuation BEFORE the live row disappears. It
+          // grants no fresh dispatch and survives cancellation/terminal ACKs.
+          if (state.scope) state.retained = true;
+        }
         this.activeExecutions.delete(id);
         execution.resolveSettled();
       }
@@ -1198,7 +1599,7 @@ export class ToolExecutor {
 
   cancel(brainId: string, requestId?: string): number {
     this.fileToolService?.cancelBrain(brainId, requestId);
-    let cancelled = 0;
+    let cancelled = this.nativeUnlearningService?.cancel?.(brainId, requestId) ?? 0;
     for (const [token, approval] of this.approvals) if (approval.brainId === brainId &&
       (requestId === undefined || approval.requestId === requestId)) this.approvals.delete(token);
     for (const execution of this.activeExecutions.values()) {
@@ -1224,7 +1625,23 @@ export class ToolExecutor {
     this.cancel(brainId, requestId);
     await Promise.all(matching.map((execution) => execution.settled));
     await this.fileToolService?.settle(brainId, requestId);
-    return matching.length;
+    return matching.length + (await this.nativeUnlearningService?.settle?.(brainId, requestId) ?? 0);
+  }
+
+  /** A deferred settings change waits for real effects; it never Cancels them. */
+  async waitForSettled(brainId: string, signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted();
+      const pending = [...this.activeExecutions.values()].filter(value => value.brainId === brainId);
+      if (!pending.length) return;
+      let abort!: () => void;
+      const stopped = new Promise<never>((_resolve, reject) => {
+        abort = () => reject(signal.reason ?? new DOMException("Settings wait stopped.", "AbortError"));
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      try { signal.throwIfAborted(); await Promise.race([Promise.all(pending.map(value => value.settled)), stopped]); }
+      finally { signal.removeEventListener("abort", abort); }
+    }
   }
 
   hasPendingOrActive(brainId: string): boolean {
@@ -1259,10 +1676,15 @@ export class ToolExecutor {
     brainId: string,
     toolId: string
   ): Promise<PermissionDecision> {
+    // Historical receipts remain readable, but a stored grant must not revive
+    // the removed imagination page as a newly executable capability.
+    if (toolId === "studio.ui") {
+      throw new Error("The separate imagination workspace was retired. Imagination is available in Conversation.");
+    }
     // A workspace route changes only local renderer state and is immediately
     // reversible. It must never inherit Full Authority or require an approval
     // token intended for external side effects.
-    if (toolId === "studio.ui" || toolId === "studio.settings" || toolId === "studio.question") {
+    if (toolId === "studio.settings" || toolId === "studio.question") {
       return { level: "auto", revision: `local-reversible:${toolId}:1` };
     }
     const permissions = await this.service.listToolPermissions(brainId);
@@ -1275,17 +1697,26 @@ export class ToolExecutor {
     if (!permission) {
       return { level: "off", revision: `${canonical}:off:missing` };
     }
-    return {
+    const vaultRevision = canonical === "user.vault" ? await this.linkedVault?.accessRevision(brainId) : undefined;
+    const decision: PermissionDecision = {
       level: permission.level,
       revision: sha256(
         JSON.stringify({
           toolId: canonical,
           level: permission.level,
           updatedAt: permission.updatedAt,
-          revision: permission.revision ?? 0
+          revision: permission.revision ?? 0,
+          ...(canonical === "user.vault" ? { vaultAccess: vaultRevision ?? "unavailable" } : {})
         })
       )
     };
+    const ceiling = await this.toolPermissionCeiling?.(brainId, canonical);
+    if (!ceiling) return decision;
+    const levels: ToolPermissionLevel[] = ["off", "ask", "auto", "full"];
+    if (!levels.includes(ceiling.level) || typeof ceiling.revision !== "string" || !ceiling.revision)
+      throw new Error("Inherited tool permission has no current host authority.");
+    return { level: levels[Math.min(levels.indexOf(decision.level), levels.indexOf(ceiling.level))]!,
+      revision: sha256(JSON.stringify({ local: decision.revision, inherited: ceiling.revision })) };
   }
 
   private revokeApprovals(brainId: string, toolId: string): void {
@@ -1344,9 +1775,88 @@ export class ToolExecutor {
     mcpAppViewId?: string,
     requireCurrentPermission?: () => Promise<void>,
     detachedAuthority?: HostActionOriginAuthority,
-    stablePolicyRevision?: string
+    stablePolicyRevision?: string,
+    nativeActionId?: string,
+    agentExecution?: AgentParentExecution,
+    selfWaitEpoch?: number,
+    bestWorkDeferredEffect?: BestWorkDeferredEffect,
+    awaitNativeCandidateReplyCommit?: AwaitNativeCandidateReplyCommit,
+    helperAgentId?: string
   ): Promise<unknown> {
     switch (invocation.toolId) {
+      case SIDE_CHAT_TOOL: {
+        if (!this.sideChatOpener || invocation.action !== "open" || !chatTurnId || !nativeActionId || !requireCurrentPermission ||
+          Object.keys(invocation.arguments).some(key => key !== "question") ||
+          invocation.arguments.question !== undefined && typeof invocation.arguments.question !== "string")
+          throw new Error("A native main-brain turn can open a side chat with an optional plain-text draft.");
+        await requireCurrentPermission(); signal.throwIfAborted();
+        return this.sideChatOpener(invocation.brainId, invocation.arguments.question as string | undefined);
+      }
+      case "integration.calendar": {
+        if (!this.calendarService || !this.integrationResources || !requireCurrentPermission) throw new Error("Permissioned calendar connections are unavailable.");
+        try { return await this.integrationResources.run(invocation.brainId, signal, () => this.calendarService!.execute(
+          invocation.brainId, invocation.action, invocation.arguments, policyDecisionId ?? requestId, signal, { assertCurrent: requireCurrentPermission! })); }
+        catch (error) { if (error instanceof CalendarEffectError) throw new ToolDispatchFailure(error.message, error.output); throw error; }
+      }
+      case "utility.calculate":
+      case "utility.convert": {
+        if (!this.utilityService || !requireCurrentPermission) throw new Error("Permissioned calculation tools are unavailable.");
+        await requireCurrentPermission(); signal.throwIfAborted();
+        const value = await this.utilityService.execute(invocation.toolId, invocation.action, invocation.arguments, signal);
+        await requireCurrentPermission(); signal.throwIfAborted(); return value;
+      }
+      case "system.location": {
+        if (!this.locationService || !requireCurrentPermission) throw new Error("Permissioned device location is unavailable.");
+        return this.locationService.execute(invocation.brainId, invocation.action, invocation.arguments, signal, requireCurrentPermission);
+      }
+      case "user.info": {
+        if (invocation.action !== "get" || Object.keys(invocation.arguments).length) throw new Error("User info supports only a read with no arguments.");
+        if (!this.userProfileService || !requireCurrentPermission) throw new Error("The permissioned local user profile is unavailable.");
+        await requireCurrentPermission(); signal.throwIfAborted();
+        const result = await this.userProfileService.getUserInfo();
+        await requireCurrentPermission(); signal.throwIfAborted();
+        return result;
+      }
+      case "user.vault": {
+        if (!this.linkedVault || !requireCurrentPermission) throw new Error("The linked Obsidian vault is unavailable.");
+        const assertCurrent = async () => { await requireCurrentPermission(); signal.throwIfAborted(); };
+        await assertCurrent();
+        if (invocation.action === "status") {
+          profileRecord(invocation.arguments, [], "Vault status");
+          return this.linkedVault.status(invocation.brainId);
+        }
+        if (invocation.action === "read") {
+          const args = profileRecord(invocation.arguments, ["path"], "Vault read");
+          if (args.path !== undefined && typeof args.path !== "string") throw new Error("A vault note path must be text.");
+          const result = await this.linkedVault.read(invocation.brainId, args.path as string | undefined, assertCurrent);
+          await assertCurrent();
+          return result;
+        }
+        if (invocation.action === "write") {
+          const args = profileRecord(invocation.arguments, ["path", "text", "expectedHash"], "Vault write");
+          if (typeof args.path !== "string" || typeof args.text !== "string" ||
+              !(args.expectedHash === null || typeof args.expectedHash === "string" && /^[a-f0-9]{64}$/.test(args.expectedHash)))
+            throw new Error("Vault writes require a relative note path, text and its exact expectedHash (null for a new note).");
+          return this.linkedVault.write(invocation.brainId, { path: args.path, text: args.text, expectedHash: args.expectedHash }, assertCurrent);
+        }
+        throw new Error("Linked vault supports status, read and write.");
+      }
+      case "adobe.document":
+      case "adobe.creative-cloud": {
+        const service = invocation.toolId === "adobe.document" ? this.adobeDocuments : this.creativeCloud;
+        if (!service || !this.integrationResources || !requireCurrentPermission || !stablePolicyRevision)
+          throw new Error("The permissioned Adobe connected-app service is unavailable.");
+        try {
+          return await this.integrationResources.run(invocation.brainId, signal, () => service.execute(
+            invocation.brainId, invocation.action, invocation.arguments, requestId, signal,
+            { policyRevision: stablePolicyRevision, assertCurrent: requireCurrentPermission }
+          ));
+        } catch (error) {
+          if (error instanceof AdobeDocumentEffectError || error instanceof CreativeCloudEffectError)
+            throw new ToolDispatchFailure(error.message, error.output);
+          throw error;
+        }
+      }
       case "brain.substrate":
         if (!this.sparseSubstrateService || !detachedAuthority) throw new Error("Native substrate transfer authority is unavailable.");
         return this.sparseSubstrateService.execute(invocation.brainId, invocation.action, invocation.arguments,
@@ -1366,7 +1876,24 @@ export class ToolExecutor {
       case "studio.schedule":
         if (!this.clockService) throw new Error("Host clocks and schedules are unavailable.");
         return this.clockService.execute(invocation.brainId, invocation.toolId, invocation.action,
-          invocation.arguments, policyDecisionId ?? randomUUID(), signal);
+          invocation.arguments, policyDecisionId ?? randomUUID(), signal, { ...(chatTurnId ? { chatTurnId } : {}),
+            ...(selfWaitEpoch === undefined ? {} : { selfWaitEpoch }) });
+      case "studio.tools":
+        if (!this.modelToolService || !requireCurrentPermission) throw new Error("Permissioned model-tool authoring is unavailable.");
+        if (!["create", "activate", "list"].includes(invocation.action)) throw new Error("Model tool authoring supports create, activate and list.");
+        await requireCurrentPermission(); signal.throwIfAborted();
+        try { return await this.modelToolService.execute(invocation.brainId, invocation.action, invocation.arguments, policyDecisionId ?? requestId,
+          signal, requireCurrentPermission); }
+        catch (error) { if (error instanceof ModelToolPublicationError) throw new ToolDispatchFailure(error.message, error.output); throw error; }
+      case "system.apps": {
+        if (invocation.action !== "list" || Object.keys(invocation.arguments).length)
+          throw new Error("Running apps supports only a read-only list with no arguments.");
+        if (!this.systemAppsService || !requireCurrentPermission) throw new Error("Permissioned process metadata is unavailable.");
+        await requireCurrentPermission(); signal.throwIfAborted();
+        const value = await this.systemAppsService.list(invocation.brainId, signal, requireCurrentPermission);
+        await requireCurrentPermission(); signal.throwIfAborted();
+        return value;
+      }
       case "system.stats":
         if (!this.systemStatsService || !requireCurrentPermission) throw new Error("Read-only system statistics are unavailable.");
         if (invocation.action !== "snapshot" || Object.keys(invocation.arguments).length)
@@ -1427,7 +1954,9 @@ export class ToolExecutor {
       }
       case "system.memory":
         if (!this.processMemoryService) throw new Error("OS process-memory service is unavailable.");
-        return this.processMemoryService.execute(invocation.brainId, invocation.action, invocation.arguments, requestId, signal);
+        try { return await this.processMemoryService.execute(invocation.brainId, invocation.action, invocation.arguments, requestId, signal, requireCurrentPermission,
+          chatTurnId && nativeActionId ? { turnId: chatTurnId, neuralActionId: nativeActionId } : undefined); }
+        catch (error) { if (error instanceof ProcessMemoryWorkspaceError) throw new ToolDispatchFailure(error.message, error.output); throw error; }
       case "studio.clipboard":
       case "system.clipboard":
         if (!this.clipboardService) throw new Error("Clipboard service is unavailable.");
@@ -1437,9 +1966,23 @@ export class ToolExecutor {
         if (!this.fileToolService || !requireCurrentPermission || !stablePolicyRevision) throw new Error("Permissioned bounded file service is unavailable.");
         if (invocation.action === "write") return this.files(invocation.brainId, invocation.arguments, signal, requireCurrentPermission, stablePolicyRevision);
         return this.fileToolService.execute(invocation.brainId, invocation.action, invocation.arguments, requestId, signal,
-          { ...(chatTurnId ? { chatTurnId } : {}), policyRevision: stablePolicyRevision, assertCurrent: requireCurrentPermission });
+          { ...(chatTurnId ? { chatTurnId } : {}), actionId: policyDecisionId ?? requestId,
+            policyRevision: stablePolicyRevision, assertCurrent: requireCurrentPermission });
       case "system.shell":
       case "windows.powershell":
+        if (invocation.action === "capabilities") {
+          if (Object.keys(invocation.arguments).length) throw new Error("Shell capability inspection accepts no command or permission grants.");
+          return this.elevationService.capabilities();
+        }
+        if (invocation.arguments.elevated !== undefined && typeof invocation.arguments.elevated !== "boolean") throw new Error("Shell elevated must be a boolean, not an implied administrator request.");
+        if (invocation.arguments.elevated === true) {
+          if (invocation.action !== "run" || !requireCurrentPermission) throw new Error("Administrator access requires an exact permissioned shell run.");
+          const unknown = Object.keys(invocation.arguments).filter(key => !["command", "cwd", "timeoutMs", "elevated"].includes(key));
+          if (unknown.length) throw new Error(`Administrator shell arguments are not recognized: ${unknown.join(", ")}.`);
+          return this.elevationService.execute({ brainDirectory: this.service.repository.brainDirectory(invocation.brainId), requestId,
+            command: argumentString(invocation.arguments, "command", 64 * 1024), cwd: absolutePath(argumentString(invocation.arguments, "cwd", 32_000)),
+            timeoutMs: boundedTimeout(invocation.arguments.timeoutMs) }, signal, requireCurrentPermission);
+        }
         return this.shell(invocation.action, invocation.arguments, signal);
       case "code.execute":
         return this.code(invocation.action, invocation.arguments, signal);
@@ -1454,7 +1997,8 @@ export class ToolExecutor {
       case "task.attachments":
         if (!this.taskAttachmentService) throw new Error("Task attachment service is unavailable.");
         return this.taskAttachmentService.execute(
-          invocation.brainId, chatTurnId, invocation.action, invocation.arguments, signal
+          invocation.brainId, chatTurnId, invocation.action, invocation.arguments, signal,
+          { actionEventId: policyDecisionId ?? requestId }
         );
       case "studio.artifact":
         if (!this.htmlArtifactService) throw new Error("Saved HTML artifacts are unavailable.");
@@ -1491,11 +2035,19 @@ export class ToolExecutor {
           signal
         );
       case "agent.fork":
+        if (invocation.action !== "start" || invocation.arguments.backend === "helper") {
+          if (!this.externalAgentCommand || !requireCurrentPermission) throw new Error("Helper agents are unavailable.");
+          const { backend: _backend, ...argumentsWithoutBackend } = invocation.arguments;
+          const action = invocation.action === "spawn" && _backend === "helper" ? "start" : invocation.action;
+          return this.externalAgentCommand(invocation.brainId, action, argumentsWithoutBackend, signal, requireCurrentPermission, requestId, bestWorkDeferredEffect, helperAgentId);
+        }
         return this.agent(
           invocation.brainId,
           invocation.action,
           invocation.arguments,
-          signal
+          signal,
+          agentExecution,
+          requireCurrentPermission
         );
       case "browser.automation":
         return this.browser(invocation.brainId, invocation.action, invocation.arguments, signal, learningContext);
@@ -1507,18 +2059,21 @@ export class ToolExecutor {
           permission ?? "off",
           policyDecisionId ?? randomUUID()
         );
-      case "studio.ui":
-        if (invocation.action !== "open-creativity") {
-          throw new Error("Unknown studio UI action.");
-        }
-        return {
-          workspace: "creativity",
-          view: "imagine",
-          local: true,
-          reversible: true
-        };
       case "studio.settings":
         return this.studioSettings(invocation.brainId, invocation.action);
+      case "studio.configure":
+        if (!this.studioConfiguration || !requireCurrentPermission) throw new Error("Permissioned app settings are unavailable.");
+        return this.studioConfiguration.execute(invocation.brainId, invocation.action, invocation.arguments,
+          requestId, signal, requireCurrentPermission, detachedAuthority);
+      case "studio.activity":
+        if (!this.activeModeService || !requireCurrentPermission) throw new Error("Active mode controls are unavailable.");
+        return this.activeModeService.execute(invocation.brainId, invocation.action,
+          invocation.arguments, signal, requireCurrentPermission);
+      case "studio.resources":
+      case "studio.merge":
+        if (!this.workspaceControls || !detachedAuthority) throw new Error("Permissioned workspace controls are unavailable.");
+        return this.workspaceControls.execute(invocation.toolId, invocation.brainId, invocation.action,
+          invocation.arguments, signal, detachedAuthority);
       case "studio.automation":
         if (!this.automationService) throw new Error("Automation service is unavailable.");
         return this.automationService.execute(
@@ -1528,12 +2083,35 @@ export class ToolExecutor {
           requestId,
           signal
         );
+      case "brain.weights":
+        if (isNativeUnlearningAction(invocation)) {
+          if (!this.nativeUnlearningService || !detachedAuthority) throw new Error("Permissioned native unlearning is unavailable.");
+          return this.nativeUnlearningService.execute(invocation.brainId, invocation.action, invocation.arguments,
+            policyDecisionId ?? requestId, signal, detachedAuthority,
+            { actionEventId: policyDecisionId ?? requestId, ...(chatTurnId ? { chatTurnId } : {}) });
+        }
+        if (!this.weightSpaceToolService || !detachedAuthority) throw new Error("Permissioned weight editing is unavailable.");
+        return this.weightSpaceToolService.execute(invocation.brainId, invocation.action, invocation.arguments,
+          policyDecisionId ?? requestId, signal, detachedAuthority,
+          ...(invocation.action === "propose" && awaitNativeCandidateReplyCommit ? [awaitNativeCandidateReplyCommit] as const : []));
       case "source.self-modify":
+        if (invocation.action === "propose" && invocation.arguments.practice !== undefined &&
+            (typeof invocation.arguments.practice !== "boolean" ||
+              invocation.arguments.practice && invocation.arguments.candidateKind !== "neural")) {
+          throw new Error("Autonomous practice requires an explicit neural candidate; it cannot fall back to source edits.");
+        }
+        if (invocation.action === "propose" && invocation.arguments.nap !== undefined &&
+            (typeof invocation.arguments.nap !== "boolean" ||
+              invocation.arguments.nap && invocation.arguments.candidateKind !== "neural")) {
+          throw new Error("Nap requires an explicit neural candidate; it cannot fall back to source edits.");
+        }
         if (["native-status", "native-stop"].includes(invocation.action) ||
             invocation.action === "propose" && isNativeCandidateKind(invocation.arguments.candidateKind)) {
           if (!this.nativeCandidateToolService) throw new Error("The native candidate tool service is unavailable; this request cannot fall back to Git source edits.");
+          const commitGate = invocation.action === "propose" && invocation.arguments.practice === true ? awaitNativeCandidateReplyCommit : undefined;
           return this.nativeCandidateToolService.execute(invocation.brainId, invocation.action,
-            invocation.arguments, requestId, signal, detachedAuthority);
+            invocation.arguments, commitGate ? policyDecisionId ?? requestId : requestId, signal, detachedAuthority,
+            ...(commitGate ? [commitGate] as const : []));
         }
         if (invocation.action === "propose" && invocation.arguments.candidateKind !== undefined && invocation.arguments.candidateKind !== "source") {
           throw new Error("Unknown candidate kind; native proposals cannot fall through into Git source evolution.");
@@ -1553,7 +2131,8 @@ export class ToolExecutor {
             invocation.arguments,
             signal,
             invocation.brainId,
-            { requestId, ...(requireCurrentPermission ? { requireCurrentPermission } : {}), ...(chatTurnId ? { chatTurnId } : {}),
+            { requestId, ...(requireCurrentPermission ? { requireCurrentPermission,
+                ...(this.toolPermissionCeiling ? { permissionCeilingValidated: true as const } : {}) } : {}), ...(chatTurnId ? { chatTurnId } : {}),
               ...(mcpAppViewId ? { mcpAppViewId } : {}), ...(policyDecisionId ? { actionEventId: policyDecisionId } : {}) }
           );
         }
@@ -1624,10 +2203,11 @@ export class ToolExecutor {
           throw new Error("File changed since the tool read it; expected checksum does not match.");
         }
       }
+      const preview = await this.fileToolService!.captureWritePreview(brainId, path, content, signal, { assertCurrent, policyRevision });
       signal.throwIfAborted(); await assertCurrent();
       await requireDiskWrite(dirname(path), { operationWriteBytes: Buffer.byteLength(content) * 2 + 65536 });
-      await atomicWrite(path, content, async () => { signal.throwIfAborted(); await assertCurrent(); signal.throwIfAborted(); });
-      return { sha256: sha256(content), bytes: Buffer.byteLength(content) };
+      await atomicWrite(path, content, async () => { signal.throwIfAborted(); await assertCurrent(); await preview.assertBeforePublish(); signal.throwIfAborted(); });
+      return { sha256: sha256(content), bytes: Buffer.byteLength(content), editPreview: preview.preview };
   }
 
   private async history(
@@ -1677,6 +2257,7 @@ export class ToolExecutor {
           role: entry.message.role,
           content: entry.message.content,
           contentTruncated: false,
+          ...publishedPonderHistoryFields(entry.message),
           createdAt: entry.message.createdAt,
           attentionEpoch: entry.attentionEpoch,
           runtime: entry.message.runtime
@@ -1704,6 +2285,7 @@ export class ToolExecutor {
           summary: entry.trace.input,
           result: entry.trace.steps,
           resultTruncated: false,
+          ...publishedPonderHistoryFields(entry.trace),
           createdAt: entry.trace.createdAt,
           attentionEpoch: entry.attentionEpoch
         });
@@ -2346,63 +2928,239 @@ export class ToolExecutor {
     brainId: string,
     action: string,
     args: Record<string, unknown>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    execution?: AgentParentExecution,
+    requireCurrent?: () => Promise<void>
   ): Promise<unknown> {
     assertToolActive(signal);
     if (action !== "start") throw new Error("Unknown subagent action.");
+    if (Object.keys(args).some(key => !["objective", "workers", "bestWorkEnabled"].includes(key))) throw new Error("Unknown subagent option.");
     if (typeof args.objective !== "string" || !args.objective.trim() || args.objective.includes("\0")) throw new Error("An exact nonempty subagent objective is required.");
+    requireWellFormedAgentObjective(args.objective);
     const objective = args.objective;
     const workers = args.workers === undefined ? 1 : args.workers;
     if (typeof workers !== "number" || !Number.isSafeInteger(workers) || workers < 1) throw new Error("Subagent workers must be a positive safe integer.");
     const run = this.agentChatRunner;
     if (!run) throw new Error("Trusted agent action runner is unavailable; no fork was created.");
-    const storage: BrainStorageOperationHooks = { signal,
-      checkpoint: async () => { assertToolActive(signal); },
-      checkDisk: async (directory, bytes) => { assertToolActive(signal); const report = await requireDiskWrite(directory, { operationWriteBytes: bytes }); assertToolActive(signal); return report; } };
-    const jobId = randomUUID();
-    const forks = [];
-    for (let index = 0; index < workers; index += 1) {
-      assertToolActive(signal);
-      await this.service.preflightStart(brainId, { selectActiveRuntime: false });
-      assertToolActive(signal);
-      const suffix = workers > 1 ? ` ${index + 1}` : "";
-      forks.push(
-        await this.service.repository.fork(
-          brainId,
-          `${basename(objective).slice(0, 52) || "Subagent"}${suffix} branch`,
-          storage
-        )
-      );
+    const coordinator = this.agentForkService;
+    if (!coordinator) throw new Error("Shared agent admission is unavailable; no fork was created.");
+    if (!execution) throw new Error("Agent output has no actual authorized parent execution; no fork was created.");
+    requireAgentParentExecution(execution);
+    if (args.bestWorkEnabled !== undefined && typeof args.bestWorkEnabled !== "boolean") throw new Error("Agent Best Work override must be a boolean.");
+    const parent = await this.service.repository.get(brainId, false);
+    assertToolActive(signal);
+    const inheritedBestWork = parent.config.bestWorkEnabled ?? false;
+    const exploration = parent.config.bestWorkExplorationBranches ?? 16;
+    if (typeof inheritedBestWork !== "boolean" || !Number.isSafeInteger(exploration) || exploration < 1 || exploration > 16)
+      throw new Error("The parent brain's saved branch settings are invalid.");
+    const selectedBestWork = args.bestWorkEnabled === undefined ? inheritedBestWork : args.bestWorkEnabled;
+    const branchOverrideRequested = selectedBestWork !== inheritedBestWork;
+    const jobId = randomUUID(), original = agentParentExecutions.get(execution)!;
+    if (original.operationPlan || !original.intentPath || !original.intentSha256 || original.invocation?.arguments !== args)
+      throw new Error("Agent operation cannot replace its original authorized request.");
+    original.operationPlan = Object.freeze({ jobId, rootBrainId: coordinator.rootFor(brainId), objective, workers,
+      bestWorkEnabled: selectedBestWork, explorationBranches: exploration, intentPath: original.intentPath, intentSha256: original.intentSha256,
+      argumentKeys: Object.freeze(Object.keys(args)), originalArguments: args,
+      workersArgument: args.workers as number | undefined, bestWorkOverride: args.bestWorkEnabled as boolean | undefined });
+    if (!requireCurrent) throw new Error("Agent operation has no actual current dispatch authority.");
+    original.dispatchCurrent = requireCurrent;
+    let outputScope: AgentParentOutputScope;
+    try { outputScope = await AgentParentOutputScope.prepare(execution, signal); }
+    catch (error) {
+      if (!(error instanceof AgentParentOutputPending) || error.scope.execution !== execution) throw error;
+      outputScope = error.scope;
+      for (;;) {
+        await outputScope.waitForRecovery(error);
+        try { await outputScope.resumePreparation(); break; }
+        catch (nextError) {
+          if (!(nextError instanceof AgentParentOutputPending) || nextError.scope !== outputScope) throw nextError;
+          error = nextError;
+        }
+      }
     }
-    const results = [];
-    for (const fork of forks) {
-      assertToolActive(signal);
-      const result = await run(
-        fork.id,
-        objective,
-        signal,
-        randomUUID()
-      );
-      assertToolActive(signal);
-      results.push({
-        forkId: fork.id,
-        response: result.brainMessage.content,
-        traceId: result.trace.id,
-        humanMessageId: result.humanMessage.id,
-        brainMessageId: result.brainMessage.id,
-        ...(result.generationEnd ? { generationEnd: result.generationEnd } : {}),
-        actionEvents: result.actionEvents ?? []
-      });
+    // No first fork may precede the closed immutable REQUEST/objective ACK.
+    // Admission pressure retains this same plan/Scope, not another execution.
+    for (;;) {
+      try { await outputScope.prepareOperationJournal(); break; }
+      catch (error) {
+        if (!(error instanceof AgentParentOutputPending) || error.scope !== outputScope) throw error;
+        await outputScope.waitForRecovery(error);
+      }
     }
-    return {
-      jobId,
-      forkIds: forks.map((fork) => fork.id),
-      objective,
-      state: "complete",
-      executionMode: "serial",
-      results,
-      mergePolicy: "ideas-evidence-replay-only"
+    const failure = new AbortController(), taskSignal = AbortSignal.any([signal, failure.signal]);
+    const selectedParent = outputScope.parentCheckpoint;
+    const storage: BrainStorageOperationHooks = { signal: taskSignal,
+      checkpoint: async () => {
+        assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
+        if (selectedParent) { requireBestWorkDeferredEffect(selectedParent); await requireCurrent(); }
+      },
+      checkDisk: async (directory, bytes) => { assertToolActive(taskSignal); const report = await requireDiskWrite(directory, { operationWriteBytes: bytes }); assertToolActive(taskSignal); return report; } };
+    type Lease = Awaited<ReturnType<AgentForkService["acquire"]>>;
+    const leases: Lease[] = [], results: Array<Record<string, unknown>> = [];
+    let rootBrainId = brainId, next = 0, peak = 0, active = 0, paused = false, admissionError: string | undefined;
+    let familyPaused = false;
+    let pendingTransfer: AgentParentOutputPending | undefined;
+    type Assigned = { lease: Lease; ordinal: number; turnId: string };
+    const preparations: Assigned[] = [];
+    const childRows = new Map<AgentChildOutput, Record<string, unknown>>();
+    const receipt = (state: string) => ({ jobId, rootBrainId, objective, state, executionMode: "concurrent-waves",
+      workersRequested: workers, workersAttempted: next, workersStarted: results.filter(item => typeof item.forkId === "string").length,
+      pendingWorkers: workers - next, concurrencyPeak: peak,
+      forkIds: results.flatMap(item => typeof item.forkId === "string" ? [item.forkId] : []),
+      results: [...results].sort((a, b) => Number(a.ordinal) - Number(b.ordinal)),
+      ...(admissionError ? { admissionError } : {}), mergePolicy: "ideas-evidence-replay-only" });
+    // Reserve only currently available family slots before creating any copy.
+    // A full nested family must not wait on its own occupied parent slot.
+    const admit = async (assigned: readonly Assigned[] = []): Promise<void> => { try {
+      leases.splice(0, leases.length, ...assigned.map(item => item.lease));
+      while (leases.length < workers - next + assigned.length && !taskSignal.aborted) {
+        try {
+          await requireCurrent?.(); assertToolActive(taskSignal);
+          const lease = await coordinator.acquire(brainId, { signal: taskSignal, branchOverrideRequested });
+          this.agentParentForkLeases.set(lease, execution);
+          agentParentExecutions.get(execution)!.leases.add(lease);
+          rootBrainId = lease.rootBrainId; leases.push(lease);
+        } catch (error) {
+          if (error instanceof AgentForkCapacityError && leases.length && error.status.enabled && !error.status.paused) break;
+          throw error;
+        }
+      }
+    } catch (error) {
+      const released = await Promise.allSettled(leases.map(lease => lease.release({ closeChild: true })));
+      admissionError = error instanceof Error ? error.message : String(error);
+      if (error instanceof AgentForkCapacityError) rootBrainId = error.status.rootBrainId;
+      if (released.some(item => item.status === "rejected")) admissionError += " Admitted lease cleanup could not be confirmed.";
+      const capacityPause = error instanceof AgentForkCapacityError && (!error.status.enabled || error.status.paused || error.status.availableSlots < 1);
+      familyPaused = capacityPause; paused = true;
+      if (!capacityPause && !taskSignal.aborted) failure.abort(error);
+      leases.length = 0;
+    } };
+    const slot = async (initial: Lease, assigned?: Assigned): Promise<void> => {
+      let lease: Lease | undefined = initial;
+      while (lease) {
+        if ((!assigned && next >= workers) || paused || taskSignal.aborted) {
+          if (assigned && taskSignal.aborted) results.push({ ordinal: assigned.ordinal, turnId: assigned.turnId,
+            leaseId: lease.id, state: "cancelled-before-dispatch" });
+          try { await lease.release({ closeChild: true }); }
+          catch (error) { admissionError = "Unused agent lease cleanup could not be confirmed."; failure.abort(error); }
+          break;
+        }
+        const original = assigned ?? { lease, ordinal: next++, turnId: randomUUID() };
+        assigned = undefined;
+        const { ordinal, turnId } = original;
+        let childOutput: AgentChildOutput;
+        try { childOutput = await outputScope.child(lease, jobId, ordinal, turnId); }
+        catch (error) {
+          if (!(error instanceof AgentParentOutputPending) || error.scope !== outputScope) throw error;
+          preparations.push(original); pendingTransfer ??= error; paused = true; return;
+        }
+        const row: Record<string, unknown> = { ordinal, turnId, leaseId: lease.id, state: "starting" };
+        results.push(row); childRows.set(childOutput, row);
+        try {
+          await requireCurrent?.();
+          assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
+          await this.service.preflightStart(brainId, { selectActiveRuntime: false });
+          assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
+          const suffix = workers > 1 ? ` ${ordinal + 1}` : "";
+          const name = `${basename(objective).slice(0, 52) || "Subagent"}${suffix} branch`;
+          const fork = selectedParent
+            ? await this.service.repository.forkCommittedForAgent(brainId, name, selectedParent, storage)
+            : await this.service.repository.fork(brainId, name, storage);
+          row.forkId = fork.id;
+          // Even a simultaneous cancellation cannot leave a returned copy
+          // outside the family's identity before the managed runner starts.
+          await childOutput.bindChild(fork.id);
+          childOutput.finishCheckpointForkPreparation();
+          assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(fork.id);
+          active++; peak = Math.max(peak, active);
+          let result: AgentChildRunResult;
+          try { result = await run(fork.id, objective, taskSignal, turnId, { parentBrainId: brainId, rootBrainId,
+            bestWorkEnabled: selectedBestWork, bestWorkExplorationBranches: exploration, output: childOutput }); }
+          finally { active--; }
+          if ("state" in result && result.state === "parked") {
+            if (result.forkId !== fork.id || result.turnId !== turnId) throw new Error("Parked agent receipt belongs to another child or turn.");
+            Object.assign(row, result); familyPaused = true; paused = true;
+          } else {
+            if (!(result instanceof AgentChildOutput) || result !== childOutput)
+              throw outputScope.pending(new Error("The managed runner did not retain its actual child result owner."));
+            Object.assign(row, await childOutput.transfer());
+          }
+        } catch (error) {
+          if (error instanceof AgentParentOutputPending) { pendingTransfer ??= error; paused = true; }
+          else if (error instanceof AgentForkCapacityError && error.status.paused && !signal.aborted) {
+            Object.assign(row, { state: "paused", reason: error.message, capacity: error.status });
+            // Capacity pauses preserve the other workers' checkpoint paths;
+            // they are not user cancellation and must not abort their turns.
+            familyPaused = true; paused = true;
+          } else {
+            Object.assign(row, { state: signal.aborted || taskSignal.aborted ? "cancelled" : "failed", error: error instanceof Error ? error.message : String(error) });
+            failure.abort(error);
+          }
+        } finally {
+          childOutput.finishCheckpointForkPreparation();
+          // An untransferred completed result still owns its child and family
+          // slot. Never turn copy pressure into a no-more-copy acknowledgement.
+          if (childOutput.transferred) row.cleanup = "settled";
+          else if (childOutput.hasResult) { row.cleanup = "unconfirmed-held"; }
+          else try { await lease.release({ closeChild: true }); row.cleanup = "settled"; }
+          catch (error) {
+            row.cleanup = "unconfirmed-held"; row.cleanupError = error instanceof Error ? error.message : String(error);
+            row.state = "failed"; failure.abort(error);
+          }
+        }
+        lease = undefined;
+        if (taskSignal.aborted || paused || next >= workers) break;
+        try { lease = await coordinator.acquire(brainId, { signal: taskSignal, branchOverrideRequested }); this.agentParentForkLeases.set(lease, execution);
+          agentParentExecutions.get(execution)!.leases.add(lease); }
+        catch (error) {
+          admissionError = error instanceof Error ? error.message : String(error);
+          if (error instanceof AgentForkCapacityError) { familyPaused = true; paused = true; break; }
+          failure.abort(error); break;
+        }
+      }
     };
+    let assigned: Assigned[] = [];
+    for (;;) {
+      await admit(assigned);
+      const cohort = await Promise.allSettled(leases.map(lease => slot(lease, assigned.find(item => item.lease === lease))));
+      for (const settled of cohort) if (settled.status === "rejected") {
+        pendingTransfer ??= outputScope.pending(settled.reason); paused = true;
+      }
+      while (pendingTransfer) {
+        // No active fork/copy callback or parent writer remains in this
+        // cohort. Keep THIS async frame and all original child/row identities.
+        await outputScope.waitForRecovery(pendingTransfer);
+        pendingTransfer = undefined;
+        try {
+          await outputScope.retryPendingChildren();
+          for (const [child, row] of childRows) if (child.transferred) {
+            Object.assign(row, await child.transfer()); row.cleanup = "settled";
+          }
+        } catch (error) { pendingTransfer = outputScope.pending(error); }
+      }
+      assigned = preparations.splice(0);
+      paused = familyPaused;
+      if (taskSignal.aborted) {
+        for (const item of assigned) {
+          results.push({ ordinal: item.ordinal, turnId: item.turnId, leaseId: item.lease.id, state: "cancelled-before-dispatch" });
+          await item.lease.release({ closeChild: true });
+        }
+        break;
+      }
+      if (familyPaused || next >= workers && !assigned.length) break;
+    }
+    const state = signal.aborted ? "cancelled" : failure.signal.aborted ? "failed" : paused || next < workers ? "paused" : "complete";
+    const originalOutput = receipt(state);
+    let output: unknown;
+    for (;;) {
+      try { output = await outputScope.prepareTerminal(originalOutput); break; }
+      catch (error) {
+        if (!(error instanceof AgentParentOutputPending) || error.scope !== outputScope) throw error;
+        await outputScope.waitForRecovery(error);
+      }
+    }
+    if (state === "failed" || state === "cancelled") throw new ToolDispatchFailure("Agent work ended without completing every requested task; retained child outcomes are in the receipt.", output);
+    return output;
   }
 
   private async verifyRuntimeStage(

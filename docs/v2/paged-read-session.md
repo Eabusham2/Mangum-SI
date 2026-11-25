@@ -64,19 +64,12 @@ not neural equations or trained routing.
   2.318 s**. These are targeted affected checks, not broad rerun suites.
 - The explicit actual graph-load entry rejected an independently changed
   source-node generation before publication (**1 case / 0.029 s**).
-- One bounded paired actual graph-load comparison used 384 edges, 32 known
-  source nodes and three alternating-order pairs. Median original was
-  **2,949.680 ms**, keeper **264.254 ms** (**11.162x** for this component).
-  Ordered graph hashes matched exactly; one keeper connection served each
-  traversal. Raw measurements are in
-  [paged-read-session-comparison.json](paged-read-session-comparison.json).
 
-The comparison is CPU/SQLite IO only. It is not a trained large-model, whole
-Load, tokens-per-second, Metal/CUDA or whole-process-memory benchmark. The
-17-minute capture used the earlier exporter import and must NOT be relabeled
-as an optimized result. No new model run or initial training was performed
-after the bounded Worker failure; integrated latency/continuation qualification
-remains open until explicitly authorized and observed.
+The opt-in comparison in
+[`benchmark_paged_read_session.py`](../../tests/engine/benchmark_paged_read_session.py)
+checks ordered graph identity and paired traversal timing. CPU/SQLite component
+measurements do not establish whole-Load latency, tokens per second, GPU
+throughput or whole-process memory use.
 
 The next distinct endpoint-SQL component now has bounded membership pages on
 top of this keeper, documented in [paged-recall-membership.md](paged-recall-membership.md).

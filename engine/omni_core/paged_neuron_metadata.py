@@ -137,6 +137,7 @@ def _payload(record: Mapping[str, Any]) -> tuple[str, bytes, str]:
 
 class PagedNeuronMetadata(MutableMapping[str, Mapping[str, Any]]):
     """Exact ID map with bounded pages and no corpus-sized Python mirror."""
+    _storage_format = _FORMAT
 
     def __init__(
         self,
@@ -182,7 +183,7 @@ class PagedNeuronMetadata(MutableMapping[str, Mapping[str, Any]]):
                         "key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID"
                     )
                     for key, value in (
-                        ("format", _FORMAT), ("version", str(_VERSION)),
+                        ("format", self._storage_format), ("version", str(_VERSION)),
                         ("store_id", uuid.uuid4().hex), ("revision", "0"),
                         ("graph_revision", "0"),
                         ("committed_generation_sha256", ""),
@@ -196,7 +197,7 @@ class PagedNeuronMetadata(MutableMapping[str, Mapping[str, Any]]):
                             "INSERT INTO paged_neuron_meta(key,value) VALUES (?,?)",
                             (key, value),
                         )
-                elif self._meta(connection, "format") != _FORMAT or (
+                elif self._meta(connection, "format") != self._storage_format or (
                     self._meta(connection, "version") != str(_VERSION)
                 ):
                     raise ValueError("paged neuron metadata format is incompatible")

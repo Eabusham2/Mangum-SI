@@ -121,7 +121,7 @@ export class LocalTeacherService {
       const probe = await this.options.withHostCompute({ brainId, jobId: probeId, requestId, label: "Inspect selected local teacher --help (no model)" }, signal,
         slotSignal => this.verifier.withVerifiedFile(localTeacherFileBinding(brainId, runtime), requireSelected, async () => {
           await this.options.reserveWrite(store.root, 2 * 1024 * 1024);
-          const child = await startLocalTeacherChild({ root: store.root, relativeDirectory: `local-teachers/probes/${probeId}`, executable: runtime.path,
+          const child = await startLocalTeacherChild({ brainId, root: store.root, relativeDirectory: `local-teachers/probes/${probeId}`, executable: runtime.path,
             arguments: ["--help"], signal: AbortSignal.any([signal, slotSignal]), maxLogBytes: 1024 * 1024, timeoutMs: 10000, requireCurrent: requireSelected,
             checkResources: pids => this.options.checkMetadata(brainId, 256 * 1024, pids) });
           return child.closed;
@@ -213,7 +213,7 @@ export class LocalTeacherService {
             let session: Awaited<ReturnType<typeof openLocalTeacherServer>> | undefined;
             try {
               runSignal.throwIfAborted(); active.startedChild = true;
-              if (row.selection.runner === "llama-server") session = await openLocalTeacherServer({ root: store.root, sessionId, executable: row.runtime.path, modelPath: row.model.path,
+              if (row.selection.runner === "llama-server") session = await openLocalTeacherServer({ brainId: job.brainId, root: store.root, sessionId, executable: row.runtime.path, modelPath: row.model.path,
                 generation: job.generation, signal: runSignal, requireCurrent: authority, verifyTcpOwner: verifyLocalTeacherTcpOwner,
                 reserveLogWrite: bytes => this.options.reserveWrite(store.root, bytes),
                 checkResources: async (pids, extra = 0) => { await this.resourceCheck(job.brainId, pids); if (extra) await this.options.checkMetadata(job.brainId, extra, pids); },
@@ -300,7 +300,7 @@ export class LocalTeacherService {
     try { await writeTeacherText(file, item.prompt, false, signal); await file.sync(); } finally { await file.close(); }
     const args = [...localTeacherBaseArguments(row.model.path, job.generation), "--no-conversation", "--no-display-prompt", "--simple-io", "--no-escape",
       "--file", promptPath, "--predict", String(job.generation.maxOutputTokens), "--temp", String(job.generation.temperature), "--seed", String(job.generation.seed), "--color", "off", "--verbosity", "0"];
-    const child = await startLocalTeacherChild({ root, relativeDirectory: `local-teachers/attempts/${attemptId}/console`, executable: row.runtime.path, arguments: args,
+    const child = await startLocalTeacherChild({ brainId: job.brainId, root, relativeDirectory: `local-teachers/attempts/${attemptId}/console`, executable: row.runtime.path, arguments: args,
       signal, maxLogBytes: job.generation.maxOutputBytes, timeoutMs: job.generation.timeoutMs, requireCurrent: () => this.requireGrant(row), checkResources: pids => this.resourceCheck(job.brainId, pids) });
     const result = await child.closed;
     return { format: "omni-local-teacher-result", version: 1, attemptId, jobId: job.id, index: item.index, inputSha256: item.inputSha256,

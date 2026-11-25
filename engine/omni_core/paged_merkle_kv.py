@@ -10,8 +10,20 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import sys
 from dataclasses import dataclass
+from types import BuiltinFunctionType
 from typing import Iterator, Optional
+
+from .paged_assembly_membership import (
+    _TEXT_READY, _TEXT_PROFILE, _TEXT_TRACE, _text_profile, _text_trace,
+    _plain_text_ready, _text_runtime,
+)
+
+_KV_FORMAT, _KV_SHA = format, hashlib.sha256
+_KV_TYPE, _KV_STR, _KV_TUPLE, _KV_INT, _KV_BYTES = type, str, tuple, int, bytes
+_KV_ALL, _KV_ANY, _KV_LEN, _KV_ISINSTANCE = all, any, len, isinstance
+_KV_HEX = "0123456789abcdef"
 
 
 def _sha(value: bytes) -> str:
@@ -19,9 +31,19 @@ def _sha(value: bytes) -> str:
 
 
 def _hex(value: object) -> bool:
+    if (_TEXT_READY and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+            and _text_profile() is None and _text_trace() is None
+            and _KV_TYPE(value) is _KV_STR and str is _KV_STR
+            and len is _KV_LEN and all is _KV_ALL and isinstance is _KV_ISINSTANCE
+            and _plain_text_ready()):
+        return len(value) == 64 and not value.strip(_KV_HEX)
     return isinstance(value, str) and len(value) == 64 and all(
         character in "0123456789abcdef" for character in value
     )
+
+
+_HEX_ENTRY = _hex
+_HEX_CODE = id(_HEX_ENTRY.__code__)
 
 
 @dataclass(frozen=True)
@@ -60,6 +82,18 @@ class SqliteMerkleMap:
     def _key(self, item: str) -> str:
         if not isinstance(item, str) or not item or len(item.encode("utf-8")) > 4096:
             raise ValueError("Merkle cache key is invalid")
+        if (_TEXT_READY and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+                and _text_profile() is None and _text_trace() is None and _KV_TYPE(item) is _KV_STR
+                and _KV_TYPE(self) is _MAP_TYPE and format is _KV_FORMAT and int is _KV_INT
+                and hashlib.sha256 is _KV_SHA and _KV_TYPE(_KV_SHA) is BuiltinFunctionType
+                and _plain_text_ready()):
+            domain = self.domain
+            digest = _KV_SHA(domain + b"key\0" + item.encode("utf-8")).digest()
+            if (_KV_TYPE(domain) is _KV_BYTES and _KV_TYPE(digest) is _KV_BYTES and _KV_LEN(digest) == 32
+                    and format is _KV_FORMAT and int is _KV_INT
+                    and _text_profile() is None and _text_trace() is None and _plain_text_ready()):
+                return _KV_FORMAT(_KV_INT.from_bytes(digest, "big"), "0256b")
+            return "".join(format(value, "08b") for value in digest)
         return "".join(format(value, "08b") for value in hashlib.sha256(
             self.domain + b"key\0" + item.encode("utf-8")
         ).digest())
@@ -79,11 +113,22 @@ class SqliteMerkleMap:
             "FROM authenticated_merkle_nodes WHERE namespace=? AND prefix=?",
             (self.namespace, prefix),
         ).fetchone()
-        if row is None or (
-            not isinstance(row[0], str) or len(row[0]) > 256
-            or any(bit not in "01" for bit in row[0])
-            or type(row[5]) is not int or row[5] < 1 or not _hex(row[6])
-        ):
+        if (_TEXT_READY and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+                and _text_profile() is None and _text_trace() is None
+                and _KV_TYPE(row) is _KV_TUPLE and _KV_LEN(row) == 7
+                and _KV_TYPE(row[0]) is _KV_STR and _KV_TYPE(row[5]) is _KV_INT
+                and _KV_TYPE(row[6]) is _KV_STR and type is _KV_TYPE and int is _KV_INT and str is _KV_STR
+                and len is _KV_LEN and any is _KV_ANY and all is _KV_ALL and isinstance is _KV_ISINSTANCE
+                and _hex is _HEX_ENTRY and _plain_text_ready() and _text_runtime.matches(_HEX_ENTRY, _HEX_CODE)):
+            invalid = (len(row[0]) > 256 or row[0].strip("01") or row[5] < 1
+                       or len(row[6]) != 64 or row[6].strip(_KV_HEX))
+        else:
+            invalid = row is None or (
+                not isinstance(row[0], str) or len(row[0]) > 256
+                or any(bit not in "01" for bit in row[0])
+                or type(row[5]) is not int or row[5] < 1 or not _hex(row[6])
+            )
+        if invalid:
             raise ValueError("authenticated Merkle cache node is missing or invalid")
         if row[1] is not None:
             if (
@@ -253,3 +298,6 @@ class SqliteMerkleMap:
             (self.namespace, parent[0]),
         )
         return self._root(connection, self._attach(connection, path, replacement))
+
+
+_MAP_TYPE = SqliteMerkleMap

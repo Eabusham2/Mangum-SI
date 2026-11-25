@@ -37,6 +37,9 @@ import { safeSparseSubstrateTransferPath, validateSparseSubstrateTransferWorkspa
 import { safeApiTeacherWorkspacePath, validateApiTeacherWorkspace, validateCapturedApiTeacherWorkspace, rekeyApiTeacherWorkspace, captureApiTeacherWorkspace } from "./apiTeacherPortability";
 import type { ApiTeacherMediaIo } from "./apiTeacherMedia";
 import { sqliteFilename } from "./sqliteFilename";
+import { safeAdobeWorkspacePath, validateAdobeWorkspace, rekeyAdobeWorkspace, withAdobeWorkspaceBoundary } from "./adobePortability";
+import { safeCalendarWorkspacePath, validateCalendarWorkspace, rekeyCalendarWorkspace, withCalendarWorkspaceBoundary } from "./calendarPortability";
+import { safeProcessMemoryWorkspacePath, captureProcessMemoryWorkspace, validateCapturedProcessMemoryWorkspace, rekeyProcessMemoryWorkspace } from "./processMemoryWorkspacePortability";
 
 const SHA = /^[a-f0-9]{64}$/;
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -47,7 +50,7 @@ async function exists(path: string): Promise<boolean> {
   try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 function logicalPath(value: unknown): string {
-  if (typeof value !== "string" || (!/^(?:learning|datasets|questions|mcp-apps|attachments)\//.test(value) && value !== "clock/workspace.sqlite3" && value !== "voice/workspace.sqlite3" && !safeSteerDirectionWorkspacePath(value) && !safeAutomationWorkspacePath(value) && !safeAssemblyWorkspacePath(value) && !safeHtmlArtifactWorkspacePath(value) && !safeImaginationWorkspacePath(value) && !safeEnvironmentWorkspacePath(value) && !safeReplayWorkspacePath(value) && !safeClipboardWorkspacePath(value) && !safeLocalTeacherPath(value) && !safeExternalAdviceWorkspacePath(value) && !safePluginRuntimeWorkspacePath(value) && !safePanelReceiptWorkspacePath(value) && !safeSparseSubstrateTransferPath(value) && !safeApiTeacherWorkspacePath(value)) || value.includes("\\") || value.includes("\0") ||
+  if (typeof value !== "string" || (!/^(?:learning|datasets|questions|mcp-apps|attachments)\//.test(value) && value !== "clock/workspace.sqlite3" && value !== "voice/workspace.sqlite3" && !safeSteerDirectionWorkspacePath(value) && !safeAutomationWorkspacePath(value) && !safeAssemblyWorkspacePath(value) && !safeHtmlArtifactWorkspacePath(value) && !safeImaginationWorkspacePath(value) && !safeEnvironmentWorkspacePath(value) && !safeReplayWorkspacePath(value) && !safeClipboardWorkspacePath(value) && !safeLocalTeacherPath(value) && !safeExternalAdviceWorkspacePath(value) && !safePluginRuntimeWorkspacePath(value) && !safePanelReceiptWorkspacePath(value) && !safeSparseSubstrateTransferPath(value) && !safeApiTeacherWorkspacePath(value) && !safeAdobeWorkspacePath(value) && !safeCalendarWorkspacePath(value) && !safeProcessMemoryWorkspacePath(value)) || value.includes("\\") || value.includes("\0") ||
       value.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Unsafe portable learning workspace path.");
   return value;
 }
@@ -83,6 +86,14 @@ async function neuralBinding(engine: string, metadataPath = join(engine, "brain.
     connected: metadata.connected_regions ?? null, joint: metadata.ingestion_joint_generation ?? null });
 }
 export function safeLearningWorkspacePath(value: string): boolean { return value === "inventory.sqlite3" || /^blobs\/[a-f0-9]{64}\.data$/.test(value); }
+
+function requirePreparedSelectedSources(database: DatabaseSync): void {
+  for (const row of database.prepare("SELECT body FROM sources").iterate()) {
+    const source = JSON.parse(String(row.body));
+    if (source.kind === "selection" && !source.manifestId)
+      throw new Error("Prepare the selected learning material before copying, exporting or merging this brain. Its original local source remains retained for that Learn task.");
+  }
+}
 
 export async function cloneLearningWorkspace(sourceRoot: string, targetRoot: string, sourceBrainId: string, targetBrainId: string,
   hooks: LearningWorkspaceHooks = {}): Promise<void> {
@@ -128,16 +139,21 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
       const reader = await open(file.path, "r"); const header = Buffer.alloc(16);
       try { await reader.read(header, 0, 16, 0); } finally { await reader.close(); }
       const sealedReplayPlan = /^imagination-assemblies\/plans\/[a-f0-9]{64}\/(?:manifest|source)\.sqlite3$/.test(file.name);
-      const sealed = sealedReplayPlan || /^(?:attachments\/blobs\/[a-f0-9]{64}\.data|learning\/(?:archives|source-blobs)\/[a-f0-9]{64}\.(?:sqlite3|data)|(?:directions|imagination|imagination-assemblies|local-teachers|api-teachers|plugin-runtime|plugin-panels)\/archives\/[a-f0-9]{64}\.sqlite3)$/.test(file.name);
+      const sealed = sealedReplayPlan || /^(?:attachments\/blobs\/[a-f0-9]{64}\.data|learning\/(?:archives|source-blobs)\/[a-f0-9]{64}\.(?:sqlite3|data)|(?:directions|imagination|imagination-assemblies|local-teachers|api-teachers|plugin-runtime|plugin-panels|process-memory)\/archives\/[a-f0-9]{64}\.sqlite3)$/.test(file.name);
       if (sealed && !sealedReplayPlan && await fileHash(file.path) !== basename(file.name).split(".")[0]) throw new Error("Sealed learning archive bytes changed.");
       // Bundle/plan and lineage SQLite bytes are hash-sealed payloads, not
       // mutable databases to rewrite through SQLite backup/VACUUM semantics.
       const exactSparseArtifact = safeSparseSubstrateTransferPath(file.name) && file.name !== "substrate-transfers/workspace.sqlite3";
       const payload = await materialize(file.path, !opaque && !sealed && !exactSparseArtifact && header.toString("binary") === "SQLite format 3\0");
+      if (file.name === "learning/tasks.sqlite3") {
+        const tasks = new DatabaseSync(sqliteFilename(join(packageRoot, "blobs", `${payload.sha256}.data`)), { readOnly: true });
+        try { requirePreparedSelectedSources(tasks); } finally { tasks.close(); }
+      }
       if (safeExternalAdviceWorkspacePath(file.name)) await validateCapturedExternalAdviceWorkspace(join(packageRoot, "blobs", `${payload.sha256}.data`), brainId);
       if (file.name === "api-teachers/workspace.sqlite3") await validateCapturedApiTeacherWorkspace(join(packageRoot, "blobs", `${payload.sha256}.data`), brainId, hooks);
       if (safePluginRuntimeWorkspacePath(file.name)) await validateCapturedPluginRuntimeWorkspace(join(packageRoot, "blobs", `${payload.sha256}.data`), file.name === "plugin-runtime/workspace.sqlite3" ? brainId : undefined);
       if (safePanelReceiptWorkspacePath(file.name)) await validateCapturedPanelReceipts(join(packageRoot, "blobs", `${payload.sha256}.data`), file.name === "plugin-panels/workspace.sqlite3" ? brainId : undefined);
+      if (file.name === "process-memory/workspace.sqlite3") await validateCapturedProcessMemoryWorkspace(join(packageRoot, "blobs", `${payload.sha256}.data`), brainId);
       index.prepare("INSERT INTO files VALUES(?,?,?)").run(logicalPath(file.name), payload.sha256, payload.bytes);
     } };
     await validateClockWorkspace(sourceRoot, brainId);
@@ -168,6 +184,11 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
     } finally { await rm(teacherStage, { recursive: true, force: true }); }
     await validatePluginRuntimeWorkspace(sourceRoot, brainId); await captureTree("plugin-runtime");
     await validatePanelReceiptWorkspace(sourceRoot, brainId); await captureTree("plugin-panels");
+    await withAdobeWorkspaceBoundary(sourceRoot, async () => { await validateAdobeWorkspace(sourceRoot, brainId, hooks); await captureTree("adobe"); });
+    await withCalendarWorkspaceBoundary(sourceRoot, async () => { await validateCalendarWorkspace(sourceRoot, brainId, hooks); await captureTree("calendar-operations"); }, hooks.signal);
+    const memoryStage = join(packageRoot, `.process-memory-custody-${randomUUID()}`);
+    try { await mkdir(memoryStage, { mode: 0o700 }); const captured = await captureProcessMemoryWorkspace(sourceRoot, memoryStage, brainId, hooks); if (captured.size) await captureTree("process-memory", false, memoryStage); }
+    finally { await rm(memoryStage, { recursive: true, force: true }); }
     await validateSparseSubstrateTransferWorkspace(sourceRoot, brainId, hooks); await captureTree("substrate-transfers");
     await captureTree("html-artifacts");
     await validateAssemblyWorkspace(sourceRoot); await captureTree("assembly", true);
@@ -300,6 +321,7 @@ export async function adoptLearningWorkspace(archive: LearningWorkspaceArchive, 
     if (await exists(taskPath)) {
       const tasks = new DatabaseSync(sqliteFilename(taskPath));
       try {
+        requirePreparedSelectedSources(tasks);
         if (tasks.prepare("SELECT value FROM meta WHERE key='brainId'").get()?.value !== archive.brainId) throw new Error("Copied learning tasks lost their source owner.");
         tasks.exec("BEGIN IMMEDIATE");
         tasks.prepare("UPDATE meta SET value=? WHERE key='brainId'").run(targetBrainId);
@@ -314,6 +336,12 @@ export async function adoptLearningWorkspace(archive: LearningWorkspaceArchive, 
         }
         for (const row of tasks.prepare("SELECT task_id,id,body FROM sources").all()) {
           const source = JSON.parse(String(row.body)); if (source.state === "running") source.state = "paused";
+          // A copied manifest owns exact source bytes. Never carry an
+          // installation-private pending selection ID as a new file grant.
+          if (source.kind === "selection") {
+            source.kind = "dataset";
+            source.spec = { kind: "dataset", manifestId: source.manifestId, manifestSha256: source.spec.manifestSha256 };
+          }
           tasks.prepare("UPDATE sources SET body=? WHERE task_id=? AND id=?").run(JSON.stringify(source), row.task_id as string, row.id as string);
         }
         tasks.exec("COMMIT");
@@ -388,6 +416,9 @@ export async function adoptLearningWorkspace(archive: LearningWorkspaceArchive, 
     await rekeyApiTeacherWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
     await rekeyPluginRuntimeWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
     await rekeyPanelReceiptWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
+    await rekeyAdobeWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
+    await rekeyCalendarWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
+    await rekeyProcessMemoryWorkspace(targetRoot, archive.brainId, targetBrainId, hooks);
     await adoptSparseSubstrateTransferWorkspace(targetRoot, archive.brainId, targetBrainId,
       { signal: hooks.signal, reserveWrite: bytes => hooks.checkDisk?.(bytes) ?? Promise.resolve() });
     await rekeyHtmlArtifactWorkspace(targetRoot, archive.brainId, targetBrainId);

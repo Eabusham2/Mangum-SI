@@ -1,13 +1,18 @@
 import type { BrainRepository } from "./brainRepository";
+import { createHash } from "node:crypto";
 import type {
   ChatTaskAttachmentHandle,
   ChatTaskAttachmentReadResult,
   ChatTaskAttachmentResolved,
   ChatTaskAttachmentSelection,
+  ChatTaskMediaSelection,
+  ChatOutputAttachmentReceipt,
   TaskFolderTraversal
 } from "../shared/taskAttachments";
 import {
   TaskAttachmentStore,
+  inferredMimeType,
+  canonicalTaskAttachmentValue,
   type TaskAttachmentPrivateSource,
   type TaskAttachmentStageBytes,
   type TaskAttachmentStagePath
@@ -15,6 +20,27 @@ import {
 import { TaskAttachmentReadVerifier } from "./taskAttachmentReadVerifier";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+export interface TaskAttachmentActionContext { actionEventId: string }
+
+/** Only an already verified current-task source may become a whole-media selection. */
+export function createTaskMediaSelection(brainId: string, turnId: string, context: TaskAttachmentActionContext | undefined,
+  attachment: ChatTaskAttachmentResolved, inheritedTask?: ChatTaskMediaSelection["inheritedTask"]): ChatTaskMediaSelection {
+  if (!context || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(context.actionEventId))
+    throw new Error("Media inspection requires its actual current action identity.");
+  if (attachment.brainId !== brainId || !["image", "audio", "video"].includes(attachment.kind))
+    throw new Error("Inspect selects one whole attached image, audio clip, or video; use read for file bytes.");
+  const body = { format: "omni-task-media-selection" as const, version: 1 as const, brainId, turnId,
+    actionEventId: context.actionEventId, attachment: { ...attachment },
+    observation: { state: "pending-native-perception" as const, rawSourceTextInjected: false as const, parametersChanged: false as const },
+    ...(inheritedTask ? { inheritedTask: structuredClone(inheritedTask) } : {}) };
+  return { ...body, selectionSha256: createHash("sha256").update(canonicalTaskAttachmentValue(body), "utf8").digest("hex") };
+}
+
+export function requireWholeTaskMediaArguments(args: Record<string, unknown>): void {
+  if (Object.keys(args).some(key => key !== "attachmentId") || args.attachmentId !== undefined && typeof args.attachmentId !== "string")
+    throw new Error("Inspect requires a whole selected media attachmentId, not byte ranges, folder members, or host paths.");
+}
 
 function requireId(value: string, label: string): string {
   if (!SAFE_ID.test(value)) throw new Error(`Invalid ${label}.`);
@@ -127,6 +153,46 @@ export class TaskAttachmentService {
     return (await this.store(brainId)).removeStaged(requireId(attachmentId, "attachment id"));
   }
 
+  async publishOutputFile(brainId: string, turnId: string, requestId: string, input: {
+    path: string; displayName: string; contentSha256: string; bytes: number; originalPath?: string;
+  }, signal: AbortSignal, assertCurrent: () => Promise<void>): Promise<ChatOutputAttachmentReceipt> {
+    requireId(turnId, "output turn id"); requireId(requestId, "output request id");
+    const bindingTurnId = `output-${createHash("sha256").update(JSON.stringify([brainId, turnId, requestId])).digest("hex")}`;
+    const store = await this.store(brainId);
+    signal.throwIfAborted(); await assertCurrent(); signal.throwIfAborted();
+    let handles = await store.requestHandles(bindingTurnId);
+    if (!handles) handles = await store.stagePaths(bindingTurnId, [{ path: input.path, displayName: input.displayName,
+      mimeType: inferredMimeType(input.displayName), source: { kind: "local-file", selectedAt: new Date().toISOString(),
+        outputBinding: { brainId, turnId, requestId, bindingTurnId },
+        ...(input.originalPath ? { originalPath: input.originalPath } : {}) } }], "files", signal);
+    const selected = handles[0];
+    if (handles.length !== 1 || !selected || selected.contentSha256 !== input.contentSha256 || selected.bytes !== input.bytes ||
+        selected.displayName !== input.displayName || selected.mimeType !== inferredMimeType(input.displayName))
+      throw new Error("Output request was reused for different immutable file bytes or a different name.");
+    signal.throwIfAborted(); await assertCurrent(); signal.throwIfAborted();
+    await store.bindToTurn(bindingTurnId, [selected.id]);
+    const [attachment] = await store.handlesForTurn(bindingTurnId);
+    if (!attachment) throw new Error("The retained output binding was not committed.");
+    return { format: "omni-chat-output-attachment", version: 1, brainId, turnId, requestId, bindingTurnId,
+      attachment, ingestionStarted: false, parametersChanged: false };
+  }
+
+  async saveRetainedCopy(brainId: string, attachmentId: string, expectedSha256: string, destination: string): Promise<void> {
+    return (await this.store(brainId)).saveRetainedCopy(requireId(attachmentId, "attachment id"), expectedSha256, destination);
+  }
+
+  async retainedHandleForUser(brainId: string, attachmentId: string, expectedSha256: string): Promise<ChatTaskAttachmentHandle> {
+    return (await this.store(brainId)).retainedHandleForUser(attachmentId, expectedSha256);
+  }
+
+  async outputHandleForUser(brainId: string, receipt: ChatOutputAttachmentReceipt): Promise<ChatTaskAttachmentHandle> {
+    if (!receipt || receipt.format !== "omni-chat-output-attachment" || receipt.version !== 1) throw new Error("Invalid output receipt.");
+    for (const id of [receipt.brainId, receipt.turnId, receipt.requestId]) requireId(id, "output receipt identity");
+    const binding = `output-${createHash("sha256").update(JSON.stringify([receipt.brainId, receipt.turnId, receipt.requestId])).digest("hex")}`;
+    if (receipt.bindingTurnId !== binding || !receipt.attachment || !/^[a-f0-9]{64}$/.test(receipt.attachment.contentSha256)) throw new Error("Output receipt lost its exact binding.");
+    return (await this.store(brainId)).outputHandleForUser(binding, receipt.attachment.contentSha256);
+  }
+
   async bindToTurn(brainId: string, turnId: string, attachmentIds: readonly string[]): Promise<ChatTaskAttachmentResolved[]> {
     return (await this.store(brainId)).bindToTurn(requireId(turnId, "attachment turn id"), attachmentIds);
   }
@@ -163,7 +229,8 @@ export class TaskAttachmentService {
     turnId: string | undefined,
     action: string,
     args: Record<string, unknown>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: TaskAttachmentActionContext
   ): Promise<unknown> {
     if (!turnId) throw new Error("Task attachments are available only to their owning chat turn.");
     signal.throwIfAborted();
@@ -171,10 +238,16 @@ export class TaskAttachmentService {
     const publicAttachments = await this.handlesForTurn(brainId, turnId);
     signal.throwIfAborted();
     if (action === "list") return { attachments: publicAttachments };
-    if (action !== "read") throw new Error("Unknown task attachment action.");
+    if (action !== "read" && action !== "inspect") throw new Error("Unknown task attachment action.");
+    if (action === "inspect") requireWholeTaskMediaArguments(args);
     const requested = typeof args.attachmentId === "string" ? args.attachmentId : undefined;
     const attachmentId = requested ?? (attachments.length === 1 ? attachments[0]!.attachmentId : undefined);
     if (!attachmentId) throw new Error("Choose one attachmentId from the current task before reading.");
+    if (action === "inspect") {
+      const attachment = await this.resolveForTurn(brainId, turnId, attachmentId, signal);
+      signal.throwIfAborted();
+      return createTaskMediaSelection(brainId, turnId, context, attachment);
+    }
     const result = await this.readForTurn(
       brainId, turnId, attachmentId,
       args.offset === undefined ? undefined : numberArgument(args.offset, 0),

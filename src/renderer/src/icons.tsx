@@ -1,46 +1,6 @@
 import type { SVGProps } from "react";
-
-export type IconName =
-  | "activity"
-  | "agents"
-  | "archive"
-  | "arrow"
-  | "brain"
-  | "chat"
-  | "check"
-  | "chevron"
-  | "close"
-  | "code"
-  | "copy"
-  | "database"
-  | "download"
-  | "expand"
-  | "eye"
-  | "file"
-  | "fork"
-  | "image"
-  | "info"
-  | "library"
-  | "maximize"
-  | "memory"
-  | "microphone"
-  | "minimize"
-  | "more"
-  | "pause"
-  | "play"
-  | "plus"
-  | "pulse"
-  | "search"
-  | "send"
-  | "settings"
-  | "sparkles"
-  | "terminal"
-  | "trace"
-  | "upload"
-  | "video"
-  | "volume"
-  | "warning"
-  | "wave";
+import type { IconName } from "./iconNames";
+export type { IconName } from "./iconNames";
 
 interface IconProps extends SVGProps<SVGSVGElement> {
   name: IconName;
@@ -78,6 +38,7 @@ const paths: Record<IconName, React.ReactNode> = {
   check: <path d="m5 12 4 4L19 6" />,
   chevron: <path d="m8 10 4 4 4-4" />,
   close: <path d="m7 7 10 10M17 7 7 17" />,
+  clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   code: <path d="m9 18-6-6 6-6M15 6l6 6-6 6M14 4l-4 16" />,
   copy: (
     <>
@@ -153,9 +114,12 @@ const paths: Record<IconName, React.ReactNode> = {
     </>
   ),
   pause: <path d="M8 5v14M16 5v14" />,
+  "pause-square": <rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor" stroke="none" />,
+  pencil: <><path d="m15 4 5 5M4 20l5-1L21 7a2 2 0 0 0-5-5L4 14zM4 14l5 5" /></>,
   play: <path d="m8 5 11 7-11 7z" />,
   plus: <path d="M12 5v14M5 12h14" />,
   pulse: <path d="M3 12h4l2-7 4 14 2-7h6" />,
+  steer: <path d="M20 20H9a3 3 0 0 1-3-3V4m-4 4 4-4 4 4" />,
   search: (
     <>
       <circle cx="11" cy="11" r="7" />

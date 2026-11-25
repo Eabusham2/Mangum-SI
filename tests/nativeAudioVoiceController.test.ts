@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { LiveVoiceController } from "../src/renderer/src/liveVoiceController";
 import type { LiveVoiceNativeAudioHandlers } from "../src/shared/liveVoice";
-import type { ChatResult } from "../src/shared/types";
+import type { ChatResult, ChatStreamEvent } from "../src/shared/types";
 import type { NativeAudioChatRequest } from "../src/shared/nativeAudioChat";
 
 const input: NativeAudioChatRequest = { format: "omni-native-audio-chat", version: 1, captureSessionId: "mic-lease",
@@ -17,15 +17,48 @@ function fixture(buffered = false, inspect: () => Promise<typeof measured> = asy
   const neural = { inspect: vi.fn(inspect), startListening: vi.fn(async (_id, listener?: LiveVoiceNativeAudioHandlers) => {
     handlers = listener; return { stop };
   }) };
-  const chat = { send: vi.fn(), sendAudio: vi.fn(async () => pending), cancel: vi.fn(async () => 1) };
+  let stream: ((event: ChatStreamEvent) => void) | undefined;
+  const chat = { send: vi.fn(), sendAudio: vi.fn(async () => pending), cancel: vi.fn(async () => 1),
+    subscribe: (listener: (event: ChatStreamEvent) => void) => { stream = listener; return () => { stream = undefined; }; } };
   const accepted = vi.fn();
+  const speak = vi.fn((_text: string) => ({ cancel: vi.fn() }));
   const controller = new LiveVoiceController({ brainId: "audio-brain", capture, recognition, neural, chat,
-    synthesis: { available: true, speak: vi.fn(), cancel: vi.fn() }, createId: () => "utterance-turn",
+    synthesis: { available: true, speak, cancel: vi.fn() }, createId: () => "utterance-turn",
     onAcceptedReply: accepted, preferences: { schemaVersion: 1, deliveryMode: buffered ? "buffered" : "live", pace: "normal", neuralListening: true, neuralVoice: false } });
-  return { controller, capture, recognition, neural, chat, stop, accepted, get handlers() { return handlers!; }, resolve };
+  return { controller, capture, recognition, neural, chat, stop, accepted, speak,
+    emit: (event: ChatStreamEvent) => stream?.(event), get handlers() { return handlers!; }, resolve };
 }
 
 describe("native raw audio voice routing (synthetic host, no model)", () => {
+  const turnId = "voice-utterance-turn", hash = "a".repeat(64), words = "Please read the notes.";
+  function reply(sourceTurnId?: string): ChatResult {
+    const output = { format: "omni-voice-transcript", version: 1, brainId: "audio-brain", turnId: sourceTurnId,
+      inputSha256: hash, utteranceId: input.utteranceId, text: words };
+    const action = { id: "transcript-event", chatTurnId: turnId, brainId: "audio-brain", neuralActionId: "action-native",
+      state: "complete", action: { kind: "tool", source: "brain", toolId: "studio.voice-transcript", action: "save", arguments: { text: words } },
+      execution: { toolId: "studio.voice-transcript", action: "save", state: "complete", output } };
+    return { humanMessage: { nativeAudioInput: { inputSha256: hash, sourceTurnId: turnId, sourceBrainId: "audio-brain", utteranceId: input.utteranceId } },
+      brainMessage: { content: "I can help with the notes." }, ...(sourceTurnId ? { actionEvents: [action] } : {}) } as unknown as ChatResult;
+  }
+  it.each([false, true])("blocks audio until the transcript tool succeeds for this utterance (buffered=%s)", async buffered => {
+    const f = fixture(buffered); await f.controller.start();
+    f.handlers.onFinalAudio(input);
+    f.emit({ id: "a", type: "chat-token", brainId: "audio-brain", turnId, sequence: 1, createdAt: input.capturedAt,
+      delta: "I can help with the notes." });
+    expect(f.speak).not.toHaveBeenCalled();
+    f.resolve(reply(turnId)); await vi.waitFor(() => expect(f.speak).toHaveBeenCalledOnce());
+    expect(f.speak.mock.calls[0]?.[0]).toBe("I can help with the notes.");
+    expect(f.controller.getState().activeUtterance?.transcript).toBe(words);
+    expect(f.recognition.start).not.toHaveBeenCalled(); await f.controller.dispose();
+  });
+  it.each([undefined, "different-turn"])("keeps the text reply but plays nothing without this turn's transcript (%s)", async other => {
+    const f = fixture(); await f.controller.start();
+    f.handlers.onFinalAudio(input); f.resolve(reply(other));
+    await vi.waitFor(() => expect(f.accepted).toHaveBeenCalledOnce());
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(f.controller.getState().error?.message).toContain("transcript");
+    await f.controller.dispose();
+  });
   it("starts without any recognizer and sends exact raw audio, never STT text", async () => {
     const f = fixture();
     await f.controller.readyCapabilities(); const reads = f.neural.inspect.mock.calls.length;
@@ -71,6 +104,20 @@ describe("native raw audio voice routing (synthetic host, no model)", () => {
     finish(measured);
     await ready; await start;
     expect(f.controller.getState().enabled).toBe(false); expect(f.neural.startListening).not.toHaveBeenCalled();
+    await f.controller.dispose();
+  });
+  it("ignores a stopped native capture's late error after restarting", async () => {
+    const f = fixture();
+    await f.controller.start();
+    const oldHandlers = f.handlers;
+    await f.controller.stop();
+    await f.controller.start();
+    const stopsBeforeLateError = f.stop.mock.calls.length;
+    oldHandlers.onError(new Error("old microphone session failed"));
+    await Promise.resolve(); await Promise.resolve();
+    expect(f.controller.getState()).toMatchObject({ enabled: true, phase: "listening", capture: "active" });
+    expect(f.controller.getState().error).toBeUndefined();
+    expect(f.stop).toHaveBeenCalledTimes(stopsBeforeLateError);
     await f.controller.dispose();
   });
   it("keeps a running route immutable while allowing pace/delivery updates", async () => {

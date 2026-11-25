@@ -1,0 +1,17 @@
+/* Fixture framing only. Production component styles are imported unchanged. */
+html,body,#root{height:100%;min-width:0;margin:0}
+.plan-gap-fixture{display:block;height:100dvh;width:100%;max-width:1400px;margin:0 auto;padding:16px;box-sizing:border-box;overflow:auto;background:var(--canvas);color:var(--text)}
+.plan-gap-fixture>header{display:grid;gap:8px;margin-bottom:16px}
+.plan-gap-fixture>header h1{margin:0;font-size:1.3rem}
+.plan-gap-fixture>header p{margin:0;line-height:1.5;max-width:80ch}
+.plan-gap-fixture>header label{display:flex;align-items:center;gap:8px}
+.plan-gap-fixture>header select{padding:5px 8px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text)}
+.plan-gap-fixture>header nav{display:flex;flex-wrap:wrap;gap:8px}
+.plan-gap-fixture .surface{min-width:0}
+.fixture-learning,.fixture-map,.fixture-maker{padding:18px;margin-block:14px}
+.fixture-progress{display:grid;gap:10px;margin-block:12px;min-width:0}
+.fixture-progress>.build-readiness-overlay__meter{display:block;width:100%;height:7px;overflow:hidden;background:var(--surface-2);border-radius:7px}
+.fixture-progress>.build-readiness-overlay__meter>b{display:block;height:100%;background:var(--accent)}
+.fixture-map .brain-map-graph{max-width:100%}
+.fixture-notice{padding:10px;border:1px solid var(--border);border-radius:8px;overflow-wrap:anywhere}
+@media(max-width:600px){.plan-gap-fixture{padding:10px}.fixture-learning,.fixture-map,.fixture-maker{padding:12px}}

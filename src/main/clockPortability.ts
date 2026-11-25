@@ -1,12 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ClockStore, CLOCK_RELATIVE_PATH, clockHash, validateOccurrence, validateScheduleRecord, validateStopwatchRecord } from "./clockStore";
 import { validTimeZone } from "./hostClock";
 import type { NativeInferenceRate, ScheduleRecord, ScheduledOccurrence, StopwatchRecord } from "../shared/clock";
+import { CLOCK_SELF_WAIT_META_KEY, validateClockSelfWaitAssociation } from "../shared/clock";
 import type { AutomationMergeAliases } from "./automationPortability";
 
 async function present(root: string): Promise<boolean> { return !!await lstat(join(root, CLOCK_RELATIVE_PATH)).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; }); }
+const inheritedWaitPrefix = "inheritedSelfWait.";
+function selfWaitRows(store: ClockStore) {
+  return store.db.prepare("SELECT key,value FROM meta WHERE key=? OR key LIKE ?").all(CLOCK_SELF_WAIT_META_KEY, `${inheritedWaitPrefix}%`);
+}
 export async function validateClockWorkspace(root: string, brainId: string): Promise<void> {
   if (!await present(root)) return;
   const store = await ClockStore.open(root, brainId, true);
@@ -22,7 +27,21 @@ export async function validateClockWorkspace(root: string, brainId: string): Pro
         elapsed = Number(lap.elapsed_ms);
       }
     }
-    for (const row of store.records<ScheduledOccurrence>("occurrence")) { validateOccurrence(row, brainId); if (!store.get("schedule", row.scheduleId)) throw new Error("Saved wakeup lost its schedule owner."); }
+    for (const row of store.records<ScheduledOccurrence>("occurrence")) { validateOccurrence(row, brainId); if (!store.get("schedule", row.scheduleId)) throw new Error("Saved wakeup lost its schedule owner.");
+      if (row.selfWaitId !== undefined && (typeof row.selfWaitId !== "string" || !/^[a-f0-9]{64}$/.test(row.selfWaitId))) throw new Error("Saved quiet wake lost its self-wait identity."); }
+    for (const metadata of selfWaitRows(store)) {
+      const association = validateClockSelfWaitAssociation(JSON.parse(String(metadata.value)), brainId);
+      const row = store.get<ScheduleRecord>("schedule", association.scheduleId);
+      if (!row || row.delivery !== "wake" || association.expectedNextIndex > row.nextIndex || association.scheduleRevision > row.revision ||
+          association.kind === "timer" && row.kind !== "timer" || association.kind === "trigger" && !row.trigger ||
+          String(metadata.key).startsWith(inheritedWaitPrefix) && !association.dormant)
+        throw new Error("Saved self-wait lost its schedule/occurrence mapping or dormant inherited boundary.");
+    }
+    for (const table of ["watch_items", "watch_observations"]) if (store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)) {
+      for (const row of store.db.prepare(`SELECT schedule_id,generation,sha256 FROM ${table}`).iterate())
+        if (!store.get<ScheduleRecord>("schedule", String(row.schedule_id))?.trigger || typeof row.generation !== "string" || !row.generation
+            || typeof row.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.sha256)) throw new Error("Saved trigger checkpoint lost its exact watch owner.");
+    }
     for (const row of store.db.prepare("SELECT payload FROM rates").iterate()) {
       const rate = JSON.parse(String(row.payload)) as NativeInferenceRate;
       if (!Number.isSafeInteger(rate.outputTokens) || rate.outputTokens < 0 || !Number.isFinite(rate.outputElapsedMs) || rate.outputElapsedMs < 0 || rate.source !== "native-output-stream" || rate.scope !== "one-turn-cumulative" || !Number.isFinite(Date.parse(rate.at)) ||
@@ -37,9 +56,15 @@ export async function rekeyClockWorkspace(root: string, sourceBrainId: string, t
   const store = await ClockStore.open(root, sourceBrainId);
   try { store.transaction(() => {
     store.db.prepare("UPDATE meta SET value=? WHERE key='brainId'").run(targetBrainId);
+    for (const metadata of selfWaitRows(store)) {
+      const association = validateClockSelfWaitAssociation(JSON.parse(String(metadata.value)), sourceBrainId);
+      store.db.prepare("UPDATE meta SET value=? WHERE key=?").run(JSON.stringify({ ...association, brainId: targetBrainId, dormant: true }), String(metadata.key));
+    }
     const rewrite = <T extends { state: string }>(kind: string, id: string, row: T): void => { store.db.prepare("UPDATE records SET state=?,payload=? WHERE kind=? AND id=?").run(row.state, JSON.stringify(row), kind, id); };
     for (const row of store.records<ScheduleRecord>("schedule")) rewrite("schedule", row.id, { ...row, brainId: targetBrainId,
-      state: row.state === "active" ? "paused" : row.state, pendingPaused: true, pauseReason: "copied-instance", lineage: [...(row.lineage ?? []), { brainId: sourceBrainId, scheduleId: row.id }] });
+      state: row.state === "active" ? "paused" : row.state, pendingPaused: true, pauseReason: "copied-instance",
+      ...(row.trigger ? { watchRuntime: { generation: randomUUID(), initialized: false, status: { state: "paused" as const, detail: "Copied watch; review and resume against this installation's source access." } } } : {}),
+      lineage: [...(row.lineage ?? []), { brainId: sourceBrainId, scheduleId: row.id }] });
     for (const row of store.records<StopwatchRecord>("stopwatch")) rewrite("stopwatch", row.id, { ...row, brainId: targetBrainId, state: "paused", pauseReason: "copied-instance", excludedUnmeasuredGap: row.excludedUnmeasuredGap || row.state === "running", sessionId: "copied-session" });
     for (const row of store.records<ScheduledOccurrence>("occurrence")) rewrite("occurrence", row.id, { ...row, brainId: targetBrainId, originBrainId: row.originBrainId ?? sourceBrainId,
       copiedUnstarted: row.copiedUnstarted || row.state === "pending" && !row.dispatchClaimedAt,
@@ -69,7 +94,28 @@ export async function mergeClockWorkspace(sourceRoot: string, targetRoot: string
       target.db.prepare("INSERT OR IGNORE INTO clock_merge_aliases VALUES(?,?,?,?)").run(parentId, "schedule", row.id, id);
       const definitionId = row.automation && automationAliases?.definitions.get(row.automation.definitionId);
       if (row.automation && !definitionId) throw new Error("Merged action schedule lost its exact action-file mapping.");
-      if (!target.get("schedule", id)) target.put({ ...row, id, brainId: owner, ...(row.automation ? { automation: { ...row.automation, definitionId: definitionId! } } : {}), state: row.state === "active" ? "paused" : row.state, pendingPaused: true, pauseReason: "copied-instance", lineage: [...(row.lineage ?? []), { brainId: parentId, scheduleId: row.id }] }, "schedule");
+      if (!target.get("schedule", id)) target.put({ ...row, id, brainId: owner, ...(row.automation ? { automation: { ...row.automation, definitionId: definitionId! } } : {}),
+        ...(row.trigger ? { eventKey: `trigger.${id}`, watchRuntime: { generation: randomUUID(), initialized: false,
+          status: { state: "paused" as const, detail: "Merged watch; source subscriptions and prior poll claims are not live authority." } } } : {}),
+        state: row.state === "active" ? "paused" : row.state, pendingPaused: true, pauseReason: "copied-instance", lineage: [...(row.lineage ?? []), { brainId: parentId, scheduleId: row.id }] }, "schedule");
+    }
+    for (const metadata of selfWaitRows(source)) {
+      const association = validateClockSelfWaitAssociation(JSON.parse(String(metadata.value)), owner);
+      const scheduleId = target.db.prepare("SELECT target_id FROM clock_merge_aliases WHERE parent_id=? AND kind='schedule' AND source_id=?").get(parentId, association.scheduleId)?.target_id;
+      if (typeof scheduleId !== "string") throw new Error("Merged self-wait lost its exact schedule mapping.");
+      const key = `${inheritedWaitPrefix}${clockHash(`${parentId}\0${String(metadata.key)}\0${association.id}`)}`;
+      target.db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)").run(key, JSON.stringify({ ...association, brainId: owner, scheduleId, dormant: true }));
+    }
+    for (const table of ["watch_items", "watch_observations"]) if (source.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)) {
+      for (const row of source.db.prepare(`SELECT * FROM ${table}`).iterate()) {
+        const id = target.db.prepare("SELECT target_id FROM clock_merge_aliases WHERE parent_id=? AND kind='schedule' AND source_id=?").get(parentId, String(row.schedule_id))?.target_id;
+        if (typeof id !== "string") throw new Error("Merged watch history lost its schedule mapping.");
+        const generation = clockHash(`${parentId}\0${String(row.generation)}`);
+        if (table === "watch_items") target.db.prepare("INSERT OR IGNORE INTO watch_items VALUES(?,?,?,?,?,?)")
+          .run(id, generation, String(row.source_revision), String(row.item_id), String(row.sha256), Number(row.matched));
+        else target.db.prepare("INSERT OR IGNORE INTO watch_observations VALUES(?,?,?,?,?)")
+          .run(id, generation, String(row.observation_id), String(row.sha256), String(row.receipt));
+      }
     }
     for (const row of source.records<StopwatchRecord>("stopwatch")) {
       const digest = createHash("sha256"); for (const lap of source.db.prepare("SELECT * FROM laps WHERE watch_id=? ORDER BY number").iterate(row.id)) digest.update(JSON.stringify(lap));

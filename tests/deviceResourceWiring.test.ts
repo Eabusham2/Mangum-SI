@@ -43,4 +43,19 @@ it("does not credit projected multiple-GPU capacity beyond the actual current pa
   expect(result.deviceResources!.selectedMemoryCapacityBytes).toBeGreaterThan(32 * GIB);
   expect(result.deviceResources!.admittedContextMaximumTokens).toBeLessThanOrEqual(result.context.maximumTokens);
   expect(result.deviceResources!.admittedContextMaximumTokens).toBe(result.context.maximumTokens);
+  expect(result.allowed).toBe(true);
+  const declarations = planner.runtimeDeviceDeclarations(result);
+  expect(declarations.map(entry => entry.deviceId)).toEqual(["cuda:0", "cuda:1"]);
+  for (const declaration of declarations) {
+    expect(declaration.executionDevice).toBe(declaration.deviceId);
+    expect(declaration.memoryGroupId).toBe(declaration.deviceId);
+    expect(declaration.sharedWithRam).toBe(false);
+    expect(declaration.ceilingBytes).toBeGreaterThan(0);
+    expect(declaration.ceilingBytes).toBeLessThanOrEqual(80 * GIB);
+  }
+  declarations[0]!.ceilingBytes = 1;
+  expect(planner.runtimeDeviceDeclarations(result)[0]!.ceilingBytes).toBeGreaterThan(1);
+  expect(() => planner.runtimeDeviceDeclarations({ ...result })).toThrow("unchanged main-measured runtime plan");
+  result.deviceResources!.budgets.find(entry => entry.deviceId === "cuda:0")!.ceilingBytes += 1;
+  expect(() => planner.runtimeDeviceDeclarations(result)).toThrow("unchanged main-measured runtime plan");
 });

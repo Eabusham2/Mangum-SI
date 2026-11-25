@@ -270,6 +270,10 @@ def _validate_checkpoint_shape(value: Any) -> Dict[str, Any]:
     cursor_fields = {"committedRecords", "recordPrefixSha256"}
     if isinstance(binding["cursor"], Mapping) and "activeRecordWindowSha256" in binding["cursor"]:
         cursor_fields.add("activeRecordWindowSha256")
+    if isinstance(binding["cursor"], Mapping) and "activeMediaWindowSha256" in binding["cursor"]:
+        cursor_fields.add("activeMediaWindowSha256")
+    if {"activeRecordWindowSha256", "activeMediaWindowSha256"}.issubset(cursor_fields):
+        raise ValueError("v3 cursor cannot mix text and original media windows")
     cursor = _mapping(
         binding["cursor"], cursor_fields,
         "v3 checkpoint cursor",
@@ -278,6 +282,8 @@ def _validate_checkpoint_shape(value: Any) -> Dict[str, Any]:
     _hash(cursor["recordPrefixSha256"], "record prefix")
     if "activeRecordWindowSha256" in cursor:
         _hash(cursor["activeRecordWindowSha256"], "active record window")
+    if "activeMediaWindowSha256" in cursor:
+        _hash(cursor["activeMediaWindowSha256"], "active media window")
     if (
         cursor["committedRecords"] == 0
         and cursor["recordPrefixSha256"] != EMPTY_RECORD_PREFIX_SHA256
@@ -302,7 +308,7 @@ def _validate_checkpoint_shape(value: Any) -> Dict[str, Any]:
     ):
         raise ValueError("v3 checkpoint record coverage is incomplete")
     if coverage["sourceStreamExhausted"]:
-        if "activeRecordWindowSha256" in cursor:
+        if "activeRecordWindowSha256" in cursor or "activeMediaWindowSha256" in cursor:
             raise ValueError("exhausted v3 source still has an active record window")
         if expected is not None and coverage["visitedRecords"] != expected:
             raise ValueError("v3 checkpoint final record coverage is incomplete")

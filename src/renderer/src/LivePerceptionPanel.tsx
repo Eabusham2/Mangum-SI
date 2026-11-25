@@ -18,6 +18,7 @@ import { Icon } from "./icons";
 import { livePerceptionErrorMessage } from "./uiPresentation";
 import { LiveCapturePreview } from "./LiveCapturePreview";
 import "./cameraScreenPanel.css";
+import { useWorkspaceDomIds } from "./WorkspaceDomScope";
 
 const CAPTURE_MODES: LiveObservationCaptureMode[] = [
   "auto",
@@ -104,6 +105,7 @@ function CameraScreenPanel({
   brain: BrainDocument;
   runtimeLoaded?: boolean;
 }) {
+  const domId = useWorkspaceDomIds();
   const captureAdapter = useMemo(() => createBrowserLivePerceptionCapture(), []);
   const controllerRef = useRef<LivePerceptionController | null>(null);
   const operation = useRef(0);
@@ -352,9 +354,9 @@ function CameraScreenPanel({
                 title={mode === "motion" ? "Prioritize movement and frame rate" : mode === "detail" ? "Prioritize still-image detail" : mode === "auto" ? "Adapt to actual source and device resources" : "Balance detail and movement"}
                 onClick={() => selectMode(mode)}>{mode === "detail" ? "Detail" : titleCase(mode)}</button>)}
             </fieldset>
-            <section className="live-perception-snapshot" aria-labelledby="snapshot-burst-title">
+            <section className="live-perception-snapshot" aria-labelledby={domId("snapshot-burst-title")}>
               <div>
-                <strong id="snapshot-burst-title">Snapshot burst</strong>
+                <strong id={domId("snapshot-burst-title")}>Snapshot burst</strong>
                 <small>Native, current, or custom resolution. Each frame is submitted separately.</small>
               </div>
               <fieldset>

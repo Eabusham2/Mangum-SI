@@ -67,10 +67,8 @@ Renderer tests use an inert dialog object; they prove helper decisions and
 node-preserving operations, not actual Electron rendering, focus or screen-reader
 behavior. No old roots/logging/tasks/App suites were repeated. No provider,
 credential, native brain, Load, training, hardware or package test ran. Direct
-Electron Open/Expand/App-request/Escape, missing/late acknowledgement, access
-retirement and explicit reopening now have bounded evidence in
-[the October18 display check](mcp-display-ui-2026-10-18.md). Full
-theme/layout/accessibility coverage and packaged OS acceptance remain separate.
+Electron presentation, theme/layout/accessibility coverage and packaged OS
+acceptance remain separate from these source checks.
 
 ## Existing Electron fixture composition
 

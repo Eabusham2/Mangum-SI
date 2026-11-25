@@ -45,7 +45,41 @@ fi
 
 # These are fixed, repository-local build directories rather than user paths.
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-native-kernels.py"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-ultra-native-kernels.py"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-family-native-kernels.py" \
+  --output-directory "${REPO_ROOT}/engine/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-vision-native-kernels.py" \
+  --output-directory "${REPO_ROOT}/engine/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-cpu-worker-kernel.py" --engine-build \
+  --output-directory "${REPO_ROOT}/engine/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-swiglu-kernel.py" \
+  --output-directory "${REPO_ROOT}/engine/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-device-kernels.py" --if-available
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-vulkan-kernels.py" --if-available
 rm -rf -- "${DIST_ROOT}" "${WORK_ROOT}"
+
+COPY_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-native-draft-copy.py" \
+  --output "${WORK_ROOT}/native-modules/_native_draft_copy.so")"
+ZIG_PCM24_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-native-zig-pcm24.py" \
+  --output "${WORK_ROOT}/native-modules/_native_zig_pcm24.so")"
+COLUMN_BATCH_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-column-batch.py" \
+  --output "${WORK_ROOT}/native-modules/_standard_column_batch.so")"
+TILED_I8_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-tiled-i8-kernel.py" \
+  --output "${WORK_ROOT}/native-modules/omni_standard_cpu_tiled_i8.dylib")"
+set --
+if [[ -n "${COPY_MODULE}" ]]; then
+  set -- "$@" --add-binary "${COPY_MODULE}:omni_core"
+fi
+if [[ -n "${ZIG_PCM24_MODULE}" ]]; then
+  set -- "$@" --add-binary "${ZIG_PCM24_MODULE}:omni_core" \
+    --add-data "${WORK_ROOT}/native-modules/_native_zig_pcm24.json:omni_core"
+fi
+if [[ -n "${COLUMN_BATCH_MODULE}" ]]; then
+  set -- "$@" --add-binary "${COLUMN_BATCH_MODULE}:omni_core"
+fi
+if [[ -n "${TILED_I8_MODULE}" ]]; then
+  set -- "$@" --add-binary "${TILED_I8_MODULE}:omni_core"
+fi
 
 "${PYTHON_BIN}" -m PyInstaller \
   --noconfirm \
@@ -56,8 +90,16 @@ rm -rf -- "${DIST_ROOT}" "${WORK_ROOT}"
   --workpath "${WORK_ROOT}" \
   --specpath "${WORK_ROOT}" \
   --paths "${REPO_ROOT}/engine" \
+  --additional-hooks-dir "${REPO_ROOT}/scripts/pyinstaller-hooks" \
   --add-data "${REPO_ROOT}/engine/omni_core/native:omni_core/native" \
   --add-data "${REPO_ROOT}/engine/omni_core/kernels:omni_core/kernels" \
+  --add-data "${REPO_ROOT}/engine/omni_core/metal_compile_mode.py:omni_core" \
+  --add-data "${REPO_ROOT}/engine/cache_auth_bootstrap.py:." \
+  --add-data "${REPO_ROOT}/engine/omni_core/persistent_cache_auth.py:omni_core" \
+  --add-data "${REPO_ROOT}/engine/omni_core/authenticated_prefix_index.py:omni_core" \
+  --add-data "${REPO_ROOT}/engine/omni_core/ultra_workstation_readiness.json:omni_core" \
+  --add-data "${REPO_ROOT}/engine/omni_core/standard_readiness.json:omni_core" \
+  --add-data "${REPO_ROOT}/engine/omni_core/basic_readiness.json:omni_core" \
   --collect-all torch \
   --collect-all safetensors \
   --collect-all imageio_ffmpeg \
@@ -67,7 +109,11 @@ rm -rf -- "${DIST_ROOT}" "${WORK_ROOT}"
   --collect-all referencing \
   --collect-all attrs \
   --collect-all rpds \
+  "$@" \
   "${WORKER}"
+
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/engine-source-contract.py" \
+  --engine-root "${REPO_ROOT}/engine" --worker-root "${DIST_ROOT}/omni-engine"
 
 # Mach-O relocation/signing changes final bytes after the compiler manifest.
 # Reseal only if its compiled machine payload, source and architecture agree;
@@ -76,6 +122,14 @@ if [[ "${HOST_PLATFORM}" == "mac" ]]; then
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/finalize-native-kernel-manifest.py" \
     --worker-root "${DIST_ROOT}/omni-engine"
 fi
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-swiglu-kernel.py" --verify-if-present \
+  --output-directory "${DIST_ROOT}/omni-engine/_internal/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-family-native-kernels.py" --verify-only \
+  --output-directory "${DIST_ROOT}/omni-engine/_internal/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-vision-native-kernels.py" --verify-only \
+  --output-directory "${DIST_ROOT}/omni-engine/_internal/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-cpu-worker-kernel.py" --verify-only \
+  --output-directory "${DIST_ROOT}/omni-engine/_internal/omni_core/native"
 
 # Keep imageio-ffmpeg's BSD wrapper, but do not convey the separately licensed
 # wheel-provided FFmpeg executable without complete corresponding source and

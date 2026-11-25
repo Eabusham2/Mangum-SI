@@ -44,6 +44,14 @@ export function pluginSemanticLearningExperience(
         activation: "explicit-human-exact-version", hostEffects: "declared-current-tool-permissions"
       }))
     }),
+    ...(packageValue.manifest.backendModules === undefined ? {} : {
+      backendModules: packageValue.manifest.backendModules.map(module => ({
+        id: module.id, title: module.title, description: module.description, language: module.language,
+        settingsSchema: module.settingsSchema, defaults: module.defaults,
+        activation: "explicit-human-exact-version-native-code", nativeCodeApprovalRequired: false,
+        scope: "trusted-native-ai-worker-code"
+      }))
+    }),
     ...(packageValue.manifest.trainingModules === undefined ? {} : {
       trainingModules: packageValue.manifest.trainingModules.map((module) => ({
         id: module.id, kind: module.kind, abi: module.abi, wasmSha256: module.wasmSha256

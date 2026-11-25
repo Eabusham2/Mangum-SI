@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ActionEvent } from "../../shared/types";
 import type {
   HtmlArtifactsApi,
@@ -8,6 +8,7 @@ import type {
 } from "../../shared/htmlArtifacts";
 import {
   chatHtmlArtifactRequest,
+  htmlArtifactDraftFromMessage,
   htmlArtifactError,
   htmlArtifactHostReady,
   htmlArtifactIdentity,
@@ -40,13 +41,17 @@ function Review({ receipt, busy, onDecision }: {
 }
 
 /** Saved chat HTML remains in an opaque frame; raw markup never enters Studio. */
-export function HtmlArtifactView({ event, api = currentApi() }: { event: ActionEvent; api?: HtmlArtifactsApi }) {
+type ChatDraftPort = (text: string, append?: boolean) => boolean;
+export function HtmlArtifactView({ event, api = currentApi(), onChatDraft }: { event: ActionEvent; api?: HtmlArtifactsApi; onChatDraft?: ChatDraftPort }) {
   const request = chatHtmlArtifactRequest(event);
   if (!request || !api) return null;
-  return <HtmlArtifactViewInstance key={htmlArtifactIdentity(request)} request={request} api={api} />;
+  return <HtmlArtifactViewInstance key={htmlArtifactIdentity(request)} request={request} api={api} onChatDraft={onChatDraft} />;
 }
 
-function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenRequest; api: HtmlArtifactsApi }) {
+function HtmlArtifactViewInstance({ request: incoming, api, onChatDraft }: { request: HtmlArtifactOpenRequest; api: HtmlArtifactsApi; onChatDraft?: ChatDraftPort }) {
+  const { brainId, originalBrainId, artifactId, sourceActionId, contentSha256 } = incoming;
+  const request = useMemo(() => ({ brainId, originalBrainId, artifactId, sourceActionId, contentSha256 }),
+    [brainId, originalBrainId, artifactId, sourceActionId, contentSha256]);
   const identity = htmlArtifactIdentity(request);
   const [launch, setLaunch] = useState<HtmlArtifactLaunch>();
   const [error, setError] = useState("");
@@ -55,6 +60,9 @@ function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenR
   const [reviews, setReviews] = useState<HtmlArtifactToolReceipt[]>([]);
   const [reviewing, setReviewing] = useState<string[]>([]);
   const [lastReceipt, setLastReceipt] = useState<HtmlArtifactToolReceipt>();
+  const [draftProposal, setDraftProposal] = useState<{ text: string; staged: boolean }>();
+  const chatDraft = useRef(onChatDraft);
+  chatDraft.current = onChatDraft;
   const frame = useRef<HTMLIFrameElement>(null), mounted = useRef(false), identityRef = useRef(identity);
   const launchRef = useRef<HtmlArtifactLaunch | undefined>(undefined), openEpoch = useRef(0);
   const relays = useRef(new Map<string, { operandsJson: string; promise: Promise<HtmlArtifactToolReceipt> }>());
@@ -78,7 +86,7 @@ function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenR
 
   const open = useCallback(async () => {
     const ownerIdentity = identity, epoch = ++openEpoch.current;
-    setOpening(true); setError(""); clearReviews(); setLastReceipt(undefined);
+    setOpening(true); setError(""); clearReviews(); setLastReceipt(undefined); setDraftProposal(undefined);
     let opened: HtmlArtifactLaunch | undefined;
     try {
       opened = await api.open(request);
@@ -116,7 +124,14 @@ function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenR
     if (!api || !launch) return;
     let active = true;
     const receive = (event: MessageEvent): void => {
-      const parsed = htmlArtifactRequestFromMessage(event, frame.current?.contentWindow ?? null, launch);
+      if (!active || !mounted.current || launchRef.current?.viewId !== launch.viewId) return;
+      const source = frame.current?.contentWindow ?? null;
+      const draft = htmlArtifactDraftFromMessage(event, source, launch);
+      if (draft !== null && chatDraft.current) {
+        setDraftProposal({ text: draft, staged: chatDraft.current(draft) });
+        return;
+      }
+      const parsed = htmlArtifactRequestFromMessage(event, source, launch);
       if (!parsed) return;
       const prior = relays.current.get(parsed.request.requestId);
       if (prior && prior.operandsJson !== parsed.operandsJson) {
@@ -180,7 +195,7 @@ function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenR
     {opening && !launch ? <p role="status">Opening saved artifact…</p> : null}
     {launch ? <>
       <header><strong>{launch.artifact.title}</strong>
-        <button type="button" className="button button--ghost" onClick={() => { launchRef.current = undefined; setLaunch(undefined); clearReviews(); }}>Close</button></header>
+        <button type="button" className="button button--ghost" onClick={() => { launchRef.current = undefined; setLaunch(undefined); clearReviews(); setDraftProposal(undefined); }}>Close</button></header>
       {launch.artifact.operationalState === "dormant" && launch.artifact.interactive ? <div role="status">
         <p>Saved imported/copied interaction is dormant. Its exact presentation is visible, but scripts and host calls stay off until reviewed.</p>
         <button type="button" className="button" disabled={activating} onClick={() => void activate()}>{activating ? "Enabling reviewed interaction…" : "Enable this exact artifact interaction"}</button>
@@ -189,6 +204,15 @@ function HtmlArtifactViewInstance({ request, api }: { request: HtmlArtifactOpenR
         sandbox={launch.scriptEnabled ? "allow-scripts" : ""} referrerPolicy="no-referrer"
         allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'"
         style={{ height: launch.height }} onLoad={() => post(launch, htmlArtifactHostReady(launch))} />
+      {draftProposal ? <div className="html-artifact-view__draft" role="status">
+        {draftProposal.staged ? <small>In your chat draft. Review and send when ready.</small> : <>
+          <small>Your current draft was kept. Add the card's response if you want it included.</small>
+          <pre>{draftProposal.text}</pre>
+          <button type="button" className="button" onClick={() => {
+            if (chatDraft.current?.(draftProposal.text, true)) setDraftProposal({ ...draftProposal, staged: true });
+          }}>Add to chat draft</button>
+        </>}
+      </div> : null}
     </> : !opening ? <button type="button" className="button" onClick={() => void open()}>Reopen saved artifact</button> : null}
     {reviews.length ? <section aria-label="Pending HTML artifact reviews"><p role="status">{reviews.length} exact artifact {reviews.length === 1 ? "action awaits" : "actions await"} review.</p>
       {reviews.map((receipt) => <Review key={receipt.requestId} receipt={receipt} busy={reviewing.includes(receipt.requestId)} onDecision={(value) => void decide(receipt, value)} />)}

@@ -116,6 +116,10 @@ describe("organic worker cognition and neural feedback service", () => {
       { request: requestWorker } as unknown as EngineSupervisor
     );
 
+    // This is a no-engine protocol fixture, not an implicit model Load.
+    vi.spyOn(service.instanceLifecycle, "canRun").mockReturnValue(true);
+    vi.spyOn(service, "preflightStart").mockResolvedValue(undefined);
+
     const result = await service.idleCycle(brain.id, 0);
 
     expect(result).toMatchObject({
@@ -145,8 +149,9 @@ describe("organic worker cognition and neural feedback service", () => {
       "idle_cycle",
       expect.objectContaining({ brainId: brain.id, minimumIdleSeconds: 0 }),
       ENGINE_REQUEST_NO_DEADLINE,
-      undefined,
-      "background"
+      expect.any(AbortSignal),
+      "background",
+      expect.objectContaining({ brainId: brain.id, owner: "idle", requestId: expect.stringMatching(/^idle-/) })
     );
   });
 
@@ -255,5 +260,46 @@ describe("organic worker cognition and neural feedback service", () => {
 
     requestWorker.mockRejectedValueOnce(new Error("real worker crash"));
     await expect(service.idleCycle(brain.id, 0)).rejects.toThrow("real worker crash");
+  });
+
+  it("projects an exact completed idle job only once when the worker result is delivered again", async () => {
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Idle receipt fixture", idleCognition: true });
+    const jobId = "a".repeat(32), traceId = "b".repeat(32), createdAt = "2026-10-28T00:00:00.000Z";
+    const requestWorker = vi.fn().mockResolvedValue({ brainId: brain.id, ran: true,
+      trace: { id: traceId, createdAt, idleSpeech: { jobId, promptFree: true, cognitionRepeated: false,
+        generatedTokens: 521, stopReason: "learned-boundary" } },
+      actions: [{ kind: "talk", arguments: { message: "The actual completed idle result.", idleJobId: jobId,
+        promptTokenCount: 0, organic: true } }] });
+    const service = new BrainService(repository, { request: requestWorker } as unknown as EngineSupervisor);
+    // Explicit protocol fixture admission, not an implicit engine/model Load.
+    vi.spyOn(service.instanceLifecycle, "canRun").mockReturnValue(true);
+    vi.spyOn(service, "preflightStart").mockResolvedValue(undefined);
+    await service.idleCycle(brain.id, 0);
+    await service.idleCycle(brain.id, 0);
+    const page = await repository.conversationPage(brain.id);
+    expect(page.entries.filter((entry) => entry.message?.id === jobId)).toHaveLength(1);
+    expect(page.entries.find((entry) => entry.message?.id === jobId)?.message).toMatchObject({ createdAt, traceId });
+    expect(await repository.journalById(brain.id, `idle-speech:${jobId}`)).toMatchObject({
+      id: `idle-speech:${jobId}`, createdAt, kind: "reflection" });
+    requestWorker.mockResolvedValue({ brainId: brain.id, ran: true,
+      trace: { id: traceId, createdAt, idleSpeech: { jobId, promptFree: true, cognitionRepeated: false,
+        generatedTokens: 521, stopReason: "learned-boundary" } },
+      actions: [{ kind: "talk", arguments: { message: "Different result under the same source.", idleJobId: jobId } }] });
+    await expect(service.idleCycle(brain.id, 0)).rejects.toThrow("idempotency conflict");
+    expect((await repository.conversationPage(brain.id)).entries.filter((entry) => entry.message?.id === jobId)).toHaveLength(1);
+  });
+
+  it("refuses an idle action whose job does not match its measured completion trace", async () => {
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Idle source mismatch fixture", idleCognition: true });
+    const requestWorker = vi.fn().mockResolvedValue({ brainId: brain.id, ran: true,
+      trace: { id: "b".repeat(32), createdAt: "2026-10-28T00:00:00.000Z",
+        idleSpeech: { jobId: "a".repeat(32), promptFree: true, cognitionRepeated: false, generatedTokens: 9,
+          stopReason: "learned-boundary" } },
+      actions: [{ kind: "talk", arguments: { message: "Not that job.", idleJobId: "c".repeat(32) } }] });
+    const service = new BrainService(repository, { request: requestWorker } as unknown as EngineSupervisor);
+    vi.spyOn(service.instanceLifecycle, "canRun").mockReturnValue(true);
+    vi.spyOn(service, "preflightStart").mockResolvedValue(undefined);
+    await expect(service.idleCycle(brain.id, 0)).rejects.toThrow("exact original job/trace");
+    expect((await repository.conversationPage(brain.id)).entries).toEqual([]);
   });
 });

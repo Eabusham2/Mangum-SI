@@ -6,7 +6,8 @@ import { EngineRequestError } from "../src/main/engineSupervisor";
 import { BrainService } from "../src/main/brainService";
 import { nativeAudioIdentityJson, nativeAudioMessageInfo, type NativeAudioInput, type NativeAudioInputReceipt } from "../src/shared/nativeAudioChat";
 import { receivedChatInput } from "../src/main/chatInputReceipt";
-import type { ChatResult, ChatStreamEvent } from "../src/shared/types";
+import type { ChatResult, ChatStreamEvent, StructuredAction } from "../src/shared/types";
+import type { ToolExecutionContext } from "../src/main/learningExecutionContext";
 
 const at = "2026-10-11T14:00:00Z";
 function source(): NativeAudioInput {
@@ -29,6 +30,42 @@ function result(turnId: string, input: string, audio?: NativeAudioInput): ChatRe
 const tools = () => ({ execute: vi.fn(), cancel: vi.fn(() => 0) });
 
 describe("typed audio normal turn controls (synthetic native boundary)", () => {
+  it("gives the model transcript tool only its admitted audio owner and retains the action without re-learning its text", async () => {
+    const audio = source(), text = "Please read the notes.";
+    const action: StructuredAction = { kind: "tool", source: "brain", toolId: "studio.voice-transcript", action: "save",
+      arguments: { text }, actionId: "b".repeat(32) };
+    const recordConversationActions = vi.fn(async () => undefined);
+    const queueCompletedActionEvidence = vi.fn(async () => { throw new Error("Transcript must not enter tool-result learning"); });
+    const service: ActionChatService = { recordConversationActions, queueCompletedActionEvidence, chat: vi.fn(async (...args) => {
+      const [, contents, , stream, turnId = "missing"] = args;
+      if (args[11]) {
+        const admitted = receivedChatInput({ committed: true, turnId, inputSha256: audio.inputSha256, humanMessageId: "human-audio-turn",
+          afterimageId: "audio-afterimage", createdAt: at, attentionEpoch: 0, nativeAudioInput: receipt(audio) },
+          { turnId, input: "", nativeAudioInput: audio });
+        stream?.({ type: "chat-input-accepted", sequence: 0, ...admitted });
+      }
+      return { ...result(turnId, contents, args[11]), proposedActions: [action] };
+    }) };
+    const executor = tools();
+    const captured: Array<ToolExecutionContext | undefined> = [];
+    executor.execute.mockImplementation(async (_invocation, _progress, _request, _completed, context) => {
+      captured.push(context);
+      const proof = (context as ToolExecutionContext | undefined)?.currentVoiceTranscriptSource?.();
+      return { id: "executed", state: proof ? "complete" : "failed", toolId: action.toolId, action: "save", startedAt: at, finishedAt: at,
+        ...(proof ? { output: { format: "omni-voice-transcript", version: 1, ...proof, text } } : {}) };
+    });
+    const controller = new ChatActionController(service, executor, { start: vi.fn() });
+    const output = await controller.send("audio-brain", "", undefined, "audio-turn", undefined, undefined, undefined, audio);
+    expect(output.humanMessage.content).toBe("");
+    expect(output.actionEvents?.[0]?.execution?.output).toMatchObject({
+      brainId: "audio-brain", turnId: "audio-turn", utteranceId: "clip-one", inputSha256: audio.inputSha256, text });
+    expect(recordConversationActions).toHaveBeenCalledWith("audio-brain", expect.arrayContaining([expect.objectContaining({
+      execution: expect.objectContaining({ output: expect.objectContaining({ text }) })
+    })]));
+    await controller.send("audio-brain", "ordinary draft", undefined, "text-turn");
+    expect(captured.at(-1)?.currentVoiceTranscriptSource).toBeUndefined();
+    expect(queueCompletedActionEvidence).not.toHaveBeenCalled();
+  });
   it("queues audio on the ordinary writer and streams a safe exact accepted-input receipt", async () => {
     const audio = source(), writes = new BrainWriteCoordinator(), started: string[] = [];
     let finish!: () => void; const held = new Promise<void>(resolve => { finish = resolve; });
@@ -115,7 +152,9 @@ describe("typed audio normal turn controls (synthetic native boundary)", () => {
       { kind: "task", source: "human", createdAt: at, attachmentIds: ["owned-attachment"] });
     const rejected = pending.catch(error => error);
     await vi.waitFor(() => expect(service.bindTaskAttachments).toHaveBeenCalledTimes(1));
-    await controller.cancelAndWait("audio-brain", "binding-turn"); finish();
+    const cancelled = controller.cancelAndWait("audio-brain", "binding-turn");
+    finish();
+    expect(await cancelled).toBe(1);
     expect(await rejected).toMatchObject({ name: "AbortError" }); expect(service.chat).not.toHaveBeenCalled();
   });
 });

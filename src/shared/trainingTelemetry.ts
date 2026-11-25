@@ -108,7 +108,7 @@ export interface TrainingTelemetry {
 }
 
 export interface TrainingTelemetryPresentation {
-  stageLabel: "Learning" | "Answering cortex" | "Checkpoint commit";
+  stageLabel: "Learning" | "Learning native parameters" | "Saving learning";
   throughput: string[];
   timing: string[];
   memory: string;
@@ -1113,24 +1113,27 @@ export function presentTrainingTelemetry(
       throughput.push(
         `Smoothed avg ${formatRate(
           telemetry.foundation.tokensPerSecond
-        )} foundation tokens/s`
+        )} learning tokens/s`
       );
     }
     if (
       telemetry.foundation.targetWindowIndex !== undefined &&
-      telemetry.foundation.targetWindowCount !== undefined
+      telemetry.foundation.targetWindowCount !== undefined &&
+      telemetry.foundation.targetWindowCount > 1
     ) {
       throughput.push(
-        `window ${telemetry.foundation.targetWindowIndex.toLocaleString()}/${
+        `Learning window ${telemetry.foundation.targetWindowIndex.toLocaleString()} of ${
           telemetry.foundation.targetWindowCount.toLocaleString()
         }`
       );
     }
-    throughput.push(
-      `${telemetry.foundation.completedChunks.toLocaleString()} / ${
-        telemetry.foundation.totalChunks.toLocaleString()
-      } chunks`
-    );
+    if (telemetry.foundation.totalChunks > 1) {
+      throughput.push(
+        `${telemetry.foundation.completedChunks.toLocaleString()} of ${
+          telemetry.foundation.totalChunks.toLocaleString()
+        } learning segments`
+      );
+    }
   } else if (finiteTraversalAtEnd || finalRecordInFlight) {
     throughput.push(
       telemetry.stage === "checkpoint"
@@ -1199,9 +1202,9 @@ export function presentTrainingTelemetry(
     );
   }
   const stageLabel = telemetry.stage === "foundation"
-    ? "Answering cortex"
+    ? "Learning native parameters"
     : telemetry.stage === "checkpoint"
-      ? "Checkpoint commit"
+      ? "Saving learning"
       : "Learning";
   const memory = telemetry.memory
     ? `${formatBytes(telemetry.memory.currentPhysicalBytes)} current · ${

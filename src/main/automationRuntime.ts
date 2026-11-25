@@ -22,7 +22,7 @@ export function createAutomationRuntime(input: {
     tools: input.tools,
     authority: async id => { const permission = (await input.service.listToolPermissions(id)).find(row => row.toolId === "studio.automation");
       return { enabled: !!permission && permission.level !== "off", revision: automationHash(automationCanonical(permission ?
-        { toolId: permission.toolId, level: permission.level, updatedAt: permission.updatedAt } : { toolId: "studio.automation", level: "off" })) }; },
+        { toolId: permission.toolId, level: permission.level, revision: permission.revision ?? 0, updatedAt: permission.updatedAt } : { toolId: "studio.automation", level: "off" })) }; },
     ownerEpoch: id => authority.epoch(id), rotateOwnerEpoch: id => authority.rotate(id),
     admissionOpen: () => { try { input.service.requireRuntimeAdmissionOpen(); return true; } catch { return false; } },
     checkResources: input.checkResources, reserveWrite: input.reserveWrite,

@@ -12,6 +12,7 @@ import type {
 } from "../shared/types";
 import { normalizeSourceMediaType } from "../shared/sourceMediaType";
 import { sqliteFilename } from "./sqliteFilename";
+import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
 
 const FORMAT = "omni-brain-activity-ledger";
 const FORMAT_VERSION = 1;
@@ -741,6 +742,14 @@ export class BrainActivityLedger {
     private readonly database: DatabaseSync
   ) {}
 
+  static forChatOutputRead(read: ChatOutputDocumentRead): BrainActivityLedger {
+    if (!(read instanceof ChatOutputDocumentRead)) throw new Error("Activity hydration needs its actual admitted output read.");
+    read.requireAdmitted();
+    const database = read.database("activity"), brainId = read.source.target.brainId;
+    summary(database, brainId);
+    return new BrainActivityLedger(read.source.brainDirectory, brainId, this.databasePath(read.source.brainDirectory), database);
+  }
+
   static directory(brainDirectory: string): string {
     return join(brainDirectory, ACTIVITY_LEDGER_DIRECTORY);
   }
@@ -954,9 +963,11 @@ export class BrainActivityLedger {
       ) VALUES(?,?,?,?,?,?,?,?,?,?)
     `);
     const updateMeta = this.database.prepare("UPDATE meta SET value=? WHERE key=?");
+    const hasCleanupTombstones = Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_cleanup_tombstones'").get());
     this.database.exec("BEGIN IMMEDIATE");
     try {
       for (const entry of entries) {
+        if (hasCleanupTombstones && this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=?").get(entry.id)) continue;
         const payloadJson = JSON.stringify(entry);
         const payloadSha256 = sha256(payloadJson);
         const prior = existing.get(entry.id) as { payload_sha256?: string } | undefined;
@@ -1156,6 +1167,55 @@ export class BrainActivityLedger {
       throw error;
     }
     return this.getSummary();
+  }
+
+  /** Source metadata only. Original files and learned training sources are
+   * never traversed or deleted by chat cleanup. */
+  unlearningInventory(beforeSequence?: number, limitValue = 80): {
+    records: Array<{ id: string; logicalId: string; sha256: string; text: string; sequence: number }>; nextBeforeSequence?: number;
+  } {
+    const before = beforeSequence ?? Number.MAX_SAFE_INTEGER, limit = Math.max(1, Math.min(200, Math.floor(limitValue)));
+    if (!Number.isSafeInteger(before) || before < 1) throw new Error("Journal cleanup cursor is invalid.");
+    const rows = this.database.prepare("SELECT * FROM journal_entries WHERE sequence<? ORDER BY sequence DESC LIMIT ?")
+      .all(before, limit) as unknown as JournalRow[];
+    return { records: rows.reverse().map(row => { presentJournal(row); return { id: row.entry_id, logicalId: row.entry_id,
+      sha256: row.payload_sha256, text: row.payload_json, sequence: row.sequence }; }),
+      ...(rows.length ? { nextBeforeSequence: rows[0]!.sequence } : {}) };
+  }
+  unlearningMemoryBytes(): number {
+    const row = this.database.prepare("SELECT COUNT(*) count,COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) bytes FROM journal_entries")
+      .get() as { count: number; bytes: number };
+    return Number(row.bytes) * 12 + Number(row.count) * 2048 + 65536;
+  }
+  async applyUnlearning(selected: readonly { id: string; sha256: string }[], operationId: string,
+    requireCurrent: () => Promise<void>): Promise<{ removedJournals: number; committed: true }> {
+    if (!SAFE_ENTRY_ID.test(operationId) || selected.some(row => !SAFE_ENTRY_ID.test(row.id) || !/^[a-f0-9]{64}$/.test(row.sha256)) ||
+        new Set(selected.map(row => row.id)).size !== selected.length) throw new Error("Journal cleanup needs exact source identities.");
+    await requireCurrent(); this.integrity();
+    this.database.exec("PRAGMA secure_delete=ON; BEGIN IMMEDIATE");
+    try {
+      const targets = new Map(selected.map(row => [row.id, row.sha256]));
+      const rows = this.database.prepare("SELECT * FROM journal_entries ORDER BY sequence").all() as unknown as JournalRow[];
+      for (const [id, hash] of targets) {
+        const row = rows.find(value => value.entry_id === id);
+        if (!row || row.payload_sha256 !== hash) throw new Error("Selected journal source changed before cleanup.");
+      }
+      this.database.exec("CREATE TABLE IF NOT EXISTS journal_cleanup_tombstones (entry_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, original_sha256 TEXT NOT NULL)");
+      this.database.exec("DELETE FROM journal_entries"); let sequence = 0, previous = ZERO_HASH;
+      const insert = this.database.prepare("INSERT INTO journal_entries VALUES(?,?,?,?,?,?,?,?,?,?)");
+      for (const row of rows) {
+        if (targets.has(row.entry_id)) continue;
+        const base = { ...row, sequence: ++sequence, previous_sha256: previous }, digest = journalRowHash(base);
+        insert.run(base.sequence, base.entry_id, base.created_at, base.journal_kind, base.summary, base.lineage_marker,
+          base.payload_json, base.payload_sha256, base.previous_sha256, digest); previous = digest;
+      }
+      const update = this.database.prepare("UPDATE meta SET value=? WHERE key=?");
+      update.run(String(sequence), "journalCount"); update.run(String(sequence), "journalHeadSequence"); update.run(previous, "journalHeadSha256");
+      for (const row of selected) this.database.prepare("INSERT OR REPLACE INTO journal_cleanup_tombstones VALUES(?,?,?)")
+        .run(row.id, operationId, row.sha256);
+      this.database.exec("COMMIT");
+    } catch (error) { this.database.exec("ROLLBACK"); throw error; }
+    this.integrity(); return { removedJournals: selected.length, committed: true };
   }
 
   journalPage(cursor?: string, limitValue = 80): ActivityJournalPage {

@@ -1,0 +1,18 @@
+.calendar-connections { min-width: 0; margin-block: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; color: var(--text); background: var(--surface-solid, var(--surface)); }
+.calendar-connections > summary { cursor: pointer; font-weight: 600; }
+.calendar-connections :is(p, small) { overflow-wrap: anywhere; }
+.calendar-connections label { display: grid; gap: 6px; min-width: 0; margin-block: 8px; }
+.calendar-connections input:not([type="checkbox"]), .calendar-connections select { box-sizing: border-box; width: 100%; min-width: 0; padding: 9px; font: inherit; color: var(--text); background: var(--surface-solid, var(--surface)); border: 1px solid var(--border); border-radius: 8px; }
+.calendar-connections fieldset { min-width: 0; margin-block: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
+.calendar-connections .calendar-connections__check { display: flex; align-items: flex-start; gap: 8px; }
+.calendar-connections__check input { flex: none; margin-top: 4px; accent-color: var(--accent); }
+.calendar-connections__list > div, .calendar-connections__actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.calendar-connections__list > div { justify-content: space-between; margin-block: 10px; }
+.calendar-connections__list > div > span { min-width: 0; flex: 1 1 200px; }
+.calendar-connections__list small { display: block; margin-top: 4px; }
+.calendar-connections__confirmation { flex-basis: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.calendar-connections__confirmation p { margin-top: 0; }
+.calendar-connections__help { margin-top: 10px; }
+.calendar-connections__help > summary { cursor: pointer; }
+.calendar-connections__error { border-inline-start: 3px solid currentColor; padding-inline-start: 8px; }
+.calendar-connections :is(button, input, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

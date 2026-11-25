@@ -12,6 +12,7 @@ import {
   type EngineActivityTransition,
   packagedEnginePath
 } from "../src/main/engineSupervisor";
+import { checkedIdleSpeechSteer, checkedIdleSpeechSteerAck } from "../src/main/idleSpeechHandoff";
 
 const interruptSignal = process.platform === "win32" ? "SIGBREAK" : "SIGUSR1";
 
@@ -79,7 +80,196 @@ function inspectionSupervisorWith(worker: FakeWorker): EngineSupervisor {
   return supervisor;
 }
 
+describe("installation Acceleration policy", () => {
+  it("uses the latest trusted choice for new work without putting it in brain parameters or Stop controls", async () => {
+    const worker = new FakeWorker();
+    let enabled = false;
+    const readAccelerationEnabled = vi.fn(async () => enabled);
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), readAccelerationEnabled });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams;
+      rawRequest(method: string, params: Record<string, unknown>, timeout: number, signal?: AbortSignal, control?: boolean): Promise<unknown>;
+      consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    async function send(method: string, sequence: number, control = false) {
+      const receipt = transport.rawRequest(method, { brainId: "fixture" }, 3000, undefined, control);
+      await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledTimes(sequence));
+      const request = JSON.parse(String(worker.stdin.write.mock.calls[sequence - 1]?.[0]));
+      transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: true }));
+      await expect(receipt).resolves.toBe(true);
+      return request;
+    }
+    const off = await send("chat", 1);
+    expect(off.accelerationEnabled).toBe(false);
+    expect(off.params).toEqual({ brainId: "fixture" });
+    expect(await send("steer_chat", 2, true)).not.toHaveProperty("accelerationEnabled");
+    expect(readAccelerationEnabled).toHaveBeenCalledTimes(1);
+    enabled = true;
+    expect(await send("resume_inherited_chat", 3)).not.toHaveProperty("accelerationEnabled");
+    expect(readAccelerationEnabled).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("EngineSupervisor interruption", () => {
+  it("refuses a saved-idle projection ACK if its original loaded worker was replaced before completion", async () => {
+    const worker = new FakeWorker(), replacement = new FakeWorker(), supervisor = supervisorWith(worker);
+    const projection = supervisor.requestSavedIdleSpeechPresentation("idle-brain", process.cwd(), "main-display-owner", new AbortController().signal);
+    const outcome = projection.catch(error => error);
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const request = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+    (supervisor as unknown as { child: ChildProcessWithoutNullStreams }).child = replacement as unknown as ChildProcessWithoutNullStreams;
+    (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+      result: { format: "omni-idle-speech-saved-presentation-ack", version: 1,
+        brainId: "idle-brain", requestId: "main-display-owner", found: false } }));
+    expect(await outcome).toBeInstanceOf(Error);
+    expect((await outcome as Error).message).toMatch(/same explicitly loaded existing worker/);
+    expect(worker.kill).not.toHaveBeenCalled();
+    expect(replacement.stdin.write).not.toHaveBeenCalled();
+    await supervisor.stop();
+  });
+
+  it("drains a dispatched saved-idle projection after UI cancellation without neural Stop or worker replacement", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker), controller = new AbortController();
+    const projection = supervisor.requestSavedIdleSpeechPresentation("idle-brain", process.cwd(), "main-display-read", controller.signal);
+    const outcome = projection.catch(error => error);
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const request = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string; method: string; params: unknown };
+    expect(request).toMatchObject({ method: "idle_speech_saved_presentation", params: {
+      brainId: "idle-brain", storagePath: process.cwd(), requestId: "main-display-read" } });
+    controller.abort(new Error("Renderer closed"));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(worker.stdin.write).toHaveBeenCalledOnce();
+    expect(worker.kill).not.toHaveBeenCalled();
+    (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+      result: { format: "omni-idle-speech-saved-presentation-ack", version: 1,
+        brainId: "idle-brain", requestId: "main-display-read", found: true } }));
+    expect(await outcome).toMatchObject({ message: "Renderer closed" });
+    expect(worker.kill).not.toHaveBeenCalled();
+    await supervisor.stop();
+    const cold = new EngineSupervisor({ appPath: process.cwd() }), startWorker = vi.spyOn(cold, "start");
+    await expect(cold.requestSavedIdleSpeechPresentation("idle-brain", process.cwd(), "main-display-read", new AbortController().signal))
+      .rejects.toThrow(/explicitly loaded existing worker/);
+    expect(startWorker).not.toHaveBeenCalled();
+  });
+
+  it("requests idle presentation from only the exact existing dispatched flight without starting a worker", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    const idle = supervisor.request("idle_cycle", { brainId: "idle-brain" }, ENGINE_REQUEST_NO_DEADLINE,
+      undefined, "background", { requestId: "actual-idle-display", brainId: "idle-brain", owner: "idle", label: "Inert idle display fixture" });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    await expect(supervisor.requestIdleSpeechPresentation("another-brain", "actual-idle-display")).rejects.toThrow(/exact existing/);
+    expect(worker.stdin.write).toHaveBeenCalledOnce();
+    const display = supervisor.requestIdleSpeechPresentation("idle-brain", "actual-idle-display");
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledTimes(2));
+    const control = JSON.parse(String(worker.stdin.write.mock.calls[1]?.[0])) as { id: string; params: unknown };
+    expect(control).toMatchObject({ method: "idle_speech_presentation", params: {
+      format: "omni-idle-speech-presentation", version: 1, brainId: "idle-brain", requestId: "actual-idle-display" } });
+    const consume = (id: string, result: unknown): void => (supervisor as unknown as { consumeLine(line: string): void })
+      .consumeLine(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    consume(control.id, { format: "omni-idle-speech-presentation-ack", version: 1,
+      brainId: "idle-brain", requestId: "actual-idle-display", requested: true });
+    await expect(display).resolves.toEqual({ requested: true });
+    expect(worker.kill).not.toHaveBeenCalled();
+    const original = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+    consume(original.id, { ran: false, actions: [] }); await idle; await supervisor.stop();
+    const cold = new EngineSupervisor({ appPath: process.cwd() }), startWorker = vi.spyOn(cold, "start");
+    await expect(cold.requestIdleSpeechPresentation("idle-brain", "actual-idle-display")).rejects.toThrow(/exact existing/);
+    expect(startWorker).not.toHaveBeenCalled();
+  });
+
+  it("reads idle handoff status beside a held chat without starting or replacing an owner", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    let chatSettled = false;
+    const chat = supervisor.request("chat", { brainId: "idle-brain", streamId: "held-chat" }, ENGINE_REQUEST_NO_DEADLINE)
+      .then(result => { chatSettled = true; return result; });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const query = { brainId: "idle-brain", successorTurnId: "human-successor", inputSha256: "a".repeat(64) };
+    const lookup = supervisor.idleSpeechHandoffStatus(query, process.cwd());
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledTimes(2));
+    const written = JSON.parse(String(worker.stdin.write.mock.calls[1]?.[0])) as { id: string; method: string; params: unknown };
+    expect(written).toMatchObject({ method: "idle_speech_handoff_status", params: { ...query, storagePath: process.cwd() } });
+    const result = { format: "omni-idle-handoff-status", version: 1, ...query, found: false };
+    const consume = (id: string, value: unknown): void => (supervisor as unknown as { consumeLine(line: string): void })
+      .consumeLine(JSON.stringify({ jsonrpc: "2.0", id, result: value }));
+    consume(written.id, result); await expect(lookup).resolves.toEqual(result);
+    expect(chatSettled).toBe(false); expect(worker.kill).not.toHaveBeenCalled();
+    const original = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+    consume(original.id, { committed: true }); await chat; await supervisor.stop();
+    const cold = new EngineSupervisor({ appPath: process.cwd() }), start = vi.spyOn(cold, "start");
+    await expect(cold.idleSpeechHandoffStatus(query, process.cwd())).rejects.toThrow("existing loaded worker");
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("treats the worker's exact not-started idle control refusal as a cooperative fallback only", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    const idle = supervisor.request("idle_cycle", { brainId: "idle-brain" }, ENGINE_REQUEST_NO_DEADLINE,
+      undefined, "background", { requestId: "starting-idle", brainId: "idle-brain", owner: "idle", label: "Starting idle fixture" });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const control = checkedIdleSpeechSteer({ format: "omni-idle-speech-steer", version: 1, brainId: "idle-brain",
+      controlId: "a".repeat(32), successorTurnId: "human-successor", inputSha256: "b".repeat(64),
+      target: { kind: "active-request", requestId: "starting-idle" } });
+    const steering = supervisor.steerIdleSpeech(control);
+    const refused = expect(steering).rejects.toThrow("exact existing prompt-free request owner");
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledTimes(2));
+    const written = JSON.parse(String(worker.stdin.write.mock.calls[1]?.[0])) as { id: string };
+    const consume = (frame: unknown): void => (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify(frame));
+    consume({ jsonrpc: "2.0", id: written.id, error: { code: -32021, message: "idle request has not entered its handler",
+      data: { idleOwnerUnavailable: true, recoverable: true, sourcePreserved: true } } });
+    await refused;
+    expect(worker.kill).not.toHaveBeenCalled();
+    consume({ jsonrpc: "2.0", id: "starting-idle", result: { ran: false } }); await idle;
+    await supervisor.stop();
+  });
+
+  it("binds idle steering to the actual main request without replacing the warm worker", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    let idleSettled = false;
+    const idle = supervisor.request("idle_cycle", { brainId: "idle-brain" }, ENGINE_REQUEST_NO_DEADLINE,
+      undefined, "background", { requestId: "main-idle-request", brainId: "idle-brain", owner: "idle", label: "Idle fixture" })
+      .then(result => { idleSettled = true; return result; });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const request = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+    expect(request.id).toBe("main-idle-request");
+    const control = checkedIdleSpeechSteer({ format: "omni-idle-speech-steer", version: 1, brainId: "idle-brain",
+      controlId: "a".repeat(32), successorTurnId: "next-human-turn", inputSha256: "b".repeat(64),
+      target: { kind: "active-request", requestId: request.id } });
+    await expect(supervisor.steerIdleSpeech({ ...control, brainId: "another-brain" })).rejects.toThrow("exact existing");
+    expect(worker.stdin.write).toHaveBeenCalledOnce();
+    const steering = supervisor.steerIdleSpeech(control);
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledTimes(2));
+    const written = JSON.parse(String(worker.stdin.write.mock.calls[1]?.[0])) as { id: string; method: string; params: unknown };
+    expect(written.method).toBe("idle_speech_steer");
+    expect(written.params).toEqual(control);
+    const ack = { ...control, format: "omni-idle-speech-steer-ack", status: "requested" };
+    const consume = (id: string, result: unknown): void =>
+      (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    consume(written.id, ack);
+    await expect(steering).resolves.toEqual(ack);
+    expect(worker.kill).not.toHaveBeenCalled();
+    // A flag acknowledgement does not end or claim a commit for the original pass.
+    expect(idleSettled).toBe(false);
+    consume(request.id, { ran: true });
+    await expect(idle).resolves.toEqual({ ran: true });
+    expect(supervisor.pid).toBe(4242);
+    await supervisor.stop();
+  });
+
+  it("rejects forged idle targets and acknowledgements without starting a cold worker", async () => {
+    const supervisor = new EngineSupervisor({ appPath: process.cwd() });
+    const start = vi.spyOn(supervisor, "start");
+    const control = checkedIdleSpeechSteer({ format: "omni-idle-speech-steer", version: 1, brainId: "idle-brain",
+      controlId: "a".repeat(32), successorTurnId: "next-human-turn", inputSha256: "b".repeat(64),
+      target: { kind: "active-request", requestId: "absent-request" } });
+    expect(Object.isFrozen(control)).toBe(true);
+    expect(Object.isFrozen(control.target)).toBe(true);
+    expect(() => checkedIdleSpeechSteer({ ...control, force: true })).toThrow("main-owned successor");
+    await expect(supervisor.steerIdleSpeech(control)).rejects.toThrow("exact existing");
+    expect(start).not.toHaveBeenCalled();
+    const ack = { ...control, format: "omni-idle-speech-steer-ack", status: "requested" };
+    expect(() => checkedIdleSpeechSteerAck({ ...ack, successorTurnId: "foreign-turn" }, control)).toThrow("another source or successor");
+    expect(() => checkedIdleSpeechSteerAck({ ...ack, committed: true }, control)).toThrow("acknowledge");
+    expect(() => checkedIdleSpeechSteerAck({ ...ack, target: { kind: "active-request", requestId: "foreign-request" } }, control)).toThrow("another source or successor");
+  });
+
   it("delivers live capture on the exact held reply owner without early completion or a replacement worker", async () => {
     const worker = new FakeWorker(), supervisor = supervisorWith(worker);
     const consume = (result: unknown, index: number): void => {
@@ -177,6 +367,22 @@ describe("EngineSupervisor interruption", () => {
     expect(worker.stdin.write.mock.calls.map(([line]) => JSON.parse(String(line)).method)).toEqual(["chat", "suspend_chat", "instance_status"]);
     consume({ suspended: true, turnCommitted: false }, 0); await chat;
   });
+  it("stages complete native identity copies on the no-model inspection worker", async () => {
+    const neuralWorker = new FakeWorker(), inspectionWorker = new FakeWorker();
+    const supervisor = supervisorWith(neuralWorker), inspection = inspectionSupervisorWith(inspectionWorker);
+    (supervisor as unknown as { inspectionWorker: EngineSupervisor }).inspectionWorker = inspection;
+    const params = { source_engine: "/fixture/source", destination_engine: "/fixture/private-target", new_brain_id: "target" };
+    const pending = supervisor.request("stage_ultra_complete_rebind", params);
+    await vi.waitFor(() => expect(inspectionWorker.stdin.write).toHaveBeenCalledOnce());
+    expect(neuralWorker.stdin.write).not.toHaveBeenCalled();
+    const request = JSON.parse(String(inspectionWorker.stdin.write.mock.calls[0]?.[0]));
+    expect(request.method).toBe("stage_ultra_complete_rebind"); expect(request.params).toMatchObject(params);
+    (inspection as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+      result: { modelConstructed: false, staged: true } }));
+    await expect(pending).resolves.toEqual({ modelConstructed: false, staged: true });
+    await supervisor.stop();
+  });
+
   it("routes substrate inspection to a separate cancellable worker without blocking chat", async () => {
     const neuralWorker = new FakeWorker();
     const inspectionWorker = new FakeWorker();
@@ -702,7 +908,7 @@ describe("EngineSupervisor interruption", () => {
     await supervisor.stop();
   });
 
-  it("preempts an active background cold load for a foreground Build", async () => {
+  it("preempts noncooperative background work for a foreground Build", async () => {
     const worker = new FakeWorker();
     const replacement = new FakeWorker();
     const supervisor = supervisorWith(worker);
@@ -719,7 +925,7 @@ describe("EngineSupervisor interruption", () => {
     });
 
     const background = supervisor
-      .request("idle_cycle", {}, 60_000, undefined, "background")
+      .request("create", {}, 60_000, undefined, "background")
       .catch((error: unknown) => error);
     await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
 
@@ -756,7 +962,7 @@ describe("EngineSupervisor interruption", () => {
       return true;
     });
     const background = supervisor
-      .request("idle_cycle", {}, 20, undefined, "background")
+      .request("create", {}, 20, undefined, "background")
       .catch((error: unknown) => error);
     await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
 
@@ -1486,7 +1692,7 @@ describe("EngineSupervisor interruption", () => {
     await supervisor.stop();
   });
 
-  it.each(["consolidate_chat_learning", "hardware_projection_profile"] as const)("preempts optional %s cooperatively without replacing the warm worker", async (method) => {
+  it.each(["consolidate_chat_learning", "hardware_projection_profile", "idle_cycle"] as const)("preempts optional %s cooperatively without replacing the warm worker", async (method) => {
     const worker = new FakeWorker();
     const sendSignal = vi.fn();
     const supervisor = new EngineSupervisor({
@@ -1547,6 +1753,42 @@ describe("EngineSupervisor interruption", () => {
     expect(supervisor.pid).toBe(4242);
     expect(worker.kill).not.toHaveBeenCalled();
     await supervisor.stop();
+  });
+
+  it("keeps an idle suspension owner alive beyond the diagnostic grace period", async () => {
+    vi.useFakeTimers();
+    const worker = new FakeWorker();
+    const sendSignal = vi.fn();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), sendSignal });
+    (supervisor as unknown as { child: ChildProcessWithoutNullStreams }).child =
+      worker as unknown as ChildProcessWithoutNullStreams;
+    const diagnostic = vi.fn();
+    supervisor.on("diagnostic", diagnostic);
+    let settled = false;
+    try {
+      const request = supervisor.request("idle_cycle", { brainId: "idle-brain" },
+        ENGINE_REQUEST_NO_DEADLINE, undefined, "background").catch(error => error)
+        .then(result => { settled = true; return result; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(worker.stdin.write).toHaveBeenCalledOnce();
+      expect(supervisor.cancelBackgroundRequest("idle-brain", "idle_cycle")).toBe(true);
+      expect(sendSignal).toHaveBeenCalledWith(4242, interruptSignal);
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000);
+      expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining("Idle cognition is still settling"));
+      expect(worker.kill).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      const written = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+      (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({
+        jsonrpc: "2.0", id: written.id,
+        error: { code: -32800, message: "idle speech saved", data: { cancelled: true, safeBoundary: true } }
+      }));
+      await expect(request).resolves.toBeInstanceOf(BackgroundRequestDeferredError);
+      expect(supervisor.pid).toBe(4242);
+      expect(worker.kill).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      await supervisor.stop();
+    }
   });
 
   it("pauses only the selected brain's active background replay without waiting for its RPC", async () => {

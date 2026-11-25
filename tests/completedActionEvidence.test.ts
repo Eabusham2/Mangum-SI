@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompletedActionEvidenceStore, actionEvidenceFileHash, actionEvidenceJsonChunks,
   savedActionEvidenceFiles, rekeyActionEvidenceJobs, validateActionEvidenceReceipt } from "../src/main/completedActionEvidence";
 import { BrainService } from "../src/main/brainService";
+import { issueBestWorkDeferredEffect, requireBestWorkDeferredEffect, retireBestWorkDeferredEffect } from "../src/main/bestWorkDeferredEffect";
+import { persistAuthorizedToolIntent, nativeToolInvocationSha256 } from "../src/main/toolIntentJournal";
 import type { ActionEvent } from "../src/shared/types";
 
 vi.mock("node:os", async importActual => ({ ...await importActual<typeof import("node:os")>(), freemem: () => 8 * 1024 ** 3 }));
@@ -28,6 +30,37 @@ function actual(output: unknown): ActionEvent {
 const route = (event: ActionEvent) => ({ eventId: event.id, utterance: "actual current human request", toolId: "web.fetch", action: "fetch", arguments: { url: "https://example.org" } });
 
 describe("exact independent completed-outcome spool", () => {
+  it("refuses a claimed native effect without an outcome but returns its exact terminal receipt once retained", async () => {
+    const { root, store, engine, admit } = await setup(), event = actual({ observed: "inert original outcome" });
+    const invocation = { brainId: "brain", toolId: "web.fetch", action: "fetch", arguments: event.action.arguments };
+    const owner = { turnId: "claimed-turn", neuralActionId: event.neuralActionId! };
+    await persistAuthorizedToolIntent(join(root, "brain"), invocation, { id: event.execution!.id, requestId: "request",
+      startedAt: time, permission: "auto", permissionRevision: "revision", nativeEffect: {
+        format: "omni-main-native-tool-intent", version: 1, brainId: "brain", chatTurnId: owner.turnId,
+        nativeActionId: owner.neuralActionId, actionEventId: event.id, invocationSha256: nativeToolInvocationSha256(invocation)
+      } });
+    await expect(new CompletedActionEvidenceStore(engine, "brain", admit).recoverNativeEffect(invocation, owner))
+      .rejects.toThrow("execution is uncertain");
+    const job = await store.stage(event, event.execution!.output, undefined, owner.turnId);
+    await expect(new CompletedActionEvidenceStore(engine, "brain", admit).recoverNativeEffect(invocation, owner))
+      .resolves.toMatchObject({ id: event.execution!.id, state: "complete", output: event.execution!.output,
+        recoveredEffectReceipt: { evidenceId: job.evidenceId } });
+  });
+
+  it("retains Ultra monotonic source timing through durable effect recovery without deriving wall duration", async () => {
+    const { store, engine, admit } = await setup(), event = actual({ actual: "timed source" });
+    event.execution!.startedAt = "2099-01-01T00:00:00Z"; // a wall-clock regression is not negative physical time
+    event.execution!.ultraTiming = { format: "omni-ultra-monotonic-tool-interval", version: 1, brainId: "brain",
+      executionId: event.execution!.id, clockId: randomUUID(), dispatchMicros: 5000, completedMicros: 7000, elapsedMicros: 2000 };
+    const job = await store.stage(event, event.execution!.output, undefined, "timed-turn");
+    expect(job.provenance.ultraTiming).toEqual(event.execution!.ultraTiming);
+    expect(JSON.parse(await readFile(store.evidencePath(job.evidenceId), "utf8")).ultraTiming).toEqual(event.execution!.ultraTiming);
+    const recovered = await new CompletedActionEvidenceStore(engine, "brain", admit).recoverNativeEffect(
+      { brainId: "brain", toolId: "web.fetch", action: "fetch", arguments: event.action.arguments },
+      { turnId: "timed-turn", neuralActionId: event.neuralActionId! });
+    expect(recovered!.ultraTiming).toEqual(event.execution!.ultraTiming);
+    expect(recovered!.startedAt).toBe("2099-01-01T00:00:00Z");
+  });
   it("recovers a stored terminal native effect across process restart without repeating it or reading another turn", async () => {
     const { store, engine, admit } = await setup(), output = { observed: "actual past result", nested: [1, "文"] }, event = actual(output);
     const job = await store.stage(event, output, undefined, "original-turn"), before = await readFile(store.evidencePath(job.evidenceId));
@@ -137,9 +170,13 @@ describe("exact independent completed-outcome spool", () => {
 
 function methodService(store: CompletedActionEvidenceStore, request: ReturnType<typeof vi.fn>) {
   const value = Object.assign(Object.create(BrainService.prototype), {
-    repository: { get: async () => ({ config: { onlineLearning: true } }), brainDirectory: () => store.enginePath.slice(0, -7) },
+    repository: { get: async () => ({ config: { onlineLearning: true } }), brainDirectory: () => store.enginePath.slice(0, -7),
+      automaticLearningSourceAllowed: async () => true },
     engine: { request, cancelBackgroundRequest: vi.fn(() => false) },
     actionEvidenceStores: new Map([["brain", store]]), actionEvidenceDrains: new Map(), actionEvidenceRetries: new Map(),
+    instanceLifecycle: { canRun: () => true },
+    nativeImaginationPending: new Set(),
+    nativeUnlearningSourcePauses: new Map(),
     pausedChatLearning: new Set(), backgroundLearningSuspendedForLaunch: false,
     preflightStart: vi.fn(async () => undefined), learnToolRouteOutcome: vi.fn(async () => undefined),
     chatSlowLearningTimers: new Map(), resumePendingChatLearning: vi.fn()
@@ -148,10 +185,36 @@ function methodService(store: CompletedActionEvidenceStore, request: ReturnType<
   return { value, done: () => privateState.actionEvidenceDrains.get("brain") ?? Promise.resolve() };
 }
 describe("constructor-free durable host learning drain", () => {
+  it("retains the selected Spawn under identical dispatch operands without starting learning", async () => {
+    const { engine, store, admit } = await setup();
+    const output = { state: "queued", forkId: "child", jobId: "job" }, event = actual(output);
+    event.chatTurnId = "inherited-reply";
+    event.action = { kind: "agent", source: "brain", toolId: "agent.fork", action: "spawn", bestWorkDeferredResult: true,
+      arguments: { objective: "Inspect the fixture", organic: true, assemblyIds: ["private-cue"] } };
+    event.execution = { ...event.execution!, toolId: "agent.fork", action: "spawn" };
+    const permit = issueBestWorkDeferredEffect({ brainId: "brain", turnId: event.chatTurnId, actionId: event.neuralActionId!,
+      checkpointId: "b".repeat(32), inheritedExecutionId: "a".repeat(64) }, () => undefined);
+    const request = vi.fn(), service = methodService(store, request);
+    try {
+      await expect(service.value.retainBestWorkDeferredOutcome(permit, event, output)).rejects.toThrow(/has not dispatched/);
+      requireBestWorkDeferredEffect(permit, true);
+      retireBestWorkDeferredEffect(permit); // The real result arrived after the caller detached.
+      expect(() => requireBestWorkDeferredEffect(permit)).toThrow(/stale/);
+      await service.value.retainBestWorkDeferredOutcome(permit, event, output);
+    }
+    finally { retireBestWorkDeferredEffect(permit); }
+    expect(request).not.toHaveBeenCalled();
+    const restarted = new CompletedActionEvidenceStore(engine, "brain", admit);
+    await expect(restarted.recoverNativeEffect({ brainId: "brain", toolId: "agent.fork", action: "spawn",
+      arguments: { objective: "Inspect the fixture" } }, { turnId: event.chatTurnId, neuralActionId: event.neuralActionId! }))
+      .resolves.toMatchObject({ output, recoveredEffectReceipt: { originalActionEventId: event.id, originalBrainId: "brain" } });
+    await service.value.queueCompletedActionEvidence("brain", event, output, undefined, event.chatTurnId);
+    expect(await restarted.pendingCount()).toBe(1); // Same original result, not another job.
+  });
   it("dormant replay enumeration cannot select or load a brain indirectly", () => {
     const get = vi.fn(), request = vi.fn();
     const service = Object.assign(Object.create(BrainService.prototype), {
-      completedActionLearningOwner: "active", repository: { get }, engine: { request }
+      completedActionLearningOwner: "active", repository: { get }, engine: { request }, instanceLifecycle: { canRun: () => true }
     }) as BrainService;
     service.resumePendingChatLearning("dormant-copy");
     expect(get).not.toHaveBeenCalled(); expect(request).not.toHaveBeenCalled();

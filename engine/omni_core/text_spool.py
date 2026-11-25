@@ -9,6 +9,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -17,12 +18,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from . import jsonl_span_runtime as _span_runtime
+
 
 INLINE_TEXT_BYTES = 64 * 1024
 TEXT_BLOCK_CHARS = 16 * 1024
 LEARNING_WINDOW_CHARS = 4_000
 READING_HIERARCHY_FANOUT = 128
 _ADMISSION: ContextVar[Optional[Callable[..., Any]]] = ContextVar("dataset_admission", default=None)
+_CANCELLATION: ContextVar[Optional[Callable[[], Any]]] = ContextVar("dataset_cancellation", default=None)
 
 
 class DatasetResourcePause(RuntimeError):
@@ -43,6 +47,21 @@ def parser_admission(callback):
         yield
     finally:
         _ADMISSION.reset(token)
+
+
+@contextmanager
+def parser_cancellation(callback):
+    token = _CANCELLATION.set(callback)
+    try:
+        yield
+    finally:
+        _CANCELLATION.reset(token)
+
+
+def check_parser_cancellation():
+    callback = _CANCELLATION.get()
+    if callback is not None:
+        callback()
 
 
 def require_parser_resources(stage: str, *, ram_bytes: int = 0, disk_bytes: int = 0) -> None:
@@ -113,6 +132,9 @@ class TextPayload:
     bytes: int = 0
     sha256: str = ""
     dialogue: Any = None
+    # Only sealed parser-created files may be retained by a second hardlink.
+    # Arbitrary caller/source paths require a separately admitted snapshot.
+    immutable_spool: bool = False
 
     def windows(self, *, start_bytes: int = 0, max_chars: int = LEARNING_WINDOW_CHARS):
         if not 0 <= start_bytes <= self.bytes or max_chars < 1:
@@ -216,6 +238,7 @@ class TextBuilder:
 
     def write(self, text: str):
         for offset in range(0, len(text), TEXT_BLOCK_CHARS):
+            check_parser_cancellation()
             piece = text[offset:offset + TEXT_BLOCK_CHARS]
             if self.clean is True:
                 piece = piece.replace("\x00", "")
@@ -256,12 +279,13 @@ class TextBuilder:
             source.seek(start)
             remaining = end - start
             while remaining:
+                check_parser_cancellation()
                 block = source.read(min(TEXT_BLOCK_CHARS, remaining))
                 if not block:
                     raise RuntimeError("text spool was truncated while sealing")
                 digest.update(block)
                 remaining -= len(block)
-        return TextPayload(path=self.path, offset=start, bytes=end - start, sha256=digest.hexdigest())
+        return TextPayload(path=self.path, offset=start, bytes=end - start, sha256=digest.hexdigest(), immutable_spool=True)
 
     def close(self):
         if self._stream is not None:
@@ -296,6 +320,7 @@ class TypedDialogueLease:
         self.excluded = {}
         self.digest = hashlib.sha256()
         self.closed = False
+        self.sealed = False
 
     def _append(self, payload):
         self.stream.seek(0, os.SEEK_END)
@@ -308,6 +333,8 @@ class TypedDialogueLease:
         return start, payload.bytes, payload.sha256
 
     def add(self, role, payload):
+        if self.sealed or self.closed:
+            raise RuntimeError("sealed dialogue targets cannot be changed")
         role = str(role or "invalid").strip().lower()
         if payload is None or not payload.bytes or role not in {"user", "human", "assistant", "brain"}:
             category = role if role in {"system", "developer"} else ("invalid" if payload is None or not payload.bytes else "unknown")
@@ -331,6 +358,7 @@ class TypedDialogueLease:
     def finish(self):
         self.index.commit()
         self.stream.flush()
+        self.sealed = True
         payload = self.transcript.finish()
         payload.dialogue = self
         return payload, {
@@ -551,6 +579,7 @@ class BoundedCharacters:
             self.byte_position += len(value.encode("utf-8", errors="replace"))
             return value
         if self.offset >= len(self.block):
+            check_parser_cancellation()
             self.block = self.source.read(TEXT_BLOCK_CHARS)
             self.offset = 0
             if not self.block:
@@ -573,7 +602,7 @@ class BoundedCharacters:
         return value
 
 
-def capture_json_value(chars: BoundedCharacters, first: str, *, store=True) -> Optional[TextPayload]:
+def capture_json_value(chars: BoundedCharacters, first: str, *, store=True, _span=None) -> Optional[TextPayload]:
     """Frame one value without building a giant scalar/container in Python."""
     if not first:
         raise ValueError("JSON source ended before a value")
@@ -586,44 +615,107 @@ def capture_json_value(chars: BoundedCharacters, first: str, *, store=True) -> O
     stack = [first] if first in {"{", "["} else []
     string = first == '"'
     escaped = False
+    extra = probe = 0
     try:
-        while True:
-            if not stack and first == '"' and not string:
-                break
-            if not stack and first in {"{", "["}:
-                break
-            value = chars.get()
-            if not value:
-                if stack or string:
-                    raise ValueError("unterminated JSON value")
-                break
-            if not string and not stack and value in {",", "]", "}"}:
-                chars.unread(value)
-                break
-            if not string and not stack and value in " \t\r\n":
-                chars.unread(value)
-                break
-            pending.append(value)
-            if string:
-                if escaped:
-                    escaped = False
-                elif value == "\\":
-                    escaped = True
+        if _span is None:
+            while True:
+                if not stack and first == '"' and not string:
+                    break
+                if not stack and first in {"{", "["}:
+                    break
+                value = chars.get()
+                if not value:
+                    if stack or string:
+                        raise ValueError("unterminated JSON value")
+                    break
+                if not string and not stack and value in {",", "]", "}"}:
+                    chars.unread(value)
+                    break
+                if not string and not stack and value in " \t\r\n":
+                    chars.unread(value)
+                    break
+                pending.append(value)
+                if string:
+                    if escaped:
+                        escaped = False
+                    elif value == "\\":
+                        escaped = True
+                    elif value == '"':
+                        string = False
                 elif value == '"':
-                    string = False
-            elif value == '"':
-                string = True
-            elif value in {"{", "["}:
-                stack.append(value)
-                if len(stack) % 64 == 0:
-                    require_parser_resources("JSON framing stack", ram_bytes=len(stack) * 512)
-            elif value in {"}", "]"}:
-                if not stack or (stack[-1], value) not in {("{", "}"), ("[", "]")}:
-                    raise ValueError("JSON container boundary does not match")
-                stack.pop()
-            if len(pending) >= TEXT_BLOCK_CHARS:
-                builder.write("".join(pending))
-                pending.clear()
+                    string = True
+                elif value in {"{", "["}:
+                    stack.append(value)
+                    if len(stack) % 64 == 0:
+                        require_parser_resources("JSON framing stack", ram_bytes=len(stack) * 512)
+                elif value in {"}", "]"}:
+                    if not stack or (stack[-1], value) not in {("{", "}"), ("[", "]")}:
+                        raise ValueError("JSON container boundary does not match")
+                    stack.pop()
+                if len(pending) >= TEXT_BLOCK_CHARS:
+                    builder.write("".join(pending))
+                    pending.clear()
+        else:
+            while True:
+                if not stack and first == '"' and not string:
+                    break
+                if not stack and first in {"{", "["}:
+                    break
+                if (string and not escaped and type(first) is str and len is _span_runtime.baseline_len
+                        and ord is _span_runtime.baseline_ord):
+                    size = len(pending) + extra
+                    if size >= probe:
+                        probe = size + 256
+                        room = TEXT_BLOCK_CHARS - size
+                        if (room >= 128 and sys.getprofile is _span_runtime.PROFILE and sys.gettrace is _span_runtime.TRACE
+                                and _span_runtime.profile() is None and _span_runtime.trace() is None
+                                and (_span_runtime.legacy or (getattr(sys, "monitoring", None) is _span_runtime.monitor
+                                    and _span_runtime.monitor.get_events is _span_runtime.events
+                                    and _span_runtime.monitor.get_local_events is _span_runtime.local
+                                    and not _span_runtime.any_event(_span_runtime.map_event(_span_runtime.events, _span_runtime.slots))
+                                    and not _span_runtime.any_event(_span_runtime.map_local(_span_runtime.local, _span[1]))))
+                                and _span_runtime.matches(_span[0], _span[2])):
+                            consumed = _span[0](chars, pending, room)
+                            if consumed:
+                                extra += consumed - 1
+                                if size + consumed >= TEXT_BLOCK_CHARS:
+                                    builder.write("".join(pending))
+                                    pending.clear()
+                                    extra = probe = 0
+                                continue
+                value = chars.get()
+                if not value:
+                    if stack or string:
+                        raise ValueError("unterminated JSON value")
+                    break
+                if not string and not stack and value in {",", "]", "}"}:
+                    chars.unread(value)
+                    break
+                if not string and not stack and value in " \t\r\n":
+                    chars.unread(value)
+                    break
+                pending.append(value)
+                if string:
+                    if escaped:
+                        escaped = False
+                    elif value == "\\":
+                        escaped = True
+                    elif value == '"':
+                        string = False
+                elif value == '"':
+                    string = True
+                elif value in {"{", "["}:
+                    stack.append(value)
+                    if len(stack) % 64 == 0:
+                        require_parser_resources("JSON framing stack", ram_bytes=len(stack) * 512)
+                elif value in {"}", "]"}:
+                    if not stack or (stack[-1], value) not in {("{", "}"), ("[", "]")}:
+                        raise ValueError("JSON container boundary does not match")
+                    stack.pop()
+                if len(pending) >= (TEXT_BLOCK_CHARS - extra if extra else TEXT_BLOCK_CHARS):
+                    builder.write("".join(pending))
+                    pending.clear()
+                    extra = probe = 0
         if pending:
             builder.write("".join(pending))
         return builder.finish()
@@ -632,7 +724,7 @@ def capture_json_value(chars: BoundedCharacters, first: str, *, store=True) -> O
         raise
 
 
-def parse_spooled_json(source, selected_fields, metadata_fields):
+def parse_spooled_json(source, selected_fields, metadata_fields, *, _span=None):
     """Validate one JSON value while streaming strings and containers to disk.
 
     This route never builds a row-sized dict/list/string. Typed dialogue owns
@@ -656,12 +748,14 @@ def parse_spooled_json(source, selected_fields, metadata_fields):
         key_parts = []
         key_size = 0
         high_surrogate = None
+        extra = probe = 0
         def flush():
-            nonlocal key_size
+            nonlocal key_size, extra, probe
             if not pending:
                 return
             piece = "".join(pending)
             pending.clear()
+            extra = probe = 0
             write_json_string_piece(output, piece)
             if capture is not None:
                 capture.write(piece)
@@ -670,7 +764,72 @@ def parse_spooled_json(source, selected_fields, metadata_fields):
                 if key_size <= 256:
                     key_parts.append(piece)
         output.write('"')
+        if _span is None:
+            while True:
+                value = chars.get()
+                if not value:
+                    raise ValueError("unterminated JSON string")
+                if value == '"':
+                    if high_surrogate is not None:
+                        raise ValueError("unpaired JSON Unicode surrogate")
+                    flush()
+                    output.write('"')
+                    return "".join(key_parts) if key_size <= 256 else None
+                if value == "\\":
+                    escaped = chars.get()
+                    if high_surrogate is not None and escaped != "u":
+                        raise ValueError("unpaired JSON Unicode surrogate")
+                    escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+                    if escaped == "u":
+                        digits = "".join(chars.get() for _ in range(4))
+                        if len(digits) != 4 or re.fullmatch(r"[0-9a-fA-F]{4}", digits) is None:
+                            raise ValueError("invalid JSON Unicode escape")
+                        codepoint = int(digits, 16)
+                        if 0xD800 <= codepoint <= 0xDBFF:
+                            if high_surrogate is not None:
+                                raise ValueError("unpaired JSON Unicode surrogate")
+                            high_surrogate = codepoint
+                            continue
+                        if 0xDC00 <= codepoint <= 0xDFFF:
+                            if high_surrogate is None:
+                                raise ValueError("unpaired JSON Unicode surrogate")
+                            value = chr(0x10000 + ((high_surrogate - 0xD800) << 10) + codepoint - 0xDC00)
+                            high_surrogate = None
+                        else:
+                            if high_surrogate is not None:
+                                raise ValueError("unpaired JSON Unicode surrogate")
+                            value = chr(codepoint)
+                    elif escaped in escapes:
+                        value = escapes[escaped]
+                    else:
+                        raise ValueError("invalid JSON escape")
+                elif ord(value) < 32:
+                    raise ValueError("unescaped JSON control character")
+                elif high_surrogate is not None:
+                    raise ValueError("unpaired JSON Unicode surrogate")
+                pending.append(value)
+                if len(pending) >= TEXT_BLOCK_CHARS:
+                    flush()
         while True:
+            if high_surrogate is None and len is _span_runtime.baseline_len and ord is _span_runtime.baseline_ord:
+                size = len(pending) + extra
+                if size >= probe:
+                    probe = size + 256
+                    room = TEXT_BLOCK_CHARS - size
+                    if (room >= 128 and sys.getprofile is _span_runtime.PROFILE and sys.gettrace is _span_runtime.TRACE
+                            and _span_runtime.profile() is None and _span_runtime.trace() is None
+                            and (_span_runtime.legacy or (getattr(sys, "monitoring", None) is _span_runtime.monitor
+                                and _span_runtime.monitor.get_events is _span_runtime.events
+                                and _span_runtime.monitor.get_local_events is _span_runtime.local
+                                and not _span_runtime.any_event(_span_runtime.map_event(_span_runtime.events, _span_runtime.slots))
+                                and not _span_runtime.any_event(_span_runtime.map_local(_span_runtime.local, _span[1]))))
+                            and _span_runtime.matches(_span[0], _span[2])):
+                        consumed = _span[0](chars, pending, room)
+                        if consumed:
+                            extra += consumed - 1
+                            if size + consumed >= TEXT_BLOCK_CHARS:
+                                flush()
+                            continue
             value = chars.get()
             if not value:
                 raise ValueError("unterminated JSON string")
@@ -713,7 +872,7 @@ def parse_spooled_json(source, selected_fields, metadata_fields):
             elif high_surrogate is not None:
                 raise ValueError("unpaired JSON Unicode surrogate")
             pending.append(value)
-            if len(pending) >= TEXT_BLOCK_CHARS:
+            if len(pending) >= (TEXT_BLOCK_CHARS - extra if extra else TEXT_BLOCK_CHARS):
                 flush()
 
     def value(first, *, root_field=None, depth=0, message=None, message_field=None):

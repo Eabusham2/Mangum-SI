@@ -1,15 +1,11 @@
 import type { ApiTeacherProvider } from "../shared/types";
+import { MODEL_PROVIDERS, modelProvider, modelProviderEndpoint, modelProviderModelId, type TeacherModelProviderId } from "../shared/modelProviders";
 
 /** HTTP descriptions only. Import never starts a server, pulls a model or sends a request. */
-export const API_TEACHER_PROVIDERS: readonly ApiTeacherProvider[] = ["openai", "anthropic", "gemini", "openrouter", "ollama"];
-export const API_TEACHER_ENDPOINTS: Readonly<Record<ApiTeacherProvider, string>> = {
-  openai: "https://api.openai.com/v1/responses",
-  anthropic: "https://api.anthropic.com/v1/messages",
-  gemini: "https://generativelanguage.googleapis.com/v1beta/interactions",
-  openrouter: "https://openrouter.ai/api/v1/chat/completions",
-  ollama: "http://127.0.0.1:11434/v1/chat/completions"
-};
 export const OLLAMA_LOCAL_BASE = "http://127.0.0.1:11434/v1";
+export const API_TEACHER_PROVIDERS: readonly ApiTeacherProvider[] = MODEL_PROVIDERS.filter(value => value.teacher).map(value => value.id as TeacherModelProviderId);
+export const API_TEACHER_ENDPOINTS: Readonly<Partial<Record<ApiTeacherProvider, string>>> = Object.fromEntries(
+  API_TEACHER_PROVIDERS.filter(value => modelProvider(value).defaultEndpoint).map(value => [value, apiTeacherEndpoint(value)]));
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 
 export function apiTeacherProvider(value: unknown): ApiTeacherProvider {
@@ -17,7 +13,21 @@ export function apiTeacherProvider(value: unknown): ApiTeacherProvider {
   return value as ApiTeacherProvider;
 }
 export function apiTeacherCredentialRequired(provider: ApiTeacherProvider): boolean {
-  return apiTeacherProvider(provider) !== "ollama";
+  return modelProvider(apiTeacherProvider(provider)).key === "required";
+}
+export function apiTeacherAcceptsCredential(provider: ApiTeacherProvider): boolean {
+  return ["required", "optional"].includes(modelProvider(apiTeacherProvider(provider)).key);
+}
+/** Freeze a selected connection base separately from its inference route. */
+export function apiTeacherBaseEndpoint(providerValue: ApiTeacherProvider, value?: unknown): string {
+  const provider = apiTeacherProvider(providerValue);
+  return provider === "ollama" ? ollamaLoopbackEndpoint(value) : modelProviderEndpoint(provider, value)!;
+}
+export function apiTeacherEndpoint(providerValue: ApiTeacherProvider, value?: unknown): string {
+  const provider = apiTeacherProvider(providerValue), definition = modelProvider(provider);
+  const route = definition.protocol === "responses" ? "/responses" : definition.protocol === "anthropic" ? "/messages"
+    : definition.protocol === "gemini" ? "/interactions" : "/chat/completions";
+  return apiTeacherBaseEndpoint(provider, value) + route;
 }
 export function ollamaLocalModelId(value: unknown): string {
   if (typeof value !== "string" || !MODEL.test(value)) throw new Error("Invalid Ollama model ID.");
@@ -39,11 +49,12 @@ export function ollamaLoopbackEndpoint(value: unknown = OLLAMA_LOCAL_BASE): stri
   url.pathname = "/v1"; return url.toString().replace(/\/$/, "");
 }
 
-export interface ApiTeacherHttpInput { model: string; prompt: string; maxOutputTokens: number; credential?: string }
+export interface ApiTeacherHttpInput { model: string; prompt: string; maxOutputTokens: number; credential?: string; endpoint?: string }
 export interface ApiTeacherHttpRequest { url: string; headers: Record<string, string>; body: Record<string, unknown> }
 export function apiTeacherHttpRequest(providerValue: ApiTeacherProvider, input: ApiTeacherHttpInput): ApiTeacherHttpRequest {
   const provider = apiTeacherProvider(providerValue);
-  if (typeof input.model !== "string" || !MODEL.test(input.model)) throw new Error("Invalid API teacher model name.");
+  const url = apiTeacherEndpoint(provider, input.endpoint);
+  modelProviderModelId(provider, input.model);
   if (provider === "ollama") ollamaLocalModelId(input.model);
   if (typeof input.prompt !== "string" || !input.prompt.trim() || input.prompt.includes("\0") || Buffer.byteLength(input.prompt) > 4 * 1024 * 1024) {
     throw new Error("API teacher prompt is empty or exceeds 4 MiB.");
@@ -53,7 +64,9 @@ export function apiTeacherHttpRequest(providerValue: ApiTeacherProvider, input: 
   const { model, prompt, maxOutputTokens, credential } = input;
   if (apiTeacherCredentialRequired(provider)) {
     if (typeof credential !== "string" || !credential || credential.length > 64_000 || /[\r\n\0]/.test(credential)) throw new Error(`No valid ${provider} API credential is configured.`);
-  } else if (credential) throw new Error("Local Ollama uses no API key; an unrelated credential cannot be forwarded.");
+  } else if (credential !== undefined && !apiTeacherAcceptsCredential(provider)) throw new Error("Local Ollama uses no API key; an unrelated credential cannot be forwarded.");
+  else if (credential !== undefined && (typeof credential !== "string" || !credential || credential.length > 64_000 || /[\r\n\0]/.test(credential)))
+    throw new Error("The selected endpoint API credential is invalid.");
   let body: Record<string, unknown>;
   if (provider === "openai") {
     headers.authorization = `Bearer ${credential}`;
@@ -65,12 +78,12 @@ export function apiTeacherHttpRequest(providerValue: ApiTeacherProvider, input: 
     headers["x-goog-api-key"] = credential!;
     body = { model, input: prompt, store: false, generation_config: { max_output_tokens: maxOutputTokens } };
   } else {
-    if (provider === "openrouter") headers.authorization = `Bearer ${credential}`;
+    if (credential) headers.authorization = `Bearer ${credential}`;
     body = { model, messages: [{ role: "user", content: prompt }], stream: false,
       ...(provider === "openrouter" ? { max_completion_tokens: maxOutputTokens, provider: { allow_fallbacks: false } }
         : { max_tokens: maxOutputTokens }) };
   }
-  return { url: API_TEACHER_ENDPOINTS[provider], headers, body };
+  return { url, headers, body };
 }
 
 function textBlocks(value: unknown): string[] {
@@ -118,7 +131,7 @@ function geminiTeacherText(body: Record<string, unknown>): string {
 export function apiTeacherResponseText(providerValue: ApiTeacherProvider, body: Record<string, unknown>): string {
   const provider = apiTeacherProvider(providerValue);
   if (provider === "gemini") return geminiTeacherText(body);
-  if (provider === "openrouter" || provider === "ollama") {
+  if (modelProvider(provider).protocol === "chat-completions") {
     if (!Array.isArray(body.choices) || body.choices.length < 1) throw new Error("Teacher chat response is missing choices.");
     const choice = body.choices[0];
     if (!choice || typeof choice !== "object" || Array.isArray(choice)) throw new Error("Teacher chat choice is invalid.");

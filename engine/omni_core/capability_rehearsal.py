@@ -32,7 +32,8 @@ from .ground_up import (
     GROUND_UP_READINESS_PROBE_FIXTURES_SHA256,
     GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
     GROUND_UP_TOOL_TRAJECTORIES,
-    GROUND_UP_V3_TRAINING_PROTOCOL_ID,
+    GROUND_UP_TRAINING_PROTOCOL_ID,
+    ground_up_rehearsal_source_metadata,
     resolve_ground_up_curriculum_manifest,
 )
 from .modalities import IMAGINATION_MODALITIES
@@ -111,7 +112,6 @@ CAPABILITY_SCHEMAS: Tuple[Dict[str, Any], ...] = (
     ),
     _schema("web.search", ("search",), {"query": "string"}, ("query",)),
     _schema("modality.imagine", ("generate",), {"modality": "string"}),
-    _schema("studio.ui", ("open-creativity",), {}),
     _schema(
         "studio.settings",
         ("inspect-access", "open-permissions"),
@@ -335,12 +335,14 @@ def _trajectory_fixture(
     return str(trajectory["utterance"]), dict(trajectory.get("arguments", {}))
 
 
-def _trajectory_expected_kind(tool_id: str) -> str:
+def _trajectory_expected_kind(tool_id: str, action: str = "") -> str:
     if tool_id == "modality.imagine":
         return "imagine"
     if tool_id == "agent.fork":
         return "agent"
     if tool_id == "source.self-modify":
+        return "evolve"
+    if tool_id == "brain.weights" and action in {"propose", "assist", "unlearn"}:
         return "evolve"
     return "tool"
 
@@ -421,7 +423,7 @@ def probe_all_tool_trajectories(brain: Any) -> Dict[str, Any]:
     ):
         tool_id = str(trajectory["toolId"])
         action = str(trajectory["action"])
-        expected_kind = _trajectory_expected_kind(tool_id)
+        expected_kind = _trajectory_expected_kind(tool_id, action)
         predicted_kind = ACTION_KINDS[
             int(deployed_probabilities[row].argmax().item())
         ]
@@ -794,9 +796,9 @@ def eligible_ground_up_rehearsal(brain: Any) -> bool:
         and isinstance(tool, Mapping)
         and tool.get("perActionCoverage") is True
         and isinstance(action, Mapping)
-        and action.get("examples") == len(GROUND_UP_ACTION_EXAMPLES)
+        and action.get("examples") == expected["actionExamples"]
         and callable(public_receipt)
-        and public_receipt(public)
+        and public_receipt(public, expected)
         and brain._starter_action_language_cache is not None
         and brain._starter_action_internal_cache is not None
         and brain._starter_action_target_cache is not None
@@ -1254,7 +1256,7 @@ def _rehearse_probe_action_routes_impl(
     all_targets = torch.tensor(
         [
             ACTION_KINDS.index(
-                _trajectory_expected_kind(str(value["toolId"]))
+                _trajectory_expected_kind(str(value["toolId"]), str(value["action"]))
             )
             for value in GROUND_UP_TOOL_TRAJECTORIES
         ]
@@ -1716,7 +1718,7 @@ def _rehearse_probe_action_routes_impl(
         "probe": report,
         **(
             {
-                "trainingProtocol": GROUND_UP_V3_TRAINING_PROTOCOL_ID,
+                "trainingProtocol": GROUND_UP_TRAINING_PROTOCOL_ID,
                 "derivedActionAnchorViews": len(
                     GROUND_UP_ACTION_KIND_ANCHOR_VIEWS
                     + GROUND_UP_ACTION_ARGUMENT_ANCHOR_VIEWS
@@ -1769,7 +1771,7 @@ def rehearse_public_capability_routes(
         "appliedRank": 0,
         **(
             {
-                "curriculumVersion": 3,
+                "curriculumVersion": int(curriculum_version),
                 "symbolicReadinessProbeSha256": (
                     GROUND_UP_READINESS_PROBE_FIXTURES_SHA256
                 ),
@@ -1807,11 +1809,12 @@ def rehearse_capabilities(
         from .connected_capabilities import rehearse_inherited_capabilities
         return rehearse_inherited_capabilities(brain, phase=phase,
             committed_global_waves=committed_global_waves, policy=policy)
-    curriculum = resolve_ground_up_curriculum_manifest(
+    origin_curriculum = resolve_ground_up_curriculum_manifest(
         getattr(brain, "ground_up_training_manifest", None)
     )
-    if brain.config.origin_kind != "ground-up" or curriculum is None:
+    if brain.config.origin_kind != "ground-up" or origin_curriculum is None:
         raise RuntimeError("capability rehearsal requires a locally initialized OmniCortex native core")
+    source_metadata = ground_up_rehearsal_source_metadata(origin_curriculum)
     baseline = float(baseline_minimum_probability)
     if not math.isfinite(baseline) or not 0.0 <= baseline <= 1.0:
         raise ValueError("capability rehearsal baseline is invalid")
@@ -1952,12 +1955,7 @@ def rehearse_capabilities(
         receipt = {
             "format": REHEARSAL_FORMAT, "formatVersion": 3, "phase": phase,
             "committedGlobalWaves": max(0, int(committed_global_waves)), "appliedRank": 0,
-            "curriculumId": curriculum["id"], "curriculumSha256": curriculum["sha256"],
-            "trainingProtocol": GROUND_UP_V3_TRAINING_PROTOCOL_ID,
-            "trainingDataSha256": _canonical_sha256({"actions": GROUND_UP_ACTION_EXAMPLES,
-                "trajectories": GROUND_UP_TOOL_TRAJECTORIES, "negatives": GROUND_UP_TOOL_NEGATIVE_EXAMPLES}),
-            "recordsVisited": len(GROUND_UP_ACTION_EXAMPLES) + len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
-            "expectedRecords": len(GROUND_UP_ACTION_EXAMPLES) + len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
+            **source_metadata,
             "before": before, "candidate": candidate, "after": after,
             "beforePerRecord": before_rows, "candidatePerRecord": candidate_rows,
             "ownerChecksumBefore": before_checksum, "ownerChecksumCandidate": candidate_checksum,

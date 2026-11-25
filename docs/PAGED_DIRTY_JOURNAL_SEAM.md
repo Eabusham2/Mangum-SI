@@ -148,7 +148,7 @@ never from a pending plan, dirty old cache, or ahead convenience pointer.
 
 ## Validation boundary
 
-`engine/tests/test_incremental_paged_checkpoint.py` uses a constructor-free
+`tests/engine/test_incremental_paged_checkpoint.py` uses a constructor-free
 substrate storage shell and pure SQLite/filesystem fixtures. Coverage includes
 complete-group replacement, stable births/deletions, global decay, no all-ID
 walk on assembly append, Merkle corruption/order/deletion/rollback, zero-weight

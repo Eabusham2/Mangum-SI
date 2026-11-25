@@ -5,6 +5,15 @@ import {
 } from "../src/main/buildProgressEvents";
 
 describe("host-owned build completion fence", () => {
+  it("echoes only the create intent correlation before identity exists and at durable completion", () => {
+    const timing = { startedAt: "2026-10-20T12:00:00.000Z", updatedAt: "2026-10-20T12:00:01.000Z", elapsedMs: 1000 };
+    expect(engineBuildProgressEvent({ event: { type: "build-progress", progress: 0.1 },
+      uiRequestId: "intent-a", sequence: 0, fallbackLabel: "Building", timing })).toMatchObject({ uiRequestId: "intent-a", sequence: 0 });
+    expect(engineBuildProgressEvent({ event: { type: "build-progress", progress: 0.1 },
+      sequence: 0, fallbackLabel: "Building", timing })).not.toHaveProperty("uiRequestId");
+    expect(hostCommittedBuildProgressEvent({ brainId: "brain-a", uiRequestId: "intent-a", sequence: 1, timing }))
+      .toMatchObject({ brainId: "brain-a", uiRequestId: "intent-a", phase: "complete" });
+  });
   it("maps native-core completion to readiness 99 before a distinct durable host commit reaches 100", () => {
     const timing = {
       startedAt: "2026-10-13T12:00:00.000Z",

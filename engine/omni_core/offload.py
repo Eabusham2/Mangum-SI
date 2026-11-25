@@ -13,16 +13,20 @@ import heapq
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
 import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
+from types import MethodType
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union, overload
 
 import torch
@@ -74,6 +78,14 @@ class ResourceReading:
     managed_memory_sample_age_seconds: float = 0.0
     managed_memory_sample_started_ns: Optional[int] = None
     managed_process_pids: Tuple[int, ...] = ()
+    global_managed_process_memory_bytes: Optional[int] = None
+    global_managed_memory_root_pid: Optional[int] = None
+    global_managed_memory_process_count: int = 0
+    global_managed_memory_verified: Optional[bool] = None
+    global_managed_memory_sample_started_ns: Optional[int] = None
+    global_managed_process_pids: Tuple[int, ...] = ()
+    managed_owner_inventory_sequence: Optional[int] = None
+    managed_retired_helper_count: int = 0
 
 
 _MAC_FOOTPRINT_CACHE_SECONDS = 1.0
@@ -288,13 +300,13 @@ def _parse_mac_process_footprint(
     return current, peak
 
 
-def _mac_process_rusage() -> Tuple[Optional[int], Optional[int]]:
-    """Read macOS physical footprint through libproc without spawning a tool."""
+@lru_cache(maxsize=1)
+def _mac_process_rusage_binding():
+    """Reuse the fixed libproc ABI, never the PID, buffer, or counter values."""
+    import ctypes
 
-    try:
-        import ctypes
-
-        names = (
+    class RUsageInfoV4(ctypes.Structure):
+        _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
             "user_time",
             "system_time",
             "pkg_idle_wkups",
@@ -330,24 +342,25 @@ def _mac_process_rusage() -> Tuple[Optional[int], Optional[int]]:
             "serviced_energy",
             "interval_max_phys_footprint",
             "runnable_time",
-        )
+        )]
 
-        class RUsageInfoV4(ctypes.Structure):
-            _fields_ = [
-                ("uuid", ctypes.c_uint8 * 16),
-                *((name, ctypes.c_uint64) for name in names),
-            ]
+    library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    probe = library.proc_pid_rusage
+    probe.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    probe.restype = ctypes.c_int
+    return RUsageInfoV4, probe
 
-        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-        library.proc_pid_rusage.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        library.proc_pid_rusage.restype = ctypes.c_int
+
+def _mac_process_rusage() -> Tuple[Optional[int], Optional[int]]:
+    """Read macOS physical footprint through libproc without spawning a tool."""
+
+    try:
+        import ctypes
+
+        RUsageInfoV4, probe = _mac_process_rusage_binding()
         usage = RUsageInfoV4()
         # RUSAGE_INFO_V4 includes both live phys_footprint and its lifetime max.
-        if library.proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) != 0:
+        if probe(os.getpid(), 4, ctypes.byref(usage)) != 0:
             return None, None
         current = int(usage.phys_footprint)
         peak = max(current, int(usage.lifetime_max_phys_footprint))
@@ -403,6 +416,14 @@ def _mac_process_memory(*, fresh: bool = False) -> Tuple[Optional[int], Optional
             peak = max(int(cached_peak or 0), int(peak))
         _mac_footprint_cache = (now, current, peak)
         return current, peak
+
+
+# Definition-boundary provenance for one volatile OS-observation cache.
+# Code reuse may ignore its sample VALUE identity, never replace the native
+# sampler/helpers, skip their calls, or treat a sample as allocation authority.
+_MAC_PROCESS_SAMPLE_PINS = tuple((function.__name__, function, function.__code__, function.__defaults__,
+    tuple((key, id(value)) for key, value in (function.__kwdefaults__ or {}).items())) for function in (
+        _mac_process_memory, _mac_process_rusage, _parse_mac_process_footprint))
 
 
 def _process_memory(*, fresh: bool = False) -> Tuple[Optional[int], Optional[int]]:
@@ -525,11 +546,25 @@ class _PolicyResourceLease:
     def commit(self, actual_allocated_bytes=None, **kwargs):
         self._call("commit", actual_allocated_bytes, **kwargs); return self
 
+    def prepare_file_publication(self, publication):
+        self._call("prepare_file_publication", publication); return self
+
+    def begin_file_publication(self, publication):
+        self._call("begin_file_publication", publication); return self
+
+    def finish_file_publication(self, publication):
+        self._call("finish_file_publication", publication); return self
+
     def release(self): return self._call("release")
+    def release_unopened_spill(self, path): return self._call("release_unopened_spill", path)
+    def shrink_pending(self, byte_count): return self._call("shrink_pending", byte_count)
     def backing_closed(self): return self._call("backing_closed")
     def refresh_physical(self): return self._call("refresh_physical")
     def __enter__(self): return self
     def __exit__(self, kind, value, traceback): return self._call("__exit__", kind, value, traceback)
+
+
+_POLICY_RESOURCE_LEASE_NATIVE_CLASS = _PolicyResourceLease
 
 
 class ResourcePolicy:
@@ -560,12 +595,25 @@ class ResourcePolicy:
             raise ValueError("system RAM share must be auto (0) or 30-100 percent")
         self.configured_system_ram_share_percent = share
         self.storage_bytes_per_second = max(0, int(storage_bytes_per_second))
-        if hardware_tier not in {"micro", "personal", "gpu", "workstation"}:
+        if hardware_tier not in {"micro", "personal", "gpu", "workstation", "ultra-workstation"}:
             raise ValueError("unsupported hardware tier")
         self.hardware_tier = hardware_tier
         self.reading_provider = reading_provider
         self.include_accelerator_memory = bool(include_accelerator_memory)
-        self.shared_resource_owner_id = shared_resource_owner_id or str(self.probe_path.absolute())
+        self._trusted_memory_actor = None
+        if os.environ.get("OMNI_MEMORY_OWNER_SCOPE") == "brain-worker-family":
+            actor = os.environ.get("OMNI_MEMORY_BRAIN_OWNER_ID")
+            if not isinstance(actor, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", actor) is None:
+                raise ValueError("pooled memory admission requires its trusted saved brain owner")
+            self._trusted_memory_actor = actor
+            # The first pooled transport policy starts before any authored
+            # request can spawn helpers. Stamp its process root once so those
+            # descendants charge the entire original actor family as well.
+            os.environ.setdefault("OMNI_MEMORY_BRAIN_WORKER_PID", str(os.getpid()))
+        # Stdio and reviewed source/target overlays run inside the same worker.
+        # Charge their allocations to its main-issued actor, never a generated
+        # request field or a second resource identity imported from an overlay.
+        self.shared_resource_owner_id = self._trusted_memory_actor or shared_resource_owner_id or str(self.probe_path.absolute())
         self.shared_storage_pool_bytes = max(0, int(shared_storage_pool_bytes))
         self._shared_ledger_instance = shared_ledger
         self._shared_owner_registered = False
@@ -603,14 +651,41 @@ class ResourcePolicy:
             return None
         from .device_resources import DeviceResourceAdmissionError
         try:
-            return self.device_resources.require_device(str(device), byte_count, operation, self.status(fresh_memory_sample=True))
+            host_status = self.status(fresh_memory_sample=True)
+            host_status = self._project_device_ram_demand(str(device), byte_count, host_status)
+            return self.device_resources.require_device(str(device), byte_count, operation, host_status)
         except DeviceResourceAdmissionError as error:
             raise NeuralStateResourcePause(str(error), error.status) from error
+
+    def _project_device_ram_demand(self, device, byte_count, host_status, *, shared_with_ram=None):
+        """Review the next unified allocation, outside allocator transactions.
+
+        Projected bytes can grow an opted-in RAM ceiling inside Main's real
+        grant. Reobserve without those bytes before device admission: its
+        headroom comparison already checks this next request, and escrow is
+        independently observed by status rather than added here a second time.
+        """
+        manager = self.device_resources
+        if manager is None or byte_count <= 0:
+            return host_status
+        ram = next((entry for entry in manager.settings["allocations"] if entry["deviceId"] == "ram:system"), None)
+        if ram is None or not ram["enabled"] or not ram["autoIncrease"]:
+            return host_status
+        if shared_with_ram is None:
+            shared_with_ram = manager.device_budget(str(device), host_status, fresh=True).get("sharedWithRam")
+        if shared_with_ram is not True:
+            return host_status  # Dedicated VRAM is not another RAM demand.
+        self.status(estimated_ram_bytes=byte_count, fresh_memory_sample=True)
+        return self.status(fresh_memory_sample=True)
 
     def device_resource_status(self):
         return self.device_resources.status(self.status()) if self.device_resources is not None else None
 
     def allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None):
+        module = sys.modules.get(__package__ + ".exact_prefix_reuse")
+        if module is not None and module.best_work_prefix_trial_active():
+            raise NeuralStateResourcePause(operation + " cannot spill an isolated prefix trial",
+                {"spillDisabled": True, "recoverable": True})
         if self.device_resources is None:
             return None
         try:
@@ -627,15 +702,16 @@ class ResourcePolicy:
                 self._shared_ledger_instance = SharedResourceLedger(path)
             if not self._shared_owner_registered:
                 self._shared_ledger_instance.register_owner(self.shared_resource_owner_id, self.shared_storage_pool_bytes,
-                    preserve_existing_pool=self.shared_storage_pool_bytes == 0)
+                    preserve_existing_pool=self._trusted_memory_actor is not None or self.shared_storage_pool_bytes == 0)
                 self._shared_owner_registered = True
             return self._shared_ledger_instance
 
     def configure_shared_resources(self, *, owner_id: str, storage_pool_bytes: int):
         with self._shared_ledger_lock:
-            self.shared_resource_owner_id = owner_id
+            self.shared_resource_owner_id = self._trusted_memory_actor or owner_id
             self.shared_storage_pool_bytes = max(0, int(storage_pool_bytes))
-            self.shared_ledger.register_owner(owner_id, self.shared_storage_pool_bytes)
+            self.shared_ledger.register_owner(self.shared_resource_owner_id, self.shared_storage_pool_bytes,
+                preserve_existing_pool=self._trusted_memory_actor is not None)
             self._shared_owner_registered = True
 
     @staticmethod
@@ -644,22 +720,74 @@ class ResourcePolicy:
         # escrow merely because a later caller read an old cached result.
         return status.get("managedMemorySampleStartedNs")
 
-    def reserve_ram(self, estimated_bytes: int, operation: str = "native RAM allocation"):
+    def reserve_ram(self, estimated_bytes: int, operation: str = "native RAM allocation", *, _optional_coalesced=False):
         # Every new allocation receives a fresh family sample. A one-second
         # UI/status cache must not permit multiple independent over-admissions.
         status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
-        if status["memoryPressure"]:
-            raise NeuralStateResourcePause(operation + " paused at selected RAM ceiling", status)
-        try:
-            lease = self.shared_ledger.reserve(self.shared_resource_owner_id, "ram", max(0, int(estimated_bytes)),
-                ram_budget_bytes=status["systemRamBudgetBytes"], observed_ram_bytes=status["admissionResidentMemoryBytes"],
-                observed_ns=self._observed_memory_epoch(status), verified=status["ramAdmissionVerified"])
-            return _PolicyResourceLease(lease, operation, status)
-        except SharedQuotaPause as error:
-            raise NeuralStateResourcePause(operation + ": " + str(error), {**status, "sharedQuota": error.status}) from error
+        retried = False
+        def retire_optional():
+            # A speculative combined grant that doesn't fit will run the
+            # original individual admissions. Only those may reclaim caches.
+            if _optional_coalesced:
+                return False
+            # No import, scope creation or changed policy. Each loaded helper
+            # verifies its actual owner and borrowed-custody boundary. This
+            # runs BEFORE a lease exists and outside the ledger transaction;
+            # it never replays model work or adds another admission retry.
+            module = sys.modules.get(__package__ + ".exact_prefix_reuse")
+            if module is not None and module.best_work_prefix_trial_active():
+                return module.reclaim_optional_prefixes(self)
+            prefixes = module is not None and module.reclaim_optional_prefixes(self)
+            packed_module = sys.modules.get(__package__ + ".ultra_packed_tile_cache")
+            packed = packed_module is not None and packed_module.reclaim_optional_packed_tiles(self)
+            cpu_module = sys.modules.get(__package__ + ".cooperative_projection")
+            cpu_reclaim = getattr(cpu_module, "reclaim_optional_cpu_row_workers", None)
+            cpu = callable(cpu_reclaim) and cpu_reclaim(self)
+            return prefixes or packed or cpu
+        while True:
+            if status["memoryPressure"]:
+                if not retried and retire_optional():
+                    retried = True
+                    status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
+                    continue
+                raise NeuralStateResourcePause(operation + " paused at selected RAM ceiling", status)
+            # Allocate the Python return owner BEFORE any escrow can issue.
+            # Binding its existing field below allocates no second wrapper
+            # after ledger.reserve has committed the original lease.
+            result = _PolicyResourceLease(None, operation, status)
+            try:
+                lease = self.shared_ledger.reserve(self.shared_resource_owner_id, "ram", max(0, int(estimated_bytes)),
+                    ram_budget_bytes=status["systemRamBudgetBytes"], observed_ram_bytes=status["admissionResidentMemoryBytes"],
+                    observed_ns=self._observed_memory_epoch(status), verified=status["ramAdmissionVerified"],
+                    **({"separate_ram_scopes": True, "observed_pids": (),
+                        "global_observed_ram_bytes": status["globalAdmissionResidentMemoryBytes"],
+                        "global_observed_ns": status["globalMemorySampleStartedNs"],
+                        "global_verified": status["globalMemoryAccountingVerified"]}
+                       if status["separateOwnerMemoryAccounting"] else {}))
+                # Existing native cleanup can recover this exact local token
+                # if the return acknowledgement is lost. The wrapper is still
+                # created before any ledger reservation can be issued.
+                result._lease = lease
+                return result
+            except SharedQuotaPause as error:
+                # reserve() has unwound its transaction and made no lease.
+                # One fresh admission is allowed only after actual optional
+                # custody retired; a genuine ceiling refusal stays a pause.
+                if not retried and retire_optional():
+                    retried = True
+                    status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
+                    continue
+                raise NeuralStateResourcePause(operation + ": " + str(error), {**status, "sharedQuota": error.status}) from error
+
+    _ram_reservation_definition = (reserve_ram, id(reserve_ram.__code__))
 
     def reserve_spill(self, estimated_bytes: int, operation: str = "native spill allocation", allocation_key=None):
         status = self.require_disk(estimated_bytes, operation)
+        module = sys.modules.get(__package__ + ".exact_prefix_reuse")
+        if module is not None and module.best_work_prefix_trial_active():
+            raise NeuralStateResourcePause(operation + " cannot spill an isolated prefix trial",
+                {"spillDisabled": True, "recoverable": True})
+        result = _PolicyResourceLease(None, operation, status)
         try:
             ledger = self.shared_ledger
             # Legacy standalone CLI has no main registry and zero means Auto,
@@ -670,8 +798,8 @@ class ResourcePolicy:
                 if quota["largestConfiguredPoolBytes"] == 0:
                     available = max(0, int(status["diskFreeBytes"]) - int(status["diskReserveBytes"]))
                     ledger.register_owner(self.shared_resource_owner_id, available)
-            lease = ledger.reserve(self.shared_resource_owner_id, "spill", max(0, int(estimated_bytes)))
-            return _PolicyResourceLease(lease, operation, status)
+            result._lease = ledger.reserve(self.shared_resource_owner_id, "spill", max(0, int(estimated_bytes)))
+            return result
         except SharedQuotaPause as error:
             raise NeuralStateResourcePause(operation + ": " + str(error), {**status, "sharedQuota": error.status}) from error
 
@@ -823,6 +951,14 @@ class ResourcePolicy:
             managed_memory_sample_age_seconds=managed.sample_age_seconds,
             managed_memory_sample_started_ns=managed.sample_started_ns,
             managed_process_pids=managed.owned_pids,
+            global_managed_process_memory_bytes=managed.global_rss_bytes,
+            global_managed_memory_root_pid=managed.global_root_pid,
+            global_managed_memory_process_count=managed.global_process_count,
+            global_managed_memory_verified=managed.global_verified,
+            global_managed_memory_sample_started_ns=managed.sample_started_ns if managed.global_verified is not None else None,
+            global_managed_process_pids=managed.global_owned_pids,
+            managed_owner_inventory_sequence=managed.owner_inventory_sequence,
+            managed_retired_helper_count=managed.retired_helper_count,
         )
 
     @staticmethod
@@ -842,30 +978,32 @@ class ResourcePolicy:
 
     @staticmethod
     def _adaptive_disk_reserve(total: int) -> int:
-        # The user repeated a twenty-GiB minimum for every local brain. The
-        # small-device exception concerned RAM, not this disk watermark. Keep
-        # an undersized or unmeasured volume paused instead of lowering it.
+        # Disk headroom is user-configured, not an automatic fixed or
+        # percentage watermark. Actual write sizes and spill quotas still
+        # receive their existing measured-capacity admission checks.
         del total
-        return 20 * GIB
+        return 0
 
     @staticmethod
     def _adaptive_system_ram_share(
-        hardware_tier: str, storage_bytes_per_second: int = 0
+        hardware_tier: str, storage_bytes_per_second: int = 0,
+        *, total_memory_bytes: Optional[int] = None,
     ) -> float:
-        """Dedicated Omni share of memory remaining after the OS reserve."""
+        """Adjustable physical-capacity policy, not an intelligence score.
 
-        base = {
-            "micro": 55.0,
-            "personal": 65.0,
-            "gpu": 75.0,
-            "workstation": 80.0,
-        }.get(hardware_tier, 65.0)
+        Keep the main planner's automaticSystemRamSharePercent identical.
+        Unknown capacity still has no admitted byte budget in status().
+        """
+
+        del hardware_tier  # Architecture does not grant a larger RAM share.
+        physical_ram = max(0, int(total_memory_bytes or 0))
+        progress = max(0.0, min(1.0,
+            math.log2(max(8 * GIB, physical_ram) / (8 * GIB)) / 3.0))
         storage_rate = max(0, int(storage_bytes_per_second))
-        if 0 < storage_rate < 100 * MIB:
-            base += 10.0
-        elif 0 < storage_rate < 500 * MIB:
-            base += 5.0
-        return min(90.0, base)
+        relief = (5.0 if 0 < storage_rate < 100 * MIB else
+            2.5 if 0 < storage_rate < 500 * MIB else 0.0) * (1.0 - progress)
+        # Explicit half-up rounding matches JavaScript Math.round.
+        return float(math.floor(max(30.0, min(75.0, 75.0 - 45.0 * progress + relief)) + 0.5))
 
     def _system_ram_envelope(
         self,
@@ -886,6 +1024,7 @@ class ResourcePolicy:
             or self._adaptive_system_ram_share(
                 self.hardware_tier,
                 self.storage_bytes_per_second,
+                total_memory_bytes=reading.total_memory_bytes,
             )
         )
         # Auto's recommendation is also a ceiling, not permission to raise
@@ -916,6 +1055,19 @@ class ResourcePolicy:
             return local, basis + ";managed-family-unmeasured", False
         return local, basis, basis == "current-worker-residency"
 
+    @staticmethod
+    def _global_admission_resident_memory(reading: ResourceReading, own_resident: Optional[int], own_verified: bool):
+        if reading.managed_memory_scope != "managed-brain-worker-process-family":
+            return own_resident, own_verified
+        global_resident, own_rss = reading.global_managed_process_memory_bytes, reading.managed_process_memory_bytes
+        if (not own_verified or reading.global_managed_memory_verified is not True
+                or type(global_resident) is not int or type(own_rss) is not int
+                or own_resident is None or own_rss < 0 or global_resident < own_rss):
+            return None, False
+        # The worker footprint can exceed RSS. Floor only this worker family's
+        # contribution, rather than double-counting all of its descendants.
+        return max(global_resident, global_resident - own_rss + own_resident), True
+
     def status(
         self,
         *,
@@ -923,6 +1075,12 @@ class ResourcePolicy:
         estimated_ram_bytes: int = 0,
         fresh_memory_sample: bool = False,
     ) -> Dict[str, Any]:
+        # Do not import generation/Torch helpers from a policy-only path.
+        # Already loaded history owns exact native weak-storage retirement;
+        # its one guarded pass neither admits work nor frees live views.
+        history = sys.modules.get(__package__ + ".generation_history")
+        if history is not None:
+            history.retry_generation_history_cleanup()
         reading = self.readings(fresh_memory_sample=fresh_memory_sample)
         ram_reserve = self.configured_ram_reserve or self._adaptive_ram_reserve(
             reading.total_memory_bytes
@@ -943,7 +1101,11 @@ class ResourcePolicy:
             )
         )
         admission_resident, accounting_basis, accounting_verified = self._admission_resident_memory(reading)
+        separate_scopes = reading.managed_memory_scope == "managed-brain-worker-process-family"
+        global_resident, global_verified = self._global_admission_resident_memory(reading, admission_resident, accounting_verified)
         projected_process_memory = None if admission_resident is None else admission_resident + max(0, int(estimated_ram_bytes))
+        projected_global_memory = None if global_resident is None else global_resident + max(0, int(estimated_ram_bytes))
+        global_ram_ceiling = None
         available_safe_ram = max(0, int(available or 0) - ram_reserve)
         # Already-resident Omni pages count toward its committed envelope. A
         # free-RAM-only reading would report false pressure as the model fills
@@ -956,15 +1118,52 @@ class ResourcePolicy:
             0, system_ram_budget - current_omni_available
         )
         unknown_ram = (not accounting_verified or reading.total_memory_bytes is None or available is None)
+        if separate_scopes and (type(reading.managed_memory_sample_started_ns) is not int
+                or type(reading.global_managed_memory_sample_started_ns) is not int):
+            unknown_ram = True
         quota = None
         if self._shared_ledger_instance is not None or os.environ.get("OMNI_SHARED_RESOURCE_LEDGER"):
-            quota = self.shared_ledger.status(observed_ns=reading.managed_memory_sample_started_ns, verified=accounting_verified)
-            if quota["globalRamCeilingBytes"] is not None:
-                system_ram_budget = min(system_ram_budget, int(quota["globalRamCeilingBytes"]))
-            if projected_process_memory is not None:
-                projected_process_memory += int(quota["ramEscrowBytes"])
+            quota = self.shared_ledger.status(observed_ns=reading.managed_memory_sample_started_ns, verified=accounting_verified,
+                **({"owner": self.shared_resource_owner_id, "observed_pids": reading.managed_process_pids,
+                    "global_observed_ns": reading.global_managed_memory_sample_started_ns,
+                    "global_verified": global_verified, "global_observed_pids": reading.global_managed_process_pids}
+                   if separate_scopes else {}))
+            global_ram_ceiling = quota["globalRamCeilingBytes"]
+            if separate_scopes:
+                own_ceiling = quota["ownerRamCeilingBytes"]
+                if type(own_ceiling) is not int or type(global_ram_ceiling) is not int or not global_verified:
+                    unknown_ram = True
+                if type(own_ceiling) is int:
+                    system_ram_budget = min(system_ram_budget, own_ceiling)
+                if projected_process_memory is not None:
+                    projected_process_memory += int(quota["ownerRamEscrowBytes"] or 0)
+                if projected_global_memory is not None:
+                    projected_global_memory += int(quota["ramEscrowBytes"])
+            else:
+                if global_ram_ceiling is not None:
+                    system_ram_budget = min(system_ram_budget, int(global_ram_ceiling))
+                if projected_process_memory is not None:
+                    projected_process_memory += int(quota["ramEscrowBytes"])
+                projected_global_memory = projected_process_memory
             current_omni_available = min(current_omni_available, system_ram_budget)
             current_omni_shortfall = max(0, system_ram_budget - current_omni_available)
+        elif separate_scopes:
+            unknown_ram = True  # A pooled worker cannot invent its own global/owner grants.
+        ram_demand_increase = None
+        # Opt-in demand growth consumes Main's real owner grant. It does not
+        # change saved percentages, select a smaller cortex or manufacture an
+        # OS/global ceiling from merely reported physical RAM.
+        if (self.device_resources is not None and separate_scopes and quota is not None
+                and not unknown_ram and type(quota.get("ownerRamCeilingBytes")) is int):
+            ram_demand_increase = self.device_resources.host_ram_demand({
+                "ramAdmissionVerified": True, "projectedProcessMemoryBytes": projected_process_memory,
+                "safeRamPoolBytes": safe_ram_pool, "systemRamBudgetBytes": system_ram_budget,
+            }, authorized_maximum_bytes=quota["ownerRamCeilingBytes"])
+            if ram_demand_increase is not None:
+                system_ram_budget = ram_demand_increase["ceilingBytes"]
+                system_ram_share = ram_demand_increase["effectivePercent"] or system_ram_share
+                current_omni_available = min(system_ram_budget, available_safe_ram + int(admission_resident or 0))
+                current_omni_shortfall = max(0, system_ram_budget - current_omni_available)
         native_containment = native_family_memory_containment(
             system_ram_budget,
             root_pid=int(reading.managed_memory_root_pid or 0),
@@ -981,8 +1180,10 @@ class ResourcePolicy:
                 and available - max(0, int(estimated_ram_bytes)) <= ram_reserve
             )
             or (projected_process_memory is not None and projected_process_memory > system_ram_budget)
+            or (separate_scopes and (not global_verified or projected_global_memory is None
+                or global_ram_ceiling is None or projected_global_memory > global_ram_ceiling))
         )
-        disk_pressure = projected_disk <= disk_reserve
+        disk_pressure = projected_disk < disk_reserve
         return {
             "mode": "adaptive-reserve-watermarks",
             "totalMemoryBytes": reading.total_memory_bytes,
@@ -993,11 +1194,25 @@ class ResourcePolicy:
             "managedProcessMemoryBytes": reading.managed_process_memory_bytes,
             "managedMemoryRootPid": reading.managed_memory_root_pid,
             "managedMemoryProcessCount": reading.managed_memory_process_count,
+            "managedMemoryProcessPids": list(reading.managed_process_pids),
             "managedMemoryScope": reading.managed_memory_scope,
             "managedMemorySampleCached": reading.managed_memory_cached,
             "managedMemorySampleDurationMs": reading.managed_memory_sample_duration_ms,
             "managedMemorySampleAgeSeconds": reading.managed_memory_sample_age_seconds,
             "managedMemorySampleStartedNs": reading.managed_memory_sample_started_ns,
+            "managedOwnerInventorySequence": reading.managed_owner_inventory_sequence,
+            "managedRetiredHelperCount": reading.managed_retired_helper_count,
+            "separateOwnerMemoryAccounting": separate_scopes,
+            "globalManagedProcessMemoryBytes": reading.global_managed_process_memory_bytes if separate_scopes else reading.managed_process_memory_bytes,
+            "globalManagedMemoryRootPid": reading.global_managed_memory_root_pid if separate_scopes else reading.managed_memory_root_pid,
+            "globalManagedMemoryProcessCount": reading.global_managed_memory_process_count if separate_scopes else reading.managed_memory_process_count,
+            "globalMemoryAccountingVerified": global_verified,
+            "globalMemorySampleStartedNs": reading.global_managed_memory_sample_started_ns if separate_scopes else reading.managed_memory_sample_started_ns,
+            "globalAdmissionResidentMemoryBytes": global_resident,
+            "projectedGlobalMemoryBytes": projected_global_memory,
+            "globalRamCeilingBytes": global_ram_ceiling if separate_scopes else system_ram_budget,
+            "ownerRamHeadroomBytes": max(0, system_ram_budget - int(projected_process_memory or 0)) if not unknown_ram else 0,
+            "globalRamHeadroomBytes": max(0, int(global_ram_ceiling or 0) - int(projected_global_memory or 0)) if separate_scopes and not unknown_ram else (max(0, system_ram_budget - int(projected_process_memory or 0)) if not unknown_ram else 0),
             "managedMemoryCacheIntervalSeconds": 1.0,
             "memoryAccountingBasis": accounting_basis,
             "memoryAccountingVerified": accounting_verified,
@@ -1021,6 +1236,7 @@ class ResourcePolicy:
             "safeRamPoolBytes": safe_ram_pool,
             "availableSafeRamBytes": available_safe_ram,
             "systemRamBudgetBytes": system_ram_budget,
+            "ramDemandAutoIncrease": ram_demand_increase,
             "currentOmniAvailableBytes": current_omni_available,
             "currentOmniShortfallBytes": current_omni_shortfall,
             "systemRamSharePercent": system_ram_share,
@@ -1036,7 +1252,7 @@ class ResourcePolicy:
             "projectedDiskFreeBytes": projected_disk,
             "diskReserveBytes": disk_reserve,
             "mandatoryFreeDiskBytes": disk_reserve,
-            "desktopRecommendedFreeDiskBytes": 20 * GIB,
+            "desktopRecommendedFreeDiskBytes": disk_reserve,
             "estimatedWriteBytes": max(0, int(estimated_write_bytes)),
             "estimatedRamBytes": max(0, int(estimated_ram_bytes)),
             "storageBytesPerSecond": self.storage_bytes_per_second,
@@ -1146,6 +1362,15 @@ class ResourcePolicy:
         )
         if not accounting_verified or reading.total_memory_bytes is None or reading.available_memory_bytes is None:
             physical_ram_headroom = 0
+        if reading.managed_memory_scope == "managed-brain-worker-process-family":
+            # Planning shares both admitted ceilings with actual allocations;
+            # the later fresh atomic reservation remains authoritative.
+            admitted = self.status()
+            system_ram_budget = min(system_ram_budget, admitted["systemRamBudgetBytes"])
+            physical_ram_headroom = min(physical_ram_headroom,
+                admitted["ownerRamHeadroomBytes"], admitted["globalRamHeadroomBytes"])
+            if not admitted["ramAdmissionVerified"]:
+                physical_ram_headroom = 0
         requested_ram_budget = max(0, int(manual_ram_budget_bytes))
         ram_budget = physical_ram_headroom
         warnings: list[str] = []
@@ -1192,6 +1417,9 @@ class ResourcePolicy:
                 "admissionResidentMemoryBytes": admission_resident,
                 "availableSafeRamBytes": max(0, int(reading.available_memory_bytes or 0) - ram_reserve),
                 "ramAdmissionVerified": accounting_verified and reading.total_memory_bytes is not None and reading.available_memory_bytes is not None,
+                **({key: admitted[key] for key in ("separateOwnerMemoryAccounting", "globalMemoryAccountingVerified",
+                    "globalRamHeadroomBytes", "ownerRamHeadroomBytes")}
+                   if reading.managed_memory_scope == "managed-brain-worker-process-family" else {}),
             }, fresh=True)
             selected_remaining = (selected_device_budget["remainingBytes"]
                 if selected_device_budget["enabled"] and selected_device_budget["capacityMeasured"] else 0)
@@ -1298,7 +1526,6 @@ class ResourcePolicy:
             )
         )
         disk_reserve = max(
-            20 * GIB,
             self.configured_disk_reserve,
             self._adaptive_disk_reserve(reading.disk_total_bytes),
         )
@@ -1412,6 +1639,25 @@ class ResourcePolicy:
                 status,
             )
         return status
+
+
+_RESOURCE_POLICY_NATIVE_CLASS = ResourcePolicy
+
+
+def _optional_prefix_ladder_reserve(policy, reserve):
+    """Optional preferred cut, at the original ceiling, before an ordinary shorter retry."""
+    if type(policy) is not ResourcePolicy or type(reserve) is not MethodType or reserve.__self__ is not policy:
+        return None
+    original, address = ResourcePolicy._ram_reservation_definition
+    if reserve.__func__ is not original:
+        return None
+    from . import jsonl_span_runtime
+    if not jsonl_span_runtime.matches(original, address):
+        return None
+    try:
+        return partial(reserve, _optional_coalesced=True)
+    except MemoryError:
+        return None  # The original ordinary admission still runs.
 
 
 class HotStateResidencyPlanner:
@@ -1984,6 +2230,12 @@ class DurableReplayBuffer(Sequence[torch.Tensor]):
             self.quarantined_shared_blobs.append(str(destination))
 
     def _connect(self) -> sqlite3.Connection:
+        if self.__dict__.get("_ultra_complete_sqlite_boundary") is not None:
+            from .ultra_sqlite_state import readonly_checkpoint_connection
+            return readonly_checkpoint_connection(self)
+        if self.__dict__.get("_basic_host_sql_boundary") is not None:
+            from .basic_host_phase import basic_host_sql_connection
+            return basic_host_sql_connection(self)
         if self.read_only:
             connection = sqlite3.connect(
                 "file:%s?mode=ro" % self.path.resolve().as_posix(),
@@ -2332,9 +2584,43 @@ class DurableReplayBuffer(Sequence[torch.Tensor]):
         if isinstance(index, slice):
             start, stop, step = index.indices(len(self))
             return [self[position] for position in range(start, stop, step)]
+        geometry = self.__dict__.get("_ultra_history_geometry")
+        if geometry is not None:
+            from .ultra_history_geometry import UltraHistoryGeometry
+            if type(geometry) is not UltraHistoryGeometry:
+                raise ValueError("latent replay has an unissued native geometry adapter")
+            length, position = len(self), int(index)
+            if position < 0: position += length
+            if not 0 <= position < length: raise IndexError("replay index out of range")
+            with self._connect() as connection:
+                item = connection.execute("SELECT sequence,shape_json,length(payload) FROM replay ORDER BY sequence LIMIT 1 OFFSET ?", (position,)).fetchone()
+                if item is None: raise IndexError("replay index out of range")
+                return self._read_native_geometry_row(connection, item, geometry)
         return self._decode(self._row_at(int(index)))
 
+    def _read_native_geometry_row(self, connection, item, geometry):
+        with geometry.read(self, item[1], item[2]) as mapped:
+            # The metadata predicate prevents an external writer changing the
+            # selected row into an unadmitted giant BLOB during a quota callback.
+            row = connection.execute("SELECT sequence,sha256,dtype,shape_json,payload FROM replay WHERE sequence=? AND shape_json=? AND length(payload)=?", item).fetchone()
+            if row is None: raise ValueError("native replay row changed during its admitted read")
+            return mapped(self._decode(row))
+
     def __iter__(self) -> Iterator[torch.Tensor]:
+        geometry = self.__dict__.get("_ultra_history_geometry")
+        if geometry is not None:
+            # One admitted original row at a time; do not fetch a256-row BLOB
+            # batch before the native geometry owner can account its bytes.
+            from .ultra_history_geometry import UltraHistoryGeometry
+            if type(geometry) is not UltraHistoryGeometry: raise ValueError("latent replay has an unissued native geometry adapter")
+            last_seen = 0
+            while True:
+                with self._connect() as connection:
+                    item = connection.execute("SELECT sequence,shape_json,length(payload) FROM replay WHERE sequence>? ORDER BY sequence LIMIT 1", (last_seen,)).fetchone()
+                    if item is None: return
+                    value = self._read_native_geometry_row(connection, item, geometry)
+                last_seen = int(item[0])
+                yield value
         last_seen = 0
         batch_size = 256
         while True:
@@ -2534,6 +2820,12 @@ class PagedWorkingMemory:
         return output
 
     def _connect(self) -> sqlite3.Connection:
+        if self.__dict__.get("_ultra_complete_sqlite_boundary") is not None:
+            from .ultra_sqlite_state import readonly_checkpoint_connection
+            return readonly_checkpoint_connection(self)
+        if self.__dict__.get("_basic_host_sql_boundary") is not None:
+            from .basic_host_phase import basic_host_sql_connection
+            return basic_host_sql_connection(self)
         connection = sqlite3.connect(
             str(self.path), timeout=30.0, isolation_level=None
         )
@@ -2725,33 +3017,48 @@ class PagedWorkingMemory:
         """Read and verify one cold page without removing it from storage."""
 
         page_key = str(page_id)
+        from contextlib import ExitStack
         with self._connect() as connection:
-            row = connection.execute(
-                """
-                SELECT sequence, page_id, assembly_id, metadata_json, sha256,
-                       dtype, shape_json, payload, updated_at
-                FROM working_pages WHERE page_id = ?
-                """,
-                (page_key,),
-            ).fetchone()
-            if row is None:
-                self._note_io(read_miss=True)
-                raise KeyError("working-memory page not found: %s" % page_key)
-            value, metadata = self._decode_page_row(row)
-            if touch:
-                if self._activity_now is not None:
-                    # Validate the previous coordinate before replacing it.
-                    self.activity_timestamp(metadata, float(row[8]))
-                    self.persist_activity_baseline()
-                    stored = self._stamp_activity(json.loads(str(row[3])))
-                    connection.execute("UPDATE working_pages SET metadata_json=?,updated_at=? WHERE page_id=?",
-                        (json.dumps(stored, sort_keys=True, separators=(",", ":"), allow_nan=False), time.time(), page_key))
-                    metadata.update(stored)
-                else:
-                    connection.execute(
-                        "UPDATE working_pages SET updated_at = ? WHERE page_id = ?",
-                        (time.time(), page_key),
-                    )
+            geometry = self.__dict__.get("_ultra_history_geometry")
+            with ExitStack() as geometry_scope:
+                mapped = None
+                if geometry is not None:
+                    from .ultra_history_geometry import UltraHistoryGeometry
+                    if type(geometry) is not UltraHistoryGeometry: raise ValueError("cold working memory has an unissued native geometry adapter")
+                    source = connection.execute("SELECT shape_json,length(payload) FROM working_pages WHERE page_id=?", (page_key,)).fetchone()
+                    if source is not None: mapped = geometry_scope.enter_context(geometry.read(self, source[0], source[1]))
+                return self._read_geometry_page(connection, page_key, touch=touch, mapped=mapped,
+                    source=source if geometry is not None else None)
+
+    def _read_geometry_page(self, connection, page_key, *, touch, mapped, source):
+        condition, parameters = ("page_id = ?", (page_key,)) if source is None else (
+            "page_id = ? AND shape_json=? AND length(payload)=?", (page_key, *source))
+        row = connection.execute(
+            """
+            SELECT sequence, page_id, assembly_id, metadata_json, sha256,
+                   dtype, shape_json, payload, updated_at
+            FROM working_pages WHERE """ + condition,
+            parameters,
+        ).fetchone()
+        if row is None:
+            self._note_io(read_miss=True)
+            raise KeyError("working-memory page not found: %s" % page_key)
+        value, metadata = self._decode_page_row(row)
+        if mapped is not None: value = mapped(value)
+        if touch:
+            if self._activity_now is not None:
+                # Validate the previous coordinate before replacing it.
+                self.activity_timestamp(metadata, float(row[8]))
+                self.persist_activity_baseline()
+                stored = self._stamp_activity(json.loads(str(row[3])))
+                connection.execute("UPDATE working_pages SET metadata_json=?,updated_at=? WHERE page_id=?",
+                    (json.dumps(stored, sort_keys=True, separators=(",", ":"), allow_nan=False), time.time(), page_key))
+                metadata.update(stored)
+            else:
+                connection.execute(
+                    "UPDATE working_pages SET updated_at = ? WHERE page_id = ?",
+                    (time.time(), page_key),
+                )
         self._note_io(read=True, bytes_read=value.numel() * value.element_size())
         return value, metadata
 
@@ -2764,16 +3071,26 @@ class PagedWorkingMemory:
         """
 
         page_key = str(page_id)
-        with self._connect() as connection:
+        from contextlib import ExitStack
+        with self._connect() as connection, ExitStack() as geometry_scope:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                mapped = None
+                source = None
+                geometry = self.__dict__.get("_ultra_history_geometry")
+                if geometry is not None:
+                    from .ultra_history_geometry import UltraHistoryGeometry
+                    if type(geometry) is not UltraHistoryGeometry: raise ValueError("cold working memory has an unissued native geometry adapter")
+                    source = connection.execute("SELECT shape_json,length(payload) FROM working_pages WHERE page_id=?", (page_key,)).fetchone()
+                    if source is not None: mapped = geometry_scope.enter_context(geometry.read(self, source[0], source[1]))
+                condition, parameters = ("page_id = ?", (page_key,)) if source is None else (
+                    "page_id = ? AND shape_json=? AND length(payload)=?", (page_key, *source))
                 row = connection.execute(
                     """
                     SELECT sequence, page_id, assembly_id, metadata_json,
                            sha256, dtype, shape_json, payload, updated_at
-                    FROM working_pages WHERE page_id = ?
-                    """,
-                    (page_key,),
+                    FROM working_pages WHERE """ + condition,
+                    parameters,
                 ).fetchone()
                 if row is None:
                     connection.execute("ROLLBACK")
@@ -2782,6 +3099,7 @@ class PagedWorkingMemory:
                         "working-memory page not found: %s" % page_key
                     )
                 value, metadata = self._decode_page_row(row)
+                if mapped is not None: value = mapped(value)
                 connection.execute(
                     "DELETE FROM working_pages WHERE page_id = ?", (page_key,)
                 )
@@ -3366,13 +3684,13 @@ class MutableStateStore:
                 temporary.unlink()
 
     def materialize(
-        self, pointer: Mapping[str, Any], engine_path: Path
+        self, pointer: Mapping[str, Any], engine_path: Path, *, materialize_role_files: bool = True,
     ) -> Dict[str, Any]:
         generation = self._generation(pointer)
-        for role, filename in (
+        for role, filename in (() if not materialize_role_files else (
             ("core", "core.safetensors"),
             ("plasticity", "plasticity.safetensors"),
-        ):
+        )):
             spec = generation["roles"][role]
             source = self.path / str(spec["path"])
             self._materialize_blob(source, Path(engine_path) / filename)
@@ -3573,7 +3891,7 @@ class MutableStateStore:
         return content_sha, references
 
     def prune_unreferenced(
-        self, pointers: Sequence[Optional[Mapping[str, Any]]]
+        self, pointers: Sequence[Optional[Mapping[str, Any]]], *, metadata_only_generations: Sequence[str] = ()
     ) -> Dict[str, Any]:
         """Keep the active and immediately previous recovery generations.
 
@@ -3597,6 +3915,14 @@ class MutableStateStore:
                 retained_blobs.update(references)
             if not retained_generations:
                 raise ValueError("no committed mutable-state generation to retain")
+            # A copied Basic birth can retain the exact original identity
+            # association across later Saves. These are immutable JSON
+            # provenance manifests only: DO NOT retain their old role blobs.
+            for generation_id in metadata_only_generations:
+                if (type(generation_id) is not str or len(generation_id) != 64
+                        or any(value not in "0123456789abcdef" for value in generation_id)):
+                    raise ValueError("invalid immutable metadata-only generation identity")
+                retained_generations.add(generation_id)
             retained_scratch, scratch_blobs = self._scratch_references()
             retained_blobs.update(scratch_blobs)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -3688,6 +4014,7 @@ class MutableStateStore:
         pointer: Mapping[str, Any],
         engine_path: Path,
         replay: DurableReplayBuffer,
+        *, materialize_role_files: bool = True,
     ) -> Dict[str, Any]:
         active_pointer_corrupt = False
         active_path = self.path / "manifest.json"
@@ -3696,9 +4023,12 @@ class MutableStateStore:
                 active = read_json(active_path)
                 self._generation(active)
                 active_pointer_corrupt = active != dict(pointer)
+            except InterruptedError:
+                raise  # Stop is not a corrupt pointer or a request to recover again.
             except (OSError, ValueError, KeyError, TypeError):
                 active_pointer_corrupt = True
-        result = self.materialize(pointer, engine_path)
+        result = (self.materialize(pointer, engine_path) if materialize_role_files else
+            self.materialize(pointer, engine_path, materialize_role_files=False))
         replay_status = replay.verify_checkpoint(result["generation"]["replay"])
         pending_examples = int(replay_status.get("pendingExamples", 0))
         if pending_examples:
@@ -3859,6 +4189,10 @@ def copy_mutable_state_snapshot(
             pointer["generationManifest"]
         )
         atomic_write_bytes(generation_destination, generation_source.read_bytes())
+        declaration = state.get("config", {}).get("native_architecture")
+        if isinstance(declaration, dict) and type(declaration.get("formatVersion"))is int and declaration["formatVersion"]in(6,7):
+            from .basic_identity_transport import copy_basic_identity_provenance
+            copy_basic_identity_provenance(source_engine, staged_store, state, destination_policy)
 
         destination_replay_path = staged_store / "replay.sqlite3"
         destination_replay = DurableReplayBuffer(
@@ -3923,3 +4257,15 @@ def copy_mutable_state_snapshot(
         if previous_moved and backup_store.exists() and not destination_store_path.exists():
             os.replace(str(backup_store), str(destination_store_path))
     return dict(pointer)
+
+
+# Native definition-boundary code metadata only; no owner, grant or Torch probe.
+from .exact_prefix_reuse import _register_canonical_pure as _register_direct_activity_resource
+_DIRECT_ACTIVITY_RESOURCE_METHODS = ("_adaptive_disk_reserve","_adaptive_ram_reserve","_adaptive_system_ram_share","_admission_resident_memory","_global_admission_resident_memory","_observed_memory_epoch","_project_device_ram_demand","_system_ram_envelope","readings","reserve_ram","status")
+_register_direct_activity_resource(ResourcePolicy, fields=_DIRECT_ACTIVITY_RESOURCE_METHODS)
+_register_direct_activity_resource(_PolicyResourceLease, fields=("__init__", "_call", "release", "mark_allocated", "__enter__", "__exit__"))
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
+_register_direct_native_helpers(globals())
+
+

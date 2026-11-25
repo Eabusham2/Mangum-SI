@@ -10,8 +10,21 @@ export interface InstanceResumeFrontier {
   lastStreamSequence: number;
   sampledTokens: number;
   publishedTokens: number;
-  phase: "native-text-token-boundary";
+  phase: "native-text-token-boundary" | "native-private-search-boundary" | "native-chat-finalization-boundary";
   exactSupportedResume: true;
+}
+
+/** Neither phase grants a host effect or can activate another task scope. */
+export function isLocalNonEffectResumeFrontier(frontier: InstanceResumeFrontier): boolean {
+  return frontier.exactSupportedResume === true &&
+    typeof frontier.checkpointId === "string" && /^[a-f0-9]{32}$/.test(frontier.checkpointId) &&
+    typeof frontier.turnId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(frontier.turnId) &&
+    typeof frontier.inputSha256 === "string" && /^[a-f0-9]{64}$/.test(frontier.inputSha256) &&
+    Number.isSafeInteger(frontier.lastStreamSequence) && frontier.lastStreamSequence >= 0 &&
+    (frontier.phase === "native-private-search-boundary" ? frontier.sampledTokens === 0 && frontier.publishedTokens === 0 :
+      frontier.phase === "native-chat-finalization-boundary" &&
+      Number.isSafeInteger(frontier.sampledTokens) && Number.isSafeInteger(frontier.publishedTokens) &&
+      frontier.publishedTokens >= 0 && frontier.publishedTokens <= frontier.sampledTokens);
 }
 
 export interface InstanceReconnectRequirement {
@@ -42,6 +55,8 @@ export interface InstanceLifecycleState {
   revision: number;
   updatedAt: string;
   learnedRuntimeResident: boolean;
+  /** Latest Main-owned native observation. Missing is unknown, never zero. */
+  minimumContextTokens?: number;
   resume?: InstanceResumeFrontier;
   resumeCompatibility?: { compatible: boolean; reason?: string };
   inheritedExecutions?: InstanceInheritedExecutions;

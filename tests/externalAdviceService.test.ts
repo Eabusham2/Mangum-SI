@@ -59,6 +59,34 @@ async function enable(f: Awaited<ReturnType<typeof fixture>>, channel: ExternalA
 }
 
 describe("persistent per-brain external advice", () => {
+  it("retains Groq advisory history with device-only keys and cross-delta secret redaction", async () => {
+    const f = await fixture(), key = "gsk_service_fixture_123456";
+    await f.service.saveCredential({ provider: "groq", credential: key });
+    f.grants.assistant.enabled = true;
+    const settings = await f.service.settings("brain-one");
+    await f.service.configure("brain-one", { channel: "assistant", expectedRevision: settings.revision,
+      configuration: { enabled: true, provider: "groq", model: "explicit-groq-model", maxOutputTokens: 50,
+        context: { includeTask: true, includeActivity: false, maxCharacters: 20_000 } } });
+    f.setEchoedSecret(key);
+    const preview = await f.service.preview("brain-one", { channel: "assistant", prompt: `help without revealing ${key}` });
+    expect(preview.requestText).not.toContain(key);
+    const complete = new Promise<void>(resolve => f.service.on("event", event => {
+      if (event.request.id === "groq-advice" && event.request.state === "complete") resolve();
+    }));
+    await f.service.start("brain-one", { channel: "assistant", prompt: `help without revealing ${key}`, requestId: "groq-advice",
+      expectedSettingsRevision: preview.settingsRevision, previewSha256: preview.sha256 }); await complete;
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]).toMatchObject({ brainId: "brain-one", provider: "groq", model: "explicit-groq-model", credential: key });
+    const saved = (await f.service.history("brain-one")).entries[0]!;
+    expect(saved).toMatchObject({ state: "complete", response: "before [REDACTED] after", advisoryOnly: true, hostActionAuthority: false, automaticLearning: false });
+    expect(JSON.stringify(saved)).not.toContain(key);
+    expect((await readFile(join(f.brainRoot, "external-advice/workspace.sqlite3"))).includes(Buffer.from(key))).toBe(false);
+    expect(await f.service.credentialStatus()).toContainEqual(expect.objectContaining({ provider: "groq", configured: true, required: true }));
+    await f.service.removeCredential("groq");
+    expect(await f.service.credentialStatus()).toContainEqual(expect.objectContaining({ provider: "groq", configured: false }));
+    f.service.close();
+  });
+
   it("defaults both channels off and requires separate current device authority", async () => {
     const f = await fixture(), settings = await f.service.settings("brain-one");
     expect(settings).toMatchObject({ revision: 1, assistant: { enabled: false }, reviewer: { enabled: false },

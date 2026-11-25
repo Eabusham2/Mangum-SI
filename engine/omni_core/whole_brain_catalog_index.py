@@ -1,6 +1,6 @@
 """Immutable indexed locations into hash-bound catalog shards, not neural data."""
 from contextlib import contextmanager
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import hashlib
 import os
 from pathlib import Path
@@ -137,24 +137,48 @@ class CatalogIndexReader:
         if facet == "overview": where = "kind IN ('region','bridge')"
         elif facet == "members":
             if not region_id: raise ValueError("region members need an exact current region")
-            where = "(id=? OR parent_id=? OR source_id=? OR target_id=? OR owner_id IN (SELECT owner_id FROM records WHERE kind='membership' AND region_id=?))"
-            arguments = [region_id] * 5
+            where = """(id=? OR parent_id=? OR source_id=? OR target_id=?
+                OR owner_id IN (SELECT owner_id FROM records WHERE kind='membership' AND region_id=?)
+                OR source_id IN (SELECT owner_id FROM records WHERE kind='membership' AND region_id=?)
+                OR target_id IN (SELECT owner_id FROM records WHERE kind='membership' AND region_id=?))"""
+            arguments = [region_id] * 7
         elif facet == "owner":
             if not owner_id: raise ValueError("owner detail needs an exact registered owner")
-            where, arguments = "(id=? OR owner_id=?)", [owner_id, owner_id]
+            where, arguments = "(id=? OR owner_id=? OR source_id=? OR target_id=?)", [owner_id] * 4
         elif facet != "all": raise ValueError("invalid whole-brain catalog facet")
         sql = "SELECT id,shard,ordinal,rank FROM records WHERE (" + where + ") AND (rank>? OR (rank=? AND id>?)) ORDER BY rank,id LIMIT ?"
         locations = list(self.database.execute(sql, (*arguments, after[0], after[0], after[1], count + 1)))
         self.admit(512 * 1024 + len(locations) * 256, "whole-brain indexed result/anchor page")
         records = [self.row(row[:3]) for row in locations[:count]]
         anchors, known = [], {row["id"] for row in records}
-        for row in records:
-            for field in ("parentRegionId", "regionId", "ownerId", "sourceRegionId", "targetRegionId"):
-                identifier = row.get(field)
-                if identifier and identifier not in known:
-                    actual = self.get(identifier)
+        actual_by_id = {row["id"]: row for row in records}
+        pending = deque(records)
+        while pending:
+            row = pending.popleft()
+            references = [(row.get(field), False) for field in
+                ("parentRegionId", "regionId", "ownerId", "sourceRegionId", "targetRegionId")]
+            if row.get("canonicalAllocation") is False and row.get("sourceKind") == "basic-unified-mss":
+                storage = row.get("storageOwnerId")
+                others = row.get("storageOwnerIds", [])
+                if (type(storage) is not str or not storage or type(others) is not list
+                        or any(type(value) is not str or not value for value in others)):
+                    raise ValueError("Basic endpoint storage references have another actual owner schema")
+                references += [(identifier, True) for identifier in (storage, *others)]
+            for identifier, storage in references:
+                if identifier:
+                    actual = actual_by_id.get(identifier)
+                    if actual is None:
+                        actual = self.get(identifier)
+                        if actual is not None: actual_by_id[identifier] = actual
                     if actual is None or actual.get("kind") not in ("region", "owner"):
                         raise ValueError("whole-brain relation has no actual endpoint anchor")
-                    anchors.append(actual); known.add(identifier)
+                    if storage and (actual.get("kind") != "owner" or actual.get("canonicalAllocation") is False
+                            or actual.get("sourceKind") != "basic-unified-mss"
+                            or actual.get("sourceGeneration") != row.get("sourceGeneration")):
+                        raise ValueError("Basic endpoint storage anchor is not its actual SAME-MSS canonical owner")
+                    if identifier not in known:
+                        anchors.append(actual); known.add(identifier)
+                        if actual.get("canonicalAllocation") is False and actual.get("sourceKind") == "basic-unified-mss":
+                            pending.append(actual)  # Contacts may introduce endpoint owners only as anchors.
         last = locations[min(count, len(locations)) - 1] if locations else None
         return records, anchors, (last[3], last[0]) if last else after, len(locations) > count

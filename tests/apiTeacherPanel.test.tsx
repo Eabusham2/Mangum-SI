@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ApiTeacherPanel, teacherCurrentJob, teacherDurableReport, teacherNeedsKey, teacherSubmitIdentity } from "../src/renderer/src/ApiTeacherPanel";
+import { ApiTeacherPanel, teacherConnectionEndpoint, teacherConnectionStatus, teacherCurrentJob, teacherDurableReport, teacherNeedsKey, teacherSubmitIdentity } from "../src/renderer/src/ApiTeacherPanel";
 import type { ApiTeacherTrainingReport, OmniApi, RuntimeJob } from "../src/shared/types";
 
 const job = (patch: Partial<RuntimeJob> = {}): RuntimeJob => ({ id: "job-a", brainId: "brain-a", kind: "teacher", state: "running",
@@ -18,6 +18,27 @@ describe("teacher panel optional provider and durable owner contracts", () => {
     expect(html).toContain("127.0.0.1:11434"); expect(html).toContain("no API key"); expect(html).not.toContain('type="password"');
     expect(html).not.toContain("Store key"); expect(html).not.toContain("Remove key");
     expect(teacherNeedsKey("ollama")).toBe(false); expect(teacherNeedsKey("openrouter")).toBe(true);
+  });
+  it("shows actual compatible connection presets and optional local authentication in the existing panel", () => {
+    const html = renderToStaticMarkup(<ApiTeacherPanel brainId="brain-a" initialProvider="lm-studio" onNotice={() => undefined} />);
+    for (const id of ["mlx-lm", "lm-studio", "omlx", "tensorfold", "prismml", "bitnet", "zai", "openai-compatible-local", "openai-compatible-remote"])
+      expect(html).toContain(`value="${id}"`);
+    expect(html).toContain('aria-label="Teacher API base URL"'); expect(html).toContain("127.0.0.1:1234/v1");
+    expect(html).toContain("API key · optional"); expect(teacherNeedsKey("lm-studio")).toBe(false);
+    expect(html).not.toContain('value="claude-cli"'); expect(html).not.toContain('value="groq"');
+  });
+  it("never reuses a credential status or submission identity after its endpoint changes", () => {
+    const endpoint = "http://127.0.0.1:1234/v1", other = "http://127.0.0.1:2234/v1";
+    const row = { provider: "lm-studio" as const, endpoint, configured: true, persistence: "encrypted" as const, keyHint: "••••test" };
+    expect(teacherConnectionEndpoint("lm-studio", endpoint + "/")).toEqual({ endpoint });
+    expect(teacherConnectionEndpoint("lm-studio", "https://other.example/v1").error).toBeTruthy();
+    expect(teacherConnectionEndpoint("openai-compatible-remote", "").error).toBeTruthy();
+    expect(teacherConnectionStatus([row], "lm-studio", other)).toBeUndefined();
+    const input = { brainId: "brain-a", provider: "lm-studio" as const, endpoint, model: "selected", prompts: ["question"] };
+    const first = teacherSubmitIdentity(undefined, input, () => "first");
+    expect(teacherSubmitIdentity(first, { ...input, endpoint: other }, () => "changed").requestId).toBe("changed");
+    const html = renderToStaticMarkup(<ApiTeacherPanel brainId="brain-a" initialProvider="zai" onNotice={() => undefined} />);
+    expect(html).toContain("Enter a model ID manually."); expect(html).not.toContain("Refresh model list");
   });
   it("keeps one submission identity across lost-ACK retries but not changed owner/provider/content", () => {
     const input = { brainId: "brain-a", provider: "ollama" as const, model: "local-model", prompts: ["question"] };

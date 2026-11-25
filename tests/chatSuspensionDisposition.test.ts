@@ -9,6 +9,7 @@ import { InstanceContinuationDetachedError } from "../src/main/instanceContinuat
 import { chatHostSuspensionForDetach, persistChatHostSuspension } from "../src/main/chatSuspension";
 import { chatHostSuspensionStatus } from "../src/shared/chatSuspension";
 import { advanceChatGenerationPhase, retainUncommittedChatOutput, settleUncommittedChatOutput } from "../src/renderer/src/chatGenerationLifecycle";
+import { savedChatSuspension } from "../src/renderer/src/chatSuspensionPresentation";
 import { chatMessageDeliveryState, mergeChatMessagesForPresentation, settleOptimisticChatTurn } from "../src/renderer/src/chatTurnPresentation";
 import type { ChatMessage, ChatStreamEvent } from "../src/shared/types";
 import type { InstanceResumeFrontier } from "../src/shared/instanceLifecycle";
@@ -83,6 +84,27 @@ describe("acknowledged detach is not failure or Stop (new host checks only)", ()
       expect(mergeChatMessagesForPresentation(messages, [])).toHaveLength(1);
       expect(ledger.search("original task", undefined, 20, false).entries).toHaveLength(0);
     } finally { ledger.close(); }
+  });
+
+  it("retains a private Best Work detach as display-only history with no visible tokens", async () => {
+    const selected: InstanceResumeFrontier = { ...frontier(), sampledTokens: 0, publishedTokens: 0, phase: "native-private-search-boundary" };
+    const expected = { brainId: "owner", turnId, inputSha256: sha(input), inputReceipt: accepted(turnId, input).inputReceipt };
+    const error = new InstanceContinuationDetachedError("owner", turnId, selected);
+    const receipt = chatHostSuspensionForDetach(error, expected)!;
+    expect(receipt).toMatchObject({ state: "suspended", presentationOnly: true, acknowledgedUnload: true, frontier: selected });
+    const before = await readFile(join(root, "brain.json"));
+    await persistChatHostSuspension(root, receipt, { content: input, createdAt: at, attachmentIds: [] });
+    expect(await readFile(join(root, "brain.json"))).toEqual(before);
+    const ledger = await ConversationLedger.open(root, "owner");
+    try {
+      const messages = ledger.page().entries.flatMap(row => row.message ? [row.message] : []);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatchObject({ role: "human", content: input });
+      expect(savedChatSuspension(messages, "owner", turnId)).toEqual(receipt);
+    } finally { ledger.close(); }
+    expect(() => chatHostSuspensionForDetach(new InstanceContinuationDetachedError("owner", turnId,
+      { ...selected, sampledTokens: 1, publishedTokens: 1 }), expected)).toThrow(/frontier differs/);
+    expect(() => chatHostSuspensionForDetach(new InstanceContinuationDetachedError("owner", turnId, selected, "f".repeat(64)), expected)).toThrow(/frontier differs/);
   });
 
   it("settles generation controls while preserving exact partial text and optimistic identity without failure wording", () => {

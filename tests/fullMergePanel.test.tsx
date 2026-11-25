@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { FullMergePanel, FullMergeReceipt, fullMergeReviewKey, reviewedMergeConfig } from "../src/renderer/src/FullMergePanel";
+import { FullMergePanel, FullMergeReceipt, fullMergeReviewKey, mergeBestWorkDefault, reviewedMergeConfig } from "../src/renderer/src/FullMergePanel";
 import { DEFAULT_CONFIG, type BrainSummary, type OmniApi } from "../src/shared/types";
 import type { FullMergeProgress } from "../src/shared/fullMerge";
 
@@ -12,6 +12,38 @@ const operation: FullMergeProgress = { operationId: "operation", targetBrainId: 
   reviewedSettings: { ...DEFAULT_CONFIG, idleCognition: false }, reviewedAccess: { credentials: "none", mcp: "disabled", toolPermissions: [] } };
 
 describe("full merge settings and receipts", () => {
+  it("enables Best Pick only for pristine Ultra merge drafts and preserves explicit settings", () => {
+    const api = { brain: { startFullMerge: () => { throw new Error("SSR must not create a model"); } } } as unknown as OmniApi;
+    for (const architectureChoice of ["basic", "standard", "ultra"] as const) {
+      const summaries = ["one", "two"].map(id => ({ id, name: id, runtime: "adaptive-core", architectureChoice } as BrainSummary));
+      const markup = renderToStaticMarkup(<FullMergePanel summaries={summaries} selectedParentIds={["one", "two"]} open api={api} />);
+      expect(markup).toContain(`&quot;bestWorkEnabled&quot;: ${architectureChoice === "ultra"}`);
+    }
+    const draft = { ...DEFAULT_CONFIG, name: "User name", idleCognition: false };
+    const inferred = mergeBestWorkDefault(draft, "ultra");
+    expect(inferred.bestWorkEnabled).toBe(true);
+    expect(inferred.name).toBe("User name");
+    expect(draft.bestWorkEnabled).toBe(false);
+    expect(mergeBestWorkDefault(inferred, "ultra")).toBe(inferred);
+    expect(mergeBestWorkDefault(draft, "ultra", true)).toBe(draft);
+    expect(mergeBestWorkDefault({ ...draft, bestWorkEnabled: false }, "ultra", true).bestWorkEnabled).toBe(false);
+    expect(mergeBestWorkDefault(inferred, "standard", true).bestWorkEnabled).toBe(true);
+  });
+
+  it("labels selected architecture and rejects mixed parents in the existing panel", () => {
+    const api = { brain: { startFullMerge: () => { throw new Error("SSR must not create a model"); } } } as unknown as OmniApi;
+    for (const architectureChoice of ["basic", "standard", "ultra"] as const) {
+      const summaries = ["one", "two"].map(id => ({ id, name: `Parent ${id}`, runtime: "adaptive-core", architectureChoice } as BrainSummary));
+      const markup = renderToStaticMarkup(<FullMergePanel summaries={summaries} selectedParentIds={["one", "two"]} open api={api} />);
+      expect(markup).toContain(`Parent one · ${architectureChoice[0]!.toUpperCase() + architectureChoice.slice(1)}`);
+      expect(markup.includes("Hardware policy")).toBe(architectureChoice !== "ultra");
+      const mixed = renderToStaticMarkup(<FullMergePanel summaries={[summaries[0]!, { ...summaries[1]!, architectureChoice: architectureChoice === "basic" ? "standard" : "basic" }]}
+        selectedParentIds={["one", "two"]} open api={api} />);
+      expect(mixed).toContain("same architecture");
+      expect(mixed).toContain('role="alert"');
+    }
+  });
+
   it("shows safe-boundary controls and exact snapshot counts without calling the file count whole-merge completion", () => {
     const markup = renderToStaticMarkup(<FullMergeReceipt operation={operation} onCommand={() => undefined} />);
     expect(markup).toContain("Resume same merge"); expect(markup).toContain("Stop &amp; discard");

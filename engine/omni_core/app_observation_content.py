@@ -150,7 +150,8 @@ def encode_app_content(brain, approved, *, cancelled=lambda: False):
                             units = int(brain.config.image_size) ** 2 if kind == "image" else int(brain.config.audio_samples)
                             scratch = (units * (channels * 8 + 8) + int(brain.config.idea_dim) * 16 + dimensions * 8) * 4 + 131072
                             with policy.reserve_ram(scratch, "same-brain App sensory forward activity"):
-                                embedding = brain.modalities.perception_embedding(kind, tensor)
+                                from .native_sensory_feedback import perceive_native
+                                embedding = perceive_native(brain, kind, tensor)
                                 if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                     raise ValueError("App perception returned invalid same-brain shared activity")
                                 lifted = brain._sensory_substrate_vector(embedding, kind, receipt["sourceSha256"])

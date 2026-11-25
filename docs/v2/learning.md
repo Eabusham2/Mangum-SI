@@ -1,139 +1,148 @@
-# Durable learning and evidence workspaces
+# Learning tasks and fact checking
 
-## Implemented contract
+Use **Training & Evolution** in Omni AGI Studio to teach from material and keep
+track of longer learning tasks. Each task retains its sources, instructions,
+progress, questions and results so you can return to it later.
 
-`src/shared/learning.ts`, `learningTaskStore.ts` and `learningCoordinator.ts`
-provide typed, owner-bound Specific Learn and selected-claim Fact Check jobs.
-The preload/IPC and `ToolExecutor` expose start, status, pause, resume, stop,
-steer, record and explicit correction acceptance. A task can use pasted text,
-host-selected file/folder manifests and attributed web sources. A generated
-filesystem path is not a file grant. Dataset labels use verified source names
-and full file counts. UI initiation remains subject to the instance's Off
-setting; autonomous calls also pass the normal tool approval pipeline.
+For supported formats, starter materials, teachers and standalone training, see
+[Training and continual learning](../TRAINING.md).
 
-SQLite records operational jobs, evidence and receipts, not a cue/answer neural
-memory. Source ingestion uses the existing native learning path. An empty
-learned Learn action binds the actual admitted turn and its existing replay
-job, and distinguishes retained activity, queued replay and committed replay.
-It never manufactures an empty successful learning job. Source receipts and
-finished progress do not establish comprehension or recall quality.
+## Start a learning task
 
-The controller binds native task turns to exact task/claim identities.
-User-requested task data is visible conversation input. It is not a hidden
-behavioral prompt, a retrieved answer, or a publisher-truth assertion.
-Actual terminal web search/fetch results retain URL, hash, tool receipt,
-declared date evidence and the applicable scope revision. Repeated captures
-of identical content do not create a new semantic evidence item or an endless
-assessment loop; their additional receipts remain in the operational event
-ledger. A captured result does not itself become a truth finding. Only an
-actual authorized record operation creates a model finding, labelled as an
-evidence-based self-report. Unresolved claims remain unresolved.
+1. Open **Training & Evolution**.
+2. Paste material into **Text to learn**, add **Web sources** one URL per line,
+   or choose **Add source → Files & media** or **Folder**.
+3. Optionally write **Instructions or improvement goal**.
+4. For websites, open **Web scope and dates** and review the permitted sites,
+   dates and link-following choices.
+5. Choose **Learn**.
 
-`webLearningPolicy.ts` enforces domain/date scope before dispatch, on fetch
-redirects and browser requests, and when committing evidence. Unknown dates
-are not invented. User steering updates the live policy; generated dependent
-jobs inherit it. A suspended task retains its original admitted policy hash,
-so finishing an older native turn cannot claim newer instructions complete.
-Conflicting findings are retained. A correction enters ordinary learning only
-after explicit user acceptance.
+For example, select a folder of reference documents and enter a goal such as
+“Learn the terminology and procedures in these documents. Ask me about
+contradictions.” The task may ask questions as it proceeds.
 
-## Capability learning
+File and folder preparation shows discovered files and hashed bytes. You can
+remove a prepared selection before starting, or use **Stop preparation** while
+an inventory is being prepared. Selecting a file through Studio supplies the
+source access; a path mentioned in a message alone does not.
 
-`learningCapabilityPack.ts` defines a separate versioned project-authored
-schema/example pack. Its 17 records cover the new learning/checking actions
-and the current-experience Learn route. Declared placeholders are not treated
-as observed successful host outcomes. Frozen origin-v3 examples, declarations
-and receipts are unchanged.
+You can also request learning in Conversation. The brain uses its available
+learning tools and permissions. **Learn** is deliberate source learning;
+**Attach** supplies material for the current task without starting a training
+job merely by selecting it.
 
-`supplementary_capabilities.py` updates actual packed native action, route and
-argument heads. It uses `CapabilityRollbackSnapshot`, admitted numeric-basis
-retention anchors, per-record losses and grounded-owner protection. Decline,
-cancellation or save failure restores the candidate. There is no floating
-learned master, reward model or readiness quiz. Initial Build invokes this
-supplementary head teaching after selected initial sources and before opening
-chat. An honestly declined candidate retains prior heads and does not block
-chat on answering a quiz. Text-only curriculum exposure is not labelled
-successful action-head training. Learned use remains unqualified.
+## Follow a saved task
 
-## Unload, restart and portability
+Choose a task under **Tasks**. The task panel shows its current state and phase.
+Expand **Source coverage and saved scope** to inspect each source, processed and
+rejected records, processed bytes and the scope used by the task.
 
-The task's native turn/input hash and source cursor are durable. Source work
-pauses at a committed record/page boundary. A native task already parked by
-Unload is not awaited again by the learning boundary, which would deadlock
-the same Load-dependent turn promise. Explicit Load resumes that promise or
-reattaches the exact saved input/frontier under its task/claim binding. User
-Pause/Stop does not gain automatic restart authority. Quit first requires an
-acknowledged native unload, then closes task ledgers, then tears down the
-worker. A named unsupported boundary prevents an untruthful saved-state quit.
+| State or control | Meaning |
+| --- | --- |
+| Queued | The task is saved and waiting for a turn to run. |
+| Running | Source or learning work is active; the phase names the operation. |
+| Waiting | Read the task's question, approval or other dependency. |
+| Paused | Work has stopped at a supported boundary and can be resumed. |
+| Failed | Read the source or task error before resuming. |
+| Complete | The selected work has settled; inspect coverage for rejections. |
+| **Pause** | Request a pause while preserving completed learning. |
+| **Resume** | Continue using the saved source position and current access. |
+| **Stop** | Stop the task without erasing its committed learning or cursor. |
 
-Recovery detaches the old host attachment after acknowledged Unload, without
-native cancellation. Learning then closes its cached SQLite handle before
-workspace replacement. Question timers and pending delivery are drained
-before replacing their records. This does not establish that an OS cannot
-terminate the application externally.
+A completed source is a record of processing, not proof of understanding or
+reliable future recall. If you want to assess what it learned, ask a concrete
+question about the material.
 
-`learningWorkspacePortability.ts` packages task/source/question history and
-exact selected source bytes using checked content-addressed blobs. Mutable
-SQLite snapshots include committed WAL pages; immutable archives retain their
-exact bytes. Fork, all export modes, import and recovery include this workspace.
-Copies are dormant, owner-rebound and carry no inherited credential/effect
-authority. Imported canonical source paths do not become external filesystem
-grants. Missing original bytes are reported, not silently skipped. An origin
-export with a newer learned prefix preserves the task but blocks its cursor
-when the selected neural generation does not match.
+**Training log** holds dated progress and stage events. Browse **Older events**
+and **Newer events** for earlier activity. Percentages use available progress
+samples; remaining time can stay at “estimating” during a phase with too little
+timing information.
 
-`source_relocation.py` verifies byte-identical owned files and rebinds native
-source identities while preserving committed record/window position and the
-learning schedule. It does not replay old records. `fullMergeLearningWorkspace.ts`
-projects parent tasks, manifests, questions and source/crawl cursors into the
-new owner with namespaced operational IDs and preserved native transaction
-IDs. Exact parent-turn IDs bind to the declared regional execution queue;
-missing frontiers are explicitly blocked rather than restarted. Original
-parent workspaces remain in their complete snapshots. Resumed generated task
-IDs can resolve only through the controller's matching ancestral alias.
+## Change instructions while it works
 
-## Recorded scoped evidence
+Use **Steer this task**, then **Send steering**. If you also need to change the
+website rules, enable **Change this task’s web scope** and edit the displayed
+replacement JSON. The form starts with the current rules.
 
-- `tests/learningCoordinator.test.ts`: source idempotency/restart, retained
-  cursors, serialized work, native unload/Load, independent selected claims,
-  explicit corrections and steering. Twelve cases passed in the October 11 run,
-  including direct-UI Off enforcement, direct native Resume's single actual
-  task receipt, and detaching a completed reply parked at the unload gate.
-- `tests/learningShutdown.test.ts`: two cases passed; checkpoint acknowledgement
-  precedes teardown and unsupported boundaries refuse teardown.
-- `tests/learningWorkspacePortability.test.ts`: four cases passed; committed
-  WAL tasks and exact sources survive two owner rebinds, web leases/frontiers
-  rekey, mismatched substrate generations block even with identical core bytes,
-  and two-parent projection preserves source bytes and exact declared
-  native-turn aliases. This uses synthetic queue metadata, not a model-quality
-  or actual inherited-neural-execution proof. Interrupted inventories cannot
-  masquerade as complete empty workspaces; merge retry rebuilds only that
-  private, uncommitted output.
-- Four newly affected repository cases passed: fork isolation, recovery,
-  unsanitized all-mode export/import, and inert ancestral intent retention.
-- Nine Build-coordinator and seven full-merge-transaction cases passed after
-  integrating the new teaching phase and complete parent workspace inventory.
-- Forty affected dataset/crawl cases, eleven question cases, and five question
-  portability cases passed. These are host/source fixtures, not broad trained
-  brain comprehension tests.
-- `engine/tests/test_source_relocation.py`: one real tiny native ingestion
-  cursor commit/rebind/save/reload case passed in 33.050 seconds. It verifies
-  zero record replay and no parameter delta during source relocation, plus
-  corrupt replacement rejection. No initial curriculum/corpus was run.
-- Earlier unchanged component evidence: five supplementary packed-head cases
-  passed in 1.095 seconds (update, retention rollback, cancellation/save failure,
-  grounded protection and malformed declaration). The actual 17-record pack
-  hash/schema passed cross-language validation. Five tool-policy/correlation
-  and two capability-pack/terminal-receipt cases passed.
+A scope change applies to subsequent admitted work. It does not undo learning
+already completed. If another window changed the same task, reload its latest
+state before resubmitting an edit.
 
-## Acceptance still distinct
+Questions associated with learning appear in the task workspace. Answer them
+there; the task can continue independent work while a dependent question waits.
+An answer is task information, not approval for a separate tool action.
 
-The lifecycle lane owns the actual inherited regional native/controller
-continuation proof and monotonic completed external-effect recovery. The
-learning projection test does not substitute for that proof. Selecting an
-older neural checkpoint must not pretend that newer completed result-learning
-receipts are present in those older weights, nor repeat an external action.
-Broader learned comprehension, natural tool use, cleared-context recall,
-external-provider interoperability and full-folder training remain separate
-acceptance work. No CI, release or long user training was performed by this
-implementation lane.
+## Limit web learning
+
+**Web scope and dates** accepts allowed sites, excluded sites, date bounds and
+per-site overrides. Each URL, followed link and redirect must meet the applicable
+rules. Unknown publication dates stay unknown.
+
+For example, these per-site rules limit one site to a publication range while
+leaving another site's dates unrestricted:
+
+```json
+[
+  {
+    "domain": "docs.example.com",
+    "dates": { "from": "2025-01-01", "through": "2025-12-31" }
+  },
+  { "domain": "reference.example.com", "dates": null }
+]
+```
+
+Use **Only these sites** as well if those should be the only permitted domains.
+Keep **Respect robots.txt** enabled unless you have a reason and permission to
+use another access policy.
+
+A crawl saves visited pages and the remaining link frontier. It resumes that
+work instead of starting at the first page. A source marked **quarantined, no
+new learning** was collected for review without source learning from that task.
+Quarantine can be requested through Conversation.
+
+## Check selected facts
+
+Ask in Conversation to check specific claims. Supply useful sources and any
+domain or date constraints. For example: “Check the dates in this document
+against the project's official documentation, and ask me about unresolved
+conflicts.”
+
+The task retains collected evidence and findings. Open it under **Training &
+Evolution → Tasks** to review them. A finding can be **supported**,
+**contradicted**, **mixed** or **undetermined**. These are the brain's assessments
+of the cited evidence. Inspect the sources before relying on a conclusion.
+
+Conflicting evidence remains available. A proposed correction is separate from
+a learned correction: choose **Learn correction** after reviewing it to create
+an ordinary learning task. An unresolved claim remains unresolved.
+
+Fact-checking and learning use their own tool permissions. Giving a source or
+answering a question does not override those permissions.
+
+## Continue after unloading or moving a brain
+
+Unload can wait for a source record or native operation to reach a supported
+save point. Use explicit **Load** before continuing the saved task.
+
+Copies, exports and merges can retain task history, selected source bytes,
+questions and saved positions. They do not carry live provider logins, tool
+approvals or external processes. Review access on the destination. If required
+source bytes are missing, Studio asks for the matching source rather than
+skipping the unfinished work.
+
+Restoring an earlier recovery point may leave newer source work requiring
+review, because that checkpoint predates the learning. Read the displayed
+status before resuming.
+
+## Troubleshooting
+
+- **Learn is unavailable:** check the brain's learning permission and loaded
+  state, and wait for source preparation to finish.
+- **A source failed:** inspect its error and coverage. Check its bytes, decoder
+  support and available storage.
+- **A task is waiting:** inspect open questions and action approvals.
+- **Resume needs files:** provide the exact source identified by the saved task.
+- **A correction did not change the brain:** confirm that you chose **Learn
+  correction** and that its learning task completed.
+
+Return to the [user guide](USER_GUIDE.md).

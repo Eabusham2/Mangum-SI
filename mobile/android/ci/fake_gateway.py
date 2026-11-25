@@ -8,6 +8,7 @@ import json
 import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 TOKEN = "A" * 43
@@ -36,13 +37,18 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/v1/health":
-            self.json_response(200, {"schemaVersion": 1, "status": "ready"})
+        route = urlsplit(self.path)
+        if route.path == "/v1/health":
+            self.json_response(200, {
+                "schemaVersion": 1, "protocolVersion": 2,
+                "service": "OmniCortex companion", "samePersistentBrain": True,
+                "transportSecurity": "loopback-http",
+            })
             return
         if not self.authorized():
             self.json_response(401, {"error": "Pair this device first."})
             return
-        if self.path == "/v1/brains":
+        if route.path == "/v1/brains":
             self.json_response(
                 200,
                 {
@@ -60,7 +66,24 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        if self.path == "/v1/brains/brain-1/messages":
+        if route.path == "/v1/brains/brain-1/messages":
+            try:
+                query = parse_qs(route.query, keep_blank_values=True)
+                before_raw = query.get("beforeSequence", [None])
+                limit_raw = query.get("limit", ["200"])
+                if len(before_raw) != 1 or len(limit_raw) != 1:
+                    raise ValueError("Repeated paging parameters")
+                before = int(before_raw[0]) if before_raw[0] is not None else None
+                limit = int(limit_raw[0])
+                if not 1 <= limit <= 200 or (before is not None and not 1 <= before <= 9_007_199_254_740_991):
+                    raise ValueError("Invalid page")
+            except (TypeError, ValueError):
+                self.json_response(400, {"error": "Invalid conversation page."})
+                return
+            # Action-only ledger rows exercise empty pages with a valid earlier cursor.
+            rows = [sequence for sequence in (3, 2, 1) if before is None or sequence < before]
+            page = rows[:limit]
+            has_older = len(rows) > len(page)
             self.json_response(
                 200,
                 {
@@ -72,14 +95,17 @@ class Handler(BaseHTTPRequestHandler):
                             "content": "Existing persisted conversation",
                             "createdAt": "2026-08-23T00:00:00.000Z",
                         }
-                    ],
+                    ] if 3 in page else [],
+                    "hasOlder": has_older,
+                    "nextBeforeSequence": min(page) if has_older else None,
                 },
             )
             return
         self.json_response(404, {"error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path == "/v1/pair":
+        route = urlsplit(self.path).path
+        if route == "/v1/pair":
             body = self.read_json()
             if body.get("code") != "123456":
                 self.json_response(401, {"error": "The pairing code is invalid or expired."})
@@ -88,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
                 201,
                 {
                     "schemaVersion": 1,
-                    "protocolVersion": 1,
+                    "protocolVersion": 2,
                     "token": TOKEN,
                     "device": {
                         "id": str(uuid.uuid4()),
@@ -100,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             self.json_response(401, {"error": "Pair this device first."})
             return
-        if self.path == "/v1/brains/brain-1/chat":
+        if route == "/v1/brains/brain-1/chat":
             body = self.read_json()
             turn_id = str(body.get("turnId", "turn-1"))
             frames = [
@@ -146,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        if self.path == "/v1/brains/brain-1/experience":
+        if route == "/v1/brains/brain-1/experience":
             length = int(self.headers.get("content-length", "0"))
             digest = hashlib.sha256()
             remaining = length
@@ -161,14 +187,14 @@ class Handler(BaseHTTPRequestHandler):
                 201,
                 {
                     "schemaVersion": 1,
-                    "fileName": "emulator-audio.raw",
+                    "fileName": unquote(self.headers.get("x-omni-filename", "emulator-audio.raw")),
                     "bytes": received,
                     "sha256": digest.hexdigest(),
                     "results": [{"sourceId": "mobile-emulator-source"}],
                 },
             )
             return
-        if self.path.endswith("/cancel"):
+        if route.endswith("/cancel"):
             self.read_json()
             self.json_response(200, {"schemaVersion": 1, "cancelled": 1})
             return

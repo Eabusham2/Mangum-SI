@@ -14,7 +14,43 @@ def current_packed_row_owner():
 
 def packed_derivative_collective_active():
     """Collective loss gradients are already globally normalized."""
-    return _SINK.get() is not None
+    sink = _SINK.get()
+    if sink is None: return False
+    accepts = getattr(sink, "owns_derivative_owner", None)
+    owner = _OWNER.get()
+    # An explicit subtree scope must not change unrelated legacy owners'
+    # normalization. Existing whole-model collectives keep their prior law.
+    return True if owner is None or not callable(accepts) else bool(accepts(owner))
+
+
+def current_packed_derivative_sink():
+    return _SINK.get()
+
+
+def capture_packed_derivative_binding(owner):
+    """Capture only an explicitly issued actual-owner backward contract."""
+    capture = getattr(_SINK.get(), "capture_backward_binding", None)
+    return None if not callable(capture) else capture(owner)
+
+
+@contextmanager
+def activate_packed_derivative_binding(binding, owner):
+    if binding is None:
+        yield
+        return
+    from .basic_autograd import BasicBackwardBinding
+    from .basic_table_learning import BasicTableBackwardBinding
+    from .basic_gain_learning import BasicGainBackwardBinding
+    from .basic_convolution_learning import BasicConvolutionBackwardBinding
+    if type(binding) in (BasicBackwardBinding, BasicTableBackwardBinding, BasicGainBackwardBinding, BasicConvolutionBackwardBinding):
+        with binding.activate(owner):
+            yield
+        return
+    from .standard_regional_learning import StandardRegionalBackwardBinding
+    if type(binding) is not StandardRegionalBackwardBinding:
+        raise TypeError("packed backward has no exact issued callback binding")
+    with binding.activate(owner):
+        yield
 
 
 @contextmanager
@@ -69,3 +105,8 @@ def defer_packed_tile(packed, width, row_start, column_start, gradient, rate, sc
         return sink.stage(owner, packed, int(width), int(row_start), gradient,
                           float(rate), scale, row_stability, float(stability_strength))
     raise RuntimeError("packed derivative sink does not support bounded column tiles")
+
+
+if __package__:
+    from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+    _register_pure_helpers(globals())

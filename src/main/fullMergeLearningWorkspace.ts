@@ -28,6 +28,9 @@ import { mergePluginRuntimeWorkspace } from "./pluginRuntimePortability";
 import { mergePanelReceiptWorkspace } from "./pluginPanelReceiptPortability";
 import { mergeSparseSubstrateTransferWorkspace } from "./sparseSubstrateTransferPortability";
 import { sqliteFilename } from "./sqliteFilename";
+import { mergeAdobeWorkspace } from "./adobePortability";
+import { mergeCalendarWorkspace } from "./calendarPortability";
+import { mergeProcessMemoryWorkspace } from "./processMemoryWorkspacePortability";
 
 const alias = (parent: string, kind: string, id: string): string => learningHash({ parent, kind, id });
 
@@ -67,6 +70,9 @@ export async function adoptFullMergeLearningWorkspace(input: FullMergeAssemblyIn
           });
         await mergePluginRuntimeWorkspace(stage, root, owner, parent.brainId, { signal: input.signal, checkDisk: bytes => input.reserve(bytes, "complete dormant feature-module state/history") });
         await mergePanelReceiptWorkspace(stage, root, owner, { signal: input.signal, checkDisk: bytes => input.reserve(bytes, "complete dormant scripted-panel replay history") });
+        await mergeAdobeWorkspace(stage, root, owner, { signal: input.signal, checkDisk: bytes => input.reserve(bytes, "complete dormant Adobe connected-app results and documents") });
+        await mergeCalendarWorkspace(stage, root, owner, owner, { signal: input.signal, checkDisk: bytes => input.reserve(bytes, "complete dormant calendar effect receipts") });
+        await mergeProcessMemoryWorkspace(stage, root, owner, { signal: input.signal, checkDisk: bytes => input.reserve(bytes, "complete dormant exact process-memory values and annotations") });
         await mergeSparseSubstrateTransferWorkspace(stage, root, owner, parent.brainId,
           { signal: input.signal, reserveWrite: bytes => input.reserve(bytes, "complete dormant native sparse-transfer history") });
         await mergeTaskAttachmentWorkspace(stage, root, owner, parent.brainId,

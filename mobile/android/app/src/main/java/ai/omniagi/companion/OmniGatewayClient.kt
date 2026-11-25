@@ -42,12 +42,54 @@ data class BrainMessage(
     val createdAt: String,
 )
 
+data class BrainMessagePage(val messages: List<BrainMessage>, val hasOlder: Boolean, val nextBeforeSequence: Long?)
+data class ExperienceReceipt(val summary: String, val warningCount: Int)
+
+class GatewayTurnException(message: String, val cancelled: Boolean = false) : java.io.IOException(message)
+
+/** Correlation/termination only; unknown future event kinds remain forward compatible. */
+internal class CompanionStreamGuard(private val brainId: String, private val turnId: String) {
+    private var terminal = false
+    private var lastSequence = -1L
+
+    fun accept(envelope: JSONObject): Boolean {
+        require(!terminal) { "Studio sent data after the terminal turn receipt." }
+        when (envelope.optString("type")) {
+            "stream" -> {
+                val event = envelope.getJSONObject("event")
+                require(event.optString("brainId") == brainId && event.optString("turnId") == turnId) { "Studio returned another brain or turn's stream." }
+                val raw = event.get("sequence")
+                require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() >= 0 &&
+                    raw.toDouble() <= 9_007_199_254_740_991.0 && raw.toDouble() == raw.toLong().toDouble()) { "Invalid stream sequence." }
+                val sequence = raw.toLong()
+                if (sequence <= lastSequence) return false
+                lastSequence = sequence
+            }
+            "result", "error" -> {
+                require(envelope.optString("turnId") == turnId) { "Studio returned an invalid terminal turn receipt." }
+                // Validate the required terminal payload before any UI callback.
+                if (envelope.optString("type") == "result") envelope.getJSONObject("brainMessage").getString("content")
+                else envelope.getString("error")
+                terminal = true
+            }
+        }
+        return true
+    }
+
+    fun finish() {
+        if (!terminal) throw GatewayTurnException("The connection ended before Studio confirmed the turn. Review Studio before retrying; queued messages were kept.")
+    }
+}
+
 sealed interface ChatFrame {
     data class Token(val delta: String) : ChatFrame
     data class State(val state: String, val detail: String?) : ChatFrame
-    data class Action(val label: String) : ChatFrame
+    data class Action(val label: String, val state: String) : ChatFrame
+    data class InputAccepted(val humanMessageId: String) : ChatFrame
+    data class ReplyCommitted(val content: String, val pendingActions: Int) : ChatFrame
+    data class Phase(val label: String) : ChatFrame
     data class Preview(val label: String, val progress: Double?) : ChatFrame
-    data class Result(val content: String) : ChatFrame
+    data class Result(val content: String, val generationEnd: String?) : ChatFrame
     data class Failure(val message: String, val cancelled: Boolean) : ChatFrame
 }
 
@@ -71,6 +113,7 @@ class OmniGatewayClient(
             .put("code", code)
             .put("deviceName", deviceName)
         val response = requestJson("/v1/pair", "POST", body, false)
+        validatePairingResponse(response)
         val responseFingerprint = response.optString("certificateSha256")
             .lowercase()
             .takeIf { it.isNotBlank() }
@@ -86,7 +129,9 @@ class OmniGatewayClient(
     }
 
     fun listBrains(): List<BrainItem> {
-        val array = requestJson("/v1/brains", "GET", null, true).getJSONArray("brains")
+        val response = requestJson("/v1/brains", "GET", null, true)
+        requireSchema(response)
+        val array = response.getJSONArray("brains")
         return buildList {
             for (index in 0 until array.length()) {
                 val value = array.getJSONObject(index)
@@ -101,14 +146,26 @@ class OmniGatewayClient(
         }
     }
 
-    fun listMessages(brainId: String): List<BrainMessage> {
-        val array = requestJson(
-            "/v1/brains/${encodePath(brainId)}/messages",
+    fun verifyProtocol() {
+        val response = requestJson("/v1/health", "GET", null, false)
+        validateProtocol(response)
+        require(response.optBoolean("samePersistentBrain", false)) { "This address is not a compatible Studio companion gateway." }
+    }
+
+    fun listMessages(brainId: String): List<BrainMessage> = messagePage(brainId).messages
+
+    fun messagePage(brainId: String, beforeSequence: Long? = null, limit: Int = 200): BrainMessagePage {
+        require(limit in 1..200 && (beforeSequence == null || beforeSequence in 1..MAX_SAFE_CURSOR)) { "Invalid conversation page cursor." }
+        val cursor = beforeSequence?.let { "&beforeSequence=$it" }.orEmpty()
+        val response = requestJson(
+            "/v1/brains/${encodePath(brainId)}/messages?limit=$limit$cursor",
             "GET",
             null,
             true,
-        ).getJSONArray("messages")
-        return buildList {
+        )
+        requireSchema(response)
+        val array = response.getJSONArray("messages")
+        val messages = buildList {
             for (index in 0 until array.length()) {
                 val value = array.getJSONObject(index)
                 add(
@@ -121,6 +178,12 @@ class OmniGatewayClient(
                 )
             }
         }
+        val hasOlder = response.optBoolean("hasOlder", false)
+        val next = if (response.has("nextBeforeSequence") && !response.isNull("nextBeforeSequence")) response.getLong("nextBeforeSequence") else null
+        require(!hasOlder || next != null && next in 1..MAX_SAFE_CURSOR && (beforeSequence == null || next < beforeSequence)) {
+            "Studio returned a non-advancing conversation cursor. No history was replaced."
+        }
+        return BrainMessagePage(messages, hasOlder, next)
     }
 
     fun streamChat(
@@ -136,6 +199,9 @@ class OmniGatewayClient(
         )
         activeChat.set(connection)
         try {
+            // Neural thought/learning has no five-minute response deadline.
+            // Explicit Stop/Disconnect still owns the active connection.
+            connection.readTimeout = 0
             connection.setRequestProperty("content-type", "application/json; charset=utf-8")
             connection.setRequestProperty("accept", "application/x-ndjson")
             connection.doOutput = true
@@ -147,13 +213,21 @@ class OmniGatewayClient(
             connection.setFixedLengthStreamingMode(bytes.size)
             connection.outputStream.use { it.write(bytes) }
             ensureSuccess(connection)
+            val guard = CompanionStreamGuard(brainId, turnId)
+            var failure: ChatFrame.Failure? = null
             BufferedReader(InputStreamReader(connection.inputStream, StandardCharsets.UTF_8)).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isBlank()) continue
-                    parseChatFrame(JSONObject(line))?.let(onFrame)
+                    val envelope = JSONObject(line)
+                    if (!guard.accept(envelope)) continue
+                    val frame = parseChatFrame(envelope)
+                    if (frame is ChatFrame.Failure) failure = frame
+                    frame?.let(onFrame)
                 }
             }
+            guard.finish()
+            failure?.let { throw GatewayTurnException(it.message, it.cancelled) }
         } finally {
             activeChat.compareAndSet(connection, null)
             connection.disconnect()
@@ -164,12 +238,11 @@ class OmniGatewayClient(
         activeChat.getAndSet(null)?.disconnect()
     }
 
-    fun cancel(brainId: String, turnId: String): Int = requestJson(
-        "/v1/brains/${encodePath(brainId)}/chat/${encodePath(turnId)}/cancel",
-        "POST",
-        JSONObject(),
-        true,
-    ).optInt("cancelled", 0)
+    fun cancel(brainId: String, turnId: String): Int {
+        val response = requestJson("/v1/brains/${encodePath(brainId)}/chat/${encodePath(turnId)}/cancel", "POST", JSONObject(), true)
+        requireSchema(response)
+        return response.getInt("cancelled").also { require(it >= 0) { "Invalid Stop request receipt." } }
+    }
 
     fun uploadExperience(
         brainId: String,
@@ -188,7 +261,7 @@ class OmniGatewayClient(
             connection.setRequestProperty("content-type", mimeType.ifBlank { "application/octet-stream" })
             connection.setRequestProperty(
                 "x-omni-filename",
-                URLEncoder.encode(fileName, StandardCharsets.UTF_8.name()),
+                encodePath(fileName),
             )
             connection.setRequestProperty("accept", "application/json")
             connection.doOutput = true
@@ -246,7 +319,7 @@ class OmniGatewayClient(
         connection.readTimeout = 5 * 60_000
         connection.useCaches = false
         connection.instanceFollowRedirects = false
-        connection.setRequestProperty("user-agent", "OmniAGI-Android/1.0")
+        connection.setRequestProperty("user-agent", "OmniAGI-Android/${BuildConfig.VERSION_NAME}")
         if (authorized) {
             val currentToken = token ?: throw IllegalStateException("This phone is not paired.")
             connection.setRequestProperty("authorization", "Bearer $currentToken")
@@ -282,6 +355,42 @@ class OmniGatewayClient(
     }
 
     companion object {
+        private const val MAX_SAFE_CURSOR = 9_007_199_254_740_991L
+
+        internal fun requireSchema(value: JSONObject) {
+            require(value.optInt("schemaVersion", -1) == 1) { "This Studio response is incompatible. Update Studio and the companion together." }
+        }
+
+        internal fun validatePairingResponse(value: JSONObject) {
+            validateProtocol(value)
+            require(value.optString("token").matches(Regex("^[A-Za-z0-9_-]{40,100}$")) &&
+                value.optJSONObject("device")?.optString("id")?.matches(Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")) == true) {
+                "Studio returned invalid pairing credentials."
+            }
+        }
+
+        internal fun validateProtocol(value: JSONObject) {
+            requireSchema(value)
+            require(value.optInt("protocolVersion", -1) == 2) { "Unsupported companion protocol. Update Studio and the companion to protocol 2." }
+        }
+
+        internal fun experienceReceipt(value: JSONObject, name: String): ExperienceReceipt {
+            requireSchema(value)
+            val results = value.getJSONArray("results")
+            var warnings = 0
+            var complete = results.length() > 0
+            for (index in 0 until results.length()) {
+                val source = results.getJSONObject(index)
+                warnings += source.optJSONArray("warnings")?.length() ?: 0
+                val coverage = source.optJSONObject("coverage")
+                complete = if (coverage == null) false else complete && coverage.optBoolean("complete", false) &&
+                    coverage.optLong("rejectedFiles", 0) == 0L && coverage.optLong("rejectedRecords", 0) == 0L &&
+                    coverage.optLong("errorCount", 0) == 0L && (coverage.optJSONArray("errors")?.length() ?: 0) == 0
+            }
+            val summary = if (complete && warnings == 0) "Studio reported complete source coverage for $name."
+                else "Studio returned ${results.length()} source receipt(s) for $name; ${if (warnings > 0) "$warnings warning(s). " else ""}Review coverage and learning results in Studio."
+            return ExperienceReceipt(summary, warnings)
+        }
         private data class EndpointIdentity(
             val endpoint: String,
             val pairingAddress: String,
@@ -395,13 +504,17 @@ class OmniGatewayClient(
                             event.optString("error").takeIf { it.isNotBlank() },
                         )
                         "chat-action" -> {
-                            val action = event.optJSONObject("actionEvent")
-                                ?.optJSONObject("action")
+                            val receipt = event.optJSONObject("actionEvent")
+                            val action = receipt?.optJSONObject("action")
                             val label = action?.optString("kind")
                                 ?.takeIf { it.isNotBlank() }
                                 ?: "action"
-                            ChatFrame.Action(label)
+                            ChatFrame.Action(receipt?.optString("statusLabel")?.takeIf { it.isNotBlank() } ?: label,
+                                receipt?.optString("state").orEmpty())
                         }
+                        "chat-input-accepted" -> ChatFrame.InputAccepted(event.getJSONObject("humanMessage").getString("id"))
+                        "chat-reply-committed" -> ChatFrame.ReplyCommitted(event.getJSONObject("brainMessage").getString("content"), event.optInt("pendingActions", 0))
+                        "chat-phase" -> ChatFrame.Phase(if (event.optString("phase") == "action-result-learning") "Reply saved · learning from action results" else "Reply finished · learning and saving")
                         "modality-preview" -> {
                             val preview = event.optJSONObject("preview")
                             ChatFrame.Preview(
@@ -413,9 +526,10 @@ class OmniGatewayClient(
                         else -> null
                     }
                 }
-                "result" -> ChatFrame.Result(
-                    value.optJSONObject("brainMessage")?.optString("content").orEmpty(),
-                )
+                "result" -> {
+                    val message = value.getJSONObject("brainMessage")
+                    ChatFrame.Result(message.getString("content"), message.optString("generationEnd").takeIf { it.isNotBlank() })
+                }
                 "error" -> ChatFrame.Failure(
                     value.optString("error", "The neural turn failed."),
                     value.optBoolean("cancelled", false),

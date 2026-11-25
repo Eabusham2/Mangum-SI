@@ -145,7 +145,7 @@ def _activity(levels: torch.Tensor) -> torch.Tensor:
     return activity / norm if float(norm) > 0.0 else activity
 
 
-def _decoded_row(row: Tuple[Any, ...], dimensions: int) -> Tuple[int, str, bytes, int]:
+def _decoded_row(row: Tuple[Any, ...], dimensions: int, *, validate=payload_parts) -> Tuple[int, str, bytes, int]:
     sequence, identifier, packed, updates, digest = row
     if (
         isinstance(sequence, bool) or not isinstance(sequence, int)
@@ -156,7 +156,7 @@ def _decoded_row(row: Tuple[Any, ...], dimensions: int) -> Tuple[int, str, bytes
     updates = _counter(updates)
     if _row_sha(packed, updates) != digest:
         raise ValueError("paged vector row checksum mismatch")
-    payload_parts(packed, dimensions)
+    validate(packed, dimensions)
     return sequence, identifier, packed, updates
 
 
@@ -169,6 +169,27 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
     """
 
     packed_authoritative = True
+    _format, _format_version = FORMAT, FORMAT_VERSION
+    _resident_type = PackedTernaryVectors
+    _ensure_counts = staticmethod(ensure_vector_counts)
+    _counts = staticmethod(vector_counts)
+    _validate_payload = staticmethod(payload_parts)
+    _weighted_levels = staticmethod(weighted_levels)
+    _weighted_activity = staticmethod(weighted_activity)
+    _adapt_payload = staticmethod(adapt_payload)
+    _accepts_legacy_signs = True
+
+    @staticmethod
+    def _canonical_payload(packed, dimensions):
+        return make_payload(*payload_parts(packed, dimensions), dimensions)
+
+    @staticmethod
+    def _payload_signs(packed, dimensions):
+        return payload_parts(packed, dimensions)[0]
+
+    @staticmethod
+    def _initial_payload(signs, dimensions):
+        return signs
 
     def __init__(
         self,
@@ -227,8 +248,9 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
                 connection.rollback()
                 raise
 
-    @staticmethod
+    @classmethod
     def ensure_schema(
+        cls,
         connection: sqlite3.Connection,
         *,
         dimensions: int,
@@ -269,8 +291,8 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
             connection.executemany(
                 "INSERT INTO paged_vector_meta(key,value) VALUES (?,?)",
                 (
-                    ("format", FORMAT),
-                    ("format_version", str(FORMAT_VERSION)),
+                    ("format", cls._format),
+                    ("format_version", str(cls._format_version)),
                     ("store_id", uuid.uuid4().hex),
                     ("dimensions", str(dimensions)),
                     ("seed", str(chosen_seed)),
@@ -281,12 +303,12 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
                 ),
             )
             ensure_row_count(connection, "paged_vector_rows", reserve_disk)
-            ensure_vector_counts(connection, dimensions, reserve_disk)
+            cls._ensure_counts(connection, dimensions, reserve_disk)
             return chosen_seed, chosen_deadband
         rows = dict(connection.execute("SELECT key,value FROM paged_vector_meta"))
         if (
-            rows.get("format") != FORMAT
-            or rows.get("format_version") != str(FORMAT_VERSION)
+            rows.get("format") != cls._format
+            or rows.get("format_version") != str(cls._format_version)
             or rows.get("dimensions") != str(dimensions)
             or not rows.get("store_id")
         ):
@@ -330,7 +352,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
                 "('committed_revision','-1')"
             )
         ensure_row_count(connection, "paged_vector_rows", reserve_disk)
-        ensure_vector_counts(connection, dimensions, reserve_disk)
+        cls._ensure_counts(connection, dimensions, reserve_disk)
         return stored_seed, stored_deadband
 
     def _connect(self) -> sqlite3.Connection:
@@ -505,7 +527,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
         return revision
 
     def _decode_row(self, row: Tuple[Any, ...]) -> Tuple[int, str, bytes, int]:
-        return _decoded_row(row, self.dimensions)
+        return _decoded_row(row, self.dimensions, validate=self._validate_payload)
 
     def _cache_clear_if_revision_changed(self, revision: int) -> None:
         with self._cache_lock:
@@ -557,7 +579,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
     def parameter_accounting(self) -> dict[str, int]:
         with self._transaction() as connection:
             count = row_count(connection, "paged_vector_rows")
-            payload_bytes, weighted_rows, repeated = vector_counts(connection)
+            payload_bytes, weighted_rows, repeated = self._counts(connection)
         if weighted_rows > count:
             raise ValueError("weighted row count exceeds vector rows")
         learned = count * self.row_bytes + weighted_rows * self.dimensions + repeated * 2
@@ -622,11 +644,11 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
             return self._decode_row(row)
 
     def packed_row(self, key: str) -> bytes:
-        return payload_parts(self._read_row(_identifier(key))[2], self.dimensions)[0]
+        return self._payload_signs(self._read_row(_identifier(key))[2], self.dimensions)
 
     def row_payload(self, key: str) -> bytes:
         payload = self._read_row(_identifier(key))[2]
-        return make_payload(*payload_parts(payload, self.dimensions), self.dimensions)
+        return self._canonical_payload(payload, self.dimensions)
 
     def connection_state(self, key: str) -> bytes:
         return payload_parts(self._read_row(_identifier(key))[2], self.dimensions)[1]
@@ -635,7 +657,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
         return payload_parts(self._read_row(_identifier(key))[2], self.dimensions)[2]
 
     def weighted_levels(self, key: str) -> torch.Tensor:
-        return weighted_levels(self._read_row(_identifier(key))[2], self.dimensions)
+        return self._weighted_levels(self._read_row(_identifier(key))[2], self.dimensions)
 
     def update_count(self, key: str) -> int:
         return self._read_row(_identifier(key))[3]
@@ -669,17 +691,18 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
             if row is None:
                 raise ValueError("paged vector row changed during decode")
             _sequence, _identifier_value, packed, _updates = self._decode_row(row)
-            levels = _decode_exact_row(payload_parts(packed, self.dimensions)[0], self.dimensions)
+            levels = _decode_exact_row(self._payload_signs(packed, self.dimensions), self.dimensions)
             with self._cache_lock:
                 self._cache_clear_if_revision_changed(revision)
                 self._cache_put(identifier, levels)
             return levels.clone()
 
     def __getitem__(self, key: str) -> torch.Tensor:
-        return weighted_activity(self._read_row(_identifier(key))[2], self.dimensions)
+        return self._weighted_activity(self._read_row(_identifier(key))[2], self.dimensions)
 
-    @staticmethod
+    @classmethod
     def write_packed_in_connection(
+        cls,
         connection: sqlite3.Connection,
         identifier: str,
         packed: bytes,
@@ -693,17 +716,17 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
 
         identifier = _identifier(identifier)
         updates = _counter(updates)
-        incoming_signs, incoming_state, incoming_contacts = payload_parts(packed, dimensions)
-        incoming_legacy = len(packed) == (dimensions + 3) // 4
-        packed = make_payload(incoming_signs, incoming_state, incoming_contacts, dimensions)
+        incoming_signs = cls._payload_signs(packed, dimensions)
+        incoming_legacy = cls._accepts_legacy_signs and len(packed) == (dimensions + 3) // 4
+        packed = cls._canonical_payload(packed, dimensions)
         existing = connection.execute(
             "SELECT sequence,vector_id,packed,updates,row_sha256 "
             "FROM paged_vector_rows WHERE vector_id=?",
             (identifier,),
         ).fetchone()
         if existing is not None:
-            _decoded_row(existing, dimensions)
-            if preserve_counter_if_same and (existing[2] == packed or incoming_legacy and payload_parts(existing[2], dimensions)[0] == incoming_signs):
+            _decoded_row(existing, dimensions, validate=cls._validate_payload)
+            if preserve_counter_if_same and (existing[2] == packed or incoming_legacy and cls._payload_signs(existing[2], dimensions) == incoming_signs):
                 return False, PagedPackedVectors.revision_in_connection(connection)
             if existing[2] == packed and existing[3] == updates:
                 return False, PagedPackedVectors.revision_in_connection(connection)
@@ -748,7 +771,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
         identifier = _identifier(key)
         if not isinstance(packed, bytes):
             raise ValueError("paged vector packed rows must be bytes")
-        packed = make_payload(*payload_parts(packed, self.dimensions), self.dimensions)
+        packed = self._canonical_payload(packed, self.dimensions)
         self._reserve_memory(
             _READ_OVERHEAD_BYTES + 4 * len(packed) + self.dimensions,
             "paged vector write buffer",
@@ -763,7 +786,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
         levels = quantize_vsa_vector(
             value, self.dimensions, zero_deadband=self.zero_deadband
         )
-        self.set_packed(key, _pack_exact_row(levels, self.dimensions))
+        self.set_packed(key, self._initial_payload(_pack_exact_row(levels, self.dimensions), self.dimensions))
 
     def __delitem__(self, key: str) -> None:
         identifier = _identifier(key)
@@ -812,13 +835,13 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
             "weighted vector adaptation")
         if updates >= _MAX_UPDATES:
             raise OverflowError("paged vector update counter is exhausted")
-        replacement, attempted = adapt_payload(packed, desired, alpha, self.dimensions,
+        replacement, attempted = self._adapt_payload(packed, desired, alpha, self.dimensions,
             seed=self.seed, identifier=identifier, updates=updates, zero_deadband=self.zero_deadband)
         if not attempted:
-            return weighted_levels(packed, self.dimensions), self.revision_in_connection(connection)
+            return self._weighted_levels(packed, self.dimensions), self.revision_in_connection(connection)
         _changed, revision = self._write_packed_in_transaction(
             connection, identifier, replacement, updates=updates + 1)
-        return weighted_levels(replacement, self.dimensions), revision
+        return self._weighted_levels(replacement, self.dimensions), revision
 
     def batch(
         self, *, max_rows: int = 256, max_payload_bytes: int = 8 * 1024 * 1024
@@ -894,7 +917,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
                 ).fetchone()[0])
             self._reserve_memory(_READ_OVERHEAD_BYTES + total_bytes * 8 + len(ids) * (self.dimensions * 8 + 512),
                 "weighted vector shard export")
-            result = PackedTernaryVectors(self.dimensions, seed=self.seed, zero_deadband=self.zero_deadband)
+            result = self._resident_type(self.dimensions, seed=self.seed, zero_deadband=self.zero_deadband)
             for identifier in ids:
                 value = connection.execute(
                     "SELECT sequence,vector_id,packed,updates,row_sha256 FROM paged_vector_rows WHERE vector_id=?",
@@ -904,7 +927,10 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
                     raise ValueError("packed vector export key is missing")
                 _sequence, _identifier, payload, updates = self._decode_row(value)
                 result.append_row_payload(identifier, payload, updates)
-        return result.export_state(prefix=prefix)
+        try:
+            return result.export_state(prefix=prefix)
+        finally:
+            if callable(getattr(result, "close", None)): result.close()
 
     def import_state(
         self,
@@ -921,7 +947,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
         generation. This method never promotes SQLite to checkpoint authority.
         """
 
-        shard = PackedTernaryVectors.from_state(
+        shard = self._resident_type.from_state(
             metadata, tensors, prefix=prefix
         )
         if (
@@ -1101,7 +1127,7 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
     def status(self) -> dict[str, Any]:
         with self._transaction() as connection:
             count = row_count(connection, "paged_vector_rows")
-            payload_bytes, weighted_rows, repeated_contacts = vector_counts(connection)
+            payload_bytes, weighted_rows, repeated_contacts = self._counts(connection)
             high_water = connection.execute(
                 "SELECT COALESCE(MAX(sequence),0) FROM paged_vector_rows"
             ).fetchone()[0]
@@ -1123,8 +1149,8 @@ class PagedPackedVectors(MutableMapping[str, torch.Tensor]):
             ) if candidate.is_file()
         )
         return {
-            "format": FORMAT,
-            "formatVersion": FORMAT_VERSION,
+            "format": self._format,
+            "formatVersion": self._format_version,
             "storeId": store_id,
             "dimensions": self.dimensions,
             "seed": self.seed,
@@ -1221,7 +1247,7 @@ class PagedVectorBatch:
             identifier = _identifier(key)
             if not isinstance(packed, bytes):
                 raise ValueError("paged vector packed rows must be bytes")
-            packed = make_payload(*payload_parts(packed, self.store.dimensions), self.store.dimensions)
+            packed = self.store._canonical_payload(packed, self.store.dimensions)
             self._charge(identifier, len(packed))
             self.store._reserve_memory(
                 _READ_OVERHEAD_BYTES + 4 * len(packed) + self.store.dimensions,
@@ -1243,7 +1269,7 @@ class PagedVectorBatch:
                 zero_deadband=self.store.zero_deadband,
             )
             return self.set_packed(
-                key, _pack_exact_row(levels, self.store.dimensions)
+                key, self.store._initial_payload(_pack_exact_row(levels, self.store.dimensions), self.store.dimensions)
             )
         except BaseException:
             self._aborted = True

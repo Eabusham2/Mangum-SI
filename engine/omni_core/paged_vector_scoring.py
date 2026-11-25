@@ -17,6 +17,23 @@ from typing import Any, Callable, Iterator, Optional, Protocol, Sequence, Tuple
 
 import torch
 
+from .acceleration import acceleration_enabled
+from . import ultra_vsa_row as _ultra_score
+from . import weighted_vsa_row as _native16_score
+
+_vsa_enumerate, _vsa_type, _vsa_all = enumerate, type, all
+_vsa_tuple, _vsa_float, _vsa_bytes, _vsa_int = tuple, float, bytes, int
+
+
+def _grouped_score_input(cue, dimensions, packed):
+    if (_vsa_type(cue) is not _vsa_tuple or _vsa_type(dimensions) is not _vsa_int
+            or dimensions < 1024 or _vsa_type(packed) is not _vsa_bytes):
+        return False
+    try:
+        return _vsa_all(_vsa_type(value) is _vsa_float for value in cue)
+    except MemoryError:
+        return False
+
 
 MAX_PAGE_ROWS = 4096  # Physical I/O window, never a neural cardinality limit.
 _MIN_NORM = 1e-8
@@ -103,16 +120,34 @@ def _cue_values(cue: torch.Tensor | Sequence[float], dimensions: int) -> Tuple[f
 
 
 def _packed_cosine(
-    cue: Tuple[float, ...], cue_norm: float, packed: bytes, dimensions: int
+    cue: Tuple[float, ...], cue_norm: float, packed: bytes, dimensions: int, *, decoder=None
 ) -> float:
     """Cosine against summed integer contacts without a float learned row."""
 
     from .weighted_vsa_row import iter_weighted_levels
     if not isinstance(packed, bytes):
         raise ValueError("packed similarity row must be bytes")
+    accelerated = acceleration_enabled()
     norm_square = 0
     products = []
-    for index, value in enumerate(iter_weighted_levels(packed, dimensions)):
+    for index, value in enumerate(
+            decoder(packed, dimensions, _paged_score=_ultra_score._score_key)
+            if (accelerated and _ultra_score._score_legacy and decoder is _ultra_score._score_decoder
+                and _ultra_score._score_sys.getprofile is _ultra_score._score_runtime.PROFILE
+                and _ultra_score._score_sys.gettrace is _ultra_score._score_runtime.TRACE
+                and _ultra_score._score_profile() is None and _ultra_score._score_trace() is None
+                and enumerate is _vsa_enumerate and _grouped_score_input(cue, dimensions, packed)
+                and _ultra_score._score_runtime.matches(decoder, _ultra_score._score_decoder_address))
+            else iter_weighted_levels(packed, dimensions, _paged_score=_native16_score._SCORE_KEY)
+            if (accelerated and decoder is None and _native16_score._SCORE_LEGACY
+                and _native16_score._score_runtime._witness is not None
+                and iter_weighted_levels is _native16_score._SCORE_DECODER
+                and _native16_score._score_sys.getprofile is _native16_score._score_runtime.PROFILE
+                and _native16_score._score_sys.gettrace is _native16_score._score_runtime.TRACE
+                and _native16_score._SCORE_PROFILE() is None and _native16_score._SCORE_TRACE() is None
+                and enumerate is _vsa_enumerate and _grouped_score_input(cue, dimensions, packed)
+                and _native16_score._score_runtime.matches(iter_weighted_levels, _native16_score._SCORE_ADDRESS))
+            else (decoder or iter_weighted_levels)(packed, dimensions)):
         norm_square += value * value
         products.append(value * cue[index])
     if norm_square == 0:
@@ -192,7 +227,8 @@ def _iter_scored_rows(
             ):
                 raise ValueError("packed-vector provider row order or identity is invalid")
             _reserve_page(reserve_memory, 1, len(row.packed) + dimensions * 32, stage)
-            score = _packed_cosine(cue, cue_norm, row.packed, dimensions)
+            score = _packed_cosine(cue, cue_norm, row.packed, dimensions,
+                decoder=getattr(provider, "iter_weighted_levels", None))
             last_sequence = row.sequence
             _update_digest(digest, row)
             yield row, score

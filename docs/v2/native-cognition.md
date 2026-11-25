@@ -7,10 +7,8 @@ selected result to the existing action and observation pipeline. The evidence
 below covers source behavior and small deterministic fixtures, not broad
 intelligence, truthfulness, or training-folder qualification.
 
-Authority is the settled decisions in [PLAN.md](PLAN.md), especially voluntary
-Ponder, optional resource-admitted search, the 0.95 temperature ceiling, and
-the exclusion of reward-model/RLCD/RLVR training. Original request lines
-198–200 remain in [REQUEST_VERBATIM.md](REQUEST_VERBATIM.md).
+Ponder is voluntary. Best Work search is optional and resource-admitted, with
+a 0.95 temperature ceiling. It does not add reward-model, RLCD or RLVR training.
 
 ## Voluntary Ponder
 
@@ -149,7 +147,7 @@ Completed runs recorded for this implementation slice:
 
 Fixture files are `test_best_work.py`, `test_best_work_config.py`,
 `test_cooperative_generation.py`, `test_native_pre_speech_ponder.py`, and
-`test_chat_single_pass.py` under `engine/tests/`. The Ponder continuation fixture
+`test_chat_single_pass.py` under `tests/engine/`. The Ponder continuation fixture
 uses a real packed sign head and exceeds the superseded pass/time limits with
 a controlled clock. The chat fixtures run a tiny native decoder; selected
 entry actions are controlled so the test isolates execution rather than

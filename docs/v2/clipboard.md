@@ -14,6 +14,12 @@ Both tools expose `capabilities`, `read`, `write`, and `clear`. Every request
 must state its exact scope. A scope mismatch is rejected before adapter
 dispatch; it cannot borrow the other tool's permission.
 
+## Use the clipboard
+
+Ask the brain to keep a piece of text in its own clipboard for later, or to copy or read text on your computer. Enable **System clipboard** in **Tools & permissions** for the latter and review any approval.
+
+Both clipboards support plain text. Writing or clearing the system clipboard can replace what you copied in another app. The brain's own clipboard is included in its saved data and may contain private text.
+
 ## Instance clipboard
 
 The instance clipboard stores complete, unsanitized `text/plain` bytes in the
@@ -87,29 +93,8 @@ clipboard. Image, rich-text, file-list, and custom clipboard formats are not
 claimed in this version. No adapter is installed, downloaded, elevated, or
 silently replaced with an unrestricted shell command.
 
-## Evidence boundary
+## Host requirements
 
-Twelve earlier focused cases use in-memory clipboards and one tiny synthetic
-stdout child. Four additional Linux-holder cases use only tiny synthetic
-foreground/readback children. Together they cover scope separation,
-Off-default host policy, approval routing,
-bounded UTF-8 paging, exact instance versions, complete workspace
-snapshot/rekey/full-merge, completed-effect deduplication, and uncertain-effect
-nonreplay, plus foreground arguments, exact hash-only publication proof,
-owned-holder replacement, Unload survival, resource monitoring, and shutdown
-cleanup. The earlier twelve were not rerun in the Linux slice. No case inspects,
-modifies, or clears the user's real clipboard. Actual host clipboard behavior,
-desktop-session rights, installed-package behavior, Linux compositor/X-server
-selection ownership, non-text formats, CI, signing, and release remain separate
-acceptance gates.
+The computer clipboard needs a supported desktop session and its platform adapter. On Linux, install wl-clipboard for Wayland or xclip for X11 through your system's normal package manager. Studio reports the route it can use.
 
-Windows cmdlet semantics are based on Microsoft's
-[`Get-Clipboard`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/get-clipboard?view=powershell-5.1)
-and [`Set-Clipboard`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/set-clipboard?view=powershell-5.1)
-references. These source references are not an actual host acceptance run.
-Linux command choices follow xclip's
-[`xclip.c`](https://github.com/astrand/xclip/blob/master/xclip.c) ownership loop
-and wl-clipboard's
-[`wl-clipboard(1)`](https://github.com/bugaevc/wl-clipboard/blob/master/data/wl-clipboard.1)
-foreground, clear, no-newline, and MIME options. Those references and synthetic
-children are not an actual Wayland or X11 acceptance run.
+If a write is uncertain after an interruption, check the clipboard before repeating it. The app does not automatically repeat an uncertain write.

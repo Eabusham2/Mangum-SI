@@ -80,6 +80,39 @@ _RECALL_GRAPH_NODE_ESTIMATE = 96
 _MISSING = object()
 
 
+class _RecallRequestReserve:
+    """Current recall admission, separate from the graph's longer-lived disk checks."""
+
+    __slots__ = ("journal", "cancelled", "message")
+
+    def __init__(self, journal, cancelled, message):
+        self.journal, self.cancelled, self.message = journal, cancelled, message
+
+    def __call__(self, size, operation):
+        if self.cancelled():
+            raise InterruptedError(self.message)
+        return self.journal(size, operation)
+
+
+def _paged_recall_reserve(substrate, cancelled, message):
+    source_reference = weakref.ref(substrate)
+
+    def journal(size, operation):
+        # Corpus/frontier bytes live on disk, not in an equally large
+        # resident mirror. Check the write envelope and bounded RAM window.
+        source = source_reference()
+        if source is None:
+            raise RuntimeError("paged recurrent execution source is closed")
+        index = source.assemblies.index
+        index._reserve_disk(size, operation)
+        index._reserve_memory(320 * 1024, operation)
+        if getattr(index, "_disk_reserve", None) is None:
+            source._check_growth(min(size, 320 * 1024))
+        return True
+
+    return journal if cancelled is None else _RecallRequestReserve(journal, cancelled, message)
+
+
 class _PagedAssemblyLookup(AbstractMapping[str, Mapping[str, Any]]):
     """Exact ID/fingerprint reads without a corpus-sized Python dictionary."""
 
@@ -766,6 +799,19 @@ class NeuralSubstrate:
     """
 
     SCHEMA = "neural-substrate-2"
+    CONNECTION_STRENGTH_LEVELS = 16
+    VECTOR_CLASS = PackedTernaryVectors
+    PAGED_VECTOR_CLASS = PagedPackedVectors
+    SYNAPSE_CLASS = _RevisionedSynapses
+
+    def _new_synapse_mapping(self):
+        return self.SYNAPSE_CLASS()
+
+    def _synapse_strength(self, record):
+        return synapse_strength(record, strength_levels=self.CONNECTION_STRENGTH_LEVELS)
+
+    def _synapse_contribution(self, record):
+        return synapse_contribution(record, strength_levels=self.CONNECTION_STRENGTH_LEVELS)
 
     @staticmethod
     def exact_effective_weight(value: Any) -> int:
@@ -800,10 +846,10 @@ class NeuralSubstrate:
     ):
         self.space = HypervectorSpace(dimensions, seed)
         self.neurons: Dict[str, Dict[str, Any]] = _RevisionedNodes()
-        self.neuron_vectors = PackedTernaryVectors(dimensions, seed=seed)
+        self.neuron_vectors = self.VECTOR_CLASS(dimensions, seed=seed)
         self.assemblies: List[Dict[str, Any]] | PagedAssemblyView = []
         self.assembly_vectors = PackedTernaryVectorView(self.neuron_vectors)
-        self.synapses: MutableMapping[str, Dict[str, Any]] = _RevisionedSynapses()
+        self.synapses: MutableMapping[str, Dict[str, Any]] = self._new_synapse_mapping()
         self._recall_graph_cache: Optional[
             Tuple[
                 Tuple[int, int, int, int],
@@ -906,7 +952,7 @@ class NeuralSubstrate:
             if resource_policy is not None
             else {"disk_reserve": reserve, "memory_reserve": reserve}
         )
-        paged = PagedPackedVectors(
+        paged = self.PAGED_VECTOR_CLASS(
             destination,
             self.space.dimensions,
             seed=source.seed,
@@ -1536,7 +1582,7 @@ class NeuralSubstrate:
                 )
                 if synapse is None:
                     continue
-                effective = sum(synapse_contribution(contact) * self.effective_eligibility(contact)
+                effective = sum(self._synapse_contribution(contact) * self.effective_eligibility(contact)
                     for contact in self._parallel_synapse_records(synapse))
                 if effective == 0:
                     continue
@@ -1613,11 +1659,11 @@ class NeuralSubstrate:
         synapse["stability"] = min(20.0, float(synapse.get("stability", 0.0)) + 0.01)
         local_rate = float(synapse.get("plasticity", 1.0)) / (1.0 + float(synapse["stability"]))
         timing = max(-1.0, min(1.0, self._signed_eligibility(synapse) * 0.8 + amount * local_rate))
-        value = synapse_contribution(synapse)
+        value = self._synapse_contribution(synapse)
         direction = 1 if timing >= 0.25 else -1 if timing <= -0.25 else 0
         if not created and direction:
             desired = value + direction
-            if abs(desired) <= 16:
+            if abs(desired) <= self.CONNECTION_STRENGTH_LEVELS:
                 synapse["effective_weight"] = 1 if desired > 0 else -1 if desired < 0 else 0
                 synapse["connection_strength"] = max(1, abs(desired))
             else:
@@ -1733,7 +1779,8 @@ class NeuralSubstrate:
         labels_override: Optional[Sequence[str]] = None,
         vector_override: Optional[torch.Tensor] = None,
     ) -> Tuple[Dict[str, Any], torch.Tensor, bool]:
-        if isinstance(self.assemblies, PagedAssemblyView) and retain_source_text:
+        if (isinstance(self.assemblies, PagedAssemblyView) and retain_source_text
+                and not getattr(self.assemblies.index, "supports_retained_source_text", False)):
             raise ValueError("paged assembly metadata cannot retain raw source text")
         labels = (
             [
@@ -2416,7 +2463,7 @@ class NeuralSubstrate:
 
         revision: Optional[Tuple[int, int, int, int]] = None
         if isinstance(self.neurons, _RevisionedNodes) and isinstance(
-            self.synapses, (_RevisionedSynapses, LazyPersistedSynapses)
+            self.synapses, (self.SYNAPSE_CLASS, LazyPersistedSynapses)
         ):
             revision = (
                 id(self.neurons),
@@ -2442,7 +2489,7 @@ class NeuralSubstrate:
                 (
                     str(synapse["source_id"]),
                     str(synapse["target_id"]),
-                    synapse_contribution(synapse),
+                    self._synapse_contribution(synapse),
                 )
                 for synapse in self.synapses.values()
             )
@@ -2726,76 +2773,100 @@ class NeuralSubstrate:
         }
         return signal, recalled
 
+    def _prepare_paged_recall_graph(self, reserve=None, *, cancelled=None):
+        """Prepare the existing exact derived graph on its serialized owner.
+
+        Concurrent read-only consumers borrow this graph's immutable revision;
+        they never rebuild it or install observers on the shared source.
+        """
+        from .paged_recall_graph import PagedRecallGraph
+        if reserve is None:
+            reserve = _paged_recall_reserve(self, cancelled, "native recall graph preparation stopped")
+        synapse_revision = getattr(self.synapses, "graph_revision", None)
+        neuron_revision = getattr(self.neurons, "graph_revision", None)
+        graph_stamp = (id(self.synapses), id(self.neurons))
+        cached = getattr(self, "_paged_recall_graph", None)
+        if cached is not None and getattr(cached[1], "_file_owner", None) is not None:
+            cached[1]._file_owner.set_cancelled(cancelled)
+        if synapse_revision is not None and neuron_revision is not None and cached is not None and cached[0] == graph_stamp:
+            previous = cached[1]
+            if type(previous) is PagedRecallGraph and previous._file_owner is None:
+                live_reserve = reserve
+                if cancelled is not None and type(reserve) is not _RecallRequestReserve:
+                    live_reserve = _RecallRequestReserve(reserve, cancelled, "native recall graph preparation stopped")
+                if previous.refresh(self.synapses, self.neurons, reserve=live_reserve):
+                    return previous
+            elif previous.refresh(self.synapses, self.neurons):
+                return previous
+        factory = getattr(self.assemblies.index, "scratch_owner_factory", None)
+        owned_factory = None if factory is None else lambda kind: factory(kind, cancelled=cancelled)
+        graph = PagedRecallGraph(getattr(self.assemblies.index, "recall_directory", self.assemblies.index.path.parent / "recall"), reserve=reserve,
+            strength_levels=self.CONNECTION_STRENGTH_LEVELS,
+            scratch_owner_factory=owned_factory)
+        try:
+            edges = (self.synapses.iter_weighted_edge_records() if isinstance(self.synapses, LazyPersistedSynapses)
+                else ((str(identifier), str(value["source_id"]), str(value["target_id"]), self._synapse_contribution(value))
+                    for identifier, value in self.synapses.items()))
+            graph.load(edges, node_exists=lambda identifier: identifier in self.neurons,
+                synapse_revision=synapse_revision, neuron_revision=neuron_revision,
+                read_stores=(self.neurons,), cancelled=cancelled,
+                node_exists_many=(lambda identifiers: self.neurons.contains_many(identifiers,
+                    expected_graph_revision=neuron_revision)) if isinstance(self.neurons, PagedNeuronMetadata) else None)
+        except BaseException:
+            graph.close()
+            raise
+        if graph._file_owner is None and type(reserve) is _RecallRequestReserve:
+            graph.reserve = reserve.journal  # Never queue mutations under an old request's Stop.
+        if isinstance(self.synapses, (self.SYNAPSE_CLASS, LazyPersistedSynapses)):
+            self.synapses._recall_graph_observer = graph.queue_change
+        if isinstance(self.neurons, (_RevisionedNodes, PagedNeuronMetadata)):
+            self.neurons._recall_graph_observer = graph.queue_membership_change
+        self._paged_recall_graph = (graph_stamp, graph)
+        return graph
+
     def _recall_vector_paged(
         self, cue: torch.Tensor, *, workspace_slots: Optional[int], record_activity: bool,
-        cancelled=None,
+        cancelled=None, _qualify_source_counts=None,
     ):
         from .paged_recurrent_spreading import PagedRecurrentState
-        from .paged_recall_graph import PagedRecallGraph
         provider = PagedAssemblyVectorProvider(self.assemblies.index, self.neuron_vectors)
         prepared = prepare_exact_paged_similarity(
             provider, cue, page_size=self.assemblies.page_size, workspace_slots=workspace_slots,
+            cancelled=cancelled if getattr(self.assemblies.index, "scratch_owner_factory", None) is not None else None,
         )
         if prepared.summary.positive_count == 0:
             provider.assert_unchanged(prepared.summary.snapshot_id)
             return cue, []
         initial_graph_revision = getattr(self.synapses, "graph_revision", None)
         initial_neuron_revision = getattr(self.neurons, "graph_revision", None)
-        source_reference = weakref.ref(self)
-        def reserve(size: int, operation: str) -> bool:
-            # Corpus/frontier bytes live on disk, not in an equally large
-            # resident mirror. Charge the actual SQLite write envelope and
-            # only the bounded per-connection RAM window.
-            if cancelled is not None and cancelled():
-                raise InterruptedError("native paged recurrent recall cancelled at a resource boundary")
-            source = source_reference()
-            if source is None:
-                raise RuntimeError("paged recurrent execution source is closed")
-            index = source.assemblies.index
-            index._reserve_disk(size, operation)
-            index._reserve_memory(320 * 1024, operation)
-            if getattr(index, "_disk_reserve", None) is None:
-                source._check_growth(min(size, 320 * 1024))
-            return True
-        state = PagedRecurrentState(self.assemblies.index.path.parent / "recall", reserve=reserve)
+        reserve = _paged_recall_reserve(self, cancelled,
+            "native paged recurrent recall cancelled at a resource boundary")
+        factory = getattr(self.assemblies.index, "scratch_owner_factory", None)
+        owned_factory = None if factory is None else lambda kind: factory(kind, cancelled=cancelled)
+        state = PagedRecurrentState(getattr(self.assemblies.index, "recall_directory", self.assemblies.index.path.parent / "recall"), reserve=reserve,
+            strength_levels=self.CONNECTION_STRENGTH_LEVELS,
+            scratch_owner_factory=owned_factory)
+        count_policy, outgoing_floor = None, None
         try:
-            graph_stamp = (id(self.synapses), id(self.neurons))
-            graph_cached = getattr(self, "_paged_recall_graph", None)
-            if (
-                initial_graph_revision is None or initial_neuron_revision is None
-                or graph_cached is None or graph_cached[0] != graph_stamp
-                or not graph_cached[1].refresh(self.synapses, self.neurons)
-            ):
-                graph = PagedRecallGraph(self.assemblies.index.path.parent / "recall", reserve=reserve)
-                try:
-                    edges = (
-                        self.synapses.iter_weighted_edge_records() if isinstance(self.synapses, LazyPersistedSynapses)
-                        else ((str(identifier), str(value["source_id"]), str(value["target_id"]),
-                               synapse_contribution(value))
-                              for identifier, value in self.synapses.items())
-                    )
-                    graph.load(edges, node_exists=lambda identifier: identifier in self.neurons,
-                               synapse_revision=initial_graph_revision, neuron_revision=initial_neuron_revision,
-                               read_stores=(self.neurons,), cancelled=cancelled,
-                               node_exists_many=(
-                                   (lambda identifiers: self.neurons.contains_many(
-                                       identifiers, expected_graph_revision=initial_neuron_revision))
-                                   if isinstance(self.neurons, PagedNeuronMetadata) else None
-                               ))
-                except BaseException:
-                    graph.close()
-                    raise
-                if isinstance(self.synapses, (_RevisionedSynapses, LazyPersistedSynapses)):
-                    self.synapses._recall_graph_observer = graph.queue_change
-                if isinstance(self.neurons, (_RevisionedNodes, PagedNeuronMetadata)):
-                    self.neurons._recall_graph_observer = graph.queue_membership_change
-                self._paged_recall_graph = (graph_stamp, graph)
-            else:
-                graph = graph_cached[1]
+            graph = self._prepare_paged_recall_graph(reserve, cancelled=cancelled)
             state.use_graph(graph)
             state.load_seeds((match.assembly_id, float(match.score)) for match in prepared.iter_matches())
             provider.assert_unchanged(prepared.summary.snapshot_id)
-            state.settle(slots=prepared.summary.workspace_slots, adaptive_floor=prepared.summary.adaptive_floor)
+            if _qualify_source_counts is True and factory is None:
+                from .recall_source_counts import native_ordinary_recall_policy
+                count_policy = native_ordinary_recall_policy(self.assemblies.index)
+            elif (_qualify_source_counts is None and factory is None and cancelled is None
+                    and 8000 <= state.eligible_edges <= 24576 and 256 <= state.seed_count <= 1024):
+                # Do not even import optional machinery for small frontiers.
+                from .recall_source_counts import AUTO_OUTGOING_FLOOR, automatic_ordinary_recall_policy
+                count_policy = automatic_ordinary_recall_policy(self.assemblies.index, graph, state, cancelled)
+                outgoing_floor = AUTO_OUTGOING_FLOOR
+            if count_policy is not None:
+                state.settle(slots=prepared.summary.workspace_slots, adaptive_floor=prepared.summary.adaptive_floor,
+                    _source_counts_policy=count_policy, _source_counts_stopped=cancelled,
+                    _automatic_outgoing_floor=outgoing_floor)
+            else:
+                state.settle(slots=prepared.summary.workspace_slots, adaptive_floor=prepared.summary.adaptive_floor)
             signal_sum = F.normalize(cue.float(), dim=0).clone()
             signal_weight = 1.0
             for assembly_id, score in state.iter_activation(positive_only=True):
@@ -2833,30 +2904,48 @@ class NeuralSubstrate:
                 "activationCount": len(recalled), "allEligibleAssembliesIncluded": True,
             }
             return signal_sum / max(signal_weight, 1e-8), recalled
-        except BaseException:
-            state.close()
+        except BaseException as operation:
+            if count_policy is not None or _qualify_source_counts is True and factory is None:
+                pending = getattr(operation, "cleanup_retirement_owner", None) is state
+                if not pending:
+                    try: state.close()
+                    except BaseException as cleanup:
+                        pending = True
+                        try:
+                            if getattr(operation, "cleanup_error", None) is None: operation.cleanup_error = cleanup
+                            operation.cleanup_retirement_owner = state
+                            if getattr(operation, "retirement_owner", None) is None: operation.retirement_owner = state
+                        except BaseException: pass
+                if pending: self.__dict__.setdefault("_ordinary_recall_frontier_retirements", []).append(state)
+            else:
+                state.close()
             raise
 
     def release_paged_recall_scratch(self) -> None:
         """Release disposable graph/frontier files only at runtime shutdown."""
 
+        pending = getattr(self, "_ordinary_recall_frontier_retirements", None)
+        while pending:
+            pending[0].close()
+            pending.pop(0)
+        self.__dict__.pop("_ordinary_recall_frontier_retirements", None)
         state = getattr(self, "_last_recall_paged_state", None)
         graph = getattr(self, "_paged_recall_graph", None)
         idle = getattr(self, "_paged_idle_selector", None)
-        self._paged_idle_selector = None
-        self._last_recall_paged_state = None
-        self._paged_recall_graph = None
         if state is not None:
             state.close()
+            if self._last_recall_paged_state is state: self._last_recall_paged_state = None
         if idle is not None:
             idle.close()
+            if self._paged_idle_selector is idle: self._paged_idle_selector = None
         if graph is not None:
             owner = graph[1]
+            owner.close()
             for source in (self.neurons, self.synapses):
                 observer = getattr(source, "_recall_graph_observer", None)
                 if getattr(observer, "__self__", None) is owner:
                     del source._recall_graph_observer
-            owner.close()
+            if self._paged_recall_graph is graph: self._paged_recall_graph = None
 
     def record_recall_activity(
         self, recalled: Sequence[Mapping[str, Any]]
@@ -3077,7 +3166,7 @@ class NeuralSubstrate:
                 timing -= weight * pressure
                 if weight * timing <= -0.25:
                     timing += weight * 0.25
-                    magnitude = synapse_strength(synapse) - 1
+                    magnitude = self._synapse_strength(synapse) - 1
                     synapse["connection_strength"] = max(1, magnitude)
                     if magnitude == 0:
                         weight = 0
@@ -5930,3 +6019,7 @@ class LazyPersistedSynapses(MutableMapping[str, Dict[str, Any]]):
 # Source compatibility only.  The stable engine imports ``NeuralSubstrate``;
 # external beta checkpoints remain intentionally incompatible.
 ConceptMemory = NeuralSubstrate
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+_register_pure_helpers(globals())

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { HardwareTier } from "../shared/types";
+import type { StandardHardwareTier as HardwareTier } from "../shared/types";
 import type { EngineSupervisor } from "./engineSupervisor";
 
 export const NATIVE_COMPUTE_PROFILE_FORMAT = "omni-bounded-packed-projection-compute-profile";

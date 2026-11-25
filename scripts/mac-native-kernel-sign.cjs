@@ -1,12 +1,20 @@
 // Keep the standard electron-builder signer, including its identity, retry,
 // entitlements, hardened-runtime and subsequent notarization behavior.
-const { realpath } = require("node:fs/promises");
+const { lstat, realpath } = require("node:fs/promises");
 const { realpathSync } = require("node:fs");
 const { join, resolve, relative, isAbsolute } = require("node:path");
 const { execFile, execFileSync } = require("node:child_process");
 const { promisify } = require("node:util");
 
 const executeFile = promisify(execFile);
+const basicLibraries = ["omni_basic_radix3_kernel.dylib", "omni_basic_radix3_tables_kernel.dylib",
+  "omni_basic_radix3_gains_kernel.dylib", "omni_basic_radix3_convolution_kernel.dylib"];
+const visionLibrary = "omni_basic_radix3_convolution_vision_kernel.dylib";
+const visionManifest = "basic-convolution-vision-manifest.json";
+const basicCpuWorkerLibrary = "omni_basic_radix3_workers_kernel.dylib";
+const basicCpuWorkerManifest = "basic-cpu-workers-manifest.json";
+const swigluLibrary = "omni_standard_cpu_swiglu.dylib";
+const swigluManifest = "standard-cpu-swiglu-manifest.json";
 
 function contained(root, path) {
   const value = relative(root, path);
@@ -19,6 +27,39 @@ function checkedFinalization(stdout) {
       report.nativeKernels.some(value => value.compiledPayloadUnchanged !== true ||
         !/^[a-f0-9]{64}$/.test(value.sha256 || ""))) {
     throw new Error("macOS native kernel finalization did not verify both compiled payloads");
+  }
+  if (!Array.isArray(report.ultraNativeKernels) || report.ultraNativeKernels.length !== 2 ||
+      report.ultraNativeKernels.some(value => value.compiledPayloadUnchanged !== true ||
+        !/^[a-f0-9]{64}$/.test(value.sha256 || ""))) {
+    throw new Error("macOS Ultra kernel finalization did not verify both separate ABI2 payloads");
+  }
+  if (!Array.isArray(report.basicNativeKernels) || report.basicNativeKernels.length !== 4 ||
+      report.basicNativeKernels.some((entry, index) => entry?.abi !== 3 + index ||
+        !Array.isArray(entry.copies) || entry.copies.length !== 2 || entry.copies.some(value =>
+          value?.compiledPayloadUnchanged !== true || !/^[a-f0-9]{64}$/.test(value?.sha256 || "")))) {
+    throw new Error("macOS Basic finalization did not verify both copies of ABI3/4/5/6");
+  }
+  const vision = report.basicVisionForward;
+  if (!vision || typeof vision.available !== "boolean" || !Array.isArray(vision.copies) ||
+      vision.copies.length !== (vision.available ? 2 : 0) ||
+      vision.copies.some(value => value?.architecture !== "arm64" || value.compiledPayloadUnchanged !== true ||
+        !/^[a-f0-9]{64}$/.test(value.sha256 || "") || !/^[a-f0-9]{64}$/.test(value.sourceSha256 || ""))) {
+    throw new Error("macOS Basic vision finalization did not verify its optional compiler pair");
+  }
+  const basicCpuWorkers = report.basicCpuWorkers;
+  if (!basicCpuWorkers || typeof basicCpuWorkers.available !== "boolean" || !Array.isArray(basicCpuWorkers.copies) ||
+      basicCpuWorkers.copies.length !== (basicCpuWorkers.available ? 2 : 0) ||
+      basicCpuWorkers.copies.some(value => value?.architecture !== "arm64" || value.compiledPayloadUnchanged !== true ||
+        !/^[a-f0-9]{64}$/.test(value.sha256 || "") || !/^[a-f0-9]{64}$/.test(value.sourceSha256 || "") ||
+        !/^[a-f0-9]{64}$/.test(value.stockSourceSha256 || ""))) {
+    throw new Error("macOS Basic CPU worker finalization did not verify its optional compiler pair and both sources");
+  }
+  const swiglu = report.standardCpuSwiGLU;
+  if (swiglu && (typeof swiglu.available !== "boolean" || !Array.isArray(swiglu.copies) ||
+      swiglu.copies.length !== (swiglu.available ? 2 : 0) ||
+      swiglu.copies.some(value => value?.architecture !== "arm64" || value.compiledPayloadUnchanged !== true ||
+        !/^[a-f0-9]{64}$/.test(value.sha256 || "") || !/^[a-f0-9]{64}$/.test(value.sourceSha256 || "")))) {
+    throw new Error("macOS Standard CPU SwiGLU finalization did not verify its optional compiler pair");
   }
   return report;
 }
@@ -37,16 +78,36 @@ function finalizeAppNativeKernelsSync(app, execute = execFileSync) {
   return checkedFinalization(output);
 }
 
-async function createNativeKernelSignOptions(options, { resolveReal = realpath, resolveFile = realpathSync, finalize = finalizeAppNativeKernelsSync } = {}) {
+async function createNativeKernelSignOptions(options, { resolveReal = realpath, resolveFile = realpathSync,
+  inspectFile = lstat, finalize = finalizeAppNativeKernelsSync } = {}) {
   if (options.platform !== "darwin" || typeof options.app !== "string" || !options.app.endsWith(".app")) {
     throw new Error("Native kernel signing requires its exact macOS app root");
   }
   const root = await resolveReal(resolve(options.app));
   const resources = join(root, "Contents", "Resources");
-  const libraries = await Promise.all([
-    join(resources, "engine", "omni_core", "native", "omni_packed_kernel.dylib"),
-    join(resources, "engine-runtime", "_internal", "omni_core", "native", "omni_packed_kernel.dylib")
-  ].map(path => resolveReal(path)));
+  const moduleRoots = [join(resources, "engine", "omni_core"),
+    join(resources, "engine-runtime", "_internal", "omni_core")];
+  async function completePair(library, manifest, name) {
+    const paths = moduleRoots.flatMap(module => [join(module, "native", library), join(module, "native", manifest)]);
+    const present = await Promise.all(paths.map(async path => {
+      try {
+        if (!(await inspectFile(path)).isFile()) throw new Error(`${name} signing needs regular compiler pairs`);
+        return true;
+      } catch (error) {
+        if (error?.code === "ENOENT") return false;
+        throw error;
+      }
+    }));
+    const all = present.every(Boolean);
+    if (!all && present.some(Boolean)) throw new Error(`${name} signing requires both complete copies`);
+    return all;
+  }
+  const hasVision = await completePair(visionLibrary, visionManifest, "Basic vision");
+  const hasSwiGLU = await completePair(swigluLibrary, swigluManifest, "Standard CPU SwiGLU");
+  const hasBasicCpuWorkers = await completePair(basicCpuWorkerLibrary, basicCpuWorkerManifest, "Basic CPU worker");
+  const libraries = await Promise.all(["omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib", ...basicLibraries,
+    ...(hasVision ? [visionLibrary] : []), ...(hasSwiGLU ? [swigluLibrary] : []), ...(hasBasicCpuWorkers ? [basicCpuWorkerLibrary] : [])]
+    .flatMap(library => moduleRoots.map(module => resolveReal(join(module, "native", library)))));
   if (libraries.some(path => !contained(root, path))) throw new Error("Native kernel signer encountered a foreign library root");
   const signedChildren = new Set();
   let rootSeen = false;
@@ -67,6 +128,15 @@ async function createNativeKernelSignOptions(options, { resolveReal = realpath, 
         }
         const result = finalize(root);
         if (result && typeof result.then === "function") throw new Error("Native kernel finalization must finish synchronously before the outer seal");
+        if (result?.basicVisionForward && result.basicVisionForward.available !== hasVision) {
+          throw new Error("Basic vision signing and compiler pair finalization disagree");
+        }
+        if ((result?.basicCpuWorkers?.available ?? false) !== hasBasicCpuWorkers) {
+          throw new Error("Basic CPU worker signing and compiler pair finalization disagree");
+        }
+        if ((result?.standardCpuSwiGLU?.available ?? false) !== hasSwiGLU) {
+          throw new Error("Standard CPU SwiGLU signing and compiler pair finalization disagree");
+        }
         rootSeen = true;
       } else if (libraries.includes(path)) {
         signedChildren.add(path);

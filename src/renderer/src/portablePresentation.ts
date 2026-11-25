@@ -11,3 +11,16 @@ export function applyPortablePresentationOnce(status: PortableWorkspaceStatus,
   const presentation = checkedPortablePresentation(status.presentation);
   apply(presentation); storage.setItem(key, status.settingsSha256); return true;
 }
+
+/** Revisioned Main owners acknowledge the write before consuming the same
+ * one-time restore marker. The existing synchronous helper remains unchanged. */
+export async function applyPortablePresentationOnceAsync(status: PortableWorkspaceStatus,
+  storage: Pick<Storage, "getItem" | "setItem">, apply: (value: PortablePresentationSettings) => Promise<boolean>): Promise<boolean> {
+  if (!status.portable || !status.presentation || !status.workspaceId || !status.settingsSha256) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(status.workspaceId) || !/^[a-f0-9]{64}$/.test(status.settingsSha256))
+    throw new Error("Portable presentation has no verified workspace/settings binding.");
+  const key = `omni.portable.presentation.${status.workspaceId}`;
+  if (storage.getItem(key) === status.settingsSha256) return false;
+  if (!await apply(checkedPortablePresentation(status.presentation))) return false;
+  storage.setItem(key, status.settingsSha256); return true;
+}

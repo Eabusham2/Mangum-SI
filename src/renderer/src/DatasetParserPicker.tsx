@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   PLUGIN_TRAINING_PARSER_CAPABILITY,
   type PluginTrainingFormatSelection,
@@ -171,17 +171,18 @@ export function DatasetParserPicker({ model, disabled = false }: {
   model: DatasetParserPickerModel;
   disabled?: boolean;
 }) {
+  const statusId = useId();
   const value = model.selection ? datasetParserCandidateKey(model.selection) : "";
   const selected = model.candidates.find(candidate => matchesSelection(model.selection, candidate.selection));
   return <label className="ingest-policy dataset-parser-picker" style={{ flexWrap: "wrap" }}>
     <span style={{ flex: "1 1 240px", minWidth: 0 }}>
       <strong>Parser for the next file or folder</strong>
-      <small id="dataset-parser-status" role="status">{model.status}</small>
+      <small id={statusId} role="status">{model.status}</small>
       {selected ? <small title={selected.selection.contentSha256}>
         {selected.pluginName} · {selected.formatTitle} · {selectors(selected)} · SHA-256 {selected.selection.contentSha256.slice(0, 12)}…
       </small> : null}
     </span>
-    <select aria-label="Parser for the next dataset manifest" aria-describedby="dataset-parser-status"
+    <select aria-label="Parser for the next dataset manifest" aria-describedby={statusId}
       value={value} disabled={disabled || model.loading} style={{ flex: "1 1 240px", minWidth: 0, maxWidth: "100%" }}
       onChange={event => model.select(datasetParserSelectionForKey(event.currentTarget.value, model.candidates))}>
       <option value="">Automatic · built-in or reviewed file format</option>

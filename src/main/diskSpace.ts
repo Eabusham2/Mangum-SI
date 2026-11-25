@@ -2,9 +2,8 @@ import { statfs } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { DiskSpaceTelemetry } from "../shared/types";
 
-export const MANDATORY_FREE_DISK_BYTES = 20 * 1024 ** 3;
-const GIB = 1024 ** 3;
-const MIB = 1024 ** 2;
+/** Compatibility export: no mandatory leftover-space floor is imposed. */
+export const MANDATORY_FREE_DISK_BYTES = 0;
 
 export interface DiskSpaceComponents {
   selectedDatasetBytes?: number;
@@ -37,28 +36,12 @@ function safeBytes(value: unknown): number {
 }
 
 /**
- * Local brain storage keeps the user-requested twenty-GiB minimum on every
- * volume. Platform/operation headroom may increase it, never lower it. RAM's
- * device-specific OS reserve is a separate policy. A volume too small for this
- * reserve must report a resource pause rather than silently shrink the floor.
+ * Storage uses the actual projected physical writes plus an explicitly chosen
+ * user reserve, if any. Platform size, an operation's size and the RAM reserve
+ * must not silently introduce a different leftover-space requirement.
  */
 export function adaptiveDiskReserve(input: DiskReservePolicyInput): number {
-  const total = safeBytes(input.diskTotalBytes);
-  const platformName = String(input.platform ?? process.platform).toLowerCase();
-  const mobile = platformName === "android" || platformName === "ios";
-  const proportional = Math.ceil(total * (mobile ? 0.04 : 0.05));
-  const base = mobile
-    ? Math.min(2 * GIB, Math.max(256 * MIB, proportional))
-    : Math.min(MANDATORY_FREE_DISK_BYTES, Math.max(GIB, proportional));
-  const amplificationMargin = Math.min(
-    mobile ? 512 * MIB : 2 * GIB,
-    Math.ceil(safeBytes(input.operationWriteBytes) * 0.05)
-  );
-  return Math.max(
-    MANDATORY_FREE_DISK_BYTES,
-    safeBytes(input.userMinimumReserveBytes),
-    base + amplificationMargin
-  );
+  return safeBytes(input.userMinimumReserveBytes);
 }
 
 /**
@@ -84,7 +67,7 @@ export function calculateDiskSpaceReport(input: {
         diskFreeBytes,
         operationWriteBytes: input.components?.operationWriteBytes
       })
-    : Math.max(MANDATORY_FREE_DISK_BYTES, safeBytes(input.mandatoryReserveBytes));
+    : safeBytes(input.mandatoryReserveBytes);
   const selectedDatasetBytes = safeBytes(
     input.components?.selectedDatasetBytes
   );
@@ -105,11 +88,9 @@ export function calculateDiskSpaceReport(input: {
     maximumWorkingMemorySpillBytes,
     futureGrowthBytes,
     operationWriteBytes
-  ].reduce((sum, value) => Math.min(Number.MAX_SAFE_INTEGER, sum + value), 0);
-  const projectedRemainingBytes = Math.max(
-    0,
-    diskFreeBytes - projectedPhysicalWriteBytes
-  );
+  ].reduce((sum, value) => sum + BigInt(value), 0n);
+  const remaining = BigInt(diskFreeBytes) - projectedPhysicalWriteBytes;
+  const projectedRemainingBytes = remaining > 0n ? Number(remaining) : 0;
   const projectedAboveReserveBytes = Math.max(
     0,
     projectedRemainingBytes - mandatoryReserveBytes
@@ -132,7 +113,9 @@ export function calculateDiskSpaceReport(input: {
     operationWriteBytes,
     projectedRemainingBytes,
     projectedAboveReserveBytes,
-    paused: projectedRemainingBytes <= mandatoryReserveBytes
+    // Compare the actual requirement, not the display's zero-clamped remainder:
+    // exact fits are valid, but an oversized write must never look like a fit.
+    paused: projectedPhysicalWriteBytes + BigInt(mandatoryReserveBytes) > BigInt(diskFreeBytes)
   };
 }
 
@@ -149,7 +132,9 @@ export class DiskReservePauseError extends Error {
 
   constructor(diskSpace: DiskSpaceTelemetry) {
     super(
-      `This operation would enter the mandatory ${diskSpace.mandatoryReserveBytes.toLocaleString()}-byte free-space reserve.`
+      diskSpace.mandatoryReserveBytes > 0
+        ? `There is not enough free disk space for this operation while preserving your ${diskSpace.mandatoryReserveBytes.toLocaleString()}-byte reserve.`
+        : "There is not enough free disk space for this operation's projected physical writes."
     );
     this.name = "DiskReservePauseError";
     this.diskSpace = diskSpace;

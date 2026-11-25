@@ -7,6 +7,7 @@ import "./automationWorkspace.css";
 import { ActionCanvasEditor } from "./ActionCanvasEditor";
 import { actionCanvasProgram } from "./actionCanvas";
 import { workspaceReadStatus } from "./workspaceReadStatus";
+import { useWorkspaceDomIds } from "./WorkspaceDomScope";
 
 interface PendingAction { invocation: ToolInvocation; result: ToolExecutionResult; step?: AutomationStepReceipt }
 const emptyPage = <T,>(): AutomationPage<T> => ({ entries: [], total: 0 });
@@ -18,6 +19,7 @@ const terminalRuns = new Set(["stopped", "complete"]);
 export function AutomationWorkspace({ brainId, scheduleToEdit, onScheduleEditFinished, onToast }: {
   brainId: string; scheduleToEdit?: ScheduleRecord; onScheduleEditFinished?(): void; onToast?(message: string): void;
 }) {
+  const domId = useWorkspaceDomIds();
   const [snapshot, setSnapshot] = useState<AutomationWorkspaceSnapshot>();
   const [definitions, setDefinitions] = useState<AutomationPage<AutomationDefinition>>(emptyPage);
   const [runs, setRuns] = useState<AutomationPage<AutomationRun>>(emptyPage);
@@ -136,13 +138,13 @@ export function AutomationWorkspace({ brainId, scheduleToEdit, onScheduleEditFin
   const canvasProgram = actionCanvasProgram(editor);
   const approvingNested = approval?.invocation.toolId === "studio.automation" && approval.invocation.action === "approve";
   const reviewingEffects = approval?.invocation.toolId === "studio.automation" && approval.invocation.action === "review";
-  return <section className="automation-workspace" aria-labelledby="automation-title">
-    <header><div><h2 id="automation-title">Action files</h2><p>Reusable steps run independently of the brain. Each effect uses current tool access.</p></div><button type="button" disabled={busy} onClick={() => void refresh()}>Refresh</button></header>
+  return <section className="automation-workspace" aria-labelledby={domId("automation-title")}>
+    <header><div><h2 id={domId("automation-title")}>Action files</h2><p>Reusable steps run independently of the brain. Each effect uses current tool access.</p></div><button type="button" disabled={busy} onClick={() => void refresh()}>Refresh</button></header>
     {snapshot ? <small>{snapshot.counts.definitions} {snapshot.counts.definitions === 1 ? "file" : "files"} · {snapshot.counts.activeRuns} active runs · {snapshot.counts.reviewRequired} need review. The app must remain running.</small> : <p role="status">{workspaceReadStatus(Boolean(window.omni?.automation), Boolean(error), {
       pending: "Reading saved action files…", unavailable: "Saved action files are unavailable. Use Refresh to try again.",
       disconnected: "Saved action files are unavailable without the desktop connection." })}</p>}
     {error ? <p className="automation-error" role="alert" ref={errorRegion} tabIndex={-1}>{error}</p> : null}
-    {approval ? <section className="automation-approval" ref={approvalRegion} tabIndex={-1} aria-labelledby="automation-approval-title"><h3 id="automation-approval-title">Review this exact request</h3>
+    {approval ? <section className="automation-approval" ref={approvalRegion} tabIndex={-1} aria-labelledby={domId("automation-approval-title")}><h3 id={domId("automation-approval-title")}>Review this exact request</h3>
       <p>{approvingNested ? approval.step?.invocation?.toolId ?? approval.invocation.toolId : approval.invocation.toolId} · {approvingNested ? approval.step?.invocation?.action ?? approval.invocation.action : approval.invocation.action}</p>
       {reviewingEffects ? <><strong>{approval.invocation.arguments.resolution === "skip" ? "Skip the uncertain step; do not run it again." : "Authorize a new attempt after explicit Resume; it may repeat prior effects."}</strong><p>{String(approval.invocation.arguments.reason ?? "")}</p><p>The previous attempt is evidence, not a new tool request.</p></> : <pre>{JSON.stringify(approvingNested ? approval.step?.invocation?.arguments ?? approval.invocation.arguments : approval.invocation.arguments, null, 2)}</pre>}
       <details><summary>Exact control request & retained receipt</summary><pre>{JSON.stringify({ invocation: approval.invocation, step: approval.step }, null, 2)}</pre></details>

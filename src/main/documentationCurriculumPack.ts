@@ -7,9 +7,33 @@ import executableTrainingParsers from "../../docs/v2/executable-training-parsers
 import managedEnvironments from "../../docs/v2/managed-environments.md?raw";
 import clipboard from "../../docs/v2/clipboard.md?raw";
 import apiTeacherModelDiscovery from "../../docs/v2/api-teacher-model-discovery.md?raw";
+import adobeConnectedApps from "../../docs/v2/adobe-connected-apps.md?raw";
+import administratorAccess from "../../docs/v2/administrator-access.md?raw";
+import modelCatalog from "../../docs/v2/model-catalog.md?raw";
 
-const PACK_ID = "omni-v2-user-documentation-24";
-const PACK_VERSION = 24;
+import brainAbilities from "../../docs/v2/brain-abilities.md?raw";
+import training from "../../docs/TRAINING.md?raw";
+import learning from "../../docs/v2/learning.md?raw";
+import navigation from "../../docs/v2/navigation.md?raw";
+import skillLearning from "../../docs/v2/skill-learning.md?raw";
+import userProfile from "../../docs/v2/USER_PROFILE.md?raw";
+import agentForks from "../../docs/v2/agent-forks.md?raw";
+import agentModelConnections from "../../docs/v2/agents-and-model-connections.md?raw";
+import remoteHosting from "../../docs/v2/remote-hosting.md?raw";
+import calendars from "../../docs/v2/calendars.md?raw";
+import everydayUtilities from "../../docs/v2/everyday-utilities.md?raw";
+import mobileCompanions from "../../docs/v2/mobile-companions.md?raw";
+import backendAddons from "../../docs/v2/trusted-backend-addons.md?raw";
+import mcp from "../../docs/v2/mcp.md?raw";
+import cloudTpu from "../../docs/v2/google-cloud-tpu.md?raw";
+import integratedAccelerators from "../../docs/v2/integrated-accelerators.md?raw";
+import fullAppPlugins from "../../docs/v2/full-app-plugins.md?raw";
+import cooperativeProjection from "../../docs/v2/cooperative-projection.md?raw";
+import eventTriggers from "../../docs/v2/event-triggers.md?raw";
+import appSettings from "../../docs/v2/app-settings.md?raw";
+
+const PACK_ID = "omni-v2-user-documentation-35";
+const PACK_VERSION = 47;
 const LICENSE = "PolyForm-Noncommercial-1.0.0-or-commercial-license";
 const REPOSITORY = "https://github.com/Eabusham2/Omni-AGI";
 
@@ -52,6 +76,7 @@ const documents = [
     path: "docs/v2/plugins.md",
     content: normalizedDocument(plugins)
   },
+  { id: "app-settings", name: "Omni AGI Studio settings through chat", path: "docs/v2/app-settings.md", content: normalizedDocument(appSettings) },
   {
     id: "html-artifacts",
     name: "Omni AGI Studio v2 saved HTML artifact reference",
@@ -81,6 +106,138 @@ const documents = [
     name: "Omni AGI Studio v2 API teacher model discovery reference",
     path: "docs/v2/api-teacher-model-discovery.md",
     content: normalizedDocument(apiTeacherModelDiscovery)
+  },
+  {
+    id: "adobe-connected-apps",
+    name: "Omni AGI Studio v2 Adobe account and document reference",
+    path: "docs/v2/adobe-connected-apps.md",
+    content: normalizedDocument(adobeConnectedApps)
+  },
+  {
+    id: "administrator-access",
+    name: "Omni AGI Studio v2 administrator access reference",
+    path: "docs/v2/administrator-access.md",
+    content: normalizedDocument(administratorAccess)
+  },
+  {
+    id: "model-catalog",
+    name: "Omni AGI Studio v2 maintained model catalog reference",
+    path: "docs/v2/model-catalog.md",
+    content: normalizedDocument(modelCatalog)
+  },
+  {
+    id: "brain-abilities",
+    name: "Omni AGI Studio v2 connected brain abilities and action pathways",
+    path: "docs/v2/brain-abilities.md",
+    content: normalizedDocument(brainAbilities)
+  },
+  {
+    id: "training",
+    name: "Omni AGI Studio v2 source learning and training guide",
+    path: "docs/TRAINING.md",
+    content: normalizedDocument(training)
+  },
+  {
+    id: "learning",
+    name: "Omni AGI Studio v2 learning tasks and evidence guide",
+    path: "docs/v2/learning.md",
+    content: normalizedDocument(learning)
+  },
+  {
+    id: "navigation",
+    name: "Omni AGI Studio v2 workspace navigation guide",
+    path: "docs/v2/navigation.md",
+    content: normalizedDocument(navigation)
+  },
+  {
+    id: "skill-learning",
+    name: "Omni AGI Studio v2 skill material learning guide",
+    path: "docs/v2/skill-learning.md",
+    content: normalizedDocument(skillLearning)
+  },
+  {
+    id: "user-profile",
+    name: "Omni AGI Studio v2 optional user profile guide",
+    path: "docs/v2/USER_PROFILE.md",
+    content: normalizedDocument(userProfile)
+  },
+  {
+    id: "agent-forks",
+    name: "Omni AGI Studio v2 agent forks and allocation guide",
+    path: "docs/v2/agent-forks.md",
+    content: normalizedDocument(agentForks)
+  },
+  {
+    id: "agent-model-connections",
+    name: "Omni AGI Studio agents and model connections guide",
+    path: "docs/v2/agents-and-model-connections.md",
+    content: normalizedDocument(agentModelConnections)
+  },
+  {
+    id: "remote-hosting",
+    name: "Omni AGI Studio v2 remote execution host guide",
+    path: "docs/v2/remote-hosting.md",
+    content: normalizedDocument(remoteHosting)
+  },
+  {
+    id: "google-cloud-tpu",
+    name: "Omni AGI Studio v2 Google Cloud TPU hosting guide",
+    path: "docs/v2/google-cloud-tpu.md",
+    content: normalizedDocument(cloudTpu)
+  },
+  {
+    id: "integrated-accelerators",
+    name: "Omni AGI Studio v2 built-in NPU and APU co-processor guide",
+    path: "docs/v2/integrated-accelerators.md",
+    content: normalizedDocument(integratedAccelerators)
+  },
+  {
+    id: "calendars",
+    name: "Omni AGI Studio v2 calendar connection guide",
+    path: "docs/v2/calendars.md",
+    content: normalizedDocument(calendars)
+  },
+  {
+    id: "everyday-utilities",
+    name: "Omni AGI Studio v2 time location and utility guide",
+    path: "docs/v2/everyday-utilities.md",
+    content: normalizedDocument(everydayUtilities)
+  },
+  {
+    id: "mobile-companions",
+    name: "Omni AGI Studio v2 phone and tablet companion guide",
+    path: "docs/v2/mobile-companions.md",
+    content: normalizedDocument(mobileCompanions)
+  },
+  {
+    id: "trusted-backend-addons",
+    name: "Omni AGI Studio v2 native AI backend extension guide",
+    path: "docs/v2/trusted-backend-addons.md",
+    content: normalizedDocument(backendAddons)
+  },
+  {
+    id: "full-app-plugins",
+    name: "Omni AGI Studio v2 full application plugin SDK",
+    path: "docs/v2/full-app-plugins.md",
+    content: normalizedDocument(fullAppPlugins)
+  },
+  {
+    id: "cooperative-projection",
+    name: "Omni AGI Studio v2 cooperative CPU GPU and accelerator operations",
+    path: "docs/v2/cooperative-projection.md",
+    content: normalizedDocument(cooperativeProjection)
+  },
+  {
+    id: "mcp",
+    name: "Omni AGI Studio v2 connected apps and MCP guide",
+    path: "docs/v2/mcp.md",
+    content: normalizedDocument(mcp)
+  },
+  {
+    id: "event-triggers",
+    name: "Omni AGI Studio v2 authored event watches and same-brain wakeups guide",
+    path: "docs/v2/event-triggers.md",
+    content: normalizedDocument(eventTriggers)
   }
 ] as const;
 

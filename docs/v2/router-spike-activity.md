@@ -1,12 +1,10 @@
 # Real LIF/router spike activity
 
-October15 latest: the primary Brain Map is now one unified whole-brain view;
-the older three-domain-tab evidence below is a source-point history, not the
-current primary navigation. Router observation is a collapsed activity
-drill-down that feeds the same canvas without inventing cross-axis mappings.
-Contact paging remains reachable when its separate map is hidden. See
-whole-brain-inspection.md and whole-brain-map-ui-2026-10-15.md for current
-source/UI boundaries and the controls-only affected check.
+The primary Brain Map is one unified whole-brain view. Router observation
+feeds the same canvas without inventing cross-axis mappings. See
+[whole-brain inspection](whole-brain-inspection.md) and
+[map traversal](whole-brain-multiresolution.md) for source and presentation
+contracts.
 
 ## Source and meaning
 

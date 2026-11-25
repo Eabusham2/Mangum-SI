@@ -85,7 +85,9 @@ describe("actual retained-context capacity contracts, not hardware speed evidenc
     const withGpu = await planner.plan({ mode: "manual", requestedContextTokens: "8192", deviceResources: settings(true) }, options);
     expect(withGpu.context.maximumTokens).toBeGreaterThan(without.context.maximumTokens);
     expect(withGpu.context.evidence.retainedDeviceContextBytes).toBeGreaterThan(0);
-    expect(withGpu.context.evidence.manualCoreRebalance).toBe(true);
+    // This small core already fits: Manual must not force needless core spill
+    // just because a second retained-memory pool was selected.
+    expect(withGpu.context.evidence.manualCoreRebalance).toBe(false);
     expect(withGpu.context.evidence.contextCheckpointReserveBytes).toBeGreaterThan(8192 * 1024);
     expect(withGpu.deviceResources?.executionBlockers).toEqual([]);
     expect(withGpu.deviceResources?.admittedContextMaximumTokens).toBe(withGpu.context.maximumTokens);
@@ -124,14 +126,15 @@ describe("actual retained-context capacity contracts, not hardware speed evidenc
     expect(plan.context.evidence.contextCheckpointReserveBytes).toBeLessThan(60 * GIB);
     expect(plan.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
     expect(plan.context.evidence.contextOffloadBudgetBytes).toBeLessThan(extraBytes);
-    expect(plan.resources.maximumStoragePoolBytes).toBe(70 * GIB);
+    // No fixed 20-GiB reserve: 80 GiB primary +10 GiB distinct allowance.
+    expect(plan.resources.maximumStoragePoolBytes).toBe(90 * GIB);
     expect(plan.allowed, plan.blockers.join("\n")).toBe(true);
     const quota = await planner.plan({ ...request, storagePoolMode: "manual", storagePoolBytes: String(extraBytes) }, options);
     expect(quota.allowed).toBe(false);
     expect(quota.context.maximumTokens).toBeLessThan(plan.context.selectedTokens);
     alias = true;
     const samePhysicalVolume = await planner.plan(request, options);
-    expect(samePhysicalVolume.resources.maximumStoragePoolBytes).toBe(60 * GIB);
+    expect(samePhysicalVolume.resources.maximumStoragePoolBytes).toBe(80 * GIB);
   });
 
   it("existing card elements allow explicit verified storage-only CUDA and keep unknown/XPU disabled with defaults unchanged", () => {

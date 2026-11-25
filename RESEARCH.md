@@ -5,13 +5,12 @@ This ledger maps research ideas to concrete, independently testable parts of Omn
 This ledger describes the v2 native representation and integration boundaries.
 Research inspiration is not a claim of identical training machinery, useful
 learned quality, measured hardware speed or a published application package.
-The current plan, method dispositions and exact evidence are in `docs/v2/`;
-historical implementation audits do not override those recorded boundaries.
+Current method and implementation references are in `docs/v2/`.
 
 | Source | Adopted idea | Omni implementation boundary | Code/license boundary |
 | --- | --- | --- | --- |
 | [LLaMA](https://arxiv.org/abs/2302.13971) | Decoder-only causal language modeling with RMSNorm, rotary positions, and a gated feed-forward path | `OmniDecoder` uses these published architectural ideas at the language boundary while adding its own global workspace, neural substrate, action head, liquid/spiking paths, and continual learning. | Paper-level architecture only; Meta source and weights are not copied, imported, or bundled. |
-| [BitNet b1.58](https://arxiv.org/abs/2402.17764) and [Microsoft BitNet](https://github.com/microsoft/BitNet) | Published ternary-projection ideas, with an explicit Omni training/residency departure | `PackedAdaptiveBitLinear` and the native embedding/convolution/control paths store authoritative packed `{-1, 0, +1}` codes and mutate them directly, not through a resident full-precision master or Adam weight mirror. Bounded temporary derivatives/unpacking, activations, SNN traces and liquid activity are not extra learned weight copies. Physical packing is four trits per byte; no whole-process 1.58-bit or fused BitNet-kernel claim is made. | Omni's trainer is an independent implementation. An ignored developer checkout may be preserved at `.runtime/bitnet-src` for research comparison, but Studio never imports, links, executes, packages, or offers it as a model. The upstream MIT text is preserved in `licenses/BitNet-MIT.txt`. |
+| [BitNet b1.58](https://arxiv.org/abs/2402.17764) and [Microsoft BitNet](https://github.com/microsoft/BitNet) | Published ternary-projection ideas, with an explicit Omni training/residency departure | `PackedAdaptiveBitLinear` and the native embedding/convolution/control paths store authoritative packed `{-1, 0, +1}` codes and mutate them directly, not through a resident full-precision master or Adam weight mirror. Bounded temporary derivatives/unpacking, activations, SNN traces and liquid activity are not extra learned weight copies. Physical packing is four trits per byte; no whole-process 1.58-bit or fused BitNet-kernel claim is made. | Omni's trainer is an independent implementation. Studio never imports, links, executes, packages, or offers upstream BitNet source as a model. The upstream MIT text is preserved in `licenses/BitNet-MIT.txt`. |
 | [snnTorch](https://github.com/jeshraghian/snntorch) | Leaky integrate-and-fire state, recurrent spikes, surrogate-friendly dynamics | A local spiking router controls associative salience. STDP is independently implemented and tested rather than importing snnTorch's learner. | snnTorch source and package are not bundled; its MIT text is preserved in `licenses/snnTorch-MIT.txt`. |
 | [Liquid Time-Constant Networks](https://arxiv.org/abs/2006.04439) and [NCPS](https://github.com/mlech26l/ncps) | Input-dependent continuous-time state and sparse wiring | CfC is the default temporal controller; an LTC-like cell is available for experimental evolution. | Omni's compact cells are independently written from published equations. NCPS source is not vendored; its Apache-2.0 text is preserved in `licenses/NCPS-Apache-2.0.txt`. |
 | [VSA/HDC survey](https://arxiv.org/abs/2111.06077) and [TorchHD](https://github.com/hyperdimensional-computing/torchhd) | High-dimensional binding, bundling, permutation, and approximate recall | V3 neuron/assembly views share an authoritative adaptive packed vector row and typed ternary pathways. Labels/fingerprints and rebuildable indexes are inspection metadata, not a separate answer-memory authority. The cue-to-answer decoder/storage path is removed and matching legacy state is rejected. Useful native recall/generalization is not established by those structures alone. | Paper-level ideas only; TorchHD code and weights are not copied or bundled. |
@@ -30,6 +29,96 @@ historical implementation audits do not override those recorded boundaries.
 | [DFlash2](https://docs.vllm.ai/projects/speculators/en/latest/user_guide/algorithms/dflash2/), [authors' method](https://inco.ai/blog/dflash2/), and [speculative sampling](https://arxiv.org/abs/2211.17192) | Parallel local candidate features, predecessor-conditioned selection, and exact acceptance/positive-residual verification | A separate own packed auxiliary research region shares Omni's embedding/readout. Thirteen focused cases and eighteen paired native decoder comparisons passed their measurement/isolation contract; the serial-verified path was slower and a grown-expert fixture disproved naive one-long-forward verification. **Evaluated, not enabled**; no runtime switch or default change. See `docs/v2/native-drafting.md`. | Independently written method adaptation, not a complete DFlash2 reproduction. No upstream weights/module imported or executed. Pinned upstream MIT notice preserved in `licenses/DFlash-MIT.txt`; sampling equations attributed to Leviathan et al. |
 
 ## Reference-source boundary
+
+### Autonomous whole-task practice: critic-free Terminal-RSI adaptation
+
+[Terminal-RSI v3](https://arxiv.org/html/2610.22192v3) supplies the verified
+discovery, reviewed runbook, fresh execution, and public-demonstration learning
+sequence. `autonomous_practice.py` adds those stages to isolated same-brain RSI
+candidates, with deterministic host-owned JSON/CSV task contracts and actual
+file-state verification. It is not source-code rewriting or a replacement for
+Nap or ordinary learning. Built-in fixtures need no user-authored tests; only
+tasks with independently computable checks receive verified-success labels.
+The actor cannot edit its verifier, read expected answers, or access host
+files, processes, accounts, or network through this private task interface.
+
+Long-horizon credit uses turn-boundary Monte Carlo REINFORCE: terminal outcome
+is credited to sampled decisions throughout the task, without treating tool
+observations as generated policy actions. This corresponds to the zero-value,
+unit-trace special case of the paper's return recursion. There is **no critic,
+PPO, critic warmup, new neural head, or claim to reproduce the full paper's
+actor-critic method**. Only existing route/argument projections learn from
+exactly bound private sampled decisions; their feature-producing core is held
+fixed. Ordinary deterministic action selection is unchanged. Reviewed replay
+uses separately recomputed public-only features, not private runbook inputs.
+
+Independent holdout contracts and fixed sampling seeds are frozen before
+training. Promotion requires more strict task successes without losing a
+baseline success, unchanged non-target owners and architecture, plus existing
+native capability/retention/resource gates. This is a bounded paired outcome
+check, not statistical proof of generalization or a causal explanation of each
+individual decision. Source fences and cancellation remain authoritative.
+No third-party code or weights are copied. Component verification does not
+establish full-brain effectiveness, benchmark gains, or unchanged latency.
+
+### Nap: Sleep objectives applied to existing native parameters
+
+[Sleep v2](https://arxiv.org/abs/2606.03979v2) supplies Nap's on-policy generalized
+knowledge distillation, learning-to-imitate objective, extra-route dreaming,
+independent inner adaptation trials, and ReSTEM-style training on successful
+synthetic trajectories. `engine/omni_core/nap.py` applies those objectives to
+existing native connections in an isolated candidate of the same brain. It
+does not add permanent memory layers, low-rank adapters, or a second deployed
+model, and preserves the existing model structure and projection dimensions.
+Standard and Ultra retain their ordinary native parallel-contact plasticity;
+Basic remains plain ternary. Additional native contacts inside an existing
+owner are not a new Nap layer or an excuse to accept unrelated architecture edits.
+
+This deliberately differs from the paper's placement mechanism: Sleep expands
+low-rank receiver capacity and freezes the pre-existing student weights. Nap
+instead prepares a temporary, source-adapted copy of the same brain, freezes
+that teacher, and transfers its knowledge into the candidate's existing core
+parameters. Only independently evaluated changes may be published. It is a
+direct-native adaptation of the published objectives, not a reproduction of
+the paper's parameter expansion, reset protocol, or continuous wake-gradient
+schedule. Those mechanisms' reported retention results do not transfer
+automatically to this different parameter placement.
+
+Within each explicit Nap, existing native targets are grouped into fast and
+slower update schedules. Whole feed-forward pairs are retained; existing
+attention, bridge and other eligible projections supply the fast group.
+The schedule uses accumulated native gradients and divisible observation
+periods, following the update-frequency distinction in Sleep Equation 2, not
+merely different learning rates. Gradients accumulate while a group's learned
+parameters stay unchanged, then are published through the real native update
+path when due. A final partial window is explicitly flushed, not discarded.
+Grouping and period values are Omni integration choices. The fast-adapted
+teacher's outputs train the slower existing groups; this does not by itself
+prove successful transfer of every fact. Clocks and accumulators are confined
+to the operation and independent trials. Ordinary learning outside Nap is
+unchanged. No learned parameter group is reset or recycled; that remains
+deferred pending transfer-quality and retention testing.
+
+The gradient selector uses [GREATS Algorithm 1](https://openreview.net/pdf?id=232VcN8tSx)
+with the stated identity-Hessian approximation, actual native gradients, greedy
+diversity corrections, and separate uniform draws. Development records guide
+selection and trial rewards; independent final holdouts authorize promotion.
+The same frozen brain provides the semantic judgment used by introspection;
+invalid judgments reject rather than count as successful self-verification.
+Dreaming uses extra-route mixing when the existing brain has eligible expert
+paths. A brain with only its original base path still generates and tests
+synthetic practice through that path; its receipt reports zero extra-expert
+draws instead of inventing a router or silently adding one.
+
+This is an independently written native adaptation of the published methods,
+not Google's source code, weights, experimental checkpoint, or benchmark result.
+Recipe coefficients and sample counts not fixed by the paper are explicit
+integration defaults. Component tests do not establish end-to-end retention,
+response speed, or improvement across arbitrary workloads. Ordinary chat runs
+no additional Nap training loop. The operation's temporary snapshots and
+gradient journals are admitted under RCC; successful publication changes
+existing native parameters. Native plasticity may still affect resource use;
+unchanged latency after learning is not promised.
 
 ### v2 optional execution frameworks
 
@@ -89,10 +178,9 @@ references. See
 
 BitNet, snnTorch, NCPS, TorchHD, DGM, LLaMA, and the other entries above are
 research references, not selectable model families. Preserving a paper,
-license, source URL, or ignored local checkout does not make that source part of
-the product runtime. In particular, `.runtime/bitnet-src` may remain on a
-developer machine for inspection and kernel/file-format comparison; no release
-script, worker import, Build, catalog entry, or `.omni` import may depend on it.
+license or source URL does not make that source part of the product runtime.
+No release script, worker import, Build, catalog entry or `.omni` import depends
+on an upstream research checkout.
 
 ## Deliberate departures
 

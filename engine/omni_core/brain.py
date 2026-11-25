@@ -25,6 +25,7 @@ import wave
 import zipfile
 import zlib
 from contextlib import contextmanager, nullcontext, ExitStack
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
@@ -33,6 +34,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .acceleration import acceleration_enabled
 from .capability_rehearsal import (
     CapabilityRehearsalPolicy,
     CapabilityScheduleState,
@@ -47,9 +49,10 @@ from .committed_paged_cache import (
     prepare_committed_paged_cache,
 )
 from .config import OmniConfig, safe_rounded_storage_bytes_per_second
+from .native_sensory_feedback import perceive_native
 from .connected_capabilities import preserve_connected_feature_activity
 from .whole_path_scheduler import owned_memory_effect
-from .outer_learning_pipeline import outer_learning_phase, note_learning_commit
+from .outer_learning_pipeline import outer_learning_phase, note_learning_commit, idle_mutation_entry
 from .reply_execution_planner import owned_reply, reply_stage
 from .router_state_paging import RouterStatePager, MIN_ROUTER_TILE_BYTES
 from .native_action_protocol import (
@@ -67,6 +70,8 @@ from .ponder_self_report import (
 )
 from .architecture_migration import normalize_architecture_change
 from .chat_steering import generation_completion, mark_interrupted_turn, mark_no_reply_turn, validate_no_reply_turn
+from .chat_self_wait import (self_wait_requested, finish_chat_self_wait, validate_self_wait_turn,
+    finalize_self_wait_chat)
 from .temporary_steering_context import temporary_steering_inputs, prompt_with_temporary_user_inputs
 from .conversation_ledger import NeuralConversationLedger
 from .datasets import (
@@ -76,13 +81,16 @@ from .datasets import (
     iter_dataset_records,
     sqlite_consistent_snapshot_sha256,
 )
+from .dataset_preparation import managed_dataset_preparation, prepared_dataset_records
 from .ground_up import (
     GROUND_UP_ACTION_EXAMPLES,
-    GROUND_UP_V3_SOURCE_RECORDS,
+    GROUND_UP_SOURCE_RECORDS,
     GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
     GROUND_UP_TOOL_TRAJECTORIES,
     current_ground_up_curriculum_manifest,
     current_ground_up_training_receipt_contract,
+    ground_up_curriculum_revision,
+    ground_up_training_receipt_contract,
     resolve_ground_up_curriculum_manifest,
     seal_ground_up_v3_training_manifest,
     seal_ground_up_v3_training_receipt,
@@ -174,7 +182,21 @@ from .optimizers import (
     packed_snapshot_lifetime,
 )
 from .parameter_diagnostics import ParameterDeltaJournal, diagnostic_call
+from .basic_learning import (basic_batch_lifetime, basic_operation_lifetime,
+    basic_operation_scope, basic_operation_session_lifetime, basic_fast_activity)
+from .fresh_attention import native_fresh_attention
+from .basic_sensory_learning import basic_chat_lifetime
+from .basic_sensory_learning import basic_neural_live_lifetime, basic_sensory_generation_read
+from .standard_action_selection import standard_action_lifetime
 from .slow_state_snapshot import SlowStateSnapshot, slow_snapshot_lifetime, admit_snapshot_metadata
+from .chat_finalization_sources import finalization_source_lifetime
+from .native_projection_construction import finish_native_slow_execution
+from .image_contrastive import (
+    image_contrastive_lifetime, verified_image_source, require_image_source,
+    prepare_image_cohort, mild_image_view, image_contrastive_loss, tag_image_afterimage,
+    safe_contrastive_receipt, accumulate_contrastive_receipt,
+)
+from .ponder_frontier import NativePonderSuspended, NativeActivitySuspended, validate_ponder_frontier
 from .persistence import (
     BoundedChecksumSource,
     EventLog,
@@ -195,7 +217,8 @@ from .ternary_packing import (
     inspect_module_ternary_layout,
     verify_ternary_shards,
 )
-from .tokenizer import ByteTokenizer
+from .tokenizer import ByteTokenizer, request_tokenization
+from .exact_prefix_reuse import request_prefix_reuse, retire_exact_prefixes
 from .online_replay import initial_replay_cursor, validate_replay_cursor, replay_window, rehearsal_due
 from .vsa import LazyPersistedSynapses, NeuralSubstrate, SubstrateResourcePause
 
@@ -260,17 +283,6 @@ MODALITY_DECODER_STEPS = {
     "audio": 3,
     "video": 3,
 }
-# The tier changes preview publication cadence only. Decoder steps, spatial
-# resolution, codec length, frame count, and final artifact quality remain the
-# exact configured values for this brain.
-MODALITY_PREVIEW_BUDGET_BY_TIER = {
-    "micro": 2,
-    "personal": 3,
-    "gpu": 4,
-    "workstation": 6,
-}
-
-
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -355,6 +367,84 @@ class ChatGenerationCancelled(RuntimeError):
     """Raised only at a rollback-safe cooperative chat boundary."""
 
 
+def _ultra_constructor_guard(method):
+    """Retain/retire the typed Ultra forest if later common setup refuses."""
+    @wraps(method)
+    def initialize(self, brain_id, storage_path, config, *args, **kwargs):
+        if getattr(config, "hardware_tier", None) != "ultra-workstation":
+            return method(self, brain_id, storage_path, config, *args, **kwargs)
+        try:
+            from .ultra_fresh_device import fresh_constructor_scope,finish_fresh_device_source
+            with fresh_constructor_scope(self,method,loading=kwargs.get("_loading_checkpoint",False),
+                    connected=kwargs.get("_ultra_connected_plan"),guard=initialize):
+                result=method(self,brain_id,storage_path,config,*args,**kwargs)
+                finish_fresh_device_source(self,method)
+                return result
+        except BaseException as error:
+            from .ultra_fresh_device import fresh_device_pending
+            if fresh_device_pending(self):
+                try:self.close()
+                except BaseException as cleanup_error:
+                    error.retirement_owner=self
+                    error.ultra_cleanup_error=cleanup_error
+                raise
+            host = getattr(self, "_ultra_native_host", None)
+            if host is not None:
+                try: host.close()
+                except BaseException as cleanup_error:
+                    error.retirement_owner = host
+                    error.ultra_cleanup_error = cleanup_error
+            raise
+    return initialize
+
+
+def _basic_constructor_guard(method):
+    """Seal only a real returned Basic birth; retain failed cleanup custody.
+
+    Existing architectures keep their original constructor path. A Basic
+    descriptor selects the branch but never substitutes for the actual private
+    same-host domain, six roots, plain memory and working-pager binding.
+    """
+    @wraps(method)
+    def initialize(self, brain_id, storage_path, config, *args, **kwargs):
+        from .basic_brain_factory import selected_basic_descriptor, seal_basic_brain_birth
+        descriptor = selected_basic_descriptor(config)
+        if descriptor is None:
+            return method(self, brain_id, storage_path, config, *args, **kwargs)
+        if descriptor["formatVersion"] == 7:
+            from .basic_connected_brain import run_basic_connected_constructor
+            return run_basic_connected_constructor(method, self, brain_id, storage_path, config, args, kwargs)
+        try:
+            result = method(self, brain_id, storage_path, config, *args, **kwargs)
+            from .basic_native_factory import basic_brain_cleanup_domain
+            domain = basic_brain_cleanup_domain(self)
+            if domain is None:
+                raise RuntimeError("Basic constructor returned without its actual original domain")
+            # Six-root publication alone precedes the rest of __init__. This
+            # final actual-return boundary also verifies plain learned memory
+            # and the real working-pager/owned-RNG binding.
+            if kwargs.get("_loading_checkpoint"):
+                from .basic_brain_restore import require_basic_restore_constructor
+                source = require_basic_restore_constructor(kwargs.get("_basic_restore_plan"), brain_id, storage_path, config)
+                source.finish_constructor(self)
+            else:
+                seal_basic_brain_birth(domain)
+            return result
+        except BaseException as error:
+            if self.__dict__.get("config") is config:
+                try:
+                    self.close()
+                except BaseException as cleanup_error:
+                    previous = getattr(error, "retirement_owner", None)
+                    if previous is not None and previous is not self:
+                        error.basic_nested_retirement_owner = previous
+                    error.retirement_owner = self
+                    error.basic_retirement_brain = self
+                    error.basic_cleanup_error = cleanup_error
+            raise
+    return initialize
+
+
 class AdaptiveBrain:
     """One persistent, mutable model identity.
 
@@ -363,6 +453,8 @@ class AdaptiveBrain:
     authoritative and untouched.
     """
 
+    @_basic_constructor_guard
+    @_ultra_constructor_guard
     def __init__(
         self,
         brain_id: str,
@@ -373,6 +465,10 @@ class AdaptiveBrain:
         _connected_descriptor: Optional[Mapping[str, Any]] = None,
         _connected_graph_states: Optional[Mapping[str, Any]] = None,
         _connected_cancelled: Optional[Callable[[], bool]] = None,
+        _ultra_restore_plan=None,
+        _ultra_connected_plan=None,
+        _basic_restore_plan=None,
+        _basic_connected_plan=None,
     ):
         # Native OmniCortex keeps eligible learned synapses in packed ternary
         # storage while higher-precision activity and control state remain
@@ -384,13 +480,46 @@ class AdaptiveBrain:
         config.vector_symbolic_memory = True
         config.memory_injection = "working-memory"
         config.validate()
+        ultra_native = config.hardware_tier == "ultra-workstation"
+        from .basic_brain_factory import selected_basic_descriptor
+        basic_descriptor = selected_basic_descriptor(config)
+        basic_native = basic_descriptor is not None
+        basic_connected = basic_native and basic_descriptor["formatVersion"] == 7
+        if basic_connected:
+            from .basic_connected_brain import require_basic_connected_constructor
+            require_basic_connected_constructor(_basic_connected_plan, brain_id, storage_path, config,
+                loading_checkpoint=_loading_checkpoint)
+            if _basic_restore_plan is not None or _ultra_restore_plan is not None or _ultra_connected_plan is not None:
+                raise TypeError("Basic connected construction cannot replace another original restore owner")
+        elif _basic_connected_plan is not None:
+            raise TypeError("A connected Basic constructor cannot be attached to another architecture")
+        if basic_native and (_connected_descriptor is not None or _connected_graph_states is not None):
+            raise RuntimeError("Basic connected adoption requires its own verified plain-source constructor, never a fresh/legacy fallback")
+        if basic_native and _loading_checkpoint and not basic_connected:
+            from .basic_brain_restore import require_basic_restore_constructor
+            require_basic_restore_constructor(_basic_restore_plan, brain_id, storage_path, config)
+        elif _basic_restore_plan is not None:
+            raise TypeError("Basic saved-source custody cannot be attached to a fresh/different constructor")
+        if _ultra_connected_plan is not None:
+            if not ultra_native or _ultra_restore_plan is not None or _connected_descriptor is not None:
+                raise ValueError("private native connected birth cannot replace another constructor/restore protocol")
+            from .ultra_connected_birth import require_connected_constructor
+            require_connected_constructor(_ultra_connected_plan, str(brain_id), storage_path, config, loading_checkpoint=_loading_checkpoint)
+        if ultra_native and _loading_checkpoint and _ultra_connected_plan is None:
+            from .ultra_private_restore import require_restore_constructor
+            require_restore_constructor(_ultra_restore_plan, str(brain_id), storage_path, config)
+        elif _ultra_restore_plan is not None:
+            raise ValueError("private Ultra restore custody cannot be attached to a different constructor")
+        if ultra_native and _connected_descriptor is not None:
+            from .ultra_native_brain_host import UltraLegacyPagerUnsupported
+            raise UltraLegacyPagerUnsupported("Ultra connected loading requires its typed complete regional restore path before construction")
         self.brain_id = str(brain_id)
         self.storage_path = Path(storage_path).resolve()
         self.engine_path = self.storage_path / "engine"
         # A live paging cache is expendable, not checkpoint authority. A new
         # process gets a new child so a crash before the first brain.json
         # commit cannot make the next retry adopt or overwrite stale pages.
-        self._live_paging_cache_directory = (
+        self._live_paging_cache_directory = _basic_connected_plan.cache_directory if basic_connected else (
             self.engine_path / "state" / "live-substrate-cache" / uuid.uuid4().hex
         )
         self.config = config
@@ -406,7 +535,13 @@ class AdaptiveBrain:
         self.connected_runtime_adoption = None
         self.connected_pending_ingestions = []
         self.connected_executions = None
-        self.resource_policy = ResourcePolicy(
+        shared_parent_policy = ((_ultra_connected_plan if _ultra_connected_plan is not None else _ultra_restore_plan).constructor_policy(
+            self.brain_id, self.storage_path, config) if ultra_native and _loading_checkpoint else None)
+        if basic_connected:
+            shared_parent_policy = _basic_connected_plan.constructor_policy(self, config)
+        elif basic_native and _loading_checkpoint:
+            shared_parent_policy = _basic_restore_plan.constructor_policy(self, config)
+        self.resource_policy = shared_parent_policy if shared_parent_policy is not None else ResourcePolicy(
             self.engine_path,
             ram_reserve_bytes=config.ram_reserve_bytes,
             disk_reserve_bytes=config.disk_reserve_bytes,
@@ -417,9 +552,29 @@ class AdaptiveBrain:
             shared_storage_pool_bytes=config.storage_pool_bytes,
             device_resource_settings=config.device_resource_settings,
         )
-        self.state_store = MutableStateStore(
+        from .developmental_growth_allocation import uses_developmental_allocation_lock
+        self.resource_policy._developmental_allocation_enabled = uses_developmental_allocation_lock(config)
+        self._cooperative_standard_owner = not basic_native and not ultra_native
+        self._cooperative_basic_owner = basic_native
+        self._cooperative_ultra_owner = ultra_native
+        if shared_parent_policy is None:
+            self.resource_policy._cooperative_basic_projection_auto = (basic_native
+                and config.device.lower() == "auto" and config.device_resource_settings is not None
+                and ((config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
+            self.resource_policy._cooperative_ultra_projection_auto = (ultra_native
+                and config.device.lower() == "auto" and config.device_resource_settings is not None
+                and ((config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
+            # This records Auto intent, not arithmetic authority. Stable IDs
+            # need not have backend prefixes; the dispatcher resolves current
+            # topology, exact execution devices, grants and per-op receipts.
+            self.resource_policy._cooperative_projection_auto = (self._cooperative_standard_owner
+                and config.device.lower() == "auto"
+                and config.device_resource_settings is not None
+                and ((config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
+        self.state_store = (_basic_connected_plan.store if basic_connected else
+            _basic_restore_plan.store if basic_native and _loading_checkpoint else MutableStateStore(
             self.engine_path / "state", self.brain_id, self.resource_policy
-        )
+        ))
         self.mutable_state_manifest: Optional[Dict[str, Any]] = None
         self._substrate_gc_status: Dict[str, Any] = {
             "completed": False,
@@ -440,9 +595,43 @@ class AdaptiveBrain:
         self._optimizer_scratch_pointer: Optional[Dict[str, Any]] = None
         self._last_pressure_scratch_at = 0.0
         self.hot_state_residency = HotStateResidencyPlanner()
+        # Basic's canonical activity remains CPU-owned even when its exact
+        # encoded projection is sent to a qualified optional coprocessor.
         requested_device = config.device
+        basic_projection_target = "cpu"
+        initial_auto_placement = None
+        shared_ultra_target=ultra_native and shared_parent_policy is not None
+        if shared_ultra_target:
+            # The genuine private-source plan supplied THIS existing Root
+            # policy. A parent's saved operational preference must not select
+            # or overwrite another physical device for the same one brain.
+            requested_device=str(shared_parent_policy.execution_device)
+        elif config.device.lower() == "auto":
+            from .native_auto_placement import select_native_auto_placement
+            regional = (config.device_resource_settings or {}).get("regionalExecution") or {}
+            initial_auto_placement = select_native_auto_placement(config, self.resource_policy,
+                current_device="cpu", basic=basic_native, manual_regional=regional.get("enabled") is True,
+                torch_module=torch, cancelled=_connected_cancelled)
+            requested_device = initial_auto_placement["targetDevice"]
+        if(ultra_native and not _loading_checkpoint and not shared_ultra_target
+                and requested_device.lower()not in{"auto","cpu","cpu:0"}):
+            from .ultra_native_brain_host import UltraLegacyPagerUnsupported
+            from .accelerator_storage import optional_storage_execution
+            if requested_device.lower()not in{"mps","mps:0"} and not optional_storage_execution(requested_device.lower()):
+                raise UltraLegacyPagerUnsupported("fresh Ultra has no qualified native placement for the explicit requested backend")
+            if(requested_device.lower() in {"mps","mps:0"} and (not hasattr(torch.backends,"mps")or not torch.backends.mps.is_built()
+                    or not torch.backends.mps.is_available())):
+                raise UltraLegacyPagerUnsupported("fresh Ultra cannot replace its unavailable explicit MPS target with CPU")
         self.device_backend = "cpu"
-        if requested_device.lower() in {"directml", "dml", "privateuseone"}:
+        optional_native_capability = None
+        if basic_native and re.fullmatch(r"(?:npu|tpu|lpu|xpu):[0-9]+", requested_device.lower()) is not None:
+            from .basic_optional_execution import require_basic_native_target
+            require_basic_native_target(self.resource_policy, requested_device.lower(), cancelled=_connected_cancelled)
+            basic_projection_target = requested_device.lower()
+            self.device = torch.device("cpu")
+        elif basic_native and requested_device.lower() not in {"auto", "cpu", "cpu:0"}:
+            raise RuntimeError("Basic supports canonical CPU activity and qualified optional packed projection offload, not this whole-model device target")
+        elif requested_device.lower() in {"directml", "dml", "privateuseone"}:
             try:
                 import torch_directml
 
@@ -450,11 +639,22 @@ class AdaptiveBrain:
                 self.device_backend = "directml"
             except (ImportError, RuntimeError, OSError, ValueError):
                 self.device = torch.device("cpu")
+        elif ultra_native and re.fullmatch(r"(?:npu|tpu|lpu|xpu):[0-9]+", requested_device.lower()) is not None:
+            from .optional_native_execution import require_ultra_native_target
+            self.device = require_ultra_native_target(self.resource_policy, requested_device.lower(), cancelled=_connected_cancelled)
+            self.device_backend = self.device.type
+        elif (not ultra_native and not basic_native and
+                re.fullmatch(r"(?:npu|tpu|lpu|xpu):[0-9]+", requested_device.lower()) is not None):
+            from .optional_native_execution import require_standard_native_target
+            optional_native_capability = require_standard_native_target(self.resource_policy,
+                requested_device.lower(), cancelled=_connected_cancelled)
+            self.device = torch.device(requested_device.lower())
+            self.device_backend = self.device.type
         elif requested_device.startswith("cuda") and torch.cuda.is_available():
             self.device = torch.device(requested_device)
             self.device_backend = "cuda"
         elif (
-            requested_device.lower() == "mps"
+            requested_device.lower() in {"mps","mps:0"}
             and hasattr(torch.backends, "mps")
             and torch.backends.mps.is_built()
             and torch.backends.mps.is_available()
@@ -463,15 +663,56 @@ class AdaptiveBrain:
             self.device_backend = "mps"
         else:
             self.device = torch.device("cpu")
-        self.resource_policy.execution_device = str(self.device)
+        if shared_ultra_target:
+            target=torch.device(requested_device)
+            if self.device.type!=target.type:
+                from .ultra_native_brain_host import UltraLegacyPagerUnsupported
+                raise UltraLegacyPagerUnsupported("private native source cannot substitute CPU for its actual Root device target")
+            self.device,self.device_backend=target,target.type
+        else:self.resource_policy.execution_device = str(self.device)
+        if basic_native:
+            self.resource_policy._basic_projection_device = basic_projection_target
         self._native_preferred_device = self.device
         self._native_preferred_backend = self.device_backend
         self._native_backend_last_changed = 0.0
+        canonical_restore_target = None
+        if ultra_native and _loading_checkpoint and (_ultra_restore_plan is not None or _ultra_connected_plan is not None) and self.device.type != "cpu":
+            # Only a verified Single/Connected Complete plan can stage its
+            # requested accelerator restore canonically. Keep RCC/desired
+            # device intact; the still-private shell allocates no raw GPU
+            # zeros before authenticated learned+host+accepted placement.
+            canonical_restore_target = str(self.device)
+            restore_target_plan = _ultra_restore_plan if _ultra_restore_plan is not None else _ultra_connected_plan
+            self.device = restore_target_plan.canonical_constructor_device(self, self.device, self.device_backend)
+            self.device_backend = "cpu"
         self._native_backend_residency: Dict[str, Any] = {
             "requestedDevice": config.device, "actualBackend": self.device_backend,
             "weightOrContextShapeChanged": False, "alternateModelLoaded": False,
+            **({"autoPlacement": initial_auto_placement} if initial_auto_placement is not None else {}),
+            **({"nativeComputeQualified": True, "nativePackedArchitecture": "standard16", "cpuFallback": False}
+                if optional_native_capability is not None else {}),
+            **({"packedProjectionBackend": basic_projection_target, "canonicalActivityBackend": "cpu",
+                "nativePackedArchitecture": "basic3", "nativeComputeQualified": basic_projection_target != "cpu",
+                "packedProjectionNumerics": "cpu-abi3-f64-accumulate-f32" if basic_projection_target == "cpu" else "native-f32-accumulate-f32",
+                "wholeBrainOnAccelerator": False, "cpuFallback": False} if basic_native else {}),
+            **({"canonicalRestorePendingTarget": canonical_restore_target} if canonical_restore_target is not None else {}),
         }
-        torch.manual_seed(config.seed)
+        from .standard_native_factory import selected_standard_descriptor, standard_native_initialization, construct_standard_regional
+        standard_native = selected_standard_descriptor(config) is not None
+        if not ultra_native and not standard_native and not basic_native:
+            torch.manual_seed(config.seed)
+        elif ultra_native and self.device.type != "cpu":
+            from .ultra_fresh_device import begin_fresh_device_source
+            if _loading_checkpoint:
+                from .ultra_native_brain_host import UltraLegacyPagerUnsupported
+                raise UltraLegacyPagerUnsupported("requested native restore needs its actual canonical source/target plan")
+            requested=str(self.device)
+            self.device=begin_fresh_device_source(self,self.device,self.device_backend)
+            self.device_backend="cpu"
+            self._native_backend_residency.update(canonicalConstructionPendingTarget=requested,
+                actualBackend="cpu",cpuFallback=False)
+        elif basic_native and self.device.type != "cpu":
+            raise RuntimeError("Basic native activity is CPU-verified only; requested device was not silently replaced")
 
         self.tokenizer = ByteTokenizer()
         paging_resources = self.resource_policy.status()
@@ -494,6 +735,8 @@ class AdaptiveBrain:
                 "workspaceLatents": max(8, config.working_memory_slots // 4),
                 "vocabSize": config.vocab_size, "liquidMode": config.liquid_mode,
             })
+            if standard_native:
+                known = selected_standard_descriptor(config)["inventory"]
             free = paging_resources.get("acceleratorFreeMemoryBytes")
             if (_loading_checkpoint
                 or known["maximumProjectionBytes"] > initial_core_budget["acceleratorCoreHotBytes"]
@@ -514,17 +757,20 @@ class AdaptiveBrain:
             # CUDA has separate physical storage; MPS and DirectML must also
             # stay inside the process-wide host envelope. Activation/KV owners
             # reserve their own working set separately from packed synapses.
-            if device.type not in {"cpu", "cuda"} and hasattr(self, "core_pager"):
+            from .optional_native_execution import is_discrete_optional_device
+            separate = device.type == "cuda" or is_discrete_optional_device(self.resource_policy, device)
+            if device.type != "cpu" and not separate and hasattr(self, "core_pager"):
                 current = self.core_pager.status()
                 shared = core_budget_provider(current)
                 self.core_pager.cool_to_budget(max(
                     0, shared["corePartitionBytes"]
                     - int(current["acceleratorAdmittedBytes"]) - int(byte_count),
                 ))
-            estimated_host = int(byte_count) if device.type != "cuda" else 0
+            estimated_host = 0 if separate else int(byte_count)
             status = self.resource_policy.status(estimated_ram_bytes=estimated_host)
             from .regional_execution import current_regional_target
-            free = None if current_regional_target(self.resource_policy) is not None else status.get("acceleratorFreeMemoryBytes")
+            free = (None if current_regional_target(self.resource_policy) is not None or
+                device.type in {"npu", "tpu", "lpu", "xpu"} else status.get("acceleratorFreeMemoryBytes"))
             if status["memoryPressure"] or (
                 device.type != "cpu" and isinstance(free, int) and byte_count > max(0, free // 2)
             ):
@@ -533,92 +779,151 @@ class AdaptiveBrain:
                     status,
                 )
 
-        self.core_pager = NativeCorePager(
-            self._live_paging_cache_directory / "native-core",
-            cpu_hot_bytes=initial_core_budget["liveCoreHotBytes"],
-            accelerator_hot_bytes=initial_core_budget["acceleratorCoreHotBytes"],
-            reserve_disk=self.resource_policy.require_disk,
-            resource_policy=self.resource_policy,
-            reserve_admission=reserve_core_admission,
-            budget_provider=core_budget_provider,
-            resource_pause=lambda message, paging: NeuralStateResourcePause(
-                message, {
-                    **self.resource_policy.status(),
-                    "nativeCoreAdmissionPressure": True,
-                    "nativeCorePaging": paging,
-                    "paused": True,
-                },
-            ),
-        )
-        router_budget = self._router_state_budget({})
-        self.router_state_pager = RouterStatePager(
-            self._live_paging_cache_directory / "router",
-            hot_bytes=router_budget["hotBytes"], tile_bytes=router_budget["tileBytes"],
-            journal_ram_bytes=router_budget["journalRamBytes"], resource_policy=self.resource_policy,
-            budget_provider=self._router_state_budget,
-        )
-        with self.core_pager.construction(from_checkpoint=_loading_checkpoint):
-            if _connected_descriptor is not None:
-                from .full_merge import load_connected_regions
-                self._connected_regions = load_connected_regions(
-                    self.storage_path, _connected_descriptor, config,
-                    core_pager=self.core_pager, router_pager=self.router_state_pager,
-                    resource_policy=self.resource_policy,
-                    growth_guard=self._allow_substrate_growth,
-                    graph_states=_connected_graph_states,
-                    cancelled=_connected_cancelled,
-                    restoring_checkpoint=_loading_checkpoint,
-                )
-                self.decoder = self._connected_regions.decoder.to(self.device)
+        if ultra_native:
+            from .ultra_native_brain_host import construct_brain_modules, MODULE_NAMES
+            if _ultra_connected_plan is not None:
+                host, forest = _ultra_connected_plan.construct_for(self)
+            elif _ultra_restore_plan is not None:
+                host, forest = _ultra_restore_plan.construct_for(self)
             else:
-                self.decoder = OmniDecoder(config).to(self.device)
-            self.memory_bridge = BitLinear(config.vsa_dim, config.idea_dim, bias=True).to(
-                self.device
+                host, forest = construct_brain_modules(self, loading_checkpoint=_loading_checkpoint,
+                    connected_descriptor=_connected_descriptor, cancelled=_connected_cancelled)
+            self._ultra_native_host = host
+            self.core_pager, self.router_state_pager = host.core_pager, host.router_pager
+            for name in MODULE_NAMES:
+                setattr(self, name, getattr(forest, name))
+            self.memory = forest.memory
+            self._native_backend_residency.update({"projectionStorage": "ultra26-shared-owned-page-pool",
+                "deviceActivityAllocationVerified": False, "alternateModelLoaded": False})
+        elif basic_native:
+            # Same policy/native pager/private generator for the actual six
+            # installed roots. No native16 constructor or .to conversion is
+            # used to create/adopt their learned representation.
+            owned_pager = _basic_connected_plan.pager if basic_connected else None
+            self.core_pager = owned_pager if owned_pager is not None else NativeCorePager(
+                self._live_paging_cache_directory / "native-core",
+                cpu_hot_bytes=initial_core_budget["liveCoreHotBytes"], accelerator_hot_bytes=0,
+                reserve_disk=self.resource_policy.require_disk, resource_policy=self.resource_policy,
+                reserve_admission=reserve_core_admission, budget_provider=core_budget_provider,
+                resource_pause=lambda message, paging: NeuralStateResourcePause(message, {
+                    **self.resource_policy.status(), "nativeCoreAdmissionPressure": True,
+                    "nativeCorePaging": paging, "paused": True}),
             )
-            self.idea_adapter = nn.Sequential(
-                BitLinear(config.idea_dim, config.idea_dim * 2, bias=True),
-                nn.SiLU(),
-                BitLinear(config.idea_dim * 2, config.idea_dim, bias=True),
-            ).to(self.device)
-            # Matrices stay exact but can be paged. Only hot LIF/timing vectors
-            # and one admitted tile are intrinsically resident destinations.
-            router_neurons = int(config.router_neurons)
-            reserve_core_admission(
-                16 * router_neurons + 32 + router_budget["tileBytes"],
-                self.device,
+            if owned_pager is not None:
+                # Fresh7 prepared this SAME empty pager for the original FILE
+                # source. Bind the real Brain's ordinary live policy before
+                # any final learned owner is constructed; never replace it.
+                self.core_pager.reserve_admission = reserve_core_admission
+                self.core_pager.budget_provider = core_budget_provider
+                self.core_pager.resource_pause = lambda message, paging: NeuralStateResourcePause(message, {
+                    **self.resource_policy.status(), "nativeCoreAdmissionPressure": True,
+                    "nativeCorePaging": paging, "paused": True})
+                self.core_pager.refresh_budget(force=True)
+            if basic_connected:
+                self._basic_connected_constructor = _basic_connected_plan
+                _basic_connected_plan.construct_for(self)
+                _basic_connected_plan.install_loaded_regions_view(self)
+            elif _loading_checkpoint:
+                self._basic_restore_source = _basic_restore_plan
+                _basic_restore_plan.construct_for(self)
+            else:
+                from .basic_brain_factory import construct_basic_brain_modules
+                construct_basic_brain_modules(self, loading_checkpoint=False)
+            self._native_backend_residency.update({"projectionStorage": "basic-radix3-g128-f16-plain",
+                "deviceActivityAllocationVerified": False, "alternateModelLoaded": False})
+        else:
+            self.core_pager = NativeCorePager(
+                self._live_paging_cache_directory / "native-core",
+                cpu_hot_bytes=initial_core_budget["liveCoreHotBytes"],
+                accelerator_hot_bytes=initial_core_budget["acceleratorCoreHotBytes"],
+                reserve_disk=self.resource_policy.require_disk,
+                resource_policy=self.resource_policy,
+                reserve_admission=reserve_core_admission,
+                budget_provider=core_budget_provider,
+                resource_pause=lambda message, paging: NeuralStateResourcePause(
+                    message, {
+                        **self.resource_policy.status(),
+                        "nativeCoreAdmissionPressure": True,
+                        "nativeCorePaging": paging,
+                        "paused": True,
+                    },
+                ),
             )
-            with self.router_state_pager.construction(loading=_loading_checkpoint):
-                self.router = AssociativeSpikingRouter(
-                    config.idea_dim,
-                    config.router_neurons,
-                    leak=config.membrane_leak,
-                    threshold=config.firing_threshold,
-                    learning_rate=config.stdp_learning_rate,
-                    tau_pre=config.stdp_tau_pre,
-                    tau_post=config.stdp_tau_post,
-                    a_plus=config.stdp_a_plus,
-                    a_minus=config.stdp_a_minus,
-                    metaplasticity_rate=(
-                        config.metaplasticity_rate if config.metaplasticity else 0.0
-                    ),
+            router_budget = self._router_state_budget({})
+            self.router_state_pager = RouterStatePager(
+                self._live_paging_cache_directory / "router",
+                hot_bytes=router_budget["hotBytes"], tile_bytes=router_budget["tileBytes"],
+                journal_ram_bytes=router_budget["journalRamBytes"], resource_policy=self.resource_policy,
+                budget_provider=self._router_state_budget,
+            )
+            with self.core_pager.construction(from_checkpoint=_loading_checkpoint), standard_native_initialization(config) as standard_generator:
+                if _connected_descriptor is not None:
+                    from .full_merge import load_connected_regions
+                    self._connected_regions = load_connected_regions(
+                        self.storage_path, _connected_descriptor, config,
+                        core_pager=self.core_pager, router_pager=self.router_state_pager,
+                        resource_policy=self.resource_policy,
+                        growth_guard=self._allow_substrate_growth,
+                        graph_states=_connected_graph_states,
+                        cancelled=_connected_cancelled,
+                        restoring_checkpoint=_loading_checkpoint,
+                    )
+                    self.decoder = self._connected_regions.decoder.to(self.device)
+                else:
+                    self.decoder = OmniDecoder(config).to(self.device)
+                self.memory_bridge = BitLinear(config.vsa_dim, config.idea_dim, bias=True).to(
+                    self.device
+                )
+                self.idea_adapter = nn.Sequential(
+                    BitLinear(config.idea_dim, config.idea_dim * 2, bias=True),
+                    nn.SiLU(),
+                    BitLinear(config.idea_dim * 2, config.idea_dim, bias=True),
                 ).to(self.device)
-            self.liquid = LiquidController(
-                config.idea_dim,
-                mode=config.liquid_mode,
-                solver_steps=config.liquid_steps,
-            ).to(self.device)
-            self.modalities = (
-                self._connected_regions.modalities if self._connected_regions is not None
-                else ModalityHub(config)
-            ).to(self.device)
-        self.core_pager.bind_names((
-            ("decoder.", self.decoder), ("memory_bridge.", self.memory_bridge),
-            ("idea_adapter.", self.idea_adapter), ("router.", self.router),
-            ("liquid.", self.liquid), ("modalities.", self.modalities),
-        ))
-        if self._connected_regions is not None and not _loading_checkpoint:
-            self.core_pager.finish_load()
+                # Matrices stay exact but can be paged. Only hot LIF/timing vectors
+                # and one admitted tile are intrinsically resident destinations.
+                router_neurons = int(config.router_neurons)
+                reserve_core_admission(
+                    16 * router_neurons + 32 + router_budget["tileBytes"],
+                    self.device,
+                )
+                with self.router_state_pager.construction(loading=_loading_checkpoint):
+                    self.router = AssociativeSpikingRouter(
+                        config.idea_dim,
+                        config.router_neurons,
+                        leak=config.membrane_leak,
+                        threshold=config.firing_threshold,
+                        learning_rate=config.stdp_learning_rate,
+                        tau_pre=config.stdp_tau_pre,
+                        tau_post=config.stdp_tau_post,
+                        a_plus=config.stdp_a_plus,
+                        a_minus=config.stdp_a_minus,
+                        metaplasticity_rate=(
+                            config.metaplasticity_rate if config.metaplasticity else 0.0
+                        ),
+                    ).to(self.device)
+                self.liquid = LiquidController(
+                    config.idea_dim,
+                    mode=config.liquid_mode,
+                    solver_steps=config.liquid_steps,
+                ).to(self.device)
+                self.modalities = (
+                    self._connected_regions.modalities if self._connected_regions is not None
+                    else ModalityHub(config)
+                ).to(self.device)
+                construct_standard_regional(self, generator=standard_generator)
+                if self._connected_regions is not None:
+                    from .standard_sensory import bind_connected_standard_sensory
+                    bind_connected_standard_sensory(self, self._connected_regions)
+            self.core_pager.bind_names((
+                ("decoder.", self.decoder), ("memory_bridge.", self.memory_bridge),
+                ("idea_adapter.", self.idea_adapter), ("router.", self.router),
+                ("liquid.", self.liquid), ("modalities.", self.modalities),
+            ))
+            if self._connected_regions is not None and not _loading_checkpoint:
+                self.core_pager.finish_load()
         self._configure_working_attention_resources()
+        if basic_native:
+            self._basic_native_domain.bind_working_pager(self.working_attention_pager)
         for root_module in (
             self.decoder,
             self.memory_bridge,
@@ -634,13 +939,24 @@ class AdaptiveBrain:
                         enabled=config.metaplasticity,
                         strength=config.slow_stability_strength,
                     )
-        self.memory = NeuralSubstrate(
-            config.vsa_dim,
-            seed=config.seed,
-            growth_guard=self._allow_substrate_growth,
-        )
+        if basic_native and not _loading_checkpoint and not basic_connected:
+            from .basic_substrate import construct_basic_substrate
+            self.memory = construct_basic_substrate(self._basic_native_domain, config.vsa_dim,
+                seed=config.seed, growth_guard=self._allow_substrate_growth)
+        elif not basic_native and not ultra_native:
+            from .native_projection_construction import construct_native_substrate
+            self.memory = construct_native_substrate(NeuralSubstrate, (config.vsa_dim,),
+                {"seed": config.seed, "growth_guard": self._allow_substrate_growth})
+            if self.memory is NotImplemented:
+                self.memory = NeuralSubstrate(
+                    config.vsa_dim,
+                    seed=config.seed,
+                    growth_guard=self._allow_substrate_growth,
+                )
         self._paged_vector_cache: Optional[Dict[str, Any]] = None
-        self.liquid_state = torch.zeros(1, config.idea_dim, device=self.device)
+        self.liquid_state = (_basic_connected_plan.host_value("state.liquid") if basic_connected else
+            _basic_restore_plan.host_value("state.liquid") if basic_native and _loading_checkpoint
+            else torch.zeros(1, config.idea_dim, device=self.device))
         self.working_memory: List[torch.Tensor] = []
         self.workspace_items: List[Dict[str, Any]] = []
         self.memory_lifecycle = OrganicMemoryLifecycle()
@@ -650,6 +966,7 @@ class AdaptiveBrain:
         # Runtime Card.
         self.recent_token_context: List[int] = []
         self.recent_token_activity = RecentTokenActivity()
+        self.teach_fact_receipts = {}
         self.current_context: Dict[str, Any] = {
             "tokenCount": 0,
             "tokenHash": "",
@@ -657,6 +974,7 @@ class AdaptiveBrain:
             "updatedAt": self.created_at if hasattr(self, "created_at") else _iso_now(),
         }
         self.fresh_attention_boundary: Optional[Dict[str, Any]] = None
+        self.unlearningSourceFence = None
         self._fresh_attention_paged_clear_pending = False
         # Replay is durable immediately, not a capacity-limited Python list.
         # This keeps all admitted latent examples available across RAM pressure
@@ -703,6 +1021,10 @@ class AdaptiveBrain:
         # Exact reviewed sparse import ACK, published with the normal atomic
         # neural generation. Host history archives older heads separately.
         self.sparse_transfer_head: Optional[Dict[str, Any]] = None
+        # Exact recoverable packed-contact refinement, committed with this
+        # brain's normal neural checkpoint, not an untracked pruning score.
+        if self.config.hardware_tier == "ultra-workstation":
+            self.ultra_refinement_head: Optional[Dict[str, Any]] = None
         # Every accepted turn enters fast episodic neural state. Slow replay
         # jobs are checkpointed beside that state so cortical consolidation
         # can be preempted/retried without loss or duplicate optimizer steps.
@@ -735,6 +1057,8 @@ class AdaptiveBrain:
             "audio_speech_pairs": 0,
             "video": 0,
         }
+        # Retained provenance only. No pack installer or pack-backed generation
+        # exists; never erase historical origin records or existing neural state.
         self.installed_modality_packs: List[Dict[str, Any]] = []
         self.supplementary_capability_receipts: Dict[str, Any] = {}
         # Every build uses the native, randomly initialized core.
@@ -776,6 +1100,9 @@ class AdaptiveBrain:
         self, paging: Mapping[str, Any], device: Optional[torch.device] = None,
     ) -> Dict[str, Any]:
         device = self.device if device is None else device
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_native_budget import ultra_native_residency_budget
+            return ultra_native_residency_budget(self, paging, device)
         readings = self.resource_policy.status()
         heap = max(0, int(paging.get("cpuHeapBytes") or 0))
         from .regional_execution import canonical_device
@@ -828,8 +1155,11 @@ class AdaptiveBrain:
         budget["sharedCorePartitionBytes"] = budget["corePartitionBytes"]
         budget["corePartitionBytes"] -= router_reserve
         budget["liveCoreHotBytes"] = min(budget["liveCoreHotBytes"], budget["corePartitionBytes"])
+        from .optional_native_execution import is_discrete_optional_device
+        optional_discrete = is_discrete_optional_device(self.resource_policy, device)
         if getattr(getattr(self, "_regional_execution", None), "active", False) and isinstance(by_device, dict):
-            unified = sum(int(value) for name, value in by_device.items() if not name.startswith("cuda:"))
+            unified = sum(int(value) for name, value in by_device.items() if not name.startswith("cuda:")
+                and not is_discrete_optional_device(self.resource_policy, name))
             budget["liveCoreHotBytes"] = min(budget["liveCoreHotBytes"], max(0, budget["corePartitionBytes"] - unified))
         free = readings.get("acceleratorFreeMemoryBytes")
         total = readings.get("acceleratorTotalMemoryBytes")
@@ -837,6 +1167,8 @@ class AdaptiveBrain:
             reserve = max(256 * 1024 * 1024, int(total or 0) // 10)
             selected = int(self.config.training_accelerator_budget_bytes) or max(0, int(total or free) - reserve)
             hot = min(selected * 55 // 100, max(0, free - reserve) + admitted)
+        elif optional_discrete:
+            hot = 0  # The actual selected per-device reading below supplies HBM capacity.
         elif device.type != "cpu":
             budget["liveCoreHotBytes"] = min(budget["liveCoreHotBytes"], max(0, budget["corePartitionBytes"] - admitted))
             hot = budget["corePartitionBytes"]
@@ -870,6 +1202,12 @@ class AdaptiveBrain:
             return
         pager = self.working_attention_pager
         pager.check_cancelled()
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            # Ultra contacts, recurrent contacts and scalar controls share one
+            # typed page pool. Never inspect fabricated legacy buffer owners or
+            # clear a retained activity frontier to reclaim its decoded cache.
+            self.core_pager.reclaim_for_context(device, needed, cancelled=pager.check_cancelled)
+            return
         if device.type == "cpu":
             current = self.core_pager.status()
             if current["pinnedOwners"] or any(getattr(module, "_online_transaction", None) is not None for module in self.core_pager._owners):
@@ -1172,6 +1510,7 @@ class AdaptiveBrain:
         """
         if getattr(self, "_native_execution_restore_required", False):
             raise NeuralStateResourcePause("native placement restore failed; explicit Unload is required before more neural work", {"paused": True})
+        self._check_developmental_allocation(operation=operation)
         status = self.core_pager.status()
         if not quiescent or status["pinnedOwners"] or any(
             getattr(module, "_online_transaction", None) is not None
@@ -1206,13 +1545,57 @@ class AdaptiveBrain:
                 self.core_pager.refresh_budget(force=True)
                 return {**self._native_backend_residency, "operation": operation,
                         "migrationDeferred": "explicit-manual-regional-lease", "regionalExecution": self._regional_execution.status()}
+        native = self.config.native_architecture or {}
+        if native.get("formatVersion") in (6, 7):
+            from .basic_optional_execution import basic_projection_device, require_basic_native_target
+            current = basic_projection_device(self.resource_policy)
+            target, auto_placement = current, None
+            if reviewed_target is not None:
+                from .regional_execution import canonical_device
+                target = canonical_device(reviewed_target).lower()
+                if target == "cpu:0": target = "cpu"
+            elif self.config.device.lower() == "auto":
+                from .native_auto_placement import select_native_auto_placement
+                auto_placement = select_native_auto_placement(self.config, self.resource_policy,
+                    current_device=current, basic=True, torch_module=torch,
+                    cancelled=getattr(self, "_learning_cancel_check", None))
+                target = auto_placement["targetDevice"]
+            if target != "cpu":
+                require_basic_native_target(self.resource_policy, target,
+                    cancelled=getattr(self, "_learning_cancel_check", None))
+            self.resource_policy._basic_projection_device = target
+            self.core_pager.refresh_budget(force=True)
+            self._native_backend_residency.update(packedProjectionBackend=target, canonicalActivityBackend="cpu",
+                actualBackend="cpu", wholeBrainOnAccelerator=False, nativePackedArchitecture="basic3",
+                packedProjectionNumerics="cpu-abi3-f64-accumulate-f32" if target == "cpu" else "native-f32-accumulate-f32",
+                nativeComputeQualified=target != "cpu", cpuFallback=False)
+            if auto_placement is not None:
+                self._native_backend_residency["autoPlacement"] = auto_placement
+            return {**self._native_backend_residency, "operation": operation, "migrationDeferred": None}
         preferred = self._native_preferred_device
         preferred_backend = self._native_preferred_backend
+        auto_placement = None
+        if reviewed_target is None and self.config.device.lower() == "auto":
+            from .native_auto_placement import select_native_auto_placement
+            native = self.config.native_architecture or {}
+            regional = (self.config.device_resource_settings or {}).get("regionalExecution") or {}
+            auto_placement = select_native_auto_placement(self.config, self.resource_policy,
+                current_device=str(self.device), basic=native.get("formatVersion") in (6, 7),
+                manual_regional=regional.get("enabled") is True, torch_module=torch,
+                cancelled=getattr(self, "_learning_cancel_check", None))
+            preferred = torch.device(auto_placement["targetDevice"])
+            preferred_backend = preferred.type
+            self._native_backend_residency["autoPlacement"] = auto_placement
         if reviewed_target is not None:
             from .regional_execution import canonical_device
             name = canonical_device(reviewed_target)
-            if name != "cpu" and name != "mps" and not (name.startswith("cuda:") and name[5:].isdigit()):
+            optional_native = re.fullmatch(r"(?:npu|tpu|lpu|xpu):[0-9]+", name) is not None
+            if name != "cpu" and name != "mps" and not (name.startswith("cuda:") and name[5:].isdigit()) and not optional_native:
                 raise ValueError("reviewed native target is unavailable/unsupported")
+            if optional_native and self.config.hardware_tier != "ultra-workstation":
+                from .optional_native_execution import require_standard_native_target
+                require_standard_native_target(self.resource_policy, name,
+                    cancelled=getattr(self, "_learning_cancel_check", None))
             if name.startswith("cuda:") and acknowledge_packed_cpu_fallback is not True:
                 raise ValueError("CUDA route requires explicit packed-CPU-tile fallback acknowledgment")
             preferred = torch.device(name)
@@ -1229,6 +1612,10 @@ class AdaptiveBrain:
             if preferred.type != "cpu" and largest > limit:
                 raise NeuralStateResourcePause("reviewed exact target cannot admit its largest packed owner", {"paused": True})
             target, backend, reason = preferred, preferred_backend, "exact-reviewed-operation-local-placement"
+        elif auto_placement is not None and preferred != self.device:
+            if preferred.type == "cpu" or largest <= int(limit * 0.85):
+                if time.monotonic() - self._native_backend_last_changed >= 30.0:
+                    target, backend, reason = preferred, preferred_backend, "measured-compatible-memory-transfer-proxy"
         elif preferred.type != "cpu" and largest > limit:
             target, backend, reason = torch.device("cpu"), "cpu", "packed-owner-exceeds-accelerator-admission"
         elif self.device.type == "cpu" and preferred.type != "cpu":
@@ -1239,6 +1626,13 @@ class AdaptiveBrain:
             self.core_pager.refresh_budget(force=True)
             return {**self._native_backend_residency, "operation": operation, "maximumPackedOwnerBytes": largest,
                     "acceleratorCoreBudgetBytes": limit, "migrationDeferred": None}
+        if self.config.hardware_tier == "ultra-workstation":
+            # Native26 owns its fixed/activity placements through its actual
+            # Fresh/Complete source adapters. A live whole-host .to() is not
+            # an authorized substitute, even for a faster measured device.
+            return {**self._native_backend_residency, "operation": operation,
+                    "migrationDeferred": "typed-native-target-change-requires-unload-reload",
+                    "desiredExecutionDevice": str(target)}
         self.core_pager.flush()
         roots = tuple(self._trainable_modules())
         modules = {id(module): module for root in roots for module in root.modules()}
@@ -1273,7 +1667,7 @@ class AdaptiveBrain:
             if reading.get("memoryPressure"):
                 raise NeuralStateResourcePause("exact CPU packed fallback cannot fit its physical transfer/row working set", {**reading, "paused": True})
         free = reading.get("acceleratorFreeMemoryBytes")
-        if reviewed_target is not None:
+        if reviewed_target is not None or auto_placement is not None and target.type != "cpu":
             # The SAME current per-device/physical-group gate used by real
             # execution, not a root accelerator's unrelated free-memory field.
             self.resource_policy.require_device(target, transfer + (largest if target.type != "cpu" else 0),
@@ -1317,11 +1711,44 @@ class AdaptiveBrain:
             "registeredControlTransferBytes": transfer, "minimumRowScratchReserveBytes": row_scratch,
             "maximumPackedOwnerBytes": largest, "acceleratorCoreBudgetBytes": limit,
             "slowdown": {"expected": target.type == "cpu" and preferred.type != "cpu", "measured": False, "percent": None},
+            **({"autoPlacement": auto_placement} if auto_placement is not None else {}),
         }
         self.core_pager.refresh_budget(force=True)
         return dict(self._native_backend_residency)
 
     def close(self) -> None:
+        from .basic_native_factory import (basic_brain_cleanup_domain,
+            basic_brain_is_closed, acknowledge_basic_brain_closed)
+        if basic_brain_is_closed(self):
+            return
+        from .best_work_cleanup import retry_best_work_retirements
+        retry_best_work_retirements(self)
+        retire_exact_prefixes(self)
+        from .checkpoint_cache_anchor import retire_checkpoint_anchor
+        retire_checkpoint_anchor(self)
+        policy = getattr(self, "resource_policy", None)
+        if policy is not None:
+            from .cooperative_projection import close_cooperative_projection
+            close_cooperative_projection(policy)
+            from .graph_npu import close_graph_npu_runtimes
+            close_graph_npu_runtimes(policy=policy)
+            from .native_auto_placement import retire_native_auto_placement_probe
+            retire_native_auto_placement_probe(policy)
+        from .idle_speech import close_idle_speech
+        close_idle_speech(self)
+        complete_state = self.__dict__.get("_ultra_complete_state_owner")
+        if complete_state is not None:
+            complete_state.close()
+        if self.__dict__.get("_ultra_replay_cleanup"):
+            from .ultra_episode_replay import retry_cleanup
+            retry_cleanup(self)
+        if self.__dict__.get("_ultra_refinement_cleanup"):
+            from .ultra_refinement_host import retry_cleanup
+            retry_cleanup(self, publish=False)
+        live_clocks = getattr(self, "_ultra_live_observation_clocks", None)
+        if live_clocks is not None:
+            live_clocks.close()
+        self._close_live_video_windows()
         operation_auto = getattr(self, "_native_operation_auto", None)
         if operation_auto is not None: operation_auto.close()
         cached_execution = getattr(self, "_cached_decoder_execution", None)
@@ -1335,23 +1762,54 @@ class AdaptiveBrain:
         from .router_spike_capture import retire_router_spike_capture
         retire_router_spike_capture(self, "brain-closed-or-unloaded")
         connected = getattr(self, "_connected_regions", None)
+        basic_domain = basic_brain_cleanup_domain(self)
+        from .standard_native_factory import close_standard_regional
+        close_standard_regional(self)
         if connected is not None:
-            connected.close()
+            if basic_domain is None:
+                connected.close()
+            else:
+                from .basic_connected_brain import require_basic_connected_regions_view
+                require_basic_connected_regions_view(self, connected, basic_domain)
+        # This private association also exists during a failed constructor.
+        # Retire its exact bytes/activity BEFORE closing their actual pagers;
+        # a lost close ACK leaves the same domain/host available for retry.
         router_pager = getattr(self, "router_state_pager", None)
-        if router_pager is not None: router_pager.close()
         working_pager = getattr(self, "working_attention_pager", None)
+        core_pager = getattr(self, "core_pager", None)
+        if basic_domain is not None:
+            basic_domain.close()
+            from .basic_host_phase import clear_basic_host_activity
+            clear_basic_host_activity(self, basic_domain)
+        elif router_pager is not None:
+            router_pager.close()
         if working_pager is not None:
             working_pager.close()
-        core_pager = getattr(self, "core_pager", None)
+        release_recall = getattr(getattr(self, "memory", None), "release_paged_recall_scratch", None)
+        ultra = getattr(getattr(self, "config", None), "hardware_tier", None) == "ultra-workstation"
+        if ultra and callable(release_recall):
+            # The Ultra host closes the plain memory owner together with its
+            # six module owners. Retire its live file/frontier dependencies
+            # before that domain/pool teardown, not after closing the memory.
+            release_recall()
+        if ultra:
+            from .ultra_complete_device import retire_restored_host_device
+            retire_restored_host_device(self)
         if core_pager is not None:
             self._native_core_cleanup_status = core_pager.close()
-        release_recall = getattr(getattr(self, "memory", None), "release_paged_recall_scratch", None)
-        if callable(release_recall):
+        if not ultra and basic_domain is None and callable(release_recall):
             release_recall()
         for name in ("conversation", "events"):
             owner = getattr(self, name, None)
             if owner is not None:
                 owner.close()
+        if ultra:
+            from .ultra_fresh_device import retire_fresh_device_source
+            retire_fresh_device_source(self)
+        if basic_domain is not None:
+            # The issuer verifies THIS final lexical point, the actual host
+            # and its retired-domain receipt. No saved Boolean acknowledges it.
+            acknowledge_basic_brain_closed(self, basic_domain)
 
     def _working_attention_status(self) -> Dict[str, Any]:
         status = getattr(self.decoder, "working_attention_status", None)
@@ -1365,18 +1823,20 @@ class AdaptiveBrain:
         readings = self.resource_policy.status()
         selected = max(0, int(readings.get("systemRamBudgetBytes") or 0))
         manual = getattr(self.config, "working_memory_mode", "auto") == "manual"
+        ultra = getattr(self.config, "hardware_tier", None) == "ultra-workstation"
         # The core pager and activity pager share 55/30/15 percent of the same
         # post-baseline capacity. The final share is reserved for transfers and
         # bounded training scratch, not independently promised to both pools.
         core_status = self.core_pager.status()
+        router_status = {} if ultra else self.router_state_pager.status()
         old = getattr(self, "working_attention_pager", None)
         old_resident = int(old.status().get("residentBytes", 0)) if old else 0
         baseline = max(
             256 * 1024 * 1024,
             int(readings.get("admissionResidentMemoryBytes", readings.get("processMemoryBytes")) or 0)
             - int(core_status.get("cpuHeapBytes", 0)) - old_resident
-            - int(self.router_state_pager.status().get("cpuHeapBytes", 0))
-            - int(self.router_state_pager.status().get("mappedHotRetainedBytesEstimate", 0)),
+            - int(router_status.get("cpuHeapBytes", 0))
+            - int(router_status.get("mappedHotRetainedBytesEstimate", 0)),
         )
         residual = max(0, selected - baseline)
         available = max(0, int(readings.get("availableSafeRamBytes") or 0))
@@ -1390,7 +1850,16 @@ class AdaptiveBrain:
         if isinstance(accelerator_free, int) and self.device.type != "cpu":
             if not manual:
                 compute_capacity = min(compute_capacity, max(1, accelerator_free * 15 // 100))
-        minimum_core = self._native_core_budget_for_device(core_status) if manual else {"sharedCorePartitionBytes": residual * 55 // 100}
+        minimum_core = self._native_core_budget_for_device(core_status) if manual or ultra else {"sharedCorePartitionBytes": residual * 55 // 100}
+        if ultra:
+            # The one pool's authoritative envelope already includes current
+            # core cache and managed-family residency. Do not partition a
+            # second conflicting estimate or bill recurrent packed bytes twice.
+            baseline = int(minimum_core["measuredBaselineBytes"])
+            residual = int(minimum_core["residualEnvelopeBytes"])
+            compute_capacity = max(1, int(minimum_core["trainingTransferPartitionBytes"]))
+            activity_capacity = int(minimum_core["workingActivityPartitionBytes"])
+            activity_live = min(activity_capacity, available * 30 // 100 + old_resident)
         if manual:
             activity_capacity = max(0, residual - int(minimum_core["sharedCorePartitionBytes"]) - compute_capacity)
             activity_live = min(activity_capacity, available + old_resident)
@@ -1410,7 +1879,8 @@ class AdaptiveBrain:
         retained_pools = []
         if device_manager is not None and callable(getattr(device_manager, "topology", None)) and callable(getattr(device_manager, "budgets", None)):
             from .retained_context_capacity import retained_context_pools
-            topology = device_manager.topology()
+            from .native_auto_placement import measured_context_topology
+            topology = measured_context_topology(self.resource_policy)
             widths = [int(module.n_heads * module.head_dim) for module in self.decoder.modules()
                       if hasattr(module, "n_heads") and hasattr(module, "head_dim")]
             page_width = max(widths or [int(self.config.d_model)])
@@ -1418,11 +1888,13 @@ class AdaptiveBrain:
             page_bytes = max(max(1, min(256, compute_capacity // max(1, 16 * width))) * width * 4
                              for width in (widths or [page_width]))
             minimums = {}
-            owner_minimum = int(core_status.get("maximumPackedOwnerBytes") or 0)
+            owner_minimum = int(core_status.get("minimumPackedTileBytes" if ultra else "maximumPackedOwnerBytes") or 0)
             # Current non-packed device storage is a real fixed cost, including
             # connected parents. Deduplicate tensor views by physical storage.
             controls_by_device, seen_storage = {}, set()
-            for root in self._trainable_modules():
+            if ultra:
+                controls_by_device = self.core_pager.fixed_control_residency()
+            for root in (() if ultra else self._trainable_modules()):
                 for module in root.modules():
                     if module in self.core_pager._owners:
                         continue
@@ -1435,16 +1907,18 @@ class AdaptiveBrain:
                             seen_storage.add(key)
                             controls_by_device[key[0]] = controls_by_device.get(key[0], 0) + storage.nbytes()
             regional = drive_settings.get("regionalExecution", {})
+            core_minimum_field = "packedTileBytes" if ultra else "packedOwnerBytes"
             for entry in topology["devices"]:
                 name = entry.get("executionDevice")
                 compute = entry.get("nativeComputeSupported") or regional.get("enabled") and any(
                     route.get("deviceId") == entry["id"] for route in regional.get("routes", []))
                 if not compute:
-                    minimums[name] = {"packedOwnerBytes": 0, "controlBytes": controls_by_device.get(name, 0), "transferBytes": page_bytes * 4}
+                    minimums[name] = {core_minimum_field: 0, "controlBytes": controls_by_device.get(name, 0), "transferBytes": page_bytes * 4}
                 elif owner_minimum > 0:
-                    minimums[name] = {"packedOwnerBytes": owner_minimum, "controlBytes": controls_by_device.get(name, 0), "transferBytes": compute_capacity}
+                    minimums[name] = {core_minimum_field: owner_minimum, "controlBytes": controls_by_device.get(name, 0), "transferBytes": compute_capacity}
             retained_pools = retained_context_pools(topology, device_manager.budgets(readings), manual=manual,
-                minimums=minimums, page_bytes=page_bytes)
+                minimums=minimums, page_bytes=page_bytes,
+                core_residency_unit="ultra-packed-tile" if ultra else "packed-owner", compute_device=self.device)
         selected_drives = bool(drive_settings and drive_settings.get("storageDirectories"))
         if selected_drives:
             # Real placed leases recheck each authorized volume and the shared
@@ -1477,11 +1951,17 @@ class AdaptiveBrain:
             old.device_tile_budget_bytes = compute_capacity
             old.configure_retained_context_pools(retained_pools)
             if old.resource_policy is not self.resource_policy:
+                old_manager = getattr(old.resource_policy, "device_resources", None)
+                retire = getattr(old_manager, "retire_optional_storage", None)
+                if callable(retire):
+                    retire()
                 old.resource_policy = self.resource_policy
                 old._policy_snapshot = None
                 old._policy_at = 0.0
         self.working_attention_pager.reclaim_packed = self._reclaim_packed_for_context if manual else None
         self.decoder.configure_working_attention(self.working_attention_pager)
+        from .standard_connected_runtime import require_connected_standard_application
+        require_connected_standard_application(self)
         self._working_attention_envelope = {
             "selectedRamBytes": selected, "measuredBaselineBytes": baseline,
             "residualRamBytes": residual, "activityCapacityBytes": activity_capacity,
@@ -1492,7 +1972,7 @@ class AdaptiveBrain:
             "designatedStoragePoolBytes": designated_pool,
             "designatedContextAllowanceBytes": context_allowance,
             "scratchPlacement": "selected-drives" if selected_drives else "primary-volume",
-            "sharedPartition": ({"mode": "manual-current-owner-minimums", "coreBytes": int(minimum_core["sharedCorePartitionBytes"]),
+            "sharedPartition": ({"mode": "manual-current-tile-minimums" if ultra else "manual-current-owner-minimums", "coreBytes": int(minimum_core["sharedCorePartitionBytes"]),
                                  "activityBytes": activity_capacity, "transferBytes": compute_capacity}
                                 if manual else {"corePercent": 55, "activityPercent": 30, "transferPercent": 15}),
             "capacityShrunk": False,
@@ -1530,6 +2010,10 @@ class AdaptiveBrain:
                     seen.add(identity)
                     yield parameter
             for _path, child in canonical_module_walk(root):
+                if (getattr(child, "_ultra_packed_authority", False) or
+                        getattr(child, "_ultra_cortical_authority", False) or
+                        getattr(child, "_ultra_native_recurrence", False)):
+                    raise ValueError("Ultra byte authorities require the explicit learned-byte checksum, not a tensor-only iterator")
                 packed_tensors = getattr(
                     child, "authoritative_packed_tensors", None
                 )
@@ -1545,6 +2029,11 @@ class AdaptiveBrain:
 
     @staticmethod
     def _packed_logical_parameter_count(modules: Iterable[nn.Module]) -> int:
+        from .basic_parameter_accounting import basic_module_owners
+        modules = tuple(modules)
+        basic = basic_module_owners(modules)
+        if basic is not None:
+            return sum(owner.layout.logical_parameters for _name, owner in basic[1])
         seen: set[int] = set()
         total = 0
         for root in modules:
@@ -1847,15 +2336,23 @@ class AdaptiveBrain:
             for item in self.workspace_items
             if isinstance(item, Mapping) and item.get("assemblyId")
         ]
+        attention_ids = None
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_substrate import UltraNeuralSubstrate
+            if type(self.memory) is UltraNeuralSubstrate:
+                # These are live owner-bound views, not reconstructible sets.
+                # The existing planner accepts an iterable and performs its
+                # own deduplication; never clone/rebind the native activity.
+                attention_ids = itertools.chain(self.memory.attention_active_neuron_ids,
+                    self.memory.attention_eligible_synapse_ids)
+        if attention_ids is None:
+            attention_ids = self.memory.attention_active_neuron_ids | self.memory.attention_eligible_synapse_ids
         residency = self.hot_state_residency.update(
             neurons=self.memory.neurons,
             assemblies=self.memory.assemblies,
             synapses=self.memory.synapses,
             unfinished_ids=unfinished_ids,
-            attention_active_ids=(
-                self.memory.attention_active_neuron_ids
-                | self.memory.attention_eligible_synapse_ids
-            ),
+            attention_active_ids=attention_ids,
             attention_legacy_raw_active=(
                 self.memory.attention_legacy_raw_active
             ),
@@ -1987,6 +2484,18 @@ class AdaptiveBrain:
         """Apply the saved stability policy to newly grown packed modules."""
 
         for root in self._trainable_modules():
+            if hasattr(root, "_ultra_native_owner_registry"):
+                # An Ultra owner is a byte authority, not a fake legacy
+                # projection exposing Tensor weights. Use its explicit native
+                # closure so shared projection/embedding views are configured
+                # once. Ordinary tiers keep their existing traversal below.
+                from .ultra_native_runtime import ultra_native_owners
+                for owner in ultra_native_owners(root):
+                    owner.configure_packed_stability(
+                        enabled=self.config.metaplasticity,
+                        strength=self.config.slow_stability_strength,
+                    )
+                continue
             for module in root.modules():
                 if isinstance(module, TERNARY_PROJECTION_TYPES):
                     module.configure_packed_stability(
@@ -2002,6 +2511,13 @@ class AdaptiveBrain:
         that no native weight changed. Keep metaplastic float anchors separate.
         """
 
+        from .basic_learning import basic_domain_for_brain
+        basic_domain = basic_domain_for_brain(self)
+        if basic_domain is not None:
+            from .basic_substrate import basic_substrate_owners
+            memory = {id(owner) for _name, owner in basic_substrate_owners(basic_domain)}
+            return {name + "." + key: value for name, owner in basic_domain._inventory() if id(owner) not in memory
+                for key, value in owner._canonical()}
         roots: List[Tuple[str, nn.Module]] = [
             ("decoder", self.decoder),
             ("memory_bridge", self.memory_bridge),
@@ -2187,6 +2703,14 @@ class AdaptiveBrain:
     def _slow_transaction_modules(self) -> Dict[str, nn.Module]:
         """Modules which the online chat slow-learning phase may mutate."""
 
+        from .basic_native_factory import basic_domain_for_module
+        if (basic_domain_for_module(self.decoder) is not None
+                or getattr(getattr(self, "config", None), "hardware_tier", None) == "ultra-workstation"):
+            # The native global batch includes all six actual module owners.
+            # Its source-level rollback cannot cover just the older four and
+            # leave router/modality learning applied to an uncommitted source.
+            return self._ternary_export_roots()
+
         modules: Dict[str, nn.Module] = {
             "decoder": self.decoder,
             "memory_bridge": self.memory_bridge,
@@ -2196,29 +2720,37 @@ class AdaptiveBrain:
         return modules
 
     def _slow_parameter_checksum(self) -> str:
-        return tensor_checksum(
-            self._learned_parameter_tensors(
-                self._slow_transaction_modules().values()
-            )
-        )
+        return self._module_parameter_checksum(self._slow_transaction_modules().values())
 
     def _cortical_parameter_checksum(self) -> str:
         """Hash the trainable cortical modules."""
 
-        return tensor_checksum(
-            self._learned_parameter_tensors(
-                self._slow_transaction_modules().values()
-            )
-        )
+        return self._module_parameter_checksum(self._slow_transaction_modules().values())
 
-    def _snapshot_slow_transaction_state(self) -> Dict[str, Any]:
-        """Capture a complete rollback point for one chat slow mutation.
+    def _snapshot_slow_transaction_state(
+        self, *, modules: Optional[Mapping[str, nn.Module]] = None
+    ) -> Any:
+        """Capture a bounded rollback point for native slow mutation.
 
+        Basic borrows its already-owned original operation image instead;
+        only that Root may resolve/restore fast and slow work together.
         The snapshot is taken only after the current turn has entered the fast
         substrate and working memory. Restoring it therefore rolls back slow
-        gradient/growth work without erasing the valid fast experience.
+        gradient/growth work without erasing the valid fast experience. Explicit
+        training may include all native owners; ordinary chat keeps its narrower
+        historical scope.
         """
 
+        from .basic_slow_learning import borrow_basic_slow_beforeimage
+        basic = borrow_basic_slow_beforeimage(self)
+        if basic is not None:
+            roots = self._ternary_export_roots()
+            if modules is not None and any(name not in roots or root is not roots[name] for name, root in modules.items()):
+                raise RuntimeError("Basic slow scope is outside its actual original six-root forest")
+            return basic
+        if "_ultra_native_registry_domain" in self.decoder.__dict__:
+            from .ultra_slow_host import capture
+            return capture(self, modules)
         if hasattr(self, "core_pager"):
             self.core_pager.flush()
         admit_snapshot_metadata(self.resource_policy, {
@@ -2233,7 +2765,7 @@ class AdaptiveBrain:
             self._optimizer_scratch_pointer
         )
         self._ensure_optimizer_resident()
-        slow_modules = self._slow_transaction_modules()
+        slow_modules = dict(modules) if modules is not None else self._slow_transaction_modules()
         cuda_rng_state = None
         if self.device_backend == "cuda" and torch.cuda.is_available():
             cuda_rng_state = [
@@ -2254,6 +2786,7 @@ class AdaptiveBrain:
             "mps_rng_state": mps_rng_state,
         }
         metadata = {
+            "module_scope": tuple(slow_modules),
             "module_training": {
                 name: {
                     submodule_name: bool(submodule.training)
@@ -2278,7 +2811,7 @@ class AdaptiveBrain:
             "growth_pause": copy.deepcopy(self.growth_pause),
             "optimizer_was_offloaded": optimizer_was_offloaded,
             "optimizer_scratch_pointer": optimizer_scratch_pointer,
-            "checksum": self._slow_parameter_checksum(),
+            "checksum": self._module_parameter_checksum(slow_modules.values()),
         }
         return SlowStateSnapshot(slow_modules, controls, metadata,
             directory=self._live_paging_cache_directory / "slow-integrity", policy=self.resource_policy)
@@ -2290,6 +2823,13 @@ class AdaptiveBrain:
     ) -> None:
         """Restore a chat slow mutation, including dynamic expert topology."""
 
+        from .basic_slow_learning import is_basic_slow_beforeimage
+        from .basic_learning import basic_domain_for_brain
+        if is_basic_slow_beforeimage(snapshot) or basic_domain_for_brain(self) is not None:
+            raise RuntimeError("Basic slow failure must propagate to its original operation; local rollback is forbidden")
+        if getattr(snapshot, "_ultra_native_slow_snapshot", False):
+            from .ultra_slow_host import restore
+            return restore(self, snapshot)
         expected_experts = int(snapshot["expert_count"])
         if getattr(self, "_connected_regions", None) is not None:
             self.decoder.restore_layout(snapshot["connected_layout"])
@@ -2304,7 +2844,11 @@ class AdaptiveBrain:
             )
         self._configure_packed_stability()
 
-        slow_modules = self._slow_transaction_modules()
+        roots = self._ternary_export_roots()
+        names = tuple(snapshot.get("module_scope", self._slow_transaction_modules()))
+        if not names or len(set(names)) != len(names) or any(name not in roots for name in names):
+            raise RuntimeError("slow rollback module scope is invalid")
+        slow_modules = {name: roots[name] for name in names}
         if isinstance(snapshot, SlowStateSnapshot):
             snapshot.restore_modules(slow_modules)
         else:
@@ -2329,7 +2873,7 @@ class AdaptiveBrain:
         # groups, learning rates, and step counters.
         self._replace_optimizer()
         self._optimizer.load_state_dict(copy.deepcopy(snapshot["optimizer"]))
-        for module in self._slow_transaction_modules().values():
+        for module in slow_modules.values():
             for parameter in module.parameters():
                 parameter.grad = None
         self._restore_stability(snapshot["stability"])
@@ -2368,7 +2912,7 @@ class AdaptiveBrain:
             self._optimizer_offloaded = False
         self._optimizer_scratch_pointer = optimizer_scratch_pointer
 
-        restored_checksum = self._slow_parameter_checksum()
+        restored_checksum = self._module_parameter_checksum(slow_modules.values())
         if restored_checksum != snapshot["checksum"]:
             raise RuntimeError(
                 "slow-learning rollback checksum mismatch: expected %s, got %s"
@@ -2376,14 +2920,10 @@ class AdaptiveBrain:
             )
 
     def _modality_parameter_checksum(self) -> str:
-        return tensor_checksum(self._learned_parameter_tensors((self.modalities,)))
+        return self._module_parameter_checksum((self.modalities,))
 
     def _imagination_selector_checksum(self) -> str:
-        return tensor_checksum(
-            self._learned_parameter_tensors(
-                (self.modalities.imagination_selector,)
-            )
-        )
+        return self._module_parameter_checksum((self.modalities.imagination_selector,))
 
     def _validate_ground_up_v3_training_manifest(
         self, manifest: Mapping[str, Any]
@@ -2399,10 +2939,16 @@ class AdaptiveBrain:
             raise RuntimeError(
                 "OmniCortex v3 training manifest is invalid"
             ) from error
+        curriculum = resolve_ground_up_curriculum_manifest(validated)
+        expected_contract = ground_up_training_receipt_contract(validated)
         accounting = self.parameter_accounting()
         initialized_core_parameters = int(accounting["mutableDenseParameters"]) - int(
             accounting.get("nativeRepeatedConnections", 0)
         )
+        from .basic_origin import basic_birth_metadata, INITIALIZATION as BASIC_INITIALIZATION
+        basic_birth = basic_birth_metadata(self).get("basicBirth")
+        if basic_birth is not None:
+            initialized_core_parameters = basic_birth["logicalParameters"]
         # A fresh sparse router has zero allocated recurrent contacts. The
         # curriculum may allocate blocks (and repeat layers) before this
         # receipt is sealed. They are real learned connections, but were not
@@ -2452,7 +2998,8 @@ class AdaptiveBrain:
         if (
             not isinstance(initialization, Mapping)
             or initialization.get("algorithm")
-            != "torch-seeded-module-initialization-v1"
+            != (BASIC_INITIALIZATION if basic_birth is not None else "torch-seeded-module-initialization-v1")
+            or basic_birth is not None and initialization.get("parameterChecksum") != basic_birth["parameterChecksum"]
             or initialization.get("seed") != int(self.config.seed)
             or initialization.get("exactParameterCount")
             != initialized_core_parameters
@@ -2473,7 +3020,7 @@ class AdaptiveBrain:
             != "live-resource-watermark"
             or architecture.get("diskStateOffload")
             is not bool(self.config.disk_state_offload)
-            or receipt.get("recordsVisited") != GROUND_UP_V3_SOURCE_RECORDS
+            or receipt.get("recordsVisited") != expected_contract["recordsExpected"]
             or receipt.get("recordGroupsVisited")
             != receipt.get("recordGroupsExpected")
             or receipt.get("parameterChecksumAfter")
@@ -2562,16 +3109,15 @@ class AdaptiveBrain:
         if (
             not isinstance(tool_curriculum, Mapping)
             or tool_curriculum.get("recordsVisited")
-            != len(GROUND_UP_TOOL_TRAJECTORIES)
-            + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
+            != curriculum["toolTrajectories"] + curriculum["negativeToolExamples"]
             or tool_curriculum.get("perActionCoverage") is not True
             or not isinstance(action_training, Mapping)
             or action_training.get("examples")
-            != len(GROUND_UP_ACTION_EXAMPLES)
+            != curriculum["actionExamples"]
             or not isinstance(public, Mapping)
-            or public.get("curriculumVersion") != 3
+            or public.get("curriculumVersion") != ground_up_curriculum_revision(curriculum)
             or public.get("readinessProbesAreOptimizerInputs") is not False
-            or not self._public_capability_origin_receipt_valid(public)
+            or not self._public_capability_origin_receipt_valid(public, curriculum)
         ):
             raise RuntimeError(
                 "OmniCortex v3 tool/action capability receipt is invalid"
@@ -2599,6 +3145,10 @@ class AdaptiveBrain:
             path.unlink()
 
     def _ground_up_origin_is_complete(self, origin: Path) -> bool:
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_origin import basic_origin_complete
+            return basic_origin_complete(self, origin)
         connected = getattr(self, "_connected_regions", None)
         if connected is not None:
             from .full_merge import verify_connected_origin
@@ -2670,6 +3220,8 @@ class AdaptiveBrain:
         """Atomically finish or recover the immutable new-build origin."""
 
         origin = self.engine_path / "origin"
+        from .basic_learning import basic_domain_for_brain
+        basic_native = basic_domain_for_brain(self) is not None
         if self._ground_up_origin_is_complete(origin):
             return origin
         # Replacing an incomplete creation artifact is safe only before any
@@ -2680,7 +3232,8 @@ class AdaptiveBrain:
             )
         origin_write_bytes = snapshot_required_bytes(
             self.engine_path,
-            include_packed_ternary=True,
+            include_packed_ternary=not basic_native,
+            resource_policy=self.resource_policy,
         )
         self.resource_policy.require_disk(
             origin_write_bytes,
@@ -2691,10 +3244,11 @@ class AdaptiveBrain:
         replaced_previous = False
         try:
             snapshot_files(self.engine_path, temporary, resource_policy=self.resource_policy)
-            shutil.copytree(
-                self.engine_path / "packed-ternary",
-                temporary / "packed-ternary",
-            )
+            if not basic_native:
+                shutil.copytree(
+                    self.engine_path / "packed-ternary",
+                    temporary / "packed-ternary",
+                )
             if origin.exists():
                 os.replace(str(origin), str(previous))
                 replaced_previous = True
@@ -2720,6 +3274,10 @@ class AdaptiveBrain:
         packed: Mapping[str, Any],
         origin: Path,
     ) -> Dict[str, bool]:
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_origin import basic_creation_readiness
+            return basic_creation_readiness(self, packed, origin)
         validated_training_manifest = self._validate_ground_up_training_manifest()
         resolved_curriculum = resolve_ground_up_curriculum_manifest(
             validated_training_manifest
@@ -2778,7 +3336,7 @@ class AdaptiveBrain:
             "toolTrainingRecorded": self._public_capability_origin_receipt_valid(
                 (self.ground_up_training_manifest or {}).get(
                     "publicCapabilityReadiness"
-                )
+                ), resolved_curriculum,
             ),
             "modalitiesInitialized": modalities_ready,
             "exactTernaryForward": (
@@ -2809,8 +3367,14 @@ class AdaptiveBrain:
                 "Packing exact ternary forward pathways",
                 self._build_progress_metrics(),
             )
-        packed = self.export_packed_ternary()
-        origin = self._materialize_ground_up_origin()
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            origin = self._materialize_ground_up_origin()
+            from .basic_origin import basic_creation_data
+            packed = basic_creation_data(self, origin)
+        else:
+            packed = self.export_packed_ternary()
+            origin = self._materialize_ground_up_origin()
         readiness = self._ground_up_readiness_checks(packed, origin)
         if progress is not None:
             progress(
@@ -2862,10 +3426,18 @@ class AdaptiveBrain:
                 "Allocating ternary cortex and working memory",
                 brain._build_progress_metrics(),
             )
-        brain.ground_up_training_manifest = brain._train_ground_up_curriculum(
-            progress=progress
-        )
-        brain.save()
+        from .basic_learning import basic_domain_for_brain, basic_operation_session
+        if basic_domain_for_brain(brain) is not None:
+            # Capture the ONE original Root before any curriculum fast memory,
+            # controls or slow head updates. The existing final save settles it.
+            with basic_operation_session(brain), basic_operation_scope(brain):
+                brain.ground_up_training_manifest = brain._train_ground_up_curriculum(progress=progress)
+                brain.save()
+        else:
+            brain.ground_up_training_manifest = brain._train_ground_up_curriculum(
+                progress=progress
+            )
+            brain.save()
         packed, _readiness = brain._finalize_ground_up_creation(
             progress=progress
         )
@@ -3048,12 +3620,18 @@ class AdaptiveBrain:
 
     @torch.enable_grad()
     def _check_neural_learning_boundary(self, operation: str) -> None:
+        from .unlearning_fence import require_brain_source_fence
+        require_brain_source_fence(self)
+        from .ultra_inherited_imagination_observation import require_original_consequence_boundary
+        require_original_consequence_boundary(self)
         cancellation = getattr(self, "_learning_cancel_check", None)
         if cancellation is not None and cancellation():
             raise ChatGenerationCancelled(operation + " was preempted at a neural boundary")
         pressure = getattr(getattr(self, "resource_policy", None), "check_active_pressure", None)
         if callable(pressure):
-            pressure(operation, reclaim=getattr(self, "_release_training_allocator_cache", None))
+            sample = pressure(operation, reclaim=getattr(self, "_release_training_allocator_cache", None))
+            if isinstance(sample, Mapping):
+                AdaptiveBrain._check_developmental_allocation(self, operation=operation, resource_status=sample)
 
     def _train_tool_route_head(
         self,
@@ -3064,6 +3642,11 @@ class AdaptiveBrain:
         online: bool = False,
     ) -> Dict[str, Any]:
         """Supervise typed routes on the deployed active-neural-state channel."""
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_tool_learning import train_basic_tool_route_head
+            return train_basic_tool_route_head(self, trajectories, negative_examples=negative_examples,
+                maximum_steps=maximum_steps, online=online)
         head = self.decoder.tool_route_head
         if not hasattr(getattr(self, "memory", None), "vector_for_text"):
             return {
@@ -3188,6 +3771,10 @@ class AdaptiveBrain:
         simulated curriculum success enables autonomous execution by itself.
         """
 
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_tool_learning import train_basic_action_argument_head
+            return train_basic_action_argument_head(self, trajectories, grounded=grounded, schemas=schemas)
         head = getattr(self.decoder, "action_argument_head", None)
         if head is None or not hasattr(getattr(self, "memory", None), "vector_for_text"):
             return {"ready": False, "steps": 0, "reason": "neural-state-unavailable"}
@@ -3319,6 +3906,8 @@ class AdaptiveBrain:
         self-generated text and generic ingest payloads never create targets.
         The host must bind these fields to its actual invocation receipt.
         """
+        from .unlearning_fence import reject_source
+        reject_source(self, logical_ids=("action:" + event_id,), hashes=(hashlib.sha256(utterance.encode("utf-8")).hexdigest(),))
         if (source != "host-tool-outcome" or outcome != "success"
                 or self.config.origin_kind != "ground-up"
                 or not hasattr(self.decoder, "tool_route_head")):
@@ -3335,25 +3924,38 @@ class AdaptiveBrain:
                 return {"processed": True, "applied": False, "duplicate": True,
                         "ready": bool(head.internal_training_steps.item()),
                         "steps": 0}
+        from .basic_learning import basic_domain_for_brain
+        basic_tools = basic_domain_for_brain(self) is not None
+        if basic_tools:
+            from .basic_tool_learning import basic_tool_learning_enabled
+            from .basic_control_batch import basic_control_counters
+            if not basic_tool_learning_enabled(self):
+                return {"processed": True, "applied": False, "duplicate": False,
+                    "ready": bool(head.internal_training_steps.item()), "steps": 0,
+                    "reason": "learning-rate-zero"}
         previous_cancel = getattr(self, "_learning_cancel_check", None)
         self._learning_cancel_check = cancel_check or previous_cancel
         rollback_lease = None
+        control_scope = ExitStack()
         try:
+            if basic_tools: control_scope.enter_context(basic_operation_scope(self))
             AdaptiveBrain._check_neural_learning_boundary(self, "tool-outcome-learning")
-            head_state = head.state_dict()
             argument_head = getattr(self.decoder, "action_argument_head", None)
-            argument_state = argument_head.state_dict() if argument_head is not None else {}
-            rollback_bytes = sum(value.numel() * value.element_size()
-                for value in (*head_state.values(), *argument_state.values()))
-            reserve = getattr(getattr(self, "resource_policy", None), "reserve_ram", None)
-            if callable(reserve):
-                rollback_lease = reserve(rollback_bytes + 8192, "tool-outcome rollback state")
-            snapshot = {name: value.detach().clone() for name, value in head_state.items()}
-            argument_snapshot = {name: value.detach().clone() for name, value in argument_state.items()} if argument_head is not None else None
-        except BaseException:
+            if not basic_tools:
+                head_state = head.state_dict()
+                argument_state = argument_head.state_dict() if argument_head is not None else {}
+                rollback_bytes = sum(value.numel() * value.element_size()
+                    for value in (*head_state.values(), *argument_state.values()))
+                reserve = getattr(getattr(self, "resource_policy", None), "reserve_ram", None)
+                if callable(reserve):
+                    rollback_lease = reserve(rollback_bytes + 8192, "tool-outcome rollback state")
+                snapshot = {name: value.detach().clone() for name, value in head_state.items()}
+                argument_snapshot = {name: value.detach().clone() for name, value in argument_state.items()} if argument_head is not None else None
+        except BaseException as error:
             self._learning_cancel_check = previous_cancel
             if rollback_lease is not None:
                 rollback_lease.release()
+            control_scope.__exit__(type(error), error, error.__traceback__)
             raise
         before_steps = self.counters["training_steps"]
         try:
@@ -3440,7 +4042,8 @@ class AdaptiveBrain:
                         index = argument_head.register_route(
                             "browser.operation", "select:" + operation
                         )
-                        argument_head.grounded_route_updates[index].add_(1)
+                        with basic_control_counters(argument_head) if basic_tools else nullcontext():
+                            argument_head.grounded_route_updates[index].add_(1)
                     argument_training = {"operation": operation_training}
 
                     # Idle has no human text from which to copy a URL or
@@ -3478,22 +4081,31 @@ class AdaptiveBrain:
                             full_index = argument_head.register_route(
                                 "browser.operation", "full:" + operation
                             )
-                            argument_head.grounded_route_updates[full_index].add_(1)
+                            with basic_control_counters(argument_head) if basic_tools else nullcontext():
+                                argument_head.grounded_route_updates[full_index].add_(1)
                         argument_training["fullArguments"] = full_training
             if event_key is not None:
-                head.experience_event_keys = torch.cat(
-                    (head.experience_event_keys, event_key[None]), dim=0
-                )
-        except BaseException:
-            head.load_state_dict(snapshot)
-            if argument_head is not None and argument_snapshot is not None:
-                argument_head.load_state_dict(argument_snapshot)
-            self.counters["training_steps"] = before_steps
+                from .basic_brain_controls import basic_record_tool_experience
+                if not basic_record_tool_experience(head, event_key):
+                    head.experience_event_keys = torch.cat(
+                        (head.experience_event_keys, event_key[None]), dim=0
+                    )
+        except BaseException as error:
+            if basic_tools:
+                # Only the original whole-operation Root may restore controls,
+                # counters, packed bytes and private RNG. No late local image.
+                control_scope.__exit__(type(error), error, error.__traceback__)
+            else:
+                head.load_state_dict(snapshot)
+                if argument_head is not None and argument_snapshot is not None:
+                    argument_head.load_state_dict(argument_snapshot)
+                self.counters["training_steps"] = before_steps
             raise
         finally:
             self._learning_cancel_check = previous_cancel
             if rollback_lease is not None:
                 rollback_lease.release()
+        control_scope.close()
         return {
             **result,
             "processed": True, "applied": True, "duplicate": False,
@@ -3533,17 +4145,23 @@ class AdaptiveBrain:
 
 
     @staticmethod
-    def _public_capability_origin_receipt_valid(value: Any) -> bool:
+    def _public_capability_origin_receipt_valid(
+        value: Any, curriculum: Any = None,
+    ) -> bool:
         """Authenticate initial training without claiming tool competence."""
 
+        resolved = resolve_ground_up_curriculum_manifest(
+            current_ground_up_curriculum_manifest() if curriculum is None else curriculum
+        )
         return bool(
             isinstance(value, Mapping)
+            and resolved is not None
             and value.get("phase") == "initial-neural-tool-curriculum"
-            and value.get("curriculumVersion") == 3
+            and value.get("curriculumVersion") == ground_up_curriculum_revision(resolved)
             and value.get("toolTrajectoriesTrained")
-            == len(GROUND_UP_TOOL_TRAJECTORIES)
+            == resolved["toolTrajectories"]
             and value.get("negativeExamplesTrained")
-            == len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
+            == resolved["negativeToolExamples"]
             and value.get("capabilityOutcomeVerified") is False
             and value.get("readinessProbeExecuted") is False
             and value.get("readinessProbesAreOptimizerInputs") is False
@@ -3664,6 +4282,10 @@ class AdaptiveBrain:
     def _verify_ground_up_action_origin(self) -> bool:
         """Authenticate action rehearsal against the immutable local origin."""
 
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_origin import basic_origin_complete
+            return self.config.origin_kind == "ground-up" and basic_origin_complete(self, self.engine_path / "origin")
         if self.config.origin_kind != "ground-up":
             return False
         connected = getattr(self, "_connected_regions", None)
@@ -3713,8 +4335,8 @@ class AdaptiveBrain:
                 and isinstance(tool, Mapping)
                 and tool.get("perActionCoverage") is True
                 and isinstance(action, Mapping)
-                and action.get("examples") == len(GROUND_UP_ACTION_EXAMPLES)
-                and self._public_capability_origin_receipt_valid(public)
+                and action.get("examples") == expected["actionExamples"]
+                and self._public_capability_origin_receipt_valid(public, expected)
             )
         except (OSError, ValueError, KeyError, TypeError):
             return False
@@ -3917,6 +4539,12 @@ class AdaptiveBrain:
         substrate still supply the features, so this is latent replay rather
         than a phrase/regular-expression command path.
         """
+
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_action_calibration import calibrate_basic_action_policy
+            return calibrate_basic_action_policy(self, max_steps=max_steps, minimum_steps=minimum_steps,
+                strict=strict, feature_batch=_feature_batch)
 
         parameters = [
             *self.decoder.action_policy.parameters(),
@@ -4199,6 +4827,13 @@ class AdaptiveBrain:
             assert self._starter_action_language_cache is not None
             assert self._starter_action_internal_cache is not None
             assert self._starter_action_target_cache is not None
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_action_retention import retain_basic_action_policy
+            return retain_basic_action_policy(self, pre_language_logits=pre_language_logits,
+                pre_internal_logits=pre_internal_logits, pre_action_emitted=pre_action_emitted,
+                post_language_feature=post_language_feature, post_internal_feature=post_internal_feature,
+                exact_route_decoder_forwards=exact_route_decoder_forwards, max_steps=max_steps)
         parameters = [
             *self.decoder.action_policy.parameters(),
             *self.decoder.internal_action_policy.parameters(),
@@ -4546,6 +5181,11 @@ class AdaptiveBrain:
         curriculum = current_ground_up_curriculum_manifest()
         initial_checksum = self.parameter_checksum()
         initial_accounting = self.parameter_accounting()
+        from .basic_origin import basic_birth_metadata, INITIALIZATION as BASIC_INITIALIZATION
+        basic_birth = basic_birth_metadata(self).get("basicBirth")
+        if basic_birth is not None and (initial_checksum != basic_birth["parameterChecksum"]
+                or initial_accounting["totalNeuralParameters"] != basic_birth["logicalParameters"]):
+            raise RuntimeError("Basic initial curriculum must begin at its actual captured factory birth")
         modality_checksum_before = self._modality_parameter_checksum()
         selector_checksum_before = self._imagination_selector_checksum()
         parameter_checksums_before = {
@@ -4587,7 +5227,7 @@ class AdaptiveBrain:
         # behavioral prompt is part of the first conversation.
         public_capability_readiness = {
             "phase": "initial-neural-tool-curriculum",
-            "curriculumVersion": 3,
+            "curriculumVersion": ground_up_curriculum_revision(curriculum),
             "toolTrajectoriesTrained": len(GROUND_UP_TOOL_TRAJECTORIES),
             "negativeExamplesTrained": len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES),
             "capabilityOutcomeVerified": False,
@@ -4611,7 +5251,7 @@ class AdaptiveBrain:
         trained_checksum = self.parameter_checksum()
         modality_checksum_after = self._modality_parameter_checksum()
         selector_checksum_after = self._imagination_selector_checksum()
-        expected_records = GROUND_UP_V3_SOURCE_RECORDS
+        expected_records = GROUND_UP_SOURCE_RECORDS
         if self._starter_records_visited != expected_records:
             raise RuntimeError("local curriculum record coverage is incomplete")
         if not changed_tensors or trained_checksum == initial_checksum:
@@ -4686,7 +5326,7 @@ class AdaptiveBrain:
             "originKind": "ground-up",
             "trainedAt": _iso_now(),
             "randomInitialization": {
-                "algorithm": "torch-seeded-module-initialization-v1",
+                "algorithm": BASIC_INITIALIZATION if basic_birth is not None else "torch-seeded-module-initialization-v1",
                 "seed": int(self.config.seed),
                 "parameterChecksum": initial_checksum,
                 "exactParameterCount": int(
@@ -4736,6 +5376,13 @@ class AdaptiveBrain:
 
         stable = candidate_dir / "stable"
         engine_path = candidate_dir.parent.parent
+        from .unlearning_fence import require_snapshot_source_fence
+        stable_metadata = read_json(stable / "brain.json")
+        require_snapshot_source_fence(str(stable_metadata["brain_id"]), stable_metadata, stable)
+        from .basic_evolution_checkpoint import is_basic_checkpoint, install_basic_checkpoint
+        if (stable / "brain.json").is_file() and is_basic_checkpoint(stable):
+            install_basic_checkpoint(stable, engine_path)
+            return
         filenames = ("brain.json", "core.safetensors", "plasticity.safetensors")
         missing = [name for name in filenames if not (stable / name).is_file()]
         if missing:
@@ -4756,7 +5403,7 @@ class AdaptiveBrain:
         os.replace(str(temporary), str(engine_path / "brain.json"))
 
     @staticmethod
-    def _recover_interrupted_candidates(engine_path: Path) -> List[Dict[str, Any]]:
+    def _recover_interrupted_candidates(engine_path: Path, *, basic_only: bool = False) -> List[Dict[str, Any]]:
         """Quarantine unfinished candidates and roll back interrupted promotion."""
 
         recovered: List[Dict[str, Any]] = []
@@ -4766,7 +5413,11 @@ class AdaptiveBrain:
         for candidate_dir in sorted(candidates_root.iterdir()):
             if not candidate_dir.is_dir():
                 continue
+            if basic_only and candidate_dir.is_symlink():
+                raise ValueError("Basic candidate recovery cannot traverse a symlink")
             record_path = candidate_dir / "candidate.json"
+            if basic_only and record_path.is_symlink():
+                raise ValueError("Basic candidate recovery record is not an owned file")
             if record_path.is_file():
                 record = read_json(record_path)
                 previous_status = str(record.get("status", "unknown"))
@@ -4777,7 +5428,9 @@ class AdaptiveBrain:
                     "createdAt": _iso_now(),
                 }
                 previous_status = "unrecorded"
-            if previous_status not in {"training", "promoting", "unrecorded"}:
+            if basic_only and (record.get("nativeFormat") != "basic-ternary" or record.get("candidateType") != "weights"):
+                continue
+            if previous_status not in {"training", "editing", "promoting", "unrecorded"}:
                 continue
             restored = False
             if previous_status == "promoting":
@@ -4932,12 +5585,28 @@ class AdaptiveBrain:
         # Reject incompatible identities before recovery has an opportunity
         # to write anything into their app-managed directories.
         metadata = read_json(engine_path / "brain.json")
+        from .unlearning_fence import require_snapshot_source_fence
+        require_snapshot_source_fence(str(metadata.get("brain_id", "")), metadata, engine_path)
         require_native_metadata(metadata)
-        recovered_candidates = cls._recover_interrupted_candidates(engine_path)
-        metadata = read_json(engine_path / "brain.json")
+        if isinstance(metadata.get("config"), Mapping) and metadata["config"].get("hardware_tier") == "ultra-workstation":
+            from .ultra_complete_state import load_complete_brain
+            return load_complete_brain(cls, storage_path, metadata,
+                expected_brain_id=expected_brain_id, constructed=constructed, runtime_config=runtime_config)
+        saved_architecture = metadata["config"].get("native_architecture")
+        basic_connected_saved = isinstance(saved_architecture, Mapping) and saved_architecture.get("formatVersion") == 7
+        basic_saved = isinstance(saved_architecture, Mapping) and saved_architecture.get("formatVersion") in (6, 7)
+        # Basic weight candidates select a complete packed MSS checkpoint;
+        # their own Root-last recovery must precede reading that selected MSS.
+        # No older legacy/source candidate is reinterpreted as Basic authority.
+        if basic_saved and expected_brain_id is not None and str(metadata.get("brain_id")) != str(expected_brain_id):
+            raise ValueError("brain id does not match the requested storage path")
+        recovered_candidates = cls._recover_interrupted_candidates(engine_path, basic_only=True) if basic_saved else cls._recover_interrupted_candidates(engine_path)
+        if not basic_saved or recovered_candidates:
+            metadata = read_json(engine_path / "brain.json")
         require_native_metadata(metadata)
         if int(metadata.get("schema_version", 0)) != ENGINE_SCHEMA_VERSION:
             raise ValueError("unsupported OmniCortex engine schema")
+        require_snapshot_source_fence(str(metadata.get("brain_id", "")), metadata, engine_path)
         if metadata.get("release_format") != "stable-1.0":
             raise ValueError(
                 "incompatible OmniCortex beta brain; create a stable v1 brain"
@@ -4948,6 +5617,9 @@ class AdaptiveBrain:
         from .app_observation_audit import app_observation_audit_snapshot_files
         app_observation_audit_snapshot_files(engine_path, metadata)
         config = OmniConfig.from_dict(metadata["config"])
+        if metadata.get("connected_regions") is not None and not basic_connected_saved:
+            from .full_merge import require_public_connected_standard_execution
+            require_public_connected_standard_execution(Path(storage_path), metadata["connected_regions"])
         if runtime_config is not None:
             from .runtime_load_config import apply_runtime_load_config
             from .execution_checkpoint import ExecutionCheckpointStore
@@ -4959,6 +5631,8 @@ class AdaptiveBrain:
                 max((entry.get("minimumContextTokens", 0) for entry in inherited["entries"] if entry["status"] in {"queued", "suspended"}), default=0),
                 int(execution["minimumContextTokens"]) if execution is not None and execution["status"] == "suspended" else 0)
             config = apply_runtime_load_config(config, runtime_config, minimum_context_tokens=minimum)
+        if basic_saved and (engine_path / ".connected-working-publication.json").exists():
+            raise ValueError("Basic solo-Root restore cannot adopt a legacy connected working publication")
         if (engine_path / ".connected-working-publication.json").exists():
             from .connected_working_publication import recover_inherited_working_publication
             recovery_policy = ResourcePolicy(engine_path, ram_reserve_bytes=config.ram_reserve_bytes,
@@ -4969,9 +5643,24 @@ class AdaptiveBrain:
             recover_inherited_working_publication(engine_path, metadata, policy=recovery_policy)
         # Deferred packed allocation avoids initialized-full-model + loaded
         # full-core duplication. The loader fills the real owners in chunks.
-        brain = cls(brain_id, storage_path, config, _loading_checkpoint=True,
-            _connected_descriptor=metadata.get("connected_regions"),
-            _connected_graph_states=metadata.get("connected_graph_states"))
+        basic_restore_source = None
+        if basic_connected_saved:
+            from .basic_connected_brain import prepare_saved_basic_connected_brain
+            basic_restore_source = prepare_saved_basic_connected_brain(storage_path, metadata, config)
+        elif basic_saved:
+            from .basic_brain_restore import prepare_basic_brain_restore
+            basic_restore_source = prepare_basic_brain_restore(storage_path, metadata, config)
+        try:
+            brain = cls(brain_id, storage_path, config, _loading_checkpoint=True,
+                _connected_descriptor=None if basic_connected_saved else metadata.get("connected_regions"),
+                _connected_graph_states=None if basic_connected_saved else metadata.get("connected_graph_states"),
+                _basic_restore_plan=None if basic_connected_saved else basic_restore_source,
+                _basic_connected_plan=basic_restore_source if basic_connected_saved else None)
+        except BaseException as error:
+            if basic_restore_source is not None and basic_restore_source.domain is None:
+                try: basic_restore_source.close()
+                except BaseException as cleanup: error.basic_restore_cleanup_error = cleanup
+            raise
         # Preserve exact inherited inspection provenance; it is not a current
         # registry, a learned memory, or an executable/device grant.
         brain._whole_brain_catalog_lineage = copy.deepcopy(metadata.get("whole_brain_catalog_lineage"))
@@ -4990,11 +5679,22 @@ class AdaptiveBrain:
                     stored_working_pages
                 )
             )
-        if brain._connected_regions is None:
+        if basic_restore_source is not None:
+            if type(metadata.get("expert_count")) is not int or metadata["expert_count"] != brain.decoder.expert_count:
+                raise ValueError("Basic saved expert layout differs from the actual born six-root recipe")
+            if basic_connected_saved and brain.decoder.layout() != metadata.get("connected_layout"):
+                raise ValueError("Basic connected constructor lost the actual current saved regional layout")
+        elif brain._connected_regions is None:
             for _ in range(int(metadata.get("expert_count", 0))):
                 brain.decoder.grow_expert()
         else:
             brain.decoder.restore_layout(metadata["connected_layout"])
+        if metadata.get("nap_memory") is not None:
+            if basic_restore_source is not None or config.hardware_tier == "ultra-workstation":
+                raise ValueError("Standard Nap metadata cannot replace another native format")
+            from .standard_nap_memory import restore_standard_nap_memory
+            restore_standard_nap_memory(brain.decoder, metadata["nap_memory"],
+                core_specs=BoundedTensorFile(engine_path / "core.safetensors").specs, core_pager=brain.core_pager)
         brain._configure_packed_stability()
         recovered_mutable: Optional[Dict[str, Any]] = None
         mutable_pointer = metadata.get("mutable_state")
@@ -5003,6 +5703,7 @@ class AdaptiveBrain:
                 mutable_pointer,
                 engine_path,
                 brain.replay,
+                **({"materialize_role_files": False} if basic_connected_saved else {}),
             )
             recovered_pointer = recovered_mutable.get("pointer")
             brain.mutable_state_manifest = dict(
@@ -5010,126 +5711,141 @@ class AdaptiveBrain:
                 if isinstance(recovered_pointer, Mapping)
                 else mutable_pointer
             )
-        core_reader = BoundedTensorFile(engine_path / "core.safetensors")
-        if any(key.startswith("foundation_adapter.") for key in core_reader.specs):
-            raise ValueError("checkpoint contains an imported foundation adapter")
-        if any(not name.startswith(("decoder.", "memory_bridge.", "idea_adapter.", "liquid.", "modalities."))
-               for name in core_reader.specs):
-            raise ValueError("native core checkpoint contains an unknown owner")
-        origin_verified = brain._ground_up_origin_is_complete(
-            engine_path / "origin"
-        )
-        if origin_verified and config.native_architecture is not None:
-            from .architecture_migration import validate_compatible_architecture_lineage
-            from .native_architecture import validate_native_architecture
-            origin_metadata = read_json(engine_path / "origin" / "brain.json")
-            origin_config = origin_metadata.get("config", {})
-            origin_descriptor = origin_config.get("native_architecture") if isinstance(origin_config, Mapping) else None
-            if origin_descriptor is not None:
-                validate_compatible_architecture_lineage(
-                    config.native_architecture, validate_native_architecture(origin_descriptor),
-                )
-        core_recovery_sources: List[Tuple[str, Mapping[str, torch.Tensor]]] = []
-        corrupt_control_names = []
-        for name, spec in core_reader.specs.items():
-            if torch.empty((), dtype=spec.dtype).is_floating_point() and any(
-                not bool(torch.isfinite(chunk).all())
-                for chunk in core_reader.chunks(name)
+        if basic_restore_source is not None:
+            basic_restore_source.require()
+            core_reader, plastic_reader = basic_restore_source.core_reader, basic_restore_source.plastic_reader
+            plastic = basic_restore_source.plastic
+            core_recovery_sources, corrupt_controls, repaired_core_masks, core_recovery_records = [], {}, {}, []
+            router_migration = {"legacyDenseMigration": False, "unitStrengthMigration": False}
+            brain._native_core_load_status = {
+                "mode": "verified-basic-selected-mss+deferred-six-root+plain-memory",
+                "peakTransferBytes": core_reader.peak_transfer_bytes,
+                "fullCoreTensorMapMaterialized": False,
+                "fullPlasticityTensorMapMaterialized": False,
+                "routerControlStatePaging": True,
+                "checkpointWritableMapped": False,
+            }
+        else:
+            core_reader = BoundedTensorFile(engine_path / "core.safetensors")
+            if any(key.startswith("foundation_adapter.") for key in core_reader.specs):
+                raise ValueError("checkpoint contains an imported foundation adapter")
+            if any(not name.startswith(("decoder.", "memory_bridge.", "idea_adapter.", "liquid.", "modalities."))
+                   for name in core_reader.specs):
+                raise ValueError("native core checkpoint contains an unknown owner")
+            origin_verified = brain._ground_up_origin_is_complete(
+                engine_path / "origin"
+            )
+            if origin_verified and config.native_architecture is not None:
+                from .architecture_migration import validate_compatible_architecture_lineage
+                from .native_architecture import validate_native_architecture
+                origin_metadata = read_json(engine_path / "origin" / "brain.json")
+                origin_config = origin_metadata.get("config", {})
+                origin_descriptor = origin_config.get("native_architecture") if isinstance(origin_config, Mapping) else None
+                if origin_descriptor is not None:
+                    validate_compatible_architecture_lineage(
+                        config.native_architecture, validate_native_architecture(origin_descriptor),
+                    )
+            core_recovery_sources: List[Tuple[str, Mapping[str, torch.Tensor]]] = []
+            corrupt_control_names = []
+            for name, spec in core_reader.specs.items():
+                if torch.empty((), dtype=spec.dtype).is_floating_point() and any(
+                    not bool(torch.isfinite(chunk).all())
+                    for chunk in core_reader.chunks(name)
+                ):
+                    corrupt_control_names.append(name)
+            # Native learned synapses are uint8. Scalar gains and route metadata
+            # use the legacy finite-element recovery contract. Large corrupted
+            # control registries fail closed rather than build an unbounded repair
+            # mirror or silently reset any finite learned/control state.
+            if sum(core_reader.specs[name].byte_count for name in corrupt_control_names) > core_reader.chunk_bytes:
+                raise ValueError("non-finite native control repair exceeds the bounded scratch allowance")
+            corrupt_controls = {
+                name: core_reader.tensor(name) for name in corrupt_control_names
+            }
+            if corrupt_controls:
+                if isinstance(mutable_pointer, Mapping):
+                    core_recovery_sources.extend(
+                        (
+                            "previous-generation:%s" % generation_id,
+                            generation_core,
+                        )
+                        for generation_id, generation_core
+                        in brain.state_store.prior_core_generations(mutable_pointer, bounded=True)
+                    )
+                if origin_verified:
+                    core_recovery_sources.append(
+                        (
+                            "verified-omni-origin",
+                            LazyTensorMapping(engine_path / "origin" / "core.safetensors"),
+                        )
+                    )
+            repaired_controls, repaired_core_masks, core_recovery_records = (
+                cls._repair_nonfinite_core_tensors(corrupt_controls, core_recovery_sources)
+            )
+            plastic_reader = BoundedTensorFile(engine_path / "plasticity.safetensors")
+            if "router.synapses.weights" in plastic_reader.specs:
+                raise ValueError("native router checkpoint contains unsupported floating learned synapse weights")
+            if any(name.startswith("sequence_memory.") for name in plastic_reader.specs):
+                raise ValueError("native OmniCortex cannot load cue-to-answer weights")
+
+            def reserve_plastic_destination(byte_count: int, name: str) -> None:
+                status = brain.resource_policy.status(estimated_ram_bytes=byte_count)
+                if status["memoryPressure"]:
+                    # Loading additional *final* activity/control destinations
+                    # can evict already-loaded cold projection bytes, but never
+                    # crops the saved state or forces fitting hot owners to disk.
+                    heap = int(brain.core_pager.status().get("cpuHeapBytes") or 0)
+                    shortfall = max(
+                        0,
+                        int(status.get("projectedProcessMemoryBytes") or 0)
+                        - int(status.get("systemRamBudgetBytes") or 0),
+                        byte_count - int(status.get("availableSafeRamBytes") or 0),
+                    )
+                    brain.core_pager.cool_to_budget(max(0, heap - shortfall))
+                if brain.core_pager.reserve_admission is not None:
+                    brain.core_pager.reserve_admission(byte_count, torch.device("cpu"))
+
+            # These tensors become their final resident activity/cache owners; the
+            # view has no tensor cache and never exposes a router source tensor.
+            plastic = AdmittedTensorMapping(
+                plastic_reader,
+                names=(name for name in plastic_reader.specs if not name.startswith("router.")),
+                reserve=reserve_plastic_destination,
+            )
+            for module, prefix in (
+                (brain.decoder, "decoder."), (brain.memory_bridge, "memory_bridge."),
+                (brain.idea_adapter, "idea_adapter."), (brain.liquid, "liquid."),
+                (brain.modalities, "modalities."),
             ):
-                corrupt_control_names.append(name)
-        # Native learned synapses are uint8. Scalar gains and route metadata
-        # use the legacy finite-element recovery contract. Large corrupted
-        # control registries fail closed rather than build an unbounded repair
-        # mirror or silently reset any finite learned/control state.
-        if sum(core_reader.specs[name].byte_count for name in corrupt_control_names) > core_reader.chunk_bytes:
-            raise ValueError("non-finite native control repair exceeds the bounded scratch allowance")
-        corrupt_controls = {
-            name: core_reader.tensor(name) for name in corrupt_control_names
-        }
-        if corrupt_controls:
-            if isinstance(mutable_pointer, Mapping):
-                core_recovery_sources.extend(
-                    (
-                        "previous-generation:%s" % generation_id,
-                        generation_core,
-                    )
-                    for generation_id, generation_core
-                    in brain.state_store.prior_core_generations(mutable_pointer, bounded=True)
-                )
-            if origin_verified:
-                core_recovery_sources.append(
-                    (
-                        "verified-omni-origin",
-                        LazyTensorMapping(engine_path / "origin" / "core.safetensors"),
-                    )
-                )
-        repaired_controls, repaired_core_masks, core_recovery_records = (
-            cls._repair_nonfinite_core_tensors(corrupt_controls, core_recovery_sources)
-        )
-        plastic_reader = BoundedTensorFile(engine_path / "plasticity.safetensors")
-        if "router.synapses.weights" in plastic_reader.specs:
-            raise ValueError("native router checkpoint contains unsupported floating learned synapse weights")
-        if any(name.startswith("sequence_memory.") for name in plastic_reader.specs):
-            raise ValueError("native OmniCortex cannot load cue-to-answer weights")
-
-        def reserve_plastic_destination(byte_count: int, name: str) -> None:
-            status = brain.resource_policy.status(estimated_ram_bytes=byte_count)
-            if status["memoryPressure"]:
-                # Loading additional *final* activity/control destinations
-                # can evict already-loaded cold projection bytes, but never
-                # crops the saved state or forces fitting hot owners to disk.
-                heap = int(brain.core_pager.status().get("cpuHeapBytes") or 0)
-                shortfall = max(
-                    0,
-                    int(status.get("projectedProcessMemoryBytes") or 0)
-                    - int(status.get("systemRamBudgetBytes") or 0),
-                    byte_count - int(status.get("availableSafeRamBytes") or 0),
-                )
-                brain.core_pager.cool_to_budget(max(0, heap - shortfall))
-            if brain.core_pager.reserve_admission is not None:
-                brain.core_pager.reserve_admission(byte_count, torch.device("cpu"))
-
-        # These tensors become their final resident activity/cache owners; the
-        # view has no tensor cache and never exposes a router source tensor.
-        plastic = AdmittedTensorMapping(
-            plastic_reader,
-            names=(name for name in plastic_reader.specs if not name.startswith("router.")),
-            reserve=reserve_plastic_destination,
-        )
-        for module, prefix in (
-            (brain.decoder, "decoder."), (brain.memory_bridge, "memory_bridge."),
-            (brain.idea_adapter, "idea_adapter."), (brain.liquid, "liquid."),
-            (brain.modalities, "modalities."),
-        ):
-            if prefix == "decoder." and brain._connected_regions is not None:
-                from .full_merge import load_connected_decoder_bounded
-                load_connected_decoder_bounded(brain.decoder, core_reader, prefix,
-                    overrides=repaired_controls)
-            else:
-                load_module_bounded(module, core_reader, prefix, overrides=repaired_controls)
-        router_migration = brain.router.synapses.load_recurrent_state_bounded(plastic_reader, "router.synapses.")
-        load_module_bounded(brain.router, plastic_reader, "router.", excluded_prefixes=("synapses.",))
-        brain.core_pager.finish_load()
-        brain.core_pager.bind_names((
-            ("decoder.", brain.decoder), ("memory_bridge.", brain.memory_bridge),
-            ("idea_adapter.", brain.idea_adapter), ("router.", brain.router),
-            ("liquid.", brain.liquid), ("modalities.", brain.modalities),
-        ))
-        brain._native_core_load_status = {
-            "mode": "deferred-packed-construction+bounded-byte-load",
-            "peakTransferBytes": core_reader.peak_transfer_bytes,
-            "fullCoreTensorMapMaterialized": False,
-            "fullPlasticityTensorMapMaterialized": False,
-            "routerDestinationTensorBytes": sum(
-                value.numel() * value.element_size()
-                for value in brain.router.state_dict(keep_vars=True).values()
-            ),
-            "routerControlStatePaging": True,
-            "routerSparseState": brain.router.synapses.sparse_state_status(),
-            "routerNativeMigration": router_migration,
-            "routerStatePaging": brain.router_state_pager.status(),
-            "checkpointWritableMapped": False,
-        }
+                if prefix == "decoder." and brain._connected_regions is not None:
+                    from .full_merge import load_connected_decoder_bounded
+                    load_connected_decoder_bounded(brain.decoder, core_reader, prefix,
+                        overrides=repaired_controls)
+                else:
+                    load_module_bounded(module, core_reader, prefix, overrides=repaired_controls)
+            router_migration = brain.router.synapses.load_recurrent_state_bounded(plastic_reader, "router.synapses.")
+            load_module_bounded(brain.router, plastic_reader, "router.", excluded_prefixes=("synapses.",))
+            brain.core_pager.finish_load()
+            brain.core_pager.bind_names((
+                ("decoder.", brain.decoder), ("memory_bridge.", brain.memory_bridge),
+                ("idea_adapter.", brain.idea_adapter), ("router.", brain.router),
+                ("liquid.", brain.liquid), ("modalities.", brain.modalities),
+            ))
+            brain._native_core_load_status = {
+                "mode": "deferred-packed-construction+bounded-byte-load",
+                "peakTransferBytes": core_reader.peak_transfer_bytes,
+                "fullCoreTensorMapMaterialized": False,
+                "fullPlasticityTensorMapMaterialized": False,
+                "routerDestinationTensorBytes": sum(
+                    value.numel() * value.element_size()
+                    for value in brain.router.state_dict(keep_vars=True).values()
+                ),
+                "routerControlStatePaging": True,
+                "routerSparseState": brain.router.synapses.sparse_state_status(),
+                "routerNativeMigration": router_migration,
+                "routerStatePaging": brain.router_state_pager.status(),
+                "checkpointWritableMapped": False,
+            }
         if "state.liquid" in plastic:
             brain.liquid_state = plastic["state.liquid"].to(brain.device)
         working = plastic.get("state.working_memory")
@@ -5177,85 +5893,111 @@ class AdaptiveBrain:
             brain.recent_token_context,
             human_id=brain.tokenizer.human_id,
         )
-        substrate_metadata = metadata.get("substrate", {})
-        if not (
-            isinstance(substrate_metadata, dict)
-            and isinstance(substrate_metadata.get("persistence"), dict)
-            and substrate_metadata["persistence"].get("formatVersion") == 3
-        ):
-            raise ValueError(
-                "native OmniCortex requires a committed packed v3 substrate"
-            )
-        if isinstance(substrate_metadata, dict) and isinstance(
-            substrate_metadata.get("persistence"), dict
-        ):
-            counts = substrate_metadata["persistence"].get("counts", {})
-            neuron_count = (
-                counts.get("neurons", 0)
-                if isinstance(counts, Mapping)
-                else 0
-            )
-            resource_status = brain.resource_policy.status()
-            ram_budget = resource_status.get("systemRamBudgetBytes")
-            if not isinstance(ram_budget, int) or ram_budget <= 0:
-                ram_budget = resource_status.get("availableMemoryBytes")
-            vector_bytes = (
-                max(0, neuron_count) * ((brain.config.vsa_dim + 3) // 4 + 8)
-                if type(neuron_count) is int else 0
-            )
-            page_vectors = bool(
-                brain.config.disk_state_offload
-                and (vector_bytes > 0 or metadata.get("paged_substrate_required") is True)
-                and (
-                    metadata.get("paged_substrate_required") is True
-                    or
-                    resource_status.get("memoryPressure")
-                    or (
-                        isinstance(ram_budget, int)
-                        and ram_budget > 0
-                        and vector_bytes > max(8 * 1024 * 1024, ram_budget // 64)
+        side_merge = metadata.get("side_chat_merge_sha256")
+        if side_merge is not None:
+            from .side_chat import require_side_owner
+            require_side_owner(brain.brain_id)
+            if not isinstance(side_merge, str) or not re.fullmatch(r"[0-9a-f]{64}", side_merge):
+                raise ValueError("private side chat merge seal is invalid")
+            brain.side_chat_merge_sha256 = side_merge
+        from .teach_fact import validated_teach_receipts
+        brain.teach_fact_receipts = validated_teach_receipts(metadata.get("teach_fact_receipts"), brain.brain_id)
+        if basic_restore_source is not None:
+            basic_restore_source.require()
+            if (recovered_mutable is None or recovered_mutable.get("generation") != basic_restore_source.generation
+                    or brain.mutable_state_manifest != basic_restore_source.pointer):
+                raise ValueError("Basic restored plain memory lost its actual Root-selected MSS generation")
+            substrate_source_binding = {
+                "representation": "basic-native-unified-mss",
+                "activeGeneration": basic_restore_source.pointer["activeGeneration"],
+                "contentSha256": basic_restore_source.pointer["contentSha256"],
+                "basicNativeDomainSha256": hashlib.sha256(
+                    json.dumps(basic_restore_source.record, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest(),
+            }
+            substrate_migration_required = False
+        else:
+            substrate_metadata = metadata.get("substrate", {})
+            if not (
+                isinstance(substrate_metadata, dict)
+                and isinstance(substrate_metadata.get("persistence"), dict)
+                and substrate_metadata["persistence"].get("formatVersion") == 3
+            ):
+                raise ValueError(
+                    "native OmniCortex requires a committed packed v3 substrate"
+                )
+            if isinstance(substrate_metadata, dict) and isinstance(
+                substrate_metadata.get("persistence"), dict
+            ):
+                counts = substrate_metadata["persistence"].get("counts", {})
+                neuron_count = (
+                    counts.get("neurons", 0)
+                    if isinstance(counts, Mapping)
+                    else 0
+                )
+                resource_status = brain.resource_policy.status()
+                ram_budget = resource_status.get("systemRamBudgetBytes")
+                if not isinstance(ram_budget, int) or ram_budget <= 0:
+                    ram_budget = resource_status.get("availableMemoryBytes")
+                vector_bytes = (
+                    max(0, neuron_count) * ((brain.config.vsa_dim + 3) // 4 + 8)
+                    if type(neuron_count) is int else 0
+                )
+                page_vectors = bool(
+                    brain.config.disk_state_offload
+                    and (vector_bytes > 0 or metadata.get("paged_substrate_required") is True)
+                    and (
+                        metadata.get("paged_substrate_required") is True
+                        or
+                        resource_status.get("memoryPressure")
+                        or (
+                            isinstance(ram_budget, int)
+                            and ram_budget > 0
+                            and vector_bytes > max(8 * 1024 * 1024, ram_budget // 64)
+                        )
                     )
                 )
-            )
-            if page_vectors:
-                with prepare_committed_paged_cache(
-                    engine_path,
-                    engine_path / "state" / "paged-substrate-cache",
-                    resource_policy=brain.resource_policy,
-                ) as prepared:
+                if page_vectors:
+                    with prepare_committed_paged_cache(
+                        engine_path,
+                        engine_path / "state" / "paged-substrate-cache",
+                        resource_policy=brain.resource_policy,
+                    ) as prepared:
+                        brain.memory = NeuralSubstrate.load_sharded(
+                            engine_path / "substrate",
+                            substrate_metadata,
+                            growth_guard=brain._allow_substrate_growth,
+                            lazy_synapses=True,
+                            paged_vectors=prepared.vectors,
+                            paged_neurons=prepared.neurons,
+                            defer_paged_assemblies=True,
+                        )
+                        rebuilt = finish_verified_index_from_loaded_vectors(
+                            prepared, brain.memory
+                        )
+                        brain._verified_paged_rebuild = rebuilt
+                        brain._paged_vector_cache = {
+                            "generationSha256": rebuilt.generation_sha256,
+                            "vectorCount": rebuilt.neurons,
+                            "assemblyCount": rebuilt.assemblies,
+                        }
+                        brain._paged_substrate_required = True
+                else:
                     brain.memory = NeuralSubstrate.load_sharded(
                         engine_path / "substrate",
                         substrate_metadata,
                         growth_guard=brain._allow_substrate_growth,
                         lazy_synapses=True,
-                        paged_vectors=prepared.vectors,
-                        paged_neurons=prepared.neurons,
-                        defer_paged_assemblies=True,
                     )
-                    rebuilt = finish_verified_index_from_loaded_vectors(
-                        prepared, brain.memory
-                    )
-                    brain._verified_paged_rebuild = rebuilt
-                    brain._paged_vector_cache = {
-                        "generationSha256": rebuilt.generation_sha256,
-                        "vectorCount": rebuilt.neurons,
-                        "assemblyCount": rebuilt.assemblies,
-                    }
-                    brain._paged_substrate_required = True
-            else:
-                brain.memory = NeuralSubstrate.load_sharded(
-                    engine_path / "substrate",
-                    substrate_metadata,
-                    growth_guard=brain._allow_substrate_growth,
-                    lazy_synapses=True,
-                )
-        substrate_source_binding = brain._verify_loaded_substrate_binding(
-            substrate_metadata["persistence"], recovered_mutable,
-        )
-        substrate_migration_required = brain.memory.native_weighted_migration_required
-        if type(substrate_migration_required) is not bool:
-            raise ValueError("native weighted substrate migration requirement is invalid")
-        brain._native_core_load_status["substrateSourceBinding"] = substrate_source_binding
+            substrate_source_binding = brain._verify_loaded_substrate_binding(
+                substrate_metadata["persistence"], recovered_mutable,
+            )
+            substrate_migration_required = brain.memory.native_weighted_migration_required
+            if type(substrate_migration_required) is not bool:
+                raise ValueError("native weighted substrate migration requirement is invalid")
+            brain._native_core_load_status["substrateSourceBinding"] = substrate_source_binding
+        if basic_restore_source is not None:
+            brain._native_core_load_status["substrateSourceBinding"] = substrate_source_binding
         replay = plastic.get("state.replay") if len(brain.replay) == 0 else None
         if replay is not None:
             # One-way migration for early internal stable-v1 checkpoints. New
@@ -5298,9 +6040,10 @@ class AdaptiveBrain:
         ]
         # Stable source retention is owned by the desktop CAS. Remove inline
         # text from any early internal stable checkpoint on first load.
-        for assembly in brain.memory.assemblies:
-            if isinstance(assembly, dict):
-                assembly.pop("source_text", None)
+        if not basic_connected_saved:
+            for assembly in brain.memory.assemblies:
+                if isinstance(assembly, dict):
+                    assembly.pop("source_text", None)
         brain.ingestion_checkpoints = cls._validated_ingestion_checkpoints(
             metadata.get("ingestion_checkpoints")
         )
@@ -5316,7 +6059,10 @@ class AdaptiveBrain:
             if item.get("formatVersion") == 3
         ]
         committed_joint_reference = metadata.get("ingestion_joint_generation")
-        if v3_checkpoints:
+        if basic_restore_source is not None:
+            from .basic_ingestion_checkpoint import validate_saved_basic_ingestion
+            brain.ingestion_joint_generation = validate_saved_basic_ingestion(brain, metadata, brain.mutable_state_manifest)
+        elif v3_checkpoints:
             if len(v3_checkpoints) != 1 or len(brain.ingestion_checkpoints) != 1:
                 raise ValueError("v3 ingestion has more than one active cursor")
             if not isinstance(committed_joint_reference, Mapping):
@@ -5351,10 +6097,19 @@ class AdaptiveBrain:
         brain.completed_chat_turns = cls._validated_completed_chat_turns(
             metadata.get("completed_chat_turns")
         )
+        from .idle_speech import adopt_idle_speech_metadata
+        adopt_idle_speech_metadata(brain, metadata)
+        from .idle_steering import adopt_idle_cognition_metadata
+        adopt_idle_cognition_metadata(brain, metadata)
         from .app_observation import validate_frontier_head
         brain.app_observation_frontier = validate_frontier_head(metadata.get("app_observation_frontier"))
         from .sparse_substrate_transfer import validate_sparse_transfer_head
         brain.sparse_transfer_head = validate_sparse_transfer_head(metadata.get("sparse_transfer_head"))
+        if brain.config.hardware_tier == "ultra-workstation":
+            from .ultra_refinement_host import validate_refinement_head
+            brain.ultra_refinement_head = validate_refinement_head(metadata.get("ultra_refinement_head"), brain_id=brain.brain_id)
+        elif metadata.get("ultra_refinement_head") is not None:
+            raise ValueError("Ultra refinement recovery cannot be attached to an ordinary-tier brain")
         accepted = metadata.get("accepted_chat_inputs", [])
         if not isinstance(accepted, list):
             raise ValueError("accepted chat input references are invalid")
@@ -5398,6 +6153,7 @@ class AdaptiveBrain:
             and isinstance(item.get("humanMessageId"), str)
             and bool(item.get("humanMessageId"))
         ]
+        brain.unlearningSourceFence = copy.deepcopy(metadata.get("unlearningSourceFence"))
         for record in brain.pending_chat_slow_learning:
             record["replayCursor"] = validate_replay_cursor(record.get("replayCursor"))
             if record.get("evidenceRole", "human") not in {"human", "brain", "mcp-app"}:
@@ -5408,6 +6164,14 @@ class AdaptiveBrain:
             passes = record.get("completedReplayPasses", 0)
             if type(passes) is not int or passes < 0:
                 raise ValueError("pending replay pass count is invalid")
+            if getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_episode_replay import validate_reference
+                record["ultraEpisode"] = validate_reference(record.get("ultraEpisode"))
+        if metadata.get("ultra_replay_wave") is not None:
+            if getattr(brain.config, "hardware_tier", None) != "ultra-workstation":
+                raise ValueError("Ultra episode replay cannot be restored into an ordinary tier")
+            from .ultra_episode_replay import validate_wave
+            brain.ultra_replay_wave = validate_wave(metadata["ultra_replay_wave"])
         brain.fresh_attention_boundary = (
             cls._validated_fresh_attention_boundary(
                 metadata.get("fresh_attention_boundary")
@@ -5483,6 +6247,11 @@ class AdaptiveBrain:
             dict(registered_holdouts)
             if isinstance(registered_holdouts, Mapping) else None
         )
+        registered_nap_development = metadata.get("nap_development_registration")
+        if registered_nap_development is not None:
+            if not isinstance(registered_nap_development, Mapping):
+                raise ValueError("Nap development registration must retain its exact saved declaration")
+            brain.nap_development_registration = dict(registered_nap_development)
         stored_packed_manifest = metadata.get("packed_ternary_manifest")
         brain.packed_ternary_manifest = (
             dict(stored_packed_manifest)
@@ -5505,6 +6274,14 @@ class AdaptiveBrain:
         # Loading bytes is not elapsed cognition. Explicit runtime activation
         # or the first actual native operation resumes this per-owner clock.
         brain.activity_clock.pause()
+        if "ultra_live_observation_clocks" in metadata:
+            if config.hardware_tier != "ultra-workstation":
+                raise ValueError("Ultra observation clocks cannot be silently loaded into another tier")
+            from .ultra_live_clock import UltraLiveObservationClocks
+            from .ultra_host_resources import UltraHostResources
+            brain._ultra_live_observation_clocks = UltraLiveObservationClocks.restore(
+                metadata["ultra_live_observation_clocks"], owner_id=brain.brain_id,
+                resources=UltraHostResources(brain.resource_policy).hooks())
         from .working_activity import checkpoint_wall_time
         brain.paged_working_memory.bind_activity_clock(lambda: brain._owned_activity_clock().now(),
             checkpoint_wall_at=checkpoint_wall_time(brain.updated_at))
@@ -5518,7 +6295,7 @@ class AdaptiveBrain:
             brain._starter_action_language_cache = None
             brain._starter_action_internal_cache = None
             brain._starter_action_target_cache = None
-        elif brain._ground_up_action_origin_verified:
+        elif brain._ground_up_action_origin_verified and basic_restore_source is None:
             origin_plastic_reader = BoundedTensorFile(engine_path / "origin" / "plasticity.safetensors")
             origin_plastic = AdmittedTensorMapping(
                 origin_plastic_reader,
@@ -5570,7 +6347,16 @@ class AdaptiveBrain:
         generation = (recovered_mutable or {}).get("generation", {})
         generation_metadata = generation.get("metadata", {}) if isinstance(generation, Mapping) else {}
         saved_parameter_checksum = generation_metadata.get("parameterChecksum") if isinstance(generation_metadata, Mapping) else None
-        if (saved_parameter_checksum == current_loaded_parameter_checksum
+        if basic_restore_source is not None:
+            if not cls._sha256_identifier(saved_parameter_checksum) or saved_parameter_checksum != current_loaded_parameter_checksum:
+                raise ValueError("Basic actual restored canonical/plain-memory checksum differs from selected MSS")
+            representation_migration = {
+                "required": False,
+                "sourceParameterChecksum": current_loaded_parameter_checksum,
+                "destinationParameterChecksum": current_loaded_parameter_checksum,
+                "validation": "verified-basic-unified-mss-and-actual-loaded-raw-checksum",
+            }
+        elif (saved_parameter_checksum == current_loaded_parameter_checksum
                 and not router_migration.get("legacyDenseMigration")
                 and not router_migration.get("unitStrengthMigration")):
             # The source blobs were verified by state-store recovery and copied
@@ -5605,6 +6391,11 @@ class AdaptiveBrain:
             cls._bind_native_migration_source_generation(representation_migration, recovered_mutable)
             brain._native_core_load_status["nativeRepresentationMigration"] = representation_migration
         for active_checkpoint in brain.ingestion_checkpoints.values():
+            if basic_restore_source is not None:
+                # The actual Basic validator above covers both v1 and v3
+                # cursors, their original schedule/coverage and same MSS
+                # memory/history binding. It never asks for legacy shards.
+                continue
             if active_checkpoint.get("formatVersion") == 3:
                 if core_recovery_records:
                     raise ValueError(
@@ -5693,7 +6484,8 @@ class AdaptiveBrain:
         checked_packed_manifest = None
         packed_path = engine_path / "packed-ternary"
         if (
-            not core_recovery_records
+            basic_restore_source is None
+            and not core_recovery_records
             and (packed_path / "manifest.json").is_file()
         ):
             (
@@ -5720,7 +6512,7 @@ class AdaptiveBrain:
                 )
                 for entry in verified_packed.manifest.get("tensors", [])
             }
-            # A valid earlier pack may have fewer dynamic synapses than the
+            # A valid earlier packed generation may have fewer dynamic synapses than the
             # newly committed neural generation. Regenerate it from the
             # authoritative checkpoint below instead of rejecting the brain.
             packed_layout_is_stale = packed_layout != expected_layout
@@ -5814,10 +6606,12 @@ class AdaptiveBrain:
                 or brain.packed_ternary_manifest.get("contentSha256") != verified_packed.manifest.get("contentSha256")
             ):
                 packed_refresh_required = True
-        stored_cpu_rng = plastic.get("state.rng_cpu")
+        from .basic_learning import restore_basic_saved_learning_state
+        basic_owned_rng = basic_restore_source is not None or restore_basic_saved_learning_state(brain, plastic, metadata)
+        stored_cpu_rng = None if basic_owned_rng else plastic.get("state.rng_cpu")
         if stored_cpu_rng is not None:
             torch.set_rng_state(stored_cpu_rng.detach().cpu().to(torch.uint8))
-        stored_accelerator_rng = plastic.get("state.rng_accelerator")
+        stored_accelerator_rng = None if basic_owned_rng else plastic.get("state.rng_accelerator")
         if stored_accelerator_rng is not None:
             if brain.device_backend == "cuda":
                 torch.cuda.set_rng_state(
@@ -5921,6 +6715,13 @@ class AdaptiveBrain:
         })
         from .geometry_candidate_application import install_geometry_runtime_views
         install_geometry_runtime_views(brain)
+        if basic_restore_source is None:
+            from .connected_execution_owner import acknowledge_standard_participant_load
+            acknowledge_standard_participant_load(brain, metadata)
+        else:
+            basic_restore_source.complete_load(brain)
+        from .checkpoint_cache_anchor import note_verified_checkpoint_load
+        note_verified_checkpoint_load(brain)
         return brain
 
     def apply_isolated_geometry_candidate(
@@ -5934,7 +6735,7 @@ class AdaptiveBrain:
     def _begin_candidate(self, kind: str) -> Tuple[str, Path]:
         candidate_id = uuid.uuid4().hex
         candidate_dir = self.engine_path / "candidates" / candidate_id
-        estimated_bytes = snapshot_required_bytes(self.engine_path)
+        estimated_bytes = snapshot_required_bytes(self.engine_path, resource_policy=self.resource_policy)
         self.resource_policy.require_disk(
             estimated_bytes,
             "%s candidate snapshot" % str(kind),
@@ -5966,6 +6767,23 @@ class AdaptiveBrain:
     def _core_tensors(self) -> Dict[str, torch.Tensor]:
         if hasattr(self, "core_pager"):
             self.core_pager.flush()
+        from .basic_learning import basic_domain_for_brain
+        basic_domain=basic_domain_for_brain(self)
+        if basic_domain is not None:
+            from .basic_packed_owner import BasicPackedOwner
+            tensors={name+"."+key:value for name,owner in basic_domain._inventory()for key,value in owner._canonical()}
+            if basic_domain._connected_rng_bank is not None:
+                from .basic_connected_state import basic_connected_control_tensors
+                tensors.update(basic_connected_control_tensors(basic_domain))
+                return tensors
+            # Existing nonweight constructor controls remain DATA; router
+            # neuron/trace/counter buffers live only in plasticity below.
+            for name,module in basic_domain._nodes.items():
+                if type(module)is BasicPackedOwner or name=="router"or name.startswith("router."):continue
+                for key,value in module._buffers.items():
+                    if value is not None and key not in module._non_persistent_buffers_set:
+                        tensors[(name+"."if name else"")+key]=value
+            return tensors
         tensors: Dict[str, torch.Tensor] = {}
         tensors.update(_prefixed_state(self.decoder, "decoder."))
         tensors.update(_prefixed_state(self.memory_bridge, "memory_bridge."))
@@ -5998,6 +6816,10 @@ class AdaptiveBrain:
         The number of packed *bytes*, optimizer
         moments, scales, and transient activity are not extra parameters.
         """
+        from .basic_parameter_accounting import basic_parameter_accounting
+        basic = basic_parameter_accounting(self)
+        if basic is not None:
+            return basic
         seen_parameters: set[int] = set()
         mutable_parameters = 0
         for module in self._trainable_modules():
@@ -6048,11 +6870,70 @@ class AdaptiveBrain:
         seen_modules: set[int] = set()
         seen_packed_tensors: set[int] = set()
         seen_connection_tensors: set[int] = set()
+        ultra_owners, ultra_recurrences, ultra_controls = {}, {}, {}
+        ultra_control_code_bytes = ultra_control_remainder_bytes = 0
+        ultra_recurrent_control_bytes = ultra_recurrent_layers = 0
+        for root in self._trainable_modules():
+            if any(name in root.__dict__ for name in ("_ultra_native_owner_registry",
+                    "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry")):
+                from .ultra_native_runtime import ultra_native_owners, _auxiliary_in_registry_scope, _registry_read
+                with _registry_read(root):
+                    projections = ultra_native_owners(root) if "_ultra_native_owner_registry" in root.__dict__ else ()
+                    recurrence, controls = _auxiliary_in_registry_scope(root, projections)
+                    ultra_owners.update((id(owner), owner) for owner in projections)
+                    ultra_recurrences.update((id(owner), owner) for owner in recurrence)
+                    ultra_controls.update((id(owner), owner) for owner in controls)
         for root in self._trainable_modules():
             for module in root.modules():
                 if id(module) in seen_modules:
                     continue
                 seen_modules.add(id(module))
+                if id(module) in ultra_controls:
+                    # Learned neuron-control codes are not extra synaptic
+                    # contacts. Report their real bytes separately from the
+                    # int16 quantization remainder/activity, without inventing
+                    # Tensor aliases or counting an autograd trigger.
+                    with module._lock:
+                        if module._closed:
+                            raise ValueError("Ultra cortical accounting requires a live learned owner")
+                        counts = module.inventory()
+                        ultra_control_code_bytes += counts["controlCodeBytes"]
+                        ultra_control_remainder_bytes += counts["controlRemainderBytes"]
+                    continue
+                if id(module) in ultra_recurrences:
+                    # Exact Ultra recurrence intentionally refuses the old
+                    # authoritative_packed_tensors API. Inspect its immutable
+                    # byte generations, not an unpacked weight copy.
+                    with module._lock:
+                        if module._closed:
+                            raise ValueError("Ultra recurrent accounting requires a live learned owner")
+                        ultra_recurrent_layers += len(module._blocks)
+                        for block in module._blocks.values():
+                            matrix = block.matrix
+                            counts = matrix.accounting()
+                            endpoints = counts["parallelEndpointBytes"] + counts.get("parallelFlagBytes", 0)
+                            packed_structural_bytes += endpoints
+                            packed_state_bytes += matrix.packed_authoritative_bytes - endpoints
+                            connection_state_bytes += counts["packedStrengthBytes"] + counts["packedResistanceBytes"]
+                            ultra_recurrent_control_bytes += sum(value.nbytes for value in block.controls.values())
+                    continue
+                if id(module) in ultra_owners:
+                    # These immutable byte authorities are deliberately not
+                    # exposed as fake legacy Tensor buffers. Count their real
+                    # streams/independent sparse endpoints once, even when a
+                    # table and projection share the same owner.
+                    for matrix in (module.matrix, module.bias_matrix):
+                        if matrix is None:
+                            continue
+                        parallel = matrix.parallel
+                        accounting = matrix.accounting()
+                        endpoints = accounting["parallelEndpointBytes"]
+                        flags = accounting.get("parallelFlagBytes", 0)
+                        repeated_connections += len(parallel)
+                        packed_structural_bytes += endpoints + flags
+                        packed_state_bytes += matrix.packed_authoritative_bytes - endpoints - flags
+                        connection_state_bytes += accounting["packedStrengthBytes"] + accounting["packedResistanceBytes"]
+                    continue
                 parallel = getattr(module, "parallel_connections", None)
                 if isinstance(parallel, nn.Module):
                     repeated_connections += len(parallel)
@@ -6073,7 +6954,7 @@ class AdaptiveBrain:
                     if isinstance(tensor, torch.Tensor) and id(tensor) not in seen_connection_tensors:
                         seen_connection_tensors.add(id(tensor))
                         connection_state_bytes += int(tensor.numel()) * int(tensor.element_size())
-        return {
+        result = {
             "mutableDenseParameters": mutable_dense_parameters,
             "floatingTrainableParameters": mutable_parameters,
             "packedTernaryParameters": packed_parameters,
@@ -6103,6 +6984,22 @@ class AdaptiveBrain:
                 "excludes scales, optimizer state, and activity"
             ),
         }
+        if ultra_owners or ultra_recurrences or ultra_controls:
+            result.update({
+                "ultraProjectionOwnerCount": len(ultra_owners),
+                "ultraProjectionStrengthLevels": 26,
+                "ultraProjectionEncoding": "sign2-strength5-resistance4-v2",
+                "packedByteAccountingScope": "core-native-buffers-and-ultra-byte-authorities-and-substrate-vector-payloads-excluding-graph-database-and-host-overhead",
+                "ultraRecurrentOwnerCount": len(ultra_recurrences),
+                "ultraRecurrentAllocatedLayers": ultra_recurrent_layers,
+                "ultraRecurrentActivityControlBytes": ultra_recurrent_control_bytes,
+                "ultraCorticalControlOwnerCount": len(ultra_controls),
+                "ultraCorticalControlCodeCount": ultra_control_code_bytes,
+                "ultraCorticalControlCodeBytes": ultra_control_code_bytes,
+                "ultraCorticalControlRemainderBytes": ultra_control_remainder_bytes,
+                "ultraLearnedStateBytesIncludingNeuronControls": result["packedLearnedStateBytes"] + ultra_control_code_bytes,
+            })
+        return result
 
     def _repair_optimizer_for_core_recovery(
         self, repaired_masks: Mapping[str, torch.Tensor]
@@ -6162,17 +7059,31 @@ class AdaptiveBrain:
         }
 
     def _plastic_tensors(self) -> Dict[str, torch.Tensor]:
-        tensors = _prefixed_state(self.router, "router.")
+        from .basic_learning import basic_domain_for_brain
+        basic_domain = basic_domain_for_brain(self)
+        if basic_domain is not None:
+            from .basic_native_state import basic_saved_activity
+            tensors=basic_saved_activity(basic_domain)
+        else:tensors = _prefixed_state(self.router, "router.")
         tensors["state.liquid"] = self.liquid_state.detach()
         # Record-batch restart must continue the same stochastic optimization
         # stream as an uninterrupted run. These are generator states, not
         # source tokens, and live in the same atomic neural checkpoint.
-        tensors["state.rng_cpu"] = torch.get_rng_state()
-        if self.device_backend == "cuda":
+        if basic_domain is not None:
+            if basic_domain._connected_rng_bank is not None:
+                from .basic_connected_rng import basic_connected_rng_bank
+                bank=basic_connected_rng_bank(basic_domain)
+                for stream,generator in bank.generators.items():
+                    key="state.basic_private_rng"if stream=="root"else"state.basic_connected_rng."+stream
+                    tensors[key]=generator.get_state()
+            else:tensors["state.basic_private_rng"] = basic_domain._rng_state()
+        else:
+            tensors["state.rng_cpu"] = torch.get_rng_state()
+        if basic_domain is None and self.device_backend == "cuda":
             tensors["state.rng_accelerator"] = torch.cuda.get_rng_state(
                 self.device
             )
-        elif self.device_backend == "mps" and hasattr(torch, "mps") and hasattr(
+        elif basic_domain is None and self.device_backend == "mps" and hasattr(torch, "mps") and hasattr(
             torch.mps, "get_rng_state"
         ):
             tensors["state.rng_accelerator"] = torch.mps.get_rng_state()
@@ -6280,6 +7191,9 @@ class AdaptiveBrain:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Bind both logical paged regions to one immutable v3 shard generation."""
 
+        if pointer.get("format") == "omni-ultra-native-memory-component":
+            from .ultra_complete_state import paged_source_generations
+            return paged_source_generations(dict(pointer))
         generation_id = pointer.get("activeGeneration")
         counts = pointer.get("counts")
         if (
@@ -6446,6 +7360,20 @@ class AdaptiveBrain:
             {"activeRecordWindow", "activeRecordWindowSha256"}
             if "activeRecordWindow" in checkpoint else set()
         )
+        optional_media_fields = ({"activeMediaWindow", "activeMediaWindowSha256"}
+            if "activeMediaWindow" in checkpoint else set())
+        if optional_window_fields and optional_media_fields:
+            raise ValueError("v3 ingestion cannot mix text and original media windows")
+        optional_outcome_fields = {"ultraOutcomeCredit"} if "ultraOutcomeCredit" in checkpoint else set()
+        if optional_outcome_fields:
+            from .ultra_action_outcome import validate_credit
+            validate_credit(checkpoint["ultraOutcomeCredit"], content_sha256=checkpoint.get("contentHash"),
+                transaction_id=checkpoint.get("transactionId"), source_identity=source_identity)
+        optional_standard_fields = {"standardOutcomeAssociation"} if "standardOutcomeAssociation" in checkpoint else set()
+        if optional_standard_fields:
+            from .standard_action_outcome import validate_credit
+            validate_credit(checkpoint["standardOutcomeAssociation"], content_sha256=checkpoint.get("contentHash"),
+                transaction_id=checkpoint.get("transactionId"), source_identity=source_identity)
         if set(checkpoint) != {
             "format", "formatVersion", "parserContract", "status",
             "sourceIdentity", "transactionId", "contentHash",
@@ -6459,7 +7387,7 @@ class AdaptiveBrain:
             "committedAt", "sourceManifestSha256",
             "parserManifestSha256", "expectedRecords",
             "pagedCheckpointBinding", "pagedCheckpointBindingSha256",
-        } | optional_window_fields:
+        } | optional_window_fields | optional_media_fields | optional_outcome_fields | optional_standard_fields:
             raise ValueError("v3 paged checkpoint contains unsupported fields")
         if optional_window_fields:
             if not isinstance(checkpoint["activeRecordWindow"], Mapping) or type(checkpoint.get("committedRecords")) is not int:
@@ -6470,6 +7398,13 @@ class AdaptiveBrain:
                 or active_record_window_sha256(active_window) != checkpoint["activeRecordWindowSha256"]
             ):
                 raise ValueError("v3 active record window binding is invalid")
+        if optional_media_fields:
+            from .ultra_inherited_imagination_observation import validate_inherited_media_cursor, inherited_media_cursor_sha256
+            media = validate_inherited_media_cursor(checkpoint["activeMediaWindow"])
+            if (type(checkpoint.get("committedRecords")) is not int or checkpoint["committedRecords"] != 0
+                    or checkpoint.get("policy") != "pretrain" or media["contentSha256"] != checkpoint.get("contentHash")
+                    or inherited_media_cursor_sha256(media) != checkpoint["activeMediaWindowSha256"]):
+                raise ValueError("v3 original media cursor differs from its exact unfinished source")
         if (
             checkpoint.get("format") != INGESTION_CHECKPOINT_FORMAT
             or type(checkpoint.get("formatVersion")) is not int
@@ -6601,6 +7536,8 @@ class AdaptiveBrain:
         coverage = binding["coverage"]
         if cursor.get("activeRecordWindowSha256") != checkpoint.get("activeRecordWindowSha256"):
             raise ValueError("v3 active record window differs from its committed cursor")
+        if cursor.get("activeMediaWindowSha256") != checkpoint.get("activeMediaWindowSha256"):
+            raise ValueError("v3 original media window differs from its committed cursor")
         for field, expected in (
             ("neuralStateChecksum", binding["neuralStateSha256"]),
             ("recordPrefixSha256", cursor["recordPrefixSha256"]),
@@ -6637,6 +7574,14 @@ class AdaptiveBrain:
             if not cls._sha256_identifier(key) or not isinstance(raw, Mapping):
                 raise ValueError("ingestion checkpoint identity is invalid")
             checkpoint = dict(raw)
+            if "ultraOutcomeCredit" in checkpoint:
+                from .ultra_action_outcome import validate_credit
+                validate_credit(checkpoint["ultraOutcomeCredit"], content_sha256=checkpoint.get("contentHash"),
+                    transaction_id=checkpoint.get("transactionId"), source_identity=key)
+            if "standardOutcomeAssociation" in checkpoint:
+                from .standard_action_outcome import validate_credit
+                validate_credit(checkpoint["standardOutcomeAssociation"], content_sha256=checkpoint.get("contentHash"),
+                    transaction_id=checkpoint.get("transactionId"), source_identity=key)
             if (
                 type(checkpoint.get("formatVersion")) is int
                 and checkpoint["formatVersion"] == 3
@@ -6648,6 +7593,8 @@ class AdaptiveBrain:
                 checkpoint.get("format") != INGESTION_CHECKPOINT_FORMAT
                 or "activeRecordWindow" in checkpoint
                 or "activeRecordWindowSha256" in checkpoint
+                or "activeMediaWindow" in checkpoint
+                or "activeMediaWindowSha256" in checkpoint
                 or int(checkpoint.get("formatVersion", 0))
                 != INGESTION_CHECKPOINT_VERSION
                 or checkpoint.get("parserContract")
@@ -6722,11 +7669,19 @@ class AdaptiveBrain:
                     allow_nan=False,
                 ).encode("utf-8")
             ).hexdigest()
+            ultra_generation_binding = generation_binding.get("format") == "omni-ultra-ingestion-generation-binding"
+            if ultra_generation_binding:
+                from .ultra_complete_state import validate_ingestion_binding
+                validate_ingestion_binding(dict(generation_binding))
+                if binding_sha != checkpoint.get("committedGenerationSha256"):
+                    raise ValueError("Ultra ingestion checkpoint generation binding checksum is invalid")
             if (
-                generation_binding.get("format")
-                != "omni-ingestion-generation-binding"
-                or int(generation_binding.get("formatVersion", 0)) != 1
-                or binding_sha != checkpoint.get("committedGenerationSha256")
+                not ultra_generation_binding and (
+                    generation_binding.get("format")
+                    != "omni-ingestion-generation-binding"
+                    or int(generation_binding.get("formatVersion", 0)) != 1
+                    or binding_sha != checkpoint.get("committedGenerationSha256")
+                )
             ):
                 raise ValueError(
                     "ingestion checkpoint generation binding is invalid"
@@ -6739,7 +7694,7 @@ class AdaptiveBrain:
                 "workspacePageContentSha256",
                 "neuralStateChecksum",
             ):
-                if not cls._sha256_identifier(generation_binding.get(field)):
+                if not ultra_generation_binding and not cls._sha256_identifier(generation_binding.get(field)):
                     raise ValueError(
                         "ingestion checkpoint generation binding is invalid"
                     )
@@ -6750,7 +7705,7 @@ class AdaptiveBrain:
                 "workspacePageHighWaterId",
             ):
                 field_value = generation_binding.get(field)
-                if (
+                if not ultra_generation_binding and (
                     isinstance(field_value, bool)
                     or not isinstance(field_value, int)
                     or field_value < 0
@@ -6758,7 +7713,7 @@ class AdaptiveBrain:
                     raise ValueError(
                         "ingestion checkpoint generation binding is invalid"
                     )
-            if generation_binding.get("workspacePagesLearningReadable") is not False:
+            if not ultra_generation_binding and generation_binding.get("workspacePagesLearningReadable") is not False:
                 raise ValueError(
                     "ingestion checkpoint workspace binding is invalid"
                 )
@@ -6899,6 +7854,10 @@ class AdaptiveBrain:
     ) -> Optional[Dict[str, Any]]:
         """Queue one idempotent cortical replay after fast chat admission."""
 
+        from .unlearning_fence import source_blocked
+        if source_blocked(self, logical_ids=("message:" + human_message_id,), hashes=(input_sha256,), turn_ids=(turn_id,)):
+            return None
+
         if int(self.config.online_steps) <= 0:
             return None
         job_id = hashlib.sha256(
@@ -6999,11 +7958,29 @@ class AdaptiveBrain:
             ),
             "candidateCheckpoint": "last-atomic-neural-generation",
         }
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            self._bind_ultra_queued_episode(record, experience)
         self.pending_chat_slow_learning.append(record)
         return record
 
+    def refine_ultra_connectivity(self, cancel_check=None) -> Dict[str, Any]:
+        """Retain exact sources and before-state while removing proven redundancy."""
+        from .ultra_refinement_host import refine
+        return refine(self, cancel_check=cancel_check)
+
+    def undo_ultra_refinement(self) -> Dict[str, Any]:
+        """Recover the last exact pre-refinement state without overwriting newer work."""
+        from .ultra_refinement_host import undo
+        return undo(self)
+
+    def retry_ultra_refinement_cleanup(self) -> Dict[str, Any]:
+        from .ultra_refinement_host import retry_cleanup
+        return retry_cleanup(self)
+
     @outer_learning_phase("queued-replay")
     @slow_snapshot_lifetime
+    @basic_operation_session_lifetime
+    @basic_fast_activity
     def consolidate_pending_chat_learning(
         self,
         job_id: str = "",
@@ -7017,6 +7994,10 @@ class AdaptiveBrain:
             for item in self.pending_chat_slow_learning
             if not requested or str(item.get("jobId", "")) == requested
         ]
+        from .unlearning_fence import source_blocked
+        candidates = [row for row in candidates if not source_blocked(self,
+            logical_ids=("message:" + str(row.get("humanMessageId", "")),), hashes=(str(row.get("inputSha256", "")),),
+            turn_ids=(str(row.get("turnId", "")),))]
         if not candidates:
             return {
                 "brainId": self.brain_id,
@@ -7026,18 +8007,25 @@ class AdaptiveBrain:
                     requested and requested in self.completed_chat_slow_learning
                 ),
             }
-        record = min(
-            candidates,
-            key=lambda item: (
-                str(item.get("lastProgressAt", item.get("queuedAt", ""))),
-                -float(item.get("priority", 0.0)),
-            ),
-        )
+        ultra_order = None
+        ultra_wave_before = self.__dict__.get("ultra_replay_wave")
+        ultra_wave_next = ultra_wave_before
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_episode_replay import select_job
+            record, ultra_order, ultra_wave_next = select_job(self, candidates, explicit=bool(requested))
+        else:
+            record = min(
+                candidates,
+                key=lambda item: (
+                    str(item.get("lastProgressAt", item.get("queuedAt", ""))),
+                    -float(item.get("priority", 0.0)),
+                ),
+            )
         selected_job_id = str(record["jobId"])
         if cancel_check is not None and cancel_check():
             raise ChatGenerationCancelled("background chat learning was cancelled")
         message = self.conversation.payload_by_id(
-            "message", str(record["humanMessageId"])
+            "message", str(record["humanMessageId"]), learning=True
         )
         evidence_role = record.get("evidenceRole", "human")
         if evidence_role == "mcp-app":
@@ -7056,24 +8044,32 @@ class AdaptiveBrain:
             raise RuntimeError("queued chat replay evidence is unavailable")
         text = str(message["content"])
         full_neural_before = self.parameter_checksum()
-        snapshot = self._snapshot_slow_transaction_state()
+        replay_strength = max(0.02, min(1.0, float(record.get("replayStrength", 1.0))))
+        from .basic_slow_learning import borrow_basic_slow_beforeimage
+        basic_phase_snapshot = borrow_basic_slow_beforeimage(self,
+            learning_rate=self.config.learning_rate * replay_strength)
+        snapshot = basic_phase_snapshot if basic_phase_snapshot is not None else self._snapshot_slow_transaction_state()
         pending_before = list(self.pending_chat_slow_learning)
         completed_before = list(self.completed_chat_slow_learning)
         mutable_pointer_before = copy.deepcopy(self.mutable_state_manifest)
         substrate_pointer_before = copy.deepcopy(self.memory.persistence_manifest)
-        before = str(snapshot["checksum"])
+        before = self._slow_parameter_checksum() if basic_phase_snapshot is not None else str(snapshot["checksum"])
         # Both helpers hash exactly the same cortical module owners. Reuse
         # the verified snapshot digest instead of reading every byte twice.
         cortical_before = before
         module_checksums_before = {
-            name: tensor_checksum(self._learned_parameter_tensors((module,)))
+            name: self._module_parameter_checksum((module,))
             for name, module in self._slow_transaction_modules().items()
         }
+        ultra_cue = None
+        job_complete, progressed, result = False, None, None
         try:
-            cue = self.memory.vector_for_text(text)
-            replay_strength = max(
-                0.02, min(1.0, float(record.get("replayStrength", 1.0)))
-            )
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_episode_replay import UltraReplayCue
+                ultra_cue = UltraReplayCue(self, record)
+                cue = ultra_cue.cue
+            else:
+                cue = self.memory.vector_for_text(text)
             self._ensure_optimizer_resident()
             optimizer_groups = list(self._optimizer.param_groups)
             learning_rates = [float(group["lr"]) for group in optimizer_groups]
@@ -7090,12 +8086,37 @@ class AdaptiveBrain:
                 if len(values) < 2:
                     raise RuntimeError("queued replay contains no new causal targets")
                 ids = torch.tensor([values], dtype=torch.long, device=self.device)
-                training = self._optimize_experience(
-                    text,
-                    cue,
-                    steps=1,
-                    window_source=lambda: iter((ids,)),
-                )
+                from .standard_connected_learning import has_standard_learning_owners
+                if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                    from .ultra_native_training import UltraNativeTrainingCleanupError
+                    try:
+                        training = self._optimize_experience(
+                            text, cue, steps=1, learning_rate=self.config.learning_rate * replay_strength,
+                            window_source=lambda: iter((ids,)),
+                        )
+                    except UltraNativeTrainingCleanupError as cleanup:
+                        # The neural update already happened. Retry only its
+                        # retained resource retirement, never the source batch.
+                        # A persistent failure goes to the full source snapshot
+                        # rollback below before any cursor/wave is committed.
+                        cleanup.retry_cleanup()
+                        training = dict(cleanup.native_training_metrics)
+                elif has_standard_learning_owners(self.decoder):
+                    from .standard_regional_replay import standard_replay_scope
+                    with standard_replay_scope(self, record, message, ids, cue, replay_strength) as standard_replay:
+                        training = self._optimize_experience(text, cue, steps=1, window_source=lambda: iter((ids,)))
+                    training["standardObservedReplay"] = standard_replay.description()
+                elif basic_phase_snapshot is not None:
+                    training = self._optimize_experience(text, cue, steps=1,
+                        learning_rate=self.config.learning_rate * replay_strength,
+                        window_source=lambda: iter((ids,)))
+                else:
+                    training = self._optimize_experience(
+                        text,
+                        cue,
+                        steps=1,
+                        window_source=lambda: iter((ids,)),
+                    )
                 if cancel_check is not None and cancel_check():
                     raise ChatGenerationCancelled(
                         "background chat learning was cancelled"
@@ -7127,7 +8148,7 @@ class AdaptiveBrain:
             after = self._slow_parameter_checksum()
             cortical_after = after
             module_checksums_after = {
-                name: tensor_checksum(self._learned_parameter_tensors((module,)))
+                name: self._module_parameter_checksum((module,))
                 for name, module in self._slow_transaction_modules().items()
             }
             updated_modules = sorted(
@@ -7147,6 +8168,8 @@ class AdaptiveBrain:
                     -COMPLETED_CHAT_SLOW_LEARNING:
                 ]
             )
+            if ultra_cue is not None:
+                self.ultra_replay_wave = ultra_wave_next
             self._cool_recent_dialogue()
             result = {
                 "brainId": self.brain_id,
@@ -7177,10 +8200,27 @@ class AdaptiveBrain:
                     default=0.0,
                 ),
                 "transaction": "atomic-candidate-promoted",
+                **({"ultraNeuralConsolidation": ultra_cue.description(),
+                    "ultraEpisodeReplay": ultra_order} if ultra_cue is not None else {}),
             }
             # Queue removal, completed tombstone, weights, optimizer moments,
             # and stability tensors become authoritative in one generation.
             self._save_observed_neural_boundary(full_neural_before, selected_job_id)
+            if job_complete and hasattr(self.decoder, "_ultra_native_registry_domain"):
+                # Source/job learning is already durable. Refinement has its
+                # own recoverable commit and must never invite duplicate slow
+                # replay by rewinding this completed job on a probe failure.
+                finish_native_slow_execution(snapshot)
+                try:
+                    result["connectivityRefinement"] = self.refine_ultra_connectivity(cancel_check=cancel_check)
+                except Exception as refinement_error:
+                    result["connectivityRefinement"] = {"refined": False, "deferred": True,
+                        "sourceLearningCommitted": True, "reason": str(refinement_error)[:512],
+                        "cleanupRequired": getattr(refinement_error, "retirement_owner", None) is not None,
+                        "refinementPublished": bool(getattr(refinement_error, "committed", False))}
+                    retirement = getattr(refinement_error, "retirement_owner", None)
+                    if retirement is not None and not any(owner is retirement for owner in self.__dict__.get("_ultra_refinement_cleanup", ())):
+                        self.__dict__.setdefault("_ultra_refinement_cleanup", []).append(retirement)
             try:
                 self.events.append(
                     "chat-slow-learning-complete",
@@ -7194,6 +8234,11 @@ class AdaptiveBrain:
                 pass
             return result
         except BaseException as error:
+            if basic_phase_snapshot is not None:
+                # The SAME original Root owns queue/SQL/fast/slow recovery.
+                # Its actual pointer/fate reconciliation preserves a real
+                # commit; a public JSON flag or slow-only rewind cannot.
+                raise
             # brain.json is the authoritative commit record. Finalization
             # (publishing the convenience pointer or pruning old blobs) may
             # fail after that atomic replacement. Never roll a committed job
@@ -7204,25 +8249,47 @@ class AdaptiveBrain:
                 committed_pending = committed.get("pending_chat_slow_learning")
                 committed_pointer = committed.get("mutable_state")
                 job_committed = (
-                    isinstance(committed_ids, list)
+                    result is not None
+                    and isinstance(committed_ids, list)
                     and isinstance(committed_pending, list)
                     and ((job_complete and selected_job_id in committed_ids and not any(
                         isinstance(item, Mapping) and item.get("jobId") == selected_job_id
                         for item in committed_pending)) or (not job_complete and any(
                         isinstance(item, Mapping) and item == progressed for item in committed_pending)))
                     and committed_pointer == self.mutable_state_manifest
+                    and (ultra_cue is None or committed.get("ultra_replay_wave") == ultra_wave_next)
                 )
             except (OSError, ValueError, TypeError):
                 job_committed = False
             if job_committed:
                 result["postCommitFinalizationError"] = str(error)[:512]
                 return result
-            self._restore_slow_transaction_state(snapshot)
-            self.pending_chat_slow_learning = pending_before
-            self.completed_chat_slow_learning = completed_before
-            self.mutable_state_manifest = mutable_pointer_before
-            self.memory.persistence_manifest = substrate_pointer_before
+            if ultra_cue is not None:
+                # Restore prepared source bookkeeping before the neural swap.
+                # If the swap needs explicit recovery, its retained snapshot
+                # must not leave an advanced job cursor attached to old state.
+                self.pending_chat_slow_learning = pending_before
+                self.completed_chat_slow_learning = completed_before
+                self.mutable_state_manifest = mutable_pointer_before
+                self.memory.persistence_manifest = substrate_pointer_before
+                if ultra_wave_before is None:
+                    self.__dict__.pop("ultra_replay_wave", None)
+                else:
+                    self.ultra_replay_wave = ultra_wave_before
+                self._restore_slow_transaction_state(snapshot)
+            else:
+                self._restore_slow_transaction_state(snapshot)
+                self.pending_chat_slow_learning = pending_before
+                self.completed_chat_slow_learning = completed_before
+                self.mutable_state_manifest = mutable_pointer_before
+                self.memory.persistence_manifest = substrate_pointer_before
             raise
+        finally:
+            try:
+                if ultra_cue is not None:
+                    ultra_cue.close()
+            finally:
+                finish_native_slow_execution(snapshot)
 
     @classmethod
     def _validated_completed_chat_turns(
@@ -7255,7 +8322,10 @@ class AdaptiveBrain:
             turn_id = receipt.get("turnId")
             if (
                 not required.issubset(receipt)
-                or bool(set(receipt) - (required | {"generationEnd", "inputProvenance", "nativeAudioInput"}))
+                or bool(set(receipt) - (required | {"generationEnd", "inputProvenance", "nativeAudioInput", "selfWaitId"}))
+                or "selfWaitId" in receipt and (not isinstance(receipt["selfWaitId"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", receipt["selfWaitId"])
+                    or receipt.get("generationEnd", "complete") not in {"complete", "no-reply"})
                 or receipt.get("generationEnd", "complete") not in {"complete", "steered", "native-stop", "no-reply"}
                 or receipt.get("format") != CHAT_TURN_RECEIPT_FORMAT
                 or receipt.get("formatVersion") != 1
@@ -7422,6 +8492,15 @@ class AdaptiveBrain:
     def _bind_ingestion_checkpoint_generation(
         self, pointer: Mapping[str, Any]
     ) -> None:
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_ingestion_checkpoint import bind_basic_ingestion
+            bind_basic_ingestion(self, dict(pointer))
+            return
+        if self.config.hardware_tier == "ultra-workstation":
+            from .ultra_complete_state import bind_ingestion
+            bind_ingestion(self, dict(pointer))
+            return
         if not self.ingestion_checkpoints:
             self.ingestion_joint_generation = None
             return
@@ -7465,6 +8544,8 @@ class AdaptiveBrain:
                 }
                 if checkpoint.get("activeRecordWindowSha256"):
                     cursor["activeRecordWindowSha256"] = checkpoint["activeRecordWindowSha256"]
+                if checkpoint.get("activeMediaWindowSha256"):
+                    cursor["activeMediaWindowSha256"] = checkpoint["activeMediaWindowSha256"]
                 binding = make_checkpoint_binding_v3(
                     schedule=schedule,
                     schedule_sha256_value=checkpoint["learningScheduleSha256"],
@@ -7675,9 +8756,41 @@ class AdaptiveBrain:
             refresh_pending_ingestions(self)
         from .app_observation import validate_frontier_head
         from .sparse_substrate_transfer import validate_sparse_transfer_head
+        if self.config.hardware_tier == "ultra-workstation":
+            from .ultra_private_restore import refinement_head_for_brain
         from .derived_inference_sidecar import current_sidecar_descriptor, sidecar_status
+        from .idle_speech import idle_speech_metadata
+        from .idle_steering import idle_cognition_metadata
+        from .basic_learning import basic_learning_metadata
+        metadata_identity = {}
+        if self.config.hardware_tier == "ultra-workstation" and self.__dict__.get("_ultra_metadata_identity_provenance") is not None:
+            from .ultra_metadata_identity import FIELD as METADATA_PROOF, validate_metadata_identity_provenance
+            metadata_identity[METADATA_PROOF] = validate_metadata_identity_provenance({"brain_id": self.brain_id,
+                "runtimeIdentityRebind": self.__dict__.get("_ultra_runtime_identity_rebind"),
+                METADATA_PROOF: self._ultra_metadata_identity_provenance})
+        ultra_replay = {}
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation" and self.__dict__.get("ultra_replay_wave") is not None:
+            from .ultra_episode_replay import validate_wave
+            ultra_replay["ultra_replay_wave"] = validate_wave(self.ultra_replay_wave)
+        standard_nap = {}
+        if self.decoder.__dict__.get("_standard_nap_memory_present", False):
+            from .standard_nap_memory import standard_nap_metadata
+            standard_nap["nap_memory"] = standard_nap_metadata(self.decoder)
+        native_nap = {}
+        if self.decoder.__dict__.get("_nap_memory_present", False):
+            from .nap_state import capture_nap_state
+            current_nap = capture_nap_state(self)
+            if current_nap is None:
+                raise ValueError("native Nap marker has no actual retained receiving-memory contacts")
+            native_nap["nap_state"] = current_nap
         return {
             "schema_version": ENGINE_SCHEMA_VERSION,
+            **basic_learning_metadata(self),
+            **idle_speech_metadata(self),
+            **idle_cognition_metadata(self),
+            **metadata_identity,
+            **standard_nap,
+            **native_nap,
             "release_format": "stable-1.0",
             "format": "omni-cortex-engine",
             "brain_id": self.brain_id,
@@ -7700,6 +8813,8 @@ class AdaptiveBrain:
             "last_idle_cycle_at": self.last_idle_cycle_at,
             "last_idle_visible_action_at": self.last_idle_visible_action_at,
             "activity_clock": self._owned_activity_clock().snapshot(),
+            **({"ultra_live_observation_clocks": self._ultra_live_observation_clocks.checkpoint_metadata()}
+                if getattr(self, "_ultra_live_observation_clocks", None) is not None else {}),
             "conversation": self.conversation.summary(),
             "training_sources": [
                 self._source_without_inline_text(value)
@@ -7719,18 +8834,25 @@ class AdaptiveBrain:
             "accepted_chat_inputs": self.accepted_chat_inputs,
             "app_observation_frontier": validate_frontier_head(getattr(self, "app_observation_frontier", None)),
             "sparse_transfer_head": validate_sparse_transfer_head(getattr(self, "sparse_transfer_head", None)),
+            **({"ultra_refinement_head": refinement_head_for_brain(self, getattr(self, "ultra_refinement_head", None))}
+                if self.config.hardware_tier == "ultra-workstation" else {}),
             "completed_chat_slow_learning": self.completed_chat_slow_learning[
                 -COMPLETED_CHAT_SLOW_LEARNING:
             ],
             "pending_chat_slow_learning": self.pending_chat_slow_learning,
+            **ultra_replay,
             "workspace_items": self.workspace_items,
             "memory_lifecycle": self.memory_lifecycle.metadata(),
             "recent_token_context": self.recent_token_context,
+            **({"side_chat_merge_sha256": self.side_chat_merge_sha256}
+               if getattr(self, "side_chat_merge_sha256", None) is not None else {}),
+            "teach_fact_receipts": self.teach_fact_receipts,
             "recent_token_activity": self._recent_token_activity().metadata(
                 self.recent_token_context
             ),
             "current_context": self.current_context,
             "fresh_attention_boundary": self.fresh_attention_boundary,
+            **({"unlearningSourceFence": self.unlearningSourceFence} if self.unlearningSourceFence is not None else {}),
             "attention_overlay": self.memory.attention_overlay_metadata(),
             "counters": self.counters,
             "packed_metaplasticity": self._packed_stability_accounting(),
@@ -7739,6 +8861,8 @@ class AdaptiveBrain:
             "supplementary_capability_receipts": self.supplementary_capability_receipts,
             "ground_up_training_manifest": self.ground_up_training_manifest,
             "geometry_holdout_registration": self.geometry_holdout_registration,
+            **({"nap_development_registration": self.nap_development_registration}
+               if getattr(self, "nap_development_registration", None) is not None else {}),
             "packed_ternary_manifest": current_sidecar_descriptor(self),
             "packed_inference_sidecar": sidecar_status(self),
             "substrate": self.memory.metadata(include_records=False),
@@ -7779,7 +8903,20 @@ class AdaptiveBrain:
     @outer_learning_phase("checkpoint-publication")
     def save(self, *, reuse_substrate_generation: bool = False) -> None:
         """Keep staged convenience pointers distinct from a durable commit."""
-
+        from .chat_finalization import require_finalization_save_boundary
+        from .root_metadata_publication import (begin_root_metadata_save_attempt, end_root_metadata_save_attempt,
+            notify_root_metadata_publication, root_metadata_publication_fate, resolve_root_metadata_publications,
+            attach_root_metadata_rollback)
+        require_finalization_save_boundary(self)
+        resolve_root_metadata_publications(self)
+        from .basic_learning import prepare_basic_brain_publication
+        # Finish the original fast-memory/router/native-gradient step before
+        # staging MSS or metadata. Its beforeimage remains owned until the
+        # actual durable root callback below acknowledges publication.
+        prepare_basic_brain_publication(self)
+        if self.config.hardware_tier != "ultra-workstation" and self.__dict__.get("_standard_idle_checkpoint_fate") is not None:
+            from .standard_idle_checkpoint_fate import resolve_standard_idle_fate
+            resolve_standard_idle_fate(self)
         if getattr(self, "_connected_recovery_required", False):
             raise RuntimeError("cannot publish a failed regional admission; reload the last atomic checkpoint")
         previous_substrate = copy.deepcopy(self.memory.persistence_manifest)
@@ -7789,11 +8926,37 @@ class AdaptiveBrain:
         previous_connected_states = copy.deepcopy(getattr(self, "_connected_graph_states", None))
         previous_connected_pointers = connected.pointer_snapshot() if connected is not None else {}
         committed = False
+        metadata_attempt = begin_root_metadata_save_attempt(self)
+        basic_commit_ack = learning_commit_ack = False
+        from .checkpoint_cache_anchor import prepare_checkpoint_anchor, commit_checkpoint_anchor
+        checkpoint_candidate = prepare_checkpoint_anchor(self)
+        checkpoint_anchor_ack = False
+
+        def restore_previous() -> None:
+            self.memory.persistence_manifest = previous_substrate
+            self.mutable_state_manifest = previous_mutable
+            if previous_seal_stage is not None:
+                self.distributed_training_seal = previous_seal_stage[0]
+            self._connected_graph_states = previous_connected_states
+            if connected is not None:
+                connected.restore_pointers(previous_connected_pointers)
 
         def mark_committed() -> None:
-            nonlocal committed
+            nonlocal committed, basic_commit_ack, learning_commit_ack, checkpoint_anchor_ack
             committed = True
-            note_learning_commit(self)
+            from .basic_learning import reconcile_basic_publication
+            if not basic_commit_ack:
+                reconcile_basic_publication(self)
+                basic_commit_ack = True
+            if not learning_commit_ack:
+                note_learning_commit(self)
+                learning_commit_ack = True
+            if not checkpoint_anchor_ack:
+                checkpoint_anchor_ack = True
+                commit_checkpoint_anchor(self, checkpoint_candidate)
+            # Known selection is distinct from an actual observer-return ACK.
+            # Retried notification never repeats acknowledged learning tails.
+            notify_root_metadata_publication(self)
 
         try:
             self._save_checkpoint_impl(
@@ -7801,22 +8964,80 @@ class AdaptiveBrain:
                 commit_callback=mark_committed,
             )
         except BaseException:
-            if not committed:
-                self.memory.persistence_manifest = previous_substrate
-                self.mutable_state_manifest = previous_mutable
-                if previous_seal_stage is not None:
-                    self.distributed_training_seal = previous_seal_stage[0]
-                self._connected_graph_states = previous_connected_states
-                if connected is not None:
-                    connected.restore_pointers(previous_connected_pointers)
+            metadata_fate = root_metadata_publication_fate(metadata_attempt)
+            unknown_metadata = False
+            if metadata_fate is not None:
+                outcome = metadata_fate.fate()
+                if outcome == "selected": committed = True
+                elif outcome == "unknown":
+                    unknown_metadata = True
+                    attach_root_metadata_rollback(metadata_attempt, restore_previous)
+            from .basic_learning import basic_domain_for_brain, reconcile_basic_publication
+            if basic_domain_for_brain(self) is not None:
+                # Actual selected brain.json+MSS inspection, not an error's
+                # committed flag or a locally published group/domain head.
+                committed = reconcile_basic_publication(self) is not None or committed
+            if not committed and self.config.hardware_tier != "ultra-workstation":
+                from .idle_speech import StandardIdleSpeechPublication, IdleSpeechCompletion, STANDARD_SLOT, COMPLETION_SLOT
+                pending_idle = self.__dict__.get(STANDARD_SLOT)
+                completing_idle = self.__dict__.get(COMPLETION_SLOT)
+                from .idle_steering import IdleCognitionCompletion, COGNITION_SLOT
+                completing_cognition = self.__dict__.get(COGNITION_SLOT)
+                committed = bool(type(pending_idle) is StandardIdleSpeechPublication and pending_idle.brain is self
+                    and pending_idle.active and pending_idle._global_committed
+                    or type(completing_idle) is IdleSpeechCompletion and completing_idle.brain is self
+                    and completing_idle.active and completing_idle._global_committed
+                    or type(completing_cognition) is IdleCognitionCompletion and completing_cognition.brain is self
+                    and completing_cognition.active and completing_cognition._global_committed)
+            if not committed and self.config.hardware_tier == "ultra-workstation":
+                from .ultra_complete_state import UltraCompleteState
+                from .ultra_connected_complete import UltraConnectedCompleteState
+                native_commit = self.__dict__.get("_ultra_complete_state_owner")
+                if (type(native_commit) in (UltraCompleteState, UltraConnectedCompleteState)
+                        and native_commit.brain is self and native_commit._committed):
+                    # The exact typed owner observed brain.json replacement;
+                    # a lost post-publication acknowledgement cannot restore
+                    # convenience pointers over that actual durable commit.
+                    committed = True
+            preserve_unknown_idle = False
+            if not committed and self.config.hardware_tier != "ultra-workstation":
+                from .standard_idle_checkpoint_fate import standard_idle_fate_requires_retention, attach_standard_idle_rollback
+                preserve_unknown_idle = standard_idle_fate_requires_retention(self)
+                if preserve_unknown_idle: attach_standard_idle_rollback(self, restore_previous)
+            if not committed and not preserve_unknown_idle and not unknown_metadata:
+                restore_previous()
             raise
         finally:
+            if checkpoint_candidate is not None: checkpoint_candidate.close()
+            end_root_metadata_save_attempt(metadata_attempt)
             self._distributed_seal_stage_previous = None
 
     def _save_checkpoint_impl(
         self, *, reuse_substrate_generation: bool = False,
         commit_callback: Optional[Callable[[], None]] = None,
     ) -> None:
+        from .chat_finalization import require_finalization_save_boundary
+        from .basic_learning import basic_learning_metadata, basic_domain_for_brain
+        require_finalization_save_boundary(self)
+        if self.config.hardware_tier == "ultra-workstation":
+            from .ultra_complete_state import owned_complete_state
+            owned_complete_state(self).save_checkpoint(
+                reuse_substrate_generation=reuse_substrate_generation,
+                commit_callback=commit_callback,
+            )
+            return
+        basic_domain = basic_domain_for_brain(self)
+        from .idle_speech import guard_complete_idle_speech, StandardIdleSpeechPublication, STANDARD_SLOT
+        from .idle_steering import IdleCognitionCompletion, COGNITION_SLOT
+        completing_cognition = self.__dict__.get(COGNITION_SLOT)
+        if completing_cognition is not None:
+            if type(completing_cognition) is not IdleCognitionCompletion or completing_cognition.brain is not self:
+                raise ValueError("ordinary idle cognition checkpoint has another live fate owner")
+            completing_cognition.validate()
+        pending_idle = self.__dict__.get(STANDARD_SLOT)
+        guard_complete_idle_speech(self, pending=pending_idle)
+        if pending_idle is not None and type(pending_idle) is not StandardIdleSpeechPublication:
+            raise ValueError("ordinary checkpoint has another idle speech publication owner")
         self.updated_at = _iso_now()
         self.engine_path.mkdir(parents=True, exist_ok=True)
         persist_working_clock = getattr(self.paged_working_memory, "persist_activity_baseline", None)
@@ -7825,12 +9046,12 @@ class AdaptiveBrain:
         self.router_state_pager.flush()
         self._drain_packed_stability_events()
         self._ensure_optimizer_resident()
-        if getattr(self, "_connected_regions", None) is not None:
+        if getattr(self, "_connected_regions", None) is not None and basic_domain is None:
             self._connected_graph_states = self._connected_regions.stage_graphs(
                 self.storage_path, reserve=self.resource_policy.require_disk,
                 reuse=reuse_substrate_generation,
             )
-        if not reuse_substrate_generation and not isinstance(self.memory.assemblies, PagedAssemblyView):
+        if basic_domain is None and not reuse_substrate_generation and not isinstance(self.memory.assemblies, PagedAssemblyView):
             for assembly in self.memory.assemblies:
                 if isinstance(assembly, dict):
                     assembly.pop("source_text", None)
@@ -7845,7 +9066,7 @@ class AdaptiveBrain:
             else None
         )
         runtime_card_override: Optional[Dict[str, Any]] = None
-        if reuse_substrate_generation:
+        if reuse_substrate_generation and basic_domain is None:
             persisted_engine = read_json(self.engine_path / "brain.json")
             persisted_substrate = read_json(
                 self.engine_path / "substrate" / "manifest.json"
@@ -7867,7 +9088,7 @@ class AdaptiveBrain:
             runtime_card_override = self._fresh_attention_runtime_card(
                 persisted_runtime_card
             )
-        else:
+        elif basic_domain is None:
             # The bounded, content-addressed substrate generation is complete
             # before metadata can point at it. Unchanged shard blobs are reused.
             self.memory.save_sharded(
@@ -7878,6 +9099,16 @@ class AdaptiveBrain:
             self._verify_staged_substrate_migration()
         core = self._core_tensors()
         plasticity = self._plastic_tensors()
+        basic_native_domain = None
+        basic_birth = {}
+        if basic_domain is not None:
+            from .basic_native_state import basic_domain_state_record
+            from .basic_origin import basic_birth_metadata, basic_birth_provenance_generations
+            # Basic memory is in this same core/plasticity generation. It
+            # must never be written through the strengthened-memory sharder
+            # or given a fictitious independent substrate generation.
+            basic_native_domain = basic_domain_state_record(basic_domain)
+            basic_birth = basic_birth_metadata(self)
         try:
             pointer = self.state_store.stage_generation(
                 core=core,
@@ -7887,6 +9118,9 @@ class AdaptiveBrain:
                 ),
                 replay=self.replay,
                 metadata={
+                    **basic_learning_metadata(self),
+                    **({"basicNativeDomain": basic_native_domain} if basic_native_domain is not None else {}),
+                    **basic_birth,
                     "schemaVersion": ENGINE_SCHEMA_VERSION,
                     "expertCount": self.decoder.expert_count,
                     "parameterChecksum": self.parameter_checksum(),
@@ -7909,6 +9143,19 @@ class AdaptiveBrain:
             # invents or renumbers these rows.
             self.conversation.backfill(self.messages, self.traces)
             metadata = self._metadata(runtime_card_override=runtime_card_override)
+            if basic_native_domain is not None:
+                metadata["basicNativeDomain"] = basic_native_domain
+                metadata.update(basic_birth)
+                # The actual state manifest names BOTH canonical memory
+                # streams and their structural/activity data, not a legacy
+                # substrate/manifest.json that Basic never wrote.
+                metadata["files"]["substrate"] = "state/manifest.json"
+            if pending_idle is not None:
+                metadata["idle_speech"] = pending_idle.bound_record(self, {
+                    "mutableState": self.mutable_state_manifest,
+                    "substrate": self.memory.persistence_manifest,
+                    "parameterChecksum": self.parameter_checksum()})
+                metadata["files"]["idleSpeech"] = "idle-speech/"
             from .whole_brain_catalog import InspectionScratch, publish_whole_brain_catalog
             with InspectionScratch(self.resource_policy.reserve_ram) as inspection_scratch:
                 metadata["whole_brain_catalog"] = publish_whole_brain_catalog(
@@ -7916,10 +9163,36 @@ class AdaptiveBrain:
                     reserve_disk=self.resource_policy.require_disk,
                     tensor_registry={"core": core, "plasticity": plasticity},
                 )
-                atomic_write_json(self.engine_path / "brain.json", metadata)
-            if commit_callback is not None:
+                if pending_idle is not None:
+                    with pending_idle.read_scope(): pending_idle.validate()
+                from .idle_speech import IdleSpeechCompletion, COMPLETION_SLOT
+                completing_idle = self.__dict__.get(COMPLETION_SLOT)
+                if completing_idle is not None:
+                    if type(completing_idle) is not IdleSpeechCompletion or completing_idle.brain is not self:
+                        raise RuntimeError("committed idle completion has another live owner")
+                    completing_idle.validate()
+                    if completing_idle.receipt not in metadata.get("completed_idle_speech", []):
+                        raise RuntimeError("committed idle completion receipt is missing")
+                if self.__dict__.get(COGNITION_SLOT) is not completing_cognition:
+                    raise ValueError("ordinary idle cognition source changed before metadata publication")
+                if completing_cognition is not None:
+                    completing_cognition.validate()
+                    if completing_cognition.receipt not in metadata.get("completed_idle_handoffs", []):
+                        raise ValueError("ordinary idle cognition completion is absent from its parent")
+                idle_fate_witness = pending_idle is not None or completing_idle is not None or completing_cognition is not None
+                from .execution_checkpoint import ordinary_execution_metadata
+                ordinary_execution_completion = ordinary_execution_metadata(self, metadata)
+                from .root_metadata_publication import ordinary_root_metadata_publication
+                with (ordinary_execution_completion if ordinary_execution_completion is not None else nullcontext()), ordinary_root_metadata_publication(self, metadata, committed=commit_callback) as metadata_publication:
+                    if idle_fate_witness:
+                        from .standard_idle_checkpoint_fate import write_standard_idle_metadata
+                        write_standard_idle_metadata(self, metadata, write=atomic_write_json, commit_callback=commit_callback)
+                    else:
+                        atomic_write_json(self.engine_path / "brain.json", metadata)
+                        self.__dict__["_idle_speech_manifest"] = metadata.get("idle_speech")
+            if commit_callback is not None and not idle_fate_witness and metadata_publication is None:
                 commit_callback()
-            if not reuse_substrate_generation:
+            if not reuse_substrate_generation and basic_domain is None:
                 try:
                     self._incremental_substrate_status = commit_paged_substrate_generation(
                         self.memory, self.engine_path / "substrate",
@@ -7945,10 +9218,18 @@ class AdaptiveBrain:
             # one immediately previous recovery point and reclaim only blobs
             # that no current/prior checkpoint can reach. This is serialized
             # recovery garbage, never learned neural state.
-            self.state_store.prune_unreferenced(
-                [pointer, previous_mutable_pointer]
-            )
-            if not reuse_substrate_generation:
+            if basic_domain is not None:
+                # Identity transport retains immutable ancestry manifests,
+                # not the historical learned blobs that they once named.
+                self.state_store.prune_unreferenced(
+                    [pointer, previous_mutable_pointer],
+                    metadata_only_generations=basic_birth_provenance_generations(self),
+                )
+            else:
+                self.state_store.prune_unreferenced(
+                    [pointer, previous_mutable_pointer]
+                )
+            if not reuse_substrate_generation and basic_domain is None:
                 self._substrate_gc_status = self.memory.prune_unreferenced(
                     self.engine_path / "substrate",
                     [self.memory.persistence_manifest, previous_substrate_pointer],
@@ -8615,6 +9896,9 @@ class AdaptiveBrain:
         # A summary may supply its own synchronous measurement. Never retain
         # this inventory across calls/generations or expose the caller's dict.
         accounting = dict(self.parameter_accounting() if parameter_accounting is None else parameter_accounting)
+        # Allocation review/status must be able to clear a satisfied lock
+        # without first starting neural work that the UI correctly disables.
+        self._check_developmental_allocation(operation="status", raise_pause=False)
         from .derived_inference_sidecar import current_sidecar_descriptor, sidecar_status
         card: Dict[str, Any] = {
             "architecture": "OmniCortex",
@@ -8777,11 +10061,37 @@ class AdaptiveBrain:
             }
         return card
 
-    def parameter_checksum(self) -> str:
+    def _module_parameter_checksum(self, modules, *, reserve=None) -> str:
+        roots = tuple(modules)
+        from .basic_parameter_accounting import basic_parameter_checksum
+        basic = basic_parameter_checksum(roots, reserve=reserve)
+        if basic is not None:
+            return basic
+        if any(any(hasattr(root, name) for name in ("_ultra_native_owner_registry",
+                "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry",
+                "_ultra_native_substrate_registry")) for root in roots):
+            from .ultra_native_fingerprint import ultra_native_checksum
+            return ultra_native_checksum(roots, reserve=reserve)
         return tensor_checksum(
-            self._learned_parameter_tensors(self._trainable_modules()),
-            reserve=self._reserve_core_diagnostic_state,
+            self._learned_parameter_tensors(roots), reserve=reserve,
         )
+
+    def parameter_checksum(self) -> str:
+        from .basic_parameter_accounting import basic_parameter_checksum
+        basic = basic_parameter_checksum(self._trainable_modules(), include_memory=True,
+            reserve=self._reserve_core_diagnostic_state)
+        if basic is not None:
+            return basic
+        if getattr(getattr(self, "config", None), "hardware_tier", None) == "ultra-workstation":
+            from .ultra_native_fingerprint import ultra_native_checksum
+            # Plain memory is intentionally not an nn.Module. It still owns
+            # learned packed vectors, independent contacts and topology, so a
+            # whole-brain source binding must not hash only six module roots.
+            host = self.__dict__.get("_ultra_native_host")
+            memories = (self.memory,) if host is None or host.result is None else host.result.substrate_owners
+            return ultra_native_checksum((*self._trainable_modules(), *memories),
+                reserve=self._reserve_core_diagnostic_state)
+        return self._module_parameter_checksum(self._trainable_modules(), reserve=self._reserve_core_diagnostic_state)
 
     def _verify_loaded_substrate_binding(
         self, source_pointer: Mapping[str, Any], recovered: Optional[Mapping[str, Any]],
@@ -9076,7 +10386,14 @@ class AdaptiveBrain:
         if status["memoryPressure"]:
             raise NeuralStateResourcePause("core parameter diagnostics await bounded physical RAM", {
                 **status, "paused": True, "recoverable": True, "diagnosticBytes": int(byte_count),
-                "diagnosticScope": ParameterDeltaJournal.scope, "sourceRecordsSkipped": False})
+                "diagnosticScope": self._parameter_diagnostic_scope(), "sourceRecordsSkipped": False})
+
+    def _parameter_diagnostic_scope(self):
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_parameter_diagnostics import SCOPE
+            return SCOPE
+        return ParameterDeltaJournal.scope
 
     def _parameter_copy(self) -> ParameterDeltaJournal:
         roots = [(name, getattr(self, name)) for name in ParameterDeltaJournal.scope["modules"]]
@@ -9584,6 +10901,10 @@ class AdaptiveBrain:
         )
 
     def _clear_recent_dialogue(self) -> None:
+        retire_exact_prefixes(self, forget=True)
+        if "_ultra_native_registry_domain" in getattr(getattr(self, "decoder", None), "__dict__", {}):
+            from .ultra_working_continuation import clear_recent_dialogue
+            clear_recent_dialogue(self)
         self.recent_token_context = []
         self.recent_token_activity = RecentTokenActivity()
         self._sync_recent_dialogue_counts()
@@ -9591,6 +10912,17 @@ class AdaptiveBrain:
     @owned_memory_effect("recent-dialogue-decay")
     def _cool_recent_dialogue(self) -> Dict[str, Any]:
         """Release weak raw spans from live episode signals, never history."""
+
+        from .teach_fact import teach_context_held
+        if teach_context_held(self):
+            # Explicit Teach may not pay for its new fact by evicting prior
+            # context. Ordinary cooling resumes after this bounded operation;
+            # neural settling/learning itself retains its existing behavior.
+            return {**self._recent_token_activity().summary(), "cooledTokens": 0}
+
+        if "_ultra_native_registry_domain" in getattr(getattr(self, "decoder", None), "__dict__", {}):
+            from .ultra_working_continuation import cool_recent_dialogue
+            return cool_recent_dialogue(self)
 
         activity = self._recent_token_activity()
         before = len(self.recent_token_context)
@@ -9613,6 +10945,9 @@ class AdaptiveBrain:
     def _append_recent_dialogue(
         self, human: str, brain: str, *, afterimage_id: str = ""
     ) -> None:
+        if "_ultra_native_registry_domain" in getattr(getattr(self, "decoder", None), "__dict__", {}):
+            from .ultra_working_continuation import append_recent_dialogue
+            return append_recent_dialogue(self, human, brain, afterimage_id=afterimage_id)
         turn, removed = self._bounded_completed_turn_tokens(human, brain)
         activity = self._recent_token_activity()
         self.recent_token_context = activity.append(
@@ -9675,7 +11010,16 @@ class AdaptiveBrain:
         return [self.tokenizer.bos_id] + history + current, history
 
     def _fast_synapse_checksum(self) -> str:
-        return self.router.synapses.checksum_with_controls()
+        checksum = getattr(self.router.synapses, "checksum_with_controls", None)
+        if callable(checksum):
+            return checksum()
+        # Canonical Basic/Ultra do not expose legacy16 recurrence internals.
+        # Their real learned owner protocols already exclude activity DATA.
+        return self._module_parameter_checksum((self.router,))
+
+    def _fresh_attention_substrate_checksum(self) -> str:
+        from .fresh_attention import substrate_content_checksum
+        return substrate_content_checksum(self)
 
     def _fresh_attention_result(
         self,
@@ -9694,11 +11038,7 @@ class AdaptiveBrain:
             "boundary": dict(boundary),
             "parameterChecksum": self.parameter_checksum(),
             "fastSynapseChecksum": self._fast_synapse_checksum(),
-            "substrateContentSha256": str(
-                (self.memory.persistence_manifest or {}).get(
-                    "contentSha256", ""
-                )
-            ),
+            "substrateContentSha256": self._fresh_attention_substrate_checksum(),
             "messagesPreserved": int(conversation_counts["messageCount"]),
             "tracesPreserved": int(conversation_counts["traceCount"]),
             "synapsesPreserved": len(self.memory.synapses),
@@ -9707,6 +11047,7 @@ class AdaptiveBrain:
             "rawPriorDialogueEligible": False,
         }
 
+    @native_fresh_attention
     def start_fresh_attention(self, operation_id: str) -> Dict[str, Any]:
         """Atomically forget attention while preserving learned memory/history."""
 
@@ -9736,9 +11077,7 @@ class AdaptiveBrain:
 
         parameter_checksum = self.parameter_checksum()
         fast_synapse_checksum = self._fast_synapse_checksum()
-        substrate_content_sha256 = str(
-            (self.memory.persistence_manifest or {}).get("contentSha256", "")
-        )
+        substrate_content_sha256 = self._fresh_attention_substrate_checksum()
         if not self._sha256_identifier(substrate_content_sha256):
             raise RuntimeError(
                 "fresh attention requires a committed substrate generation"
@@ -9801,7 +11140,8 @@ class AdaptiveBrain:
             ),
         }
 
-        substrate_clear = self.memory.clear_attention_activity(prior_epoch + 1)
+        from .fresh_attention import clear_neural_attention_activity
+        substrate_clear = clear_neural_attention_activity(self, prior_epoch + 1)
         lifecycle_clear = self.memory_lifecycle.clear_attention()
         cleared["activatedNeurons"] = int(
             substrate_clear["activatedNeurons"]
@@ -9829,10 +11169,6 @@ class AdaptiveBrain:
         }
         self.working_memory = []
         self.workspace_items = []
-        self.liquid_state.zero_()
-        self.router.reset_activity()
-        if getattr(self, "_connected_regions", None) is not None:
-            cleared["connectedRegions"] = self._connected_regions.clear_attention(prior_epoch + 1)
         self.novelty_streak = 0
         for module in self._trainable_modules():
             for parameter in module.parameters():
@@ -9861,12 +11197,7 @@ class AdaptiveBrain:
         if (
             self.parameter_checksum() != parameter_checksum
             or self._fast_synapse_checksum() != fast_synapse_checksum
-            or str(
-                (self.memory.persistence_manifest or {}).get(
-                    "contentSha256", ""
-                )
-            )
-            != substrate_content_sha256
+            or self._fresh_attention_substrate_checksum() != substrate_content_sha256
             or len(self.memory.synapses) != synapse_count
             or len(self.replay) != replay_entries
             or self.conversation.counts() != conversation_counts
@@ -9886,9 +11217,7 @@ class AdaptiveBrain:
             ):
                 raise
 
-        if str(
-            (self.memory.persistence_manifest or {}).get("contentSha256", "")
-        ) != substrate_content_sha256:
+        if self._fresh_attention_substrate_checksum() != substrate_content_sha256:
             raise RuntimeError(
                 "fresh attention rewrote the durable substrate generation"
             )
@@ -10655,6 +11984,23 @@ class AdaptiveBrain:
         commit_stability: bool = True,
         window_source: Optional[Callable[[], Iterator[torch.Tensor]]] = None,
     ) -> Dict[str, float]:
+        from .unlearning_fence import reject_source
+        reject_source(self, hashes=(hashlib.sha256(text.encode("utf-8")).hexdigest(),))
+        if "_ultra_native_registry_domain" in self.decoder.__dict__:
+            from .ultra_native_training import optimize_experience
+            return optimize_experience(self, text, vsa_vector, steps, learning_rate=learning_rate,
+                commit_stability=commit_stability, window_source=window_source)
+        from .basic_brain_factory import selected_basic_descriptor
+        from .basic_learning import basic_domain_for_brain
+        if selected_basic_descriptor(self.config) is not None or basic_domain_for_brain(self) is not None:
+            from .basic_experience_learning import optimize_experience
+            return optimize_experience(self, text, vsa_vector, steps, learning_rate=learning_rate,
+                commit_stability=commit_stability, window_source=window_source)
+        from .standard_connected_learning import has_standard_learning_owners
+        standard_learning = has_standard_learning_owners(self.decoder)
+        if standard_learning:
+            from .standard_regional_learning import standard_regional_learning_batch, source_identity
+            regional_source_sha256 = source_identity((text,), policy=self.resource_policy)
         if learning_rate is not None:
             optimizer = self._new_optimizer(learning_rate)
         else:
@@ -10686,45 +12032,47 @@ class AdaptiveBrain:
                     continue
                 if optimizer is self._optimizer:
                     self._ensure_optimizer_resident()
-                optimizer.zero_grad(set_to_none=True)
-                idea = self._idea_model_vector(vsa_vector)
-                noise = torch.randn_like(idea) * 0.06
-                reconstructed = self.idea_adapter(idea + noise)
-                idea_loss = F.mse_loss(reconstructed, idea.detach())
-                temporal, _ = self.liquid(
-                    idea, state=self.liquid_state.detach(), elapsed=1.0
-                )
-                temporal_loss = F.mse_loss(temporal, idea.detach())
-                whole = self.decoder.encode_whole(ids)
-                workspace_loss = F.mse_loss(
-                    F.normalize(whole, dim=-1),
-                    F.normalize(idea.detach(), dim=-1),
-                )
-                language = self.decoder(
-                    ids, memory_bias=reconstructed, labels=ids
-                )["loss"]
-                stability_loss = self._stability_penalty(
-                    learning_parameters
-                )
-                loss = (
-                    language
-                    + 0.2 * idea_loss
-                    + 0.05 * temporal_loss
-                    + 0.1 * workspace_loss
-                    + stability_loss
-                )
-                if not bool(torch.isfinite(loss)):
-                    raise RuntimeError("non-finite training loss")
-                loss.backward()
-                self._accumulate_slow_importance(learning_parameters)
-                parameters = [
-                    parameter for parameter in learning_parameters
-                    if parameter.grad is not None
-                ]
-                torch.nn.utils.clip_grad_norm_(
-                    parameters, self.config.grad_clip
-                )
-                optimizer.step()
+                with (standard_regional_learning_batch(self, source_sha256=regional_source_sha256)
+                        if standard_learning else nullcontext()):
+                    optimizer.zero_grad(set_to_none=True)
+                    idea = self._idea_model_vector(vsa_vector)
+                    noise = torch.randn_like(idea) * 0.06
+                    reconstructed = self.idea_adapter(idea + noise)
+                    idea_loss = F.mse_loss(reconstructed, idea.detach())
+                    temporal, _ = self.liquid(
+                        idea, state=self.liquid_state.detach(), elapsed=1.0
+                    )
+                    temporal_loss = F.mse_loss(temporal, idea.detach())
+                    whole = self.decoder.encode_whole(ids)
+                    workspace_loss = F.mse_loss(
+                        F.normalize(whole, dim=-1),
+                        F.normalize(idea.detach(), dim=-1),
+                    )
+                    language = self.decoder(
+                        ids, memory_bias=reconstructed, labels=ids
+                    )["loss"]
+                    stability_loss = self._stability_penalty(
+                        learning_parameters
+                    )
+                    loss = (
+                        language
+                        + 0.2 * idea_loss
+                        + 0.05 * temporal_loss
+                        + 0.1 * workspace_loss
+                        + stability_loss
+                    )
+                    if not bool(torch.isfinite(loss)):
+                        raise RuntimeError("non-finite training loss")
+                    loss.backward()
+                    self._accumulate_slow_importance(learning_parameters)
+                    parameters = [
+                        parameter for parameter in learning_parameters
+                        if parameter.grad is not None
+                    ]
+                    torch.nn.utils.clip_grad_norm_(
+                        parameters, self.config.grad_clip
+                    )
+                    optimizer.step()
                 if optimizer is self._optimizer:
                     self._maintain_neural_state_resources()
                 losses.append(float(loss.detach().item()))
@@ -10733,6 +12081,10 @@ class AdaptiveBrain:
                 workspace_losses.append(float(workspace_loss.detach().item()))
                 stability_losses.append(float(stability_loss.detach().item()))
                 self.counters["training_steps"] += 1
+                # The next training window needs only optimizer/gradient
+                # state and these metrics, not the finished forward graph.
+                del loss, language, idea_loss, temporal_loss, workspace_loss, stability_loss
+                del idea, noise, reconstructed, temporal, whole
         if not losses:
             return {
                 "loss": 0.0,
@@ -10751,6 +12103,8 @@ class AdaptiveBrain:
             "idea_loss": sum(idea_losses) / len(idea_losses),
             "workspace_loss": sum(workspace_losses) / len(workspace_losses),
             "stability_loss": sum(stability_losses) / len(stability_losses),
+            **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                if standard_learning else {}),
         }
 
     def _local_exact_dialogue_windows(
@@ -10840,70 +12194,78 @@ class AdaptiveBrain:
         language_losses: List[float] = []
         target_windows = 0
         trained_parameters: Dict[int, nn.Parameter] = {}
+        from .standard_connected_learning import has_standard_learning_owners
+        standard_learning = has_standard_learning_owners(self.decoder)
+        if standard_learning:
+            from .standard_regional_learning import standard_regional_learning_batch, source_identity
+            regional_source_sha256 = source_identity((human, brain), policy=self.resource_policy)
         try:
             for _ in range(max(1, int(steps))):
                 self._ensure_optimizer_resident()
-                self._optimizer.zero_grad(set_to_none=True)
-                weighted_language_sum = 0.0
-                visited_targets = 0
-                step_windows = 0
-                for ids_list, target_start, target_count in (
-                    self._local_exact_dialogue_windows(
-                        human,
-                        brain,
-                        training_sequence_tokens=training_sequence_tokens,
-                    )
-                ):
-                    ids = torch.tensor(
-                        [ids_list], dtype=torch.long, device=self.device
-                    )
-                    labels = ids.clone()
-                    labels[:, :target_start] = self.tokenizer.pad_id
-                    idea = self._idea_model_vector(vsa_vector)
-                    adapted = self.idea_adapter(idea)
-                    prediction_loss = self.decoder(
-                        ids, memory_bias=adapted, labels=labels
-                    )["loss"]
-                    if not bool(torch.isfinite(prediction_loss)):
-                        raise RuntimeError(
-                            "non-finite exact dialogue-pair loss"
+                with (standard_regional_learning_batch(self, source_sha256=regional_source_sha256)
+                        if standard_learning else nullcontext()):
+                    self._optimizer.zero_grad(set_to_none=True)
+                    weighted_language_sum = 0.0
+                    visited_targets = 0
+                    step_windows = 0
+                    for ids_list, target_start, target_count in (
+                        self._local_exact_dialogue_windows(
+                            human,
+                            brain,
+                            training_sequence_tokens=training_sequence_tokens,
                         )
-                    objective = prediction_loss * (
-                        float(target_count) / float(target_tokens)
+                    ):
+                        ids = torch.tensor(
+                            [ids_list], dtype=torch.long, device=self.device
+                        )
+                        labels = ids.clone()
+                        labels[:, :target_start] = self.tokenizer.pad_id
+                        idea = self._idea_model_vector(vsa_vector)
+                        adapted = self.idea_adapter(idea)
+                        prediction_loss = self.decoder(
+                            ids, memory_bias=adapted, labels=labels
+                        )["loss"]
+                        if not bool(torch.isfinite(prediction_loss)):
+                            raise RuntimeError(
+                                "non-finite exact dialogue-pair loss"
+                            )
+                        objective = prediction_loss * (
+                            float(target_count) / float(target_tokens)
+                        )
+                        objective.backward()
+                        weighted_language_sum += (
+                            float(prediction_loss.detach().item())
+                            * target_count
+                        )
+                        del objective, prediction_loss, adapted, idea, labels, ids
+                        visited_targets += target_count
+                        step_windows += 1
+                    if visited_targets != target_tokens or step_windows < 1:
+                        raise RuntimeError(
+                            "exact local dialogue target coverage is invalid"
+                        )
+                    connected_parameters = tuple(
+                        parameter
+                        for group in self._optimizer.param_groups
+                        for parameter in group["params"]
+                        if parameter.grad is not None
                     )
-                    objective.backward()
-                    weighted_language_sum += (
-                        float(prediction_loss.detach().item())
-                        * target_count
+                    if not connected_parameters and not (standard_learning and isinstance(self._optimizer, PackedOnlyOptimizer)):
+                        raise RuntimeError(
+                            "exact local dialogue produced no connected gradients"
+                        )
+                    stability_loss = self._stability_penalty(
+                        connected_parameters
                     )
-                    visited_targets += target_count
-                    step_windows += 1
-                if visited_targets != target_tokens or step_windows < 1:
-                    raise RuntimeError(
-                        "exact local dialogue target coverage is invalid"
+                    if not bool(torch.isfinite(stability_loss)):
+                        raise RuntimeError("non-finite dialogue stability loss")
+                    if stability_loss.requires_grad:
+                        stability_loss.backward()
+                    self._accumulate_slow_importance(connected_parameters)
+                    torch.nn.utils.clip_grad_norm_(
+                        connected_parameters, self.config.grad_clip
                     )
-                connected_parameters = tuple(
-                    parameter
-                    for group in self._optimizer.param_groups
-                    for parameter in group["params"]
-                    if parameter.grad is not None
-                )
-                if not connected_parameters:
-                    raise RuntimeError(
-                        "exact local dialogue produced no connected gradients"
-                    )
-                stability_loss = self._stability_penalty(
-                    connected_parameters
-                )
-                if not bool(torch.isfinite(stability_loss)):
-                    raise RuntimeError("non-finite dialogue stability loss")
-                if stability_loss.requires_grad:
-                    stability_loss.backward()
-                self._accumulate_slow_importance(connected_parameters)
-                torch.nn.utils.clip_grad_norm_(
-                    connected_parameters, self.config.grad_clip
-                )
-                self._optimizer.step()
+                    self._optimizer.step()
                 self._maintain_neural_state_resources()
                 self.counters["training_steps"] += 1
                 language_value = weighted_language_sum / float(target_tokens)
@@ -10911,6 +12273,7 @@ class AdaptiveBrain:
                 losses.append(
                     language_value + float(stability_loss.detach().item())
                 )
+                del stability_loss
                 target_windows = step_windows
                 trained_parameters.update(
                     {
@@ -10938,6 +12301,8 @@ class AdaptiveBrain:
             "optimizer_steps": len(losses),
             "target_window_policy": LOCAL_TYPED_TARGET_WINDOW_POLICY,
             "logical_token_weighted_objective": True,
+            **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                if standard_learning else {}),
             "_stability_parameter_names": tuple(
                 parameter_names[parameter_id]
                 for parameter_id in trained_parameters
@@ -10956,6 +12321,13 @@ class AdaptiveBrain:
         exact_training_sequence_tokens: Optional[int] = None,
         exact_target_window_policy: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from .basic_brain_factory import selected_basic_descriptor
+        from .basic_learning import basic_domain_for_brain
+        if selected_basic_descriptor(self.config) is not None or basic_domain_for_brain(self) is not None:
+            from .basic_experience_learning import optimize_dialogue_pair
+            return optimize_dialogue_pair(self, human, brain, vsa_vector, steps=steps, commit_stability=commit_stability,
+                exact_response_windows=exact_response_windows, exact_training_sequence_tokens=exact_training_sequence_tokens,
+                exact_target_window_policy=exact_target_window_policy)
         if exact_response_windows:
             if exact_target_window_policy != LOCAL_TYPED_TARGET_WINDOW_POLICY:
                 raise ValueError("local typed target window policy is invalid")
@@ -11007,40 +12379,52 @@ class AdaptiveBrain:
         labels[:, : boundary + 1] = self.tokenizer.pad_id
         learning_parameters = self._streaming_experience_parameters()
         losses: List[float] = []
+        from .standard_connected_learning import has_standard_learning_owners
+        standard_learning = has_standard_learning_owners(self.decoder)
+        if standard_learning:
+            from .standard_regional_learning import standard_regional_learning_batch, source_identity
+            regional_source_sha256 = source_identity((human, brain), policy=self.resource_policy)
         for _ in range(max(1, int(steps))):
             self._ensure_optimizer_resident()
-            self._optimizer.zero_grad(set_to_none=True)
-            idea = self._idea_model_vector(vsa_vector)
-            adapted = self.idea_adapter(idea)
-            prediction_loss = self.decoder(
-                ids, memory_bias=adapted, labels=labels
-            )["loss"]
-            stability_loss = self._stability_penalty(
-                learning_parameters
-            )
-            loss = prediction_loss + stability_loss
-            if not bool(torch.isfinite(loss)):
-                raise RuntimeError("non-finite dialogue-pair loss")
-            loss.backward()
-            self._accumulate_slow_importance(learning_parameters)
-            parameters = [
-                parameter for parameter in learning_parameters
-                if parameter.grad is not None
-            ]
-            torch.nn.utils.clip_grad_norm_(parameters, self.config.grad_clip)
-            self._optimizer.step()
+            with (standard_regional_learning_batch(self, source_sha256=regional_source_sha256)
+                    if standard_learning else nullcontext()):
+                self._optimizer.zero_grad(set_to_none=True)
+                idea = self._idea_model_vector(vsa_vector)
+                adapted = self.idea_adapter(idea)
+                prediction_loss = self.decoder(
+                    ids, memory_bias=adapted, labels=labels
+                )["loss"]
+                stability_loss = self._stability_penalty(
+                    learning_parameters
+                )
+                loss = prediction_loss + stability_loss
+                if not bool(torch.isfinite(loss)):
+                    raise RuntimeError("non-finite dialogue-pair loss")
+                loss.backward()
+                self._accumulate_slow_importance(learning_parameters)
+                parameters = [
+                    parameter for parameter in learning_parameters
+                    if parameter.grad is not None
+                ]
+                torch.nn.utils.clip_grad_norm_(parameters, self.config.grad_clip)
+                self._optimizer.step()
             self._maintain_neural_state_resources()
             self.counters["training_steps"] += 1
             losses.append(float(loss.detach().item()))
+            del loss, prediction_loss, stability_loss, adapted, idea
         if commit_stability:
             self._commit_slow_anchors(
                 rate=0.08, parameters=learning_parameters
             )
-        return {"loss": sum(losses) / len(losses)}
+        return {"loss": sum(losses) / len(losses),
+            **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                if standard_learning else {})}
 
 
 
     @slow_snapshot_lifetime
+    @basic_operation_session_lifetime
+    @basic_fast_activity
     def _apply_supervised_dialogue(
         self,
         human: str,
@@ -11071,7 +12455,9 @@ class AdaptiveBrain:
                     "loss": 0.0,
                 },
             }
-        snapshot = self._snapshot_slow_transaction_state()
+        from .basic_slow_learning import borrow_basic_slow_beforeimage
+        basic_phase_snapshot = borrow_basic_slow_beforeimage(self)
+        snapshot = basic_phase_snapshot if basic_phase_snapshot is not None else self._snapshot_slow_transaction_state()
         try:
             cue = self.memory.vector_for_text(clean_human)
             local = (
@@ -11121,8 +12507,11 @@ class AdaptiveBrain:
                 "local": local,
             }
         except Exception:
-            self._restore_slow_transaction_state(snapshot)
+            if basic_phase_snapshot is None:
+                self._restore_slow_transaction_state(snapshot)
             raise
+        finally:
+            finish_native_slow_execution(snapshot)
 
 
 
@@ -11150,6 +12539,7 @@ class AdaptiveBrain:
     def _release_training_allocator_cache(self) -> None:
         """Release only disposable allocator caches after a failed allocation."""
 
+        retire_exact_prefixes(self)
         if self.device_backend == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
         # MPS cache clearing is intentionally forbidden here: PyTorch may
@@ -11372,6 +12762,8 @@ class AdaptiveBrain:
 
         if not encoded or len(encoded) != len(vsa_vectors):
             raise ValueError("token windows and idea vectors must align")
+        from .basic_learning import basic_domain_for_brain
+        basic_learning = basic_domain_for_brain(self) is not None
         from .training_randomness import training_execution_device, learning_randn_like, learning_transfer
         execution_device = training_execution_device(self.device)
         width = max(int(ids.shape[0]) for ids in encoded)
@@ -11394,7 +12786,7 @@ class AdaptiveBrain:
         liquid_state = learning_transfer(self.liquid_state.detach(), execution_device).expand(
             idea.shape[0], -1
         )
-        temporal, _ = self.liquid(
+        temporal, temporal_controls = self.liquid(
             idea, state=liquid_state, elapsed=1.0
         )
         temporal_loss = F.mse_loss(temporal, idea.detach())
@@ -11407,11 +12799,14 @@ class AdaptiveBrain:
             F.normalize(whole, dim=-1),
             F.normalize(idea.detach(), dim=-1),
         )
-        logits = self.decoder(
+        decoded = self.decoder(
             ids,
             memory_bias=reconstructed,
             attention_mask=attention_mask,
-        )["logits"]
+        )
+        logits = decoded["logits"]
+        action_logits = decoded["action_logits"] if basic_learning else None
+        del decoded
         token_losses = F.cross_entropy(
             logits[:, :-1].contiguous().view(-1, logits.shape[-1]),
             ids[:, 1:].contiguous().view(-1),
@@ -11446,6 +12841,22 @@ class AdaptiveBrain:
             + 0.1 * workspace_loss
             + stability_loss
         )
+        if basic_learning:
+            names = ("retention", "threshold_offset", "noise_scale", "ponder_scale")
+            if type(temporal_controls) is not dict or set(temporal_controls) != set(names):
+                raise RuntimeError("Basic batch temporal controls changed their actual returned source")
+            # These actual forward returns share native backward bindings.
+            # The corpus objective does not train them, but must deliver real
+            # zero adjoints rather than dropping an unfinished native return.
+            # One finite element avoids an overflowing all-element reduction;
+            # autograd still supplies the complete zero derivative to its head.
+            for label, value in (("action_logits", action_logits),
+                    *((name, temporal_controls[name]) for name in names)):
+                if (type(value) is not torch.Tensor or value.device.type != "cpu"
+                        or value.dtype != torch.float32 or value.numel() < 1
+                        or not bool(torch.isfinite(value).all())):
+                    raise RuntimeError("Basic batch auxiliary source is non-finite/foreign: " + label)
+                loss = loss + value.reshape(-1)[0] * 0.0
         if not bool(torch.isfinite(loss).all()):
             raise RuntimeError("non-finite batch training loss aggregate")
         return loss, {
@@ -11764,6 +13175,7 @@ class AdaptiveBrain:
         return maximum_delta
 
     @packed_snapshot_lifetime
+    @basic_batch_lifetime
     def _optimize_streaming_experience_batch(
         self,
         experiences: Sequence[Tuple[str, torch.Tensor]],
@@ -11793,6 +13205,16 @@ class AdaptiveBrain:
                 "records": 0.0,
                 "optimizer_steps": 0.0,
             }
+        ultra_native_learning = "_ultra_native_registry_domain" in self.decoder.__dict__
+        from .standard_connected_learning import has_standard_learning_owners
+        standard_learning = has_standard_learning_owners(self.decoder)
+        from .basic_learning import basic_domain_for_brain, basic_packed_online_step, basic_operation_snapshot
+        basic_domain = basic_domain_for_brain(self)
+        basic_operation_beforeimage = basic_operation_snapshot(basic_domain) if basic_domain is not None else None
+        if standard_learning:
+            from .standard_regional_learning import standard_regional_learning_batch, source_identity
+        if ultra_native_learning:
+            from .ultra_native_training import native_training_batch, committed_training_cleanup
         from .training_randomness import training_private, training_wave_active, training_prepared_batches, PrivateWaveSnapshot
         if not training_wave_active():
             from .training_whole_operation import consume_streaming_training_wave
@@ -11828,10 +13250,13 @@ class AdaptiveBrain:
                 error,
                 stage="optimizer-rehydrate",
             ) from error
-        self.decoder.train()
-        self.memory_bridge.train()
-        self.idea_adapter.train()
-        self.liquid.train()
+        if basic_domain is None:
+            self.decoder.train()
+            self.memory_bridge.train()
+            self.idea_adapter.train()
+            self.liquid.train()
+        else:
+            self.decoder.eval(); self.memory_bridge.eval(); self.idea_adapter.eval(); self.liquid.eval()
         if learning_schedule is None:
             physical = max(
                 1,
@@ -11881,7 +13306,7 @@ class AdaptiveBrain:
                 )
 
         try:
-            packed_snapshot = PrivateWaveSnapshot() if training_private() else PackedMutationSnapshot.capture(
+            packed_snapshot = PrivateWaveSnapshot() if training_private() and basic_domain is None else PackedMutationSnapshot.capture(
                 self._slow_transaction_modules().values(),
                 reserve=reserve_packed_rollback,
                 disk_directory=self._live_paging_cache_directory / "packed-logical-batch-rollback",
@@ -11902,135 +13327,164 @@ class AdaptiveBrain:
             measurements = []
             completed_windows = 0
             mutation_stage = "forward-backward"
-            cpu_rng_state = torch.get_rng_state().clone()
+            cpu_rng_state = torch.get_rng_state().clone() if basic_domain is None else None
             accelerator_rng_state: Optional[torch.Tensor] = None
-            if self.device_backend == "cuda" and torch.cuda.is_available():
+            if basic_domain is None and self.device_backend == "cuda" and torch.cuda.is_available():
                 accelerator_rng_state = torch.cuda.get_rng_state(
                     self.device
                 ).clone()
             elif (
-                self.device_backend == "mps"
+                basic_domain is None and self.device_backend == "mps"
                 and hasattr(torch, "mps")
                 and hasattr(torch.mps, "get_rng_state")
             ):
                 accelerator_rng_state = torch.mps.get_rng_state().clone()
             self._optimizer.zero_grad(set_to_none=True)
+            native_batch = basic_batch = None
             try:
-                prepared_batches = training_prepared_batches()
-                for encoded, vectors in (prepared_batches() if prepared_batches is not None else self._streaming_experience_window_batches(
-                    experiences,
-                    physical_batch=physical,
-                    sequence_tokens=sequence_tokens,
-                )):
-                    loss, measured = self._experience_ids_batch_loss(
-                        encoded, vectors
-                    )
-                    if self.device_backend == "mps" and not training_wave_active():
-                        # Checkpointed workspace chunks leave only inactive
-                        # allocator blocks after forward. Release those blocks
-                        # before backward recomputes each exact slot chunk.
-                        self._release_training_allocator_cache()
-                    # Each batch loss is a mean over its token windows. Weight
-                    # it by the actual row count so a short final microbatch has
-                    # the same objective as any other physical partition.
-                    window_count = len(encoded)
-                    (loss * float(window_count)).backward()
-                    if self.device_backend == "mps" and not training_wave_active():
-                        # The next microbatch must not inherit disposable MPS
-                        # cache from checkpoint recomputation.
-                        self._release_training_allocator_cache()
-                    completed_windows += window_count
-                    measurements.append((measured, window_count))
-                if completed_windows < 1:
-                    raise ValueError("training batch contained no token windows")
-                named_parameters = {
-                    id(parameter): name
-                    for name, parameter in self._named_slow_parameters().items()
-                }
-                active_parameters: List[
-                    Tuple[str, nn.Parameter, Mapping[str, Any]]
-                ] = []
-                for group_index, group in enumerate(
-                    self._optimizer.param_groups
-                ):
-                    for parameter_index, parameter in enumerate(
-                        group["params"]
+                with (native_training_batch(self) if ultra_native_learning else nullcontext()) as native_batch, \
+                        (standard_regional_learning_batch(self, source_sha256=source_identity((text for text, _vector in experiences),
+                            policy=self.resource_policy)) if standard_learning else nullcontext()) as standard_batch, \
+                        (basic_packed_online_step(tuple(self._trainable_modules())) if basic_domain is not None else nullcontext()) as basic_batch:
+                    prepared_batches = training_prepared_batches()
+                    for encoded, vectors in (prepared_batches() if prepared_batches is not None else self._streaming_experience_window_batches(
+                        experiences,
+                        physical_batch=physical,
+                        sequence_tokens=sequence_tokens,
+                    )):
+                        loss, measured = self._experience_ids_batch_loss(
+                            encoded, vectors
+                        )
+                        if self.device_backend == "mps" and not training_wave_active():
+                            # Checkpointed workspace chunks leave only inactive
+                            # allocator blocks after forward. Release those blocks
+                            # before backward recomputes each exact slot chunk.
+                            self._release_training_allocator_cache()
+                        # Each batch loss is a mean over its token windows. Weight
+                        # it by the actual row count so a short final microbatch has
+                        # the same objective as any other physical partition.
+                        window_count = len(encoded)
+                        (loss * float(window_count)).backward()
+                        # Metrics are plain scalars and all gradients now
+                        # belong to their real wave owners. Reclaim the local
+                        # graph before empty_cache or the next microbatch.
+                        del loss, encoded, vectors
+                        if self.device_backend == "mps" and not training_wave_active():
+                            # The next microbatch must not inherit disposable MPS
+                            # cache from checkpoint recomputation.
+                            self._release_training_allocator_cache()
+                        completed_windows += window_count
+                        measurements.append((measured, window_count))
+                    if completed_windows < 1:
+                        raise ValueError("training batch contained no token windows")
+                    if native_batch is not None:
+                        native_batch.set_gradient_scale(1. / float(completed_windows))
+                    if standard_batch is not None:
+                        standard_batch.set_gradient_scale(1. / float(completed_windows))
+                    if basic_batch is not None:
+                        basic_batch.set_gradient_scale(1. / float(completed_windows))
+                    named_parameters = {
+                        id(parameter): name
+                        for name, parameter in self._named_slow_parameters().items()
+                    }
+                    active_parameters: List[
+                        Tuple[str, nn.Parameter, Mapping[str, Any]]
+                    ] = []
+                    for group_index, group in enumerate(
+                        self._optimizer.param_groups
                     ):
-                        if parameter.grad is not None:
-                            parameter.grad.div_(float(completed_windows))
-                            parameter_name = named_parameters.get(
-                                id(parameter),
-                                "optimizer-group-%d-parameter-%d"
-                                % (group_index, parameter_index),
-                            )
-                            if not bool(
-                                torch.isfinite(parameter.grad).all()
-                            ):
-                                raise RuntimeError(
-                                    "non-finite gradient before slow-importance: %s"
-                                    % parameter_name
+                        for parameter_index, parameter in enumerate(
+                            group["params"]
+                        ):
+                            if parameter.grad is not None:
+                                parameter.grad.div_(float(completed_windows))
+                                parameter_name = named_parameters.get(
+                                    id(parameter),
+                                    "optimizer-group-%d-parameter-%d"
+                                    % (group_index, parameter_index),
                                 )
-                            active_parameters.append(
-                                (parameter_name, parameter, group)
-                            )
-                mutation_stage = "pre-step-state-validation"
-                self._validate_streaming_optimizer_state(
-                    active_parameters,
-                    stage="before optimizer step",
-                    require_state=False,
-                )
-                parameters = [
-                    parameter for _, parameter, _ in active_parameters
-                ]
-                mutation_stage = "slow-importance"
-                self._accumulate_slow_importance(parameters)
-                mutation_stage = "gradient-clipping"
-                gradient_norm = torch.nn.utils.clip_grad_norm_(
-                    parameters,
-                    self.config.grad_clip,
-                    error_if_nonfinite=True,
-                )
-                gradient_norm_value = (
-                    float(gradient_norm.detach().item())
-                    if isinstance(gradient_norm, torch.Tensor)
-                    else float(gradient_norm)
-                )
-                if not math.isfinite(gradient_norm_value):
-                    raise RuntimeError(
-                        "non-finite total gradient norm after clipping"
+                                if not bool(
+                                    torch.isfinite(parameter.grad).all()
+                                ):
+                                    raise RuntimeError(
+                                        "non-finite gradient before slow-importance: %s"
+                                        % parameter_name
+                                    )
+                                active_parameters.append(
+                                    (parameter_name, parameter, group)
+                                )
+                    mutation_stage = "pre-step-state-validation"
+                    self._validate_streaming_optimizer_state(
+                        active_parameters,
+                        stage="before optimizer step",
+                        require_state=False,
                     )
-                mutation_stage = "optimizer-step"
-                self._optimizer.step()
-                mutation_stage = "post-step-finite-validation"
-                self._validate_streaming_optimizer_state(
-                    active_parameters,
-                    stage="after optimizer step",
-                    require_state=True,
-                )
-                mutation_stage = "slow-anchor-commit"
-                self._commit_slow_anchors(
-                    rate=0.08,
-                    parameters=parameters,
-                )
-                mutation_stage = "canonicalize-learning-state"
-                canonicalization_max_delta = (
-                    self._canonicalize_streaming_learning_state(parameters)
-                )
-                self._validate_streaming_optimizer_state(
-                    active_parameters,
-                    stage="after canonicalization",
-                    require_state=True,
-                )
-                break
+                    parameters = [
+                        parameter for _, parameter, _ in active_parameters
+                    ]
+                    mutation_stage = "slow-importance"
+                    self._accumulate_slow_importance(parameters)
+                    mutation_stage = "gradient-clipping"
+                    gradient_norm = torch.nn.utils.clip_grad_norm_(
+                        parameters,
+                        self.config.grad_clip,
+                        error_if_nonfinite=True,
+                    )
+                    gradient_norm_value = (
+                        float(gradient_norm.detach().item())
+                        if isinstance(gradient_norm, torch.Tensor)
+                        else float(gradient_norm)
+                    )
+                    if not math.isfinite(gradient_norm_value):
+                        raise RuntimeError(
+                            "non-finite total gradient norm after clipping"
+                        )
+                    mutation_stage = "optimizer-step"
+                    self._optimizer.step()
+                    mutation_stage = "post-step-finite-validation"
+                    self._validate_streaming_optimizer_state(
+                        active_parameters,
+                        stage="after optimizer step",
+                        require_state=True,
+                    )
+                    mutation_stage = "slow-anchor-commit"
+                    if native_batch is None or native_batch.commit_stability:
+                        self._commit_slow_anchors(
+                            rate=0.08,
+                            parameters=parameters,
+                        )
+                    mutation_stage = "canonicalize-learning-state"
+                    canonicalization_max_delta = (
+                        self._canonicalize_streaming_learning_state(parameters)
+                    )
+                    self._validate_streaming_optimizer_state(
+                        active_parameters,
+                        stage="after canonicalization",
+                        require_state=True,
+                    )
+                    break
             except BaseException as error:
-                if training_private():
+                if ultra_native_learning and native_batch is not None and native_batch.committed:
+                    committed_training_cleanup(self, error, packed_snapshot, measurements=measurements,
+                        records=len(experiences), physical=physical, sequence_tokens=sequence_tokens,
+                        canonicalization_max_delta=canonicalization_max_delta)
+                    raise
+                if training_private() and basic_domain is None:
                     # The current module/control/database namespace is wholly
                     # private. Discard it; never restore/reset original state.
+                    raise
+                if basic_operation_beforeimage is not None:
+                    # This image predates fast memory/STDP, not merely this
+                    # slow batch. Retrying only the slow windows after its
+                    # restoration would silently discard the fast admission.
+                    # Let the enclosing actual operation resolve/restore its
+                    # whole original phase instead of continuing a half-turn.
                     raise
                 if is_allocator_oom_error(error):
                     self._release_training_allocator_cache()
                 try:
-                    packed_snapshot.restore()
+                    if not (basic_domain is not None and training_private() and packed_snapshot._closed):
+                        packed_snapshot.restore()
                 except BaseException as rollback_error:
                     raise RuntimeError(
                         "packed logical-batch rollback failed; refusing retry"
@@ -12043,7 +13497,7 @@ class AdaptiveBrain:
                 # rollback above is required before replaying this batch.
                 # Once slow importance or an optimizer step begins, only the
                 # worker's atomic-generation rollback may recover float state.
-                if mutation_stage == "forward-backward":
+                if mutation_stage == "forward-backward" and not ultra_native_learning and basic_domain is None:
                     torch.set_rng_state(cpu_rng_state)
                     if accelerator_rng_state is not None:
                         if self.device_backend == "cuda":
@@ -12088,7 +13542,10 @@ class AdaptiveBrain:
                     physical_batch=physical,
                     sequence_tokens=sequence_tokens,
                 ) from error
-        packed_snapshot.close() # final validated logical batch, never a retry boundary
+        if basic_domain is None or packed_snapshot.outer_owner is None:
+            packed_snapshot.close() # final validated LOCAL batch, never a retry boundary
+        # A genuine Basic outer snapshot remains strongly owned until actual
+        # later brain.json/MSS fate, not this neural-batch return/counter tick.
         self._optimizer.zero_grad(set_to_none=True)
         self.counters["training_steps"] += 1
         if not training_wave_active():
@@ -12111,14 +13568,22 @@ class AdaptiveBrain:
         result["physical_batch_records"] = float(physical)
         result["training_sequence_tokens"] = float(sequence_tokens)
         result["canonicalization_max_delta"] = canonicalization_max_delta
+        if standard_learning:
+            result["regional_learning_cleanup_pending"] = float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))
         return result
 
     def _maybe_grow(self, novelty: float, prototype: torch.Tensor) -> bool:
-        if novelty >= self.config.growth_novelty_threshold:
-            self.novelty_streak += 1
-        else:
-            self.novelty_streak = max(0, self.novelty_streak - 1)
-        if self.novelty_streak < self.config.growth_patience:
+        from .basic_native_factory import basic_domain_for_module
+        if basic_domain_for_module(self.decoder) is not None:
+            from .basic_brain_growth import maybe_grow_basic
+            return maybe_grow_basic(self, novelty, prototype)
+        if "_ultra_native_registry_domain" in self.decoder.__dict__:
+            from .ultra_slow_host import maybe_grow
+            return maybe_grow(self, novelty, prototype)
+        next_streak = (self.novelty_streak + 1 if novelty >= self.config.growth_novelty_threshold
+                       else max(0, self.novelty_streak - 1))
+        if next_streak < self.config.growth_patience:
+            self.novelty_streak = next_streak
             return False
         expert_parameters = (
             self.config.d_model * max(16, self.config.d_ff // 2) * 3
@@ -12140,10 +13605,16 @@ class AdaptiveBrain:
         return False
 
     def _allow_substrate_growth(self, estimated_bytes: int) -> bool:
-        """Apply host reserve watermarks without imposing neuron-count caps."""
+        """Admit desired growth without choosing a smaller neural capacity.
+
+        Standard/Ultra lock at their selected RCC margin. Basic retains its
+        original reserve/refusal behavior. Neither path invents swap grants.
+        """
 
         estimated_bytes = max(1, int(estimated_bytes))
-        policy = self.resource_policy.status(
+        policy = self._check_developmental_allocation(operation="neural-growth", estimated_bytes=estimated_bytes)
+        developmental = policy is not None
+        policy = policy if policy is not None else self.resource_policy.status(
             estimated_write_bytes=estimated_bytes * 2,
             estimated_ram_bytes=estimated_bytes,
         )
@@ -12175,9 +13646,77 @@ class AdaptiveBrain:
                 "estimatedGrowthBytes": estimated_bytes,
                 "at": _iso_now(),
             }
+            if developmental:
+                status = {**policy, "paused": True, "recoverable": True,
+                    "mode": "developmental-growth-resource-pause", "operation": "neural-growth",
+                    "estimatedGrowthBytes": estimated_bytes, "topologyMutationStarted": False,
+                    "capacityPersistsAcrossPressure": True, "sourceRecordsSkipped": False}
+                self.resource_pause = {"reason": reason, "readings": status, "at": _iso_now()}
+                raise NeuralStateResourcePause(reason, status)
             return False
         self.growth_pause = None
         return True
+
+    def _check_developmental_allocation(self, *, operation: str, estimated_bytes: int = 0,
+                                      resource_status=None, raise_pause: bool = True):
+        """Pause before work, preserving the existing operation/checkpoint.
+
+        This is an operational lock, not learned geometry or a capacity cap.
+        Stop bypasses this check. Allocation/status review only reevaluates
+        policy data; verified headroom or a larger grant can admit the SAME
+        held operation without reducing its pending allocation requirement.
+        """
+        from .developmental_growth_allocation import (
+            developmental_allocation_lock, uses_developmental_allocation_lock,
+        )
+        if not uses_developmental_allocation_lock(self.config):
+            return None
+        estimated = max(0, int(estimated_bytes))
+        status = (dict(resource_status) if isinstance(resource_status, Mapping) else
+                  self.resource_policy.status(estimated_write_bytes=estimated * 2, estimated_ram_bytes=estimated))
+        device_status = getattr(self, "_developmental_device_allocation_status", None)
+        if callable(device_status) and not (status.get("rccAllocationLocked") is True
+                                           and isinstance(status.get("deviceAllocationReadings"), (list, tuple))):
+            status = device_status(status)
+        previous = self.__dict__.get("_developmental_allocation_lock")
+        if previous is None:
+            pause = self.__dict__.get("growth_pause")
+            readings = pause.get("readings") if isinstance(pause, Mapping) else None
+            if isinstance(readings, Mapping) and readings.get("rccAllocationLocked") is True:
+                previous = readings
+        if isinstance(previous, Mapping):
+            # v2 locks did not separately store the held allocation delta.
+            # Carry the actual pause snapshot so the pure policy can recover
+            # it only when its projection matches the recorded requirement.
+            pause = self.__dict__.get("growth_pause")
+            if isinstance(pause, Mapping) and isinstance(pause.get("readings"), Mapping):
+                previous = {**previous, "readings": pause["readings"],
+                    **({"estimatedGrowthBytes": pause["estimatedGrowthBytes"]} if "estimatedGrowthBytes" in pause else {})}
+        lock = developmental_allocation_lock(status, previous)
+        if lock is not None:
+            reason = "Neural work is paused near the selected RCC allocation; free agent capacity or increase RCC to continue."
+            readings = {**status, **lock, "operation": str(operation), "estimatedGrowthBytes": estimated}
+            self.__dict__["_developmental_allocation_lock"] = lock
+            pause = {**lock, "reason": reason, "readings": readings, "estimatedGrowthBytes": estimated, "at": _iso_now()}
+            self.growth_pause = pause
+            self.resource_pause = pause
+            if raise_pause:
+                raise NeuralStateResourcePause(reason, readings)
+            return readings
+        self.__dict__["_developmental_allocation_lock"] = None
+        for name in ("growth_pause", "resource_pause"):
+            pause = self.__dict__.get(name)
+            readings = pause.get("readings") if isinstance(pause, Mapping) else None
+            if isinstance(readings, Mapping) and readings.get("rccAllocationLocked") is True:
+                setattr(self, name, None)
+        return status
+
+    def _developmental_device_allocation_status(self, status):
+        from .developmental_growth_allocation import developmental_device_status
+        host = self.__dict__.get("_ultra_native_host")
+        adapter = getattr(host, "_device_adapter", None)
+        return developmental_device_status(self.resource_policy, status,
+            owner_resources=getattr(adapter, "allocator", None))
 
     def _resource_readings(self) -> Dict[str, Any]:
         # One live policy sample keeps RAM and disk fields correlated and
@@ -12217,51 +13756,47 @@ class AdaptiveBrain:
     def _training_resource_plan(self) -> Dict[str, Any]:
         """Measure the RAM-first envelope for the next exhaustive update."""
 
-        from .native_architecture import packed_learning_scratch_bytes
-
-        parameters = {
-            id(parameter): parameter
-            for module in self._trainable_modules()
-            for parameter in module.parameters()
-            if parameter.requires_grad
-        }
-        trainable_bytes = sum(
-            int(parameter.numel()) * int(parameter.element_size())
-            for parameter in parameters.values()
-        )
-        packed_update_scratch_bytes = 0
-        for root in self._trainable_modules():
-            for module in root.modules():
-                packed_tensors = getattr(
-                    module, "authoritative_packed_tensors", None
-                )
-                if not callable(packed_tensors):
-                    continue
-                weights = packed_tensors()
-                if not weights or weights[0].ndim != 2:
-                    continue
-                rows, packed_columns = weights[0].shape
-                # Weighted rows require probability/gradient, discrete strength
-                # and packing intermediates, plus saturated-contact index
-                # lists. Match main-process transient admission. Authoritative
-                # packed state itself is already counted by the live pager.
-                packed_update_scratch_bytes = max(
-                    packed_update_scratch_bytes,
-                    packed_learning_scratch_bytes(int(rows), int(packed_columns) * 4),
-                )
-                bias = getattr(module, "_packed_forward_bias", None)
-                if isinstance(bias, torch.Tensor) and bias.ndim == 2:
+        from .basic_parameter_accounting import basic_training_resource_costs
+        basic_costs = basic_training_resource_costs(self)
+        if basic_costs is not None:
+            # Actual native journal/union/S0 costs, not empty nn.Parameters or
+            # a fabricated learned FP32 master. Existing live reservations and
+            # resident canonical core have already spent their actual budget.
+            trainable_bytes = 0
+            packed_update_scratch_bytes = basic_costs["incrementalTrainingScratchBytes"]
+            activation_bytes_per_token = basic_costs["activationBytesPerToken"]
+        else:
+            from .native_architecture import packed_learning_scratch_bytes
+            parameters = {
+                id(parameter): parameter
+                for module in self._trainable_modules()
+                for parameter in module.parameters()
+                if parameter.requires_grad
+            }
+            trainable_bytes = sum(
+                int(parameter.numel()) * int(parameter.element_size())
+                for parameter in parameters.values()
+            )
+            packed_update_scratch_bytes = 0
+            for root in self._trainable_modules():
+                for module in root.modules():
+                    packed_tensors = getattr(module, "authoritative_packed_tensors", None)
+                    if not callable(packed_tensors):
+                        continue
+                    weights = packed_tensors()
+                    if not weights or weights[0].ndim != 2:
+                        continue
+                    rows, packed_columns = weights[0].shape
+                    # Preserve the existing Standard/Ultra weighted-row cost.
                     packed_update_scratch_bytes = max(packed_update_scratch_bytes,
-                        packed_learning_scratch_bytes(int(bias.shape[0]), int(bias.shape[1]) * 4))
-        activation_multiplier = (
-            24 if self.config.gradient_checkpointing else 48
-        )
-        activation_bytes_per_token = max(
-            16 * 1024,
-            int(self.config.d_model)
-            * max(1, int(self.config.n_layers))
-            * activation_multiplier,
-        )
+                        packed_learning_scratch_bytes(int(rows), int(packed_columns) * 4))
+                    bias = getattr(module, "_packed_forward_bias", None)
+                    if isinstance(bias, torch.Tensor) and bias.ndim == 2:
+                        packed_update_scratch_bytes = max(packed_update_scratch_bytes,
+                            packed_learning_scratch_bytes(int(bias.shape[0]), int(bias.shape[1]) * 4))
+            activation_multiplier = 24 if self.config.gradient_checkpointing else 48
+            activation_bytes_per_token = max(16 * 1024, int(self.config.d_model)
+                * max(1, int(self.config.n_layers)) * activation_multiplier)
         effective_batch_target = max(
             1,
             int(self.config.train_batch_size)
@@ -12292,8 +13827,8 @@ class AdaptiveBrain:
             trainable_parameter_bytes=trainable_bytes,
             packed_update_scratch_bytes=packed_update_scratch_bytes,
             activation_bytes_per_token=activation_bytes_per_token,
-            optimizer_state_resident=bool(self._optimizer.state)
-            and not self._optimizer_offloaded,
+            optimizer_state_resident=(False if basic_costs is not None else
+                bool(self._optimizer.state) and not self._optimizer_offloaded),
             resource_mode=self.config.training_resource_mode,
             manual_ram_budget_bytes=self.config.training_ram_budget_bytes,
             manual_accelerator_budget_bytes=(
@@ -12305,6 +13840,25 @@ class AdaptiveBrain:
             storage_bytes_per_second=self.config.storage_bytes_per_second,
             disk_state_offload=self.config.disk_state_offload,
         )
+        if basic_costs is not None:
+            plan["memory"]["basicNativeReservations"] = basic_costs
+            # The preexisting checkpoint margin applies to compressed native
+            # pairs, not zero floating parameters. This remains a forecast;
+            # actual artifact/host writes receive their own live admission.
+            checkpoint = 2 * basic_costs["canonicalPayloadBytes"] + 64 * 1024 * 1024
+            plan["scratch"]["estimatedCheckpointBytes"] = checkpoint
+            plan["scratch"]["available"] = bool(self.config.disk_state_offload
+                and plan["scratch"]["budgetBytes"] >= checkpoint
+                and not self.resource_policy.status(estimated_write_bytes=checkpoint)["diskPressure"])
+            plan["scratch"]["checkpointEstimateScope"] = "two-compressed-canonical-pairs-plus-existing-metadata-margin"
+            plan["scratch"]["mode"] = "native-journal-paged-activity-and-atomic-checkpoints"
+            plan["scratch"]["activationPaging"] = True
+            plan["scratch"]["savedActivationPaging"] = True
+            plan["scratch"]["sequentialWrites"] = False  # SQLite derivatives are not sequential model checkpoints.
+            plan["scratch"]["sequentialCheckpointWrites"] = True
+            plan["scratch"]["derivativeJournalFallback"] = "actual-ram-refusal-only"
+            plan["warnings"] = [message.replace("RAM-only gradient accumulation", "same-Step native gradient accumulation")
+                for message in plan["warnings"]]
         # Live pressure may choose a smaller physical microbatch/window for
         # this operation, but it must not become a monotonic process-lifetime
         # context downgrade. The runtime ceilings change only after a real
@@ -12438,6 +13992,13 @@ class AdaptiveBrain:
         from .paged_assembly_view import PagedAssemblyView
         from .paged_packed_vectors import PagedPackedVectors
 
+        from .ultra_substrate import UltraNeuralSubstrate
+        if type(self.memory) is UltraNeuralSubstrate:
+            from .ultra_substrate_paging import ensure_ultra_paged_ingestion
+            return ensure_ultra_paged_ingestion(self, source_bytes, force=force)
+        if getattr(self.memory, "_ultra_native_substrate", False):
+            raise TypeError("Ultra metadata paging refuses an unregistered memory owner")
+
         if (
             isinstance(self.memory.assemblies, PagedAssemblyView)
             and isinstance(self.memory.neuron_vectors, PagedPackedVectors)
@@ -12554,7 +14115,11 @@ class AdaptiveBrain:
             default=-1.0,
         )
         novelty = max(0.0, min(1.0, 1.0 - max(0.0, nearest)))
-        with torch.no_grad():
+        from .basic_learning import basic_domain_for_brain
+        basic_preview = basic_domain_for_brain(self) is not None
+        if basic_preview:
+            from .basic_preview import basic_preview_activity
+        with (basic_preview_activity(self) if basic_preview else nullcontext()), torch.no_grad():
             idea = self._idea_model_vector(cue)
             if self.config.liquid_dynamics:
                 _next_liquid_state, controls = self.liquid(
@@ -12573,9 +14138,9 @@ class AdaptiveBrain:
                 controls["threshold_offset"].detach().mean().item()
             )
             if self.config.spiking_dynamics:
-                membrane = self.router.population.membrane.detach().clone()
+                membrane = None if basic_preview else self.router.population.membrane.detach().clone()
                 spike_count = (
-                    self.router.population.spike_count.detach().clone()
+                    None if basic_preview else self.router.population.spike_count.detach().clone()
                 )
                 try:
                     routed, spike_metrics = self.router.route(
@@ -12594,8 +14159,9 @@ class AdaptiveBrain:
                         threshold_offset=threshold,
                     )
                 finally:
-                    self.router.population.membrane.copy_(membrane)
-                    self.router.population.spike_count.copy_(spike_count)
+                    if not basic_preview:
+                        self.router.population.membrane.copy_(membrane)
+                        self.router.population.spike_count.copy_(spike_count)
             else:
                 routed = idea
                 spike_metrics = {
@@ -12645,6 +14211,14 @@ class AdaptiveBrain:
         clock.resume()
         return clock.now()
 
+    @idle_mutation_entry("teach_fact")
+    @basic_operation_session_lifetime
+    @owned_memory_effect("teach-fact")
+    def teach_fact(self, text: str, request_id: str):
+        from .teach_fact import teach_fact
+        return teach_fact(self, text, request_id)
+
+    @basic_operation_lifetime
     def learn_experience(
         self,
         text: str,
@@ -12654,11 +14228,21 @@ class AdaptiveBrain:
         steps: Optional[int] = None,
         importance: float = 0.5,
         structural_detail: bool = True,
+        _ultra_source_participant=None,
     ) -> Dict[str, Any]:
         """Learn a whole experience through shared activity, synapses and cortex."""
         connected = getattr(self, "_connected_regions", None)
         if getattr(self, "_connected_recovery_required", False):
             raise RuntimeError("regional admission recovery requires reloading the last atomic checkpoint")
+        if _ultra_source_participant is not None:
+            from .ultra_connected_transaction import UltraConnectedSourceParticipant
+            if type(_ultra_source_participant) is not UltraConnectedSourceParticipant:
+                raise ValueError("native experience participation requires its exact admitted source capability")
+            _ultra_source_participant.require(self)
+            return self._learn_experience_impl(text, kind=kind, source=source, source_label=source_label,
+                steps=steps, importance=importance, structural_detail=structural_detail)
+        if self.__dict__.get("_ultra_connected_source_transaction") is not None:
+            raise RuntimeError("native source callbacks cannot inherit an enclosing mutation permission")
         from .connected_transaction import ConnectedExperienceTransaction
         with ConnectedExperienceTransaction(self) if connected is not None else nullcontext():
             return self._learn_experience_impl(
@@ -12671,6 +14255,7 @@ class AdaptiveBrain:
                 structural_detail=structural_detail,
             )
 
+    @basic_fast_activity
     @owned_memory_effect("experience-learning")
     def _learn_experience_impl(
         self,
@@ -12683,6 +14268,8 @@ class AdaptiveBrain:
         importance: float,
         structural_detail: bool,
     ) -> Dict[str, Any]:
+        from .unlearning_fence import reject_source
+        reject_source(self, hashes=(hashlib.sha256(text.encode("utf-8")).hexdigest(),))
         now = self._activity_now()
         elapsed = max(0.0, now - self.last_activity_decay)
         half_life = self.config.short_term_half_life_minutes * 60.0
@@ -12954,6 +14541,10 @@ class AdaptiveBrain:
             raise ValueError("feedback text cannot be empty")
         if direction not in {"up", "down"}:
             raise ValueError("feedback direction must be up or down")
+        from .standard_connected_learning import has_standard_learning_owners
+        if has_standard_learning_owners(self.decoder):
+            from .standard_regional_feedback import apply_delayed_feedback
+            return apply_delayed_feedback(self, clean, direction, trace_id=trace_id, message_id=message_id)
         sign = 1 if direction == "up" else -1
         cue = self.memory.vector_for_text(clean)
         recalled_vector, recalled = self.memory.recall_vector(
@@ -13038,9 +14629,19 @@ class AdaptiveBrain:
         *,
         tool_schemas: Optional[Sequence[Mapping[str, Any]]] = None,
         minimum_idle_seconds: float = 45.0,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        _idle_handoff=None,
     ) -> Dict[str, Any]:
         """Run one organic, prompt-free recurrent cognition cycle."""
 
+        from .idle_steering import resume_idle_cognition_handoff, finish_idle_cognition_handoff
+        resumed_handoff = resume_idle_cognition_handoff(self)
+        if resumed_handoff is not None: return resumed_handoff
+        from .idle_speech import resume_idle_speech, idle_cognition_trace, make_idle_speech_continuation, begin_idle_speech
+        resumed_idle = resume_idle_speech(self, preempted=cancel_check, handoff=_idle_handoff)
+        if resumed_idle is not None: return resumed_idle
+        if cancel_check is not None and cancel_check():
+            return {"brainId": self.brain_id, "ran": False, "reason": "foreground-work", "actions": []}
         now = self._activity_now()
         minimum_idle_seconds = max(0.0, float(minimum_idle_seconds))
         since_activity = now - max(
@@ -13247,68 +14848,12 @@ class AdaptiveBrain:
                 and compute_demand >= 0.35
                 and visible_action_ready
             ):
-                boundary = torch.tensor(
-                    [[self.tokenizer.bos_id, self.tokenizer.brain_id]],
-                    dtype=torch.long,
-                    device=self.device,
-                )
-                maximum = max(
-                    8,
-                    min(
-                        128,
-                        self.config.max_seq_len - boundary.shape[1],
-                    ),
-                )
-                generated, _entropies = self.decoder.generate(
-                    boundary,
-                    memory_bias=self.idea_adapter(routed),
-                    max_new_tokens=maximum,
-                    temperature=self.config.temperature,
-                    top_k=self.config.top_k,
-                    noise=max(
-                        0.005,
-                        min(
-                            0.35,
-                            0.02
-                            + 0.14 * float(organic["curiosity"])
-                            + 0.08 * float(organic["uncertainty"]),
-                        ),
-                    ),
-                    seed=seed,
-                    printable_only=True,
-                )
-                message = self.tokenizer.decode(
-                    generated[0, boundary.shape[1] :].detach().cpu().tolist()
-                ).replace("\x00", "").strip()
-                if message:
-                    actions.append(
-                        {
-                            "kind": "talk",
-                            "arguments": {
-                                "message": message,
-                                "assemblyIds": [
-                                    str(assembly["id"])
-                                    for assembly in active
-                                ],
-                                "organic": True,
-                                "promptTokenCount": 0,
-                            },
-                            "confidence": talk_confidence,
-                        }
-                    )
-                    self.messages.append(
-                        {
-                            "role": "brain",
-                            "content": message,
-                            "created_at": _iso_now(),
-                            "organic": True,
-                            "attention_epoch": self._attention_epoch(),
-                        }
-                    )
-                    self._append_recent_dialogue(
-                        "", message,
-                        afterimage_id=str(memory_settling.get("afterimageId", "")),
-                    )
+                trace = idle_cognition_trace(self, locals())
+                continuation = make_idle_speech_continuation(self, trace=trace, clock_value=now,
+                    confidence=talk_confidence, active_ids=[str(assembly["id"]) for assembly in active],
+                    afterimage_id=str(memory_settling.get("afterimageId", "")), seed=seed,
+                    noise=max(.005, min(.35, .02 + .14 * float(organic["curiosity"]) + .08 * float(organic["uncertainty"]))))
+                return begin_idle_speech(self, continuation, self.idea_adapter(routed), preempted=cancel_check, handoff=_idle_handoff)
             if actions:
                 self.last_idle_visible_action_at = now
         mode = (
@@ -13326,49 +14871,10 @@ class AdaptiveBrain:
         self.counters["plasticity_events"] = int(
             self.router.synapses.plasticity_events.item()
         )
-        trace = {
-            "id": uuid.uuid4().hex,
-            "createdAt": _iso_now(),
-            "attentionEpoch": self._attention_epoch(),
-            "mode": mode,
-            "seed": seed,
-            "promptTokenCount": 0,
-            "hiddenBehavioralPrompt": False,
-            "activeAssemblyIds": [
-                str(assembly["id"]) for assembly in active
-            ],
-            "organicState": action_state,
-            "liquidControls": {
-                key: float(value.detach().mean().item())
-                for key, value in controls.items()
-            },
-            "stdpUpdate": float(spike_metrics["stdp_update"]),
-            "spikeRate": float(spike_metrics["spike_rate"]),
-            "rehearsal": rehearsal,
-            "memorySettling": memory_settling,
-            "parameterChecksumBefore": parameter_before,
-            "parameterChecksumAfter": parameter_after,
-            "parameterDeltaNorm": parameter_delta,
-            "coreParameterDeltaNorm": parameter_delta,
-            "parameterDeltaScope": dict(ParameterDeltaJournal.scope),
-            "substrateParameterDeltaNorm": None,
-            "substrateParameterDeltaMeasured": False,
-            "parameterChecksumScope": "module-registered learned tensors; excludes VSA vectors and sparse substrate edges",
-            "actionPolicyFeatureChannel": "assembly-model",
-            "actionPolicyScores": action_scores,
-            "proposedActionKinds": [
-                str(action.get("kind", "")) for action in actions
-            ],
-            "internallySettledActionKinds": [
-                str(action.get("kind", ""))
-                for action in internally_settled_actions
-            ],
-            "note": (
-                "Measured prompt-free recurrent activity; not a hidden "
-                "chain-of-thought transcript."
-            ),
-        }
+        trace = idle_cognition_trace(self, locals())
         self.events.append("idle-cognition", trace)
+        handoff = finish_idle_cognition_handoff(self, trace, actions, _idle_handoff)
+        if handoff is not None: return handoff
         self.save()
         return {
             "brainId": self.brain_id,
@@ -13974,7 +15480,7 @@ class AdaptiveBrain:
             return None
         required_content = (
             "query" if tool_id == "web.search"
-            else "objective" if tool_id in {"agent.fork", "source.self-modify"}
+            else "objective" if tool_id == "source.self-modify" or tool_id == "agent.fork" and action in {"start", "spawn"}
             else None
         )
         if required_content is not None and not str(
@@ -14315,6 +15821,8 @@ class AdaptiveBrain:
         organic_state: Mapping[str, float],
         supporting_action_logits: Sequence[torch.Tensor] = (),
         neural_state: Optional[torch.Tensor] = None,
+        _inherited_imagination_selection=None,
+        _best_work_start_route=False,
     ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
         """Convert the learned action head into a typed, permission-gated proposal.
 
@@ -14324,6 +15832,21 @@ class AdaptiveBrain:
         model context.
         """
 
+        if _inherited_imagination_selection is not None:
+            from .ultra_inherited_imagination import require_inherited_imagination_selection
+            require_inherited_imagination_selection(_inherited_imagination_selection, self)
+
+        from .best_work_tool import BEST_WORK_TOOL_ID
+        if any(schema.get("id") == BEST_WORK_TOOL_ID for schema in schemas):
+            schemas = tuple(schema for schema in schemas if schema.get("id") != BEST_WORK_TOOL_ID)
+
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation" and neural_state is not None:
+            with torch.no_grad():
+                adjustment = self.modalities.ultra_regional.action_logits(neural_state).detach().float().clamp(-8., 8.)
+            action_logits = action_logits + adjustment
+            supporting_action_logits = tuple(value + (adjustment.reshape(-1) if value.ndim == 1 else adjustment)
+                if isinstance(value, torch.Tensor) and value.ndim in (1, 2) and value.shape[-1] == len(ACTION_KINDS)
+                else value for value in supporting_action_logits)
         probabilities = F.softmax(action_logits.detach().float(), dim=-1)[0]
         scores = {
             kind: float(probabilities[index].item())
@@ -14348,9 +15871,12 @@ class AdaptiveBrain:
         materialized_candidate: Optional[Dict[str, Any]] = None
 
         def ordinary_tool_candidate(candidate: Mapping[str, Any]) -> bool:
+            if candidate.get("toolId") == "brain.weights" and candidate.get("action") in {"propose", "assist", "unlearn"}:
+                return False
+            if candidate.get("toolId") == "agent.fork" and candidate.get("action") in {"start", "spawn"}:
+                return False
             return str(candidate.get("toolId", "")) not in {
                 "modality.imagine",
-                "agent.fork",
                 "source.self-modify",
             }
 
@@ -14459,6 +15985,10 @@ class AdaptiveBrain:
             **self._assembly_argument_view(assembly_ids),
             "organic": True,
         }
+        weight_evolution = None
+        if kind == "evolve" and self.config.recursive_improvement and available.get("brain.weights", set()) & {"propose", "assist", "unlearn"}:
+            from .weight_space_actions import materialize_weight_evolution
+            weight_evolution = materialize_weight_evolution(self, schemas, input_text, neural_state)
         if kind == "tool":
             if selected_tool is None:
                 selected_tool = (
@@ -14481,7 +16011,7 @@ class AdaptiveBrain:
                 # argument; built-in tools still receive that context as before.
                 tool_arguments = (
                     dict(selected_tool["arguments"])
-                    if selected_tool["toolId"].startswith("mcp.")
+                    if selected_tool["toolId"].startswith("mcp.") or selected_tool["toolId"] == "brain.weights"
                     else {**base_arguments, **selected_tool["arguments"]}
                 )
                 actions.append(
@@ -14517,20 +16047,23 @@ class AdaptiveBrain:
                 )
                 if enabled
             ]
-            # A randomly initialized media pack is a real decoder but has not
+            # A randomly initialized native media region is a real decoder but has not
             # learned to express an idea. Manual generation can still expose
             # that research baseline; an organic action must not present it as
-            # meaningful learned imagination or silently route to a disabled
-            # pack. Media training or an installed compatible pack enables it.
+            # meaningful learned imagination or silently route to an unavailable
+            # region. Only this brain's recorded media learning establishes readiness.
             route_modalities = [
                 name for name in enabled_modalities
                 if int(self.modality_training.get(name, 0)) > 0
-                or any(
-                    name in item.get("modalities", ())
-                    for item in self.installed_modality_packs
-                )
             ]
             if not route_modalities:
+                return scores, actions
+            if _inherited_imagination_selection is not None:
+                # The actual visible source producer executes this SAME route
+                # once and owns its original cue/RNG. Generic/private branch
+                # proposals have no scope and never acquire this custody.
+                actions.append(_inherited_imagination_selection.select(
+                    base_arguments, assembly_ids, route_modalities, confidence))
                 return scores, actions
             route_idea = self._modality_idea("", assembly_ids)
             route_idea = torch.tanh(
@@ -14549,8 +16082,6 @@ class AdaptiveBrain:
                         **({"conceptIdView": base_arguments["assemblyIdView"], "sourceTurnId": base_arguments["sourceTurnId"]}
                            if "assemblyIdView" in base_arguments else {"conceptIds": base_arguments["assemblyIds"]}),
                         "modality": modality,
-                        "localPackEnabled": True,
-                        "trainedPackAvailable": True,
                         "neuralRoute": {
                             "kind": "exact-ternary-same-brain-head",
                             "scores": modality_scores,
@@ -14562,20 +16093,38 @@ class AdaptiveBrain:
             )
         elif (
             kind == "agent"
-            and "start" in available.get("agent.fork", set())
+            and ({"spawn", "start"} & available.get("agent.fork", set()))
         ):
-            organic_agent = (
-                self._materialize_internal_action(
+            agent_action = "spawn" if "spawn" in available.get("agent.fork", set()) else "start"
+            organic_agent = None
+            if (agent_action == "spawn" and "start" in available["agent.fork"] and neural_state is not None
+                    and getattr(getattr(self, "config", None), "best_work_enabled", False)):
+                # Retain async native Spawn by default. A trained exact route
+                # with typed helper arguments can choose the independent model
+                # instead. Native Start additionally needs a private or
+                # selected Best Work boundary that can release its own writer.
+                from .best_work_boundary import best_work_deferred_protocol, best_work_deferred_start_enabled
+                head = getattr(self.decoder, "tool_route_head", None)
+                route = head.select_internal(neural_state, schemas).get("selected") if head is not None else None
+                if route == {"toolId": "agent.fork", "action": "start"}:
+                    selected_start = self._materialize_internal_action(schemas=schemas, neural_state=neural_state,
+                        tool_id="agent.fork", action="start")
+                    if selected_start is not None and (selected_start["arguments"].get("backend") == "helper"
+                            or _best_work_start_route and best_work_deferred_start_enabled() and best_work_deferred_protocol({
+                                "kind": "agent", "toolId": "agent.fork", "action": "start",
+                                "arguments": selected_start["arguments"]}) is not None):
+                        agent_action, organic_agent = "start", selected_start
+            if organic_agent is None:
+                organic_agent = self._materialize_internal_action(
                     schemas=schemas, neural_state=neural_state,
-                    tool_id="agent.fork", action="start",
+                    tool_id="agent.fork", action=agent_action,
                 )
-            )
             if input_text.strip() or organic_agent is not None:
                 actions.append(
                     {
                         "kind": "agent",
                         "toolId": "agent.fork",
-                        "action": "start",
+                        "action": agent_action,
                         "arguments": {
                             **base_arguments,
                             **(
@@ -14591,6 +16140,13 @@ class AdaptiveBrain:
                         ),
                     }
                 )
+        elif kind == "evolve" and weight_evolution is not None:
+            actions.append({"kind": "evolve", "toolId": "brain.weights",
+                            "action": weight_evolution["action"],
+                            "arguments": dict(weight_evolution["arguments"]),
+                            "confidence": confidence,
+                            **({"routeEvidence": weight_evolution["routeEvidence"]}
+                               if "routeEvidence" in weight_evolution else {})})
         elif (
             kind == "evolve"
             and self.config.recursive_improvement
@@ -14726,7 +16282,13 @@ class AdaptiveBrain:
     @torch.no_grad()
     def _generation_observation_callback(self, provider, episode_assembly_id="", *, sensory_boundary=None):
         """Current external evidence enters shared native vectors, not prose."""
-        def integrate(current, observations, step):
+        from .chat_tool_observation import ChatToolObservationInbox
+        from .reply_execution_planner import _WorldCallback
+        source = provider.callback if type(provider) is _WorldCallback else provider
+        tool_binding_fields = ("observationId", "payloadSha256", "neuralActionId",
+            "actionEventId", "executionId", "toolId", "action", "completedAt")
+
+        def integrate_native(current, observations, step):
             bindings, refined = [], current
             try:
                 live = getattr(provider, "live_sensory_conditioning", None)
@@ -14737,6 +16299,13 @@ class AdaptiveBrain:
                 for observation in observations:
                     text = observation["payloadJson"]
                     image_receipt = None
+                    native_imagination = False
+                    ultra_timing = None
+                    internal_encoding_steps = 0
+                    if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                        from .ultra_inherited_tool_timing import validate_observation_timing
+                        ultra_timing = validate_observation_timing(observation, brain_id=self.brain_id,
+                            turn_id=observation["turnId"], brain=self)
                     try:
                         # Every byte enters one bounded window. CfC keeps the
                         # accumulated world state across windows; one huge
@@ -14744,48 +16313,111 @@ class AdaptiveBrain:
                         recurrent = self.liquid_state.detach() if self.config.liquid_dynamics else None
                         candidate = refined
                         from .web_image_observation import selected_tool_output, encode_web_image
+                        from .ultra_inherited_imagination_observation import actual_artifact_observation, perceive_artifact
+                        native_imagination = actual_artifact_observation(observation)
                         selected_image = selected_tool_output(observation)
-                        if selected_image is not None:
-                            with encode_web_image(self, selected_image, turn_id=observation["turnId"],
-                                cancelled=lambda: bool(getattr(provider, "cancelled", lambda: False)())) as (sensory, image_receipt):
+                        selected_media = None
+                        if observation.get("toolId") == "task.attachments" and observation.get("action") == "inspect":
+                            from .native_task_media import selected_task_media_output, encode_task_media
+                            selected_media = selected_task_media_output(observation)
+                        if selected_image is not None or selected_media is not None or native_imagination:
+                            cancelled = lambda: bool(getattr(provider, "cancelled", lambda: False)())
+                            perception = (perceive_artifact(self, observation, cancelled=cancelled) if native_imagination else
+                                encode_task_media(self, selected_media, turn_id=observation["turnId"], cancelled=cancelled) if selected_media is not None else
+                                encode_web_image(self, selected_image, turn_id=observation["turnId"], cancelled=cancelled))
+                            with perception as (sensory, image_receipt):
                                 cue = self._idea_model_vector(sensory)
                                 if self.config.liquid_dynamics:
+                                    # This local cursor encodes data; its unit
+                                    # cycles are internal work, not seconds.
                                     recurrent, controls = self.liquid(cue, state=recurrent, elapsed=1.0)
+                                    internal_encoding_steps += 1
                                     retention = controls["retention"].reshape(-1, 1).clamp(0, 1)
                                     merged = recurrent if candidate is None else (1 - retention) * candidate + retention * recurrent
                                 else:
                                     merged = cue if candidate is None else F.normalize(candidate + cue, dim=-1)
                                 candidate = self.idea_adapter(merged).detach()
-                        for offset in range(0, len(text) if selected_image is None else 0, 16_384):
+                        for offset in range(0, len(text) if selected_image is None and selected_media is None and not native_imagination else 0, 16_384):
                             part = text[offset:offset + 16_384]
                             with self.resource_policy.reserve_ram(len(part) * 128 + 131072,
                                                                   "native tool observation encoding"):
                                 cue = self._idea_model_vector(self.memory.vector_for_text(part))
                                 if self.config.liquid_dynamics:
                                     recurrent, controls = self.liquid(cue, state=recurrent, elapsed=1.0)
+                                    internal_encoding_steps += 1
                                     retention = controls["retention"].reshape(-1, 1).clamp(0, 1)
                                     merged = recurrent if candidate is None else (1 - retention) * candidate + retention * recurrent
                                 else:
                                     merged = cue if candidate is None else F.normalize(candidate + cue, dim=-1)
                                 candidate = self.idea_adapter(merged).detach()
+                        if ultra_timing is not None:
+                            # One physical interval follows complete internal
+                            # encoding. Zeroing later chunk deltas would drop
+                            # those chunks from CfC, so do not conflate clocks.
+                            if self.config.liquid_dynamics:
+                                physical, controls = self.liquid(candidate, state=self.liquid_state.detach(),
+                                    elapsed=ultra_timing["elapsedMicros"] / 1_000_000.)
+                                retention = controls["retention"].reshape(-1, 1).clamp(0, 1)
+                                candidate = self.idea_adapter((1 - retention) * candidate + retention * physical).detach()
+                            from .ultra_action_spatial import retain_live_spatial
+                            with self.resource_policy.reserve_ram(32768, "Ultra observed spatial source receipt"):
+                                retain_live_spatial(self, observation)
                     except NeuralStateResourcePause:
                         # The complete event remains eligible for owned durable
                         # learning; a resource pause never aborts the reply.
                         continue
                     refined = candidate
-                    bindings.append({key: observation[key] for key in ("observationId", "payloadSha256", "neuralActionId",
-                        "actionEventId", "executionId", "toolId", "action", "completedAt")})
+                    bindings.append({key: observation[key] for key in tool_binding_fields})
                     if image_receipt is not None:
-                        bindings[-1]["webImagePerception"] = image_receipt
+                        bindings[-1]["nativeImaginationPerception" if native_imagination else
+                            "taskMediaPerception" if selected_media is not None else "webImagePerception"] = image_receipt
+                    if ultra_timing is not None:
+                        bindings[-1]["ultraTiming"] = ultra_timing
+                        bindings[-1]["ultraTimeDomains"] = {"externalElapsedMicros": ultra_timing["elapsedMicros"],
+                            "internalEncodingSteps": internal_encoding_steps, "encodingCyclesArePhysicalSeconds": False}
             finally:
                 for observation in observations:
                     release = getattr(observation, "release", None)
                     if callable(release): release()
             return {"memoryBias": refined, "observationBindings": bindings} if bindings else {}
+        def integrate(current, observations, step):
+            # Tool conditioning itself is a read. A genuinely neural live
+            # packet below enters its own early, observed Basic phase.
+            with basic_sensory_generation_read(self):
+                return integrate_native(current, observations, step)
         def callback(current, step):
             return integrate(current, provider(), step)
+        if type(source) is ChatToolObservationInbox:
+            def authenticate_best_work_tool_result(bindings):
+                # Compare to the actual inbox's admitted receipt, not an
+                # identifier copied from a draft, payload, or sensory lane.
+                with source.lock:
+                    for binding in bindings:
+                        if binding.get("observationKind") is not None:
+                            continue
+                        receipt = source.receipts.get(binding["observationId"])
+                        if receipt is not None and all(binding.get(key) == receipt[key] for key in tool_binding_fields):
+                            return receipt["neuralActionId"]
+                return None
+            callback.authenticate_best_work_tool_result = authenticate_best_work_tool_result
         if callable(getattr(provider, "wait_pending", None)):
-            callback.wait_for_evidence = lambda current, step: integrate(current, provider.wait_pending(), step)
+            def wait_for_evidence(current, step, *, service_exact_context=None):
+                received = (provider.wait_pending(service_exact_context=service_exact_context)
+                    if service_exact_context is not None and getattr(provider, "supports_exact_memory_context", False)
+                    else provider.wait_pending())
+                return integrate(current, received, step)
+            callback.wait_for_evidence = wait_for_evidence
+        if callable(getattr(provider, "wait_selected_action", None)):
+            def wait_for_best_work_action(action_id, current, step, *, service_exact_context=None, suspension_check=None):
+                received = provider.wait_selected_action(action_id, service_exact_context=service_exact_context,
+                    suspension_check=suspension_check)
+                return None if received is None else integrate(current, received, step)
+            callback.wait_for_best_work_action = wait_for_best_work_action
+        if getattr(provider, "supports_exact_memory_context", False):
+            callback.take_exact_memory_context = provider.take_exact_memory_context
+            note_occupancy = getattr(provider, "note_context_occupancy", None)
+            if callable(note_occupancy):
+                callback.note_context_occupancy = note_occupancy
         if sensory_boundary is not None:
             callback.suspension_conditioning = sensory_boundary.condition_pending
         return callback
@@ -14809,6 +16441,12 @@ class AdaptiveBrain:
         continuation_state: Optional[Mapping[str, Any]] = None,
         suspension_check: Optional[Callable[[], bool]] = None,
         sensory_boundary=None,
+        exact_private_suspension: bool = False,
+        private_effect_boundary=None,
+        selected_effect_boundary=None,
+        allow_best_work_ponder=False,
+        selected_replay=False,
+        initial_best_work_wait=None,
     ) -> Callable[[torch.Tensor, int, float], Dict[str, Any]]:
         """Reevaluate native action heads from every actual prefix state.
 
@@ -14816,48 +16454,201 @@ class AdaptiveBrain:
         the selected visible replay can publish host-executable actions. The
         ledger suppresses repeated effects, not language/model activations.
         """
+        if type(exact_private_suspension) is not bool or exact_private_suspension and emit is not None:
+            raise ValueError("exact private activity suspension cannot acquire a visible emitter")
+        from .best_work_feedback import has_pending_best_work_feedback, take_pending_best_work_feedback
+        if continuation_state is not None and "pendingBestWorkEndFeedback" in continuation_state and (
+                exact_private_suspension or continuation_state["pendingBestWorkEndFeedback"] is not True):
+            raise ValueError("invalid outstanding Best Work end notice for this activity owner")
+        if continuation_state is not None and "bestWorkEffect" in continuation_state:
+            from .best_work_boundary import SelectedEffectBoundary
+            if selected_effect_boundary is not None or exact_private_suspension:
+                raise ValueError("duplicate or private selected Best Work effect owner")
+            selected_effect_boundary = SelectedEffectBoundary.restore(continuation_state["bestWorkEffect"])
+        best_work_feedback = None
+        if selected_effect_boundary is not None:
+            from .best_work_feedback import BestWorkEndFeedback
+            best_work_feedback = BestWorkEndFeedback(self, continuation_state is not None
+                and continuation_state.get("bestWorkEndFeedbackDelivered", False))
         cue = action_cue.detach() if continuation_state is None else continuation_state["cue"]
         if not isinstance(cue, torch.Tensor) or cue.shape != action_cue.shape or cue.device != action_cue.device:
             raise ValueError("native action continuation has a different neural cue")
+        decision_index = 0 if continuation_state is None else continuation_state.get("decisionIndex", 0)
+        if type(decision_index) is not int or decision_index < 0:
+            raise ValueError("native action continuation has an invalid decision frontier")
+        pending = None if continuation_state is None else continuation_state.get("pendingPonder")
+        if pending is not None and (not exact_private_suspension or type(pending) is not dict):
+            raise ValueError("native pending Ponder requires its private continuation owner")
+        private_ponder_points = []
+        if continuation_state is not None and "privatePonderPoints" in continuation_state:
+            from .best_work_boundary import validate_ponder_points
+            if not exact_private_suspension or private_effect_boundary is None:
+                raise ValueError("private Ponder proof requires its original candidate owner")
+            private_ponder_points.extend(validate_ponder_points(continuation_state["privatePonderPoints"]))
+        ponder_frontier = None
+
+        def bind_best_work_ponder_prefix(generated, emission_start, input_length, step):
+            nonlocal ponder_frontier
+            if ponder_frontier is not None:
+                raise RuntimeError("native Ponder prefix still belongs to another activity callback")
+            ponder_frontier = (generated, emission_start, input_length, step)
+
+        def clear_best_work_ponder_prefix():
+            nonlocal ponder_frontier
+            ponder_frontier = None
+        effect_directive = None if continuation_state is None else continuation_state.get("nativeEffectDirective")
+        ponder_wait = initial_best_work_wait if continuation_state is None else continuation_state.get("ponderBestWorkWait")
+        if ponder_wait is not None:
+            from .best_work_boundary import best_work_deferred_protocol, best_work_inline_protocol
+            if not any(action.get("actionId") == ponder_wait and (action.get("kind") in {"tool", "imagine"}
+                    or action.get("bestWorkInlineResult") is True and best_work_inline_protocol(action) is not None
+                    or action.get("bestWorkDeferredResult") is True and best_work_deferred_protocol(action) is not None)
+                    for action in ledger.actions.values()):
+                raise ValueError("Best Work Ponder wait has no real selected action")
+        def note_ponder_effect(action):
+            nonlocal ponder_wait
+            from .best_work_boundary import best_work_waits_for_action
+            if best_work_waits_for_action(action):
+                ponder_wait = action["actionId"]
+        native_session = self.__dict__.get("_ultra_inherited_execution_session")
+        if native_session is not None:
+            from .ultra_connected_execution import UltraInheritedExecutionSession
+            if type(native_session) is not UltraInheritedExecutionSession or self.config.hardware_tier != "ultra-workstation":
+                raise ValueError("native action checkpoint lost its exact inherited session owner")
+        if effect_directive is not None and (native_session is None or type(effect_directive) is not dict
+                or not {"stop"} <= set(effect_directive) <= {"stop", "memoryBias", "recomputeBeforeSpeech"}
+                or type(effect_directive["stop"]) is not bool
+                or "recomputeBeforeSpeech" in effect_directive and effect_directive["recomputeBeforeSpeech"] is not True):
+            raise ValueError("native effect checkpoint lost its exact completed activity directive")
+        activity_suspension_check = suspension_check
+        if native_session is not None and suspension_check is not None:
+            def activity_suspension_check():
+                with native_session.finish_selected_activity_before_effect_checkpoint():
+                    return suspension_check()
 
         def callback(hidden: torch.Tensor, step: int, entropy: float) -> Dict[str, Any]:
-            nonlocal cue
+            nonlocal cue, decision_index, pending, effect_directive
+            if private_effect_boundary is not None and private_effect_boundary.action is not None:
+                return {"stop": True}
             if cancel_check is not None and cancel_check():
                 raise ChatGenerationCancelled("chat generation was cancelled")
+            if steer_check is not None and steer_check():
+                return {"yield": "steered"}
+            if self_wait_requested():
+                return {}
+            if effect_directive is not None:
+                # The forward, speculative sampler and complete action pass
+                # were already captured before an external effect. Consume
+                # that exact directive, not a second selected Ponder/action.
+                directive, effect_directive = effect_directive, None
+                return directive
             if ledger.stop_selected:
                 return {"stop": True}
             with torch.no_grad():
-                state = torch.tanh(hidden + 0.5 * cue)
-                language = self.decoder.action_policy(hidden)
-                internal = self.decoder.internal_action_policy(state)
-                blended = 0.35 * language + 0.65 * internal
-                live_organic = dict(organic_state)
-                live_organic["uncertainty"] = max(0.0, min(1.0, float(entropy) / max(1.0, math.log(self.config.vocab_size))))
-                _scores, actions = self._select_structured_actions(
-                    blended, schemas=schemas, input_text=input_text,
-                    assembly_ids=assembly_ids, organic_state=live_organic,
-                    supporting_action_logits=(language, internal), neural_state=state,
-                )
-                stop = False
+                resuming = pending
+                if resuming is None:
+                    state = torch.tanh(hidden + 0.5 * cue)
+                    language = self.decoder.action_policy(hidden)
+                    internal = self.decoder.internal_action_policy(state)
+                    blended = 0.35 * language + 0.65 * internal
+                    live_organic = dict(organic_state)
+                    live_organic["uncertainty"] = max(0.0, min(1.0, float(entropy) / max(1.0, math.log(self.config.vocab_size))))
+                    with (native_session.selected_imagination_producer(ledger, emit)
+                            if native_session is not None and emit is not None else nullcontext(None)) as imagination:
+                        _scores, actions = self._select_structured_actions(
+                            blended, schemas=schemas, input_text=input_text,
+                            assembly_ids=assembly_ids, organic_state=live_organic,
+                            supporting_action_logits=(language, internal), neural_state=state,
+                            _inherited_imagination_selection=imagination,
+                            _best_work_start_route=private_effect_boundary is not None or (
+                                selected_effect_boundary is not None and not selected_effect_boundary.crossed
+                                and not selected_effect_boundary.world_changed),
+                        )
+                    from .standard_action_selection import bind_selection_proposals
+                    bind_selection_proposals(self, actions, state, turn_id=ledger.turn_id)
+                    start_index, stop = 0, False
+                else:
+                    fields = {"step", "entropy", "state", "organic", "actions", "actionIndex", "actionId", "frontier", "stop"}
+                    if (set(resuming) != fields or resuming["step"] != step or resuming["entropy"] != entropy
+                            or type(resuming["actions"]) is not list or type(resuming["actionIndex"]) is not int
+                            or not 0 <= resuming["actionIndex"] < len(resuming["actions"])
+                            or not isinstance(resuming["state"], torch.Tensor) or resuming["state"].shape != hidden.shape
+                            or resuming["state"].device != hidden.device or resuming["state"].dtype != hidden.dtype
+                            or not bool(torch.isfinite(resuming["state"]).all()) or type(resuming["organic"]) is not dict
+                            or type(resuming["stop"]) is not bool):
+                        raise ValueError("private Ponder continuation lost its exact action frontier")
+                    state, live_organic = resuming["state"], resuming["organic"]
+                    actions, start_index, stop = resuming["actions"], resuming["actionIndex"], resuming["stop"]
                 refined_memory = None
-                for action in actions:
-                    registered = ledger.register(action, step=step, phase="mid-generation" if step else "pre-speech")
+                for action_index in range(start_index, len(actions)):
+                    if self_wait_requested():
+                        return {}
+                    action = actions[action_index]
+                    resumed_action = resuming if action_index == start_index else None
+                    if resumed_action is not None:
+                        registered = next((value for value in ledger.actions.values() if value.get("actionId") == resuming["actionId"]), None)
+                        if registered is None or action.get("kind") != "ponder" or registered.get("kind") != "ponder":
+                            raise ValueError("private Ponder continuation lost its selected ledger action")
+                    else:
+                        registered = ledger.register(action, step=step, phase="mid-generation" if step else "pre-speech",
+                            decision_index=decision_index)
                     if registered is None:
                         stop = stop or action.get("kind") == "stop"
                         continue
+                    before_selected_effect = selected_effect_boundary is not None and not selected_effect_boundary.crossed
                     if action.get("kind") == "ponder":
-                        cue, ponder_trace = self._selected_native_ponder(
-                            state, state, registered=registered, ledger=ledger, emit=emit,
-                            schemas=schemas, input_text=input_text, assembly_ids=assembly_ids,
-                            organic_state=live_organic, step=step, phase="mid-generation" if step else "pre-speech",
-                            seed=int(seed) + int(step),
-                            confidence=float(action.get("confidence", 0.0)),
-                            noise=float(live_organic.get("organicNoise", 0.0)),
-                            cancel_check=cancel_check, steer_check=steer_check,
-                            suspension_check=suspension_check,
-                            sensory_boundary=sensory_boundary,
-                            progress_callback=progress_callback or ((lambda progress: emit("cognition-progress", progress)) if emit is not None else None),
-                        )
+                        if resumed_action is None: decision_index += 1
+                        if exact_private_suspension and private_effect_boundary is not None and ponder_frontier is not None:
+                            from .best_work_boundary import capture_ponder_point
+                            try:
+                                with self.resource_policy.reserve_ram(65536 + state.numel() * state.element_size() * 4,
+                                        "Best Work private Ponder cue proof"):
+                                    point = capture_ponder_point(registered, state, *ponder_frontier)
+                            except NeuralStateResourcePause:
+                                point = None  # Preserve the ordinary private Ponder; optional proof did not fit.
+                            if point is not None:
+                                prior_point = next((item for item in private_ponder_points
+                                    if item["actionId"] == point["actionId"]), None)
+                                if prior_point is None:
+                                    private_ponder_points.append(point)
+                                elif prior_point != point:
+                                    raise RuntimeError("private Ponder replay changed its original proof")
+                        verified_ponder = False
+                        if (allow_best_work_ponder and selected_effect_boundary is not None and
+                                not selected_effect_boundary.allows_changed_suffix and ponder_frontier is not None):
+                            try:
+                                with self.resource_policy.reserve_ram(65536 + state.numel() * state.element_size() * 4,
+                                        "Best Work selected Ponder cue verification"):
+                                    verified_ponder = selected_effect_boundary.can_open_ponder(registered, state, ponder_frontier)
+                            except NeuralStateResourcePause:
+                                pass  # No new comparison or changed suffix without the actual proof.
+                        try:
+                            cue, ponder_trace = self._selected_native_ponder(
+                                state, state, registered=registered, ledger=ledger, emit=emit,
+                                schemas=schemas, input_text=input_text, assembly_ids=assembly_ids,
+                                organic_state=live_organic, step=step, phase="mid-generation" if step else "pre-speech",
+                                seed=int(seed) + int(step),
+                                confidence=float(action.get("confidence", 0.0)),
+                                noise=float(live_organic.get("organicNoise", 0.0)),
+                                cancel_check=cancel_check, steer_check=steer_check,
+                                suspension_check=activity_suspension_check, sensory_boundary=sensory_boundary,
+                                capture_suspension=exact_private_suspension,
+                                private_effect_boundary=private_effect_boundary,
+                                selected_effect_boundary=selected_effect_boundary,
+                                allow_best_work=allow_best_work_ponder and (selected_effect_boundary is None
+                                    or selected_effect_boundary.allows_changed_suffix or verified_ponder),
+                                on_verified_best_work_conditioning=(lambda: selected_effect_boundary.accept_ponder_conditioning(step))
+                                    if verified_ponder else None,
+                                on_best_work_effect=note_ponder_effect if emit is not None else None,
+                                resume_state=None if resumed_action is None else resumed_action["frontier"],
+                                progress_callback=progress_callback or ((lambda progress: emit("cognition-progress", progress)) if emit is not None else None),
+                            )
+                        except NativePonderSuspended as suspended:
+                            pending = {"step": step, "entropy": entropy, "state": state.detach(), "organic": live_organic,
+                                "actions": actions, "actionIndex": action_index, "actionId": registered["actionId"],
+                                "frontier": suspended.frontier, "stop": stop}
+                            raise NativeActivitySuspended() from None
+                        pending = None
                         ponder_trace["phase"] = "mid-generation" if step else "pre-speech"
                         registered["arguments"] = {
                             **dict(registered.get("arguments", {})),
@@ -14876,53 +16667,248 @@ class AdaptiveBrain:
                             self_activity_observer(cue, ponder_trace)
                         if ponder_trace["stop_reason"] == "steered":
                             return {"yield": "steered"}
+                        if ponder_trace["stop_reason"] == "self-wait":
+                            return {}
+                        if ponder_trace["stop_reason"] == "resource-pressure":
+                            raise NeuralStateResourcePause("Native Ponder paused at its current resource reserve",
+                                {"paused": True, "recoverable": True, "ponderTrace": dict(ponder_trace)})
+                        if private_effect_boundary is not None and private_effect_boundary.action is not None:
+                            return {"stop": True}
+                        if ponder_wait is not None:
+                            break
+                    if private_effect_boundary is not None and private_effect_boundary(registered):
+                        return {"stop": True}
                     if emit is not None:
+                        if selected_effect_boundary is not None:
+                            selected_effect_boundary.check(registered)
+                        if native_session is not None:
+                            native_session.bind_selected_imagination(ledger, emit, registered)
+                        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                            from .ultra_action_outcome import publish_prediction
+                            publish_prediction(self, registered, state, turn_id=ledger.turn_id)
+                        from .standard_action_selection import publish_registered_selection
+                        publish_registered_selection(self, registered, turn_id=ledger.turn_id, ledger=ledger)
                         emit_registered_action(emit, registered)
                     stop = stop or action.get("kind") == "stop"
-                return {"stop": stop or ledger.stop_selected, **({"memoryBias": refined_memory} if refined_memory is not None else {})}
+                    if before_selected_effect and selected_effect_boundary.crossed:
+                        # Commit only the winner's first effect. The following
+                        # proposals came from the same pre-observation state.
+                        break
+                directive = {"stop": stop or ledger.stop_selected,
+                    **({"memoryBias": refined_memory, "recomputeBeforeSpeech": True} if refined_memory is not None else {})}
+                if native_session is not None and native_session.effect_checkpoint_pending:
+                    waiting = ponder_wait if ponder_wait is not None else (
+                        selected_effect_boundary.awaiting if selected_effect_boundary is not None else None)
+                    if waiting is not None and any(value.get("actionId") == waiting
+                            and value.get("bestWorkDeferredResult") is True for value in ledger.actions.values()):
+                        # The selected wait will rewind the speculative speech
+                        # draw before the general suspension captures it. A
+                        # normal pre-effect pending sample would be stale by
+                        # the time this Spawn's real receipt returns.
+                        return directive
+                    effect_directive = directive
+                    raise NativeActivitySuspended()
+                return directive
 
-        callback.suspension_state = lambda: {"cue": cue.detach()}
+        if (not exact_private_suspension and private_effect_boundary is None
+                and getattr(self.config, "best_work_enabled", False)):
+            def reconsider_best_work_tool_result(hidden, value, step, action_id):
+                if (value is None or ledger.stop_selected or self_wait_requested()
+                        or cancel_check is not None and cancel_check()
+                        or steer_check is not None and steer_check()
+                        or suspension_check is not None and suspension_check()):
+                    return None
+                from .best_work_ponder_control import PonderBestWorkControl
+                report = progress_callback or ((lambda frame: emit("cognition-progress", frame)) if emit is not None else None)
+                options = {"seed": int(seed) + step, "noise": float(organic_state.get("organicNoise", 0.)),
+                    "cancel_check": cancel_check, "steer_check": steer_check, "suspension_check": suspension_check,
+                    "progress_callback": report}
+                with torch.no_grad():
+                    logits = self.decoder.internal_action_policy(torch.tanh(hidden + .5 * cue))
+                    control = PonderBestWorkControl(self, ledger.turn_id, action_id, schemas, options)
+                    refined = control.after_tool_result(logits, value)
+                return None if refined is value or refined is not None and torch.equal(refined, value) else refined
+            callback.reconsider_best_work_tool_result = reconsider_best_work_tool_result
+
+        callback.suspension_state = lambda: {"cue": cue.detach(), "decisionIndex": decision_index,
+            **({"pendingPonder": pending} if pending is not None else {}),
+            **({"privatePonderPoints": list(private_ponder_points)} if private_ponder_points else {}),
+            **({"bestWorkEffect": selected_effect_boundary.state()} if selected_effect_boundary is not None else {}),
+            **({"bestWorkEndFeedbackDelivered": True} if best_work_feedback is not None and best_work_feedback.delivered else {}),
+            **({"pendingBestWorkEndFeedback": True} if not exact_private_suspension and has_pending_best_work_feedback(self) else {}),
+            **({"ponderBestWorkWait": ponder_wait} if ponder_wait is not None else {}),
+            **({"nativeEffectDirective": effect_directive} if effect_directive is not None else {})}
+        if (exact_private_suspension and private_effect_boundary is not None or selected_effect_boundary is not None and
+                bool(selected_effect_boundary.ponder_points)):
+            callback.bind_best_work_ponder_prefix = bind_best_work_ponder_prefix
+            callback.clear_best_work_ponder_prefix = clear_best_work_ponder_prefix
+        callback.private_ponder_points = lambda: tuple(private_ponder_points)
+        if allow_best_work_ponder or selected_effect_boundary is not None or ponder_wait is not None:
+            def take_wait():
+                nonlocal ponder_wait
+                if ponder_wait is not None:
+                    awaiting, ponder_wait = ponder_wait, None
+                    return awaiting
+                return selected_effect_boundary.take_wait() if selected_effect_boundary is not None else None
+            callback.take_best_work_wait = take_wait
+            callback.peek_best_work_wait = lambda: ponder_wait if ponder_wait is not None else (
+                selected_effect_boundary.awaiting if selected_effect_boundary is not None else None)
+            callback.has_best_work_wait = lambda: callback.peek_best_work_wait() is not None
+        if not exact_private_suspension:
+            def apply_best_work_feedback(value):
+                # A fixed cue cannot alter speech still pinned to a draft.
+                # Only a verified handoff can loosen the selected suffix.
+                if (value is None or (selected_effect_boundary is not None and not selected_effect_boundary.allows_changed_suffix)
+                        or (selected_replay and selected_effect_boundary is None)):
+                    return None
+                outstanding = has_pending_best_work_feedback(self)
+                if not outstanding and (best_work_feedback is None or best_work_feedback.delivered):
+                    return None
+                if (self_wait_requested() or (cancel_check is not None and cancel_check())
+                        or (steer_check is not None and steer_check()) or (suspension_check is not None and suspension_check())):
+                    return None
+                if outstanding:
+                    updated = take_pending_best_work_feedback(self, value)
+                    return None if updated is value else updated
+                return best_work_feedback.apply(value) if best_work_feedback is not None else None
+            callback.apply_best_work_feedback = apply_best_work_feedback
+        if selected_effect_boundary is not None:
+            callback.best_work_effect_boundary = selected_effect_boundary
+            callback.best_work_world_changed = lambda: setattr(selected_effect_boundary, "world_changed", True)
+            callback.finish_best_work_feedback = best_work_feedback.finish
+            callback.best_work_end_feedback_delivered = lambda: best_work_feedback.delivered
         return callback
 
     def _selected_native_ponder(self, combined_memory, internal_memory, *, registered, ledger,
-            emit, schemas, input_text, assembly_ids, organic_state, step, phase, **options):
+            emit, schemas, input_text, assembly_ids, organic_state, step, phase,
+            private_effect_boundary=None, selected_effect_boundary=None, allow_best_work=False,
+            on_best_work_effect=None, on_verified_best_work_conditioning=None, **options):
         """Own one real invocation; only its learned transition can emit children.
 
         An unselected private branch has no emitter. Neither its proposals nor
         a later neighboring action acquire visible Ponder ancestry.
         """
-        with ledger.ponder_episode(registered, emit) as episode:
+        outward = emit
+        dispatch_state = internal_memory
+        controller = None
+        if allow_best_work and not options.get("capture_suspension"):
+            from .best_work_ponder_control import PonderBestWorkControl
+            controller = PonderBestWorkControl(self, ledger.turn_id, registered["actionId"], schemas, options)
+        def admit_conditioning(previous, refined, *, selected_stop=False):
+            if on_verified_best_work_conditioning is not None and (selected_stop or
+                    (refined is not previous and not torch.equal(refined, previous))):
+                on_verified_best_work_conditioning()
+                return True
+            return False
+        if emit is not None:
+            def outward(kind, payload):
+                if kind == "action" and self_wait_requested():
+                    return
+                if kind == "action":
+                    if selected_effect_boundary is not None:
+                        selected_effect_boundary.check(payload["action"])
+                    if controller is not None and controller.did_search:
+                        from .best_work_boundary import best_work_waits_for_action
+                        best_work_waits_for_action(payload["action"])
+                    if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                        inherited = self.__dict__.get("_ultra_inherited_execution_session")
+                        if inherited is not None:
+                            inherited.bind_selected_imagination(ledger, emit, payload["action"])
+                        from .ultra_action_outcome import publish_prediction
+                        publish_prediction(self, payload["action"], dispatch_state, turn_id=ledger.turn_id)
+                    from .standard_action_selection import publish_registered_selection
+                    publish_registered_selection(self, payload["action"], turn_id=ledger.turn_id, ledger=ledger)
+                return emit(kind, payload)
+        with ledger.ponder_episode(registered, outward,
+                suspension_type=NativePonderSuspended if options.get("capture_suspension", False) else None) as episode:
             def transition(logits, refined):
+                nonlocal dispatch_state
+                if controller is not None:
+                    original = refined
+                    refined = controller.at_exit(logits, refined)
+                    admit_conditioning(original, refined)
+                    if refined is not original:
+                        logits = self.decoder.internal_action_policy(refined)
+                dispatch_state = refined
                 cancelled, steered = options.get("cancel_check"), options.get("steer_check")
                 if cancelled is not None and cancelled():
                     raise ChatGenerationCancelled("chat generation was cancelled")
+                if self_wait_requested():
+                    return
                 if steered is not None and steered():
                     return
                 suspended = options.get("suspension_check")
-                if suspended is not None and suspended():
+                if suspended is not None and suspended() and not options.get("capture_suspension", False):
                     return
                 readings = self.resource_policy.status()
                 if any(readings.get(key) for key in ("diskPressure", "memoryPressure")):
                     return
-                _scores, actions = self._select_structured_actions(logits, schemas=schemas,
-                    input_text=input_text, assembly_ids=assembly_ids, organic_state=organic_state,
-                    supporting_action_logits=(logits,), neural_state=refined)
+                native_session = self.__dict__.get("_ultra_inherited_execution_session")
+                with (native_session.selected_imagination_producer(ledger, outward)
+                        if native_session is not None and outward is not None else nullcontext(None)) as imagination:
+                    _scores, actions = self._select_structured_actions(logits, schemas=schemas,
+                        input_text=input_text, assembly_ids=assembly_ids, organic_state=organic_state,
+                        supporting_action_logits=(logits,), neural_state=refined,
+                        _inherited_imagination_selection=imagination,
+                        _best_work_start_route=private_effect_boundary is not None or (
+                            selected_effect_boundary is not None and not selected_effect_boundary.crossed
+                            and not selected_effect_boundary.world_changed) or (
+                            controller is not None and controller.did_search and emit is not None))
+                from .standard_action_selection import bind_selection_proposals
+                # This is the earlier ACTUAL regional contribution, if one
+                # exists; the latent Ponder loop does not invent a new step.
+                bind_selection_proposals(self, actions, refined, turn_id=ledger.turn_id)
                 for action in actions:
+                    if self_wait_requested():
+                        return
                     if cancelled is not None and cancelled():
                         raise ChatGenerationCancelled("chat generation was cancelled")
                     if steered is not None and steered():
                         return
-                    if suspended is not None and suspended():
+                    if suspended is not None and suspended() and not options.get("capture_suspension", False):
                         return
                     if action.get("kind") != "ponder":
-                        episode.select(action, step=step, phase=phase)
+                        before_selected_effect = selected_effect_boundary is not None and not selected_effect_boundary.crossed
+                        proposal = episode.select(action, step=step, phase=phase)
+                        if proposal is not None and private_effect_boundary is not None and private_effect_boundary(proposal):
+                            break
+                        if before_selected_effect and selected_effect_boundary.crossed:
+                            break
+                        if proposal is not None and controller is not None and controller.did_search and outward is not None:
+                            from .best_work_boundary import executable_action
+                            if executable_action(proposal):
+                                if on_best_work_effect is not None: on_best_work_effect(proposal)
+                                break
 
             def finished(trace):
                 trace["phase"] = phase
                 episode.finish(trace)
 
-            return self._native_pre_speech_ponder(combined_memory, internal_memory,
+            if controller is not None:
+                original = internal_memory
+                internal_memory = controller.at_entry(internal_memory)
+                if admit_conditioning(original, internal_memory):
+                    combined_memory = internal_memory
+                if on_verified_best_work_conditioning is None:
+                    options["best_work_control"] = controller.at_pass
+                else:
+                    def at_pass(logits, value):
+                        choice = controller.at_pass(logits, value)
+                        if choice is not None:
+                            admit_conditioning(value, choice[0], selected_stop=choice[1])
+                        return choice
+                    options["best_work_control"] = at_pass
+            refined, trace = self._native_pre_speech_ponder(combined_memory, internal_memory,
                 transition_callback=transition, completion_callback=finished, **options)
+            if controller is not None and trace["completed"] and not controller.exit_checked:
+                original = refined
+                refined = controller.at_exit(self.decoder.internal_action_policy(refined), refined)
+                admit_conditioning(original, refined)
+            if controller is not None:
+                outcome = controller.result(refined)
+                admit_conditioning(refined, outcome)
+                refined = outcome
+            return refined, trace
 
     @torch.no_grad()
     def _native_pre_speech_ponder(
@@ -14940,6 +16926,9 @@ class AdaptiveBrain:
         completion_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         suspension_check: Optional[Callable[[], bool]] = None,
         sensory_boundary=None,
+        capture_suspension: bool = False,
+        resume_state=None,
+        best_work_control=None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Refine this turn's latent memory after a learned Ponder proposal.
 
@@ -14957,11 +16946,12 @@ class AdaptiveBrain:
         # A local CPU generator works on all deployed accelerators and never
         # changes the global training/decode RNG. Keep the exploratory drive
         # fixed across passes so convergence is meaningful.
-        generator = torch.Generator(device="cpu").manual_seed(int(seed))
-        exploration = torch.randn(
-            current.shape, generator=generator, dtype=torch.float32
-        ).to(current) * max(0.0, float(noise)) * 0.025
-        anchor = current + exploration
+        if resume_state is None:
+            generator = torch.Generator(device="cpu").manual_seed(int(seed))
+            exploration = torch.randn(
+                current.shape, generator=generator, dtype=torch.float32
+            ).to(current) * max(0.0, float(noise)) * 0.025
+            anchor = current + exploration
         passes = 0
         router_steps = 0
         final_delta = 0.0
@@ -14971,12 +16961,24 @@ class AdaptiveBrain:
         last_scores: Dict[str, float] = {}
         scheduler_yields = 0
         last_yield = started
+        if resume_state is not None:
+            restored = validate_ponder_frontier(resume_state, combined=combined_memory, internal=internal_memory,
+                liquid=self.liquid_state, membrane=membrane, spike_count=spike_count,
+                seed=seed, confidence=confidence, noise=noise)
+            current, refined = restored["current"], restored["refined"]
+            liquid_state, exploration, anchor = restored["liquidState"], restored["exploration"], restored["anchor"]
+            passes, router_steps = restored["passes"], restored["routerSteps"]
+            final_delta, scheduler_yields = restored["finalDelta"], restored["schedulerYields"]
+            started -= restored["elapsedSeconds"]
+            self.router.population.membrane.copy_(restored["membrane"])
+            self.router.population.spike_count.copy_(restored["spikeCount"])
 
         def boundary():
             if cancel_check is not None and cancel_check():
                 raise ChatGenerationCancelled("chat generation was cancelled")
             if steer_check is not None and steer_check(): return "steered"
             if suspension_check is not None and suspension_check(): return "suspended"
+            if self_wait_requested(): return "self-wait"
             return None
 
         def sensory_step():
@@ -15007,6 +17009,20 @@ class AdaptiveBrain:
             while True:
                 if (reason := boundary()) is not None:
                     stop_reason = reason
+                    if reason == "suspended" and capture_suspension:
+                        copied_bytes = sum(value.numel() * value.element_size()
+                            for value in (self.router.population.membrane, self.router.population.spike_count))
+                        with self.resource_policy.reserve_ram(copied_bytes + 65536, "exact private Ponder activity frontier") as held:
+                            frontier = {"format": "omni-private-ponder-frontier", "version": 1,
+                                "seed": int(seed), "confidence": float(confidence), "noise": float(noise),
+                                "current": current.detach(), "refined": refined.detach(), "liquidState": liquid_state.detach(),
+                                "membrane": self.router.population.membrane.detach().clone(),
+                                "spikeCount": self.router.population.spike_count.detach().clone(),
+                                "exploration": exploration.detach(), "anchor": anchor.detach(), "passes": passes,
+                                "routerSteps": router_steps, "finalDelta": final_delta, "schedulerYields": scheduler_yields,
+                                "elapsedSeconds": max(0., time.perf_counter() - started)}
+                            if held is not None: held.mark_allocated(copied_bytes)
+                        raise NativePonderSuspended(frontier)
                     break
                 readings = self.resource_policy.status()
                 if readings.get("diskPressure") or readings.get("memoryPressure"):
@@ -15022,7 +17038,7 @@ class AdaptiveBrain:
                 else:
                     driven = 0.65 * anchor + 0.35 * current
                     threshold = 0.0
-                if (reason := boundary()) is not None:
+                if (reason := boundary()) is not None and not (reason == "suspended" and capture_suspension):
                     stop_reason = reason
                     break
                 if self.config.spiking_dynamics:
@@ -15032,7 +17048,7 @@ class AdaptiveBrain:
                     router_steps += 2
                 else:
                     updated = driven
-                if (reason := boundary()) is not None:
+                if (reason := boundary()) is not None and not (reason == "suspended" and capture_suspension):
                     stop_reason = reason
                     break
                 next_refined = self.idea_adapter(updated)
@@ -15045,13 +17061,22 @@ class AdaptiveBrain:
                 current = updated
                 refined = next_refined
                 passes += 1
-                if (reason := boundary()) is not None:
+                if (reason := boundary()) is not None and not (reason == "suspended" and capture_suspension):
                     stop_reason = reason
                     break
                 continuation_logits = self.decoder.internal_action_policy(refined)
                 probabilities = F.softmax(continuation_logits.detach().float(), dim=-1).reshape(-1, len(ACTION_KINDS)).mean(dim=0)
                 last_kind = ACTION_KINDS[int(probabilities.argmax().item())]
                 last_scores = {kind: float(probabilities[index]) for index, kind in enumerate(ACTION_KINDS)}
+                if best_work_control is not None and last_kind == "tool":
+                    directive = best_work_control(continuation_logits, refined)
+                    if directive is not None:
+                        refined, should_end = directive
+                        if not should_end:
+                            current = anchor = refined
+                            continue
+                        if transition_callback is not None:
+                            continuation_logits = self.decoder.internal_action_policy(refined)
                 if last_kind != "ponder":
                     stop_reason = "learned-action-transition"
                     if transition_callback is not None:
@@ -15075,6 +17100,9 @@ class AdaptiveBrain:
         except ChatGenerationCancelled:
             stop_reason = "cancelled"
             raise
+        except NativePonderSuspended:
+            stop_reason = "suspended"
+            raise
         except BaseException:
             stop_reason = "failed"
             raise
@@ -15091,7 +17119,7 @@ class AdaptiveBrain:
                 "memory_bias_delta": float((refined.float() - internal_memory.detach().float()).square().mean().sqrt().item()),
                 "phase": "pre-speech", "private": True, "visibleMagicTags": False,
             }
-            if completion_callback is not None:
+            if completion_callback is not None and not (stop_reason == "suspended" and capture_suspension):
                 completion_callback(trace)
             if progress_callback is not None:
                 progress_callback({"phase": "ponder", "active": False, "passes": passes,
@@ -15144,7 +17172,7 @@ class AdaptiveBrain:
     def _explicit_response_length_constraint(
         text: str,
     ) -> Optional[Dict[str, Any]]:
-        """Parse an explicit user length instruction without prompt expansion."""
+        """Parse counts or unambiguous literals, not content/format requests."""
 
         number_words = {
             "one": 1,
@@ -15177,7 +17205,7 @@ class AdaptiveBrain:
                 r"^(?:please\s+)?(?:reply|respond|answer)\b"
                 r"[^\r\n.!?]{0,40}?\b(?:in|with|using)\s+"
                 r"(?:(?:only|exactly|at\s+most|no\s+more\s+than)\s+)?"
-                r"(?P<count>\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|a\s+single)\s+"
+                r"(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|a\s+single)\s+"
                 r"(?P<unit>words?|tokens?|sentences?|characters?)\b",
                 instruction,
                 flags=re.IGNORECASE,
@@ -15194,10 +17222,12 @@ class AdaptiveBrain:
                 )
             )
             if count > 0:
+                if count > (1 << 53) - 1:
+                    raise ValueError("Response length exceeds exact integer accounting.")
                 return {
                     "kind": "count",
                     "unit": count_match.group("unit").casefold().rstrip("s"),
-                    "count": min(4096, count),
+                    "count": count,
                 }
         literal_match = next(
             (
@@ -15206,8 +17236,8 @@ class AdaptiveBrain:
                 if (
                     matched := re.match(
                         r"^(?:please\s+)?(?:reply|respond|answer)\s+"
-                        r"(?:only\s+)?(?:with|using)\s+(?:only\s+)?"
-                        r"(?P<literal>[^\r\n.!?]{1,160})\s*(?:[.!?]|$)",
+                        r"(?:(?P<leading_only>only)\s+)?(?:with|using)\s+"
+                        r"(?:(?P<trailing_only>only)\s+)?(?P<literal>[^\r\n]{1,160})$",
                         instruction,
                         flags=re.IGNORECASE,
                     )
@@ -15218,7 +17248,28 @@ class AdaptiveBrain:
         )
         if literal_match is None:
             return None
-        literal = literal_match.group("literal").strip().strip("\"'`").strip()
+        literal = literal_match.group("literal").strip()
+        if literal[-1:] in (".", "!", "?"):
+            literal = literal[:-1].rstrip()
+        named_literal = re.match(r"^(?:the\s+)?(?:word|phrase)\s+", literal, flags=re.IGNORECASE) is not None
+        quoted_literal = len(literal) >= 2 and literal[0] in "\"'`" and literal[-1] == literal[0]
+        if not named_literal and not quoted_literal:
+            # Content/format requests are not strings the user asked us to
+            # emit verbatim. A broad `with/using ...` fallback turned e.g.
+            # "Answer with examples" into a tiny hidden response-token cap.
+            only = literal_match.group("leading_only") or literal_match.group("trailing_only")
+            opaque_value = literal.isdecimal() or (
+                re.search(r"\d", literal) is not None
+                and re.fullmatch(r"[A-Za-z0-9]+(?:[-_:][A-Za-z0-9]+)+", literal) is not None
+            )
+            # Ordinary bare words can name a format or requested content
+            # (Python, examples, a summary, ...), not necessarily a literal.
+            # Default to no hard cap instead of maintaining a vocabulary of
+            # such words. Explicit quotes/word/phrase syntax remains clear;
+            # `only` plus an opaque numeric/code value is also unambiguous.
+            if not only or not opaque_value:
+                return None
+        literal = literal.strip("\"'`").strip()
         literal = re.sub(
             r"^(?:the\s+)?(?:word|phrase)\s+",
             "",
@@ -15240,7 +17291,7 @@ class AdaptiveBrain:
             r"(?:\s+and\s+nothing\s+else)?",
             re.sub(r"\s+", " ", literal).casefold(),
         )
-        if referential is not None:
+        if referential is not None and not named_literal and not quoted_literal:
             return None
         return {
             "kind": "literal",
@@ -15258,18 +17309,17 @@ class AdaptiveBrain:
         *,
         cognitive_demand: float,
         caller_limit: Optional[int],
-    ) -> Tuple[int, Dict[str, Any]]:
-        """Intersect state, caller, and typed user response-length bounds."""
+    ) -> Tuple[Optional[int], Dict[str, Any]]:
+        """Only explicit caller and typed user requests impose a length cap."""
 
-        state_ceiling = int(
-            self.config.generation_token_budget(cognitive_demand)
-        )
+        del cognitive_demand
+        state_ceiling = None
         caller_ceiling = (
             max(1, int(caller_limit))
             if caller_limit is not None
-            else state_ceiling
+            else None
         )
-        resolved = min(state_ceiling, caller_ceiling)
+        resolved = caller_ceiling
         constraint = self._explicit_response_length_constraint(text)
         public_constraint: Optional[Dict[str, Any]] = None
         explicit_ceiling: Optional[int] = None
@@ -15294,21 +17344,19 @@ class AdaptiveBrain:
             else:
                 explicit_ceiling = math.ceil(count / 2.0) + 2
             explicit_ceiling = max(2, int(explicit_ceiling))
-            resolved = min(resolved, explicit_ceiling)
+            resolved = explicit_ceiling if resolved is None else min(resolved, explicit_ceiling)
             public_constraint = {
                 key: value
                 for key, value in constraint.items()
                 if key != "literal"
             }
             public_constraint["resolvedTokenCeiling"] = explicit_ceiling
-        source = "hardware-and-organic-state"
+        source = "natural-completion-resource-guarded"
         if caller_limit is not None:
-            source = "caller-within-hardware-and-organic-state"
-        if explicit_ceiling is not None and explicit_ceiling <= min(
-            state_ceiling, caller_ceiling
-        ):
+            source = "explicit-caller-response-length"
+        if explicit_ceiling is not None and (caller_ceiling is None or explicit_ceiling <= caller_ceiling):
             source = "explicit-user-response-length"
-        return max(1, resolved), {
+        return resolved, {
             "source": source,
             "stateCeilingTokens": state_ceiling,
             "callerCeilingTokens": (
@@ -15321,7 +17369,7 @@ class AdaptiveBrain:
                 else None
             ),
             "promptTextExpanded": False,
-            "stateLengthHead": "hardware-and-organic-state-v1",
+            "stateLengthHead": None,
         }
 
     def _accepted_input_receipt(self, turn_id: str, input_sha256: str) -> Optional[Dict[str, Any]]:
@@ -15369,6 +17417,46 @@ class AdaptiveBrain:
                 self.ingestion_joint_generation = previous_joint
             raise
 
+    def _learn_ultra_accepted_episode(self, accepted, experience):
+        """Bind an actual accepted source entry into the same neural memory."""
+        if getattr(self.config, "hardware_tier", None) != "ultra-workstation":
+            return None
+        from .ultra_substrate import UltraNeuralSubstrate
+        from .native_audio_chat import observed_input_sha256
+        if type(self.memory) is not UltraNeuralSubstrate:
+            raise ValueError("Ultra episodic admission requires its actual native substrate")
+        identifier = accepted["humanMessageId"]
+        source = self.conversation.entry_reference("message", identifier)
+        message = self.conversation.payload_by_id("message", identifier)
+        if (source is None or message is None
+                or accepted.get("turnId") is not None and message.get("turn_id") != accepted["turnId"]
+                or observed_input_sha256(message) != accepted["inputSha256"]
+                or source["attentionEpoch"] != accepted["attentionEpoch"]):
+            raise ValueError("Ultra episodic input lacks its exact accepted conversation source")
+        def source_check(reference, digest):
+            if reference != source["sourceRef"]:
+                return False
+            current = self.conversation.entry_reference("message", identifier)
+            payload = self.conversation.payload_by_id("message", identifier)
+            return (current is not None and current["sourceDigest"] == digest
+                and payload is not None and observed_input_sha256(payload) == accepted["inputSha256"])
+        return self.memory.learn_contextual_episode(source_ref=source["sourceRef"], source_digest=source["sourceDigest"],
+            context_id=self.brain_id + ":attention:" + str(source["attentionEpoch"]),
+            stream_id="conversation:" + self.brain_id, sequence=source["sequence"],
+            recorded_at=source["recordedAt"], source_assembly_id=str(experience.get("assembly_id", experience.get("idea_id", ""))),
+            source_check=source_check)
+
+    def _bind_ultra_queued_episode(self, job, experience):
+        """Queue the exact observed source and its real contextual neural row."""
+        message = self.conversation.payload_by_id("message", job["humanMessageId"])
+        if message is None:
+            raise ValueError("Ultra slow job has no observed conversation entry")
+        accepted = dict(humanMessageId=job["humanMessageId"], inputSha256=job["inputSha256"],
+            turnId=message.get("turn_id"), attentionEpoch=message.get("attention_epoch", 0))
+        admission = self._learn_ultra_accepted_episode(accepted, experience)
+        from .ultra_episode_replay import bind_job
+        return bind_job(self, job, admission)
+
     def learn_action_result(
         self, evidence_id: str, execution_id: str, evidence_path: str,
         evidence_sha256: str, provenance: Mapping[str, Any], progress: Optional[Any] = None,
@@ -15379,6 +17467,10 @@ class AdaptiveBrain:
         The source completion receipt survives lost acknowledgements. Retrying
         this method learns no second copy and never executes the tool again.
         """
+        from .unlearning_fence import reject_source
+        source_provenance = provenance if isinstance(provenance, Mapping) else {}
+        reject_source(self, logical_ids=("evidence:" + evidence_id, "action:" + str(source_provenance.get("actionEventId", ""))),
+            hashes=(evidence_sha256,), turn_ids=(str(source_provenance.get("chatTurnId", "")),))
         if not self._sha256_identifier(evidence_id) or not self._sha256_identifier(evidence_sha256):
             raise ValueError("completed action evidence identity is invalid")
         try:
@@ -15400,48 +17492,93 @@ class AdaptiveBrain:
                 raise ValueError("completed action evidence directory is unsafe")
         if expected.is_symlink() or not expected.is_file() or expected.stat().st_size < 1:
             raise ValueError("completed action evidence is unavailable")
-        if provenance.get("toolId") == "web.fetch" and provenance.get("action") == "inspect-image" and provenance.get("executionState") == "complete":
-            from .web_image_observation import learn_selected_web_image_result
-            return learn_selected_web_image_result(self, evidence_id=evidence_id, execution_id=execution_id,
-                evidence_path=expected, evidence_sha256=evidence_sha256, progress=progress, merge_continuation=merge_continuation)
-        source_name, epoch, transaction_key = "action-result-" + evidence_id, 0, evidence_id
-        if merge_continuation is not None:
-            from .connected_runtime import action_result_continuation, activate_pending_ingestion
-            selected, source_name = action_result_continuation(self, merge_continuation, evidence_sha256)
-            if selected["status"] == "complete":
-                if self._file_sha256(expected) != evidence_sha256:
-                    raise ValueError("completed imported action evidence bytes changed")
-                receipt = selected.get("completionReceipt")
-                if not isinstance(receipt, Mapping) or receipt.get("contentHash") != evidence_sha256:
-                    raise ValueError("completed imported action has no exact source receipt")
+        outcome_scope = nullcontext(None)
+        if (getattr(self.config, "hardware_tier", None) == "ultra-workstation"
+                and provenance.get("originBrainId") == self.brain_id and provenance.get("neuralActionId")):
+            from .ultra_action_outcome import observed_outcome
+            outcome_scope = observed_outcome(self, evidence_id=evidence_id, execution_id=execution_id,
+                path=expected, source_sha=evidence_sha256, provenance=provenance)
+        elif provenance.get("originBrainId") == self.brain_id and provenance.get("neuralActionId"):
+            from .standard_action_outcome import observed_outcome
+            outcome_scope = observed_outcome(self, evidence_id=evidence_id, execution_id=execution_id,
+                path=expected, source_sha=evidence_sha256, provenance=provenance)
+        with outcome_scope as outcome:
+            from .ultra_inherited_imagination_observation import current_inherited_artifact_learning
+            inherited_media = current_inherited_artifact_learning(self)
+            if inherited_media is not None and not inherited_media.failed:
+                if merge_continuation is not None:
+                    raise ValueError("inherited artifact DATA cannot impersonate a current imported-source learning permit")
+                actual = inherited_media.publication
+                result = self.ingest(path=str(actual.path), name="native-imagination-" + evidence_id,
+                    kind=actual.record["modality"], policy="pretrain", expected_hash=actual.record["sha256"],
+                    allow_replay=True, epoch=0, transaction_key=evidence_id, progress=progress)
+                source = result.get("source", {})
+                receipt = source.get("completionReceipt", {}) if isinstance(source, Mapping) else {}
+                coverage = source.get("media_coverage", {}) if isinstance(source, Mapping) else {}
+                if (not isinstance(receipt, Mapping) or receipt.get("contentHash") != actual.record["sha256"]
+                        or not self._sha256_identifier(receipt.get("transactionId")) or source.get("modality_trained") is not True
+                        or not isinstance(coverage, Mapping) or coverage.get("complete") is not True):
+                    raise RuntimeError("original-child imagination has no actual complete Root-journal media receipt")
+                inherited_media.require_source_receipt(source)
+                if outcome is not None: outcome.committed = True
                 return {"brainId": self.brain_id, "evidenceId": evidence_id, "executionId": execution_id,
-                    "evidenceSha256": evidence_sha256, "processed": False, "duplicate": True,
-                    "committed": True, "sourceIdentity": receipt["sourceIdentity"],
-                    "commitSequence": int(receipt.get("commitSequence", 0)),
-                    "source": {"completionReceipt": dict(receipt), "importedLearning": True},
-                    "mergeContinuation": dict(merge_continuation), "metrics": self.metrics()}
-            activate_pending_ingestion(self, selected["id"], expected, source_name)
-            epoch = int(selected["checkpoint"]["epoch"])
-            transaction_key = selected["checkpoint"]["transactionId"]
-        result = self.ingest(
-            path=str(expected), name=source_name, kind="jsonl",
-            policy="pretrain", expected_hash=evidence_sha256, allow_replay=False,
-            epoch=epoch, transaction_key=transaction_key, progress=progress,
-            _record_source_basename=(merge_continuation["originalEvidenceId"] + ".jsonl"
-                                     if merge_continuation is not None else None),
-        )
-        source = result.get("source", {})
-        receipt = source.get("completionReceipt", {}) if isinstance(source, Mapping) else {}
-        if (not isinstance(receipt, Mapping) or not self._sha256_identifier(receipt.get("transactionId"))
-            or receipt.get("contentHash") != evidence_sha256):
-            raise RuntimeError("completed action learning has no atomic source receipt")
-        return {"brainId": self.brain_id, "evidenceId": evidence_id, "executionId": execution_id,
-                "evidenceSha256": evidence_sha256, "processed": not bool(result.get("duplicate")),
-                "duplicate": bool(result.get("duplicate")), "committed": True,
-                "sourceIdentity": receipt.get("sourceIdentity"),
-                "commitSequence": source.get("record_batch_commits", result.get("recordRecovery", {}).get("batchCommits", 0)),
-                "source": source, "metrics": result["metrics"] if "metrics" in result else self.metrics(),
-                **({"mergeContinuation": dict(merge_continuation)} if merge_continuation is not None else {})}
+                    "evidenceSha256": evidence_sha256, "processed": not bool(result.get("duplicate")),
+                    "duplicate": bool(result.get("duplicate")), "committed": True, "sourceIdentity": receipt["sourceIdentity"],
+                    "commitSequence": source.get("record_batch_commits", receipt.get("batchCommits", 0)), "source": source,
+                    "originalContributor": {"brainId": inherited_media.child.brain_id,
+                        "rootExecutionId": inherited_media.target["inheritedExecutionId"],
+                        "sourceActionId": inherited_media.target["sourceActionId"],
+                        "predictionSource": copy.deepcopy(inherited_media.selection.data["predictionRef"])},
+                    "metrics": result["metrics"] if "metrics" in result else self.metrics()}
+            if provenance.get("toolId") == "web.fetch" and provenance.get("action") == "inspect-image" and provenance.get("executionState") == "complete":
+                from .web_image_observation import learn_selected_web_image_result
+                result = learn_selected_web_image_result(self, evidence_id=evidence_id, execution_id=execution_id,
+                    evidence_path=expected, evidence_sha256=evidence_sha256, progress=progress, merge_continuation=merge_continuation)
+                if outcome is not None: outcome.committed = True
+                return result
+            source_name, epoch, transaction_key = "action-result-" + evidence_id, 0, evidence_id
+            if inherited_media is not None and merge_continuation is not None:
+                raise ValueError("original native failure DATA cannot borrow a foreign imported-source learning permit")
+            if merge_continuation is not None:
+                from .connected_runtime import action_result_continuation, activate_pending_ingestion
+                selected, source_name = action_result_continuation(self, merge_continuation, evidence_sha256)
+                if selected["status"] == "complete":
+                    if self._file_sha256(expected) != evidence_sha256:
+                        raise ValueError("completed imported action evidence bytes changed")
+                    receipt = selected.get("completionReceipt")
+                    if not isinstance(receipt, Mapping) or receipt.get("contentHash") != evidence_sha256:
+                        raise ValueError("completed imported action has no exact source receipt")
+                    if outcome is not None: outcome.committed = True
+                    return {"brainId": self.brain_id, "evidenceId": evidence_id, "executionId": execution_id,
+                        "evidenceSha256": evidence_sha256, "processed": False, "duplicate": True,
+                        "committed": True, "sourceIdentity": receipt["sourceIdentity"],
+                        "commitSequence": int(receipt.get("commitSequence", 0)),
+                        "source": {"completionReceipt": dict(receipt), "importedLearning": True},
+                        "mergeContinuation": dict(merge_continuation), "metrics": self.metrics()}
+                activate_pending_ingestion(self, selected["id"], expected, source_name)
+                epoch = int(selected["checkpoint"]["epoch"])
+                transaction_key = selected["checkpoint"]["transactionId"]
+            result = self.ingest(
+                path=str(expected), name=source_name, kind="jsonl",
+                policy="pretrain", expected_hash=evidence_sha256, allow_replay=False,
+                epoch=epoch, transaction_key=transaction_key, progress=progress,
+                _record_source_basename=(merge_continuation["originalEvidenceId"] + ".jsonl"
+                                         if merge_continuation is not None else None),
+            )
+            source = result.get("source", {})
+            receipt = source.get("completionReceipt", {}) if isinstance(source, Mapping) else {}
+            if (not isinstance(receipt, Mapping) or not self._sha256_identifier(receipt.get("transactionId"))
+                or receipt.get("contentHash") != evidence_sha256):
+                raise RuntimeError("completed action learning has no atomic source receipt")
+            if inherited_media is not None: inherited_media.require_source_receipt(source)
+            if outcome is not None: outcome.committed = True
+            return {"brainId": self.brain_id, "evidenceId": evidence_id, "executionId": execution_id,
+                    "evidenceSha256": evidence_sha256, "processed": not bool(result.get("duplicate")),
+                    "duplicate": bool(result.get("duplicate")), "committed": True,
+                    "sourceIdentity": receipt.get("sourceIdentity"),
+                    "commitSequence": source.get("record_batch_commits", result.get("recordRecovery", {}).get("batchCommits", 0)),
+                    "source": source, "metrics": result["metrics"] if "metrics" in result else self.metrics(),
+                    **({"mergeContinuation": dict(merge_continuation)} if merge_continuation is not None else {})}
 
     def _completed_chat_result(
         self, receipt: Mapping[str, Any]
@@ -15475,6 +17612,7 @@ class AdaptiveBrain:
         if human_message is None or brain_message is None or trace is None:
             raise RuntimeError("committed chat receipt references missing state")
         validate_no_reply_turn(human_message, brain_message, trace, receipt)
+        validate_self_wait_turn(brain_message, trace, receipt)
         from .native_audio_chat import observed_input_sha256
         if (
             human_message.get("turn_id") != receipt["turnId"]
@@ -15517,9 +17655,15 @@ class AdaptiveBrain:
             "noReply": receipt.get("generationEnd") == "no-reply",
         }
 
+    @idle_mutation_entry("chat")
     @diagnostic_call
     @slow_snapshot_lifetime
     @owned_reply
+    @finalization_source_lifetime
+    @basic_chat_lifetime
+    @standard_action_lifetime
+    @request_tokenization
+    @request_prefix_reuse
     def chat(
         self,
         text: str,
@@ -15541,6 +17685,15 @@ class AdaptiveBrain:
         app_input: Optional[Mapping[str, Any]] = None,
         native_audio_input: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
+        from .chat_finalization import require_no_pending_finalization
+        require_no_pending_finalization(self)
+        from .best_work_cleanup import retry_best_work_retirements
+        retry_best_work_retirements(self)
+        if self.config.hardware_tier == "ultra-workstation":
+            # Direct library callers must obey the same source-owner boundary
+            # as Worker.dispatch before time, recall or input admission moves.
+            from .connected_execution import require_joint_mutation_allowed
+            require_joint_mutation_allowed(self, operation="chat")
         self._activity_now()
         clean = text.replace("\x00", "").strip()
         if not clean and native_audio_input is None:
@@ -15576,6 +17729,8 @@ class AdaptiveBrain:
 
         cancellation_boundary()
         turn_id = self._validated_chat_turn_id(turn_id)
+        from .unlearning_fence import reject_source
+        reject_source(self, turn_ids=(turn_id,))
         audio_identity = None
         if native_audio_input is not None:
             from .native_audio_chat import validate_native_audio_input
@@ -15625,7 +17780,11 @@ class AdaptiveBrain:
                     "inputSha256": input_sha256, "steered": True,
                     "nativeStopped": False, "zeroTokenYield": True,
                     "turnCommitted": False, "text": "", "response": "", "actions": []}
-        transactional_generation = cancel_check is not None
+        from .basic_learning import basic_domain_for_brain
+        # Basic never admits an unowned fast prefix merely because a direct
+        # library caller omitted the optional cancellation callback. Without
+        # a durable input ID, admission happens in the reply's actual phase.
+        transactional_generation = cancel_check is not None or basic_domain_for_brain(self) is not None
         source_admitted_input = self._accepted_input_receipt(turn_id, input_sha256) if transactional_generation and turn_id else None
         native_audio_receipt = None
         if source_admitted_input is not None:
@@ -15723,11 +17882,16 @@ class AdaptiveBrain:
         # transient working activity. Exact episode keys and the separate
         # sequence-statistical field must not act as an answer database.
         if self.config.vector_symbolic_memory:
-            recalled_vector, recalled = self.memory.recall_vector(
-                cue,
-                workspace_slots=self.config.working_memory_slots,
-                record_activity=False,
-            )
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                recalled_vector, recalled = self.memory.recall_contextual_episode(cue,
+                    context_id=self.brain_id + ":attention:" + str(self._attention_epoch()),
+                    workspace_slots=self.config.working_memory_slots, record_activity=False)
+            else:
+                recalled_vector, recalled = self.memory.recall_vector(
+                    cue,
+                    workspace_slots=self.config.working_memory_slots,
+                    record_activity=False,
+                )
         else:
             recalled_vector, recalled = cue, []
         recall_audit = dict(self.memory._last_recall_audit)
@@ -15756,7 +17920,7 @@ class AdaptiveBrain:
             if admitted_input is None:
                 from .connected_transaction import ConnectedExperienceTransaction
                 audio_transaction = ConnectedExperienceTransaction(self) if audio_identity is not None and getattr(self, "_connected_regions", None) is not None else None
-                with audio_transaction if audio_transaction is not None else nullcontext():
+                with basic_operation_scope(self), (audio_transaction if audio_transaction is not None else nullcontext()):
                     experience = commit_fast_experience()
                     admitted_human_message = {"id": uuid.uuid4().hex, "role": "human", "content": clean,
                         "created_at": _iso_now(), "attention_epoch": self._attention_epoch(), "turn_id": turn_id,
@@ -15781,6 +17945,8 @@ class AdaptiveBrain:
                         "attention_epoch": self._attention_epoch(), "kind": "chat-input-accepted", "inputAccepted": admitted_input})
                     if audio_transaction is not None:
                         audio_transaction.prepare_publication()
+                    if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                        self._learn_ultra_accepted_episode(admitted_input, experience)
                     self._save_observed_neural_boundary(before_checksum, receipt_key)
             else:
                 admitted_human_message = self.conversation.payload_by_id("message", admitted_input["humanMessageId"])
@@ -15819,6 +17985,10 @@ class AdaptiveBrain:
             weight * value for weight, value in components
         )
         internal_memory = self.idea_adapter(combined_memory)
+        if self.__dict__.get("_pending_best_work_end_feedback") is True:
+            cancellation_boundary()
+            from .best_work_feedback import take_pending_best_work_feedback
+            internal_memory = take_pending_best_work_feedback(self, internal_memory)
         from .live_sensory_conditioning import SensoryTurnBoundary
         sensory_boundary = SensoryTurnBoundary(tool_observation_provider,
             experience.get("assembly_id", experience.get("idea_id", ""))) if callable(
@@ -15839,6 +18009,13 @@ class AdaptiveBrain:
             dtype=torch.long,
             device=self.device,
         )
+        ultra_working_source = None
+        ultra_generation_options = {}
+        if "_ultra_native_registry_domain" in self.decoder.__dict__:
+            from .ultra_working_continuation import prepare_working_source, resolve_working_source
+            ultra_working_source = prepare_working_source(self, prompt_ids, recent_prompt_tokens, clean,
+                turn_id=turn_id, temporary_inputs=temporary_user_inputs, temporary_audit=temporary_input_audit)
+            ultra_generation_options["_ultra_working_source"] = resolve_working_source(self, ultra_working_source, prompt_ids)
         prompt_token_hash = self._token_sequence_hash(
             prompt_ids[0].tolist()
         )
@@ -15856,7 +18033,11 @@ class AdaptiveBrain:
             self.current_context = pending_current_context
         decoder_training_before_generation = bool(self.decoder.training)
         self.decoder.eval()
-        with torch.no_grad():
+        ultra_routing_scope = nullcontext()
+        if ultra_working_source is not None:
+            from .ultra_working_continuation import working_routing_probe
+            ultra_routing_scope = working_routing_probe(self.decoder, ultra_generation_options["_ultra_working_source"], prompt_ids)
+        with torch.no_grad(), ultra_routing_scope:
             # This is the exact deployed action route: the complete bounded
             # runtime prompt plus the same recalled, working, sensory, and
             # capability-conditioned memory used by generation.
@@ -15968,7 +18149,13 @@ class AdaptiveBrain:
             from .recall_views import RecalledIdSequence
             active_assemblies = RecalledIdSequence(recalled, prefix=str(experience.get("assembly_id", experience["idea_id"])))
             active_assemblies.source_turn_id = turn_id
-            with reply_stage(self, "structured-action-arguments"):
+            # This one original pre-speech producer is shared by search's
+            # candidate copies. Private branch ledgers never own its cue.
+            canonical_action_ledger = NativeActionEmissionLedger(turn_id)
+            native_imagination_session = self.__dict__.get("_ultra_inherited_execution_session")
+            with reply_stage(self, "structured-action-arguments"), (native_imagination_session.selected_imagination_producer(
+                    canonical_action_ledger, stream_callback) if native_imagination_session is not None
+                    and stream_callback is not None else nullcontext(None)) as imagination:
                 action_scores, proposed_actions = self._select_structured_actions(
                     0.35 * language_action_logits
                     + 0.65 * internal_action_logits,
@@ -15981,7 +18168,10 @@ class AdaptiveBrain:
                         internal_action_logits,
                     ),
                     neural_state=action_cue,
+                    _inherited_imagination_selection=imagination,
                 )
+            from .standard_action_selection import bind_selection_proposals
+            bind_selection_proposals(self, proposed_actions, action_cue, turn_id=turn_id)
 
         # Measure neural selection/decoding, not learning after the response.
         # The measurement is operational state and never model-facing text.
@@ -16009,7 +18199,13 @@ class AdaptiveBrain:
         # Canonical pre-speech work is real, before any private Best Work
         # candidates. Reuse this ledger in the visible decode/replay so its
         # parent and selected children cannot dispatch again after search.
-        canonical_action_ledger = NativeActionEmissionLedger(turn_id)
+        ponder_best_work_wait = None
+        def note_pre_speech_best_work_effect(action):
+            nonlocal ponder_best_work_wait
+            from .best_work_boundary import best_work_waits_for_action
+            if best_work_waits_for_action(action):
+                ponder_best_work_wait = action["actionId"]
+
         native_ponder_action = next(
             (action for action in proposed_actions if action.get("kind") == "ponder"),
             None,
@@ -16033,6 +18229,8 @@ class AdaptiveBrain:
                         cancel_check=cancel_check, steer_check=steer_check,
                         suspension_check=suspension_check,
                         sensory_boundary=sensory_boundary,
+                        allow_best_work=True,
+                        on_best_work_effect=note_pre_speech_best_work_effect,
                         progress_callback=(lambda progress: stream_callback("cognition-progress", progress)) if stream_callback is not None else None,
                     )
                 observe_self_activity(internal_memory, native_ponder_trace)
@@ -16058,7 +18256,7 @@ class AdaptiveBrain:
         # Voluntary latent Ponder is independent from optional multi-candidate
         # search. With Best Work off, the first ordinary decode always streams.
         initial_search_entropy = 0.
-        search_wanted = self.config.best_work_enabled and not canonical_action_ledger.stop_selected
+        search_wanted = self.config.best_work_enabled and not canonical_action_ledger.stop_selected and ponder_best_work_wait is None
         if search_wanted:
             from .best_work import exploration_target
             probabilities = F.softmax(routing_output["logits"][:, -1].detach().float(), dim=-1)
@@ -16121,7 +18319,15 @@ class AdaptiveBrain:
             branch_organic = dict(action_state)
             for action in initial_actions:
                 registered = branch_ledger.register(action, step=-1, phase="pre-speech")
+                if registered is not None:
+                    from .standard_action_selection import publish_registered_selection
+                    publish_registered_selection(self, registered, turn_id=branch_ledger.turn_id, ledger=branch_ledger)
                 if stream_callback is not None and registered is not None:
+                    if native_imagination_session is not None:
+                        native_imagination_session.bind_selected_imagination(branch_ledger, stream_callback, registered)
+                    if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                        from .ultra_action_outcome import publish_prediction
+                        publish_prediction(self, registered, action_cue, turn_id=branch_ledger.turn_id)
                     emit_registered_action(stream_callback, registered)
             branch_activity = self._generation_activity_callback(
                 schemas=normalized_tools, input_text=clean,
@@ -16131,6 +18337,8 @@ class AdaptiveBrain:
                 emit=stream_callback, self_activity_observer=observe_self_activity,
                 suspension_check=suspension_check,
                 sensory_boundary=sensory_boundary,
+                allow_best_work_ponder=True,
+                initial_best_work_wait=ponder_best_work_wait,
             )
             try:
                 candidate, branch_entropies = self.decoder.generate(
@@ -16149,10 +18357,13 @@ class AdaptiveBrain:
                     conditioning_callback=self._generation_observation_callback(tool_observation_provider, experience.get("assembly_id", experience.get("idea_id", "")), sensory_boundary=sensory_boundary)
                         if tool_observation_provider is not None else None,
                     suspension_check=suspension_check,
-                    allow_cached_execution=True,
+                    allow_cached_execution=acceleration_enabled(),
                     cached_cancelled=lambda: bool(original_cancel_check is not None and original_cancel_check())
                         or bool(steer_check is not None and steer_check()) or bool(suspension_check is not None and suspension_check()),
+                    **ultra_generation_options,
                 )
+                from .standard_regional_eligibility import take_standard_contribution
+                standard_contribution = take_standard_contribution(candidate)
             except NativeGenerationSuspended as suspended:
                 return suspend_visible_generation(suspended.cursor, locals(), ledger=branch_ledger, activity=branch_activity,
                     organic=branch_organic, initial=initial_actions, phase="single-pass")
@@ -16175,214 +18386,115 @@ class AdaptiveBrain:
                     "initialActions": initial_actions,
                     "activityActions": list(branch_ledger.actions.values()),
                     "activityOrganic": branch_organic,
+                    **({"standardContribution": standard_contribution} if standard_contribution is not None else {}),
                 }
             )
             live_generation_ledger = branch_ledger
         else:
-            from .best_work import run_best_work
-            from .cooperative_generation import CooperativeNativeGeneration
-
-            def start_branch(specification):
-                # Shared weights are not copied. This lease covers candidate
-                # tokens/ledgers; each private native cache separately uses the
-                # existing working-state pager's real allocation admission.
-                charge = 65536 + 4 * (prompt_ids.numel() + generation_tokens) * prompt_ids.element_size() + internal_memory.numel() * 16
-                try:
-                    lease = self.resource_policy.reserve_ram(charge, "Best Work branch state")
-                except NeuralStateResourcePause:
-                    if specification.ordinary:
-                        raise
-                    return None
-                try:
-                    ledger = NativeActionEmissionLedger.from_suspension_state(
-                        copy.deepcopy(canonical_action_ledger.suspension_state()), turn_id)
-                    initial = copy.deepcopy(proposed_actions)
-                    organic = dict(action_state)
-                    for action in initial:
-                        ledger.register(action, step=-1, phase="pre-speech")
-                    activity = self._generation_activity_callback(
-                        schemas=normalized_tools, input_text=clean, assembly_ids=active_assemblies,
-                        organic_state=organic, action_cue=action_cue, ledger=ledger,
-                        seed=specification.seed, cancel_check=cancel_check, steer_check=steer_check,
-                        suspension_check=suspension_check,
-                        progress_callback=(lambda progress: stream_callback("cognition-progress", {
-                            "phase": "best-work", "active": True, "branch": specification.index,
-                            "ordinary": specification.ordinary, "passes": progress.get("passes", 0),
-                            "elapsedMs": progress.get("elapsedMs", 0.), "concurrency": "cooperative-interleaved",
-                        })) if stream_callback is not None else None,
-                    )
-                    session = CooperativeNativeGeneration(self.decoder, prompt_ids,
-                        memory_bias=internal_memory, max_new_tokens=generation_tokens,
-                        temperature=specification.temperature, top_k=self.config.top_k,
-                        noise=organic_noise * (1.0 + .04 * ponder_steps), seed=specification.seed,
-                        printable_only=True, cancelled=cancel_check, steer_check=steer_check,
-                        activity_callback=activity)
-                    return session, {"ledger": ledger, "initial": initial, "organic": organic}, lease.release
-                except BaseException:
-                    lease.release()
-                    raise
-
-            def finish_branch(specification, session, metadata):
-                tensor, entropies = session.result
-                return {"tensor": tensor, "entropies": entropies, "seed": specification.seed,
-                    "selfNll": -session.mean_log_probability if session.mean_log_probability is not None else None,
-                    "entropy": sum(entropies) / len(entropies) if entropies else 0.,
-                    "backend": "mutable-omni-decoder", "initialActions": metadata["initial"],
-                    "activityActions": list(metadata["ledger"].actions.values()), "activityOrganic": metadata["organic"],
-                    "text": self.tokenizer.decode(tensor[0, prompt_ids.shape[1]:].detach().cpu().tolist()),
-                    "structuralChecks": [{"kind": "tool-argument-schema", "toolId": action.get("toolId"),
-                        "passed": self._materialized_tool_action_matches_schema(normalized_tools, action)}
-                        for action in metadata["ledger"].actions.values() if action.get("kind") == "tool"],
-                    "nativeStopReason": session.stop_reason}
-
-            def sensory_search_boundary():
-                nonlocal internal_memory
-                if sensory_boundary is not None:
-                    received = sensory_boundary.poll(internal_memory, 0)
-                    internal_memory = received.get("memoryBias", internal_memory)
-
-            searched = run_best_work(seed=int(seed), ordinary_temperature=self.config.temperature,
-                normalized_entropy=initial_search_entropy, exploration_budget=self.config.best_work_exploration_branches,
-                start=start_branch, finish=finish_branch,
-                world_boundary=sensory_search_boundary,
-                cancelled=cancel_check or (lambda: False), steered=steer_check or (lambda: False),
-                progress=(lambda progress: stream_callback("cognition-progress", progress)) if stream_callback is not None else None)
-            cancellation_boundary()
-            best_work_trace.update({key: value for key, value in searched.items() if key != "candidates"})
-            if searched["interrupted"] == "steered":
-                private_generation_steered = True
-                self.decoder.last_generation_stop_reason = "steered"
-                candidates = [{"tensor": prompt_ids, "entropies": [], "seed": int(seed),
-                    "selfNll": None, "entropy": 0., "score": None, "temperature": self.config.temperature,
-                    "backend": "mutable-omni-decoder", "initialActions": [], "activityActions": [],
-                    "activityOrganic": dict(action_state), "privateSteered": True}]
-            else:
-                candidates = searched["candidates"]
-                best_work_selected = searched["selected"]
-                for candidate in candidates:
-                    candidate["score"] = candidate["uncalibratedSupport"]
-        branch_count = len(candidates)
-        action_state["branches"] = branch_count
-        if not single_pass_generation:
-            with torch.no_grad(), reply_stage(self, "branch-action-arguments"):
-                action_scores, proposed_actions = self._select_structured_actions(
-                    0.35 * language_action_logits
-                    + 0.65 * internal_action_logits,
-                    schemas=normalized_tools,
-                    input_text=clean,
-                    assembly_ids=active_assemblies,
-                    organic_state=action_state,
-                    supporting_action_logits=(
-                        language_action_logits,
-                        internal_action_logits,
-                    ),
-                    neural_state=action_cue,
-                )
-        if native_ponder_action is not None and native_ponder_trace["activated"]:
-            # The final branch-aware materialization must preserve the
-            # already completed action, not schedule post-response idle
-            # rehearsal or lose evidence of this turn's actual work.
-            proposed_actions = [
-                action for action in proposed_actions
-                if action.get("kind") != "ponder"
-            ]
-            proposed_actions.append(native_ponder_action)
-        selected_branch = 0 if single_pass_generation or private_generation_steered else best_work_selected
+            from .best_work_chat import run_search_chat
+            from .chat_continuation import final_context
+            return run_search_chat(self, final_context(locals()), {
+                "canonicalLedger": canonical_action_ledger.suspension_state(), "actionCue": action_cue,
+                "internalMemory": internal_memory, "organicNoise": organic_noise,
+                "initialSearchEntropy": initial_search_entropy, "ordinaryTemperature": self.config.temperature,
+                "explorationBudget": self.config.best_work_exploration_branches, "topK": self.config.top_k,
+                "refinementPass": 1,
+                "nativePonderAction": native_ponder_action},
+                stream_callback=stream_callback, cancel_check=cancel_check, steer_check=steer_check,
+                tool_observation_provider=tool_observation_provider, sensory_boundary=sensory_boundary,
+                suspension_check=suspension_check, suspend_callback=suspend_callback)
+        # Multi-branch search/replay has its shared resumable owner above.
+        # This remaining path is the already-streamed ordinary candidate.
+        action_state["branches"] = len(candidates)
+        selected_branch = 0
         selected = candidates[selected_branch]
-        generated = selected["tensor"]
-        entropies = selected["entropies"]
-        if not single_pass_generation and not private_generation_steered:
-            self.decoder.last_generation_stop_reason = selected.get("nativeStopReason", "unknown")
-        emission_ledger = live_generation_ledger or canonical_action_ledger
-        proposed_actions = list(emission_ledger.actions.values()) if private_generation_steered else list(selected["activityActions"])
-
-        if stream_callback is not None and not private_generation_steered and not single_pass_generation:
-            for action in selected["initialActions"]:
-                if steer_check is not None and steer_check():
-                    private_generation_steered = True
-                    generated, entropies = prompt_ids, []
-                    self.decoder.last_generation_stop_reason = "steered"
-                    break
-                registered = emission_ledger.register(action, step=-1, phase="pre-speech")
-                if registered is None:
-                    continue
-                emit_registered_action(stream_callback, registered)
-
-            # Candidate selection remains private neural computation.
-            # Replay the chosen deterministic branch once so the visible
-            # stream is exactly the committed response.
-            replay_activity = self._generation_activity_callback(
-                schemas=normalized_tools, input_text=clean,
-                assembly_ids=active_assemblies,
-                organic_state=selected["activityOrganic"],
-                action_cue=action_cue, ledger=emission_ledger,
-                seed=int(selected["seed"]), emit=stream_callback,
-                cancel_check=cancel_check, steer_check=steer_check,
-                self_activity_observer=observe_self_activity,
-                suspension_check=suspension_check,
-                sensory_boundary=sensory_boundary,
-            )
-            try:
-                replayed, replay_entropies = (prompt_ids, []) if private_generation_steered else self.decoder.generate(
-                    prompt_ids,
-                    memory_bias=internal_memory,
-                    max_new_tokens=generation_tokens,
-                    temperature=selected["temperature"],
-                    top_k=self.config.top_k,
-                    noise=organic_noise * (1.0 + 0.04 * ponder_steps),
-                    seed=int(selected["seed"]),
-                    printable_only=True,
-                    token_callback=stream_token,
-                    cancelled=cancel_check,
-                    activity_callback=replay_activity,
-                    steer_check=steer_check,
-                    conditioning_callback=self._generation_observation_callback(tool_observation_provider, experience.get("assembly_id", experience.get("idea_id", "")), sensory_boundary=sensory_boundary)
-                        if tool_observation_provider is not None else None,
-                    suspension_check=suspension_check,
-                )
-            except NativeGenerationSuspended as suspended:
-                return suspend_visible_generation(suspended.cursor, locals(), ledger=emission_ledger, activity=replay_activity,
-                    organic=selected["activityOrganic"], initial=selected["initialActions"], phase="selected-replay")
-            cancellation_boundary()
-            observation_uses = list(getattr(self.decoder, "last_generation_observations", []))
-            comparison_end = prompt_ids.shape[1] + min((int(item["generationStep"]) for item in observation_uses),
-                                                       default=max(replayed.shape[1], generated.shape[1]))
-            replay_matches = torch.equal(replayed[:, :comparison_end], generated[:, :comparison_end]) if observation_uses \
-                else torch.equal(replayed, generated)
-            if getattr(self.decoder, "last_generation_stop_reason", "") != "steered" and not replay_matches:
-                raise RuntimeError(
-                    "deterministic selected-branch replay diverged"
-                )
-            generated = replayed
-            entropies = replay_entropies
-            proposed_actions = list(emission_ledger.actions.values())
+        generated, entropies = selected["tensor"], selected["entropies"]
+        proposed_actions = list(selected["activityActions"])
 
         from .chat_continuation import final_context
         with reply_stage(self, "reply-finalization"):
-            return self._finish_chat_continuation(final_context(locals()), stream_callback=stream_callback, cancel_check=cancel_check)
+            return finalize_self_wait_chat(self, final_context(locals()), stream_callback=stream_callback, cancel_check=cancel_check,
+                suspend_callback=suspend_callback, published_tokens=streamed_token_count)
 
     @diagnostic_call
     @slow_snapshot_lifetime
+    @finalization_source_lifetime
+    @basic_chat_lifetime
+    @standard_action_lifetime
+    @request_tokenization
+    @request_prefix_reuse
     def resume_chat(self, payload, *, stream_callback=None, cancel_check=None, steer_check=None,
                     tool_observation_provider=None, chat_control_callback=None,
                     suspension_check=None, suspend_callback=None):
         """Continue a verified token frontier, never readmit/replay its input."""
+        from .best_work_cleanup import retry_best_work_retirements
+        retry_best_work_retirements(self)
         from .generation_cursor import NativeGenerationSuspended, NativeGenerationCursor
+        from .best_work_frontier import NativeSearchCursor
+        from .chat_finalization import NativeChatFinalizationCursor, is_finalization_continuation
         from .recall_views import RecalledIdSequence
         context, cursor, continuation = payload["context"], payload["cursor"], payload["continuation"]
-        if (not isinstance(cursor, NativeGenerationCursor) or not isinstance(context, dict)
-                or continuation.get("format") != "omni-visible-chat-continuation" or continuation.get("version") != 1
-                or continuation.get("phase") not in {"single-pass", "selected-replay"}):
+        if type(cursor) is NativeChatFinalizationCursor:
+            if not is_finalization_continuation(continuation):
+                raise ValueError("unsupported completed-generation finalization continuation")
+            cursor.require_verified_restoration(self, inherited_session=cursor.inherited_session)
+            if cursor._pending_best_work_end_feedback != (continuation.get("pendingBestWorkEndFeedback") is True):
+                raise ValueError("completed continuation changed its verified Best Work end notice")
+            from .native_audio_chat import observed_input_sha256
+            source = context.get("admitted_human_message") or {"content": context["clean"]}
+            if (context is not cursor.context or observed_input_sha256(source) != cursor.input_sha256):
+                raise ValueError("completed finalization lost its authenticated original input")
+            if self.config.hardware_tier == "ultra-workstation":
+                from .ultra_execution_checkpoint import require_private_rng
+                require_private_rng(payload.get("privateRngOwner"), self.brain_id)
+                if "globalRng" in payload: raise ValueError("Ultra finalization cannot restore process random state")
+            else:
+                from .basic_learning import basic_domain_for_brain
+                if basic_domain_for_brain(self) is not None:
+                    from .basic_execution_state import require_basic_private_rng
+                    require_basic_private_rng(payload.get("privateRngOwner"), self)
+                    if "globalRng" in payload:
+                        raise ValueError("Basic finalization cannot restore process random state")
+            # No sampler, recall, source readmission, activity-clock advance or
+            # global RNG restoration belongs to an already completed sample.
+            from .chat_output_custody import chat_output_finalization_origin
+            origin = chat_output_finalization_origin(self)
+            if origin is not None and cursor.origin is None: cursor.attach_request_origin(origin)
+            if cursor._pending_best_work_end_feedback:
+                # This completed cursor cannot start inference again. The
+                # next admitted model frontier will receive the notice.
+                from .best_work_feedback import defer_best_work_feedback
+                defer_best_work_feedback(self)
+            return cursor.finish(stream_callback=stream_callback, cancel_check=cancel_check)
+        search = isinstance(cursor, NativeSearchCursor)
+        if (not isinstance(context, dict) or not isinstance(continuation, dict) or continuation.get("version") != 1
+                or (search and (continuation.get("format") != "omni-best-work-chat-continuation"
+                    or continuation.get("phase") != "private-search"))
+                or (not search and (not isinstance(cursor, NativeGenerationCursor)
+                    or continuation.get("format") != "omni-visible-chat-continuation"
+                    or continuation.get("phase") not in {"single-pass", "selected-replay"}))):
             raise ValueError("unsupported native chat continuation")
         turn_id = self._validated_chat_turn_id(context["turn_id"])
         from .native_audio_chat import observed_input_sha256
         source_message = context.get("admitted_human_message") or {"content": context["clean"]}
         if observed_input_sha256(source_message) != context["input_sha256"]:
             raise ValueError("native continuation lost its admitted input identity")
-        from .execution_rng import restore_execution_rng
-        restore_execution_rng(payload["globalRng"], self.device)
+        if self.config.hardware_tier == "ultra-workstation":
+            from .ultra_execution_checkpoint import require_private_rng
+            require_private_rng(payload.get("privateRngOwner"), self.brain_id)
+            if "globalRng" in payload:
+                raise ValueError("Ultra continuation cannot restore process-wide random state")
+        else:
+            from .basic_learning import basic_domain_for_brain
+            if basic_domain_for_brain(self) is not None:
+                from .basic_execution_state import require_basic_private_rng
+                require_basic_private_rng(payload.get("privateRngOwner"), self)
+                if "globalRng" in payload:
+                    raise ValueError("Basic continuation cannot restore process-wide random state")
+            else:
+                from .execution_rng import restore_execution_rng
+                restore_execution_rng(payload["globalRng"], self.device)
         self._activity_now()
-        ledger = NativeActionEmissionLedger.from_suspension_state(continuation["ledger"], turn_id)
         assemblies = RecalledIdSequence(context["recalled"], prefix=str(context["experience"].get("assembly_id", context["experience"]["idea_id"])))
         assemblies.source_turn_id = turn_id
         original_cancel = cancel_check
@@ -16398,6 +18510,15 @@ class AdaptiveBrain:
         sensory_boundary = SensoryTurnBoundary(tool_observation_provider,
             context["experience"].get("assembly_id", context["experience"].get("idea_id", ""))) if callable(
                 getattr(tool_observation_provider, "live_sensory_conditioning", None)) else None
+        if search:
+            from .best_work_chat import run_search_chat
+            cursor.validate()
+            context["generation_started_at"] = time.perf_counter() - continuation["generationElapsedSeconds"]
+            return run_search_chat(self, context, continuation["state"], restored=cursor,
+                stream_callback=stream_callback, cancel_check=cancel_check, steer_check=steer_check,
+                tool_observation_provider=tool_observation_provider, sensory_boundary=sensory_boundary,
+                suspension_check=suspension_check, suspend_callback=suspend_callback)
+        ledger = NativeActionEmissionLedger.from_suspension_state(continuation["ledger"], turn_id)
         def observe(vector, observation):
             prior = context["ponder_activity_vector"]
             current = vector.detach()
@@ -16407,7 +18528,26 @@ class AdaptiveBrain:
             assembly_ids=assemblies, organic_state=continuation["organic"], action_cue=continuation["actionCue"], ledger=ledger,
             seed=cursor.options["seed"], cancel_check=cancel_check, steer_check=steer_check,
             emit=stream_callback, self_activity_observer=observe, continuation_state=continuation["activity"],
-            suspension_check=suspension_check, sensory_boundary=sensory_boundary)
+            suspension_check=suspension_check, sensory_boundary=sensory_boundary,
+            selected_replay=continuation["phase"] == "selected-replay",
+            allow_best_work_ponder=continuation["phase"] == "single-pass" or "bestWorkEffect" in continuation["activity"])
+        if "bestWorkDirections" in continuation["activity"]:
+            from .chat_branch_steering import restore_selected_best_work_directions
+            restore_selected_best_work_directions(self, activity, continuation["activity"]["bestWorkDirections"])
+        selected_effect = getattr(activity, "best_work_effect_boundary", None)
+        witness = None
+        if continuation["phase"] == "selected-replay" and selected_effect is not None:
+            from .best_work_boundary import SelectedReplayWitness, validate_ponder_points
+            selected_candidate = context["candidates"][context["selected_branch"]]
+            if selected_effect.ponder_points != validate_ponder_points(selected_candidate.get("ponderPoints", ())):
+                raise ValueError("selected Ponder replay changed its winning candidate proof")
+            point = selected_effect.ponder_conditioned_point
+            if point is not None and not any(action.get("kind") == "ponder" and action.get("actionId") == point["actionId"]
+                    and action.get("selectionStep") == point["selectionStep"] for action in ledger.actions.values()):
+                raise ValueError("selected Ponder replay lost its actual accepted action")
+            witness = SelectedReplayWitness(selected_effect, context["prompt_ids"],
+                selected_candidate["tensor"],
+                equal=torch.equal, retained=cursor.generated, emission_end=cursor.emission_start)
         started = time.perf_counter()
         context["generation_started_at"] = started - continuation["generationElapsedSeconds"]
         streamed = continuation["streamedTokens"]
@@ -16417,6 +18557,7 @@ class AdaptiveBrain:
             if stream_callback is None:
                 return
             ids = token.reshape(-1).tolist()
+            if witness is not None: witness.record_visible(ids, step)
             streamed += len(ids)
             elapsed = continuation["streamElapsedSeconds"] + max(0., time.perf_counter() - started)
             if first_tokens == 0:
@@ -16424,6 +18565,19 @@ class AdaptiveBrain:
             stream_callback("token", {"delta": self.tokenizer.decode(ids), "step": int(step), "entropy": float(entropy),
                 "outputTokens": streamed, "outputElapsedMs": elapsed * 1000.,
                 "tokensPerSecond": (streamed - first_tokens) / elapsed if elapsed > 0 else None})
+        ultra_generation_options = {}
+        if context.get("ultra_working_source") is not None:
+            from .ultra_working_continuation import resolve_working_source
+            ultra_generation_options["_ultra_working_source"] = resolve_working_source(self,
+                context["ultra_working_source"], context["prompt_ids"])
+        if continuation["activity"].get("pendingBestWorkEndFeedback") is True:
+            from .best_work_feedback import defer_best_work_feedback
+            defer_best_work_feedback(self)
+        def defer_stopped_replay_end():
+            if (continuation["phase"] == "selected-replay" and context["best_work_trace"].get("searchActivated") is True
+                    and not getattr(activity, "best_work_end_feedback_delivered", lambda: False)()):
+                from .best_work_feedback import defer_best_work_feedback
+                defer_best_work_feedback(self)
         try:
             generated, entropies = self.decoder.generate(context["prompt_ids"],
                 memory_bias=cursor.memory_bias, max_new_tokens=cursor.token_budget,
@@ -16433,7 +18587,11 @@ class AdaptiveBrain:
                 token_callback=stream_token if stream_callback is not None else None,
                 conditioning_callback=self._generation_observation_callback(tool_observation_provider,
                     context["experience"].get("assembly_id", context["experience"].get("idea_id", "")), sensory_boundary=sensory_boundary) if tool_observation_provider is not None else None,
-                suspension_check=suspension_check, resume_cursor=cursor)
+                suspension_check=suspension_check, resume_cursor=cursor,
+                **ultra_generation_options,
+                **({"layer_loop": cursor.options["layer_loop"]} if cursor.options.get("layer_loop") is not None else {}))
+            from .standard_regional_eligibility import take_standard_contribution
+            standard_contribution = take_standard_contribution(generated)
         except NativeGenerationSuspended as suspended:
             if suspend_callback is None:
                 suspended.cursor.close()
@@ -16447,6 +18605,14 @@ class AdaptiveBrain:
             finally:
                 suspended.cursor.close()
                 self.decoder.train(context["decoder_training_before_generation"])
+        except ChatGenerationCancelled:
+            defer_stopped_replay_end()
+            raise
+        if continuation["phase"] == "selected-replay" and self.decoder.last_generation_stop_reason == "cancelled":
+            # The retained winner is intentionally truncated by Stop, not a
+            # replay mismatch. Keep its end notice for real future work.
+            defer_stopped_replay_end()
+            raise ChatGenerationCancelled("chat generation was cancelled")
         context["generated"], context["entropies"] = generated, entropies
         context["proposed_actions"] = list(ledger.actions.values())
         if continuation["phase"] == "single-pass":
@@ -16456,19 +18622,106 @@ class AdaptiveBrain:
                 "selfNll": None, "entropy": sum(entropies) / len(entropies) if entropies else 0., "score": None,
                 "temperature": cursor.options["temperature"], "backend": "mutable-omni-decoder",
                 "initialActions": continuation["initialActions"], "activityActions": list(ledger.actions.values()),
-                "activityOrganic": continuation["organic"]}]
+                "activityOrganic": continuation["organic"],
+                **({"standardContribution": standard_contribution} if standard_contribution is not None else {})}]
         else:
             selected = context["candidates"][context["selected_branch"]]
-            observations = list(getattr(self.decoder, "last_generation_observations", []))
-            end = context["prompt_ids"].shape[1] + min((int(item["generationStep"]) for item in observations),
-                default=max(generated.shape[1], selected["tensor"].shape[1]))
-            matches = torch.equal(generated[:, :end], selected["tensor"][:, :end]) if observations else torch.equal(generated, selected["tensor"])
+            if standard_contribution is not None: selected["standardContribution"] = standard_contribution
+            from .best_work_chat import selected_replay_prefix_length
+            end = selected_replay_prefix_length(self.decoder, context["prompt_ids"], generated, selected["tensor"],
+                token_budget=context["generation_tokens"], selected_effect=selected_effect)
+            if selected_effect is not None and selected_effect.action is not None:
+                effect_end = int(selected["tensor"].shape[1])
+                if (not selected_effect.allows_changed_suffix and (end is None or end >= effect_end)
+                        and self.decoder.last_generation_stop_reason != "steered"):
+                    raise RuntimeError("Best Work selected replay did not reach its chosen action")
+                end = effect_end if end is None else min(end, effect_end)
+            matches = (torch.equal(generated[:, :end], selected["tensor"][:, :end]) if end is not None
+                else torch.equal(generated, selected["tensor"]))
             if self.decoder.last_generation_stop_reason != "steered" and not matches:
                 raise RuntimeError("deterministic selected-branch resume diverged")
-        return self._finish_chat_continuation(context, stream_callback=stream_callback, cancel_check=cancel_check)
+            if context["best_work_trace"].get("searchActivated") is True:
+                from .best_work_feedback import finish_text_best_work_feedback
+                with reply_stage(self, "best-work-feedback"):
+                    finish_text_best_work_feedback(self, cursor.memory_bias, activity,
+                        interrupted=self.decoder.last_generation_stop_reason in {"steered", "cancelled", "self-wait"})
+        return finalize_self_wait_chat(self, context, stream_callback=stream_callback, cancel_check=cancel_check,
+            suspend_callback=suspend_callback, published_tokens=streamed)
 
-    def _finish_chat_continuation(self, context, *, stream_callback=None, cancel_check=None):
+    def _finish_chat_continuation(self, context, *, stream_callback=None, cancel_check=None,
+            _ultra_source_participant=None, _ultra_inherited_finish=None,
+            _chat_finalization_cursor=None, _chat_finalization_published_tokens=0):
         """One finalization implementation for uninterrupted and restored turns."""
+        # Resolve reader flags and close this gate in one snapshot. A Steer
+        # cannot land between a separate priority check and quiet acceptance.
+        quiet = finish_chat_self_wait(include_explicit=True)
+        if quiet is not None:
+            if quiet[2] == "cancelled":
+                raise ChatGenerationCancelled("chat generation was cancelled")
+            if quiet[2] == "steered":
+                self.decoder.last_generation_stop_reason = "steered"
+                self.decoder.last_generation_self_wait_id = None
+            elif quiet[2] == "suspended":
+                # Fresh/resumed/search callers resolve this before admission
+                # through finalize_self_wait_chat's original Source callback.
+                raise RuntimeError("superseding suspension requires its original unadmitted finalization boundary")
+            else:
+                self.decoder.last_generation_stop_reason = "self-wait"
+                self.decoder.last_generation_self_wait_id = quiet[0]
+                context["proposed_actions"] = [action for action in context["proposed_actions"]
+                    if action.get("actionId") in quiet[1]]
+        native_session = self.__dict__.get("_ultra_inherited_execution_session")
+        if native_session is not None:
+            from .ultra_connected_execution import UltraInheritedExecutionSession
+            if type(native_session) is not UltraInheritedExecutionSession:
+                raise ValueError("inherited finalization has no exact actual native source session")
+            if _ultra_inherited_finish is None:
+                return native_session.finish(context, stream_callback=stream_callback, cancel_check=cancel_check,
+                    _chat_finalization_cursor=_chat_finalization_cursor,
+                    _chat_finalization_published_tokens=_chat_finalization_published_tokens)
+            expected_participant = native_session.require_finish(self, _ultra_inherited_finish)
+            if _ultra_source_participant is not expected_participant:
+                raise ValueError("inherited finalization changed its exact local source participant")
+            _ultra_source_participant.require(self)
+        elif _ultra_inherited_finish is not None or _ultra_source_participant is not None:
+            raise ValueError("native finalization source capability has no actual inherited session")
+        from .chat_finalization import NativeChatFinalizationCursor, capture_chat_finalization_cursor
+        from .chat_output_custody import chat_output_materialization, chat_output_finalization_origin
+        if _chat_finalization_cursor is not None:
+            if type(_chat_finalization_cursor) is not NativeChatFinalizationCursor:
+                raise ValueError("chat finisher has an untyped original frontier")
+            cursor = _chat_finalization_cursor.require(self, context)
+        else:
+            cursor = capture_chat_finalization_cursor(self, context,
+                published_tokens=_chat_finalization_published_tokens, inherited_session=native_session)
+        with chat_output_materialization(self, context, inherited_finish=cursor.inherited_session,
+                finalization_cursor=cursor) as permit:
+            # A zero-token yield has no experience to admit or checkpoint to
+            # publish. Do not create an empty pending Basic operation for it.
+            has_output = (context["generated"].shape[1] > context["prompt_ids"].shape[1]
+                or getattr(self.decoder, "last_generation_stop_reason", None) == "self-wait")
+            with cursor.finishing(self, context):
+                with (basic_operation_scope(self) if has_output else nullcontext()):
+                    result = AdaptiveBrain._finish_chat_admitted(self, context, stream_callback=stream_callback, cancel_check=cancel_check,
+                        _ultra_source_participant=_ultra_source_participant)
+                if result.get("turnCommitted") is True:
+                    from .execution_checkpoint import ordinary_completion_owner
+                    ordinary_completion = ordinary_completion_owner(cursor)
+                    if ordinary_completion is not None:
+                        ordinary_completion.acknowledge_completion_result()
+                    else:
+                        permit.materialized(result)
+                        cursor.materialized(result)
+                else:
+                    permit.uncommitted_yield(result)
+                    cursor.uncommitted_yield(result)
+        if cursor.inherited_session is None and chat_output_finalization_origin(self) is None:
+            cursor.close()
+        return result
+
+    def _finish_chat_admitted(self, context, *, stream_callback=None, cancel_check=None,
+            _ultra_source_participant=None):
+        """Original finisher body; the exact completed frontier is admitted first."""
         action_scores = context['action_scores']
         action_state = context['action_state']
         admitted_human_message = context['admitted_human_message']
@@ -16521,6 +18774,15 @@ class AdaptiveBrain:
         working_memory_used = context['working_memory_used']
         working_model = context['working_model']
 
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_action_outcome import publish_prediction
+            for selected_action in proposed_actions:
+                if selected_action.get("ultraPrediction") is None and isinstance(selected_action.get("toolId"), str):
+                    publish_prediction(self, selected_action, self._idea_model_vector(cue), turn_id=turn_id)
+        from .standard_action_selection import publish_registered_selection
+        for selected_action in proposed_actions:
+            publish_registered_selection(self, selected_action, turn_id=turn_id)
+
         def cancellation_boundary():
             pressure = getattr(getattr(self, "resource_policy", None), "check_active_pressure", None)
             if callable(pressure):
@@ -16530,18 +18792,23 @@ class AdaptiveBrain:
 
         def commit_fast_experience():
             self.memory.record_recall_activity(recalled)
-            return self.learn_experience(clean, kind="experience", source="conversation", source_label="chat", steps=0, importance=0.7)
+            return self.learn_experience(clean, kind="experience", source="conversation", source_label="chat", steps=0, importance=0.7,
+                **({"_ultra_source_participant": _ultra_source_participant} if _ultra_source_participant is not None else {}))
 
         new_ids = generated[
             0, prompt_ids.shape[1] :
         ].detach().cpu().tolist()
         generated_token_count = len(new_ids)
         decoder_stop_reason = str(getattr(self.decoder, "last_generation_stop_reason", "unknown"))
+        self_wait_id = getattr(self.decoder, "last_generation_self_wait_id", None) if decoder_stop_reason == "self-wait" else None
+        if decoder_stop_reason == "self-wait" and not self_wait_id:
+            raise ValueError("quiet self-wait lost its authenticated Main receipt")
         completion = generation_completion(
             new_ids, self.tokenizer.decode,
             stopped_by_steer=decoder_stop_reason == "steered",
             private_steered=private_generation_steered,
             native_stopped=decoder_stop_reason == "native-action-stop",
+            self_wait=self_wait_id is not None,
         )
         steered = bool(completion["steered"])
         native_stopped = bool(completion["nativeStopped"])
@@ -16560,14 +18827,15 @@ class AdaptiveBrain:
         response = completion["text"]
 
         observed_generation_end = (
-            "steered" if steered else "native-action-stop" if native_stopped else "token-budget"
-            if generated_token_count >= generation_tokens
+            "self-wait" if self_wait_id is not None else "steered" if steered else "native-action-stop" if native_stopped else "token-budget"
+            if generation_tokens is not None and (decoder_stop_reason == "token-budget"
+                or generated_token_count >= generation_tokens and decoder_stop_reason != "learned-boundary")
             else "learned-boundary"
         )
         generation_stop_reason = "no-reply" if no_reply else observed_generation_end
         generation_budget_truncated = bool(
             observed_generation_end == "token-budget"
-            and generated_token_count >= generation_tokens
+            and generation_tokens is not None
         )
 
         if stream_callback is not None:
@@ -16624,6 +18892,7 @@ class AdaptiveBrain:
                 source_label="self-response",
                 steps=0,
                 importance=0.35,
+                **({"_ultra_source_participant": _ultra_source_participant} if _ultra_source_participant is not None else {}),
             )
         own_ponder_training = None
         if ponder_activity_vector is not None and ponder_activity_passes > 0:
@@ -16656,12 +18925,25 @@ class AdaptiveBrain:
         cortical_parameter_checksum_before = None
         cortical_parameter_checksum_after = None
         if slow_mutation_requested:
+            from .basic_learning import basic_domain_for_brain, basic_operation_snapshot
+            basic_domain = basic_domain_for_brain(self)
+            basic_phase_snapshot = basic_operation_snapshot(basic_domain) if basic_domain is not None else None
+            if basic_domain is not None and basic_phase_snapshot is None:
+                raise RuntimeError("Basic reply learning requires its original fast-admission operation")
             cortical_parameter_checksum_before = (
                 self._cortical_parameter_checksum()
             )
-            slow_snapshot = self._snapshot_slow_transaction_state()
+            # Basic's fast memory, routing, and slow objectives share one
+            # packed beforeimage and private RNG. A legacy slow-only snapshot
+            # would omit those owners and capture the unrelated global RNG.
+            slow_snapshot = None if basic_phase_snapshot is not None else self._snapshot_slow_transaction_state()
             pre_slow_training = copy.deepcopy(experience["training"])
-            slow_parameter_checksum_before = str(slow_snapshot["checksum"])
+            if slow_snapshot is not None:
+                slow_parameter_checksum_before = str(slow_snapshot["checksum"])
+            basic_slow_subphase = None
+            if basic_phase_snapshot is not None:
+                from .basic_slow_subphase import begin_basic_slow_subphase
+                basic_slow_subphase = begin_basic_slow_subphase(self)
             try:
                 slow_mutation_stage = "experience-learning"
                 experience["training"] = self._optimize_experience(
@@ -16749,14 +19031,33 @@ class AdaptiveBrain:
                         raise RuntimeError(
                             "native action retention rejected the slow mutation"
                         )
+                if basic_slow_subphase is not None:
+                    # Local slow acceptance is not Root/turn publication. S0
+                    # remains with the same early operation until actual Save.
+                    basic_slow_subphase.accept()
                 slow_mutation_stage = "committed"
                 slow_mutation_applied = True
             except Exception as error:
+                if basic_phase_snapshot is not None:
+                    from .basic_slow_subphase import (is_basic_retention_margin_shortfall,
+                        require_basic_slow_disposition)
+                    if (basic_slow_subphase is None
+                            or not is_basic_retention_margin_shortfall(error, basic_slow_subphase)):
+                        # Real errors/unknown cleanup still reach the original
+                        # complete Root; no claimed slow-only recovery.
+                        raise
                 failure_stage = slow_mutation_stage
                 failed_training = copy.deepcopy(experience["training"])
                 failed_pair_training = copy.deepcopy(pair_training)
                 failed_calibration = copy.deepcopy(action_calibration)
-                self._restore_slow_transaction_state(slow_snapshot)
+                if basic_slow_subphase is not None:
+                    receipt = basic_slow_subphase.reject(error)
+                    require_basic_slow_disposition(receipt, basic_slow_subphase, rejected=True)
+                    failed_calibration = {**error.report, "calibrated": False, "rolledBack": True,
+                        "steps": 0, "applied": False, "actualRoutePreserved": False,
+                        "failureType": type(error).__name__, "failure": str(error)[:240]}
+                else:
+                    self._restore_slow_transaction_state(slow_snapshot)
                 if failure_stage == "action-retention":
                     # The neural mutation is atomic, but its failed validation
                     # remains an auditable event rather than disappearing with
@@ -16795,6 +19096,8 @@ class AdaptiveBrain:
                         "failureType": type(error).__name__,
                         "failure": str(error)[:240],
                     }
+            finally:
+                finish_native_slow_execution(slow_snapshot)
             slow_parameter_checksum_after = self._slow_parameter_checksum()
             cortical_parameter_checksum_after = (
                 self._cortical_parameter_checksum()
@@ -16829,6 +19132,7 @@ class AdaptiveBrain:
             "attention_epoch": self._attention_epoch(),
             **({"turn_id": turn_id} if turn_id else {}),
             **({"ponder_self_reports": copy.deepcopy(ponder_self_reports)} if ponder_self_reports else {}),
+            **({"self_wait_id": self_wait_id} if self_wait_id is not None else {}),
         }
         if disposition:
             if admitted_human_message is None:
@@ -16857,6 +19161,9 @@ class AdaptiveBrain:
                     human_message_id=str(assistant_message["id"]),
                     experience=own_training, evidence_role="brain",
                 )
+        if context.get("ultra_working_source") is not None:
+            from .ultra_working_continuation import complete_working_turn
+            complete_working_turn(self, context["ultra_working_source"], generated, prompt_ids, human=clean, response=response)
         self._append_recent_dialogue(
             clean, response,
             afterimage_id=str(experience["memory_settling"].get("afterimageId", "")),
@@ -17118,6 +19425,7 @@ class AdaptiveBrain:
             ],
             "generation_stop_reason": generation_stop_reason,
             "generation_decoder_stop_reason": decoder_stop_reason,
+            **({"self_wait_id": self_wait_id} if self_wait_id is not None else {}),
             "generation_no_reply_reason": completion.get("noReplyReason"),
             "public_reply_text_binding": completion.get("publicTextBinding"),
             "generation_printable_text_characters": sum(
@@ -17151,7 +19459,7 @@ class AdaptiveBrain:
             "parameter_checksum_before": before_checksum,
             "parameter_checksum_after": after_checksum,
             "parameter_delta_norm": delta_norm,
-            "parameter_delta_scope": dict(ParameterDeltaJournal.scope),
+            "parameter_delta_scope": dict(self._parameter_diagnostic_scope()),
             "core_parameter_delta_norm": delta_norm,
             "substrate_parameter_delta_norm": None,
             "substrate_parameter_delta_measured": False,
@@ -17222,6 +19530,7 @@ class AdaptiveBrain:
             ),
             "ponder": dict(native_ponder_trace),
             "ponder_self_reports": copy.deepcopy(ponder_self_reports),
+            "exact_memory_context": copy.deepcopy(getattr(self.decoder, "last_generation_exact_memory_context", [])),
             "ponder_steps": ponder_steps,
             "ponder_factors": ponder_factors,
             "organic_state": action_state,
@@ -17265,6 +19574,9 @@ class AdaptiveBrain:
                     "verification": candidate.get("verification"),
                     "backend": candidate.get("backend"),
                     "quality": candidate.get("quality"),
+                    **({"layerLoop": candidate["layerLoop"],
+                        "layerLoopEvidence": candidate.get("layerLoopEvidence")}
+                        if candidate.get("layerLoop") is not None else {}),
                 }
                 for index, candidate in enumerate(candidates)
             ],
@@ -17310,6 +19622,7 @@ class AdaptiveBrain:
                 "committedAt": _iso_now(),
                 **({"inputProvenance": input_provenance} if input_provenance is not None else {}),
                 **({"nativeAudioInput": native_audio_receipt} if native_audio_receipt is not None else {}),
+                **({"selfWaitId": self_wait_id} if self_wait_id is not None else {}),
             }
             self.completed_chat_turns.append(turn_receipt)
             if no_reply:
@@ -17319,17 +19632,76 @@ class AdaptiveBrain:
             self.completed_chat_turns = self.completed_chat_turns[
                 -COMPLETED_CHAT_TURN_RECEIPTS:
             ]
+        ordinary_completion = None
         try:
-            self._save_observed_neural_boundary(response_boundary_checksum, turn_id or str(user_message["id"]))
+            from .standard_connected_learning import has_standard_learning_owners
+            if has_standard_learning_owners(self.decoder):
+                contribution = candidates[selected_branch].get("standardContribution")
+                if contribution is not None:
+                    # This is the FINAL assistant payload: no-reply/steering
+                    # markers above are now fixed. Append only this actual
+                    # observed row under the existing turn/root rollback head;
+                    # later save.backfill must see byte-identical same-ID data.
+                    self.conversation.append("message", (assistant_message,))
+                    from .standard_regional_feedback import publish_selected_eligibility
+                    reference = publish_selected_eligibility(self, contribution, generated, assistant_message, trace)
+                    if reference is not None: trace["standardEligibility"] = reference
+            result = {
+                "brainId": self.brain_id,
+                "text": response,
+                "response": response,
+                "content": response,
+                "publicTextBinding": completion.get("publicTextBinding"),
+                "humanMessage": user_message,
+                "message": assistant_message,
+                "trace": trace,
+                "availableToolIds": trace["available_tool_ids"],
+                "actions": proposed_actions,
+                "turnReceipt": dict(turn_receipt) if turn_receipt is not None else None,
+                "turnCommitted": True,
+                "idempotentCompletion": False,
+                "steered": steered,
+                "nativeStopped": native_stopped,
+                "noReply": no_reply,
+            }
+            from .execution_checkpoint import stage_ordinary_completion_result
+            ordinary_completion = stage_ordinary_completion_result(self, context, result)
+            if _ultra_source_participant is not None:
+                _ultra_source_participant.save_observed(self, response_boundary_checksum, turn_id or str(user_message["id"]))
+            else:
+                self._save_observed_neural_boundary(response_boundary_checksum, turn_id or str(user_message["id"]))
         except Exception:
-            if turn_receipt is not None:
+            if ordinary_completion is None:
+                from .execution_checkpoint import ordinary_completion_owner
+                from .chat_finalization import _SLOT as finalization_slot
+                ordinary_completion = ordinary_completion_owner(self.__dict__.get(finalization_slot))
+            if turn_receipt is not None and ordinary_completion is None:
                 self.completed_chat_turns = [
                     value
                     for value in self.completed_chat_turns
                     if value is not turn_receipt
                 ]
             raise
+        if ordinary_completion is not None:
+            return ordinary_completion.finish_completion_metadata(result)
+        return self._finish_chat_result_metadata(result)
+
+    def _finish_chat_result_metadata(self, result):
+        """Metadata-only suffix of the SAME already learned result.
+
+        The restored ordinary finisher may retry this suffix after its actual
+        Root observer is selected. No learning, Save, tokens or effects recur.
+        """
+        from .execution_checkpoint import ordinary_completion_owner
+        from .chat_finalization import _SLOT as finalization_slot
+        owner = ordinary_completion_owner(self.__dict__.get(finalization_slot))
+        if owner is not None:
+            state = owner._ordinary_completion
+            owner.require_completion_custody(state["scope"], state["permit"])
+            if state["result"] is not result: raise ValueError("metadata suffix changed its original admitted result")
+        trace = result["trace"]
         runtime_card = self.runtime_card()
+        if owner is not None: owner.require_completion_custody(state["scope"], state["permit"])
         runtime_card["available_tool_ids"] = trace["available_tool_ids"]
         runtime_card["tool_schema_channel"] = trace["tool_schema_channel"]
         runtime_card["tool_schema_text_injected"] = False
@@ -17340,28 +19712,10 @@ class AdaptiveBrain:
             "scope": trace["generation_measurement_scope"],
             "cacheMode": trace["generation_cache_mode"],
         }
-        return {
-            "brainId": self.brain_id,
-            "text": response,
-            "response": response,
-            "content": response,
-            "publicTextBinding": completion.get("publicTextBinding"),
-            "humanMessage": user_message,
-            "message": assistant_message,
-            "trace": trace,
-            "metrics": self.metrics(),
-            "runtimeCard": runtime_card,
-            "availableToolIds": trace["available_tool_ids"],
-            "actions": proposed_actions,
-            "turnReceipt": (
-                dict(turn_receipt) if turn_receipt is not None else None
-            ),
-            "turnCommitted": True,
-            "idempotentCompletion": False,
-            "steered": steered,
-            "nativeStopped": native_stopped,
-            "noReply": no_reply,
-        }
+        metrics = self.metrics()
+        if owner is not None: owner.require_completion_custody(state["scope"], state["permit"])
+        result["metrics"], result["runtimeCard"] = metrics, runtime_card
+        return result
 
     @torch.no_grad()
     def _evaluate_experience(
@@ -17414,7 +19768,34 @@ class AdaptiveBrain:
                 if hasattr(module, "_pending_stability_events"):
                     module._pending_stability_events = 0
 
+    def _save_training_candidate_core(self, candidate_dir: Path) -> None:
+        """Stream packed candidate owners without a second model-sized heap.
+
+        The persisted candidate is recovery evidence, not a floating learned
+        master. Charge its shared-pool storage and bounded transfer/header RAM
+        before the safe-tensor writer creates its private temporary file.
+        """
+        from .bounded_tensor_io import atomic_save_tensors_bounded, TRANSFER_BYTES
+
+        self._check_neural_learning_boundary("slow-training-candidate-save")
+        tensors = self._core_tensors()  # state views, never CPU clones
+        metadata_bytes = admit_snapshot_metadata(
+            self.resource_policy, tensors, "slow training candidate header"
+        )
+        storage_bytes = sum(value.numel() * value.element_size() for value in tensors.values()) + metadata_bytes
+        with self.resource_policy.reserve_ram(
+            2 * TRANSFER_BYTES + metadata_bytes, "slow training candidate bounded transfer"
+        ), self.resource_policy.reserve_spill(storage_bytes, "slow training candidate core") as lease:
+            atomic_save_tensors_bounded(
+                candidate_dir / "core.safetensors", tensors,
+                metadata={"status": "candidate", "brain_id": self.brain_id},
+                cancelled=getattr(self, "_learning_cancel_check", None),
+                on_chunk=lambda *_: self._check_neural_learning_boundary("slow-training-candidate-save"),
+                spill_lease=lease,
+            )
+
     @outer_learning_phase("slow-candidate")
+    @slow_snapshot_lifetime
     def train(
         self,
         texts: Optional[Sequence[str]] = None,
@@ -17489,21 +19870,16 @@ class AdaptiveBrain:
                     "trainingResourcePlan": training_plan,
                 },
             )
-        self._ensure_optimizer_resident()
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            from .basic_slow_learning import train_basic_candidate
+            return train_basic_candidate(self, samples, epochs, learning_rate, training_plan, progress)
         before = self.parameter_checksum()
-        training_steps_before = self.counters["training_steps"]
-        optimizer_backup = _clone_state_to_cpu(self._optimizer.state_dict())
-        backup = {
-            key: value.detach().cpu().clone()
-            for key, value in self._core_tensors().items()
-        }
-        stability_backup = self._stability_copy()
+        # Reuse the native first-original-byte journal and disk-backed control
+        # snapshot. Include all native owners because stability bookkeeping
+        # visits them too; no full core/optimizer/stability CPU clone is held.
+        rollback = self._snapshot_slow_transaction_state(modules=self._ternary_export_roots())
         replay_length = len(self.replay)
-        baseline_losses = [
-            self._evaluate_experience(sample, self.memory.vector_for_text(sample))
-            for sample in samples
-        ]
-        baseline_loss = sum(baseline_losses) / len(baseline_losses)
         losses: List[float] = []
         sequence_tokens = int(training_plan["windowTokens"])
         window_stride = max(1, sequence_tokens - 1)
@@ -17517,26 +19893,37 @@ class AdaptiveBrain:
         total = epochs * windows_per_epoch
         completed = 0
         optimizer_steps = 0
-        optimizer = (
-            self._new_optimizer(learning_rate)
-            if learning_rate is not None
-            else self._optimizer
-        )
-        if optimizer is self._optimizer:
-            self._ensure_optimizer_resident()
         physical_batch = max(
             1, int(training_plan["physicalBatchRecords"])
         )
         accumulation = max(1, int(training_plan["gradientAccumulation"]))
         effective_batch = physical_batch * accumulation
-        candidate_id, candidate_dir = self._begin_candidate("slow-training")
+        candidate_dir = None
         promoted = False
         rejection = ""
         try:
+            optimizer = (
+                self._new_optimizer(learning_rate)
+                if learning_rate is not None
+                else self._optimizer
+            )
+            if optimizer is self._optimizer:
+                self._ensure_optimizer_resident()
+            candidate_id, candidate_dir = self._begin_candidate("slow-training")
+            baseline_losses = [
+                self._evaluate_experience(sample, self.memory.vector_for_text(sample))
+                for sample in samples
+            ]
+            baseline_loss = sum(baseline_losses) / len(baseline_losses)
             self.decoder.train()
             self.memory_bridge.train()
             self.idea_adapter.train()
             self.liquid.train()
+            from .standard_connected_learning import has_standard_learning_owners
+            standard_learning = has_standard_learning_owners(self.decoder)
+            if standard_learning:
+                from .standard_regional_learning import standard_regional_learning_batch, source_identity
+                regional_source_sha256 = source_identity(samples, policy=self.resource_policy)
             for _ in range(epochs):
                 def epoch_units():
                     for sample in samples:
@@ -17572,47 +19959,49 @@ class AdaptiveBrain:
                     ]
                     if optimizer is self._optimizer:
                         self._ensure_optimizer_resident()
-                    optimizer.zero_grad(set_to_none=True)
-                    for micro_batch in micro_batches:
-                        self._check_neural_learning_boundary("slow-training-microbatch")
-                        token_windows = [
-                            item[0] for item in micro_batch
-                        ]
-                        vectors = [item[1] for item in micro_batch]
-                        loss, measurements = self._experience_ids_batch_loss(
-                            token_windows, vectors
-                        )
-                        (loss / float(len(micro_batches))).backward()
-                        losses.append(measurements["loss"])
-                        # The default training admission importance is 1.0,
-                        # so every vector in this existing physical microbatch
-                        # is already selected. Keep the candidate rollback and
-                        # progress/cancellation boundary at the microbatch.
-                        self._append_selected_replay_batch(
-                            self._idea_model_vector(vector) for vector in vectors
-                        )
-                        completed += len(micro_batch)
-                        if progress is not None:
-                            progress(
-                                completed / float(total),
-                                "Training candidate",
-                                {
-                                    "resourceReadings": self.resource_policy.status(
-                                        estimated_write_bytes=next_checkpoint_bytes
-                                    )
-                                },
+                    with (standard_regional_learning_batch(self, source_sha256=regional_source_sha256)
+                            if standard_learning else nullcontext()):
+                        optimizer.zero_grad(set_to_none=True)
+                        for micro_batch in micro_batches:
+                            self._check_neural_learning_boundary("slow-training-microbatch")
+                            token_windows = [
+                                item[0] for item in micro_batch
+                            ]
+                            vectors = [item[1] for item in micro_batch]
+                            loss, measurements = self._experience_ids_batch_loss(
+                                token_windows, vectors
                             )
-                    self._accumulate_slow_importance()
-                    parameters = [
-                        parameter
-                        for group_record in optimizer.param_groups
-                        for parameter in group_record["params"]
-                        if parameter.grad is not None
-                    ]
-                    torch.nn.utils.clip_grad_norm_(
-                        parameters, self.config.grad_clip
-                    )
-                    optimizer.step()
+                            (loss / float(len(micro_batches))).backward()
+                            losses.append(measurements["loss"])
+                            # The default training admission importance is 1.0,
+                            # so every vector in this existing physical microbatch
+                            # is already selected. Keep the candidate rollback and
+                            # progress/cancellation boundary at the microbatch.
+                            self._append_selected_replay_batch(
+                                self._idea_model_vector(vector) for vector in vectors
+                            )
+                            completed += len(micro_batch)
+                            if progress is not None:
+                                progress(
+                                    completed / float(total),
+                                    "Training candidate",
+                                    {
+                                        "resourceReadings": self.resource_policy.status(
+                                            estimated_write_bytes=next_checkpoint_bytes
+                                        )
+                                    },
+                                )
+                        self._accumulate_slow_importance()
+                        parameters = [
+                            parameter
+                            for group_record in optimizer.param_groups
+                            for parameter in group_record["params"]
+                            if parameter.grad is not None
+                        ]
+                        torch.nn.utils.clip_grad_norm_(
+                            parameters, self.config.grad_clip
+                        )
+                        optimizer.step()
                     optimizer_steps += 1
                     self.counters["training_steps"] += 1
                     if optimizer is self._optimizer:
@@ -17624,11 +20013,7 @@ class AdaptiveBrain:
                 for sample in samples
             ]
             final_loss = sum(final_losses) / len(final_losses)
-            atomic_save_tensors(
-                candidate_dir / "core.safetensors",
-                self._core_tensors(),
-                metadata={"status": "candidate", "brain_id": self.brain_id},
-            )
+            self._save_training_candidate_core(candidate_dir)
             if not math.isfinite(final_loss):
                 rejection = "candidate loss was non-finite"
             elif final_loss > baseline_loss * 1.05 + 1e-6:
@@ -17643,29 +20028,24 @@ class AdaptiveBrain:
                 promoted = True
                 self._commit_slow_anchors(rate=1.0)
                 self.save()
-        except Exception:
-            self._restore_core(backup)
-            self._restore_stability(stability_backup)
+        except BaseException:
+            self._restore_slow_transaction_state(rollback)
             self.replay.truncate(replay_length)
-            self.counters["training_steps"] = training_steps_before
-            self._replace_optimizer()
-            self._optimizer.load_state_dict(copy.deepcopy(optimizer_backup))
-            self._restore_candidate_checkpoint(candidate_dir)
-            self._record_candidate(
-                candidate_dir,
-                status="rejected",
-                reason="training exception",
-                rejectedAt=_iso_now(),
-            )
+            if candidate_dir is not None:
+                self._restore_candidate_checkpoint(candidate_dir)
+                self._record_candidate(
+                    candidate_dir,
+                    status="rejected",
+                    reason="training exception",
+                    rejectedAt=_iso_now(),
+                )
+            finish_native_slow_execution(rollback)
             raise
         if not promoted:
-            self._restore_core(backup)
-            self._restore_stability(stability_backup)
+            self._restore_slow_transaction_state(rollback)
             self.replay.truncate(replay_length)
-            self.counters["training_steps"] = training_steps_before
-            self._replace_optimizer()
-            self._optimizer.load_state_dict(copy.deepcopy(optimizer_backup))
             final_loss = baseline_loss
+        finish_native_slow_execution(rollback)
         self._record_candidate(
             candidate_dir,
             status="promoted" if promoted else "rejected",
@@ -17714,6 +20094,8 @@ class AdaptiveBrain:
             "promoted": promoted,
             "rejection": rejection,
             "metrics": self.metrics(),
+            **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                if standard_learning else {}),
         }
 
     @outer_learning_phase("evolution-replay")
@@ -17733,7 +20115,9 @@ class AdaptiveBrain:
         if steps < 1:
             raise ValueError("evolution replay steps must be positive")
         before_checksum = self.parameter_checksum()
-        if not self.replay:
+        from .unlearning_replay import learning_replay
+        eligible_replay = learning_replay(self)
+        if not eligible_replay:
             raise ValueError("evolution replay requires retained neural replay")
 
         backup = {
@@ -17746,7 +20130,7 @@ class AdaptiveBrain:
             * max(0.05, self.config.consolidation_rate / 0.06)
         )
         training_steps_before = self.counters["training_steps"]
-        validation = torch.stack(self.replay[: min(32, len(self.replay))]).to(
+        validation = torch.stack(eligible_replay[: min(32, len(eligible_replay))]).to(
             self.device
         )
         with torch.no_grad():
@@ -17774,7 +20158,7 @@ class AdaptiveBrain:
             for index in range(steps):
                 self._check_neural_learning_boundary("evolution-replay-step")
                 self.resource_policy.require_disk(0, "evolution replay")
-                target = self.replay[index % len(self.replay)].to(self.device).reshape(1, -1)
+                target = eligible_replay[index % len(eligible_replay)].to(self.device).reshape(1, -1)
                 optimizer.zero_grad(set_to_none=True)
                 noisy = target + torch.randn_like(target) * rehearsal_noise
                 prediction = self.idea_adapter(noisy)
@@ -18104,29 +20488,37 @@ class AdaptiveBrain:
             raise ValueError("leased supervised target window is empty")
         self._ensure_optimizer_resident()
         self._optimizer.zero_grad(set_to_none=True)
+        from .standard_connected_learning import has_standard_learning_owners
+        standard_learning = has_standard_learning_owners(self.decoder)
+        if standard_learning:
+            from .standard_regional_learning import standard_regional_learning_batch, window_source_identity
         try:
-            ids = torch.tensor([ids_list], dtype=torch.long, device=self.device)
-            labels = ids.clone()
-            labels[:, 0] = self.tokenizer.pad_id
-            adapted = self.idea_adapter(self._idea_model_vector(cue))
-            language = self.decoder(ids, memory_bias=adapted, labels=labels)["loss"]
-            if not bool(torch.isfinite(language)):
-                raise RuntimeError("non-finite leased supervised target loss")
-            language.backward()
-            parameters = tuple(parameter for group in self._optimizer.param_groups
-                               for parameter in group["params"] if parameter.grad is not None)
-            # Packed projections learn directly in backward; having no FP
-            # Parameter is not evidence of a missing learning path.
-            if not parameters and not isinstance(self._optimizer, PackedOnlyOptimizer):
-                raise RuntimeError("leased supervised target has no connected learning path")
-            self._accumulate_slow_importance(parameters)
-            if parameters:
-                torch.nn.utils.clip_grad_norm_(parameters, self.config.grad_clip, error_if_nonfinite=True)
-            self._optimizer.step()
-            self._commit_slow_anchors(rate=0.08, parameters=parameters)
+            with (standard_regional_learning_batch(self, source_sha256=window_source_identity(self, ids_list, cue))
+                    if standard_learning else nullcontext()):
+                ids = torch.tensor([ids_list], dtype=torch.long, device=self.device)
+                labels = ids.clone()
+                labels[:, 0] = self.tokenizer.pad_id
+                adapted = self.idea_adapter(self._idea_model_vector(cue))
+                language = self.decoder(ids, memory_bias=adapted, labels=labels)["loss"]
+                if not bool(torch.isfinite(language)):
+                    raise RuntimeError("non-finite leased supervised target loss")
+                language.backward()
+                parameters = tuple(parameter for group in self._optimizer.param_groups
+                                   for parameter in group["params"] if parameter.grad is not None)
+                # Packed projections learn in backward or their exact scoped
+                # commit; having no FP Parameter is not a missing learning path.
+                if not parameters and not isinstance(self._optimizer, PackedOnlyOptimizer):
+                    raise RuntimeError("leased supervised target has no connected learning path")
+                self._accumulate_slow_importance(parameters)
+                if parameters:
+                    torch.nn.utils.clip_grad_norm_(parameters, self.config.grad_clip, error_if_nonfinite=True)
+                self._optimizer.step()
+                self._commit_slow_anchors(rate=0.08, parameters=parameters)
             self._maintain_neural_state_resources()
             self.counters["training_steps"] += 1
-            return {"loss": float(language.detach().item()), "target_tokens": len(ids_list) - 1}
+            return {"loss": float(language.detach().item()), "target_tokens": len(ids_list) - 1,
+                **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                    if standard_learning else {})}
         finally:
             self._optimizer.zero_grad(set_to_none=True)
 
@@ -18155,11 +20547,72 @@ class AdaptiveBrain:
             - 1.0
         )
 
+    def _owned_ultra_live_observation_clocks(self):
+        if self.config.hardware_tier != "ultra-workstation":
+            raise ValueError("external Ultra clock ownership requires the explicit tier")
+        if self.__dict__.get("_ultra_complete_host_activity_boundary") is not None:
+            raise RuntimeError("live capture must await the actual held host checkpoint/recovery boundary")
+        from .ultra_live_clock import UltraLiveObservationClocks
+        owner = getattr(self, "_ultra_live_observation_clocks", None)
+        if owner is None:
+            from .ultra_host_resources import UltraHostResources
+            owner = UltraLiveObservationClocks.__new__(UltraLiveObservationClocks)
+            self._ultra_live_observation_clocks = owner
+            owner.__init__(self.brain_id, resources=UltraHostResources(self.resource_policy).hooks())
+        if type(owner) is not UltraLiveObservationClocks:
+            raise TypeError("live observation clock has another ownership protocol")
+        return owner
+
+    def _owned_ultra_live_video_windows(self):
+        if self.config.hardware_tier != "ultra-workstation":
+            raise ValueError("real-frame Ultra window ownership requires the explicit tier")
+        from .ultra_live_video import UltraLiveVideoWindows
+        owner = getattr(self, "_ultra_live_video_windows", None)
+        if owner is None:
+            from .ultra_host_resources import UltraHostResources
+            # Publish the retirement handle before any resource callback can
+            # fail construction. No capture permissions are granted here.
+            owner = UltraLiveVideoWindows.__new__(UltraLiveVideoWindows)
+            self._ultra_live_video_windows = owner
+            owner.__init__(self.brain_id + ":live-video", max_frames=self.config.video_frames,
+                resources=UltraHostResources(self.resource_policy).hooks())
+        if type(owner) is not UltraLiveVideoWindows:
+            raise TypeError("live-video window has another ownership protocol")
+        return owner
+
+    def _owned_live_video_windows(self):
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            return self._owned_ultra_live_video_windows()
+        # The encoded-frame queue is architecture-neutral. Ordinary brains
+        # reuse its real-frame/identity custody with their OWN RCC policy,
+        # never the Ultra-only resource adapter or another neural model.
+        from .ultra_live_video import UltraLiveVideoWindows
+        from .ultra_temporal import ResourceHooks
+        owner = getattr(self, "_live_video_windows", None)
+        if owner is None:
+            owner = UltraLiveVideoWindows.__new__(UltraLiveVideoWindows)
+            self._live_video_windows = owner
+            owner.__init__(self.brain_id + ":live-video", max_frames=self.config.video_frames,
+                resources=ResourceHooks(self.resource_policy.reserve_ram))
+        if type(owner) is not UltraLiveVideoWindows:
+            raise TypeError("live-video window has another ownership protocol")
+        return owner
+
+    def _close_live_video_windows(self):
+        for slot in ("_ultra_live_video_windows", "_live_video_windows"):
+            owner = getattr(self, slot, None)
+            if owner is not None:
+                owner.close()
+
     def _live_visual_embedding(
         self,
         payload: bytes,
         modality: str,
         settings: Mapping[str, Any],
+        *,
+        capture_stamp=None,
+        capture_media_type=None,
+        _ultra_frame_view=None,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Encode global shape and resource-scaled source-detail tiles.
 
@@ -18177,6 +20630,34 @@ class AdaptiveBrain:
             raise RuntimeError(
                 "live multiresolution perception requires Pillow and NumPy"
             ) from error
+        live_video = modality == "video"
+        if live_video:
+            owner = self._owned_live_video_windows()
+            if _ultra_frame_view is None:
+                if capture_stamp is None or capture_media_type is None:
+                    raise ValueError("Live motion needs the validated packet capture identity")
+                with owner.borrow(capture_stamp, payload, media_type=capture_media_type) as view:
+                    # Header parsing precedes pixel decoding. Real retained
+                    # source bytes and additional decode/input scratch have
+                    # separate charges in the same brain's RCC allocation.
+                    with owner.scratch(max(len(frame.payload) for frame in view.frames) + 8192,
+                            "Ultra live-frame header decoding"):
+                        shapes = []
+                        for frame in view.frames:
+                            with Image.open(io.BytesIO(frame.payload)) as opened:
+                                shapes.append(opened.size)
+                    pixels = max(width * height * 3 for width, height in shapes)
+                    tensor_bytes = 3 * self.config.image_size * self.config.image_size * 4
+                    scratch = pixels + max(len(frame.payload) for frame in view.frames) + tensor_bytes * (3 * len(view.frames) + 8) + 8192
+                    with owner.scratch(scratch, "Ultra ordered real-frame decoding and temporal input"):
+                        with torch.no_grad():
+                            return self._live_visual_embedding(payload, modality, settings,
+                                capture_stamp=capture_stamp, capture_media_type=capture_media_type,
+                                _ultra_frame_view=view)
+            if (owner._borrowed is not _ultra_frame_view or not owner._busy or owner._in_callback):
+                raise RuntimeError("Ultra real frames need the exact active window borrow")
+        elif _ultra_frame_view is not None:
+            raise ValueError("a still-image path cannot inherit a live frame window")
         try:
             with Image.open(io.BytesIO(payload)) as opened:
                 source = opened.convert("RGB")
@@ -18203,15 +20684,18 @@ class AdaptiveBrain:
 
         global_tensor = as_tensor(source)
         if modality == "video":
-            temporal = global_tensor.unsqueeze(2).expand(
-                -1, -1, self.config.video_frames, -1, -1
-            ).contiguous()
-            global_embedding = self.modalities.perception_embedding(
-                "video", temporal
-            )
+            real_tensors = []
+            for frame in _ultra_frame_view.frames:
+                if frame.stamp.identity == capture_stamp.identity:
+                    real_tensors.append(global_tensor)
+                else:
+                    with Image.open(io.BytesIO(frame.payload)) as opened:
+                        real_tensors.append(as_tensor(opened.convert("RGB")))
+            temporal = torch.stack(real_tensors, dim=2)
+            global_embedding = perceive_native(self, "video", temporal, live_sequence=True)
         else:
-            global_embedding = self.modalities.perception_embedding(
-                "image", global_tensor
+            global_embedding = perceive_native(
+                self, "image", global_tensor
             )
 
         columns = max(1, math.ceil(source_width / target_size))
@@ -18285,10 +20769,15 @@ class AdaptiveBrain:
             "tileGridColumns": columns,
             "tileSelection": "uniform-resource-scaled",
             "tileBinding": "ternary-position-vsa",
-            "spatialTileEncoder": "same-brain-ternary-image-pack",
+            "spatialTileEncoder": "same-brain-ternary-image-region",
             "temporalFrames": (
-                int(self.config.video_frames) if modality == "video" else 1
+                len(_ultra_frame_view.frames) if live_video else 1
             ),
+            **({"realFrameSequence": True, "temporalPadding": "none",
+                "frameValidity": list(_ultra_frame_view.validity),
+                "frameSequences": [frame.stamp.sequence for frame in _ultra_frame_view.frames],
+                "frameMonotonicSeconds": [frame.stamp.monotonic_at for frame in _ultra_frame_view.frames],
+                "rawFrameRetention": "transient-until-capture-stop-or-unload"} if live_video else {}),
             "rawTilesStored": False,
         }
 
@@ -18397,6 +20886,7 @@ class AdaptiveBrain:
         """The real generation boundary receives this actual frame's latent."""
         return self._integrate_live_packet(current, seed_episode=False, **packet)
 
+    @basic_neural_live_lifetime
     def _integrate_live_packet(
         self,
         current,
@@ -18413,6 +20903,7 @@ class AdaptiveBrain:
         episode_assembly_id: str = "",
         cancelled=None,
         seed_episode: bool = True,
+        _ultra_clock_receipt=None,
     ):
         """Admit one bounded live perception without retaining its raw bytes.
 
@@ -18431,6 +20922,17 @@ class AdaptiveBrain:
             raise ValueError("live observation packet is empty")
         if cancelled is not None and cancelled():
             raise InterruptedError("live capture retired before decoding")
+        live_elapsed = 1.0
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            clocks = self._owned_ultra_live_observation_clocks()
+            if _ultra_clock_receipt is None:
+                return clocks.integrate(self, current, dict(modality=modality, mime_type=mime_type,
+                    payload=payload, session_id=session_id, sequence=sequence, timestamp_ms=timestamp_ms,
+                    retention=retention, settings=settings, permission_source=permission_source,
+                    episode_assembly_id=episode_assembly_id, cancelled=cancelled, seed_episode=seed_episode))
+            live_elapsed = clocks.validate_receipt(_ultra_clock_receipt, session_id=session_id, sequence=sequence)
+        elif _ultra_clock_receipt is not None:
+            raise ValueError("ordinary sensory processing cannot inherit an Ultra timing receipt")
         normalized_mime = mime_type.strip().lower().split(";", 1)[0]
         packet_settings = dict(settings or {})
         visual_diagnostics: Dict[str, Any] = {}
@@ -18444,17 +20946,20 @@ class AdaptiveBrain:
                     "live image/video packets must be JPEG, PNG, or WebP frames"
                 )
             with torch.no_grad():
-                embedding, visual_diagnostics = self._live_visual_embedding(
-                    payload, modality, packet_settings
-                )
+                if modality == "video":
+                    from .ultra_temporal import ObservationStamp
+                    capture_stamp = ObservationStamp(session_id, sequence, time.time(), float(timestamp_ms) / 1000.0)
+                    embedding, visual_diagnostics = self._live_visual_embedding(payload, modality, packet_settings,
+                        capture_stamp=capture_stamp, capture_media_type=normalized_mime)
+                else:
+                    embedding, visual_diagnostics = self._live_visual_embedding(
+                        payload, modality, packet_settings
+                    )
         else:
-            tensor = self._live_audio_tensor(
-                payload, normalized_mime, packet_settings
-            )
+            from .native_live_audio import perceive_live_audio
             with torch.no_grad():
-                embedding = self.modalities.perception_embedding(
-                    modality, tensor
-                )
+                embedding, visual_diagnostics = perceive_live_audio(self, payload, normalized_mime,
+                    packet_settings, cancelled=cancelled)
         content_hash = hashlib.sha256(payload).hexdigest()
         source_name = "live %s %s" % (
             permission_source.replace("\x00", " ").strip()[:64] or "device",
@@ -18472,6 +20977,7 @@ class AdaptiveBrain:
                 fingerprint="live:%s:%s" % (modality, content_hash),
                 importance=0.62,
                 experience_source="live-observation",
+                **({"elapsed_seconds": live_elapsed} if _ultra_clock_receipt is not None else {}),
             )
             assembly_id: Optional[str] = str(admitted["assemblyId"])
             spike_rate = float(admitted["spikeRate"])
@@ -18484,7 +20990,7 @@ class AdaptiveBrain:
             )
             idea = self._idea_model_vector(substrate)
             self.liquid_state, controls = self.liquid(
-                idea, state=self.liquid_state.detach(), elapsed=1.0
+                idea, state=self.liquid_state.detach(), elapsed=live_elapsed
             )
             self.liquid_state = self.liquid_state.detach()
             routed, spike_metrics = self.router.route(
@@ -18550,6 +21056,7 @@ class AdaptiveBrain:
             "sameBrainSharedIdeaSpace": True,
             "hiddenBehavioralPrompt": False,
             "perception": visual_diagnostics,
+            **({"ultraTiming": _ultra_clock_receipt.timing} if _ultra_clock_receipt is not None else {}),
             "observationControlId": str(
                 packet_settings.get("observationControlId", "")
             )[:128]
@@ -18657,6 +21164,8 @@ class AdaptiveBrain:
         return F.normalize(lifted.reshape(1, -1), dim=-1)[0]
 
     @owned_memory_effect("sensory-experience-learning")
+    @basic_operation_lifetime
+    @basic_fast_activity
     def _admit_sensory_embedding(
         self,
         embedding: torch.Tensor,
@@ -18670,8 +21179,13 @@ class AdaptiveBrain:
         experience_source: str = "media",
         settling_salience: Optional[float] = None,
         settling_prediction_error: Optional[float] = None,
+        elapsed_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Create a persistent sensory assembly and activate brain dynamics."""
+
+        if elapsed_seconds is not None and (type(elapsed_seconds) not in (int, float) or
+                not math.isfinite(elapsed_seconds) or elapsed_seconds < 0):
+            raise ValueError("sensory elapsed time must be an actual finite nonnegative interval")
 
         if substrate_space:
             substrate_vector = embedding.detach().cpu().float().reshape(-1)
@@ -18697,7 +21211,7 @@ class AdaptiveBrain:
         )
         idea = self._idea_model_vector(learned["vector"])
         self.liquid_state, controls = self.liquid(
-            idea, state=self.liquid_state.detach(), elapsed=1.0
+            idea, state=self.liquid_state.detach(), elapsed=1.0 if elapsed_seconds is None else elapsed_seconds
         )
         self.liquid_state = self.liquid_state.detach()
         routed, spike_metrics = self.router.route(
@@ -18826,28 +21340,8 @@ class AdaptiveBrain:
         raw: bytes, sample_width: int, channels: int
     ) -> torch.Tensor:
         """Decode one bounded PCM block without retaining the source stream."""
-
-        if sample_width == 1:
-            values = torch.tensor(list(raw), dtype=torch.float32)
-            values.sub_(128.0).div_(128.0)
-        elif sample_width == 2:
-            samples = array.array("h")
-            samples.frombytes(raw)
-            if os.sys.byteorder != "little":
-                samples.byteswap()
-            values = torch.tensor(samples, dtype=torch.float32).div_(32768.0)
-        elif sample_width == 4:
-            samples = array.array("i")
-            samples.frombytes(raw)
-            if os.sys.byteorder != "little":
-                samples.byteswap()
-            values = torch.tensor(samples, dtype=torch.float32).div_(2147483648.0)
-        else:
-            raise ValueError("only 8, 16, or 32-bit PCM WAV is supported")
-        if channels > 1:
-            usable = values.numel() - values.numel() % channels
-            values = values[:usable].reshape(-1, channels).mean(dim=1)
-        return values
+        from .native_live_audio import _pcm_values
+        return _pcm_values(raw, sample_width, channels)
 
     def _bounded_audio_target(
         self, values: torch.Tensor
@@ -18864,9 +21358,17 @@ class AdaptiveBrain:
     def _iter_audio_windows(
         self, path: str
     ) -> Iterator[Tuple[torch.Tensor, int]]:
-        """Yield every audio sample exactly once in bounded codec windows."""
+        """Traverse the whole source at the same native 16 kHz as listening/output."""
 
         window_samples = self.config.audio_samples
+        from .native_live_audio import _resampled_windows
+        def normalized(blocks, rate, channels):
+            receipt = {"modelSamples": 0, "decodedWindows": 0}
+            cancelled = getattr(self, "_learning_cancel_check", lambda: False)
+            with self.resource_policy.reserve_ram(window_samples * (channels * 32 + 192) + 65536,
+                    "native audio source/resampling window"):
+                for target, duration in _resampled_windows(self, blocks, rate, receipt, cancelled):
+                    yield target, int(round(duration * 16000))
         suffix = Path(path).suffix.lower()
         yielded = False
         if suffix == ".wav":
@@ -18874,14 +21376,19 @@ class AdaptiveBrain:
                 with wave.open(path, "rb") as handle:
                     channels = handle.getnchannels()
                     width = handle.getsampwidth()
-                    while True:
-                        raw = handle.readframes(window_samples)
-                        if not raw:
-                            break
-                        values = self._pcm_mono_values(raw, width, channels)
-                        if values.numel():
-                            yielded = True
-                            yield self._bounded_audio_target(values)
+                    def blocks():
+                        frames = 0
+                        while True:
+                            raw = handle.readframes(window_samples)
+                            if not raw: break
+                            values = self._pcm_mono_values(raw, width, channels)
+                            frames += values.numel()
+                            if values.numel(): yield values
+                        if frames != handle.getnframes():
+                            raise MediaDecodeError("WAV ended before its declared sample coverage")
+                    for target in normalized(blocks(), handle.getframerate(), channels):
+                        yielded = True
+                        yield target
                 return
             except (wave.Error, EOFError) as error:
                 if yielded:
@@ -18905,30 +21412,21 @@ class AdaptiveBrain:
                     raise
         if handle is not None:
             with handle:
-                while True:
-                    try:
-                        decoded = handle.read(
-                            frames=window_samples,
-                            dtype="float32",
-                            always_2d=True,
-                        )
-                    except (OSError, RuntimeError) as error:
-                        if is_allocator_oom_error(error):
-                            raise
-                        if yielded:
-                            # Restarting another decoder would train this
-                            # already-consumed prefix a second time.
-                            raise MediaDecodeError(
-                                "audio decoding failed after a partial stream"
-                            ) from error
-                        break
-                    if decoded.shape[0] == 0:
-                        break
-                    values = torch.from_numpy(decoded).float().mean(dim=1)
-                    target = self._bounded_audio_target(values)
+                def blocks():
+                    frames = 0
+                    while True:
+                        try:
+                            decoded = handle.read(frames=window_samples, dtype="float32", always_2d=True)
+                        except (OSError, RuntimeError) as error:
+                            if is_allocator_oom_error(error): raise
+                            raise MediaDecodeError("audio decoding failed during the source stream") from error
+                        if decoded.shape[0] == 0: break
+                        frames += int(decoded.shape[0])
+                        yield torch.from_numpy(decoded).float().mean(dim=1)
+                    if frames != int(handle.frames):
+                        raise MediaDecodeError("audio ended before its declared sample coverage")
+                for target in normalized(blocks(), int(handle.samplerate), int(handle.channels)):
                     yielded = True
-                    # Allocation/device errors are outside decoder catches;
-                    # they are runtime failures, never invalid-source receipts.
                     yield target
             if yielded:
                 return
@@ -18947,6 +21445,8 @@ class AdaptiveBrain:
                     "f32le",
                     "-ac",
                     "1",
+                    "-ar",
+                    "16000",
                     "-",
                 ],
                 stdout=subprocess.PIPE,
@@ -19029,16 +21529,10 @@ class AdaptiveBrain:
         """Stream every decoded frame through bounded temporal windows."""
 
         try:
-            from PIL import Image, ImageSequence
+            from PIL import Image
             import numpy as np
         except ImportError as error:
             raise RuntimeError("video training requires Pillow and NumPy") from error
-
-        def normalized_frame(frame: Any) -> Any:
-            resized = frame.convert("RGB").resize(
-                (self.config.image_size, self.config.image_size)
-            )
-            return np.asarray(resized, dtype="float32").copy()
 
         pending: List[Any] = []
         suffix = Path(path).suffix.lower()
@@ -19046,11 +21540,11 @@ class AdaptiveBrain:
         if suffix in {".gif", ".webp"} or is_pillow_image_source(path):
             try:
                 with Image.open(path) as opened:
-                    for frame in ImageSequence.Iterator(opened):
-                        pending.append(normalized_frame(frame))
-                        if len(pending) == self.config.video_frames:
-                            yield self._video_window_tensor(pending)
-                            pending.clear()
+                    from .video_frame_preparation import pillow_video_windows
+                    for frames in pillow_video_windows(opened, side=self.config.image_size,
+                            frames_per_window=self.config.video_frames, policy=getattr(self, "resource_policy", None),
+                            geometry=lambda: (self.config.image_size, self.config.video_frames)):
+                        yield self._video_window_tensor(frames)
             except (OSError, ValueError) as error:
                 raise MediaDecodeError("Pillow could not decode the animated image") from error
         else:
@@ -19156,50 +21650,19 @@ class AdaptiveBrain:
         if inspected.returncode == 0:
             return
         diagnostic = inspected.stderr.decode("utf-8", errors="replace")
-        if re.search(r"Stream map ['\"]?0:a:0['\"]? matches no streams", diagnostic):
+        if (re.search(r"Stream map ['\"]?0:a:0['\"]? matches no streams", diagnostic) or
+                re.search(r"Stream map ['\"]{2} matches no streams", diagnostic) and
+                re.search(r"Failed to set value ['\"]0:a:0['\"] for option ['\"]map['\"]", diagnostic)):
             raise NoAudioTrackError("video has no audio stream")
         raise RuntimeError("embedded audio track inspection failed")
 
     def _iter_paired_speech_windows(self, path: str) -> Iterator[Tuple[torch.Tensor, int]]:
-        """Normalize measured source PCM to the actual 16 kHz own-voice route."""
-        from .speech_training import StreamingSpeechResampler
-        if Path(path).suffix.lower() == ".wav":
-            try:
-                with wave.open(path, "rb") as source:
-                    source_rate = source.getframerate()
-            except (wave.Error, OSError) as error:
-                raise MediaDecodeError("paired speech WAV has no measurable PCM sample rate") from error
-        else:
-            try:
-                import soundfile as sf
-                with sf.SoundFile(path, mode="r") as source:
-                    source_rate = int(source.samplerate)
-            except (ImportError, RuntimeError, OSError) as error:
-                raise MediaDecodeError("paired speech needs a measurable audio sample rate; use PCM WAV or a supported soundfile input") from error
-        resampler = StreamingSpeechResampler(source_rate, 16000, self.config.audio_samples)
-        pending = torch.empty(0, dtype=torch.float32)
-        source_windows = self._iter_audio_windows(path)
-
-        def consume(piece):
-            nonlocal pending
-            pending = torch.cat((pending, piece))
-            while pending.numel() >= self.config.audio_samples:
-                yield self._bounded_audio_target(pending[:self.config.audio_samples])
-                pending = pending[self.config.audio_samples:]
-
-        try:
-            for target, actual_samples in source_windows:
-                values = target.detach().cpu().flatten()[:actual_samples]
-                for piece in resampler.push(values):
-                    yield from consume(piece)
-            for piece in resampler.push(torch.empty(0), final=True):
-                yield from consume(piece)
-            if pending.numel():
-                yield self._bounded_audio_target(pending)
-        finally:
-            source_windows.close()
+        """Paired speech shares the same once-normalized native audio stream."""
+        yield from self._iter_audio_windows(path)
 
     @outer_learning_phase("media-objectives")
+    @image_contrastive_lifetime
+    @basic_operation_lifetime
     def _train_media(
         self,
         path: str,
@@ -19213,6 +21676,34 @@ class AdaptiveBrain:
         _include_embedded_audio: bool = True,
         _embedded_audio: bool = False,
     ) -> Dict[str, Any]:
+        from .ultra_inherited_imagination_observation import inherited_artifact_media_owner
+        inherited = inherited_artifact_media_owner(self, path, kind, content_sha256)
+        if inherited is not None and self is inherited.root:
+            child = inherited.child
+            from .ultra_inherited_imagination_observation import require_inherited_media_record
+            media_record = require_inherited_media_record(inherited.media_record)
+            with media_record.mutation():
+                result = child._train_media(path, kind, source_name, steps=steps, progress=progress, content_sha256=content_sha256,
+                    speech_text=speech_text, conditioning_text=conditioning_text,
+                    _include_embedded_audio=_include_embedded_audio, _embedded_audio=_embedded_audio)
+                media_record.sync_counters()
+            inherited.require(self)
+            return {**result, "originalContributor": {"brainId": child.brain_id,
+                "rootExecutionId": inherited.target["inheritedExecutionId"],
+                "sourceActionId": inherited.target["sourceActionId"], "localAssemblyIdsUnchanged": True}}
+        media_record = media_key = resumed_media = None
+        if inherited is not None:
+            from .ultra_inherited_imagination_observation import require_inherited_media_record
+            media_record = require_inherited_media_record(inherited.media_record)
+            media_key, resumed_media = media_record.stream(self, kind, content_sha256, steps, embedded=_embedded_audio)
+            if media_key == "primary" and media_record.cursor is not None and media_record.cursor["result"] is not None:
+                return media_record.cursor["result"]
+            primary = media_record.primary_result(media_key)
+            if primary is not None:
+                return media_record.finish_primary(self, media_key, primary, path=path, source_name=source_name, steps=max(1, int(steps)),
+                    progress=progress, content_sha=content_sha256, conditioning_text=conditioning_text, include_embedded=_include_embedded_audio)
+        from .basic_media_learning import basic_media_domain, basic_media_training
+        basic_domain = basic_media_domain(self)
         warnings: List[str] = []
         paired_speech = kind == "audio" and bool(speech_text)
         if paired_speech and (not isinstance(speech_text, str) or not speech_text.strip() or "\x00" in speech_text):
@@ -19221,13 +21712,22 @@ class AdaptiveBrain:
             raise ValueError("teacher media conditioning must be literal verified lesson text")
         # Teacher descriptions condition actual native media losses; they do
         # not claim to be an audio transcript or replace the sensory target.
-        idea = self._modality_idea(speech_text or conditioning_text).detach() if paired_speech or conditioning_text else self._media_idea(source_name)
+        with torch.no_grad() if basic_domain is not None else nullcontext():
+            idea = (inherited.original_cue(self, content_sha256) if inherited is not None else
+                self._modality_idea(speech_text or conditioning_text).detach() if paired_speech or conditioning_text else self._media_idea(source_name))
         window_size = 1
         unit = "images"
+        image_source = image_cohort = None
         if kind == "image":
             if not (self.config.image_enabled or self.config.vision_enabled):
-                raise RuntimeError("Image and vision packs are disabled; resume after enabling them.")
-            target = self._decode_image(path)
+                raise RuntimeError("Native image and vision regions are unavailable in this saved configuration.")
+            image_source = verified_image_source(path, content_sha256, self.resource_policy,
+                lambda: self._check_neural_learning_boundary("image-source-identity"))
+            decode_image = self._decode_image
+            target = decode_image(str(image_source["path"]))
+            require_image_source(image_source)
+            if self.config.vision_enabled:
+                image_cohort = prepare_image_cohort(self, target, image_source["sha256"])
             window_stream: Iterable[Tuple[torch.Tensor, int]] = [(target, 1)]
             parameters = []
             if self.config.image_enabled:
@@ -19238,7 +21738,7 @@ class AdaptiveBrain:
             unit = "samples"
             window_size = self.config.audio_samples
             if not self.config.audio_enabled:
-                raise RuntimeError("Audio pack is disabled; resume after enabling it.")
+                raise RuntimeError("The native audio region is unavailable in this saved configuration.")
             if _embedded_audio:
                 self._assert_embedded_audio_track(path)
             window_stream = self._iter_paired_speech_windows(path) if paired_speech else self._iter_audio_windows(path)
@@ -19247,7 +21747,7 @@ class AdaptiveBrain:
             unit = "frames"
             window_size = self.config.video_frames
             if not self.config.video_enabled:
-                raise RuntimeError("Video pack is disabled; resume after enabling it.")
+                raise RuntimeError("The native video region is unavailable in this saved configuration.")
             window_stream = self._iter_video_windows(path)
             parameters = list(self.modalities.video.parameters())
         else:
@@ -19267,114 +21767,153 @@ class AdaptiveBrain:
                 },
             }
         parameters.extend(self.modalities.imagination_selector.parameters())
-        optimizer = adamw_for_remaining_parameters(
+        optimizer = (None if basic_domain is not None else adamw_for_remaining_parameters(
             parameters, lr=self.config.learning_rate, weight_decay=1e-5
-        )
+        ))
         steps_per_window = max(1, int(steps))
-        windows = 0
-        processed_units = 0
-        tail_units = 0
-        loss_sum = 0.0
-        loss_count = 0
-        initial_loss = 0.0
-        final_loss = 0.0
-        sensory_sum = torch.zeros(self.config.vsa_dim, dtype=torch.float32)
-        sensory_assemblies: List[str] = []
-        fingerprint_base = content_sha256 or hashlib.sha256(
+        windows = resumed_media["windows"] if resumed_media is not None else 0
+        processed_units = resumed_media["processedUnits"] if resumed_media is not None else 0
+        tail_units = resumed_media["tailUnits"] if resumed_media is not None else 0
+        loss_sum = resumed_media["lossSum"] if resumed_media is not None else 0.0
+        loss_count = resumed_media["lossCount"] if resumed_media is not None else 0
+        initial_loss = resumed_media["initialLoss"] if resumed_media is not None else 0.0
+        final_loss = resumed_media["finalLoss"] if resumed_media is not None else 0.0
+        media_step_scope = nullcontext
+        from .standard_connected_learning import has_standard_learning_owners
+        if basic_domain is not None:
+            media_step_scope = lambda: basic_media_training(self, target,
+                fingerprint=fingerprint_base, kind=kind, window=windows, step=index)
+        elif getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_native_regional import native_media_training
+            media_step_scope = lambda: native_media_training(self)
+        elif has_standard_learning_owners(self.decoder):
+            private_cpu_target = None
+            if kind == "image" and type(self) is AdaptiveBrain and target.device.type == "cpu":
+                from .standard_image_source_read import private_decoded_cpu_image
+                private_cpu_target = private_decoded_cpu_image(target, decode_image, _IMAGE_DECODE_DEFINITIONS)
+            from .standard_regional_learning import standard_regional_media_learning_batch
+            media_step_scope = lambda: standard_regional_media_learning_batch(self, target,
+                fingerprint=fingerprint_base, kind=kind, window=windows, step=index,
+                _private_cpu_target=private_cpu_target)
+        sensory_sum = (torch.tensor(resumed_media["sensorySum"], dtype=torch.float32) if resumed_media is not None
+            else torch.zeros(self.config.vsa_dim, dtype=torch.float32))
+        sensory_assemblies: List[str] = list(resumed_media["sensoryAssemblyIds"]) if resumed_media is not None else []
+        fingerprint_base = (image_source["sha256"] if image_source is not None else content_sha256) or hashlib.sha256(
             ("%s:%s:%s" % (kind, source_name, Path(path).name)).encode("utf-8")
         ).hexdigest()
         for target, actual_units in window_stream:
             self._check_neural_learning_boundary("media-learning-window")
+            if media_record is not None and media_record.decoded_window(media_key, target, int(actual_units)):
+                continue  # Exact source-prefix verification only, no old gradient/sensory update.
             windows += 1
             processed_units += int(actual_units)
             if int(actual_units) < window_size:
                 tail_units = int(actual_units)
             for index in range(steps_per_window):
                 self._check_neural_learning_boundary("media-learning-step")
-                optimizer.zero_grad(set_to_none=True)
-                window_embedding: Optional[torch.Tensor] = None
-                if kind == "image":
-                    components = []
-                    if self.config.image_enabled:
-                        image_output = self.modalities.image(target, idea)
-                        components.append(
-                            image_output["loss"]
-                            + 0.2
-                            * (
-                                1.0
-                                - F.cosine_similarity(
-                                    image_output["embedding"],
-                                    F.normalize(idea, dim=-1),
-                                ).mean()
+                with media_step_scope() as media_batch:
+                    if optimizer is not None:
+                        optimizer.zero_grad(set_to_none=True)
+                    window_embedding: Optional[torch.Tensor] = None
+                    if kind == "image":
+                        components = []
+                        if self.config.image_enabled:
+                            image_output = self.modalities.image(target, idea)
+                            components.append(
+                                image_output["loss"]
+                                + 0.2
+                                * (
+                                    1.0
+                                    - F.cosine_similarity(
+                                        image_output["embedding"],
+                                        F.normalize(idea, dim=-1),
+                                    ).mean()
+                                )
                             )
-                        )
-                        window_embedding = image_output["embedding"]
-                    if self.config.vision_enabled:
-                        embedding = self.modalities.vision(target)
-                        window_embedding = (
-                            embedding
-                            if window_embedding is None
-                            else F.normalize(window_embedding + embedding, dim=-1)
-                        )
-                        components.append(
-                            0.2
-                            * (
-                                1.0
-                                - F.cosine_similarity(
-                                    embedding, F.normalize(idea, dim=-1)
-                                ).mean()
+                            window_embedding = image_output["embedding"]
+                        if self.config.vision_enabled:
+                            embedding = self.modalities.vision(target)
+                            window_embedding = (
+                                embedding
+                                if window_embedding is None
+                                else F.normalize(window_embedding + embedding, dim=-1)
                             )
+                            components.append(
+                                0.2
+                                * (
+                                    1.0
+                                    - F.cosine_similarity(
+                                        embedding, F.normalize(idea, dim=-1)
+                                    ).mean()
+                                )
+                            )
+                            if image_cohort is not None and image_cohort.count:
+                                from .training_randomness import learning_randn_like
+                                positive = self.modalities.vision(mild_image_view(target, learning_randn_like(target)))
+                                contrastive = image_contrastive_loss(embedding, positive, image_cohort.negatives)
+                                if contrastive is None:
+                                    raise RuntimeError("admitted image negatives disappeared before learning")
+                                components.append(0.2 * contrastive)
+                        loss = torch.stack(components).sum()
+                    elif kind == "audio":
+                        output = self.modalities.audio(target, idea)
+                        window_embedding = output["embedding"]
+                        loss = output["loss"] + 0.2 * (
+                            1.0
+                            - F.cosine_similarity(
+                                output["embedding"], F.normalize(idea, dim=-1)
+                            ).mean()
                         )
-                    loss = torch.stack(components).sum()
-                elif kind == "audio":
-                    output = self.modalities.audio(target, idea)
-                    window_embedding = output["embedding"]
-                    loss = output["loss"] + 0.2 * (
-                        1.0
-                        - F.cosine_similarity(
-                            output["embedding"], F.normalize(idea, dim=-1)
-                        ).mean()
+                        if paired_speech:
+                            from .speech_training import paired_speech_waveform_loss
+                            loss = loss + paired_speech_waveform_loss(self.modalities.audio, idea, target,
+                                int(actual_units), seed=int(fingerprint_base[:8], 16) + windows * 31 + index)
+                    else:
+                        output = self.modalities.video(target, idea)
+                        window_embedding = output["embedding"]
+                        loss = output["loss"] + 0.2 * (
+                            1.0
+                            - F.cosine_similarity(
+                                output["embedding"], F.normalize(idea, dim=-1)
+                            ).mean()
+                        )
+                    if window_embedding is None:
+                        raise RuntimeError(
+                            "modality encoder produced no sensory embedding"
+                        )
+                    route_target = torch.full(
+                        (window_embedding.shape[0],),
+                        IMAGINATION_MODALITIES.index(kind),
+                        dtype=torch.long,
+                        device=self.device,
                     )
-                    if paired_speech:
-                        from .speech_training import paired_speech_waveform_loss
-                        loss = loss + paired_speech_waveform_loss(self.modalities.audio, idea, target,
-                            int(actual_units), seed=int(fingerprint_base[:8], 16) + windows * 31 + index)
-                else:
-                    output = self.modalities.video(target, idea)
-                    window_embedding = output["embedding"]
-                    loss = output["loss"] + 0.2 * (
-                        1.0
-                        - F.cosine_similarity(
-                            output["embedding"], F.normalize(idea, dim=-1)
-                        ).mean()
+                    route_loss = F.cross_entropy(
+                        self.modalities.imagination_logits(
+                            window_embedding.detach()
+                        ),
+                        route_target,
                     )
-                if window_embedding is None:
-                    raise RuntimeError(
-                        "modality encoder produced no sensory embedding"
-                    )
-                route_target = torch.full(
-                    (window_embedding.shape[0],),
-                    IMAGINATION_MODALITIES.index(kind),
-                    dtype=torch.long,
-                    device=self.device,
-                )
-                route_loss = F.cross_entropy(
-                    self.modalities.imagination_logits(
-                        window_embedding.detach()
-                    ),
-                    route_target,
-                )
-                loss = loss + 0.08 * route_loss
-                stability_loss = self._stability_penalty(parameters)
-                loss = loss + stability_loss
-                if not bool(torch.isfinite(loss)):
-                    raise RuntimeError("non-finite modality training loss")
-                loss.backward()
-                self._accumulate_slow_importance(parameters)
-                torch.nn.utils.clip_grad_norm_(
-                    parameters, self.config.grad_clip, error_if_nonfinite=True
-                )
-                optimizer.step()
+                    loss = loss + 0.08 * route_loss
+                    if basic_domain is None:
+                        stability_loss = self._stability_penalty(parameters)
+                        loss = loss + stability_loss
+                    if not bool(torch.isfinite(loss)):
+                        raise RuntimeError("non-finite modality training loss")
+                    loss.backward()
+                    if basic_domain is not None:
+                        media_batch.clip_grad_norm(self.config.grad_clip)
+                        window_embedding = window_embedding.detach()
+                    else:
+                        self._accumulate_slow_importance(parameters)
+                        torch.nn.utils.clip_grad_norm_(
+                            parameters, self.config.grad_clip, error_if_nonfinite=True
+                        )
+                        optimizer.step()
+                if image_cohort is not None:
+                    if image_cohort.count:
+                        image_cohort.applied_steps += 1
+                    else:
+                        image_cohort.skipped_steps += 1
                 loss_value = float(loss.detach().item())
                 if loss_count == 0:
                     initial_loss = loss_value
@@ -19397,18 +21936,33 @@ class AdaptiveBrain:
                         ),
                         "Training %s modality window %d" % (kind, windows),
                     )
-            sensory = self._admit_sensory_embedding(
-                window_embedding,
-                kind=kind,
-                source_name=source_name,
-                fingerprint="%s:window:%d" % (fingerprint_base, windows),
-            )
+            with torch.no_grad() if basic_domain is not None else nullcontext():
+                sensory = self._admit_sensory_embedding(
+                    window_embedding,
+                    kind=kind,
+                    source_name=source_name,
+                    fingerprint="%s:window:%d" % (fingerprint_base, windows),
+                )
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_action_outcome import observe_media_embedding
+                observe_media_embedding(self, window_embedding, fingerprint_base)
+            if image_source is not None:
+                require_image_source(image_source)
+                tag_image_afterimage(self.memory_lifecycle, sensory, image_source["sha256"])
             sensory_sum.add_(sensory.pop("vector"))
             sensory_assemblies.append(str(sensory["assemblyId"]))
             del target
+            if media_record is not None:
+                media_record.complete_window(media_key, kind=kind, content_sha=content_sha256, unit=unit,
+                    window_size=window_size, steps=steps_per_window, windows=windows, processed_units=processed_units,
+                    tail_units=tail_units, loss_sum=loss_sum, loss_count=loss_count, initial_loss=initial_loss, final_loss=final_loss,
+                    sensory_sum=sensory_sum, assemblies=sensory_assemblies,
+                    vision_contrastive=image_cohort.receipt() if image_cohort is not None else None)
+        if media_record is not None: media_record.require_decoded_prefix(media_key)
         if windows == 0:
             raise MediaDecodeError("%s contained no decodable %s" % (kind, unit))
-        self._commit_slow_anchors(rate=0.12)
+        if basic_domain is None:
+            self._commit_slow_anchors(rate=0.12)
         if kind == "image":
             if self.config.image_enabled:
                 self.modality_training["image"] += loss_count
@@ -19418,15 +21972,19 @@ class AdaptiveBrain:
             self.modality_training[kind] += loss_count
         if paired_speech:
             self.modality_training["audio_speech_pairs"] = int(self.modality_training.get("audio_speech_pairs", 0)) + 1
-        record_sensory = self._admit_sensory_embedding(
-            sensory_sum / float(max(1, windows)),
-            kind=kind,
-            source_name=source_name,
-            fingerprint="%s:record" % fingerprint_base,
-            child_ids=sensory_assemblies,
-            importance=0.82,
-            substrate_space=True,
-        )
+        with torch.no_grad() if basic_domain is not None else nullcontext():
+            record_sensory = self._admit_sensory_embedding(
+                sensory_sum / float(max(1, windows)),
+                kind=kind,
+                source_name=source_name,
+                fingerprint="%s:record" % fingerprint_base,
+                child_ids=sensory_assemblies,
+                importance=0.82,
+                substrate_space=True,
+            )
+        if image_source is not None:
+            require_image_source(image_source)
+            tag_image_afterimage(self.memory_lifecycle, record_sensory, image_source["sha256"])
         record_sensory.pop("vector", None)
         media_coverage: Dict[str, Any] = {
             "unit": unit,
@@ -19439,12 +21997,27 @@ class AdaptiveBrain:
             "wholeRecordAssemblyId": record_sensory["assemblyId"],
             "complete": True,
         }
+        if image_cohort is not None:
+            media_coverage["visionContrastive"] = (resumed_media["visionContrastive"] if resumed_media is not None
+                else image_cohort.receipt())
         if unit == "samples":
             media_coverage["processedSamples"] = processed_units
             media_coverage["tailSamples"] = tail_units
         elif unit == "frames":
             media_coverage["processedFrames"] = processed_units
             media_coverage["tailFrames"] = tail_units
+        if media_record is not None:
+            primary = {"trained": True, "loss": loss_sum / float(max(1, loss_count)), "initial_loss": initial_loss,
+                "final_loss": final_loss, "steps": loss_count, "primarySteps": loss_count, "stepsPerWindow": steps_per_window,
+                "windows": windows, "coverage": media_coverage,
+                "sensory": {"windowAssemblyIds": sensory_assemblies, **record_sensory, "rawSourceTextInjected": False},
+                "embeddedAudio": None, "warnings": warnings,
+                "speechPair": {"textConditioned": True, "generatorSupervised": True, "sampleRate": 16000,
+                    "textSha256": hashlib.sha256(speech_text.encode("utf-8")).hexdigest(),
+                    "pairedExamples": int(self.modality_training.get("audio_speech_pairs", 0)),
+                    "intelligibilityVerified": False} if paired_speech else None}
+            return media_record.finish_primary(self, media_key, primary, path=path, source_name=source_name, steps=steps_per_window,
+                progress=progress, content_sha=content_sha256, conditioning_text=conditioning_text, include_embedded=_include_embedded_audio)
         embedded_audio: Optional[Dict[str, Any]] = None
         embedded_steps = 0
         embedded_loss = 0.0
@@ -19519,6 +22092,8 @@ class AdaptiveBrain:
                 "intelligibilityVerified": False,
             } if paired_speech else None,
             "warnings": warnings,
+            **({"regional_learning_cleanup_pending": float(bool(self.__dict__.get("_standard_regional_learning_cleanup")))}
+                if has_standard_learning_owners(self.decoder) else {}),
         }
 
     def _empty_media_coverage(
@@ -19616,6 +22191,10 @@ class AdaptiveBrain:
             ),
             "complete": bool(raw.get("complete", False)),
         }
+        if "visionContrastive" in raw:
+            if normalized_kind != "image":
+                raise ValueError("vision contrastive coverage requires an image source")
+            safe["visionContrastive"] = safe_contrastive_receipt(raw["visionContrastive"])
         assembly_id = raw.get("wholeRecordAssemblyId")
         if isinstance(assembly_id, str) and assembly_id:
             safe["wholeRecordAssemblySha256"] = cls._media_hash(assembly_id)
@@ -19746,6 +22325,9 @@ class AdaptiveBrain:
                 cls._media_counter(bucket.get(field, 0))
                 + cls._media_counter(record_coverage.get(field, 0)),
             )
+        if "visionContrastive" in record_coverage:
+            bucket["visionContrastive"] = accumulate_contrastive_receipt(
+                bucket.get("visionContrastive"), record_coverage["visionContrastive"])
         bucket["records"] = min(
             MEDIA_COUNTER_MAX, cls._media_counter(bucket.get("records", 0)) + 1
         )
@@ -19996,6 +22578,9 @@ class AdaptiveBrain:
                 "Parquet traversal does not match its footer-declared row count"
             )
 
+    @idle_mutation_entry("ingest")
+    @managed_dataset_preparation
+    @basic_operation_session_lifetime
     def ingest(
         self,
         path: Optional[str] = None,
@@ -20013,6 +22598,11 @@ class AdaptiveBrain:
     ) -> Dict[str, Any]:
         if policy not in {"encode", "consolidate", "pretrain", "archive"}:
             raise ValueError("unsupported ingestion policy")
+        from .ultra_inherited_imagination_observation import current_inherited_artifact_learning
+        inherited_consequence = current_inherited_artifact_learning(self)
+        if inherited_consequence is not None:
+            inherited_consequence.require_ingestion(path=path, text=text, name=name, kind=kind, policy=policy,
+                expected_hash=expected_hash, transaction_key=transaction_key, epoch=epoch)
         if not isinstance(transaction_key, str) or (
             transaction_key and not re.fullmatch(r"[a-f0-9]{64}", transaction_key)
         ):
@@ -20024,8 +22614,12 @@ class AdaptiveBrain:
         ):
             raise ValueError("logical action-result record identity is invalid")
 
+        # Capture only the stable, thread-safe resource service. Preparation
+        # callbacks never inspect a model, learner, memory store or its SQLite.
+        parser_resource_policy = self.resource_policy
+
         def admit_dataset_parser(stage: str, ram_bytes: int, disk_bytes: int) -> None:
-            status = self.resource_policy.status(
+            status = parser_resource_policy.status(
                 estimated_ram_bytes=ram_bytes, estimated_write_bytes=disk_bytes
             )
             if status["memoryPressure"] or status["diskPressure"]:
@@ -20034,6 +22628,17 @@ class AdaptiveBrain:
                     {**status, "stage": stage, "estimatedRamBytes": ram_bytes,
                      "sourceRecordsSkipped": False},
                 )
+
+        def reserve_dataset_preparation(estimated_bytes):
+            if getattr(parser_resource_policy, "reading_provider", None) is not None:
+                # Arbitrary injected readers have no cross-thread contract.
+                return None
+            try:
+                return parser_resource_policy.reserve_ram(estimated_bytes, "parallel input preparation")
+            except NeuralStateResourcePause:
+                # Preserve the same records/learning schedule when read-ahead
+                # overhead does not fit; serial parsing needs no extra envelope.
+                return None
 
         def capture_source_stat(
             target: Path, format_name: str
@@ -20162,6 +22767,8 @@ class AdaptiveBrain:
             raise ValueError("ingest requires path or text")
         if expected_hash and expected_hash.lower() != content_hash:
             raise ValueError("ingestion content hash mismatch")
+        from .unlearning_fence import reject_source
+        reject_source(self, hashes=(content_hash,))
 
         def verify_source_snapshot(*, full_hash: bool = False) -> None:
             if source_path is None or source_snapshot is None:
@@ -20268,44 +22875,49 @@ class AdaptiveBrain:
                     raise ValueError(
                         "v3 source/parser manifest changed before cursor resume"
                     )
-                observed_joint = recover_joint_generation(
-                    self.engine_path / "state" / "ingestion-joint",
-                    self.ingestion_joint_generation,
-                    neural_store_root=self.engine_path / "state",
-                    substrate_store_root=self.engine_path / "substrate",
-                    source_manifest_sha256=source_manifest_sha256,
-                    parser_manifest_sha256=parser_manifest_sha256,
-                    source_content_sha256=content_hash,
-                )
-                if observed_joint is None or (
-                    observed_joint.manifest["neuralState"]["generationId"]
-                    != (self.mutable_state_manifest or {}).get("activeGeneration")
-                    or observed_joint.manifest["substrateState"]["generationId"]
-                    != (self.memory.persistence_manifest or {}).get("activeGeneration")
-                ):
-                    raise ValueError("v3 resume has no matching committed neural state")
-                vector_generation, index_generation = (
-                    self._v3_committed_substrate_generations(
-                        self.memory.persistence_manifest or {}
+                from .basic_learning import basic_domain_for_brain
+                if basic_domain_for_brain(self) is not None:
+                    from .basic_ingestion_checkpoint import validate_current_basic_ingestion
+                    validate_current_basic_ingestion(self)
+                else:
+                    observed_joint = recover_joint_generation(
+                        self.engine_path / "state" / "ingestion-joint",
+                        self.ingestion_joint_generation,
+                        neural_store_root=self.engine_path / "state",
+                        substrate_store_root=self.engine_path / "substrate",
+                        source_manifest_sha256=source_manifest_sha256,
+                        parser_manifest_sha256=parser_manifest_sha256,
+                        source_content_sha256=content_hash,
                     )
-                )
-                observed_binding = validate_checkpoint_binding_v3(
-                    checkpoint["pagedCheckpointBinding"],
-                    checkpoint["pagedCheckpointBindingSha256"],
-                    schedule=checkpoint["learningSchedule"],
-                    schedule_sha256_value=checkpoint["learningScheduleSha256"],
-                    source_manifest_sha256=source_manifest_sha256,
-                    parser_manifest_sha256=parser_manifest_sha256,
-                    source_content_sha256=content_hash,
-                    neural_state_sha256=self.parameter_checksum(),
-                    vector_generation=vector_generation,
-                    index_generation=index_generation,
-                )
-                if (
-                    observed_binding["cursor"] != observed_joint.manifest["cursor"]
-                    or observed_binding["coverage"] != observed_joint.manifest["coverage"]
-                ):
-                    raise ValueError("v3 resume cursor differs from committed coverage")
+                    if observed_joint is None or (
+                        observed_joint.manifest["neuralState"]["generationId"]
+                        != (self.mutable_state_manifest or {}).get("activeGeneration")
+                        or observed_joint.manifest["substrateState"]["generationId"]
+                        != (self.memory.persistence_manifest or {}).get("activeGeneration")
+                    ):
+                        raise ValueError("v3 resume has no matching committed neural state")
+                    vector_generation, index_generation = (
+                        self._v3_committed_substrate_generations(
+                            self.memory.persistence_manifest or {}
+                        )
+                    )
+                    observed_binding = validate_checkpoint_binding_v3(
+                        checkpoint["pagedCheckpointBinding"],
+                        checkpoint["pagedCheckpointBindingSha256"],
+                        schedule=checkpoint["learningSchedule"],
+                        schedule_sha256_value=checkpoint["learningScheduleSha256"],
+                        source_manifest_sha256=source_manifest_sha256,
+                        parser_manifest_sha256=parser_manifest_sha256,
+                        source_content_sha256=content_hash,
+                        neural_state_sha256=self.parameter_checksum(),
+                        vector_generation=vector_generation,
+                        index_generation=index_generation,
+                    )
+                    if (
+                        observed_binding["cursor"] != observed_joint.manifest["cursor"]
+                        or observed_binding["coverage"] != observed_joint.manifest["coverage"]
+                    ):
+                        raise ValueError("v3 resume cursor differs from committed coverage")
         if self.ingestion_checkpoints and checkpoint is None:
             # Neural state may only advance along the transaction named by its
             # committed cursor. Interleaving another source would make a later
@@ -20515,7 +23127,8 @@ class AdaptiveBrain:
             (
                 source
                 for source in self.training_sources
-                if source.get("content_hash") == content_hash
+                if source.get("content_hash") == content_hash and (inherited_consequence is None
+                    or source.get("completionReceipt", {}).get("transactionId") == transaction_id)
             ),
             None,
         )
@@ -20625,7 +23238,7 @@ class AdaptiveBrain:
             == "streaming-microbatch-gradient-accumulation"
         )
         capability_rehearsal_enabled = bool(
-            policy == "pretrain" and eligible_ground_up_rehearsal(self)
+            inherited_consequence is None and policy == "pretrain" and eligible_ground_up_rehearsal(self)
         )
         capability_rehearsal_policy = CapabilityRehearsalPolicy(
             # Unknown/indefinite streams rehearse at a bounded checkpoint
@@ -20801,6 +23414,7 @@ class AdaptiveBrain:
             if checkpoint is not None and checkpoint.get("activeRecordWindow") is not None
             else None
         )
+        resumed_active_media = (checkpoint.get("activeMediaWindow") if checkpoint is not None else None)
         active_record_window = None
         last_committed_window_count = (
             int(resumed_active_window["completedWindows"]) if resumed_active_window else 0
@@ -20814,7 +23428,7 @@ class AdaptiveBrain:
         record_prefix_sha256 = hashlib.sha256(
             b"omni-record-prefix-v1"
         ).hexdigest()
-        resume_boundary_validated = committed_record_cursor == 0 and resumed_active_window is None
+        resume_boundary_validated = committed_record_cursor == 0 and resumed_active_window is None and resumed_active_media is None
 
         def record_progress_value(
             ordinal: int, within_record: float = 0.0
@@ -20972,8 +23586,13 @@ class AdaptiveBrain:
                 stored.get("errorsTruncated", False)
             )
             resume_boundary_validated = True
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_action_outcome import resume_checkpoint_credit
+                resume_checkpoint_credit(self, checkpoint)
+            from .standard_action_outcome import resume_checkpoint_credit as resume_standard_association
+            resume_standard_association(self, checkpoint)
 
-        def commit_record_checkpoint(*, window=None, prefix_sha256=None) -> None:
+        def commit_record_checkpoint(*, window=None, media=None, prefix_sha256=None) -> None:
             nonlocal checkpoint
             nonlocal commit_sequence
             nonlocal last_committed_record_cursor
@@ -20981,21 +23600,34 @@ class AdaptiveBrain:
             nonlocal capability_rehearsal_state
             if not checkpoint_key:
                 return
-            committed_records = record_cursor - 1 if window is not None else record_cursor
-            if window is None and committed_records <= last_committed_record_cursor:
+            if media is not None and (window is not None or inherited_consequence is None or record_cursor != 1):
+                raise ValueError("media window cursor needs its exact inherited single-record source")
+            partial_record = window is not None or media is not None
+            committed_records = record_cursor - 1 if partial_record else record_cursor
+            if not partial_record and committed_records <= last_committed_record_cursor:
                 return
             if window is not None and checkpoint is not None and active_record_window_sha256(window) == checkpoint.get("activeRecordWindowSha256"):
                 return
+            if media is not None and checkpoint is not None:
+                from .ultra_inherited_imagination_observation import inherited_media_cursor_sha256
+                if inherited_media_cursor_sha256(media) == checkpoint.get("activeMediaWindowSha256"):
+                    return
             verify_source_snapshot()
             # Pending raw strings are consumed by their neural update before
             # the cursor can move.  Only aggregate numbers/hashes survive.
             flush_streaming_local()
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_action_outcome import apply_before_source_commit
+                applied_outcome = apply_before_source_commit(self, content_sha256=content_hash,
+                    record_count=committed_records, partial_window=partial_record,
+                    transaction_id=transaction_id, source_identity=checkpoint_key)
+                if applied_outcome is not None: verify_source_snapshot(full_hash=True)
             coverage_snapshot = coverage.as_dict()
             commit_sequence += 1
             middle_due = capability_rehearsal_enabled and rehearsal_due(
                 capability_rehearsal_cadence, committed_records=committed_records,
                 previous_records=last_committed_record_cursor, committed_windows=commit_sequence,
-                active_window=window is not None,
+                active_window=partial_record,
                 last_middle_wave=capability_rehearsal_state.last_periodic_wave,
                 periodic_due=due_rehearsal_phase(capability_rehearsal_state,
                     capability_rehearsal_policy, committed_global_waves=commit_sequence) == "middle",
@@ -21034,6 +23666,11 @@ class AdaptiveBrain:
                 checkpoint_coverage["errorsTruncated"] = bool(
                     checkpoint_coverage.get("errorCount", 0)
                 )
+            from .standard_action_outcome import prepare_before_source_commit as prepare_standard_association
+            standard_association = prepare_standard_association(self, content_sha256=content_hash,
+                record_count=committed_records, partial_window=partial_record,
+                transaction_id=transaction_id, source_identity=checkpoint_key)
+            if standard_association is not None: verify_source_snapshot(full_hash=True)
             checkpoint = {
                 "format": INGESTION_CHECKPOINT_FORMAT,
                 "formatVersion": (
@@ -21088,6 +23725,11 @@ class AdaptiveBrain:
                 ),
                 "committedAt": _iso_now(),
             }
+            if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+                from .ultra_action_outcome import current_source_receipt
+                outcome_credit = current_source_receipt(self)
+                if outcome_credit is not None: checkpoint["ultraOutcomeCredit"] = outcome_credit
+            if standard_association is not None: checkpoint["standardOutcomeAssociation"] = standard_association
             if v3_checkpoint:
                 checkpoint.update({
                     "sourceManifestSha256": source_manifest_sha256,
@@ -21101,12 +23743,23 @@ class AdaptiveBrain:
                 if window is not None:
                     checkpoint["activeRecordWindow"] = validate_active_record_window(window)
                     checkpoint["activeRecordWindowSha256"] = active_record_window_sha256(window)
+                if media is not None:
+                    from .ultra_inherited_imagination_observation import validate_inherited_media_cursor, inherited_media_cursor_sha256
+                    checkpoint["activeMediaWindow"] = validate_inherited_media_cursor(media)
+                    checkpoint["activeMediaWindowSha256"] = inherited_media_cursor_sha256(media)
+            elif media is not None:
+                raise ValueError("original media windows require the actual version3 ingestion journal")
             self.ingestion_checkpoints[checkpoint_key] = checkpoint
             # save() publishes neural tensors, optimizer/replay state, and this
             # cursor through one generation pointer plus one atomic brain.json
             # replacement. A crash observes either the prior batch or this one.
             self._clear_allocator_recovery_pause()
-            self.save()
+            from .ultra_inherited_imagination_observation import inherited_artifact_source_publication
+            from .standard_action_outcome import source_publication as standard_association_publication
+            with inherited_artifact_source_publication(self, source_identity=checkpoint_key, transaction_id=transaction_id,
+                    content_sha=content_hash, credit=checkpoint.get("ultraOutcomeCredit"), final=False, media_cursor=media), \
+                    standard_association_publication(self, target=checkpoint, final=False):
+                self.save()
             last_committed_record_cursor = committed_records
             last_committed_window_count = int(window["completedWindows"]) if window is not None else 0
             self.events.append(
@@ -21145,7 +23798,8 @@ class AdaptiveBrain:
                     ))
                 progress(
                     progress_value,
-                    ("Committed record %d window %d (%d/%d text bytes)" % (
+                    ("Committed original media prefix (%d primary windows)" % media["streams"]["primary"]["windows"] if media is not None else
+                    "Committed record %d window %d (%d/%d text bytes)" % (
                         record_cursor, window["completedWindows"], window["committedTextBytes"], window["textBytes"]
                     ) if window is not None else "Committed %d learned records (%d visited, %d rejected)" % (
                         committed_records, int(coverage_snapshot["discoveredRecords"]), int(coverage_snapshot["rejectedRecords"])
@@ -21162,11 +23816,12 @@ class AdaptiveBrain:
                 commit_record_checkpoint()
         if policy != "archive":
             if source_path is not None:
-                record_stream = iter_dataset_records(
+                record_stream = prepared_dataset_records(
                     source_path,
                     requested_kind=resolved_kind,
                     coverage=coverage,
                     _resource_admission=admit_dataset_parser,
+                    reserve_preparation=reserve_dataset_preparation,
                     _committed_sqlite_snapshot_sha256=(
                         content_hash
                         if resolved_kind == "sqlite"
@@ -21220,6 +23875,14 @@ class AdaptiveBrain:
                     # owned by the desktop CAS, never rebuilt inside the worker.
                     if record_cursor == committed_record_cursor and resumed_active_window is None:
                         restore_committed_coverage()
+                    continue
+
+                from .ultra_inherited_imagination_observation import consume_original_failure_record
+                if consume_original_failure_record(self, content_sha=content_hash, ordinal=record_cursor):
+                    # Truthful failure bytes teach ONLY the original child's
+                    # native outcome below, never the unused Root/sibling text
+                    # models. Parsing/coverage/cursor still own this real row.
+                    maybe_commit_record_checkpoint()
                     continue
 
                 payload = getattr(record, "text_payload", None)
@@ -21391,6 +24054,13 @@ class AdaptiveBrain:
                     # Archive and remote-manifest paths are leases. They must be
                     # decoded and trained completely before the iterator is
                     # advanced, because advancing removes the temporary file.
+                    if inherited_consequence is not None:
+                        if resumed_active_media is not None:
+                            restore_committed_coverage(prefix_sha256=previous_record_prefix_sha256)
+                        def commit_inherited_media_window(cursor):
+                            commit_record_checkpoint(media=cursor, prefix_sha256=previous_record_prefix_sha256)
+                        from .ultra_inherited_imagination_observation import bind_inherited_media_record
+                        bind_inherited_media_record(self, checkpoint, commit_inherited_media_window)
                     media_training_steps_before = int(self.counters["training_steps"])
                     try:
                         trained_media = self._train_media(
@@ -21406,7 +24076,9 @@ class AdaptiveBrain:
                             conditioning_text=str((getattr(record, "provenance", {}) or {}).get("conditioning_text", "")),
                         )
                     except MediaDecodeError as error:
-                        if int(self.counters["training_steps"]) != media_training_steps_before:
+                        inherited_prefix = (inherited_consequence is not None and inherited_consequence.media_record is not None
+                            and inherited_consequence.media_record.cursor is not None)
+                        if inherited_prefix or int(self.counters["training_steps"]) != media_training_steps_before:
                             # Never classify a partly trained record as merely
                             # invalid and commit its partial neural mutations.
                             raise RuntimeError(
@@ -21445,6 +24117,7 @@ class AdaptiveBrain:
                             **trained_media,
                         },
                     )
+                    resumed_active_media = None
                     maybe_commit_record_checkpoint()
                     continue
 
@@ -21660,6 +24333,15 @@ class AdaptiveBrain:
         # has entered fast substrate/statistical state. These calls retain no
         # raw source buffers after returning.
         flush_streaming_local()
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            # A short source need not reach the intermediate checkpoint
+            # cadence. Its verified outcome still belongs in the SAME final
+            # source generation, never in a later unreceipted neural update.
+            from .ultra_action_outcome import apply_before_source_commit
+            applied_outcome = apply_before_source_commit(self, content_sha256=content_hash,
+                record_count=record_cursor, partial_window=False,
+                transaction_id=transaction_id, source_identity=checkpoint_key)
+            if applied_outcome is not None: verify_source_snapshot(full_hash=True)
         media_result = self._media_result_from_accumulator(
             media_accumulator,
             complete_when_empty=policy == "archive",
@@ -21777,6 +24459,10 @@ class AdaptiveBrain:
                 if key != "resourceStatus"
             },
         }
+        if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
+            from .ultra_action_outcome import current_source_receipt
+            outcome_receipt = current_source_receipt(self)
+            if outcome_receipt is not None: source_record["ultraActionOutcome"] = outcome_receipt
         if duplicate is None:
             self.training_sources.append(source_record)
         else:
@@ -21825,7 +24511,7 @@ class AdaptiveBrain:
             source_record["capability_rehearsal"] = (
                 capability_rehearsal_state.to_dict()
             )
-        elif policy != "archive" and self._can_retain_native_action_policy():
+        elif inherited_consequence is None and policy != "archive" and self._can_retain_native_action_policy():
             # Corpus learning changes the representations feeding both action
             # heads even when those heads receive no direct gradient. Rehearse
             # the project-authored typed trajectories once after the complete
@@ -21839,13 +24525,22 @@ class AdaptiveBrain:
             )
             if not bool(action_policy_refresh.get("calibrated", False)):
                 source_record["warnings"].append(
-                    "Typed action pathways could not be refreshed after learning; "
-                    "the prior action heads were restored."
+                    "Typed action pathways did not reach their rehearsal confidence margin; "
+                    + ("the prior action heads were restored."
+                       if action_policy_refresh.get("rolledBack") is True
+                       else "the completed learning was kept.")
                 )
-        elif policy == "pretrain" and self.config.origin_kind == "ground-up":
+        elif inherited_consequence is None and policy == "pretrain" and self.config.origin_kind == "ground-up":
             raise RuntimeError(
                 "ground-up pretrain cannot authenticate its capability curriculum"
             )
+        from .standard_action_outcome import prepare_before_source_commit as prepare_standard_association
+        standard_association = prepare_standard_association(self, content_sha256=content_hash,
+            record_count=record_cursor, partial_window=False,
+            transaction_id=transaction_id, source_identity=checkpoint_key)
+        if standard_association is not None:
+            source_record["standardActionAssociation"] = standard_association
+            verify_source_snapshot(full_hash=True)
         parameter_update_steps = max(
             0, int(self.counters["training_steps"]) - before_training_steps
         )
@@ -21913,7 +24608,12 @@ class AdaptiveBrain:
             self.ingestion_checkpoints.pop(checkpoint_key, None)
         verify_source_snapshot()
         self._clear_allocator_recovery_pause()
-        self.save()
+        from .ultra_inherited_imagination_observation import inherited_artifact_source_publication
+        from .standard_action_outcome import source_publication as standard_association_publication
+        with inherited_artifact_source_publication(self, source_identity=checkpoint_key, transaction_id=transaction_id,
+                content_sha=content_hash, credit=source_record.get("ultraActionOutcome"), final=True), \
+                standard_association_publication(self, target=source_record, final=True):
+            self.save()
         after_checksum = self.parameter_checksum()
         self.events.append(
             "ingestion",
@@ -22321,14 +25021,6 @@ class AdaptiveBrain:
             "hiddenBehavioralPrompt": False,
         }
 
-    def _modality_preview_budget(self, modality: str) -> int:
-        total = MODALITY_DECODER_STEPS.get(modality, 1)
-        tier_budget = MODALITY_PREVIEW_BUDGET_BY_TIER.get(
-            self.config.hardware_tier,
-            MODALITY_PREVIEW_BUDGET_BY_TIER["personal"],
-        )
-        return max(1, min(total, tier_budget))
-
     def _media_codec_directory(self):
         directory = self._live_paging_cache_directory / "media-codec"
         self.resource_policy.require_disk(65536, "native media codec ownership")
@@ -22389,19 +25081,28 @@ class AdaptiveBrain:
         concept_id_view: Optional[Dict[str, Any]] = None,
         source_turn_id: str = "",
         owned_output_directory: Optional[Path] = None,
+        _ultra_inherited_imagination=None,
     ) -> Dict[str, Any]:
         created_artifact: Optional[Path] = None
 
         def ensure_active() -> None:
             if cancel_check is not None and bool(cancel_check()):
                 if created_artifact is not None:
-                    created_artifact.unlink(missing_ok=True)
+                    from .media_artifact_operation import retain_inherited_media_artifact
+                    if not retain_inherited_media_artifact(self, created_artifact): created_artifact.unlink(missing_ok=True)
                 raise ModalityGenerationCancelled(
                     "modality generation was cancelled"
                 )
 
         ensure_active()
-        if concept_id_view is not None:
+        original_media = None
+        if _ultra_inherited_imagination is not None:
+            from .ultra_inherited_imagination_generation import require_imagination_generation_permit
+            original_media = require_imagination_generation_permit(_ultra_inherited_imagination, self)
+            idea, idea_seed, seed = original_media.prepared(self, modality=modality, prompt=prompt,
+                concept_ids=concept_ids, concept_id_view=concept_id_view, source_turn_id=source_turn_id,
+                input_path=input_path, settings=dict(settings or {}), seed=seed)
+        elif concept_id_view is not None:
             from .concept_id_views import IdView
             concept_ids = IdView(self.engine_path, concept_id_view, brain_id=self.brain_id, turn_id=source_turn_id)
         generation_started_at = time.perf_counter()
@@ -22415,7 +25116,7 @@ class AdaptiveBrain:
         if modality not in enabled:
             raise ValueError("modality must be image, audio, video, or vision")
         if not enabled[modality]:
-            raise ValueError("%s modality pack is disabled for this brain" % modality)
+            raise ValueError("%s native modality is unavailable for this brain" % modality)
         if seed is None:
             material = (
                 "%s:%s:%s:%d"
@@ -22428,21 +25129,17 @@ class AdaptiveBrain:
             ).encode("utf-8")
             seed = int.from_bytes(hashlib.sha256(material).digest()[:8], "little")
             seed &= 0x7FFFFFFF
-        idea_seed = self._modality_idea_evidence(prompt, concept_ids)
-        idea = self._modality_idea(prompt, concept_ids)
+        if original_media is None:
+            idea_seed = self._modality_idea_evidence(prompt, concept_ids)
+            idea = self._modality_idea(prompt, concept_ids)
         modality_steps = int(self.modality_training.get(modality, 0))
-        installed_pack = next(
-            (
-                item
-                for item in reversed(self.installed_modality_packs)
-                if modality in item.get("modalities", [])
-            ),
-            None,
-        )
+        # Preserve old provenance without loading or authorizing a pack. A saved
+        # import record is not measured evidence of present learned capability.
+        retained_import_history = any(modality in item.get("modalities", [])
+            for item in self.installed_modality_packs if isinstance(item, Mapping))
         initialization = (
-            "installed-pack:%s" % installed_pack.get("id")
-            if installed_pack is not None
-            else ("locally-trained" if modality_steps > 0 else "random")
+            "locally-trained" if modality_steps > 0
+            else "retained-native-state-unverified" if retained_import_history else "random"
         )
         randomly_initialized = initialization == "random"
         raw_settings = dict(settings or {})
@@ -22640,8 +25337,7 @@ class AdaptiveBrain:
                     modality, idea, seed, raw_settings, request, cancel_check=cancel_check)
             companion_audio_plan = None
             companion_audio_enabled = bool(modality == "video" and raw_settings.get("includeAudio", True)
-                and self.config.audio_enabled and (int(self.modality_training.get("audio", 0)) > 0 or any(
-                    "audio" in item.get("modalities", []) for item in self.installed_modality_packs if isinstance(item, Mapping))))
+                and self.config.audio_enabled and int(self.modality_training.get("audio", 0)) > 0)
             if scaled_output and companion_audio_enabled:
                 audio_seed = int.from_bytes(hashlib.sha256(("%d:same-brain-video-audio" % int(seed)).encode()).digest()[:8], "little") & 0x7fffffff
                 companion_audio_plan, _companion_unit_ms = self._prepare_media_output_plan("audio", idea, audio_seed, raw_settings,
@@ -22654,7 +25350,9 @@ class AdaptiveBrain:
                 actual_preview_count, first_preview_ms = 0, None
                 def ensure_active():
                     if cancel_check is not None and bool(cancel_check()):
-                        if created_artifact is not None: created_artifact.unlink(missing_ok=True)
+                        if created_artifact is not None:
+                            from .media_artifact_operation import retain_inherited_media_artifact
+                            if not retain_inherited_media_artifact(self, created_artifact): created_artifact.unlink(missing_ok=True)
                         raise ModalityGenerationCancelled("modality generation was cancelled")
                 def encode_preview(
                     progress_value: float,
@@ -22687,12 +25385,12 @@ class AdaptiveBrain:
                         "totalUnits": total_steps,
                         "actualDecoderOutput": True,
                         "spatialResolutionReduced": False,
-                        "cadence": "hardware-aware-bounded-synchronous",
+                        "cadence": "every-actual-decoder-step",
                         "hardwareTier": self.config.hardware_tier,
                         "previewCount": (
                             int(media_output_plan.estimated_previews)
                             if media_output_plan is not None
-                            else self._modality_preview_budget(modality)
+                            else MODALITY_DECODER_STEPS[modality]
                         ),
                         "ideaSource": idea_seed["source"],
                         "activeAssemblyCount": idea_seed["activeAssemblyCount"],
@@ -22825,11 +25523,6 @@ class AdaptiveBrain:
                         idea,
                         seed=int(seed),
                         training_steps=modality_steps,
-                        installed_pack_id=(
-                            str(installed_pack.get("id"))
-                            if isinstance(installed_pack, Mapping)
-                            else None
-                        ),
                         preview_callback=(
                             encode_preview if preview_callback is not None else None
                         ),
@@ -22848,7 +25541,7 @@ class AdaptiveBrain:
                             encode_preview if preview_callback is not None else None
                         ),
                         cancel_check=cancel_check,
-                        maximum_previews=self._modality_preview_budget(modality),
+                        maximum_previews=None,
                     )
                 ensure_active()
                 from spontaneous_output import checked_output_directory
@@ -22895,17 +25588,9 @@ class AdaptiveBrain:
                         if isinstance(include_audio_value, bool)
                         else True
                     )
-                    audio_installed = any(
-                        isinstance(item, Mapping)
-                        and "audio" in item.get("modalities", [])
-                        for item in self.installed_modality_packs
-                    )
                     audio_supported = bool(
                         self.config.audio_enabled
-                        and (
-                            int(self.modality_training.get("audio", 0)) > 0
-                            or audio_installed
-                        )
+                        and int(self.modality_training.get("audio", 0)) > 0
                     )
                     synchronized_audio: Dict[str, Any] = {
                         "requested": audio_requested,
@@ -22924,7 +25609,7 @@ class AdaptiveBrain:
                         )
                     elif not audio_supported:
                         synchronized_audio["reason"] = (
-                            "No trained same-brain audio pack is available; the video remains silent."
+                            "No recorded same-brain audio learning is available; the video remains silent."
                         )
                     else:
                         audio_seed_material = (
@@ -22946,27 +25631,12 @@ class AdaptiveBrain:
                         if scaled_output:
                             audio_plan = companion_audio_plan
                             if audio_plan is None: raise RuntimeError("companion audio lost its frozen actual output plan")
-                            audio_pack = next(
-                                (
-                                    item
-                                    for item in reversed(
-                                        self.installed_modality_packs
-                                    )
-                                    if "audio" in item.get("modalities", [])
-                                ),
-                                None,
-                            )
                             audio_scaled = self.modalities.generate_scaled(
                                 audio_plan,
                                 idea,
                                 seed=audio_seed,
                                 training_steps=int(
                                     self.modality_training.get("audio", 0)
-                                ),
-                                installed_pack_id=(
-                                    str(audio_pack.get("id"))
-                                    if isinstance(audio_pack, Mapping)
-                                    else None
                                 ),
                                 cancel_check=cancel_check,
                                 resource_watermark=media_watermark,
@@ -23083,8 +25753,8 @@ class AdaptiveBrain:
                         "claim semantic quality."
                         if media_output_metadata is not None
                         else (
-                            "Generated by a tiny research baseline; output quality depends "
-                            "on the disclosed pack and local modality training."
+                            "Generated by this brain's native media region; output quality "
+                            "depends on its learned modality state."
                         )
                     ),
                     **(
@@ -23126,8 +25796,9 @@ class AdaptiveBrain:
             prepared = {"modality": modality, "idea": idea, "seed": int(seed), "settings": dict(raw_settings),
                 "primaryPlan": media_output_plan, "audioPlan": companion_audio_plan,
                 "companionAudio": companion_audio_enabled, "ideaEvidence": idea_seed}
-            produced = measured_media_artifact(self, prepared, produce_media, preview_callback, owned_output_directory,
-                cancel_check, generation_started_at)
+            produced = (original_media.produce(prepared, produce_media, cancel_check, generation_started_at)
+                if original_media is not None else measured_media_artifact(self, prepared, produce_media,
+                    preview_callback, owned_output_directory, cancel_check, generation_started_at))
             result, actual_preview_count = produced["result"], produced["previewCount"]
             first_preview_ms, media_output_metadata = produced["firstPreviewMs"], produced["mediaOutputMetadata"]
         generation_elapsed_seconds = max(
@@ -23202,158 +25873,6 @@ class AdaptiveBrain:
         )
         return result
 
-    def install_modality_pack(
-        self, pack_path: Path, manifest: Mapping[str, Any]
-    ) -> Dict[str, Any]:
-        """Transactionally install compatible safe modality tensors.
-
-        The desktop validates the outer archive, but the engine independently
-        validates architecture, shapes, finite values, and tensor namespaces.
-        No code, pickle, optimizer, or arbitrary repository script is loaded.
-        """
-
-        path = Path(pack_path).resolve()
-        if not path.is_file() or path.suffix.lower() != ".safetensors":
-            raise ValueError("modality pack must be a local .safetensors file")
-        if manifest.get("format") != "omni-modality-pack":
-            raise ValueError("unsupported modality pack format")
-        if int(manifest.get("formatVersion", 0)) != 1:
-            raise ValueError("unsupported modality pack version")
-        if manifest.get("architecture") != "OmniCortex":
-            raise ValueError("modality pack architecture must be OmniCortex")
-        if int(manifest.get("architectureSchemaVersion", 0)) != ENGINE_SCHEMA_VERSION:
-            raise ValueError("modality pack architecture schema is incompatible")
-        pack = manifest.get("pack")
-        compatibility = manifest.get("compatibility")
-        ledger = manifest.get("licenseLedger")
-        if not isinstance(pack, Mapping) or not isinstance(
-            compatibility, Mapping
-        ):
-            raise ValueError("modality pack manifest is incomplete")
-        if not isinstance(ledger, Mapping) or not str(
-            ledger.get("license", "")
-        ).strip():
-            raise ValueError("modality pack requires a declared license")
-        modalities = pack.get("modalities")
-        if not isinstance(modalities, (list, tuple)) or not modalities:
-            raise ValueError("modality pack must declare at least one modality")
-        allowed = {"vision", "image", "audio", "video"}
-        selected = [str(item) for item in modalities]
-        if len(set(selected)) != len(selected) or set(selected).difference(allowed):
-            raise ValueError("modality pack contains unsupported modalities")
-        expected_compatibility = {
-            "dModel": self.config.d_model,
-            "modalityChannels": self.config.modality_channels,
-            "imageSize": self.config.image_size,
-            "audioSamples": self.config.audio_samples,
-            "videoFrames": self.config.video_frames,
-        }
-        mismatches = [
-            key
-            for key, value in expected_compatibility.items()
-            if int(compatibility.get(key, -1)) != int(value)
-        ]
-        if mismatches:
-            raise ValueError(
-                "modality pack compatibility mismatch: %s"
-                % ", ".join(mismatches)
-            )
-        tensors = load_tensors(path, device="cpu")
-        if not tensors:
-            raise ValueError("modality pack contains no tensors")
-        prefix = "modalities."
-        if any(not key.startswith(prefix) for key in tensors):
-            raise ValueError("modality pack contains a tensor outside modalities.*")
-        provided = {
-            key[len(prefix) :]: value for key, value in tensors.items()
-        }
-        current = self.modalities.state_dict()
-        expected_keys = {
-            key
-            for key in current
-            if any(key.startswith(name + ".") for name in selected)
-        }
-        provided_keys = set(provided)
-        if provided_keys != expected_keys:
-            missing = sorted(expected_keys.difference(provided_keys))
-            extra = sorted(provided_keys.difference(expected_keys))
-            raise ValueError(
-                "modality pack tensor inventory mismatch (missing=%s, extra=%s)"
-                % (missing[:8], extra[:8])
-            )
-        replacement = {
-            key: value.detach().cpu().clone() for key, value in current.items()
-        }
-        for key, value in provided.items():
-            expected = current[key]
-            if tuple(value.shape) != tuple(expected.shape):
-                raise ValueError("modality pack tensor shape mismatch: " + key)
-            if value.is_floating_point() and not bool(torch.isfinite(value).all()):
-                raise ValueError("modality pack contains non-finite tensor: " + key)
-            replacement[key] = value.to(dtype=expected.dtype)
-        previous = {
-            key: value.detach().cpu().clone() for key, value in current.items()
-        }
-        previous_packs = [dict(item) for item in self.installed_modality_packs]
-        checksum = self._file_sha256(path)
-        record = {
-            "id": str(pack.get("id", "")).strip() or checksum[:16],
-            "name": str(pack.get("name", "")).strip() or "Omni modality pack",
-            "modalities": selected,
-            "sha256": checksum,
-            "license": str(ledger["license"]).strip(),
-            "provenanceUrl": str(ledger.get("provenanceUrl", "")).strip(),
-            "installedAt": _iso_now(),
-        }
-        try:
-            self.modalities.load_state_dict(replacement, strict=True)
-            self._sync_stability_state()
-            for key in expected_keys:
-                name = "modalities." + key
-                parameter = self._named_slow_parameters().get(name)
-                if parameter is not None:
-                    self.slow_anchors[name] = parameter.detach().cpu().clone()
-                    self.slow_importance[name] = torch.zeros_like(
-                        parameter.detach().cpu(), dtype=torch.float32
-                    )
-            self.installed_modality_packs.append(record)
-            self.save()
-        except Exception:
-            self.modalities.load_state_dict(previous, strict=True)
-            self.installed_modality_packs = previous_packs
-            self._sync_stability_state()
-            raise
-        trace = {
-            "id": uuid.uuid4().hex,
-            "created_at": _iso_now(),
-            "kind": "modality-pack-install",
-            "pack_id": record["id"],
-            "modalities": selected,
-            "sha256": checksum,
-            "code_executed": False,
-            "steps": [
-                {
-                    "stage": "validate",
-                    "detail": "Validated safe tensor inventory, shapes, finite values, compatibility, provenance, and license.",
-                    "value": "%d tensors" % len(provided),
-                },
-                {
-                    "stage": "install",
-                    "detail": "Replaced only the declared modality namespace and reset its stability anchors.",
-                    "value": ", ".join(selected),
-                },
-            ],
-        }
-        self.traces.append(trace)
-        self.events.append("modality-pack-installed", {**record, "traceId": trace["id"]})
-        self.save()
-        return {
-            "brainId": self.brain_id,
-            "pack": record,
-            "tensorCount": len(provided),
-            "parameterChecksum": self.parameter_checksum(),
-            "trace": trace,
-        }
 
     def checkpoint(self, operation_id: str) -> Dict[str, Any]:
         """Commit live neural state and its packed inference manifest only.
@@ -23366,6 +25885,19 @@ class AdaptiveBrain:
         operation_id = str(operation_id).strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", operation_id):
             raise ValueError("checkpoint operation_id is invalid")
+        from .basic_learning import basic_domain_for_brain
+        if basic_domain_for_brain(self) is not None:
+            self.save()
+            from .basic_checkpoint import committed_basic_checkpoint_receipt
+            return committed_basic_checkpoint_receipt(self, operation_id, _iso_now())
+        if self.config.hardware_tier == "ultra-workstation":
+            # The native complete parent already owns all learned26/host state.
+            # It must never be exported through the legacy16 packed sidecar.
+            # A paused parent may be reused only after the complete owner's
+            # exact saved/live comparison; never cancel or resume it here.
+            self.save()
+            from .ultra_checkpoint_receipt import committed_checkpoint_receipt
+            return committed_checkpoint_receipt(self, operation_id, _iso_now())
         self.save()
         packed = self.export_packed_ternary()
         metadata_path = self.engine_path / "brain.json"
@@ -23416,17 +25948,20 @@ class AdaptiveBrain:
     def snapshot(self, label: str = "snapshot") -> Dict[str, Any]:
         self.counters["snapshots"] += 1
         self.save()
-        packed = self.export_packed_ternary()
+        from .basic_learning import basic_domain_for_brain
+        basic = basic_domain_for_brain(self) is not None
+        packed = None if basic else self.export_packed_ternary()
         clean_label = SAFE_NAME.sub("-", label.strip()).strip(".-")[:48] or "snapshot"
         snapshot_id = "%s-%s" % (clean_label, uuid.uuid4().hex[:12])
         destination = self.engine_path / "snapshots" / snapshot_id
         snapshot_files(self.engine_path, destination, resource_policy=self.resource_policy)
-        shutil.copytree(
-            self.engine_path / "packed-ternary",
-            destination / "packed-ternary",
-        )
+        if not basic:
+            shutil.copytree(
+                self.engine_path / "packed-ternary",
+                destination / "packed-ternary",
+            )
         snapshot_metadata = read_json(destination / "brain.json")
-        checksum = self._snapshot_checksum(
+        checksum = hashlib.sha256((destination / "brain.json").read_bytes()).hexdigest() if basic else self._snapshot_checksum(
             destination / "core.safetensors",
             destination / "plasticity.safetensors",
             snapshot_metadata.get("substrate", {})
@@ -23443,7 +25978,8 @@ class AdaptiveBrain:
             "createdAt": _iso_now(),
             "path": str(destination),
             "checksum": checksum,
-            "packedTernary": packed["summary"],
+            **({"basicNativeDomain": snapshot_metadata["basicNativeDomain"], "mutableState": snapshot_metadata["mutable_state"]}
+                if basic else {"packedTernary": packed["summary"]}),
             "metrics": self.metrics(),
         }
         atomic_write_json(destination / "snapshot.json", result)
@@ -23554,6 +26090,9 @@ class AdaptiveBrain:
             # can later re-admit every page under the new setting.
             raise NeuralStateResourcePause("resource repartition waits for exact activity to unload; no context was discarded",
                 {"paused": True, "resourcePolicyBoundaryRequired": True})
+        if policy_change:
+            from .exact_prefix_reuse import retire_policy_code_metadata
+            retire_policy_code_metadata(self.resource_policy, require_retired=True)
         # A source/capacity change cannot keep a lease bound to the old policy
         # or clear a running cache. Portable preferences themselves never arm it.
         operation_auto = getattr(self, "_native_operation_auto", None)
@@ -23593,6 +26132,17 @@ class AdaptiveBrain:
         if requested_liquid != self.config.liquid_mode:
             raise ValueError("runtime settings cannot replace a learned liquid controller; a validated architecture migration is required")
 
+        # An optional copy probe can retain a real pending device promise.
+        # Retire it before mutating settings, so a retry cannot forget the
+        # previous policy merely because the config fields already changed.
+        from .native_auto_placement import retire_native_auto_placement_probe
+        retire_native_auto_placement_probe(self.resource_policy)
+        if set(raw).intersection({"deviceResources", "systemRamMode", "systemRamSharePercent", "storageBytesPerSecond",
+                "memoryOffloadBytes", "storagePoolBytes", "contextOffloadBudgetBytes", "memoryResidentItems", "contextWindowTokens"}):
+            from .cooperative_projection import close_cooperative_projection
+            close_cooperative_projection(self.resource_policy)
+            from .graph_npu import close_graph_npu_runtimes
+            close_graph_npu_runtimes(policy=self.resource_policy)
         changed: List[str] = []
 
         def assign(attribute: str, key: str, transform: Any = None) -> None:
@@ -23777,6 +26327,18 @@ class AdaptiveBrain:
                 device_resource_settings=self.config.device_resource_settings,
                 execution_device=str(self.device),
             )
+            from .developmental_growth_allocation import uses_developmental_allocation_lock
+            self.resource_policy._developmental_allocation_enabled = uses_developmental_allocation_lock(self.config)
+            self.resource_policy._cooperative_projection_auto = (getattr(self, "_cooperative_standard_owner", False)
+                and self.config.device.lower() == "auto"
+                and self.config.device_resource_settings is not None
+                and ((self.config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
+            self.resource_policy._cooperative_basic_projection_auto = (getattr(self, "_cooperative_basic_owner", False)
+                and self.config.device.lower() == "auto" and self.config.device_resource_settings is not None
+                and ((self.config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
+            self.resource_policy._cooperative_ultra_projection_auto = (getattr(self, "_cooperative_ultra_owner", False)
+                and self.config.device.lower() == "auto" and self.config.device_resource_settings is not None
+                and ((self.config.device_resource_settings or {}).get("regionalExecution") or {}).get("enabled") is not True)
             self.state_store.policy = self.resource_policy
             self.replay.policy = self.resource_policy
             self.paged_working_memory.policy = self.resource_policy
@@ -23797,6 +26359,7 @@ class AdaptiveBrain:
         # optimizer is rebuilt only when its configured learning rate changes.
         if "learning_rate" in changed:
             self._replace_optimizer()
+        self._check_developmental_allocation(operation="allocation-review", raise_pause=False)
         if changed or persist_if_unchanged:
             self.save()
             self.events.append(
@@ -23938,6 +26501,10 @@ class AdaptiveBrain:
     def preview_overlay(self, source: "AdaptiveBrain") -> Dict[str, Any]:
         """Describe and bind the exact worker state that a fork merge can add."""
 
+        from .basic_overlay import preview_basic_overlay
+        basic = preview_basic_overlay(self, source)
+        if basic is not NotImplemented: return basic
+
         if source.brain_id == self.brain_id:
             raise ValueError("cannot preview a brain overlay into itself")
         source_identity = source._overlay_state_identity()
@@ -24053,9 +26620,13 @@ class AdaptiveBrain:
         return {**descriptor, "digest": digest}
 
     def merge_overlay(
-        self, source: "AdaptiveBrain", expected_preview_digest: str
+        self, source: "AdaptiveBrain", expected_preview_digest: str, *, context_overlay=None
     ) -> Dict[str, Any]:
         """Merge a reviewed authoritative overlay, never whole-model weights."""
+
+        from .basic_overlay import merge_basic_overlay
+        basic = merge_basic_overlay(self, source, expected_preview_digest, context_overlay=context_overlay)
+        if basic is not NotImplemented: return basic
 
         if source.brain_id == self.brain_id:
             raise ValueError("cannot merge a brain overlay into itself")
@@ -24130,14 +26701,17 @@ class AdaptiveBrain:
             hashlib.sha256(vector.numpy().tobytes()).hexdigest()
             for vector in self.replay
         }
-        for vector in source.replay:
+        from .unlearning_replay import learning_replay
+        for vector in learning_replay(source):
             checksum = hashlib.sha256(vector.numpy().tobytes()).hexdigest()
             if checksum in replay_hashes:
                 continue
             self._append_replay(vector, importance=1.0)
             replay_hashes.add(checksum)
             added_replay += 1
-        self.save()
+        from .retained_context_merge import publish_context_overlay
+        with publish_context_overlay(self, context_overlay):
+            self.save()
         result = {
             "targetBrainId": self.brain_id,
             "sourceBrainId": source.brain_id,
@@ -24151,3 +26725,18 @@ class AdaptiveBrain:
         }
         self.events.append("overlay-merged", result)
         return result
+
+
+# Bind the original producer at definition load, not after an image request
+# or a native extension has replaced the decoder.
+_IMAGE_DECODE = AdaptiveBrain._decode_image
+_IMAGE_DECODE_DEFINITIONS = ((_IMAGE_DECODE, _IMAGE_DECODE.__code__, _IMAGE_DECODE.__defaults__,
+    _IMAGE_DECODE.__kwdefaults__, () if _IMAGE_DECODE.__kwdefaults__ is None
+    else tuple(_IMAGE_DECODE.__kwdefaults__.items()), id(_IMAGE_DECODE.__code__),
+    None if _IMAGE_DECODE.__defaults__ is None else id(_IMAGE_DECODE.__defaults__),
+    None if _IMAGE_DECODE.__kwdefaults__ is None else id(_IMAGE_DECODE.__kwdefaults__)),)
+
+# The Basic domain check imports this exact type and reads its six roots; it
+# does not call unrelated application methods such as merge or chat.
+from .prefix_code_closure import _pin_basic_brain_domain
+_pin_basic_brain_domain(globals())

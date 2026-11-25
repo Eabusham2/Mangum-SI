@@ -7,6 +7,22 @@ import { describe, expect, it, vi } from "vitest";
 const main = readFileSync(resolve(process.cwd(), "src/main/index.ts"), "utf8");
 
 describe("desktop shutdown IPC lifecycle", () => {
+  it("awaits storage cleanup before runtime teardown and reopens admission if quit is held", () => {
+    const beforeQuit = main.slice(main.indexOf('app.on("before-quit"'));
+    const storage = beforeQuit.indexOf("await storageOperationRuntime?.cancelAllAndWait()");
+    expect(storage).toBeGreaterThan(0);
+    expect(storage).toBeLessThan(beforeQuit.indexOf("await clockRuntime?.checkpointBeforeQuit()"));
+    expect(storage).toBeLessThan(beforeQuit.indexOf("await checkpointLearningBeforeQuit("));
+    expect(beforeQuit).toContain("storageOperationRuntime?.resumeAdmissions()");
+    const optional = beforeQuit.indexOf("await idleCognition?.cancelActive()");
+    expect(optional).toBeGreaterThan(beforeQuit.indexOf("idleCognition?.stop()"));
+    expect(optional).toBeLessThan(beforeQuit.indexOf("await clockRuntime?.checkpointBeforeQuit()"));
+    expect(beforeQuit).toContain("idleCognition?.start()");
+    expect(beforeQuit.indexOf("await pluginBackendRuntime?.close()")).toBeGreaterThan(beforeQuit.indexOf("await checkpointLearningBeforeQuit("));
+    expect(beforeQuit.indexOf("engine?.setTrustedBackendRequestProvider(undefined)")).toBeGreaterThan(beforeQuit.indexOf("await checkpointLearningBeforeQuit("));
+    expect(main).toContain("storageOperations: storageOperationRuntime");
+  });
+
   it.each([true, false])("retires a destroyed window from its captured identity without reading destroyed webContents (current=%s)", current => {
     const source = ts.createSourceFile("index.ts", main, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     let listener: ts.ArrowFunction | undefined;

@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EvolutionController, EvolutionRunRecord } from "./evolutionController";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
+import type { AwaitNativeCandidateReplyCommit } from "./learningExecutionContext";
+import type { InstanceRuntimeReplacement } from "./instanceLifecycleController";
+import { nativeEvolutionJobRetained, registerNativeEvolutionAuthority } from "./nativeEvolutionAuthority";
 import {
   nativeCandidateArgumentsJson,
   nativeCandidateToolRequest,
@@ -33,7 +36,9 @@ interface LiveJob {
   work?: Promise<void>;
   stopWork?: Promise<void>;
   controllerStarted: boolean;
+  awaitReplyCommit?: AwaitNativeCandidateReplyCommit;
   pendingReassessment?: string;
+  pendingInstallation?: () => Promise<unknown>;
 }
 const pendingStates = new Set<NativeCandidateToolState>(["queued", "waiting-load", "waiting-boundary", "running", "stopping"]);
 const identityPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -51,12 +56,13 @@ function hash(value: string): string { return createHash("sha256").update(value)
  */
 export class NativeCandidateToolService {
   private readonly live = new Map<string, LiveJob>();
+  private readonly observers = new Set<(job: NativeCandidateToolJob) => void>();
   private readonly requestTails = new Map<string, { sha: string; promise: Promise<NativeCandidateToolJob> }>();
   private closed = false;
   constructor(private readonly dependencies: NativeCandidateToolDependencies) {}
 
   async execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string,
-    signal: AbortSignal, authority?: HostActionOriginAuthority): Promise<NativeCandidateToolJob> {
+    signal: AbortSignal, authority?: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit): Promise<NativeCandidateToolJob> {
     identity(brainId, "native candidate owner"); identity(requestId, "native candidate request");
     if (!authority) throw new Error("Native candidate tools require the current main-owned permission/origin scope.");
     if (this.closed) throw new Error("Native candidate tools are shutting down.");
@@ -92,7 +98,7 @@ export class NativeCandidateToolService {
       if (previous.sha !== sha) throw new Error("The concurrent native request changed operands.");
       return previous.promise;
     }
-    const promise = this.propose(brainId, requestId, sha, raw, request, signal, authority).finally(() => {
+    const promise = this.propose(brainId, requestId, sha, raw, request, signal, authority, awaitReplyCommit).finally(() => {
       if (this.requestTails.get(key)?.promise === promise) this.requestTails.delete(key);
     });
     this.requestTails.set(key, { sha, promise });
@@ -101,7 +107,7 @@ export class NativeCandidateToolService {
 
   private async propose(brainId: string, requestId: string, requestSha256: string, raw: Record<string, unknown>,
     request: ReturnType<typeof nativeCandidateToolRequest>, signal: AbortSignal,
-    source: HostActionOriginAuthority): Promise<NativeCandidateToolJob> {
+    source: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit): Promise<NativeCandidateToolJob> {
     const original = { revision: source.revision, signal: source.signal, assertCurrent: source.assertCurrent };
     const retained = await this.dependencies.controller.nativeToolJobForRequest(brainId, requestId);
     if (retained) {
@@ -114,7 +120,8 @@ export class NativeCandidateToolService {
     original.signal.addEventListener("abort", abortFromSource, { once: true });
     signal.addEventListener("abort", abortFromTool, { once: true });
     if (original.signal.aborted) abortFromSource(); if (signal.aborted) abortFromTool();
-    const dispose = (): void => { original.signal.removeEventListener("abort", abortFromSource); signal.removeEventListener("abort", abortFromTool); };
+    let unregister = (): void => undefined;
+    const dispose = (): void => { unregister(); original.signal.removeEventListener("abort", abortFromSource); signal.removeEventListener("abort", abortFromTool); };
     const baseGuard = async (): Promise<void> => {
       if (this.closed) throw new Error("Native candidate tools are shutting down.");
       control.signal.throwIfAborted();
@@ -138,7 +145,7 @@ export class NativeCandidateToolService {
       await baseGuard();
       const saved = await this.dependencies.controller.putNativeToolJob(brainId, job);
       if (saved.id !== id) { dispose(); return this.retireWithoutGrant(brainId, saved); }
-      const live: LiveJob = { job: saved, controller: control, dispose, controllerStarted: false,
+      const live: LiveJob = { job: saved, controller: control, dispose, controllerStarted: false, awaitReplyCommit,
         authority: { revision: original.revision, signal: control.signal, assertCurrent: async () => {
           await baseGuard();
           if (this.live.get(id) !== live) throw new Error("The native proposal no longer owns its deferred operation.");
@@ -146,13 +153,42 @@ export class NativeCandidateToolService {
           control.signal.throwIfAborted(); await baseGuard();
         } }
       };
-      this.live.set(id, live); this.publish(saved); this.schedule(live);
+      this.live.set(id, live);
+      unregister = registerNativeEvolutionAuthority(live.authority, { issuer: this, job: live, brainId,
+        requireCurrent: baseGuard, requireLoaded: () => this.dependencies.assertLoadedBoundary(brainId),
+        isCurrent: () => this.live.get(id) === live && !this.closed });
+      this.publish(saved); this.schedule(live);
       return structuredClone(saved);
     } catch (error) { dispose(); throw error; }
   }
 
   private publish(job: NativeCandidateToolJob): void {
     try { this.dependencies.changed?.(structuredClone(job)); } catch { /* Observers never own cancellation or durability. */ }
+    for (const observe of this.observers) try { observe(structuredClone(job)); } catch { /* Read-only waiters carry no authority. */ }
+  }
+  /** Read-only join for the exact actual controller-created job; no polling,
+   * retained source grant, implicit Load, or guessed model success. */
+  async waitForTerminal(brainId: string, jobId: string, signal: AbortSignal): Promise<NativeCandidateToolJob> {
+    identity(brainId, "native candidate owner"); identity(jobId, "native candidate job"); signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const finish = (job?: NativeCandidateToolJob, error?: unknown): void => {
+        if (finished) return; finished = true;
+        this.observers.delete(observe); signal.removeEventListener("abort", abort);
+        if (error !== undefined) reject(error); else resolve(structuredClone(job!));
+      };
+      const observe = (job: NativeCandidateToolJob): void => {
+        if (job.id === jobId && job.brainId === brainId && !pendingStates.has(job.state)) finish(job);
+      };
+      const abort = (): void => finish(undefined, signal.reason ?? new Error("Native candidate wait was stopped."));
+      this.observers.add(observe); signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) { abort(); return; }
+      void this.status(brainId, jobId).then(observe, error => finish(undefined, error));
+    });
+  }
+  retainsJobForRuntimeReplacement(brainId: string, jobId: string, replacement?: InstanceRuntimeReplacement): boolean {
+    const live = this.live.get(jobId);
+    return Boolean(live && live.job.brainId === brainId && nativeEvolutionJobRetained(this, live, brainId, replacement));
   }
   private async update(live: LiveJob, patch: Parameters<NativeCandidateToolDependencies["controller"]["updateNativeToolJob"]>[2]): Promise<void> {
     live.job = await this.dependencies.controller.updateNativeToolJob(live.job.brainId, live.job.id, patch);
@@ -174,6 +210,12 @@ export class NativeCandidateToolService {
 
   private async run(live: LiveJob): Promise<void> {
     try {
+      // Writer release alone can be a suspension for another selected tool.
+      // Do not acquire or mutate at that boundary; await the original commit.
+      if (live.awaitReplyCommit) {
+        await live.awaitReplyCommit(live.controller.signal);
+        delete live.awaitReplyCommit;
+      }
       await this.dependencies.deferWrite(live.job.brainId, async () => {
         await live.authority.assertCurrent();
         await this.update(live, { state: "running", error: undefined });
@@ -185,10 +227,24 @@ export class NativeCandidateToolService {
           deferReassessment: async event => {
             live.pendingReassessment = event.parentCandidateId;
             await this.update(live, { reassessmentPending: true });
+          },
+          deferInstallation: async install => {
+            if (live.pendingInstallation) throw new Error("The native job already owns a deferred installation.");
+            live.pendingInstallation = install;
           }
         });
-        await this.recordRun(live, run);
+        if (!live.pendingInstallation) await this.recordRun(live, run);
       }, live.controller.signal);
+      // Installation obtains its own exact held FIFO ticket. Acquiring it
+      // inside deferWrite would deadlock the same non-reentrant writer.
+      if (live.pendingInstallation) {
+        const install = live.pendingInstallation; delete live.pendingInstallation;
+        live.controller.signal.throwIfAborted();
+        await install();
+        const run = live.job.runId ? await this.dependencies.controller.nativeToolRun(live.job.brainId, live.job.runId) : undefined;
+        if (!run) throw new Error("Native replacement completed without its actual controller run.");
+        await this.recordRun(live, run);
+      }
       // The existing result-learning handler acquires its own writer. Never
       // await it from the candidate's FIFO operation (that would deadlock).
       if (live.pendingReassessment) {
@@ -277,6 +333,16 @@ export class NativeCandidateToolService {
     }
   }
   async forget(brainId: string): Promise<void> { await this.authorityChanged(brainId); }
+  async forgetForRuntimeReplacement(brainId: string, replacement?: InstanceRuntimeReplacement): Promise<void> {
+    for (const live of [...this.live.values()]) {
+      if (live.job.brainId !== brainId || nativeEvolutionJobRetained(this, live, brainId, replacement)) continue;
+      if (!live.controller.signal.aborted) live.controller.abort(new Error("Native candidate owner is being suspended or replaced."));
+      if (!live.work && !live.stopWork) {
+        try { await this.update(live, { state: "cancelled", error: "Deferred source authority was revoked." }); }
+        finally { live.dispose(); this.live.delete(live.job.id); }
+      }
+    }
+  }
   async shutdown(): Promise<void> {
     if (this.closed) return; this.closed = true;
     await this.authorityChanged();

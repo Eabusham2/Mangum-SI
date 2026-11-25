@@ -7,6 +7,12 @@ import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import type { StreamingZipSource } from "./streamingZip";
 import { sqliteFilename } from "./sqliteFilename";
+import { validateConnectedCompleteHeader } from "./ultraConnectedCompleteHeader";
+import type { SpillPoolAuthority } from "./spillPoolAuthority";
+import { basicConnectedSavedInventory } from "./basicConnectedSavedInventory";
+import { validateBasicBrainShape } from "./basicNativeArchitecture";
+import { basicSavedGrowthOwners } from "./basicSavedLayoutInventory";
+import { validateNapState } from "./napState";
 
 const CATALOG_FORMAT = "omni-whole-brain-catalog";
 const LINEAGE_FORMAT = "omni-whole-brain-catalog-lineage";
@@ -18,6 +24,8 @@ export interface WholeBrainCatalogReadOptions {
   prefix?: string;
   signal?: AbortSignal;
   admit?(bytes: number, purpose: string): Promise<void> | void;
+  /** Actual installation-local picker owner, never bundle/token/PID flags. */
+  pendingMediaData?: SpillPoolAuthority;
 }
 export async function admitWholeBrainCatalogMemory(options: WholeBrainCatalogReadOptions, bytes: number, purpose: string): Promise<void> {
   options.signal?.throwIfAborted();
@@ -143,13 +151,152 @@ async function safeFile(root: string, relative: string, expectedBytes: number | 
     return { relativePath: relative, sourcePath: path, bytes: before.size, sha256 };
   } finally { await handle.close(); }
 }
+/** Basic catalog DATA framing, not a code checksum or runtime capability. */
+export function basicCatalogDataDigest(value: unknown): string {
+  const digest = createHash("sha256"), active = new Set<object>();
+  const order = (left: string, right: string): number => {
+    const a = left[Symbol.iterator](), b = right[Symbol.iterator]();
+    for (;;) {
+      const first = a.next(), second = b.next();
+      if (first.done || second.done) return first.done === second.done ? 0 : first.done ? -1 : 1;
+      const delta = first.value.codePointAt(0)! - second.value.codePointAt(0)!;
+      if (delta) return delta;
+    }
+  };
+  const string = (part: string): void => {
+    for (let index = 0; index < part.length; index++) {
+      const value = part.charCodeAt(index);
+      if (value >= 0xd800 && value <= 0xdbff) {
+        const next = part.charCodeAt(++index);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("Basic catalog DATA has invalid strict UTF8 text.");
+      } else if (value >= 0xdc00 && value <= 0xdfff) throw new Error("Basic catalog DATA has invalid strict UTF8 text.");
+    }
+    digest.update(`s${Buffer.byteLength(part, "utf8")}:`, "ascii");
+    // Keep UTF16 surrogate pairs together while bounding each UTF8 copy.
+    for (let offset = 0; offset < part.length;) {
+      let end = Math.min(part.length, offset + 4096);
+      if (end < part.length && part.charCodeAt(end - 1) >= 0xd800 && part.charCodeAt(end - 1) <= 0xdbff) end--;
+      digest.update(part.slice(offset, end), "utf8"); offset = end;
+    }
+  };
+  const visit = (part: unknown): void => {
+    if (part === null) { digest.update("n"); return; }
+    if (typeof part === "boolean") { digest.update(part ? "t" : "f"); return; }
+    if (typeof part === "number") {
+      if (!Number.isFinite(part)) throw new Error("Basic catalog DATA has a nonfinite JSON number.");
+      const bytes = Buffer.allocUnsafe(8); bytes.writeDoubleLE(part); digest.update("d"); digest.update(bytes); return;
+    }
+    if (typeof part === "string") { string(part); return; }
+    if (!part || typeof part !== "object" || active.has(part)) throw new Error("Basic catalog DATA must be closed noncyclic JSON.");
+    active.add(part);
+    try {
+      if (Array.isArray(part)) {
+        digest.update(`[${part.length}:`, "ascii"); for (const item of part) visit(item); digest.update("]");
+      } else {
+        const row = part as Row, names = Object.keys(row).sort(order);
+        digest.update(`{${names.length}:`, "ascii"); for (const name of names) { string(name); visit(row[name]); } digest.update("}");
+      }
+    } finally { active.delete(part); }
+  };
+  visit(value); return digest.digest("hex");
+}
+
+export function checkedBasicCatalogSourceBinding(value: unknown): Row {
+  const row = object(value, "Basic catalog source binding");
+  exactKeys(row, ["format", "version", "sourceId", "stateGeneration", "domainSha256"], "Basic catalog source binding");
+  if (row.format !== "omni-basic-native-mss-catalog-binding" || row.version !== 1 ||
+      typeof row.sourceId !== "string" || !row.sourceId || row.sourceId.includes("\0") ||
+      typeof row.stateGeneration !== "string" || !SHA.test(row.stateGeneration) ||
+      typeof row.domainSha256 !== "string" || !SHA.test(row.domainSha256)) throw new Error("Invalid Basic unified-MSS catalog source binding.");
+  return row;
+}
+
+function checkedBasicGrowthData(value: unknown, constructor: Row, head: Row): void {
+  const born = object(constructor.shape, "Basic original constructor shape").layers;
+  if (!Number.isSafeInteger(born) || Number(born) < 1) throw new Error("Basic catalog lost its immutable born layer count.");
+  if (value === undefined) {
+    const owners = new Set((constructor.owners as Row[]).map(row => row.qualifiedName));
+    if ((head.owners as Row[]).some(row => typeof row.name === "string" && row.name.startsWith("decoder.") && !owners.has(row.name)))
+      throw new Error("Missing Basic growth DATA cannot hide appended decoder owners.");
+    return;
+  }
+  const row = object(value, "Basic decoder append DATA");
+  exactKeys(row, ["format", "version", "bornLayers", "experts", "layers", "entries", "owners"], "Basic decoder growth DATA");
+  if (row.version === 2) {
+    const expected = basicSavedGrowthOwners(validateBasicBrainShape(constructor.shape), row);
+    const bornOwners = new Set((constructor.owners as Row[]).map(owner => owner.qualifiedName));
+    const current = (head.owners as Row[]).filter(owner => typeof owner.name === "string" &&
+      owner.name.startsWith("decoder.") && !bornOwners.has(owner.name));
+    const names = new Set(current.map(owner => owner.name));
+    if (current.length !== expected.length || names.size !== current.length || expected.some(owner => !names.has(owner.qualifiedName)))
+      throw new Error("Basic catalog Nap growth does not cover its actual appended decoder owners.");
+    return;
+  }
+  if (row.format !== "omni-basic-decoder-growth" || row.version !== 1 || row.bornLayers !== born ||
+      !count(row.experts) || !count(row.layers) || Number(row.layers) < Number(born) || !Array.isArray(row.entries) || !Array.isArray(row.owners) ||
+      row.owners.length !== 4 * Number(row.experts) + 6 * (Number(row.layers) - Number(born)) ||
+      row.owners.some(name => typeof name !== "string" || !name || name.includes("\0")) || new Set(row.owners).size !== row.owners.length)
+    throw new Error("Basic catalog growth has another closed original append DATA closure.");
+  let experts = 0, layers = Number(born);
+  for (const value of row.entries) {
+    const entry = object(value, "Basic original append DATA");
+    exactKeys(entry, ["kind", "first", "count", "contextTokens"], "Basic append entry");
+    if ((entry.kind !== "expert" && entry.kind !== "depth") || !count(entry.first) || !count(entry.count) || Number(entry.count) < 1 ||
+        !count(entry.contextTokens) || Number(entry.contextTokens) < 8 || entry.first !== (entry.kind === "expert" ? experts : layers) ||
+        entry.kind === "expert" && entry.count !== 1) throw new Error("Basic growth skipped/replaced an original current frontier.");
+    if (entry.kind === "expert") experts += Number(entry.count); else layers += Number(entry.count);
+  }
+  if (experts !== row.experts || layers !== row.layers) throw new Error("Basic growth does not close its exact declared append frontiers.");
+}
+
+function basicCatalogSourceFromMetadata(metadata: Row, mutable: Row): Row | undefined {
+  if (metadata.basicNativeDomain === undefined) return undefined;
+  const record = object(metadata.basicNativeDomain, "Basic saved full-domain DATA");
+  if (record.format === "omni-basic-native-connected-domain-state") {
+    const inventory = basicConnectedSavedInventory(object(metadata.config, "Basic7 saved config").native_architecture, record, metadata.connected_layout);
+    validateNapState(metadata.nap_state, inventory.owners.map(owner => owner.qualifiedName));
+    if (record.sourceId !== metadata.brain_id || basicCatalogDataDigest(metadata.substrate) !== basicCatalogDataDigest(inventory.domain.memory))
+      throw new Error("Basic7 catalog lost its actual root identity/plain-memory DATA.");
+    return checkedBasicCatalogSourceBinding({ format: "omni-basic-native-mss-catalog-binding", version: 1,
+      sourceId: record.sourceId, stateGeneration: mutable.activeGeneration, domainSha256: basicCatalogDataDigest(record) });
+  }
+  exactKeys(record, ["format", "version", "sourceId", "constructor", "learningHead", "memory", "routerViews", "activity", "controls",
+    ...(record.growth !== undefined ? ["growth"] : [])], "Basic saved domain DATA");
+  if (record.format !== "omni-basic-native-domain-state" || record.version !== 1 ||
+      !Array.isArray(record.routerViews) || !Array.isArray(record.activity) || !Array.isArray(record.controls)) throw new Error("Basic catalog has another closed full-domain DATA shape.");
+  const constructor = object(record.constructor, "Basic actual constructor DATA"), head = object(record.learningHead, "Basic actual learning-head DATA");
+  if (!Array.isArray(constructor.owners) || !Array.isArray(head.owners)) throw new Error("Basic catalog lost its original/canonical owner DATA.");
+  if (record.growth !== undefined) object(record.growth, "Basic actual decoder-growth DATA");
+  const memory = object(record.memory, "Basic plain-memory DATA");
+  if (memory.format !== "omni-basic-substrate" || memory.version !== 1 || memory.encoding !== "omni-basic-radix3-g128-f16" ||
+      memory.groupTrits !== 128 || memory.scaleType !== "F16" ||
+      basicCatalogDataDigest(metadata.substrate) !== basicCatalogDataDigest(record.memory)) throw new Error("Basic catalog lacks its actual saved plain-memory DATA.");
+  checkedBasicGrowthData(record.growth, constructor, head);
+  validateNapState(metadata.nap_state, (head.owners as Row[]).map(owner => String(owner.name)));
+  return checkedBasicCatalogSourceBinding({ format: "omni-basic-native-mss-catalog-binding", version: 1,
+    sourceId: record.sourceId, stateGeneration: mutable.activeGeneration, domainSha256: basicCatalogDataDigest(record) });
+}
+
 function bindingFromMetadata(metadata: Row): Row {
   const brainId = text(metadata.brain_id, "whole-brain brain identity");
   const mutable = object(metadata.mutable_state ?? {}, "mutable-state pointer"), substrate = object(metadata.substrate ?? {}, "substrate pointer");
   const persistence = object(substrate.persistence ?? {}, "substrate persistence pointer");
-  if (typeof mutable.activeGeneration !== "string" || !SHA.test(mutable.activeGeneration) ||
+  const basic = basicCatalogSourceFromMetadata(metadata, mutable);
+  let native = mutable.format === "omni-ultra-native-neural-component"
+    ? checkedUltraCatalogSourceBinding({ format: "omni-ultra-store2-catalog-binding", version: 1, neural: mutable.pointer, memory: persistence.pointer }) : undefined;
+  if (native && (mutable.version !== 1 || persistence.format !== "omni-ultra-native-memory-component" || persistence.version !== 1)) throw new Error("Whole-brain native component format differs.");
+  if (native && metadata.ultra_connected !== undefined) {
+    const header = validateConnectedCompleteHeader(metadata.ultra_connected, metadata);
+    const catalog = object(metadata.whole_brain_catalog, "connected native catalog"), binding = object(catalog.binding, "connected native catalog binding");
+    const selected = checkedUltraCatalogSourceBinding(binding.nativeSource);
+    if (selected.version !== 2 || wholeBrainCatalogCanonical(selected.neural) !== wholeBrainCatalogCanonical(native.neural) || wholeBrainCatalogCanonical(selected.memory) !== wholeBrainCatalogCanonical(native.memory) ||
+        selected.rootMemoryRegionId !== header.ownership.bridgeRegionId || selected.connectedStateSha256 !== wholeBrainCatalogDigest(header)) throw new Error("Native catalog lacks its exact recursive CURRENT memory source binding.");
+    native = selected;
+  }
+  if (basic && native) throw new Error("Catalog cannot mix Basic MSS and Ultra Store2 sources.");
+  if (!native && !basic && (typeof mutable.activeGeneration !== "string" || !SHA.test(mutable.activeGeneration) ||
       typeof persistence.activeGeneration !== "string" || !SHA.test(persistence.activeGeneration))
-    throw new Error("Whole-brain catalog needs committed core and substrate generations.");
+    ) throw new Error("Whole-brain catalog needs committed core and substrate generations.");
   const descriptor = (value: unknown): string | null => {
     if (value === undefined || value === null) return null;
     const row = object(value, "connected descriptor"), checksum = row.sha256;
@@ -162,10 +309,38 @@ function bindingFromMetadata(metadata: Row): Row {
     // name the exact authenticated descriptor checksum.
     return checksum;
   };
-  return { brainId, coreGeneration: mutable.activeGeneration, substrateGeneration: persistence.activeGeneration,
-    attentionOverlaySha256: wholeBrainCatalogDigest(metadata.attention_overlay ?? {}),
+  return { brainId, coreGeneration: native ? object(native.neural).manifestSha256 : mutable.activeGeneration,
+    substrateGeneration: basic ? basic.stateGeneration : native ? object(native.memory).manifestSha256 : persistence.activeGeneration,
+    attentionOverlaySha256: basic ? basicCatalogDataDigest(metadata.attention_overlay ?? {}) : wholeBrainCatalogDigest(metadata.attention_overlay ?? {}),
     connectedDescriptorSha256: descriptor(metadata.connected_regions),
-    connectedGraphStatesSha256: descriptor(metadata.connected_graph_states) };
+    connectedGraphStatesSha256: descriptor(metadata.connected_graph_states), ...(native ? { nativeSource: native } : {}), ...(basic ? { basicSource: basic } : {}) };
+}
+/** Child Store2 pointers, not legacy activeGeneration or runtime authority. */
+export function checkedUltraCatalogSourceBinding(value: unknown): Row {
+  const row = object(value, "Ultra catalog source binding");
+  exactKeys(row, ["format", "version", "neural", "memory", ...(row.version === 2 ? ["rootMemoryRegionId", "connectedStateSha256", "currentMemories"] : [])], "Ultra catalog source binding");
+  if (row.format !== "omni-ultra-store2-catalog-binding" || row.version !== 1 && row.version !== 2) throw new Error("Invalid Ultra catalog source format.");
+  for (const name of ["neural", "memory"]) {
+    const pointer = object(row[name], "Ultra child pointer"); exactKeys(pointer, ["format", "version", "owner", "generation", "revision", "manifestSha256"], "Ultra child pointer");
+    text(pointer.owner, "Ultra child owner");
+    if (pointer.format !== "omni-ultra-state-pointer" || pointer.version !== 1 || typeof pointer.generation !== "string" || !/^gen-[a-f0-9]{32}$/.test(pointer.generation) ||
+        !count(pointer.revision) || typeof pointer.manifestSha256 !== "string" || !SHA.test(pointer.manifestSha256)) throw new Error("Invalid Ultra catalog child manifest pointer.");
+  }
+  if (row.version === 2) {
+    text(row.rootMemoryRegionId, "native bridge memory region");
+    if (typeof row.connectedStateSha256 !== "string" || !SHA.test(row.connectedStateSha256) || !Array.isArray(row.currentMemories)) throw new Error("Invalid connected native CURRENT memory inventory.");
+    const scopes = new Set([row.rootMemoryRegionId]), paths = new Set<string>();
+    for (const value of row.currentMemories) {
+      const source = object(value, "CURRENT memory source"); exactKeys(source, ["regionId", "enginePath", "brainId", "metadataSha256", "parent", "memory"], "CURRENT memory source");
+      text(source.regionId, "CURRENT memory region"); text(source.brainId, "CURRENT memory brain");
+      if (typeof source.enginePath !== "string" || !/^(?:ultra-connected\/[a-f0-9]{64}\/current\/gen-[a-f0-9]{32}\/engine)(?:\/ultra-connected\/[a-f0-9]{64}\/current\/gen-[a-f0-9]{32}\/engine)*$/.test(source.enginePath) || paths.has(source.enginePath) || scopes.has(source.regionId) || typeof source.metadataSha256 !== "string" || !SHA.test(source.metadataSha256)) throw new Error("Invalid or duplicate immutable CURRENT memory source.");
+      const parent = object(source.parent, "CURRENT memory complete parent"); exactKeys(parent, ["format", "version", "pointer", "metadataSha256"], "CURRENT memory complete parent");
+      if (parent.format !== "omni-ultra-complete-brain-state" || parent.version !== 1 || typeof parent.metadataSha256 !== "string" || !SHA.test(parent.metadataSha256) || object(parent.pointer).owner !== "brain-ultra-complete:" + createHash("sha256").update(String(source.brainId)).digest("hex")) throw new Error("CURRENT memory complete parent differs.");
+      checkedUltraCatalogSourceBinding({ format: row.format, version: 1, neural: parent.pointer, memory: source.memory });
+      scopes.add(source.regionId); paths.add(source.enginePath);
+    }
+  }
+  return structuredClone(row);
 }
 export function wholeBrainCatalogBinding(metadata: unknown): Record<string, unknown> { return bindingFromMetadata(object(metadata, "whole-brain binding metadata")); }
 function checkedIndex(value: unknown): { path: string; sha256: string; bytes: number } {
@@ -180,7 +355,17 @@ function checkedPointer(value: unknown, binding?: Row): Row {
   exactKeys(row, ["format", "version", "brainId", "binding", "bindingSha256", "tailSha256", "shards", "records",
     "counts", "index", "semanticAxisMapping", "activityObserved"], "Whole-brain catalog pointer");
   exactKeys(actualBinding, ["brainId", "coreGeneration", "substrateGeneration", "attentionOverlaySha256",
-    "connectedDescriptorSha256", "connectedGraphStatesSha256"], "Whole-brain catalog binding");
+    "connectedDescriptorSha256", "connectedGraphStatesSha256", ...(actualBinding.nativeSource !== undefined ? ["nativeSource"] : []),
+    ...(actualBinding.basicSource !== undefined ? ["basicSource"] : [])], "Whole-brain catalog binding");
+  if (actualBinding.basicSource !== undefined) {
+    const basic = checkedBasicCatalogSourceBinding(actualBinding.basicSource);
+    if (actualBinding.nativeSource !== undefined || basic.stateGeneration !== actualBinding.coreGeneration ||
+        basic.stateGeneration !== actualBinding.substrateGeneration) throw new Error("Basic core/plain-memory catalog roles must share their actual MSS generation.");
+  }
+  if (actualBinding.nativeSource !== undefined) {
+    const native = checkedUltraCatalogSourceBinding(actualBinding.nativeSource);
+    if (object(native.neural).manifestSha256 !== actualBinding.coreGeneration || object(native.memory).manifestSha256 !== actualBinding.substrateGeneration) throw new Error("Ultra catalog generation fields differ from their exact child manifests.");
+  }
   if (row.format !== CATALOG_FORMAT || row.version !== 1 || typeof row.brainId !== "string" ||
       binding && wholeBrainCatalogCanonical(actualBinding) !== wholeBrainCatalogCanonical(binding) ||
       actualBinding.brainId !== row.brainId || row.bindingSha256 !== wholeBrainCatalogDigest(actualBinding) ||

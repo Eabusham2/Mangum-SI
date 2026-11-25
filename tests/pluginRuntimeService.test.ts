@@ -17,7 +17,7 @@ const roots: string[] = [], services: PluginRuntimeService[] = [];
 afterEach(async () => { for (const service of services.splice(0)) await service.dispose(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); vi.useRealTimers(); });
 async function root(): Promise<string> { const value = await mkdtemp(join(tmpdir(), "omni-runtime-source-")); roots.push(value); return value; }
 function deferred<T>() { let resolve!: (value: T) => void, reject!: (error: Error) => void; const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; }
-const moduleDefinition = (script = "globalThis.omniRuntime.onActivate(()=>{});"): PluginRuntimeModuleDefinition => ({ id: "feature", title: "Owned feature", description: "Tiny source fixture", script, events: ["task.changed"], ui: { kinds: ["style", "button", "panel"], slots: ["studio", "run.sidebar", "run.toolbar"] }, dynamicTools: true });
+const moduleDefinition = (script = "globalThis.omniRuntime.onActivate(()=>{});"): PluginRuntimeModuleDefinition => ({ id: "feature", title: "Owned feature", description: "Tiny source fixture", script, events: ["task.changed"], ui: { kinds: ["style", "button", "panel"], slots: ["tools", "chat.before", "chat.toolbar"] }, dynamicTools: true });
 const complete = (output?: unknown): ToolExecutionResult => ({ id: randomUUID(), toolId: "system.files", action: "read", state: "complete", startedAt: new Date().toISOString(), ...(output === undefined ? {} : { output }) });
 async function fixture(options: { frame?: number; module?: PluginRuntimeModuleDefinition; execute?: (invocation: ToolInvocation) => Promise<ToolExecutionResult>; delayedLaunch?: boolean; loaded?: boolean; readiness?: "ok" | "failed" | "none" } = {}) {
   const directory = await root(), hash = "a".repeat(64), definition = options.module ?? moduleDefinition(), sent: PluginRuntimeDelivery[] = [], published: PluginRuntimePublishedTool[] = [], schemas: PluginRuntimeSchemaLearning[] = [];
@@ -141,7 +141,7 @@ describe("optional lifecycle modules - new source/fake-host edges only", () => {
   });
 
   it("keeps metadata/contribution callbacks current and never fabricates event completion", async () => {
-    const f = await fixture(); await f.activate(); await f.call("ui.put", { contribution: { id: "calculate", kind: "button", slot: "run.toolbar", title: "Compute", event: "calculate" } });
+    const f = await fixture(); await f.activate(); await f.call("ui.put", { contribution: { id: "calculate", kind: "button", slot: "chat.toolbar", title: "Compute", event: "calculate" } });
     const item = (await f.service.contributions("owner"))[0]!; await f.service.invokeContribution("owner", item.sessionId, item.id, "click-once", { n: 4 }); await f.service.invokeContribution("owner", item.sessionId, item.id, "click-once", { n: 4 }); expect(f.sent.filter(row => row.kind === "event")).toHaveLength(1);
     await f.service.stop("owner", item.sessionId); await expect(f.service.invokeContribution("owner", item.sessionId, item.id, "stale")).rejects.toThrow(/stale/); expect(await f.service.contributions("owner")).toEqual([]);
   });

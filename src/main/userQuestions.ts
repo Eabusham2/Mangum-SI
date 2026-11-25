@@ -26,7 +26,8 @@ const STATES: readonly UserQuestionStatus[] = ["pending", "answered", "assumed",
 
 type NormalizedRequest = Pick<UserQuestionRecord,
   "brainId" | "requestId" | "kind" | "prompt" | "detail" | "mode" | "options" |
-  "minSelections" | "maxSelections" | "allowOther" | "suggestedResponse" | "source">;
+  "minSelections" | "maxSelections" | "allowOther" | "suggestedResponse" | "source" |
+  "explicitResponseRequired" | "deliveryPolicy">;
 
 export interface SavedUserQuestionPreferences extends UserQuestionPreferences {
   format: "omni-user-question-preferences";
@@ -166,7 +167,8 @@ function hash(value: unknown): string {
 }
 
 function makeTimeout(question: NormalizedRequest, createdAt: string, policy: SavedUserQuestionPreferences): UserQuestionTimeout {
-  const timeout: UserQuestionTimeout = { enabled: policy.timeoutEnabled, seconds: policy.timeoutSeconds, policyRevision: policy.revision };
+  const timeout: UserQuestionTimeout = { enabled: question.explicitResponseRequired ? false : policy.timeoutEnabled,
+    seconds: policy.timeoutSeconds, policyRevision: policy.revision };
   if (!timeout.enabled) return timeout;
   let assumption = question.suggestedResponse;
   if (!assumption && question.mode !== "text") {
@@ -181,7 +183,16 @@ function makeTimeout(question: NormalizedRequest, createdAt: string, policy: Sav
 }
 
 export function userQuestionRequestSha256(request: UserQuestionRequest & { requestId: string }): string {
-  return hash(normalizeRequest(request, request.requestId));
+  const raw = request as unknown as Record<string, unknown>;
+  return hash(savedExplicitChoice(normalizeRequest(request, request.requestId), raw.format === "omni-user-question" ? raw : {}));
+}
+
+function savedExplicitChoice(normalized: NormalizedRequest, raw: Record<string, unknown>): NormalizedRequest {
+  if (raw.explicitResponseRequired === undefined && raw.deliveryPolicy === undefined) return normalized;
+  if (raw.explicitResponseRequired !== true || raw.deliveryPolicy !== "native-unlearning-consent" ||
+      normalized.source?.kind !== "host" || normalized.mode !== "single" || normalized.allowOther || normalized.suggestedResponse)
+    throw new Error("Saved explicit user choice has invalid host-only consent semantics.");
+  return { ...normalized, explicitResponseRequired: true, deliveryPolicy: "native-unlearning-consent" };
 }
 
 export function validateUserQuestionPreferences(value: unknown): SavedUserQuestionPreferences {
@@ -195,7 +206,7 @@ export function validateUserQuestionPreferences(value: unknown): SavedUserQuesti
 export function validateUserQuestionRecord(value: unknown, brainId: string, questionId?: string): UserQuestionRecord {
   const raw = object(value, "saved question");
   if (raw.format !== "omni-user-question" || raw.version !== 1) throw new Error("Unsupported saved question format.");
-  const normalized = normalizeRequest(raw, id(raw.requestId, "saved question request id"));
+  const normalized = savedExplicitChoice(normalizeRequest(raw, id(raw.requestId, "saved question request id")), raw);
   const expectedId = hash({ requestId: normalized.requestId });
   if (normalized.brainId !== brainId || raw.id !== expectedId || (questionId !== undefined && questionId !== expectedId)) throw new Error("Saved question ownership does not match this instance.");
   if (raw.requestSha256 !== hash(normalized)) throw new Error("Saved question contents failed validation.");
@@ -215,6 +226,8 @@ export function validateUserQuestionRecord(value: unknown, brainId: string, ques
   if ((!timeout.enabled && (timeout.deadlineAt || timeout.assumption || timeout.unavailableReason)) ||
       (timeout.enabled && (!timeout.deadlineAt || !timeout.assumption) && !timeout.unavailableReason) ||
       (timeout.unavailableReason && (timeout.deadlineAt || timeout.assumption))) throw new Error("Saved question timeout is incomplete.");
+  if (normalized.explicitResponseRequired && (timeout.enabled || raw.status === "assumed"))
+    throw new Error("Explicit user consent cannot be inferred from a timeout.");
   const result: UserQuestionRecord = {
     format: "omni-user-question", version: 1, id: expectedId, ...normalized,
     requestSha256: raw.requestSha256 as string, status: raw.status as UserQuestionStatus,
@@ -414,6 +427,18 @@ export class UserQuestionService {
 
   async request(input: UserQuestionRequest): Promise<UserQuestionRecord> {
     const normalized = normalizeRequest(input, input.requestId ?? randomUUID());
+    return this.requestNormalized(normalized);
+  }
+
+  /** Main-only scoped choice. It never grants a tool permission, and no
+   * preference change, timer, restart or recommended option may answer it. */
+  async requestExplicitChoice(input: UserQuestionRequest): Promise<UserQuestionRecord> {
+    const normalized = savedExplicitChoice(normalizeRequest(input, input.requestId ?? randomUUID()),
+      { explicitResponseRequired: true, deliveryPolicy: "native-unlearning-consent" });
+    return this.requestNormalized(normalized);
+  }
+
+  private async requestNormalized(normalized: NormalizedRequest): Promise<UserQuestionRecord> {
     return this.serial(normalized.brainId, async () => {
       const paths = await this.directories(normalized.brainId);
       const records = await this.load(normalized.brainId, paths);
@@ -524,12 +549,17 @@ export class UserQuestionService {
     });
   }
 
-  async setPreferences(input: UserQuestionPreferences & { brainId: string }): Promise<UserQuestionPreferences> {
+  async setPreferences(input: UserQuestionPreferences & { brainId: string }, authority?: {
+    expected: UserQuestionPreferences; assertCurrent(): Promise<void>;
+  }): Promise<UserQuestionPreferences> {
     const value = preferences(input);
     if (this.now() + value.timeoutSeconds * 1_000 > 8_640_000_000_000_000) throw new Error("Question timeout exceeds the supported date range.");
     return this.serial(input.brainId, async () => {
       const paths = await this.directories(input.brainId);
       const current = await this.policy(paths.root);
+      if (authority && (current.timeoutEnabled !== authority.expected.timeoutEnabled || current.timeoutSeconds !== authority.expected.timeoutSeconds))
+        throw new Error("Question timeout changed; inspect its current setting before saving.");
+      await authority?.assertCurrent();
       if (current.timeoutEnabled === value.timeoutEnabled && current.timeoutSeconds === value.timeoutSeconds) return value;
       const saved: SavedUserQuestionPreferences = { format: "omni-user-question-preferences", version: 1, ...value,
         revision: randomUUID(), updatedAt: new Date(this.now()).toISOString() };

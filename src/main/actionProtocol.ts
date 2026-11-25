@@ -58,15 +58,19 @@ export function normalizeStructuredAction(
     ...(typeof candidate.selectionPhase === "string" ? { selectionPhase: candidate.selectionPhase } : {}),
     ...(typeof candidate.selectionStep === "number" && Number.isInteger(candidate.selectionStep)
       ? { selectionStep: candidate.selectionStep } : {}),
+    ...(source === "brain" && candidate.bestWorkInlineResult === true ? { bestWorkInlineResult: true as const } : {}),
+    ...(source === "brain" && candidate.bestWorkDeferredResult === true ? { bestWorkDeferredResult: true as const } : {}),
     ...(source === "brain" && typeof candidate.parentPonderActionId === "string" && /^[a-f0-9]{32}$/.test(candidate.parentPonderActionId)
       ? { parentPonderActionId: candidate.parentPonderActionId } : {}),
   };
 
   if (["talk", "ponder", "learn", "stop"].includes(kind)) {
+    const args = argumentsObject(candidate.arguments);
     return {
       kind,
       source,
-      arguments: argumentsObject(candidate.arguments),
+      arguments: args,
+      ...(kind === "learn" && metadata.bestWorkInlineResult && args.inputs != null ? { toolId: "data.learn", action: "start" } : {}),
       confidence,
       ...metadata
     };
@@ -78,13 +82,16 @@ export function normalizeStructuredAction(
     agent: ["agent.fork", "start"],
     evolve: ["source.self-modify", "propose"]
   };
-  const protocol = protocols[kind];
+  const weightEvolution = kind === "evolve" && rawToolId === "brain.weights" && ["propose", "assist", "unlearn"].includes(rawAction);
+  const asyncAgent = kind === "agent" && rawToolId === "agent.fork" && rawAction === "spawn";
+  const protocol = weightEvolution || asyncAgent ? undefined : protocols[kind];
   if (protocol && (rawToolId !== protocol[0] || rawAction !== protocol[1])) {
     return undefined;
   }
-  if (kind === "tool" && ["modality.imagine", "agent.fork", "source.self-modify"].includes(rawToolId)) {
+  if (kind === "tool" && (["modality.imagine", "source.self-modify"].includes(rawToolId) || rawToolId === "agent.fork" && rawAction === "start")) {
     return undefined;
   }
+  if (kind === "tool" && rawToolId === "brain.weights" && ["propose", "assist", "unlearn"].includes(rawAction)) return undefined;
   return {
     kind,
     source,

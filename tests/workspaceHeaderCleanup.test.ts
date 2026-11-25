@@ -16,7 +16,8 @@ describe("requested workspace header cleanup", () => {
     expect(source).toMatch(/onDelete:\s*\(summaries: BrainSummary\[\]\)\s*=>\s*void/);
     expect(source).toContain("pendingDeleteTargets.current.shift() ?? null");
     expect(source).toContain("pendingDeleteTargets.current = []");
-    expect(source.includes('id="instance-delete-title"')).toBe(true);
+    expect(source).toContain('id={domId("instance-delete-title")}');
+    expect(source).toContain('aria-labelledby={domId("instance-delete-title")}');
     expect(source.includes('stopDatasetActivity("pause",')).toBe(true);
   });
   it("gives attachment choices an opaque bounded surface and a keyboard exit", () => {

@@ -1,4 +1,5 @@
 import React, { useRef, useState } from "react";
+import { useWorkspaceDomIds } from "./WorkspaceDomScope";
 
 export interface BestWorkPreferences {
   bestWorkEnabled: boolean;
@@ -10,6 +11,7 @@ export function BestWorkSettings({ preferences, onSave, applyBlockedReason }: {
   onSave: (value: BestWorkPreferences) => Promise<void>;
   applyBlockedReason?: string;
 }) {
+  const domId = useWorkspaceDomIds();
   const [enabled, setEnabled] = useState(preferences.bestWorkEnabled);
   const [branches, setBranches] = useState(String(preferences.bestWorkExplorationBranches));
   const [saving, setSaving] = useState(false);
@@ -36,8 +38,8 @@ export function BestWorkSettings({ preferences, onSave, applyBlockedReason }: {
     }
   };
 
-  return <section className="surface best-work-settings" aria-labelledby="best-work-heading">
-    <h2 id="best-work-heading">Best Work</h2>
+  return <section className="surface best-work-settings" aria-labelledby={domId("best-work-heading")}>
+    <h2 id={domId("best-work-heading")}>Best Work</h2>
     <p>Allow extra candidate responses on harder turns. Uses more time and memory.</p>
     <form onSubmit={(event) => void save(event)}>
       <label className="best-work-settings__toggle">
@@ -46,11 +48,11 @@ export function BestWorkSettings({ preferences, onSave, applyBlockedReason }: {
       </label>
       <details>
         <summary>Search budget</summary>
-        <label htmlFor="best-work-branches">Maximum extra candidates</label>
-        <input id="best-work-branches" type="number" min="1" max="16" step="1" inputMode="numeric"
-          value={branches} disabled={saving} aria-invalid={!valid} aria-describedby="best-work-budget-note"
+        <label htmlFor={domId("best-work-branches")}>Maximum extra candidates</label>
+        <input id={domId("best-work-branches")} type="number" min="1" max="16" step="1" inputMode="numeric"
+          value={branches} disabled={saving} aria-invalid={!valid} aria-describedby={domId("best-work-budget-note")}
           onChange={(event) => setBranches(event.target.value)} />
-        <p id="best-work-budget-note">1–16, plus the ordinary response. Actual use adapts to uncertainty and available resources.</p>
+        <p id={domId("best-work-budget-note")}>1–16, plus the ordinary response. Actual use adapts to uncertainty and available resources.</p>
       </details>
       <button type="submit" className="button secondary" disabled={saving || !dirty || !valid || Boolean(applyBlockedReason)}>
         {saving ? "Applying…" : "Save Best Work"}

@@ -1,7 +1,6 @@
 # Combined whole-brain viewport and multiresolution traversal
 
-This source slice implements the latest verbatim request in AMENDMENTS.md:
-parameters, ideas, neurons and connections belong together in one primary map.
+Parameters, ideas, neurons and connections belong together in one primary map.
 It does not claim biological anatomy or trained understanding, or equate a
 tensor axis with a semantic neuron.
 
@@ -82,7 +81,7 @@ all-region live joins and all-platform/package behavior remain unproved here.
 
 ## Exact bounded evidence
 
-New engine/tests/test_inspection_multiresolution.py has six distinct
+New tests/engine/test_inspection_multiresolution.py has six distinct
 constructor-free JSON/SQLite cases. Four passed across initial/affected runs:
 actual groups/sign counts and directed contacts; real member cursor/endpoints
 and snapshot/filter fence; cancellation cleanup; and 5,001-member streaming.

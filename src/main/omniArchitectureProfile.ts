@@ -1,10 +1,18 @@
 import rawArchitecture from "../../architecture/omnicortex-ground-up-v1.json";
-import type { HardwareTier, WorkingMemoryMode } from "../shared/types";
+import type { StandardHardwareTier as HardwareTier, WorkingMemoryMode } from "../shared/types";
 import {
   nativeCoreInventory, packedOwnerMetadataReserve, sealNativeArchitecture,
   type NativeArchitectureDescriptor, type NativeArchitectureShape
 } from "./nativeCoreInventory";
 import { nativeProjectionTensorBudget, validateNativeProjectionComputeProfile, type NativeProjectionComputeProfile } from "./nativeComputeMeasurement";
+import { makeStandardNativeArchitecture, standardFreshInventory, type StandardNativeArchitectureDescriptor } from "./standardNativeArchitecture";
+import { standardSensoryLayout } from "./standardSensoryInventory";
+import { standardRegionalInventory } from "./standardRegionalInventory";
+import { standardArchitectureLifecycleVerified } from "../shared/standardReadiness";
+import { basicArchitecturePublicReady } from "../shared/basicReadiness";
+import { basicSizingInventory } from "./basicSizingInventory";
+import { makeBasicNativeArchitecture, type BasicNativeArchitectureDescriptor, type BasicBrainShape } from "./basicNativeArchitecture";
+import { initialLearningDevelopment, type InitialLearningMaterialsSummary } from "./initialLearningDevelopment";
 
 const MIB = 1024 ** 2;
 
@@ -45,6 +53,17 @@ export interface GroundUpArchitectureProfile {
   checkpointByteBasis: "packed-weights-plus-nonweight-state-reserve";
   nativeArchitecture?: NativeArchitectureDescriptor;
 }
+
+/** Main-only development sizer. It does not open the new Standard runtime gate. */
+export type NewStandardArchitectureProfile = Omit<GroundUpArchitectureProfile, "nativeArchitecture"> & {
+  nativeArchitecture: StandardNativeArchitectureDescriptor;
+};
+
+export type NewBasicArchitectureProfile = Omit<GroundUpArchitectureProfile, "nativeArchitecture"> & {
+  architectureChoice: "basic";
+  sharedScaleBytes: number;
+  nativeArchitecture: BasicNativeArchitectureDescriptor;
+};
 
 type RawTier = {
   dModel: number;
@@ -329,8 +348,12 @@ export interface NativeSizingInput {
   selectedSystemRamBudgetBytes: number;
   runtimeBaselineReserveBytes: number;
   selectedStoragePoolBytes: number;
+  /** False keeps a manually selected pool as an admission ceiling, not a size target. */
+  storagePoolMayGrow?: boolean;
   measuredStorageBytesPerSecond: number;
   estimatedTrainingSourceBytes: number;
+  /** Fresh Standard/Ultra birth workload; independent from execution admission. */
+  initialLearningMaterials?: InitialLearningMaterialsSummary;
   acceleratorAvailable: boolean;
   liquidMode?: "cfc" | "ltc";
   estimatedNeuralGrowthReserveBytes?: number;
@@ -344,6 +367,35 @@ export interface NativeSizingInput {
 export function ramFirstNativeArchitectureProfile(input: NativeSizingInput): GroundUpArchitectureProfile {
   const baselineContextTokens = positiveSafeInteger(Math.floor(input.baselineContextTokens ?? 1), "resident baseline context");
   return deriveNativeArchitectureProfile(input, undefined, { baselineContextTokens });
+}
+
+/** Preserve Standard's actual owners; initial material selects its birth seed.
+ * RCC admits that desired seed without silently changing its learned geometry.
+ */
+export function standardRamFirstNativeArchitectureProfile(input: NativeSizingInput,
+  regional = { regions: 2, revisits: 2 }): NewStandardArchitectureProfile {
+  const baselineContextTokens = positiveSafeInteger(Math.floor(input.baselineContextTokens ?? 1), "resident baseline context");
+  standardRegionalInventory(1, regional.regions, regional.revisits);
+  return deriveNativeArchitectureProfile(input, undefined, { baselineContextTokens }, regional);
+}
+
+/** Explicit Basic selection; Auto sizes this architecture but never chooses
+ * it instead of Standard/Ultra. Public availability remains separately gated.
+ */
+export function basicRamFirstNativeArchitectureProfile(input: NativeSizingInput & {
+  architectureChoice: "basic"; seed?: number; liquidSteps?: number;
+}): NewBasicArchitectureProfile {
+  if (input.architectureChoice !== "basic") throw new Error("Basic sizing requires an explicit architecture choice.");
+  for (const [name, value] of Object.entries({ ram: input.selectedSystemRamBudgetBytes, baseline: input.runtimeBaselineReserveBytes,
+    storage: input.selectedStoragePoolBytes, source: input.estimatedTrainingSourceBytes })) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Basic ${name} budget needs an exact safe nonnegative byte count.`);
+  }
+  const baselineContextTokens = Math.max(2048,
+    positiveSafeInteger(Math.floor(input.baselineContextTokens ?? 2048), "Basic resident baseline context"));
+  const liquidSteps = positiveSafeInteger(input.liquidSteps ?? 3, "Basic solver steps");
+  const seed = input.seed ?? 7;
+  if (!Number.isSafeInteger(seed) || seed < 0) throw new Error("Basic initialization seed must be an exact safe nonnegative integer.");
+  return deriveNativeArchitectureProfile(input, undefined, { baselineContextTokens }, undefined, { seed, liquidSteps });
 }
 
 export function capacityDerivedNativeArchitectureProfile(input: NativeSizingInput): GroundUpArchitectureProfile {
@@ -363,7 +415,8 @@ export function balancedMeasuredNativeArchitectureProfile(
     maximumTraversalMacsProxy: Number(budget > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : budget) });
 }
 
-function inventoryWithForwardReserve(shape: NativeArchitectureShape, routerStorageLayout?: "block-sparse-v1") {
+function inventoryWithForwardReserve(shape: NativeArchitectureShape, routerStorageLayout?: "block-sparse-v1",
+  standard?: { regions: number; revisits: number }) {
   let forwardReserveBytes = 0;
   const inventory = nativeCoreInventory(shape, routerStorageLayout, 2, layout => {
     // Embedding/norm tables do not multiply every stored row on lookup.
@@ -371,17 +424,38 @@ function inventoryWithForwardReserve(shape: NativeArchitectureShape, routerStora
     if (!layout.table) forwardReserveBytes = Math.max(forwardReserveBytes,
       nativeProjectionTensorBudget(8, layout.inputFeatures, layout.outputFeatures).forwardTensorReserveBytes);
   });
-  return { inventory, forwardReserveBytes };
+  if (!standard) return { inventory, forwardReserveBytes };
+  forwardReserveBytes = Math.max(forwardReserveBytes,
+    nativeProjectionTensorBudget(8, shape.dModel, shape.dModel).forwardTensorReserveBytes);
+  for (const spec of standardSensoryLayout(shape.dModel, shape.modalityChannels)) {
+    forwardReserveBytes = Math.max(forwardReserveBytes,
+      nativeProjectionTensorBudget(8, spec.inputFeatures, spec.outputFeatures).forwardTensorReserveBytes);
+  }
+  return { inventory: standardFreshInventory(shape, standard.regions, standard.revisits), forwardReserveBytes };
 }
 
-function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
+type NativeComputeSizing = {
   profile: NativeProjectionComputeProfile;
   primitiveWorkBudgetMicroseconds: number;
   maximumTraversalMacsProxy: number;
-}, ramFirst?: { baselineContextTokens: number }): GroundUpArchitectureProfile {
+};
+function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: NativeComputeSizing,
+  ramFirst?: { baselineContextTokens: number }): GroundUpArchitectureProfile;
+function deriveNativeArchitectureProfile(input: NativeSizingInput, compute: NativeComputeSizing | undefined,
+  ramFirst: { baselineContextTokens: number }, standard: { regions: number; revisits: number }): NewStandardArchitectureProfile;
+function deriveNativeArchitectureProfile(input: NativeSizingInput, compute: undefined,
+  ramFirst: { baselineContextTokens: number }, standard: undefined, basic: { seed: number; liquidSteps: number }): NewBasicArchitectureProfile;
+function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: NativeComputeSizing,
+  ramFirst?: { baselineContextTokens: number }, standard?: { regions: number; revisits: number },
+  basic?: { seed: number; liquidSteps: number }): GroundUpArchitectureProfile | NewStandardArchitectureProfile | NewBasicArchitectureProfile {
+  if (basic && (standard || compute)) throw new Error("Basic cannot inherit another architecture's inventory or measured primitive proof.");
   const tier = input.hardwareTier;
   const base = architecture.profiles[tier];
-  const items = positiveSafeInteger(Math.floor(input.workingMemoryItems), "working memory");
+  const requestedItems = positiveSafeInteger(Math.floor(input.workingMemoryItems), "working memory");
+  const development = standard ? initialLearningDevelopment(input.initialLearningMaterials ?? {
+    bakedBytes: 0, selectedBytes: input.estimatedTrainingSourceBytes, completeness: "estimated"
+  }) : undefined;
+  const items = development?.shape.workingMemoryItems ?? requestedItems;
   const residual = Math.max(0, Math.floor(input.selectedSystemRamBudgetBytes) - Math.floor(input.runtimeBaselineReserveBytes));
   const corePartition = Math.floor(residual * 0.55);
   const sourceBytes = Math.max(0, Math.floor(input.estimatedTrainingSourceBytes));
@@ -394,10 +468,11 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
     (input.selectedStoragePoolBytes - estimatedNeuralGrowthReserve - trainingScratchReserve) / checkpointCopiesReserve));
   // Auto's pool grows to publish the selected RAM baseline. A tiny bootstrap
   // pool (or temporary busy-app free RAM) must not choose a tiny cortex.
-  const target = ramFirst ? corePartition : Math.max(0, Math.min(corePartition, storageTarget));
-  let layers = ramFirst
+  const target = development && input.storagePoolMayGrow === false ? Math.max(0, Math.min(corePartition, storageTarget))
+    : ramFirst ? corePartition : Math.max(0, Math.min(corePartition, storageTarget));
+  let layers = development?.shape.layers ?? (ramFirst
     ? Math.max(2, 2 + Math.floor(Math.log2(1 + residual / (256 * MIB))))
-    : Math.max(base.layers, base.layers + Math.floor(Math.log2(1 + target / Math.max(MIB, base.packedBytesExcludingWorkspaceLatents))));
+    : Math.max(base.layers, base.layers + Math.floor(Math.log2(1 + target / Math.max(MIB, base.packedBytesExcludingWorkspaceLatents)))));
   const media = {
     micro: { image: 8, audio: 64, frames: 2, channels: 8 },
     personal: { image: 16, audio: 256, frames: 4, channels: 16 },
@@ -405,6 +480,7 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
     workstation: { image: 32, audio: 1024, frames: 8, channels: 32 }
   }[tier];
   function shapeForWidth(width: number): NativeArchitectureShape {
+    if (development) return { ...development.shape, liquidMode: input.liquidMode ?? "cfc" };
     let heads = width <= 64 ? 4 : 8;
     if (width >= 1024 && width % 16 === 0) heads = 16;
     return {
@@ -418,20 +494,27 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
     };
   }
   function cost(shape: NativeArchitectureShape) {
-    const forward = inventoryWithForwardReserve(shape, "block-sparse-v1");
+    const basicShape: BasicBrainShape = { ...shape, maxSequenceLength: Math.max(2048, ramFirst?.baselineContextTokens ?? 2048),
+      liquidSteps: basic?.liquidSteps ?? 3 };
+    const basicCost = basic ? basicSizingInventory(basicShape, basic.seed) : undefined;
+    const forward = basicCost ?? inventoryWithForwardReserve(shape, "block-sparse-v1", standard);
     const inventory = forward.inventory, maximumPackedForwardTensorReserve = forward.forwardReserveBytes;
-    const derivedControlBytes = 4 * inventory.packedOwners + 8 * (2 * shape.layers + 6)
+    const regional = standard ? standardRegionalInventory(shape.dModel, standard.regions, standard.revisits,
+      { sequenceTokens: ramFirst?.baselineContextTokens ?? 1, bestPick: true }) : undefined;
+    const derivedControlBytes = basic ? 0 : 4 * inventory.packedOwners + 8 * (2 * shape.layers + 6)
       + 2 * (shape.dModel / shape.nHeads) * shape.layers;
-    const residentTensorAndStateReserve = inventory.packedLearnedStateBytes! + inventory.staticNonweightTensorBytes + derivedControlBytes + 16 * 1024;
-    const pythonOwnerMetadataReserveBytes = packedOwnerMetadataReserve(inventory.packedOwners);
-    const checkpointReserve = residentTensorAndStateReserve + MIB;
-    const workspaceBytes = shape.workspaceLatents * (Math.ceil(shape.dModel / 4) + shape.dModel);
+    const residentTensorAndStateReserve = inventory.packedLearnedStateBytes! + inventory.staticNonweightTensorBytes
+      + derivedControlBytes + (basicCost?.ownerReadWindows ?? 16 * 1024);
+    const pythonOwnerMetadataReserveBytes = basicCost?.pythonOwnerMetadataReserveBytes ?? packedOwnerMetadataReserve(inventory.packedOwners);
+    const checkpointReserve = basicCost?.checkpointReserve ?? residentTensorAndStateReserve + MIB;
+    const workspaceBytes = basicCost?.workspaceBytes ?? shape.workspaceLatents * (Math.ceil(shape.dModel / 4) + shape.dModel);
     const packedRowScratchReserve = Math.max(4 * MIB, inventory.maximumUpdateScratchBytes!);
     // Same one-query/one-key conservative first-order tile geometry as the
     // activity pager, plus a bounded transfer chunk. Not a neural benchmark.
     const minimumAttentionTileBytes = 80 * shape.dModel + 73 * shape.nHeads;
+    const regionalTransitionScratchReserve = regional?.transitionScratchReserveBytes ?? 0;
     const minimumTransferComputeReserve = packedRowScratchReserve + minimumAttentionTileBytes + 4 * MIB
-      + maximumPackedForwardTensorReserve;
+      + maximumPackedForwardTensorReserve + regionalTransitionScratchReserve;
     const minimumReturnedOutputReserve = 4 * 8 * (shape.dModel * (3 * shape.layers + 12) + 6 * shape.feedForward + shape.vocabSize);
     const residentModelWithHeadroomReserve = Math.max(Math.ceil((residentTensorAndStateReserve + pythonOwnerMetadataReserveBytes) * 1.2), residentTensorAndStateReserve + pythonOwnerMetadataReserveBytes + packedRowScratchReserve);
     const residentItemBytesEstimate = Math.max(4096, 4 * shape.dModel + 512);
@@ -441,26 +524,40 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
       + Math.ceil(baselineLatents / 256) * 8192 + 4096 * shape.layers;
     const baselineKvAndIndexReserve = (ramFirst?.baselineContextTokens ?? 0) * (8 * shape.layers * shape.dModel + 96 + 16 * shape.layers);
     const baselineFastItemReserve = baselineItems * residentItemBytesEstimate;
-    const baselineActivityWithHeadroomReserve = Math.ceil((baselineWorkspaceRuntimeReserve + baselineKvAndIndexReserve + baselineFastItemReserve) * 1.2);
+    // Original-source identity/history and one independent candidate/fork are
+    // retained separately from disposable KV; do not price only its weights.
+    const regionalActivityReserve = regional ? regional.regionalStateBytes + regional.regionalCandidateBytes
+      + regional.retainedPredecessorBytes + regional.retainedReadoutBytes + regional.prefixMetadataReserveBytes
+      + regional.sourceIdentityReserveBytes + regional.historyRootReserveBytes + regional.generationForkReserveBytes
+      + regional.sourceValidationScratchReserveBytes : 0;
+    const baselineActivityWithHeadroomReserve = Math.ceil((baselineWorkspaceRuntimeReserve + baselineKvAndIndexReserve
+      + baselineFastItemReserve + regionalActivityReserve) * 1.2);
     // Timing/STDP transient arrays are not a floating learned-weight master.
     // Cross-backend allocator/graph costs remain an explicit estimate.
     const boundedTrainingWithHeadroomReserve = Math.ceil((minimumTransferComputeReserve + minimumReturnedOutputReserve
-      + 32 * Math.min(64, shape.routerNeurons) ** 2 + 16 * shape.routerNeurons + 4 * MIB) * 1.2);
+      + (basic ? 16 * shape.routerNeurons + 65536 + 2208 : 32 * Math.min(64, shape.routerNeurons) ** 2 + 16 * shape.routerNeurons) + 4 * MIB) * 1.2);
     // This is a declared work *proxy*, not actual chat execution work. It
     // counts all projection entries plus one recurrent traversal, even though
     // an ordinary text turn does not execute every modality or every owner.
-    const traversalMacsProxy = inventory.projectionParameters + Math.min(64, shape.routerNeurons) ** 2;
-    return { inventory, checkpointReserve, nativeKernelReserve: checkpointReserve - workspaceBytes + pythonOwnerMetadataReserveBytes, traversalMacsProxy,
+    const traversalMacsProxy = inventory.projectionParameters + (basic ? 0 : Math.min(64, shape.routerNeurons) ** 2);
+    return { inventory, checkpointReserve, nativeKernelReserve: checkpointReserve - workspaceBytes + pythonOwnerMetadataReserveBytes
+      + (basicCost?.ownerReadWindows ?? 0), traversalMacsProxy,
       residentTensorAndStateReserve, residentModelWithHeadroomReserve, baselineActivityWithHeadroomReserve,
       pythonOwnerMetadataReserveBytes,
       baselineWorkspaceRuntimeReserve, baselineKvAndIndexReserve, baselineFastItemReserve, residentItemBytesEstimate,
       boundedTrainingWithHeadroomReserve,
       packedRowScratchReserve, minimumAttentionTileBytes, minimumTransferComputeReserve, minimumReturnedOutputReserve,
-      maximumPackedForwardTensorReserve };
+      maximumPackedForwardTensorReserve, regionalActivityReserve, regionalTransitionScratchReserve, basicCost };
   }
   function fitsPhysical(shape: NativeArchitectureShape): boolean {
-    const value = cost(shape);
+    let value: ReturnType<typeof cost>;
+    try { value = cost(shape); }
+    catch (error) {
+      if (basic && error instanceof Error && /safe (?:byte |integer |nonnegative )?|exceeds exact safe/i.test(error.message)) return false;
+      throw error;
+    }
     return Object.values(value.inventory).every(Number.isSafeInteger)
+      && (!development || input.storagePoolMayGrow !== false || value.checkpointReserve <= storageTarget)
       && (ramFirst ? value.residentModelWithHeadroomReserve <= corePartition
         && value.baselineActivityWithHeadroomReserve <= activityPartition
         && value.boundedTrainingWithHeadroomReserve <= transferPartition
@@ -483,35 +580,36 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
     }
     layers = lowerDepth;
   }
-  const minimumWidth = ramFirst ? 32 : base.dModel;
+  const minimumWidth = development?.shape.dModel ?? (ramFirst ? 32 : base.dModel);
   const minimum = shapeForWidth(minimumWidth);
-  let low = Math.floor(minimumWidth / 32), high = Math.max(low + 1, low * 2);
-  while (fits(shapeForWidth(high * 32))) {
-    high *= 2;
+  if (basic && !fitsPhysical(minimum)) {
+    throw new Error("The explicitly selected Basic architecture's 2048-context minimum and real control reservations exceed this RAM envelope; no other architecture was selected.");
   }
-  while (high - low > 1) {
-    const middle = Math.floor((high + low) / 2);
-    if (fits(shapeForWidth(middle * 32))) low = middle;
-    else high = middle;
+  let shape = minimum;
+  if (!development) {
+    let low = Math.floor(minimumWidth / 32), high = Math.max(low + 1, low * 2);
+    while (fits(shapeForWidth(high * 32))) high *= 2;
+    while (high - low > 1) {
+      const middle = Math.floor((high + low) / 2);
+      if (fits(shapeForWidth(middle * 32))) low = middle;
+      else high = middle;
+    }
+    shape = shapeForWidth(low * 32);
   }
-  const shape = shapeForWidth(low * 32);
   const { inventory, checkpointReserve } = cost(shape);
-  const derivedControlBytes = 4 * inventory.packedOwners + 8 * (2 * shape.layers + 6)
+  const derivedControlBytes = basic ? 0 : 4 * inventory.packedOwners + 8 * (2 * shape.layers + 6)
     + 2 * (shape.dModel / shape.nHeads) * shape.layers;
   if (Object.values(inventory).some((value) => !Number.isSafeInteger(value))) {
     throw new Error("Selected native architecture exceeds exact integer accounting.");
   }
-  const descriptor = sealNativeArchitecture({
-    format: "omni-main-selected-native-architecture", formatVersion: 2,
-    architecture: "OmniCortex", externalPretrainedWeights: false,
-    hardwareTier: tier, shape, inventory,
-    sizing: {
-      routerStorageLayout: "block-sparse-v1",
-      connectionStateEncoding: "uint4-strength-minus-one-high4-resistance",
+  const selectedSizing = {
+      ...(development?.provenance ?? {}),
+      routerStorageLayout: basic ? "plain-sparse-g128-zero-fresh" : "block-sparse-v1",
+      connectionStateEncoding: basic ? "none-plain-ternary-shared-f16" : "uint4-strength-minus-one-high4-resistance",
       connectionStateBytesExact: inventory.connectionStateBytes!,
       repeatedContactsInitiallyAllocated: 0,
-      unitStrengthNativeMigration: "zero-state-bytes-preserve-prior-signed-values",
-      policy: ramFirst ? "total-envelope-ram-first-resident-baseline-headroom-v1" : compute ? "shared-envelope-measured-primitive-work-proxy-candidate-v1" : "shared-envelope-physical-capacity-admission-v2",
+      unitStrengthNativeMigration: basic ? "not-applicable-no-contact-strength-or-posthoc-conversion" : "zero-state-bytes-preserve-prior-signed-values",
+      policy: development ? "standard-initial-material-seed-rcc-admission-v1" : ramFirst ? "total-envelope-ram-first-resident-baseline-headroom-v1" : compute ? "shared-envelope-measured-primitive-work-proxy-candidate-v1" : "shared-envelope-physical-capacity-admission-v2",
       selectedSystemRamBudgetBytes: Math.floor(input.selectedSystemRamBudgetBytes),
       runtimeBaselineReserveBytes: Math.floor(input.runtimeBaselineReserveBytes),
       baselineEvidence: "prebuild-runtime-reserve-not-worker-rss-measurement",
@@ -520,7 +618,7 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
       selectedStoragePoolBytes: Math.floor(input.selectedStoragePoolBytes),
       measuredStorageBytesPerSecond: Math.floor(input.measuredStorageBytesPerSecond),
       estimatedTrainingSourceBytes: sourceBytes,
-      sourceEvidence: "source-byte-estimate-not-token-coverage",
+      sourceEvidence: development ? "baked-and-selected-byte-inventory-engineering-seed-not-semantic-demand-proof" : "source-byte-estimate-not-token-coverage",
       estimatedNeuralGrowthReserveBytes: estimatedNeuralGrowthReserve,
       trainingScratchReserveBytes: trainingScratchReserve,
       checkpointCopiesReserve,
@@ -529,25 +627,33 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
       activityPartitionBytes: activityPartition,
       minimumAttentionTileBytes: cost(shape).minimumAttentionTileBytes,
       minimumPackedForwardTensorReserveBytes: cost(shape).maximumPackedForwardTensorReserve,
-      packedForwardIntegerResultDtype: "int64",
-      packedForwardTensorReserveBasis: "largest-8-sample-declared-projection-int64-blocks-and-concat-plus-quantization-and-float-scaling",
+      packedForwardIntegerResultDtype: basic ? "not-used-native-f32-output" : "int64",
+      packedForwardTensorReserveBasis: basic ? "basic-native-f32-input-copy-output-and-actual-liquid-media-activity-envelopes-not-int64-legacy-timing"
+        : "largest-8-sample-declared-projection-int64-blocks-and-concat-plus-quantization-and-float-scaling",
       packedForwardTensorReserveIsExactRuntimePeak: false,
       packedRowScratchReserveBytes: cost(shape).packedRowScratchReserve,
       minimumTransferComputeReserveBytes: cost(shape).minimumTransferComputeReserve,
       minimumReturnedTrainingOutputReserveBytes: cost(shape).minimumReturnedOutputReserve,
-      packedWorkspaceTableBytesExact: shape.workspaceLatents * Math.ceil(shape.dModel / 4),
-      workspaceConnectionStateBytesExact: shape.workspaceLatents * shape.dModel,
+      packedWorkspaceTableBytesExact: cost(shape).basicCost?.workspaceBytes ?? shape.workspaceLatents * Math.ceil(shape.dModel / 4),
+      workspaceConnectionStateBytesExact: basic ? 0 : shape.workspaceLatents * shape.dModel,
       workspaceReserveSeparatelyCharged: true,
       selectedNativeKernelReserveBytes: cost(shape).nativeKernelReserve,
       selectedCheckpointReserveBytes: checkpointReserve,
       staticDerivedControlTensorBytesExact: derivedControlBytes,
       pythonOwnerMetadataReserveBytes: cost(shape).pythonOwnerMetadataReserveBytes,
       pythonOwnerMetadataIsExact: false,
-      rngAndPlatformStateReserveBytes: 16 * 1024,
+      rngAndPlatformStateReserveBytes: basic ? 0 : 16 * 1024,
       allocatorAndDynamicActivityBytesExact: false,
       minimumShapeCheckpointReserveBytes: cost(minimum).checkpointReserve,
       fitsPolicyTarget: fits(shape),
       fitsPhysicalTarget: fitsPhysical(shape),
+      ...(development ? {
+        desiredBirthGeometryPreservedWhenAllocationInsufficient: true,
+        coreAdmissionShortfallBytes: Math.max(0, cost(shape).residentModelWithHeadroomReserve - corePartition),
+        activityAdmissionShortfallBytes: Math.max(0, cost(shape).baselineActivityWithHeadroomReserve - activityPartition),
+        trainingAdmissionShortfallBytes: Math.max(0, cost(shape).boundedTrainingWithHeadroomReserve - transferPartition),
+        storageAdmissionShortfallBytes: input.storagePoolMayGrow === false ? Math.max(0, checkpointReserve - storageTarget) : 0,
+      } : {}),
       fitsPrimitiveWorkProxyBudget: !compute || cost(shape).traversalMacsProxy <= compute.maximumTraversalMacsProxy,
       ...(ramFirst ? {
         baselineSizingAssumesOtherApplicationsClosed: true,
@@ -567,8 +673,8 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
           + cost(shape).baselineActivityWithHeadroomReserve + cost(shape).boundedTrainingWithHeadroomReserve,
         ramFirstUnusedCeilingBytes: Math.max(0, input.selectedSystemRamBudgetBytes - input.runtimeBaselineReserveBytes
           - cost(shape).residentModelWithHeadroomReserve - cost(shape).baselineActivityWithHeadroomReserve - cost(shape).boundedTrainingWithHeadroomReserve),
-        workingSetIsOsRssGuarantee: false, depthPolicy: "logarithmic-total-ram-working-set-lanes-not-quality-optimum",
-        autoStoragePoolMayGrowForSelectedShape: true,
+        workingSetIsOsRssGuarantee: false, depthPolicy: development ? "initial-material-volume-developmental-seed-not-quality-optimum" : "logarithmic-total-ram-working-set-lanes-not-quality-optimum",
+        autoStoragePoolMayGrowForSelectedShape: development ? input.storagePoolMayGrow !== false : true,
         pressureCompressionAndManualOrLargeWorkloadSpillAllowed: true,
       } : {}),
       acceleratorAvailable: input.acceleratorAvailable,
@@ -598,16 +704,38 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
         sourceCorpusTimeEstimated: false, qualityOptimizationVerified: false,
       } : {}),
       declaredCapacityShrinksWithLivePressure: false,
-      tradeoff: ramFirst ? "resident-baseline-context-and-free-headroom-before-extra-width-not-quality-or-throughput-proof" : compute ? "explicit-primitive-work-proxy-versus-physical-capacity-not-a-neural-latency-or-quality-optimum" : "largest-physically-admitted-native-shape-not-a-throughput-or-quality-optimum",
-      selectionMode: ramFirst ? "ram-first-headroom-default" : compute ? "balanced-measured-primitive-candidate" : "physical-capacity-candidate",
+      tradeoff: development ? "initial-material-informed-seed-independent-of-rcc-not-human-exact-or-capacity-optimum" : ramFirst ? "resident-baseline-context-and-free-headroom-before-extra-width-not-quality-or-throughput-proof" : compute ? "explicit-primitive-work-proxy-versus-physical-capacity-not-a-neural-latency-or-quality-optimum" : "largest-physically-admitted-native-shape-not-a-throughput-or-quality-optimum",
+      selectionMode: development ? "initial-learning-developmental-seed" : ramFirst ? "ram-first-headroom-default" : compute ? "balanced-measured-primitive-candidate" : "physical-capacity-candidate",
       isAutomaticDefault: Boolean(ramFirst)
-    },
+    };
+  const descriptor = basic ? makeBasicNativeArchitecture({ ...shape,
+    maxSequenceLength: Math.max(2048, ramFirst?.baselineContextTokens ?? 2048), liquidSteps: basic.liquidSteps }, tier, {
+    ...selectedSizing, selectedArchitecture: "basic", encodedWeightFormat: "omni-basic-radix3-g128-f16",
+    sharedScaleBytesExact: cost(shape).basicCost!.sharedScaleBytes,
+    ownerReadWindowReservationBytes: cost(shape).basicCost!.ownerReadWindows,
+    constructorControlReservationBytes: cost(shape).basicCost!.pythonOwnerMetadataReserveBytes,
+    freshRecurrentLearnedBlocks: 0, learnedFloatMaster: false, perContactStrengthOrPlasticity: false,
+    legacyPrimitiveTimingReused: false, nativeOutputDtype: "float32", nativeScalarAccumulationDtype: "float64",
+    basicDevicePolicy: "cpu-compatible-auto-explicit-other-devices-unverified",
+    deviceFitVerified: false, fullIntegrationVerified: false, publicArchitectureAvailable: basicArchitecturePublicReady(),
+  }, basic.seed) : standard ? makeStandardNativeArchitecture(shape, tier, {
+    ...selectedSizing,
+    selectedArchitecture: "standard",
+    regionalActivityReserveBytes: cost(shape).regionalActivityReserve,
+    regionalTransitionScratchReserveBytes: cost(shape).regionalTransitionScratchReserve,
+    regionalActivityReserveBasis: "original-source-history-candidate-and-one-independent-fork-not-only-kv",
+    regionalResourceReservesAreExactRuntimePeak: false,
+    fullSharedLifecycleQualified: standardArchitectureLifecycleVerified(),
+  }, standard.regions, standard.revisits) : sealNativeArchitecture({
+    format: "omni-main-selected-native-architecture", formatVersion: 2,
+    architecture: "OmniCortex", externalPretrainedWeights: false,
+    hardwareTier: tier, shape, inventory, sizing: selectedSizing,
     qualityEvidence: "unmeasured-native-quality-deferred"
   });
   const scratch = Math.max(4 * MIB, inventory.maximumUpdateScratchBytes!);
   const pythonOwnerMetadataReserveBytes = cost(shape).pythonOwnerMetadataReserveBytes;
-  const inference = inventory.packedLearnedStateBytes! + inventory.staticNonweightTensorBytes + derivedControlBytes + 16 * 1024 + pythonOwnerMetadataReserveBytes;
-  return {
+  const inference = cost(shape).residentTensorAndStateReserve + pythonOwnerMetadataReserveBytes;
+  const profile: Omit<GroundUpArchitectureProfile, "nativeArchitecture"> = {
     format: "omni-ground-up-architecture-profile", formatVersion: 1,
     architecture: "OmniCortex", origin: "ground-up-random-initialization",
     externalPretrainedWeights: false, hardwareTier: tier,
@@ -621,19 +749,24 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: {
     packedTernaryWeightBytes: inventory.packedWeightBytes,
     connectionStateBytes: inventory.connectionStateBytes!,
     packedLearnedStateBytes: inventory.packedLearnedStateBytes!,
-    packedWorkspaceTableBytes: shape.workspaceLatents * Math.ceil(shape.dModel / 4),
-    workspaceConnectionStateBytes: shape.workspaceLatents * shape.dModel,
+    packedWorkspaceTableBytes: cost(shape).basicCost?.workspaceBytes ?? shape.workspaceLatents * Math.ceil(shape.dModel / 4),
+    workspaceConnectionStateBytes: basic ? 0 : shape.workspaceLatents * shape.dModel,
     maximumProjectionBytes: inventory.maximumProjectionBytes,
     pythonOwnerMetadataReserveBytes,
     packedMetaplasticityReserveBytes: inventory.resistanceBytes,
-    fixedControlBufferReserveBytes: inventory.staticNonweightTensorBytes - inventory.resistanceBytes + derivedControlBytes + 16 * 1024,
+    fixedControlBufferReserveBytes: inventory.staticNonweightTensorBytes - inventory.resistanceBytes + derivedControlBytes
+      + (cost(shape).basicCost?.ownerReadWindows ?? 16 * 1024),
     packedUpdateScratchBytes: scratch,
     packedForwardTensorReserveBytes: cost(shape).maximumPackedForwardTensorReserve,
     residentInferenceStateBytes: inference,
-    minimumTrainingStateBytes: inference + scratch + cost(shape).maximumPackedForwardTensorReserve,
+    minimumTrainingStateBytes: inference + scratch + cost(shape).maximumPackedForwardTensorReserve
+      + cost(shape).regionalTransitionScratchReserve,
     checkpointTensorBytes: checkpointReserve,
     parameterCountBasis: "architecture-logical-neural-elements",
-    checkpointByteBasis: "packed-weights-plus-nonweight-state-reserve",
-    nativeArchitecture: descriptor
+    checkpointByteBasis: "packed-weights-plus-nonweight-state-reserve"
   };
+  if (descriptor.formatVersion === 6) return { ...profile, architectureChoice: "basic",
+    sharedScaleBytes: cost(shape).basicCost!.sharedScaleBytes, nativeArchitecture: descriptor };
+  if (descriptor.formatVersion === 5) return { ...profile, nativeArchitecture: descriptor };
+  return { ...profile, nativeArchitecture: descriptor };
 }

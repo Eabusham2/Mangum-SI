@@ -34,6 +34,113 @@ function result(turnId: string, input: string, withArtifact = false): ChatResult
   };
 }
 
+function tokenController(
+  frames: (controller: ChatActionController, send: (event: NeuralChatStreamEvent) => void) => void
+): ChatActionController {
+  const controller = new ChatActionController({
+    async chat(_brainId, input, signal, send, turnId = "tokens") {
+      if (!send) throw new Error("Expected an actual stream callback.");
+      frames(controller, send);
+      signal?.throwIfAborted();
+      return result(turnId, input);
+    }
+  }, { execute: vi.fn(async () => { throw new Error("No action should run."); }), cancel: vi.fn(() => 0) },
+  { start: vi.fn(() => { throw new Error("No job should start."); }) });
+  return controller;
+}
+
+describe("immediate token envelope publication", () => {
+  it("retains exact scalar text, optional field shape and JSON edge numbers", async () => {
+    const controller = tokenController((_controller, send) => {
+      send({ type: "chat-token", sequence: 0, delta: "\ud83e", outputTokens: 1,
+        outputElapsedMs: 0, tokensPerSecond: 4.25 });
+      send({ type: "chat-token", sequence: 1, delta: "\uddec" });
+      send({ type: "chat-token", sequence: 2, delta: "", outputTokens: -0,
+        outputElapsedMs: Number.NaN, tokensPerSecond: Infinity });
+    });
+    const values: Array<Extract<ChatStreamEvent, { type: "chat-token" }>> = [];
+    controller.on("stream", (event: ChatStreamEvent) => {
+      if (event.type === "chat-token") values.push(event);
+    });
+    await controller.send("brain", "input", undefined, "tokens");
+    expect(values).toHaveLength(3);
+    expect(values.map(event => event.delta)).toEqual(["\ud83e", "\uddec", ""]);
+    expect(Reflect.ownKeys(values[0]!)).toEqual([
+      "type", "delta", "outputTokens", "outputElapsedMs", "tokensPerSecond",
+      "id", "brainId", "turnId", "sequence", "createdAt"
+    ]);
+    expect(values.map(event => event.sequence)).toEqual([1, 2, 3]);
+    expect(values.every(event => Object.getPrototypeOf(event) === Object.prototype)).toBe(true);
+    expect(new Set(values.map(event => event.id)).size).toBe(3);
+    expect(values[0]).toMatchObject({ outputTokens: 1, outputElapsedMs: 0, tokensPerSecond: 4.25 });
+    expect(Object.hasOwn(values[1]!, "outputTokens")).toBe(false);
+    expect(values[2]).toMatchObject({ outputTokens: 0, outputElapsedMs: null, tokensPerSecond: null });
+    expect(Object.is(values[2]!.outputTokens, 0)).toBe(true);
+  });
+
+  it("keeps publisher lookup order, ignores inherited type and uses the original JSON hooks", async () => {
+    const seen: string[] = [], wrapped: object[] = [];
+    const controller = tokenController((owner, send) => {
+      const publish = Reflect.get(owner, "publishStream") as (...args: unknown[]) => unknown;
+      const emit = owner.emit;
+      const parse = Object.getOwnPropertyDescriptor(JSON, "parse")!;
+      const stringify = Object.getOwnPropertyDescriptor(JSON, "stringify")!;
+      Object.defineProperty(owner, "publishStream", { configurable: true, get() {
+        seen.push("publisher");
+        return function (this: unknown, turn: unknown, frame: Record<string, unknown>) {
+          seen.push(this === owner && arguments.length === 2 ? "publish" : "different publisher call");
+          Object.defineProperty(frame, Symbol("not serialized"), { value: "discarded", enumerable: true });
+          delete frame.type;
+          return Reflect.apply(publish, this, [turn, frame]);
+        };
+      } });
+      Object.defineProperty(owner, "emit", { configurable: true, get() { seen.push("emit"); return emit; } });
+      Object.defineProperty(Object.prototype, "type", { configurable: true, get() {
+        seen.push("unexpected inherited read"); return "unexpected";
+      } });
+      Object.defineProperty(JSON, "parse", { configurable: true, get() {
+        seen.push("parse lookup"); return (value: string) => { seen.push("parse"); return parse.value(value); };
+      } });
+      Object.defineProperty(JSON, "stringify", { configurable: true, get() {
+        seen.push("stringify lookup"); return (value: unknown) => { seen.push("stringify"); return stringify.value(value); };
+      } });
+      try {
+        send({ type: "chat-token", sequence: 0, get delta() { seen.push("delta"); return "exact"; } });
+      } finally {
+        Reflect.deleteProperty(owner, "publishStream");
+        Reflect.deleteProperty(owner, "emit");
+        Reflect.deleteProperty(Object.prototype, "type");
+        Object.defineProperty(JSON, "parse", parse);
+        Object.defineProperty(JSON, "stringify", stringify);
+      }
+    });
+    controller.on("stream", (event: ChatStreamEvent) => {
+      if (!Object.hasOwn(event, "type")) { seen.push("delivered"); wrapped.push(event); }
+    });
+    await controller.send("brain", "input", undefined, "tokens");
+    expect(seen).toEqual(["delta", "publisher", "delta", "publish", "emit",
+      "parse lookup", "stringify lookup", "stringify", "parse", "delivered"]);
+    expect(wrapped).toHaveLength(1);
+    expect(Reflect.ownKeys(wrapped[0]!)).toEqual(["delta", "id", "brainId", "turnId", "sequence", "createdAt"]);
+  });
+
+  it("publishes a token before a synchronous Stop and drops later tokens", async () => {
+    const controller = tokenController((_owner, send) => {
+      send({ type: "chat-token", sequence: 0, delta: "before" });
+      send({ type: "chat-token", sequence: 1, delta: "after" });
+    });
+    const seen: string[] = [];
+    controller.on("stream", (event: ChatStreamEvent) => {
+      if (event.type === "chat-token") {
+        seen.push(event.delta);
+        expect(controller.cancel("brain", "tokens")).toBe(1);
+      } else if (event.type === "chat-state") seen.push(event.state);
+    });
+    await expect(controller.send("brain", "input", undefined, "tokens")).rejects.toMatchObject({ name: "AbortError" });
+    expect(seen).toEqual(["started", "before", "cancelled"]);
+  });
+});
+
 describe("generation ends independently of reply work", () => {
   it("never reopens completed output from tokens, actions, previews or late start frames", () => {
     let lifecycle = advanceChatGenerationPhase("responding", phase);

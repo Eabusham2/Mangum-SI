@@ -1,8 +1,10 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { assertSafeRemoteUrl, readResponseBounded } from "./brainService";
 import type { SecureSecretStore } from "./secureSecretStore";
 import type { McpOAuthStart, McpOAuthStatus } from "../shared/mcpAuth";
+import { GOOGLE_WORKSPACE_ACCOUNT, GOOGLE_WORKSPACE_AUTHORITY, GOOGLE_WORKSPACE_RESOURCE, GOOGLE_WORKSPACE_SCOPES,
+  googleWorkspaceHasAccess, googleWorkspaceProduct } from "./googleWorkspaceMcp";
 import { authorizationMetadataCandidates, canonicalMcpResource, createMcpPKCE,
   mcpAuthorizationURL, mcpCodeExchangeBody, parseMcpAuthorizationServer,
   parseMcpBearerChallenges, parseMcpProtectedResource, resourceMetadataCandidates,
@@ -10,6 +12,8 @@ import { authorizationMetadataCandidates, canonicalMcpResource, createMcpPKCE,
 
 interface Credentials {
   version: 1;
+  /** Installation-local interactive authorization, not an access-token revision. */
+  authorizationId?: string;
   resource: string;
   server: McpAuthorizationServer;
   clientId: string;
@@ -43,9 +47,10 @@ export class McpOAuthService {
   private readonly statuses = new Map<string, McpOAuthStatus>();
   private readonly challenges = new Map<string, McpBearerChallenge>();
   private readonly flows = new Map<string, Flow>();
-  private readonly refreshes = new Map<string, Promise<string>>();
+  private readonly refreshes = new Map<string, Promise<Credentials>>();
   private readonly refreshControllers = new Map<string, AbortController>();
   private readonly generations = new Map<string, number>();
+  private readonly authorizationChanges = new Map<string, number>();
 
   constructor(private readonly secrets: SecureSecretStore, private readonly options: {
     openBrowser: (url: string) => Promise<void>;
@@ -78,6 +83,8 @@ export class McpOAuthService {
     const value = asObject(JSON.parse(raw));
     if (value.version !== 1 || typeof value.resource !== "string" || typeof value.clientId !== "string" ||
       !["none", "client_secret_basic", "client_secret_post"].includes(String(value.authMethod))) throw new Error("Invalid stored MCP authorization.");
+    if (value.authorizationId !== undefined && (typeof value.authorizationId !== "string" ||
+      !/^[a-zA-Z0-9._:-]{1,128}$/.test(value.authorizationId))) throw new Error("Invalid stored MCP authorization identity.");
     const server = asObject(value.server);
     if (typeof server.issuer !== "string" || typeof server.tokenEndpoint !== "string") throw new Error("Invalid stored MCP authorization.");
     for (const endpoint of [server.issuer, server.tokenEndpoint, server.authorizationEndpoint,
@@ -92,6 +99,30 @@ export class McpOAuthService {
     if (value.accessToken !== undefined && !validBearer(value.accessToken)) throw new Error("Invalid stored MCP Bearer token.");
     if (value.expiresAt !== undefined && (typeof value.expiresAt !== "number" || !Number.isFinite(value.expiresAt))) throw new Error("Invalid stored MCP authorization expiry.");
     return value as unknown as Credentials;
+  }
+
+  /** Stable account/configuration identity. No login, refresh, connection, or token is exposed. */
+  async authorizationIdentity(id: string): Promise<string | undefined> {
+    if (this.flows.has(id) || this.authorizationChanges.has(id)) throw new Error("MCP authorization is changing. Retry after sign-in finishes.");
+    const generation = this.generations.get(id) ?? 0;
+    let credential: Credentials | undefined;
+    try { credential = await this.read(id); }
+    catch { throw new Error("MCP authorization identity metadata is unavailable or invalid."); }
+    if (this.flows.has(id) || this.authorizationChanges.has(id) || (this.generations.get(id) ?? 0) !== generation) {
+      throw new Error("MCP authorization changed while reading its source identity.");
+    }
+    if (!credential) return undefined;
+    // Legacy records have no account nonce. Keep their existing configuration
+    // marker stable across refresh; the next interactive begin creates a nonce.
+    return createHash("sha256").update(JSON.stringify({
+      format: "omni-mcp-authorization-identity", version: 1,
+      authorization: credential.authorizationId ? { kind: "interactive", id: credential.authorizationId }
+        : { kind: "legacy-configuration" },
+      resource: credential.resource, issuer: credential.server.issuer,
+      authorizationEndpoint: credential.server.authorizationEndpoint,
+      tokenEndpoint: credential.server.tokenEndpoint,
+      clientId: credential.clientId, authMethod: credential.authMethod
+    })).digest("hex");
   }
   private async validateURL(url: URL, allowLoopback = false): Promise<void> {
     await (this.options.validateNetwork ?? (async (target: URL, local: boolean) => {
@@ -159,8 +190,15 @@ export class McpOAuthService {
     allowed();
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid MCP client configuration.");
     if (this.flows.has(id)) throw new Error("This MCP server already has a pending login.");
+    if (this.authorizationChanges.has(id)) throw new Error("This MCP authorization is changing. Retry after it finishes.");
     if (input.redirectPort !== undefined && (!Number.isInteger(input.redirectPort) || input.redirectPort < 1024 || input.redirectPort > 65535)) throw new Error("Invalid OAuth redirect port.");
     for (const value of [input.clientId, input.clientSecret]) if (value !== undefined && !validToken(value)) throw new Error("Invalid OAuth client configuration.");
+    const google = id === GOOGLE_WORKSPACE_ACCOUNT;
+    if (google) {
+      this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
+      this.refreshControllers.get(id)?.abort();
+      this.refreshes.delete(id);
+    }
     const controller = new AbortController();
     const flow: Flow = { id: randomUUID(), controller, consumed: false,
       allowed,
@@ -170,7 +208,10 @@ export class McpOAuthService {
     const generation = this.generations.get(id) ?? 0;
     const pkce = createMcpPKCE();
     try {
-      const discovery = await this.discover(id, endpoint, input.issuer, controller.signal);
+      const discovery = google
+        ? { resource: GOOGLE_WORKSPACE_RESOURCE, server: GOOGLE_WORKSPACE_AUTHORITY, scopes: GOOGLE_WORKSPACE_SCOPES }
+        : await this.discover(id, endpoint, input.issuer, controller.signal);
+      if (google && (endpoint !== GOOGLE_WORKSPACE_RESOURCE || !input.clientId)) throw new Error("Google Workspace sign-in is not configured.");
       let credential: Credentials;
       let redirectUri = "";
       const listener = createServer({ maxHeaderSize: 8192 }, (request, response) => {
@@ -196,8 +237,13 @@ export class McpOAuthService {
         response.end("Finishing sign-in. You can return to Omni AGI Studio.");
         listener.close();
         flow.completion = (async () => {
-          const next = await this.token(credential, mcpCodeExchangeBody({ clientId: credential.clientId,
-            redirectUri, resource: credential.resource, code, verifier: pkce.verifier }), controller.signal);
+          const body = mcpCodeExchangeBody({ clientId: credential.clientId,
+            redirectUri, resource: credential.resource, code, verifier: pkce.verifier });
+          if (google) body.delete("resource");
+          const next = await this.token(credential, body, controller.signal);
+          if (google && !next.scopes?.some(scope => GOOGLE_WORKSPACE_SCOPES.includes(scope))) {
+            throw new Error("No Google Workspace access was granted.");
+          }
           allowed(); controller.signal.throwIfAborted();
           if ((this.generations.get(id) ?? 0) !== generation || this.flows.get(id) !== flow) throw new Error("This MCP login was replaced.");
           await this.secrets.set(credentialsKey(id), JSON.stringify(next));
@@ -242,15 +288,20 @@ export class McpOAuthService {
       const authMethod = clientSecret ? methods.includes("client_secret_basic") ? "client_secret_basic" : methods.includes("client_secret_post") ? "client_secret_post" : undefined
         : methods.includes("none") || (input.clientMetadataUrl === clientId && discovery.server.clientMetadataSupported) ? "none" : undefined;
       if (!authMethod) throw new Error("The provider has no supported token authentication method for this client.");
-      credential = { version: 1, resource: discovery.resource, server: discovery.server, clientId,
+      credential = { version: 1, authorizationId: flow.id, resource: discovery.resource, server: discovery.server, clientId,
         ...(clientSecret ? { clientSecret } : {}), authMethod, scopes: discovery.scopes };
       allowed(); controller.signal.throwIfAborted();
       this.update(id, { state: "authorizing", flowId: flow.id, issuer: credential.server.issuer, scopes: credential.scopes });
-      const authorizationURL = mcpAuthorizationURL(credential.server, { clientId, redirectUri,
-        resource: credential.resource, challenge: pkce.challenge, state: pkce.state, scopes: credential.scopes });
-      await this.validateURL(new URL(authorizationURL));
+      const authorizationURL = new URL(mcpAuthorizationURL(credential.server, { clientId, redirectUri,
+        resource: credential.resource, challenge: pkce.challenge, state: pkce.state, scopes: credential.scopes }));
+      if (google) {
+        authorizationURL.searchParams.delete("resource");
+        authorizationURL.searchParams.set("access_type", "offline");
+        authorizationURL.searchParams.set("prompt", "consent");
+      }
+      await this.validateURL(authorizationURL);
       controller.signal.throwIfAborted(); allowed();
-      await this.options.openBrowser(authorizationURL);
+      await this.options.openBrowser(authorizationURL.href);
       return this.status(id);
     } catch (error) {
       const current = this.flows.get(id) === flow;
@@ -273,73 +324,108 @@ export class McpOAuthService {
     const flow = this.flows.get(id);
     if (flow) { try { flow.allowed(); } catch { this.cancel(id, "This MCP login no longer has access."); } }
   }
+  private async changing<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    this.authorizationChanges.set(id, (this.authorizationChanges.get(id) ?? 0) + 1);
+    try { return await operation(); }
+    finally {
+      const remaining = (this.authorizationChanges.get(id) ?? 1) - 1;
+      if (remaining) this.authorizationChanges.set(id, remaining); else this.authorizationChanges.delete(id);
+    }
+  }
   async forget(id: string): Promise<void> {
-    this.cancel(id);
-    this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
-    this.refreshControllers.get(id)?.abort();
-    await this.secrets.remove(credentialsKey(id)); this.update(id, { state: "none" });
-    this.challenges.delete(id);
+    return this.changing(id, async () => {
+      this.cancel(id);
+      this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
+      this.refreshControllers.get(id)?.abort();
+      await this.secrets.remove(credentialsKey(id)); this.update(id, { state: "none" });
+      this.challenges.delete(id);
+    });
   }
   /** Host transaction rollback only. Never expose this record through preload. */
   credentialSnapshot(id: string): Promise<string | undefined> { return this.secrets.get(credentialsKey(id)); }
   async restoreCredentialSnapshot(id: string, snapshot: string | undefined): Promise<void> {
-    await this.forget(id);
-    if (snapshot !== undefined) await this.secrets.set(credentialsKey(id), snapshot);
-    const restored = await this.read(id);
-    this.update(id, restored?.accessToken ? { state: "authorized", issuer: restored.server.issuer,
-      scopes: restored.scopes, persistence: this.secrets.persistence() } : { state: "none" });
+    return this.changing(id, async () => {
+      await this.forget(id);
+      if (snapshot !== undefined) await this.secrets.set(credentialsKey(id), snapshot);
+      const restored = await this.read(id);
+      this.update(id, restored?.accessToken ? { state: "authorized", issuer: restored.server.issuer,
+        scopes: restored.scopes, persistence: this.secrets.persistence() } : { state: "none" });
+    });
   }
   async accessToken(id: string, endpoint: string, allowed: () => void, signal?: AbortSignal): Promise<string | undefined> {
     allowed();
     signal?.throwIfAborted();
+    const google = id === GOOGLE_WORKSPACE_ACCOUNT;
+    if (google && !googleWorkspaceProduct(endpoint)) throw new Error("Google Workspace authorization belongs to a different resource.");
+    if (google && (this.statuses.get(id)?.state === "authorizing" || this.authorizationChanges.has(id))) {
+      throw new Error("Google Workspace sign-in is changing. Wait for it to finish.");
+    }
+    const checkScope = (value: Credentials): string => {
+      if (google && !googleWorkspaceHasAccess(endpoint, value.scopes)) {
+        throw new Error("Google Workspace did not grant permission for this service.");
+      }
+      return value.accessToken!;
+    };
     const credential = await this.read(id);
     if (!credential?.accessToken) return undefined;
-    if (credential.resource !== canonicalMcpResource(endpoint)) throw new Error("MCP authorization belongs to a different resource.");
-    if (credential.expiresAt === undefined || credential.expiresAt > Date.now() + 30_000) return credential.accessToken;
+    allowed();
+    signal?.throwIfAborted();
+    if (google && (this.statuses.get(id)?.state === "authorizing" || this.authorizationChanges.has(id))) {
+      throw new Error("Google Workspace sign-in is changing. Wait for it to finish.");
+    }
+    if (credential.resource !== (google ? GOOGLE_WORKSPACE_RESOURCE : canonicalMcpResource(endpoint))) throw new Error("MCP authorization belongs to a different resource.");
+    const currentToken = checkScope(credential);
+    if (credential.expiresAt === undefined || credential.expiresAt > Date.now() + 30_000) return currentToken;
     if (!credential.refreshToken) { this.update(id, { state: "required" }); throw new Error("MCP authorization expired. Sign in again."); }
     const existing = this.refreshes.get(id);
-    if (existing) { const value = await existing; allowed(); signal?.throwIfAborted(); return value; }
+    if (existing) { const value = await existing; allowed(); signal?.throwIfAborted(); return checkScope(value); }
     const generation = this.generations.get(id) ?? 0;
     const controller = new AbortController();
     this.refreshControllers.set(id, controller);
     const operation = (async () => {
       const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: credential.refreshToken!,
         client_id: credential.clientId, resource: credential.resource });
+      if (google) body.delete("resource");
       const next = await this.token(credential, body, AbortSignal.any([controller.signal, signal ?? new AbortController().signal, AbortSignal.timeout(30_000)]));
       allowed();
+      controller.signal.throwIfAborted();
       if ((this.generations.get(id) ?? 0) !== generation) throw new Error("MCP authorization was removed.");
       await this.secrets.set(credentialsKey(id), JSON.stringify(next));
       allowed();
       controller.signal.throwIfAborted();
       if ((this.generations.get(id) ?? 0) !== generation) throw new Error("MCP authorization was removed.");
       this.update(id, { state: "authorized", issuer: next.server.issuer, scopes: next.scopes, persistence: this.secrets.persistence() });
-      return next.accessToken!;
+      return next;
     })().catch(error => {
       if ((this.generations.get(id) ?? 0) === generation) this.update(id, { state: "required", error: "MCP authorization could not refresh. Sign in again." });
       throw error;
     });
     this.refreshes.set(id, operation);
-    try { return await operation; }
+    try { return checkScope(await operation); }
     finally {
       if (this.refreshes.get(id) === operation) this.refreshes.delete(id);
       if (this.refreshControllers.get(id) === controller) this.refreshControllers.delete(id);
     }
   }
   async disconnect(id: string, endpoint: string, allowed: () => void): Promise<void> {
-    allowed(); this.cancel(id);
-    this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
-    const credential = await this.read(id);
-    await this.forget(id);
-    if (credential?.server.revocationEndpoint && credential.resource === canonicalMcpResource(endpoint)) {
-      const token = credential.refreshToken ?? credential.accessToken;
-      if (token) {
-        const body = new URLSearchParams({ token, client_id: credential.clientId, token_type_hint: credential.refreshToken ? "refresh_token" : "access_token" });
-        const response = await this.request(credential.server.revocationEndpoint, { method: "POST", headers: {
-          "content-type": "application/x-www-form-urlencoded", ...this.auth(credential, body) }, body: body.toString() }, AbortSignal.timeout(30_000));
-        await response.body?.cancel();
-        if (!response.ok) throw new Error(`Local credentials were removed; remote revocation returned HTTP ${response.status}.`);
+    return this.changing(id, async () => {
+      allowed(); this.cancel(id);
+      this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
+      const credential = await this.read(id);
+      await this.forget(id);
+      if (credential?.server.revocationEndpoint && credential.resource === canonicalMcpResource(endpoint)) {
+        const token = credential.refreshToken ?? credential.accessToken;
+        if (token) {
+          const google = id === GOOGLE_WORKSPACE_ACCOUNT;
+          const body = new URLSearchParams({ token, ...(!google ? { client_id: credential.clientId,
+            token_type_hint: credential.refreshToken ? "refresh_token" : "access_token" } : {}) });
+          const response = await this.request(credential.server.revocationEndpoint, { method: "POST", headers: {
+            "content-type": "application/x-www-form-urlencoded", ...(!google ? this.auth(credential, body) : {}) }, body: body.toString() }, AbortSignal.timeout(30_000));
+          await response.body?.cancel();
+          if (!response.ok) throw new Error(`Local credentials were removed; remote revocation returned HTTP ${response.status}.`);
+        }
       }
-    }
+    });
   }
   dispose(): void {
     for (const id of this.flows.keys()) this.cancel(id);

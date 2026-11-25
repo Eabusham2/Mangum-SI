@@ -61,9 +61,14 @@ def cached_operation_range(length, capacity, rows):
         raise ValueError("complete real retained attention layout is required")
     lower, upper, identities = 2, capacity, []
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {"owner", "axis", "shape", "dtype", "tokenBytes", "pageTokens",
-                "tileBudgetBytes", "previousPageTokens", "ends", "configuredKeyTokens", "maximumSafeKeyTokens"}:
+        fields = {"owner", "axis", "shape", "dtype", "tokenBytes", "pageTokens",
+                "tileBudgetBytes", "previousPageTokens", "ends", "configuredKeyTokens", "maximumSafeKeyTokens"}
+        if not isinstance(row, dict) or set(row) not in (fields, fields | {"retainedPoolPolicySha256"}):
             raise ValueError("cached page range row has an opaque or incomplete layout")
+        pool_policy = row.get("retainedPoolPolicySha256")
+        if pool_policy is not None and (type(pool_policy) is not str or len(pool_policy) != 64
+                or any(character not in "0123456789abcdef" for character in pool_policy)):
+            raise ValueError("retained context pool policy has no exact binding")
         if not isinstance(row["owner"], str) or not row["owner"] or not isinstance(row["dtype"], str):
             raise ValueError("cached page range owner/dtype is missing")
         shape, ends, axis = row["shape"], row["ends"], row["axis"]
@@ -90,6 +95,7 @@ def cached_operation_range(length, capacity, rows):
         identities.append({"owner": row["owner"], "axis": axis, "shapeWithoutSequence": fixed_shape, "dtype": row["dtype"],
             "tokenBytes": token_bytes, "pageCapacity": actual_capacity, "tileBudgetBytes": budget, "pageMode": page_mode,
             "prefixEnds": ends[:-1] if page_mode == "coalesce-existing-tail" else ends,
+            "retainedPoolPolicySha256": pool_policy,
             "tileClass": tile_class})
     if not lower <= length <= upper: raise ValueError("actual paging/tile transition intersection is empty")
     layout = _sha({"minimumTokens": lower, "maximumTokens": upper, "queryTokens": 1, "owners": identities})

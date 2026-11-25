@@ -1,387 +1,342 @@
-# MCP registry, access and transport status
+# Connect apps with MCP
 
-This page records the MCP work implemented for v2 so far. It does not mark the
-complete integrations workstream finished.
+MCP connects Omni AGI Studio to services and locally installed programs. A
+connection can offer tools, documents, reusable prompts or an interactive App.
+You choose which brains can use it and what each tool may do.
 
-## Current reconciliation — October 13
+Open a brain's **Tools & permissions** page, then find **Connected apps & learning
+→ Connected apps**. Account credentials stay on the device running the connection.
 
-Later focused slices supersede older wording below that treated Apps, account
-controls, or presets as source-only future work:
+## Add a connection
 
-- Completed matching chat actions now mount `McpAppView` through the verified
-  current-owner projection. `McpInteractionPanel` is mounted outside inert
-  workspace regions, and the existing Tools surface mounts authentication,
-  credential-replacement and inert preset controls.
-- A bounded real Electron check passed the dedicated App protocol, opaque inner
-  sandbox, no-Node/no-preload boundary, blocked undeclared network request,
-  same-ID RPC deduplication, explicit Close and fresh-handle reopen without
-  replaying the original tool. This is not every-provider/platform/theme or a
-  universal sandbox certification.
-- Brain-owned App capture/resource artifacts and reviewed data have focused
-  fork/export/import/snapshot/recovery/full-merge custody evidence. Restored
-  artifacts remain inert: credentials, sessions, handles, approvals and
-  completed effects are not revived or replayed.
-- Reviewed text/structured App observations have a genuine bounded native
-  ordinary-experience/save boundary and source-bound text follow-up mechanism.
-  Image/audio sensory admission has partial actual native evidence with a
-  truthful `reloadRequired` failure, not a completed live-adapter proof.
+1. Open **Add an app or integration**.
+2. Search for a service and choose its setup template, or choose **Custom connection**.
+3. Enter a **Connection name** and the service address or installed bridge executable.
+4. Expand **Advanced connection details** if you need arguments, credentials or a
+   different transport.
+5. Leave **Add for all instances** checked to share the registration, or clear it
+   for this brain only. **Exclude specific instances** lets you limit a shared
+   connection.
+6. Choose **Add connection**, then complete account sign-in if requested.
+7. Use **Refresh** on the connection to discover its current features. Review the
+   tool permissions before asking the brain to use them.
 
-Historical test chronology later on this page is preserved as chronology. The
-current remaining scope is stated under **Still open now** and in
-[the interaction/App report](mcp-interactions-apps.md).
+Selecting a setup template fills in the form. It does not install a local program,
+sign in, grant tool access or perform a service action.
 
-## October 15 standard host continuation
+### Browse the premade catalog
 
-Explicit device-local root selection/review and roots/list/root-change
-notifications now have a real host path. No home, brain or application directory
-is automatic; disclosure is exact-session/current-policy bound, with Off
-fail-closed and fresh review after retirement. Negotiated logging/setLevel,
-bounded/redacted operational server/App diagnostics and exact ready-view tool/
-resource list-change forwarding are source-wired. Logs are not chat, learning,
-hidden prompts or exported artifacts; notifications never invoke a tool.
-See [the standards evidence boundary](mcp-standard-host-services.md) for sixteen
-new scoped cases and remaining UI/provider/platform evidence. Fullscreen/PIP,
-raw devices and broader sampling remain unsupported. The later task slice below
-supersedes the earlier absence of a durable-task consumer.
+Search in **Add an app or integration**. In addition to the built-in connection
+templates, the catalog includes Notion, Linear, Atlassian Rovo, Sentry, Hugging
+Face Hub, Context7, and Cloudflare Docs. Omni matches reviewed entries against
+the [official MCP Registry](https://github.com/modelcontextprotocol/registry) and
+[Docker's open MCP catalog](https://github.com/docker/mcp-registry). A connector
+listed in both appears once, with links to both sources. If either index is
+offline, the bundled templates still work. The catalog never runs registry
+commands, installs packages or sends your search or credentials to its indexes.
 
-## October 17 dated durable-task continuation
+You can also ask a brain to “find a Notion connector and set it up.” With its
+**Omni interface settings** (`studio.configure`) permission, it can inspect
+`mcp.catalog` (optionally with a query), then request `mcp.add-preset` using a reviewed remote preset ID and the
+current `mcp.registry` settings fingerprint. Approving the request saves one copy
+for that brain, without contacting the service or granting tools. Use **Account
+connection** to authorize it if required, then **Refresh** to discover tools.
+Installed local bridges and account credentials still use trusted setup.
 
-Outbound server-owned tasks now have a genuine negotiated **2025-11-25**
-consumer: required/optional/forbidden tool semantics, original remote tool IDs
-and grants, committed creation/unknown/ACK custody, task status/result/cancel,
-and account-scoped list data without adopting foreign task IDs. There is no
-2026 Tasks extension draft or client task sampling/elicitation receiver.
+### Connect Google Workspace
 
-The existing Tools screen mounts explicit local metadata paging with dormant
-versus current-session labels. Remote management uses ordinary `tool.execute`
-and exact Ask/reviewer/current-account checks. Stop waiting aborts only the local
-wait; remote Cancel is separate. Lost ACKs do not trigger resends or unproved
-rebinds. Chat labels distinguish accepted work from final results, including
-main-owned typed custody on a failed/unknown wait. Final source receipts remain
-stable while distinct explicit reads retain ordinary separate experience IDs.
+Choose **Connect Google Workspace** under **Add an app or integration**. Sign in
+once in your browser and review Google's requested permissions for Gmail, Drive,
+Docs, Sheets, Slides and Calendar. Only approved services connect. This does not
+grant the brain tool permissions: each service still has its existing per-instance
+switches and individual tool permissions.
 
-Protocol/store/client/owned-stdio and presentation/failure-host checks have
-scoped source evidence. Native interactive task-UI acceptance is parent-owned
-and in flight; this does not establish real provider/account, model-learning,
-all-platform or package success. See [the exact task contract](mcp-durable-tasks.md)
-and [source-original portable custody](mcp-task-portability.md).
+The **Google Workspace account** panel manages the shared sign-in. Disconnecting
+it signs out all six services in Omni. Turning off an individual service does not
+sign out the others. This is separate from previously added Gmail or Calendar
+connections. What the brain can do depends on the tools Google actually exposes,
+your consent, and any administrator policy.
 
-## October 18 App display modes
+If the app reports that Google sign-in is not configured, the build needs a
+Google OAuth client before the button can open sign-in. Release maintainers must
+configure an authorized **Desktop app** client marked **Use this client for an
+AI-powered agent**, enable the six Workspace APIs and MCP services, and complete
+the consent, security, and verification requirements for the scopes in
+`src/main/googleWorkspaceMcp.ts`. Use the [Google Workspace MCP setup
+guide](https://developers.google.com/workspace/guides/configure-mcp-servers).
+Supply the registered desktop client to the main-process build via
+`MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and, if required for that desktop
+client, `MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`. The native client
+configuration is not a confidential web-app secret. For local testing the main
+process can instead use `OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and
+`OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`. Do not commit OAuth keys or user tokens.
 
-The existing Electron App card now supports negotiated inline/fullscreen
-presentation using the stable Apps `2026-01-26` protocol. Fullscreen expands the
-same iframe inside the current window, with Return to chat and Close controls;
-no separate App window or device permission is created. Main returns the actual
-renderer-acknowledged mode and forwards context changes to that exact view.
-PIP remains unavailable. This supersedes earlier inline-only wording; see
-[display mode contracts and evidence](mcp-app-display-modes.md).
+### Remote services
 
-## Implemented
+Choose **Streamable HTTP** and enter the MCP endpoint supplied by the service.
+Use the full service address, not its ordinary website home page. If it accepts a
+bearer token, enter that under **Advanced connection details**. For browser-based
+account access, use **Account connection → Sign in** after adding the connection.
 
-- One installation registry stores server definitions. New connections default
-  to all instances; an instance-only registration remains owned by that instance.
-  Summaries expose the scope and owner explicitly.
-- Installation, server, instance and per-server instance switches determine
-  effective access. A global Off wins over a local On. New instance selections
-  inherit the last configured instance's shared-server overrides; otherwise they
-  use server defaults. Explicit exclusions and disabled defaults persist.
-- Access is enforced at schema registration and immediately before transport
-  dispatch, even when an old tool permission remains Auto or Full. The production
-  tool executor supplies the calling instance, and cross-instance use is rejected.
-- Disabling or removing a connection aborts its pending requests, stops its local
-  server and removes available schemas. Registry updates do not wait behind
-  remote requests or neural learning. Re-enabling reconnects when needed.
-- Existing per-instance registry entries migrate as instance-only connections,
-  keeping tool identities and credential references. They do not become shared
-  credentials through inheritance.
-- HTTP bearer credentials use the existing separate secret store. Credential
-  values are excluded from the registry and capability-learning documents.
-- Local stdio servers can receive explicitly configured environment variables.
-  Encrypted/session-only values live outside every brain; the registry and
-  summaries retain variable names only. Launch does not inherit unrelated app
-  credentials. Missing/inconsistent stored variables refuse startup rather than
-  silently dropping authentication. Removal and failed registration clear the
-  credential record. The add form has a collapsed JSON environment field.
-- Stdio and Streamable HTTP calls negotiate supported protocol revisions:
-  `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. A revision being
-  recognized does not mean every optional feature of that revision is supported.
-- HTTP handles JSON and split SSE responses, matching request IDs without waiting
-  for an indefinitely open stream. Bounds, cancellation and malformed responses
-  release their readers. Sessions require valid visible-ASCII identifiers.
-- An explicit expired-session HTTP 404 triggers one new handshake and fresh tool
-  validation. Unknown network outcomes are not automatically repeated. Stop sends
-  a best-effort cancellation notification; it cannot guarantee a remote service
-  has already stopped an effect.
-- Stdio handles tool-list change notifications, ping and explicit unsupported
-  server-request responses. Cancellation is sent to the local server. Exited
-  processes reconnect through a new handshake; concurrent callers share startup.
-- Tool discovery preserves input/output schemas, descriptions, titles,
-  annotations and metadata. Input arguments are validated against supported JSON
-  Schema dialects before dispatch, including after schema changes.
+Omni also supports compatible HTTP/SSE servers through its HTTP transport. The
+connection negotiates the protocol and features with the server.
 
-## Capability learning in the real application
+### Local bridges
 
-`McpClientService.attachBrain()` binds available schemas and permissions without
-starting a neural worker. `learnCapabilities()` commits the typed capability
-document through `BrainService.learnStructuredExperience()` and saves its schema
-hash only after that learning call succeeds. Concurrent callers share one write;
-changed schemas require a new successful receipt.
+Choose **Local stdio** and enter the absolute path of an already installed
+executable. Add each argument on a separate line. For example, a bridge that takes
+a workspace argument might use:
 
-The desktop startup in `src/main/index.ts` installs
-`ChatActionController.setCapabilityPreparation()`. It runs before `service.chat`
-takes the neural writer, covering desktop chat, mobile chat and child agents that
-use that controller. Queued structured learning receives the cancellation signal.
-
-Failure leaves `schemaLearning: pending`. Chat still opens without a readiness
-quiz. The controller publishes compact host diagnostics through
-`ChatStateStreamEvent.notices` and `ChatResult.capabilityWarnings`. Those messages
-are not inserted into the model's prompt. Disabled schemas are not learned.
-
-These receipts prove that the learning path was invoked and durably acknowledged;
-they do not prove a trained model understands or correctly uses every tool.
-
-Discovery triggered by an inline tool call now registers changed schemas without
-waiting for another neural writer or a whole-brain permission write. Waiting
-there could deadlock the chat writer that owns the tool call. Unknown new tool
-IDs remain Off until a safe boundary persists their default Ask permission. The
-learning receipt remains pending until `learnCapabilities()` preparation commits
-the actual new document. Explicit registration and manual refresh still perform
-their normal permission and schema-learning calls.
-
-## Negotiated resources, prompts and completion
-
-- Declared `resources`, `prompts` and `completions` capabilities generate typed,
-  brain-callable wrappers for `resources/list`, `resources/templates/list`,
-  `resources/read`, `prompts/list`, `prompts/get` and `completion/complete`.
-  Subscribe/unsubscribe wrappers require the separate `resources.subscribe`
-  declaration. A resource-only server need not implement `tools/list`.
-- These are client-owned RPC operations, not fabricated remote tools. Their
-  internal hash identity contains a reserved NUL prefix, which every accepted
-  remote tool name forbids, including the supported older revisions. Display
-  names remain ordinary strings; the reserved seed is never sent remotely.
-  A separate `.client.` identity segment also makes collision separation
-  structural rather than relying only on a truncated hash.
-  Server-supplied `clientOperation` fields are ignored. The capability curriculum
-  records the distinction between client operations and remote tools.
-- Both the model and future resource/prompt browser call the existing
-  `tool.execute` route using the wrapper's ID. Ask/Off/Auto/Full, argument
-  validation, calling-instance ownership, registry switches, cancellation,
-  actual-outcome learning and audit use the same `ToolExecutor` boundary. No
-  direct-dispatch preload API was added.
-- Resource contents and prompt messages return a typed
-  `omni-mcp-client-result` envelope with server/instance/transport/protocol,
-  requested URI or prompt, observation time, `untrustedTaskData: true` and
-  `hiddenPromptUsed: false`. Text, binary blobs, image/audio blocks, embedded
-  resources, resource links, original URIs and user/assistant roles remain data.
-  A remote message never acquires a system/persona role. Reading a `file:` URI
-  through its server does not grant access to that host filesystem path.
-- List calls return one validated page, not an assertion that the entire catalog
-  was visited. Cursors stay opaque, operation-specific and connection-local;
-  repeated cycles, list-change races, reused old-session cursors and malformed
-  pages fail explicitly. Cursors are not persisted as recovery tokens.
-- Completion validates prompt/resource references and related capabilities,
-  includes prior argument context, applies cancellable per-connection pacing,
-  and enforces the protocol's maximum 100 suggestions per response.
-- Declared list changes and updates for acknowledged subscriptions produce
-  read-only `mcp.onCapabilityEvent` observations. Updates received before a
-  matching subscribe acknowledgement are held until that acknowledgement;
-  unrequested URIs do not become subscriptions. Notifications arrive through
-  stdio, HTTP POST response streams and the separately negotiated background
-  HTTP GET stream; optional GET 405 is reported without inventing support.
-- Credential replacement, disable/removal, connection loss and acknowledged
-  native Unload invalidate subscription/session state. The actual app installs
-  `installMcpUnloadBoundary` only after the native worker confirms Unload.
-  Lifecycle reconnect requirements remain visible. A fresh permitted call may
-  establish a session; resource subscriptions require an explicit new request.
-  Neither completed effects nor subscriptions are automatically replayed.
-
-Persisted capability declarations are catalog metadata, not continuing remote
-authority. A new live session revalidates them before dispatch and removes
-wrappers no longer supported. Model competence, a rendered resource browser and
-real-provider interoperability are not established by these host fixtures.
-
-## Current authorization and remaining interoperability
-
-Authorization protocol helpers now exist in `mcpOAuthProtocol.ts`: challenge
-parsing, resource/issuer discovery URI construction, resource and exact issuer
-binding, advertised S256 checks, secure PKCE/state generation, and authorization/
-code-exchange parameters. Five focused cases pass. These follow the official
-[2025-11-25 authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
-The `McpOAuthService` now wires these primitives into the real MCP client,
-preload and account controls. Protected-resource and OAuth/OIDC discovery use
-the advertised challenge/path fallback order, exact resource/issuer checks,
-S256, verified network addresses and no credential-carrying redirects.
-An explicit login uses an OS browser plus an exclusively loopback callback,
-constant-time state validation, single-use code exchange and resource binding.
-Static public/confidential clients, optional real hosted metadata documents,
-and advertised dynamic public-client registration are supported. The product
-does not invent a hosted client metadata URL or a registered client ID.
-
-Tokens/client secrets are in the separate encrypted store, or process-only
-storage when no secure OS backend exists. Expiring credentials share a refresh
-transaction, persist rotated refresh tokens, and stay bound to their resource.
-Disconnect removes local authorization first, then reports remote revocation
-failure honestly. Stop/disabling/removal closes pending login listeners.
-Authentication-required registration is retained for user sign-in rather than
-deleted. A 401/scope challenge does not retry a tool effect or grant access.
-The initiating instance's switches still apply; another disabled instance
-cannot cancel an otherwise permitted initiating login.
-
-Nine distinct service/production-client cases passed across the affected runs
-(the initial seven, production-client case after a fixture URL filter fix,
-and a new late-refresh/disconnect race). They include actual
-loopback callbacks, malformed state, dynamic registration, scope guidance,
-single-flight/rotated refresh, confidential credentials, encrypted storage,
-revocation, disabled access and no effect retry. Two rendering cases and the
-23 existing registry cases passed. No real provider/account login or paid API
-request was made. Provider-specific interoperability remains to be checked;
-this is not a claim of universal authentication support.
-
-The account controls were inspected manually through the in-app browser using
-the actual React component and a labeled synthetic transport fixture, not a
-brain or real login. See [the bounded visual report](mcp-auth-visual.md).
-
-The following remain required work, not unsupported success claims:
-
-- Real provider interoperability for wired OAuth flows, hosted client metadata
-  and any service-specific nonstandard authentication adapters. The generic
-  protocol, token lifecycle and account controls have the scoped evidence above.
-- Provider-specific non-bearer adapters beyond OAuth/client credentials.
-- Full App coverage across supported providers, every theme/layout/platform,
-  complete accessibility and a UI-driven portability round trip. Baseline chat
-  placement, bounded real Electron Open/Close/reopen and durable inert artifact
-  custody are already recorded; they are not relabelled open.
-- Optional App context updates, media/resource task follow-ups and additional
-  standard MCP capabilities listed in
-  [the interaction/App boundary report](mcp-interactions-apps.md). Reviewed
-  text `ui/message` follow-up is already source-wired and is not relabelled open.
-- Richer connection diagnostics and the final visual acceptance audit of all
-  registry states. Reviewed inert presets and current authentication/credential
-  controls are mounted; selecting a preset still does not install, authenticate,
-  connect, grant permission, discover schemas or call a provider.
-
-The production client now advertises form/URL elicitation and reviewed
-same-brain text/image/audio-input sampling only when their real main-process
-handlers are installed. Sampling tools, video/output media and hidden
-cross-server context are not advertised. The App extension is
-installed by main composition with a dedicated sandbox/proxy host; completed
-matching action cards mount its renderer component. Bounded real Electron
-sandbox/Open/Close/fresh-reopen evidence passed, while provider-wide, packaged,
-all-platform and full-accessibility acceptance remain separate gates. See
-[the interaction/App boundary report](mcp-interactions-apps.md),
-[the bounded Electron report](mcp-ui-visual.md), and
-[native sampling evidence](native-mcp-sampling.md).
-
-## Session transports and reviewed host interactions
-
-Streamable HTTP background GET, bounded event parsing, event-ID deduplication,
-GET-only response resumption, explicit session DELETE and the older separate
-HTTP/SSE endpoint transport are implemented. Resumption never resends the
-original POST. A lost resumed session reports an unknown outcome instead of
-repeating a tool. Older endpoint events must remain same-origin; cross-origin
-endpoints require explicit reconfiguration/re-authentication and do not receive
-credentials automatically. Reader cancellation and terminal ownership prevent
-late stream/session receipts from overwriting a replacement connection.
-
-Elicitation has a separate explicit-review surface, not task-choice assumptions.
-Flat primitive forms and string-enum multi-selects validate before sending.
-Sensitive credential fields require URL elicitation. Full URLs are shown before
-an OS-browser navigation; there is no prefetch, credential inspection, timeout
-approval or claim that opening a URL completes authorization. Error `-32042`
-also surfaces reviewed URL requests, without automatically retrying the original
-effect. Private review receipts live outside brains/exports; submitted form
-values are recorded only by hash. Pending reviews cancel after restart rather
-than replaying navigation or sampling.
-
-Sampling reviews exact current-task messages before native inference and reviews
-the generated text again before returning it to the server. Server systemPrompt
-and model preferences are visibly separate review data: they do not become a
-hidden persona or select another model. Internal controller turn ownership—not
-server arguments—binds an inline sample to the actual task. A real review holds
-the network-wait deadline lease; elapsed review time never grants authority.
-
-## Verification
-
-Focused command:
-
-```sh
-./node_modules/.bin/vitest run tests/mcpRegistryAccess.test.ts tests/integrationLearning.test.ts --maxWorkers=1
+```text
+--workspace
+/absolute/path/to/project
 ```
 
-The fixtures exercise access inheritance/revocation, stale Full grants,
-cross-instance calls, schema-learning failure/retry/deduplication, production
-controller preparation, atomic preferences, credential exclusion, protocol
-negotiation, SSE cancellation, expired sessions, uncertain effects and real local
-stdio subprocess lifecycle. The existing integration file also contains teacher
-and secret-store fixtures; its entire count must not be described as MCP-only.
+The executable path and arguments must match that bridge's own instructions.
+Omni does not run a package-manager installer when a connection template is chosen.
 
-No native brain is constructed or trained by these fixtures. They use host
-stubs and synthetic JSON-RPC services. Provider OAuth and real learned tool
-competence are not covered by these tests.
+If the bridge needs environment variables, expand **Credential environment** and
+enter a JSON object with text values:
 
-`tests/mcpEnvironment.test.ts` adds three cases: strict name/value/record-budget
-validation, an actual local Node JSON-RPC subprocess verifying its explicit
-credential and the absence of an unrelated parent secret, and failed/wrong-
-transport registration cleanup. All three passed in83ms. Values were absent
-from registry and neural schema calls. No real service was contacted.
+```json
+{
+  "SERVICE_API_KEY": "your-service-key"
+}
+```
 
-The resource/prompt/completion fixtures are in `tests/mcpCapabilities.test.ts`
-and `tests/mcpCapabilityPreload.test.ts`. They exercise actual local stdio
-JSON-RPC, HTTP/SSE protocol data, the production `ToolExecutor` approval and
-outcome path, multimodal preservation, reserved identity separation, pagination,
-restart capability revalidation, subscription/unload/reconnect, cancellation,
-and deferred writer-safe schema learning. They use a stubbed neural learner;
-no native brain is constructed or trained. A general resource/prompt browser's
-visual states and real service accounts remain separate acceptance work.
+Only the explicitly configured credential environment is supplied alongside the
+allowed launch environment; unrelated app credentials are not inherited. A local
+server runs with its process's operating-system access. A folder disclosure or an
+Omni tool permission does not sandbox that program.
 
-The current focused slice has 15 capability cases and one preload observer case.
-The other affected files contain 52 existing registry, environment, integration,
-OAuth service and OAuth protocol cases. In particular, the deferred-writer case
-adds a genuinely new tool, independently blocks permission persistence and
-schema learning, proves inline dispatch waits on neither, then requires the safe
-preparation path to persist Ask and acknowledge the actual changed schema.
+## Setup templates
 
-Credential replacement now has a typed preload operation and collapsed controls
-for existing servers. It replaces/clears the complete explicit environment or
-HTTP bearer/account login without re-adding registration, changing tool IDs,
-enabling access or dispatching remote calls. Active transports stop and require
-explicit reconnection. Failed registry publication restores prior secret values;
-if restoration itself fails, the user is told to re-enter them. Secrets are
-never returned to the renderer. Two additional stdio replacement/rollback cases
-passed (279ms), one OAuth/bearer rollback-and-clear case passed (148ms), and one
-new rendering case passed. The later bounded actual-component check covered
-local/remote replacement and narrow light wrapping; real provider behavior,
-every state/theme and complete accessibility remain in the full visual gate.
+The app includes these starting points. Their setup panels list prerequisites,
+authentication requirements and provider documentation.
 
-## Still open now
+| Template | Intended use |
+| --- | --- |
+| GitHub | Repository, issue and pull-request tools available to your account. |
+| GitHub · read-only server | The provider's read-only endpoint. |
+| Microsoft Playwright | Browser automation through an installed local bridge. |
+| Adobe Express Developer · docs and types | Adobe Express add-on developer documentation and TypeScript definitions. |
+| Gmail · developer preview | The provider's preview mail integration, subject to its account and administrator setup. |
+| Resend · mail service | Email and contact tools permitted by your Resend account. |
+| Microsoft 365 Work IQ · tenant setup | Tools provided by an eligible Microsoft 365 tenant. |
 
-- Real provider/account interoperability for generic OAuth, client metadata,
-  dynamic registration, bearer/environment credentials and service-specific
-  nonstandard authentication. No focused synthetic or local-server fixture
-  proves a third-party account works.
-- Full production App behavior across providers, packaged operating systems,
-  every theme/layout, keyboard/screen-reader accessibility, allowed external
-  network origins and a UI-driven portability round trip.
-- PIP, raw device grants, view-exposed tools, the 2026 Tasks extension
-  draft, client-receiver tasks and sampling tools,
-  server/all-server context, video sampling and generated-media output. These
-  are not advertised as hidden fallbacks.
-- Real provider/App behavior for the newly source-wired roots/logging/list-change
-  surfaces. Their bounded host evidence is separate from actual remote service,
-  Electron relay/UI, account and packaged-platform acceptance.
-- Actual packed ordinary image/audio App learning through the complete live
-  adapter, non-text App task follow-ups, slow-language learning and broadly
-  useful native tool/App competence. Existing mechanism evidence is bounded as
-  described in `native-app-observation*.md`.
+Exact tools come from live discovery and the service's account policy. A template
+does not make every advertised provider feature available. The Adobe Express
+developer bridge does not control Creative Cloud applications; see
+[Adobe connections](adobe-connected-apps.md) for Creative Cloud Libraries and PDF
+services.
 
-## Protocol references
+## Sign in and manage credentials
 
-- [MCP transports and session lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-- [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
-- [MCP initialization and capability negotiation](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
-- [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
-- [MCP prompts](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)
-- [MCP completion](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/completion)
-- [MCP pagination](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/pagination)
-- [MCP cancellation](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)
-- [MCP dated server-owned tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
+Open a remote connection's **Account connection** section and choose **Sign in**.
+Omni opens your browser and waits for the provider to return to a local callback.
+When sign-in completes, choose **Refresh** to discover the tools the account can use.
+
+Some services require an eligible client registration. Under **Client configuration
+· optional**, enter the values supplied by that provider:
+
+- **Registered client ID** and, when required, **Client secret**.
+- **Hosted client metadata** for a real client metadata document you control.
+- **Registered loopback port** if the provider requires a specific callback port;
+  otherwise leave it blank for automatic selection.
+
+Omni supports compatible static public/confidential OAuth clients, advertised
+dynamic public-client registration and hosted client metadata. Provider-specific
+registration, scopes, tenant policy and nonstandard authentication may still need
+setup outside Omni.
+
+**Stop sign-in** closes a pending local login. **Disconnect account** removes local
+authorization and requests provider revocation when available. A revocation error
+means you may also need to remove access in the provider's account settings.
+
+Use **Replace credentials** to replace or clear a bearer token or local bridge
+environment without recreating the connection. A replacement environment replaces
+all variables; include every value the bridge still needs. Stored secret values
+are never shown back in the form. Replacing credentials stops the connection;
+choose **Refresh** to reconnect.
+
+Credentials use the separate encrypted store where the operating system supports
+it. **This session only** means they are held in memory and must be entered again
+after restart. Credentials are excluded from brain exports and capability-learning
+documents.
+
+## Choose which brains and tools have access
+
+The controls apply together:
+
+| Control | Scope |
+| --- | --- |
+| **MCP-based apps enabled on this device** | Master switch for all MCP connections on this installation. |
+| **Allow MCP-based apps for [brain]** | Master switch for the current brain. |
+| **App enabled** | Global switch for that connection. |
+| **Default / On for this instance / Off for this instance** | Current brain's access to that connection. |
+| Tool permission | Whether an individual operation is Off, Ask, Auto or Full. |
+
+A disabled master or connection switch takes precedence over a brain's On choice.
+Tool permissions are checked again when a request is sent, so a saved Full setting
+cannot bypass disabled connection access.
+
+Shared registrations default to all instances unless excluded. A new instance
+inherits the last configured instance's shared-server selections when available;
+otherwise it uses the server defaults. Instance-only connections stay with their
+owner.
+
+Turning a connection off cancels local pending requests, stops its local server
+and removes callable schemas. It cannot undo a completed external action.
+**Remove connection** also clears the saved credentials; the confirmation tells
+you whether it affects this brain or all instances. Completed results remain in
+history.
+
+## Use connected features in chat
+
+After connecting, expand **Available features** to see the discovered tools.
+**Last discovered features** means the names are saved from an earlier connection;
+refresh before relying on their availability.
+
+Ask for the result you want, such as “Find the open issues in this repository” or
+“Read this document from the connected service.” Omni uses the tool's current
+permissions. Under Ask, review the exact operation and arguments before approving.
+
+Connections can also expose resources, resource templates, prompts and completion
+suggestions. Omni makes supported operations available through the tool system.
+Remote prompt content is treated as service data; it cannot replace the brain's
+instructions or grant new access.
+
+Omni learns enabled capability documentation through its ordinary learning path.
+A pending learning status does not block chat with a quiz. A learning receipt
+records that the documentation was processed; it is not a guarantee that a brain
+will choose every tool correctly. Disabled capabilities are not taught.
+
+## Requests from a connected app
+
+Some operations need additional input. **Connected app requests** shows the service
+and exact request before anything is shared.
+
+- **Forms:** fill in the requested fields and choose **Share reviewed response**.
+  Use the provider's sign-in page for passwords, keys or payment credentials.
+- **Browser links:** review the full destination, then choose **Open reviewed URL**.
+  Opening it alone does not confirm that sign-in or the action finished.
+- **Requests to ask your brain:** review or edit the task messages, then choose
+  **Allow private inference**. This uses the current brain. Review, edit or withhold
+  its generated text before sharing the response with the server.
+- **App data:** review the content and choose **Queue reviewed App data** to make it
+  available to the brain's task processing and learning.
+- **App tool or network requests:** review the named action or declared origins
+  in the host's approval card.
+
+Choose **Decline** to refuse a request or **Cancel request** to end it. Waiting
+does not automatically approve connected-app requests.
+
+Sampling accepts supported text, image and audio inputs and returns text. Server
+model preferences do not select a different model. A requested server system
+prompt is shown for review but is not used as hidden instructions.
+
+## Interactive Apps in chat
+
+A tool result may include an interactive App. Open it from its chat action card.
+It runs inside an isolated view and may ask for access to its declared network
+origins or tools.
+
+Apps support inline and fullscreen presentation when negotiated with the provider.
+Fullscreen expands the same App within Studio; **Return to chat** restores its
+inline placement. **Close** ends the view. Reopening creates a fresh view without
+repeating the original tool action.
+
+App contents and reviewed task data retain their source when saved with a brain.
+Restored copies are dormant; they do not restore credentials, approvals or live
+service sessions.
+
+## Long-running remote tasks
+
+For servers that support remote tasks, accepting work and finishing work are
+separate states. A task may keep running at the provider after the local wait ends.
+
+Open **Remote task history** in Connected apps to inspect saved tasks. When a
+current authorized session is available, the task can offer:
+
+- **Refresh remote status**
+- **Read remote result**
+- **Cancel remote task**
+
+Each remote action uses the original tool and current permissions. **Stop waiting**
+ends only Omni's local wait. To ask the provider to stop its work, use **Cancel
+remote task** and check the returned status.
+
+Saved history without current account authority remains readable but cannot
+manage the remote task. Omni does not silently replay an uncertain request or
+reattach a saved task to a different account.
+
+## Folder disclosures and diagnostics
+
+Expand a connection's **Filesystem disclosures and diagnostics** section to choose
+folder names and URIs it may see.
+
+Use **Choose folders…**, then **Review disclosure** for the current connection.
+No home, brain or application folder is shared automatically. A disclosure tells
+the server which roots were selected; it does not independently grant file access.
+A retired connection needs a fresh disclosure review.
+
+**Inspect current-session logs** shows bounded operational diagnostics with
+sensitive fields redacted. These logs help troubleshoot the connection; they are
+not added to chat, learning data or exported brain artifacts.
+
+## Troubleshooting
+
+| Problem | Next step |
+| --- | --- |
+| The connection is disabled | Check the device, brain, connection and instance-access controls. |
+| Sign-in is needed | Open Account connection, check the provider's client/scopes requirements and sign in. |
+| A local bridge will not start | Check its absolute executable path, one-argument-per-line input, installed dependencies and complete credential environment. |
+| The tool list is empty | Refresh after signing in. A resource-only server may have no remote tools. |
+| Only last discovered features are shown | Reconnect to validate the service's current capabilities. |
+| An action timed out or its result is unknown | Check the provider or remote task status before repeating an action that could have taken effect. |
+| Credential replacement failed | Read the error. If the prior credentials could not be restored, enter the full credentials again. |
+| A subscription stopped | Reconnect, then explicitly subscribe again. Unload, disconnection and credential changes retire subscriptions. |
+| An optional method is unsupported | Use a feature the connection actually advertises or check with its provider. |
+
+## Compatibility reference
+
+Omni negotiates MCP protocol revisions `2025-11-25`, `2025-06-18`,
+`2025-03-26` and `2024-11-05`. It validates the server's negotiated capabilities
+before exposing an operation. Recognizing a revision does not enable all optional
+features in that revision.
+
+| Area | Supported interface |
+| --- | --- |
+| Transport | Local stdio, Streamable HTTP with JSON/SSE, compatible legacy HTTP/SSE. |
+| Tools | Discovery, input/output schemas, annotations, list changes and cancellation. |
+| Resources | Lists, templates, reads, declared subscriptions and update notifications. |
+| Prompts | Lists and retrieval as task data. |
+| Completion | Prompt/resource argument suggestions with context and protocol limits. |
+| Host services | Explicit roots disclosure, root-change notification and operational logging. |
+| Elicitation | Reviewed primitive forms, string-enum multi-selects and URL requests. |
+| Sampling | Reviewed current-brain text/image/audio input and reviewed text output. |
+| Apps | `io.modelcontextprotocol/ui`, `text/html;profile=mcp-app`, protocol `2026-01-26`, inline/fullscreen presentation. |
+| Tasks | Negotiated server-owned tool tasks in protocol `2025-11-25`. |
+
+List APIs return one page at a time; cursors belong to their operation and live
+connection. HTTP stream recovery resumes the response GET rather than resending
+the original POST. An explicitly expired session can perform a new handshake;
+an unknown action outcome is not automatically retried.
+
+The App host does not provide picture-in-picture, raw device access or
+view-exposed tools. Sampling does not provide sampling tools, video/generated-media
+output or hidden server/all-server context. Client-receiver tasks and the separate
+2026 Tasks draft are not supported. Services that require those features need a
+different supported workflow.
+
+## Protocol documentation
+
+For server authors and administrators:
+
+- [MCP transports and sessions](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+- [Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+- [Initialization and capability negotiation](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+- [Resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+- [Prompts](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)
+- [Completion](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/completion)
+- [Server-owned tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)

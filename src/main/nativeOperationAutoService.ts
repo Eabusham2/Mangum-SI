@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { EngineRequestContext } from "./engineSupervisor";
+import { guardedExecutionDispatch, guardedExecutionControl, guardedExecutionMetadata } from "./executionSettingsAuthority";
 import { validateDeviceResourceTopology } from "./deviceResourcePlan";
 import { checkedNativeComputeBinding, checkedNativeComputeCandidate, checkedNativeComputeProgress,
   nativeComputeCanonical as canonical, nativeComputeSha256 as hash, nativeComputeTopologyIdentity,
@@ -160,6 +161,12 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
   private nativeSessions = new Map<string, { generation: object; sessionId: string }>();
   private cleanups = new Map<string, Set<AbortController>>();
   constructor(private readonly dependencies: NativeOperationAutoDependencies) {}
+  private dispatch<T>(method: SerialMethod, params: Record<string, unknown>, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    return guardedExecutionDispatch((checked, origin) => this.dependencies.dispatch<T>(method, params, checked, origin), signal, context);
+  }
+  private control<T>(method: ControlMethod, params: Record<string, unknown>): Promise<T> {
+    return guardedExecutionControl(() => this.dependencies.control<T>(method, params));
+  }
   forget(brainId?: string): void {
     if (brainId === undefined) { for (const key of new Set([...this.generations.keys(), ...this.preparing.keys(), ...this.arming.keys(), ...this.cleanups.keys()])) this.forget(key); return; }
     this.preparing.get(brainId)?.controller.abort(new Error("Native operation Auto owner retired."));
@@ -217,9 +224,9 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
     const active: Active = { controller: new AbortController() }; this.preparing.set(brainId, active);
     try {
       const captured = await this.capture(brainId); active.controller.signal.throwIfAborted();
-      const topology = validateDeviceResourceTopology(await this.dependencies.topology(captured.owner, active.controller.signal, captured.context));
+      const topology = validateDeviceResourceTopology(await guardedExecutionMetadata((checked, origin) => this.dependencies.topology(captured.owner, checked, origin), active.controller.signal, captured.context));
       active.controller.signal.throwIfAborted(); await captured.context.beforeDispatch?.();
-      const raw = await this.dependencies.dispatch<unknown>("native_operation_auto_prepare", { brainId, storagePath: captured.owner.storagePath, topology,
+      const raw = await this.dispatch<unknown>("native_operation_auto_prepare", { brainId, storagePath: captured.owner.storagePath, topology,
         ...(row.acknowledgeCudaCpuTileFallback === true ? { acknowledgeCudaCpuTileFallback: true } : {}) }, active.controller.signal, captured.context);
       active.controller.signal.throwIfAborted(); await this.recheck(captured.owner, captured.generation); active.controller.signal.throwIfAborted();
       if (this.preparing.get(brainId) !== active) throw new Error("Native operation Auto preparation was retired.");
@@ -238,7 +245,7 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
       throw new Error("Native operation Auto review was replaced or retired.");
     this.invalidate(brainId); const operationId = randomUUID(), active = { controller: new AbortController(), operationId }; this.arming.set(brainId, active);
     try {
-      const raw = await this.dependencies.dispatch<unknown>("native_operation_auto_arm", { brainId, storagePath: captured.owner.storagePath, operationId,
+      const raw = await this.dispatch<unknown>("native_operation_auto_arm", { brainId, storagePath: captured.owner.storagePath, operationId,
         reviewed: structuredClone(lease.prepared.binding), ...(row.samplesPerCandidate === undefined ? {} : { samplesPerCandidate: row.samplesPerCandidate }) },
       active.controller.signal, { ...captured.context, requestId: operationId, jobId: operationId });
       active.controller.signal.throwIfAborted(); await this.recheck(captured.owner, captured.generation); active.controller.signal.throwIfAborted();
@@ -250,7 +257,7 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
     } finally { if (this.arming.get(brainId) === active) this.arming.delete(brainId); }
   }
   async status(brainId: string): Promise<NativeOperationAutoStatus> {
-    const captured = await this.capture(brainId), raw = await this.dependencies.control<unknown>("native_operation_auto_status", { brainId, storagePath: captured.owner.storagePath });
+    const captured = await this.capture(brainId), raw = await this.control<unknown>("native_operation_auto_status", { brainId, storagePath: captured.owner.storagePath });
     await this.recheck(captured.owner, captured.generation); const value = checkedNativeOperationStatus(raw, brainId);
     this.checkSession(brainId, captured.generation, value.ownerSessionId); return value;
   }
@@ -259,7 +266,7 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
     if (row.after !== undefined) cursor(row.after);
     if (row.limit !== undefined && (!count(row.limit) || row.limit < 1 || row.limit > 128)) throw new Error("Choose a plan-page window from1 to128.");
     const status = await this.status(brainId), captured = await this.capture(brainId);
-    const raw = exact(await this.dependencies.control<unknown>("native_operation_auto_plans",
+    const raw = exact(await this.control<unknown>("native_operation_auto_plans",
       { brainId, storagePath: captured.owner.storagePath, limit: row.limit ?? 32, ...(row.after === undefined ? {} : { after: row.after }) }),
     ["ownerId", "ownerSessionId", "revision", "plans", "total", "nextAfter"], false);
     await this.recheck(captured.owner, captured.generation);
@@ -281,7 +288,7 @@ export class NativeOperationAutoService implements NativeOperationAutoApi {
     if (requested === undefined) { this.invalidate(brainId); this.preparing.get(brainId)?.controller.abort(new Error("Native operation Auto review stopped.")); }
     const active = this.arming.get(brainId);
     if (active && (requested === undefined || requested === active.operationId)) active.controller.abort(new Error("Native operation Auto arming stopped."));
-    const captured = await this.capture(brainId), raw = await this.dependencies.control<unknown>("native_operation_auto_stop", { brainId,
+    const captured = await this.capture(brainId), raw = await this.control<unknown>("native_operation_auto_stop", { brainId,
       storagePath: captured.owner.storagePath, ...(requested === undefined ? {} : { operationId: requested }) });
     await this.recheck(captured.owner, captured.generation); const value = checkedNativeOperationStatus(raw, brainId);
     this.checkSession(brainId, captured.generation, value.ownerSessionId);

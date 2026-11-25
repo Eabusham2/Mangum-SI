@@ -186,7 +186,7 @@ export class PortableWorkspaceService {
     await this.readRuntime(boot.root); this.manifest = manifest;
     this.settings = checkedPortableSettings(await portableReadJson(boot.root, manifest.settings.path, this.dependencies.io, manifest.settings));
     this.current = { ...this.current, brainId: manifest.selected.brainId, name: manifest.selected.name, presentation: this.settings.presentation, settingsSha256: manifest.settings.sha256,
-      reservation: { requestedPoolBytes: manifest.reservation.requestedPoolBytes, admittedPoolBytes: null, mandatoryFreeDiskBytes: 20 * 1024 ** 3, kind: "logical-shared-pool", allocatedPaddingBytes: 0 } };
+      reservation: { requestedPoolBytes: manifest.reservation.requestedPoolBytes, admittedPoolBytes: null, mandatoryFreeDiskBytes: 0, kind: "logical-shared-pool", allocatedPaddingBytes: 0 } };
     const receiptPath = join(this.dependencies.deviceDataRoot, "portable-destination.json");
     if (await portableExists(receiptPath)) {
       const retained = await portableReadJson<DestinationReceipt>(this.dependencies.deviceDataRoot, "portable-destination.json", this.dependencies.io);

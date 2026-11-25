@@ -59,8 +59,23 @@ describe("measured device resource planning", () => {
     const source = topology([device({ measurement: measurement(1000) }),
       device({ id: "cuda:fast", label: "GPU", kind: "gpu", backend: "cuda", executionDevice: "cuda:0", memoryGroupId: "cuda:fast", measurement: measurement(5000) }),
       device({ id: "cuda:unknown", label: "Other GPU", kind: "gpu", backend: "cuda", executionDevice: "cuda:1", memoryGroupId: "cuda:unknown" })]);
-    source.links = [{ from: "ram:system", to: "cuda:fast", peerAccess: null, measurement: { ...measurement(100), scope: "device-transfer" } }];
-    expect(planDeviceResources(source, selected, demand).placementOrder).toEqual(["ram:system", "cuda:fast", "cuda:unknown"]);
+    source.links = [{ from: "ram:system", to: "cuda:fast", peerAccess: null, measurement: { ...measurement(100), scope: "device-transfer" } },
+      { from: "cuda:fast", to: "ram:system", peerAccess: null, measurement: { ...measurement(50), scope: "device-transfer" } }];
+    const result = planDeviceResources(source, selected, demand);
+    expect(result.placementOrder).toEqual(["ram:system", "cuda:fast", "cuda:unknown"]);
+    expect(result.tiering).toMatchObject({ policy: "compute-relative-staged-round-trip", wholePathPerformanceMeasured: false,
+      selectionsChanged: false });
+    expect(result.tiering!.tiers[1]!.secondsPerByte).toBeCloseTo(1 / 5000 + 1 / 100 + 1 / 50);
+  });
+
+  it("keeps tiering diagnostic-only without tightening unmeasured device selection or fit", () => {
+    const source = topology([device({}), device({ id: "cuda:unmeasured", kind: "gpu", backend: "cuda", executionDevice: "cuda:0",
+      memoryGroupId: "gpu:0", measurement: undefined })]);
+    const result = planDeviceResources(source, selected, demand);
+    expect(result.fits).toBe(true);
+    expect(result.blockers).toEqual([]);
+    expect(result.budgets.find(budget => budget.deviceId === "cuda:unmeasured")!.enabled).toBe(true);
+    expect(result.tiering!.tiers.every(tier => tier.basis === "unmeasured")).toBe(true);
   });
 
   it("validates unknown input fields, all required counts, exact arithmetic, and resource identities", () => {

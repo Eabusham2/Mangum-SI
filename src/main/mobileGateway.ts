@@ -29,6 +29,8 @@ import type {
   MobilePairingSession
 } from "../shared/types";
 import { actionEventForTurnStream } from "./chatActionController";
+import { chatOutputCustodyFor } from "./chatOutputCustody";
+import { NetworkChatOutputScope } from "./chatOutputNonDesktop";
 import {
   loadOrCreateMobileTlsIdentity,
   type MobileTlsIdentity
@@ -56,6 +58,7 @@ interface MobileRepository {
 }
 
 interface MobileBrainService {
+  holdChatOutputForPresentation?: Parameters<NetworkChatOutputScope["terminal"]>[1]["holdChatOutputForPresentation"];
   ingestPaths(
     brainId: string,
     paths: string[],
@@ -125,6 +128,17 @@ function requireId(value: string | undefined, label: string): string {
   return value;
 }
 
+function historyInteger(url: URL, name: string, maximum: number): number | undefined {
+  const values = url.searchParams.getAll(name);
+  if (!values.length) return undefined;
+  const value = values[0]!;
+  const number = Number(value);
+  if (values.length !== 1 || !/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(number) || number > maximum) {
+    throw new HttpError(400, `Invalid history ${name}.`);
+  }
+  return number;
+}
+
 class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -141,10 +155,23 @@ class NdjsonWriter {
 
   constructor(
     private readonly response: ServerResponse,
-    private readonly abort: () => void
+    private readonly abort: () => void,
+    private readonly output: NetworkChatOutputScope
   ) {}
 
   write(value: unknown): Promise<void> {
+    const event = value && typeof value === "object" && (value as { type?: unknown }).type === "stream"
+      ? (value as { event?: ChatStreamEvent }).event : undefined;
+    const owned = event ? this.output.early(event) : undefined;
+    if (owned) {
+      // Private participant registration happened synchronously, before this
+      // await/queue and before any full-prefix JSON/network copy exists.
+      this.pending = this.pending.then(() => owned.write()).catch(error => {
+        this.failed = error instanceof Error ? error : new Error(String(error));
+        this.abort(); this.response.destroy(this.failed); throw this.failed;
+      });
+      return this.pending;
+    }
     const line = `${JSON.stringify(value)}\n`;
     const bytes = Buffer.byteLength(line);
     this.queuedBytes += bytes;
@@ -170,7 +197,23 @@ class NdjsonWriter {
 
   async end(): Promise<void> {
     await this.pending;
-    if (!this.response.destroyed && !this.response.writableEnded) this.response.end();
+    await this.output.finish();
+  }
+  writeResult(result: ChatResult, service: MobileBrainService): Promise<void> {
+    if (!chatOutputCustodyFor(result)) return this.write({ type: "result", turnId: result.brainMessage.turnId,
+      humanMessage: result.humanMessage, brainMessage: result.brainMessage,
+      actionEvents: result.actionEvents?.map(actionEventForTurnStream) ?? [] });
+    if (!service.holdChatOutputForPresentation) throw new Error("Network reply requires its actual Main recovery owner.");
+    const original = this.pending;
+    // `terminal` registers its actual terminal participant BEFORE awaiting
+    // this previous queue. It never races a desktop/source close.
+    this.pending = this.output.terminal(result, { holdChatOutputForPresentation:
+      service.holdChatOutputForPresentation.bind(service) }, original);
+    return this.pending;
+  }
+  async closeOwned(): Promise<void> {
+    if (!this.response.writableFinished && !this.response.destroyed) this.response.destroy();
+    await this.pending.catch(() => undefined); await this.output.finish();
   }
 }
 
@@ -547,7 +590,8 @@ export class MobileGateway {
       "x-content-type-options": "nosniff",
       connection: "keep-alive"
     });
-    const writer = new NdjsonWriter(response, () => controller.abort());
+    const output = NetworkChatOutputScope.mobile(request, response, brainId, turnId);
+    const writer = new NdjsonWriter(response, () => controller.abort(), output);
     const streamListener = (event: ChatStreamEvent): void => {
       if (event.brainId !== brainId || event.turnId !== turnId) return;
       void writer.write({ type: "stream", event }).catch(() => undefined);
@@ -559,13 +603,7 @@ export class MobileGateway {
     response.once("close", closeListener);
     try {
       const result = await this.actions.send(brainId, input, controller.signal, turnId);
-      await writer.write({
-        type: "result",
-        turnId,
-        humanMessage: result.humanMessage,
-        brainMessage: result.brainMessage,
-        actionEvents: result.actionEvents?.map(actionEventForTurnStream) ?? []
-      });
+      await writer.writeResult(result, this.service);
       completed = true;
       await writer.end();
     } catch (error) {
@@ -582,6 +620,7 @@ export class MobileGateway {
     } finally {
       this.actions.off("stream", streamListener);
       response.off("close", closeListener);
+      await writer.closeOwned();
     }
   }
 
@@ -605,20 +644,22 @@ export class MobileGateway {
     const hash = createHash("sha256");
     let bytes = 0;
     let nextDiskCheck = 0;
+    let admittedEnd = 0;
     const declaredLength = Number.parseInt(request.headers["content-length"] ?? "0", 10);
     try {
       const handle = await open(path, "wx", 0o600);
       try {
         for await (const rawChunk of request) {
           const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-          if (bytes >= nextDiskCheck) {
+          if (!Number.isSafeInteger(bytes + chunk.length)) throw new HttpError(413, "The upload exceeds safe byte accounting.");
+          if (bytes >= nextDiskCheck || bytes + chunk.length > admittedEnd) {
             const remainingDeclared = Number.isFinite(declaredLength) && declaredLength > 0
               ? Math.max(0, declaredLength - bytes)
               : 0;
             // A chunked request has no reliable declared remainder. Price at
             // least the bytes that are about to be written, and use the same
             // device-adaptive reserve policy as every other desktop write.
-            const pendingWriteBytes = Math.max(chunk.length, remainingDeclared);
+            const pendingWriteBytes = Math.max(chunk.length, remainingDeclared || 4 * 1024 * 1024);
             try {
               await requireDiskWrite(
                 directory,
@@ -629,9 +670,15 @@ export class MobileGateway {
               if (!(error instanceof DiskReservePauseError)) throw error;
               throw new HttpError(507, "The upload paused before consuming the storage reserve.");
             }
-            nextDiskCheck = bytes + 64 * 1024 * 1024;
+            admittedEnd = bytes + pendingWriteBytes;
+            nextDiskCheck = bytes + Math.min(pendingWriteBytes, 64 * 1024 * 1024);
           }
-          await handle.write(chunk);
+          let written = 0;
+          while (written < chunk.length) {
+            const result = await handle.write(chunk, written, chunk.length - written);
+            if (!result.bytesWritten) throw new HttpError(507, "The upload file write made no progress.");
+            written += result.bytesWritten;
+          }
           hash.update(chunk);
           bytes += chunk.length;
         }
@@ -693,8 +740,13 @@ export class MobileGateway {
     const messageMatch = /^\/v1\/brains\/([^/]+)\/messages$/u.exec(path);
     if (request.method === "GET" && messageMatch) {
       const brainId = requireId(messageMatch[1], "brain id");
+      const beforeSequence = historyInteger(url, "beforeSequence", Number.MAX_SAFE_INTEGER);
+      const limit = historyInteger(url, "limit", 200) ?? 200;
+      if (beforeSequence !== undefined && !this.repository.conversationPage) {
+        throw new HttpError(409, "Older history requires the conversation ledger on Studio.");
+      }
       const page = this.repository.conversationPage
-        ? await this.repository.conversationPage(brainId, undefined, 200)
+        ? await this.repository.conversationPage(brainId, beforeSequence, limit)
         : undefined;
       const legacyMessages = page
         ? []

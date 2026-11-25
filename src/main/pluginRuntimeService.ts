@@ -48,6 +48,7 @@ interface Live {
   reviewInflight: Map<string, { hash: string; promise: Promise<PluginRuntimeRpcReply> }>;
   hostRequestIds: Set<string>; checking?: boolean;
   contributions: Map<string, PluginRuntimeMountedContribution>; tools: Map<string, PluginRuntimePublishedTool>;
+  interactivePanelIds: ReadonlySet<string>;
   calls: Map<string, { resolve(value: unknown): void; reject(error: Error): void; hostRequestId: string }>;
   parserCalls: Map<string, { maxOutputBytes: number; resolve(value: PluginRuntimeParserStepResult): void; reject(error: Error): void }>;
   ready: { promise: Promise<void>; resolve(): void; reject(error: Error): void };
@@ -276,7 +277,8 @@ export class PluginRuntimeService extends EventEmitter implements PluginRuntimeA
       let parserReady: Live["parserReady"];
       if (parserRequest) { let resolve!: () => void, reject!: (error: Error) => void; const promise = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; }); void promise.catch(() => undefined); parserReady = { promise, resolve, reject }; }
       value = { ownerKey, session, module, nonce: randomBytes(32).toString("hex"), store, lease, controller: new AbortController(), inflight: new Map(), toolInflight: new Map(), parserInflight: new Map(), reviewInflight: new Map(), hostRequestIds: new Set(), busy: false,
-        contributions: new Map(), tools: new Map(), calls: new Map(), parserCalls: new Map(), validators: new Map(), ready: { promise: readyPromise, resolve: resolveReady, reject: rejectReady }, ...(parserReady ? { parserReady } : {}) };
+        contributions: new Map(), tools: new Map(), interactivePanelIds: new Set(packageValue.manifest.interactivePanels?.map(panel => panel.id) ?? []),
+        calls: new Map(), parserCalls: new Map(), validators: new Map(), ready: { promise: readyPromise, resolve: resolveReady, reject: rejectReady }, ...(parserReady ? { parserReady } : {}) };
       this.live.set(session.sessionId, value); this.owners.set(ownerKey, value); await store.session(session); await this.authority(value);
       const owned = value;
       // Startup is not an unmonitored gap: the family check works before the
@@ -351,7 +353,7 @@ export class PluginRuntimeService extends EventEmitter implements PluginRuntimeA
       else if (input.operation === "state.read") { if (value.session.purpose === "training-parser") throw new Error("Training-parser retries use fresh in-session state and transaction-stable host receipts."); result = reply(id, "complete", { value: value.store.valueBytes(value.session.contentSha256, value.session.moduleId, runtimeId(args.key), Number(args.offset), Math.min(Number(args.length), Math.max(1, Math.floor(value.lease.maxMessageBytes / 2)))) }); }
       else if (input.operation === "state.put") { if (value.session.purpose === "training-parser") throw new Error("Training-parser retries use fresh in-session state and transaction-stable host receipts."); result = reply(id, "complete", { value: { revision: await value.store.put(value.session.contentSha256, value.session.moduleId, runtimeId(args.key), args.value, Number(args.expectedRevision)) } }); }
       else if (input.operation === "register-tool") { if (value.session.purpose === "training-parser") throw new Error("Training-parser sessions cannot publish general tools."); await this.registerTool(value, validateRuntimeTool(args.definition)); result = reply(id, "complete"); }
-      else if (input.operation === "ui.put") { if (value.session.purpose === "training-parser") throw new Error("Training-parser sessions cannot mount Studio UI."); const contribution = validateRuntimeContribution(args.contribution, value.module), previous = value.contributions.get(contribution.id);
+      else if (input.operation === "ui.put") { if (value.session.purpose === "training-parser") throw new Error("Training-parser sessions cannot mount Studio UI."); const contribution = validateRuntimeContribution(args.contribution, value.module, value.interactivePanelIds), previous = value.contributions.get(contribution.id);
         const mounted = { ...contribution, brainId: value.session.brainId, pluginId: value.session.pluginId, contentSha256: value.session.contentSha256,
           moduleId: value.session.moduleId, sessionId: value.session.sessionId, revision: (previous?.revision ?? 0) + 1 };
         await value.store.record("ui-contribution", mounted); await this.authority(value); value.contributions.set(contribution.id, mounted); this.publish(value, "contributions"); result = reply(id, "complete"); }
@@ -488,6 +490,12 @@ export class PluginRuntimeService extends EventEmitter implements PluginRuntimeA
   }
   hasTool(toolId: string): boolean { return [...this.live.values()].some(value => value.session.state === "active" && value.tools.has(toolId)); }
   describeTool(toolId: string): PluginRuntimePublishedTool | undefined { for (const value of this.live.values()) { const tool = value.tools.get(toolId); if (tool) return structuredClone(tool); } return undefined; }
+  /** Main-only live metadata; inherited permission checks never reopen runtime history. */
+  activeToolSession(brainId: string, toolId: string): PluginRuntimeSession | undefined {
+    for (const value of this.live.values()) if (value.session.brainId === brainId && value.session.state === "active" && value.tools.has(toolId))
+      return structuredClone(value.session);
+    return undefined;
+  }
   async executeTool(brainId: string, toolId: string, action: string, args: Record<string, unknown>, hostRequestId: string, signal: AbortSignal): Promise<unknown> {
     runtimeId(hostRequestId); const value = [...this.live.values()].find(value => value.session.brainId === brainId && value.tools.has(toolId));
     if (!value || value.session.state !== "active" || !value.tools.get(toolId)?.definition.actions.some(item => item.id === action)) throw new Error("Runtime tool is not currently registered for this owner/action.");

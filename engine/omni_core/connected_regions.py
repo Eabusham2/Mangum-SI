@@ -21,9 +21,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .acceleration import acceleration_enabled
 from .config import OmniConfig
 from .liquid import LiquidController
-from .modalities import IMAGINATION_MODALITIES, ModalityHub
+from .modalities import IMAGINATION_MODALITIES, ModalityHub, _check_cancelled
 from .model import (
     ACTION_KINDS, ActionArgumentHead, OmniDecoder, PackedAdaptiveBitLinear,
     ToolRouteHead,
@@ -33,6 +34,8 @@ from .spiking import AssociativeSpikingRouter
 from .working_attention_paging import current_working_attention_pager
 from .operation_auto_policy import measured_perception
 from .whole_path_scheduler import owned_memory_effect
+from .residual_loop import (current_layer_loop_policy, decoder_layer_loop_policy,
+    resolve_layer_loop_window, run_cached_layer_stack, run_full_layer_stack)
 
 
 @dataclass(frozen=True)
@@ -103,8 +106,13 @@ class RegionExchange(nn.Module):
         _admit(activity.numel() * activity.element_size() * 3,
                "connected-region workspace exchange", activity.device)
         parts = activity.split(self.widths, dim=-1)
-        result = []
         scale = 1.0 / math.sqrt(max(1, len(parts) - 1))
+        if (self.widths == (512, 768, 1024) and acceleration_enabled()
+                and type(activity) is torch.Tensor and activity.shape == (1, 64, 2304)):
+            grouped = _maybe_mixed_width_cpu_exchange(self, activity, parts, scale)
+            if grouped is not None:
+                return grouped
+        result = []
         for target, original in enumerate(parts):
             updated = original
             for source, incoming in enumerate(parts):
@@ -141,14 +149,114 @@ class RegionExchange(nn.Module):
         return torch.stack(losses).mean()
 
 
+def _maybe_mixed_width_cpu_exchange(exchange, activity, parts, scale):
+    """Dispatch one measured ragged CPU prefill as three independent destinations.
+
+    TensorFold's segmented launch keeps each projection's own geometry. Here
+    the segments call the already-owned packed bridges rather than casting or
+    padding them. Within a segment the literal projection and sum order stays
+    intact, and joining preserves original destination order.
+    """
+    from threading import getprofile, gettrace
+    from .standard_cpu_swiglu import TARGET_RUNTIME, _quiet, _module_clear, _route
+    threads = torch.get_num_threads()
+    if (not TARGET_RUNTIME or type(exchange) is not RegionExchange or exchange.training
+            or activity.device.type != "cpu" or activity.dtype is not torch.float32
+            or activity.requires_grad or activity.is_conj() or activity.is_neg() or not activity.is_contiguous()
+            or threads not in (2, 4) or getprofile() is not None or gettrace() is not None or not _quiet()):
+        return None
+    from .native_core_paging import NativeCorePager, _DEFAULT_OUTPUT_OBSERVER
+    from .offload import ResourcePolicy, NeuralStateResourcePause
+    from .parallel_experts import _read_only_worker
+    from .parallel_regions import admitted_region_width, independent_region_wave
+    from .reply_execution_planner import inference_thread_stopped
+    from .measured_cooperative_search import candidate_capacity_denied
+    import os
+
+    working = current_working_attention_pager()
+    if working is None or type(working.resource_policy) is not ResourcePolicy:
+        return None
+    policy = working.resource_policy
+    scratch = 12 * 1024 * 1024 + activity.numel() * activity.element_size() * 9
+    # The stock four-thread worker uses two independently admitted groups;
+    # the measured two-thread configuration can use three. Neither changes
+    # the parent's intra-op setting or adds a worker outside its existing cap.
+    groups = ((0, 1), (2,)) if threads == 4 else ((0,), (1,), (2,))
+    count = len(groups)
+    if admitted_region_width(count, cpu_count=os.cpu_count() or 1, intraop_threads=threads,
+            scratch_bytes=(scratch + count - 1) // count, compute_budget=working.device_tile_budget_bytes) != count:
+        return None
+
+    def current():
+        if not _quiet() or not _module_clear(exchange) or NativeCorePager.observe_output is not _DEFAULT_OUTPUT_OBSERVER:
+            return False
+        owner_pager = None
+        for target, rows in enumerate(exchange.widths):
+            for source, width in enumerate(exchange.widths):
+                if source == target:
+                    continue
+                bridge = exchange.bridges[f"r{source}_to_r{target}"]
+                if (type(bridge) is not PackedAdaptiveBitLinear or not _module_clear(bridge)
+                        or (bridge.in_features, bridge.out_features) != (width, rows)):
+                    return False
+                pager = bridge._native_core_pager
+                if (type(pager) is not NativeCorePager or pager.shared_resource_policy is not policy
+                        or (owner_pager is not None and owner_pager is not pager)
+                        or bridge not in pager._owners or pager._observation_requests or not _route(bridge, pager)):
+                    return False
+                owner_pager = pager
+        return True
+
+    def project(target):
+        updated = parts[target]
+        for source, incoming in enumerate(parts):
+            if source != target:
+                updated = updated + scale * exchange.bridges[f"r{source}_to_r{target}"](incoming)
+        return updated
+
+    if not current():
+        return None
+    try:
+        lease = policy.reserve_ram(scratch, "independent mixed-width packed bridge groups")
+    except NeuralStateResourcePause as error:
+        if candidate_capacity_denied(error):
+            return None  # No group has run or taken output ownership.
+        raise
+    with lease:
+        if not current():
+            return None
+        with independent_region_wave([lambda group=group: tuple(project(index) for index in group) for group in groups],
+                reserve=nullcontext, worker_scope=_read_only_worker,
+                cancelled=inference_thread_stopped) as outputs:
+            return torch.cat([value for group in outputs for value in group], dim=-1)
+
+
 class NativeRegion(nn.Module):
     """All trainable owners of one parent, used inside the joint graph."""
 
-    def __init__(self, identity: RegionIdentity, config: OmniConfig, *, connected=None):
+    def __init__(self, identity: RegionIdentity, config: OmniConfig, *, connected=None,
+                 core_pager=None, resource_policy=None, standard_generator=None):
+        from .standard_native_factory import selected_standard_descriptor, require_standard_region_initialization, construct_standard_region
+        standard = selected_standard_descriptor(config) is not None
+        if standard: require_standard_region_initialization(self, config, standard_generator)
         super().__init__()
         config.validate()
         self.identity = identity
         self.config = config
+        if standard and (connected is not None or core_pager is None or core_pager is not current_native_core_pager()
+                         or resource_policy is None):
+            raise ValueError("Standard retained leaf needs its actual shared construction pager/policy")
+        if standard:
+            object.__setattr__(self, "_standard_core_pager", core_pager)
+            object.__setattr__(self, "_standard_resource_policy", resource_policy)
+        elif standard_generator is not None:
+            raise ValueError("ordinary native16 leaf cannot borrow a Standard constructor stream")
+        self._initialize_original_owners(config, connected)
+        if standard:
+            object.__setattr__(self, "_standard_construction_device", self.decoder.embedding._native_compute_device)
+            construct_standard_region(self, generator=standard_generator)
+
+    def _initialize_original_owners(self, config, connected):
         self.decoder = connected.decoder if connected is not None else OmniDecoder(config)
         self.memory_bridge = PackedAdaptiveBitLinear(config.vsa_dim, config.idea_dim, bias=True)
         self.idea_adapter = nn.Sequential(
@@ -177,6 +285,11 @@ class NativeRegion(nn.Module):
         object.__setattr__(self, "_recall", None)
         object.__setattr__(self, "_learn_memory", None)
 
+    def close(self):
+        """Only this leaf's retained Standard activity/metadata, not shared pagers."""
+        from .standard_native_factory import close_standard_regional
+        close_standard_regional(self)
+
     def attach_recall(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         object.__setattr__(self, "_recall", callback)
 
@@ -186,6 +299,10 @@ class NativeRegion(nn.Module):
     @torch.no_grad()
     @owned_memory_effect("connected-region-experience")
     def observe(self, neural, *, event_key: str, importance: float = 0.5):
+        from .basic_connected_activity import maybe_basic_region_observe
+        basic = maybe_basic_region_observe(self, neural, event_key=event_key, importance=importance)
+        if basic is not NotImplemented:
+            return basic
         if neural.ndim == 1:
             neural = neural.unsqueeze(0)
         if neural.shape != (1, self.config.d_model):
@@ -210,6 +327,10 @@ class NativeRegion(nn.Module):
         state. The single brain controller commits activity once for an
         admitted experience, not once for each inference prefill/retry.
         """
+        from .basic_connected_activity import maybe_basic_region_condition
+        basic = maybe_basic_region_condition(self, neural, recurrent_state=recurrent_state, return_state=return_state)
+        if basic is not NotImplemented:
+            return basic
         if neural.ndim != 3 or neural.shape[-1] != self.config.d_model:
             raise ValueError("regional activity must be [batch, tokens, width]")
         _admit(neural.numel() * neural.element_size() * 10 +
@@ -224,11 +345,13 @@ class NativeRegion(nn.Module):
             liquid, membrane, previous = recurrent_state
         for position in range(neural.shape[1]):
             value = neural[:, position]
-            if self._recall is not None:
+            from .connected_recall_wave import current_connected_recall
+            recall = current_connected_recall(self, self._recall)
+            if recall is not None:
                 query = self.recall_projection(value)
                 memories = []
                 for row in query:
-                    recalled = self._recall(row.detach())
+                    recalled = recall(row.detach())
                     if not isinstance(recalled, torch.Tensor) or recalled.numel() != self.config.vsa_dim:
                         raise ValueError("regional recall must return its exact neural vector width")
                     memories.append(recalled.to(value))
@@ -574,6 +697,8 @@ class ConnectedOmniDecoder(OmniDecoder):
                             for r in self.regions]}
 
     def _refresh_views(self):
+        from .basic_connected_growth import refresh_basic_connected_growth_views
+        if refresh_basic_connected_growth_views(self):return
         self.blocks = _BorrowedSequence(block for r in self.regions for block in r.decoder.blocks)
         self.experts = _BorrowedSequence(expert for r in self.regions for expert in r.decoder.experts)
         self.expert_prototypes = _BorrowedSequence(prototype for r in self.regions for prototype in r.decoder.expert_prototypes)
@@ -636,6 +761,11 @@ class ConnectedOmniDecoder(OmniDecoder):
 
     def _forward_bounded(self, input_ids, memory_bias=None, labels=None,
                          use_global_workspace=None, attention_mask=None):
+        from .basic_generation import basic_generation_domain
+        basic_generation_domain(self)  # SAME original host/Step entry as the solo decoder; non-Basic is unchanged.
+        loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
+        if loop_policy is not None and (self.training or torch.is_grad_enabled()):
+            raise RuntimeError("middle-layer looping is inference-only")
         if input_ids.ndim != 2 or not 1 <= input_ids.shape[1] <= self.config.max_seq_len:
             raise ValueError("connected input must fit the complete selected working window")
         if attention_mask is not None and (attention_mask.shape != input_ids.shape or
@@ -653,9 +783,11 @@ class ConnectedOmniDecoder(OmniDecoder):
                 raise ValueError("connected memory cue has the wrong width")
         cues = (memory_bias.split(self.widths, dim=-1) if memory_bias is not None else [None] * len(parts))
         prepared = []
+        ultra_feedbacks = []
         for region, part, cue in zip(self.regions, parts, cues):
             decoder = region.decoder
             nested = isinstance(decoder, ConnectedOmniDecoder)
+            ultra_feedback = torch.zeros_like(part) if hasattr(decoder, "_ultra_cortical_region") else None
             if nested:
                 # An already merged parent is a connected region in its own
                 # right. Do not flatten away its learned inner exchanges,
@@ -663,23 +795,60 @@ class ConnectedOmniDecoder(OmniDecoder):
                 part = decoder(input_ids, memory_bias=cue,
                     use_global_workspace=use_global_workspace, attention_mask=attention_mask)["hidden"]
             elif use_global_workspace is not False:
-                part = part + decoder.workspace_strength() * decoder.global_workspace.causal_summaries(part, attention_mask=attention_mask)
+                if ultra_feedback is not None:
+                    summary = decoder.workspace_strength() * decoder.global_workspace.causal_summaries(part, attention_mask=attention_mask)
+                    part, ultra_feedback = part + summary, ultra_feedback + summary
+                else:
+                    part = part + decoder.workspace_strength() * decoder.global_workspace.causal_summaries(part, attention_mask=attention_mask)
             # Every parent's real temporal/router/graph pathways are used.
-            part = part + 0.125 * region.condition(part)
+            if ultra_feedback is not None:
+                condition = 0.125 * region.condition(part)
+                part, ultra_feedback = part + condition, ultra_feedback + condition
+            else:
+                part = part + 0.125 * region.condition(part)
             if cue is not None and not nested:
-                part = part + decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
+                if ultra_feedback is not None:
+                    memory = decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
+                    part, ultra_feedback = part + memory, ultra_feedback + memory
+                else:
+                    part = part + decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
             prepared.append(part)
+            ultra_feedbacks.append(ultra_feedback)
         hidden = self.workspace_exchange(torch.cat(prepared, dim=-1))
-        for depth in range(max((len(r.decoder.blocks) for r in self.regions if not isinstance(r.decoder, ConnectedOmniDecoder)), default=1)):
-            parts = hidden.split(self.widths, dim=-1)
-            updated = [region.decoder.blocks[depth](part) if not isinstance(region.decoder, ConnectedOmniDecoder) and depth < len(region.decoder.blocks) else part
-                       for region, part in zip(self.regions, parts)]
-            hidden = self.cortical_exchange(torch.cat(updated, dim=-1))
+        standard_contexts = tuple(hidden.split(self.widths, dim=-1))
+        depths = [len(region.decoder.blocks) if not isinstance(region.decoder, ConnectedOmniDecoder) else 0 for region in self.regions]
+        maximum_depth = max((count for region, count in zip(self.regions, depths)
+            if not isinstance(region.decoder, ConnectedOmniDecoder)), default=1)
+        if loop_policy is not None and resolve_layer_loop_window(maximum_depth, loop_policy) is not None:
+            def apply_depth(value, depth, slots):
+                updated = []
+                for index, (region, part) in enumerate(zip(self.regions, value.split(self.widths, -1))):
+                    if depth < depths[index]:
+                        part, layer = region.decoder.blocks[depth].forward_cached(part, slots.get(index, depth))
+                        slots.set(index, depth, layer)
+                    updated.append(part)
+                return self.cortical_exchange(torch.cat(updated, -1))
+            hidden = run_full_layer_stack(self, hidden, depth=maximum_depth, group_depths=depths,
+                apply_depth=apply_depth, policy=loop_policy, pager=self._working_pager())
+        else:
+            for depth in range(maximum_depth):
+                parts = hidden.split(self.widths, dim=-1)
+                updated = [region.decoder.blocks[depth](part) if not isinstance(region.decoder, ConnectedOmniDecoder) and depth < len(region.decoder.blocks) else part
+                           for region, part in zip(self.regions, parts)]
+                hidden = self.cortical_exchange(torch.cat(updated, dim=-1))
         final = []
-        for region, part in zip(self.regions, hidden.split(self.widths, dim=-1)):
+        for region, part, feedback, standard_context in zip(self.regions, hidden.split(self.widths, dim=-1), ultra_feedbacks, standard_contexts):
             value = part
             if not isinstance(region.decoder, ConnectedOmniDecoder):
-                value, _ = region.decoder._apply_experts(part, attention_mask=attention_mask)
+                if "standard_regional" in region.decoder._modules:
+                    from .standard_connected_runtime import forward_leaf
+                    value = forward_leaf(region.decoder, part, standard_context, attention_mask=attention_mask)
+                elif hasattr(region.decoder, "_ultra_cortical_region"):
+                    from .ultra_native_cortical_runtime import causal_experts, cortical_hidden
+                    value, _ = causal_experts(region.decoder, part, attention_mask=attention_mask)
+                    value = cortical_hidden(region.decoder, value, attention_mask=attention_mask, feedback=feedback)
+                else:
+                    value, _ = region.decoder._apply_experts(part, attention_mask=attention_mask)
             final.append(region.decoder.final_norm(value))
         hidden = torch.cat(final, dim=-1)
         self.last_region_activity = tuple(value[:, -1].detach() for value in final)
@@ -696,7 +865,23 @@ class ConnectedOmniDecoder(OmniDecoder):
             raise RuntimeError("connected generation requires no_grad")
         if window.ndim != 2 or not 1 <= window.shape[1] <= self.config.max_seq_len:
             raise ValueError("connected generation window is invalid")
+        from .standard_connected_runtime import connected_standard_routes, invocation_activity
+        from .connected_prefix_bank import connected_stage
+        standard_routes = connected_standard_routes(self)
+        standard_cohort = invocation_activity(self) if standard_routes else None
+        owns_standard = standard_cohort is not None and standard_cohort.root() is self
+        if standard_cohort is not None and self.training:
+            raise RuntimeError("connected Standard generation requires immutable eval/no_grad owners")
+        if standard_cohort is not None:
+            standard_cohort.require_window(self, window)
+            if owns_standard and standard_cohort.needs_rebuild and cache is not None:
+                cache.close(); cache = None
         signature = self._generation_signature(memory_bias)
+        if signature is None and standard_cohort is not None and not self.training:
+            # The actual prepared source supplies bounded raw cue digests
+            # even when inference-mode views have no Tensor version counter.
+            signature = ("connected-standard-prepared-cue", self._generation_signature(None),
+                tuple(activity.source.cue_sha for activity in standard_cohort.activities))
         if self.training or signature is None:
             if cache is not None:
                 cache.close()
@@ -725,59 +910,150 @@ class ConnectedOmniDecoder(OmniDecoder):
                 raise ValueError("connected generation cue has the wrong width")
             cues = list(memory_bias.split(self.widths, -1))
         pager = self._working_pager()
+        loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
+        depths = [len(region.decoder.blocks) if not isinstance(region.decoder, ConnectedOmniDecoder) else 0 for region in self.regions]
+        maximum_depth = max((count for region, count in zip(self.regions, depths)
+            if not isinstance(region.decoder, ConnectedOmniDecoder)), default=1)
+        local_loop = loop_policy is not None and resolve_layer_loop_window(maximum_depth, loop_policy) is not None
+        ultra_cortical = hasattr(self, "_ultra_native_cortical_registry")
+        standard_readouts = {}
         try:
+            if owns_standard: standard_cohort.begin()
             # One causal token frontier per step. Region KV stores use the
             # shared WorkingAttentionPager, so long windows spill instead of
             # requiring a complete prefix hidden/logit allocation in RAM.
             for position in range(0 if first else length - 1, length):
                 _admit(self._forward_window_bytes(batch, 1), "connected causal token frontier", window.device)
                 prepared = []
+                ultra_feedbacks = []
                 for index, (region, cue) in enumerate(zip(self.regions, cues)):
                     decoder = region.decoder
                     nested = isinstance(decoder, ConnectedOmniDecoder)
+                    ultra_feedback = None
                     if nested:
                         _, child_cache = decoder._generation_step_bounded(window[:, :position + 1], cue, cache.nested[index])
                         cache.nested[index] = child_cache
                         hidden = decoder.last_generation_neural_state.unsqueeze(1)
                     else:
-                        hidden = decoder.embedding(window[:, position:position + 1])
-                        if not cache.workspace[index]:
-                            summary = decoder.global_workspace.causal_summaries(hidden, _inference_cache=cache.workspace[index])
-                        else:
-                            summary = decoder.global_workspace.causal_step(hidden, cache.workspace[index])
-                        hidden = hidden + decoder.workspace_strength() * summary
+                        token_input = window[:, position:position + 1]
+                        def workspace_body():
+                            embedded = decoder.embedding(token_input)
+                            workspace = cache.workspace[index]
+                            summary = (decoder.global_workspace.causal_summaries(embedded, _inference_cache=workspace)
+                                if not workspace else decoder.global_workspace.causal_step(embedded, workspace))
+                            prepared_hidden = embedded + decoder.workspace_strength() * summary
+                            feedback = decoder.workspace_strength() * summary if hasattr(decoder, "_ultra_cortical_region") else None
+                            return (prepared_hidden, feedback), workspace
+                        (hidden, ultra_feedback), workspace = connected_stage(self, index, decoder, window, position,
+                            "workspace", -1, token_input, cache.workspace[index], workspace_body)
+                        cache.workspace[index] = workspace
                     condition, state = region.condition(hidden, recurrent_state=cache.temporal[index], return_state=True)
                     cache.temporal[index] = state
                     hidden = hidden + 0.125 * condition
+                    if ultra_feedback is not None:
+                        ultra_feedback = ultra_feedback + 0.125 * condition
                     if cue is not None and not nested:
-                        hidden = hidden + decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
+                        if ultra_feedback is not None:
+                            memory = decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
+                            hidden, ultra_feedback = hidden + memory, ultra_feedback + memory
+                        else:
+                            hidden = hidden + decoder.memory_strength() * decoder.memory_projection(cue).unsqueeze(1)
                     prepared.append(hidden)
+                    ultra_feedbacks.append(ultra_feedback)
                 hidden = self.workspace_exchange(torch.cat(prepared, -1))
-                for depth in range(max((len(region.decoder.blocks) for region in self.regions if not isinstance(region.decoder, ConnectedOmniDecoder)), default=1)):
-                    updated = []
-                    for index, (region, part) in enumerate(zip(self.regions, hidden.split(self.widths, -1))):
-                        if not isinstance(region.decoder, ConnectedOmniDecoder) and depth < len(region.decoder.blocks):
-                            part, layer = region.decoder.blocks[depth].forward_cached(part, cache.attention[index][depth])
-                            cache.attention[index][depth] = layer
-                        updated.append(part)
-                    hidden = self.cortical_exchange(torch.cat(updated, -1))
+                standard_contexts = tuple(hidden.split(self.widths, -1)) if standard_cohort is not None else None
+                if local_loop:
+                    def apply_depth(value, depth, slots):
+                        updated = []
+                        for index, (region, part) in enumerate(zip(self.regions, value.split(self.widths, -1))):
+                            if depth < depths[index]:
+                                part, layer = region.decoder.blocks[depth].forward_cached(part, slots.get(index, depth))
+                                slots.set(index, depth, layer)
+                            updated.append(part)
+                        return self.cortical_exchange(torch.cat(updated, -1))
+                    hidden = run_cached_layer_stack(self, hidden, depth=maximum_depth,
+                        groups=[cache.attention[index] if count else [] for index, count in enumerate(depths)],
+                        apply_depth=apply_depth, policy=loop_policy, pager=pager)
+                else:
+                    for depth in range(maximum_depth):
+                        updated = []
+                        for index, (region, part) in enumerate(zip(self.regions, hidden.split(self.widths, -1))):
+                            if not isinstance(region.decoder, ConnectedOmniDecoder) and depth < len(region.decoder.blocks):
+                                leaf = region.decoder
+                                previous_layer = cache.attention[index][depth]
+                                def block_body(part=part, leaf=leaf, previous_layer=previous_layer, depth=depth):
+                                    output, updated_layer = leaf.blocks[depth].forward_cached(part, previous_layer)
+                                    return (output,), updated_layer
+                                (part,), layer = connected_stage(self, index, leaf, window, position, "block", depth,
+                                    part, previous_layer, block_body)
+                                cache.attention[index][depth] = layer
+                            updated.append(part)
+                        hidden = self.cortical_exchange(torch.cat(updated, -1))
                 for index, part in enumerate(hidden.split(self.widths, -1)):
+                    previous_sum = cache.hidden_sum[index]
                     cache.hidden_sum[index] = cache.hidden_sum[index] + part[:, 0]
+                    leaf = self.regions[index].decoder
+                    if standard_cohort is not None and "standard_regional" in leaf._modules:
+                        standard_readouts[leaf] = standard_cohort.push(leaf, position, part, standard_contexts[index],
+                            previous_sum=previous_sum, previous_count=position)
+                if ultra_cortical:
+                    final = []
+                    for index, (region, part, feedback) in enumerate(zip(self.regions, hidden.split(self.widths, -1), ultra_feedbacks)):
+                        decoder = region.decoder
+                        if not isinstance(decoder, ConnectedOmniDecoder):
+                            part, _ = decoder._apply_experts(part, pooled_hidden=cache.hidden_sum[index] / float(position + 1))
+                            if hasattr(decoder, "_ultra_cortical_region"):
+                                from .ultra_native_cortical_runtime import cortical_hidden
+                                part = cortical_hidden(decoder, part, feedback=feedback, position=position)
+                        final.append(decoder.final_norm(part))
                 if pager is not None:
                     pager.note_prefill(1)
-                final = []
-            for index, (region, part) in enumerate(zip(self.regions, hidden.split(self.widths, -1))):
-                if not isinstance(region.decoder, ConnectedOmniDecoder):
-                    part, _ = region.decoder._apply_experts(part, pooled_hidden=cache.hidden_sum[index] / float(length))
-                final.append(region.decoder.final_norm(part))
+                if not ultra_cortical:
+                    final = []
+            if not ultra_cortical:
+                for index, (region, part) in enumerate(zip(self.regions, hidden.split(self.widths, -1))):
+                    if not isinstance(region.decoder, ConnectedOmniDecoder):
+                        if standard_cohort is not None and "standard_regional" in region.decoder._modules:
+                            part = standard_readouts[region.decoder].unsqueeze(1)
+                        else:
+                            part, _ = region.decoder._apply_experts(part, pooled_hidden=cache.hidden_sum[index] / float(length))
+                    final.append(region.decoder.final_norm(part))
             combined = torch.cat(final, -1)
             self.last_generation_neural_state = combined[:, -1].detach().clone()
+            if owns_standard:
+                standard_cohort.finish()
+                self.last_generation_neural_state._connected_standard_trial = standard_cohort.pending
             self.last_region_activity = tuple(part[:, -1].detach() for part in final)
             cache.length = int(length)
             return self.language_head(combined)[:, -1], cache
+        except InterruptedError as stop:
+            from . import exact_prefix_reuse
+            if owns_standard:
+                try: standard_cohort.abort_after_forward(self)
+                except BaseException as cleanup:
+                    exact_prefix_reuse._preserve_trial_cleanup(stop, cleanup)
+            scope = exact_prefix_reuse._REQUEST.get()
+            if scope is not None and scope.brain.decoder is self:
+                exact_prefix_reuse._close_undelivered_prefix(scope.brain, (cache,), stop)
+            else:
+                try: cache.close()
+                except BaseException as cleanup:
+                    try: stop.connected_cache_retirement_owner = cache
+                    except BaseException: pass
+                    exact_prefix_reuse._preserve_trial_cleanup(stop, cleanup)
+            raise
         except BaseException:
+            if owns_standard: standard_cohort.abort_after_forward(self)
             cache.close()
             raise
+
+    def _isolated_generation_logits(self, window, memory_bias):
+        from .standard_connected_runtime import connected_standard_routes
+        if not connected_standard_routes(self):
+            return super()._isolated_generation_logits(window, memory_bias)
+        logits, cache = self._generation_step_bounded(window, memory_bias, None)
+        try: return logits, self.last_generation_neural_state
+        finally: cache.close()
 
     def encode_whole(self, input_ids):
         return self.forward(input_ids, use_global_workspace=True)["workspace"].mean(dim=1)
@@ -795,6 +1071,16 @@ class ConnectedOmniDecoder(OmniDecoder):
             raise ValueError("connected experience has the wrong common width")
         return [region.observe(part, event_key=event_key, importance=importance)
                 for region, part in zip(self.regions, neural_activity.split(self.widths, -1))]
+
+
+class _ConnectedImaginationSelector(nn.Module):
+    """Borrow the actual parent modality selectors without new authority."""
+    def __init__(self, hub):
+        super().__init__()
+        object.__setattr__(self, "hub", hub)
+
+    def forward(self, idea):
+        return self.hub.imagination_logits(idea)
 
 
 class _ConnectedMediaModule(nn.Module):
@@ -823,10 +1109,18 @@ class _ConnectedMediaModule(nn.Module):
         loss = torch.stack([item["loss"] for item in outputs]).mean()
         reconstruction = None
         for index, item in enumerate(outputs):
-            value = self.hub._resize(item["reconstruction"], self.modality, self.hub.config)
-            scaled = value * weights[:, index].reshape(-1, *([1] * (value.ndim - 1)))
+            rendered = self.hub._resize(item["reconstruction"], self.modality, self.hub.config)
+            scaled = rendered * weights[:, index].reshape(-1, *([1] * (rendered.ndim - 1)))
             reconstruction = scaled if reconstruction is None else reconstruction + scaled
         embedding = self.hub.connected_decoder.workspace_exchange(torch.cat([item["embedding"] for item in outputs], -1))
+        regional = getattr(self.hub, "ultra_regional", None)
+        if regional is not None:
+            # Existing parent lower maps and their spatial feedback remain
+            # independently learned. Refine their compressed shared interface
+            # through the NEW real packed global concept/error maps as well.
+            loss = loss + F.mse_loss(reconstruction, self.hub._resize(value, self.modality, self.hub.config))
+            loss = loss + regional.sensory_loss(embedding, conditioned)
+            embedding = regional.feedback(embedding, conditioned)
         return {"loss": loss, "reconstruction": reconstruction, "embedding": embedding}
 
     def generate(self, idea, generator, **options):
@@ -878,37 +1172,105 @@ class ConnectedModalityHub(ModalityHub):
         return IMAGINATION_MODALITIES[int(probabilities.argmax())], {name: float(probabilities[i]) for i, name in enumerate(IMAGINATION_MODALITIES)}
 
     @measured_perception
-    def perception_embedding(self, modality, tensor):
+    def perception_embedding(self, modality, tensor, *, live_sequence=False, concept=None):
         values = []
-        for region in self.connected_decoder.regions:
-            values.append(region.modalities.perception_embedding(modality, self._resize(tensor, modality, region.config)))
-        return self.connected_decoder.workspace_exchange(torch.cat(values, -1))
+        if concept is not None:
+            from .native_sensory_feedback import sensory_tensor
+            sensory_tensor(concept, self.config.idea_dim, "connected top-down interpretation")
+            if concept.device != tensor.device or concept.shape[0] != tensor.shape[0]:
+                raise ValueError("connected top-down interpretation differs from its sensory frame")
+        parts = [None] * len(self.widths) if concept is None else self.connected_decoder.workspace_exchange(concept).split(self.widths, -1)
+        for region, part in zip(self.connected_decoder.regions, parts):
+            feedback = {} if part is None else {"concept": part}
+            if live_sequence:
+                if modality != "video":
+                    raise ValueError("real-frame temporal perception requires video")
+                # Connected regions share the observed sequence, not copied
+                # samples resampled to a parent's generation-frame setting.
+                target = (tensor.shape[2], region.config.image_size, region.config.image_size)
+                source = tensor if tuple(tensor.shape[2:]) == target else F.interpolate(tensor, size=target, mode="nearest")
+                values.append(region.modalities.perception_embedding(modality, source, live_sequence=True, **feedback))
+            else:
+                values.append(region.modalities.perception_embedding(modality, self._resize(tensor, modality, region.config), **feedback))
+        joined = self.connected_decoder.workspace_exchange(torch.cat(values, -1))
+        regional = getattr(self, "ultra_regional", None)
+        return joined if regional is None else regional.feedback(joined, joined if concept is None else concept)
 
     @torch.no_grad()
     def generate(self, modality, idea, seed=0, preview_callback=None,
                  cancel_check=None, maximum_previews=None):
-        from .media_randomness import media_generator
-        generator = media_generator(idea.device, seed)
-        return self._generate(modality, idea, generator, preview_callback=preview_callback,
-                              cancel_check=cancel_check, maximum_previews=maximum_previews)
+        from .media_randomness import media_generator, media_generator_lifetime
+        _check_cancelled(cancel_check)
+        self.eval()
+        generator = media_generator(idea.device, seed, cancelled=lambda: _check_cancelled(cancel_check))
+        with media_generator_lifetime(generator):
+            return self._generate(modality, idea, generator, preview_callback=preview_callback,
+                                  cancel_check=cancel_check, maximum_previews=maximum_previews)
 
     def _generate(self, modality, idea, generator, preview_callback=None,
                   cancel_check=None, maximum_previews=None, **options):
+        _check_cancelled(cancel_check)
         conditioned = self.connected_decoder.workspace_exchange(idea)
         weights = self.selector(conditioned).softmax(-1)
         combined = None
+        preview_count = 0
+        preview_limit = None if maximum_previews is None else max(1, int(maximum_previews))
         # Serial resource-admitted execution keeps one output plus one region
         # working set; all regions contribute to one shared modality output.
         for index, (region, part) in enumerate(zip(self.connected_decoder.regions, conditioned.split(self.widths, -1))):
-            if cancel_check is not None and cancel_check():
-                raise InterruptedError("connected imagination stopped")
+            _check_cancelled(cancel_check)
+            regional = getattr(self, "ultra_regional", None)
+            if regional is not None:
+                part = conditioned.split(self.widths, -1)[index]
+            def regional_preview(progress, preview):
+                nonlocal preview_count
+                _check_cancelled(cancel_check)
+                # Reserve one final delivery only for an EXPLICIT caller
+                # limit. None forwards every actual regional revision.
+                if preview_limit is not None and preview_count >= preview_limit - 1:
+                    return
+                target = ((self.config.audio_samples,) if modality == "audio" else
+                    (self.config.video_frames, self.config.image_size, self.config.image_size)
+                    if modality == "video" else (self.config.image_size, self.config.image_size))
+                channels = 1 if modality == "audio" and preview.ndim == 2 else preview.shape[1]
+                elements = preview.shape[0] * channels * math.prod(target)
+                mixed_width = max(4, preview.element_size(), weights.element_size(),
+                    0 if combined is None else combined.element_size())
+                _admit(preview.numel() * preview.element_size() + 3 * elements * mixed_width,
+                    "connected imagination partial preview", preview.device)
+                resized = self._resize(preview, modality, self.config)
+                partial = resized * weights[:, index].reshape(-1, *([1] * (resized.ndim - 1)))
+                if combined is not None:
+                    partial = combined + partial
+                preview_count += 1
+                preview_callback((index + min(1., max(0., float(progress)))) / len(self.widths), partial)
+            show_regional_previews = preview_callback is not None and (preview_limit is None or preview_count < preview_limit - 1)
             generated = getattr(region.modalities, modality).generate(part, generator,
-                cancel_check=cancel_check, maximum_previews=0, **options)
+                cancel_check=cancel_check,
+                preview_callback=regional_preview if show_regional_previews else None,
+                maximum_previews=None if preview_limit is None else max(1, preview_limit - preview_count - 1),
+                **options)
             generated = self._resize(generated, modality, self.config)
             _admit(generated.numel() * generated.element_size() * 3,
                    "connected imagination output", generated.device)
             value = generated * weights[:, index].reshape(-1, *([1] * (generated.ndim - 1)))
             combined = value if combined is None else combined + value
+            if regional is not None and index + 1 < len(self.widths):
+                # Only this parent's actually generated sensory concept is
+                # observed here. Other slices remain the current prediction,
+                # not fabricated external observations. Its feedback can
+                # refine the next native region without an outside model or
+                # a second unbudgeted full generation pass.
+                observed = region.modalities.perception_embedding(modality, generated)
+                parts = list(conditioned.split(self.widths, -1))
+                parts[index] = observed
+                conditioned = self.connected_decoder.workspace_exchange(
+                    regional.feedback(torch.cat(parts, -1), conditioned))
         if preview_callback is not None:
             preview_callback(1.0, combined)
+        _check_cancelled(cancel_check)
         return combined
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

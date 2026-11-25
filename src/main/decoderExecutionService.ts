@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EngineRequestContext } from "./engineSupervisor";
+import { guardedExecutionDispatch, guardedExecutionControl, guardedExecutionMetadata } from "./executionSettingsAuthority";
 import { validateDeviceResourceTopology } from "./deviceResourcePlan";
 import { DECODER_EXECUTION_WORK_KIND, type DecoderExecutionApi, type DecoderExecutionApplyParams,
   type DecoderExecutionBinding, type DecoderExecutionCalibration, type DecoderExecutionCandidate,
@@ -206,6 +207,12 @@ export class DecoderExecutionService implements DecoderExecutionApi {
   private readonly proposals = new Map<string, ProposalLease>();
   private readonly active = new Map<string, ActiveCalibration>();
   constructor(private readonly dependencies: DecoderExecutionDependencies) {}
+  private dispatch<T>(method: SerialMethod, params: Record<string, unknown>, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    return guardedExecutionDispatch((checked, origin) => this.dependencies.dispatch<T>(method, params, checked, origin), signal, context);
+  }
+  private control<T>(method: ControlMethod, params: Record<string, unknown>): Promise<T> {
+    return guardedExecutionControl(() => this.dependencies.control<T>(method, params));
+  }
 
   forget(brainId?: string): void {
     if (brainId === undefined) {
@@ -251,7 +258,7 @@ export class DecoderExecutionService implements DecoderExecutionApi {
       throw new Error("Explicit CUDA CPU-tile fallback acknowledgment must be true when supplied.");
     const { owner, generation, context } = await this.capture(brainId, "Arming one isolated decoder capture");
     this.invalidateCustody(brainId);
-    const value = await this.dependencies.dispatch<DecoderExecutionStatus>("decoder_execution_capture_next",
+    const value = await this.dispatch<DecoderExecutionStatus>("decoder_execution_capture_next",
       { brainId, storagePath: owner.storagePath, ...(row.acknowledgeCudaCpuTileFallback === true ? { acknowledgeCudaCpuTileFallback: true } : {}) },
       new AbortController().signal, context);
     await this.recheck(owner, generation); return checkedStatus(value, brainId);
@@ -260,9 +267,9 @@ export class DecoderExecutionService implements DecoderExecutionApi {
     const row = exact(input, ["brainId"]), brainId = identifier(row.brainId, "brain id");
     const { owner, generation, context } = await this.capture(brainId, "Preparing isolated decoder execution review");
     const signal = new AbortController().signal;
-    const topology = validateDeviceResourceTopology(await this.dependencies.topology(owner, signal, context));
+    const topology = validateDeviceResourceTopology(await guardedExecutionMetadata((checked, origin) => this.dependencies.topology(owner, checked, origin), signal, context));
     await context.beforeDispatch?.();
-    const review = checkedReview(await this.dependencies.dispatch<DecoderExecutionReview>("decoder_execution_prepare",
+    const review = checkedReview(await this.dispatch<DecoderExecutionReview>("decoder_execution_prepare",
       { brainId, storagePath: owner.storagePath, topology }, signal, context), brainId, sha(topologyIdentity(topology)));
     await this.recheck(owner, generation); this.invalidateCustody(brainId);
     const prepared: DecoderExecutionPrepared = { ...review, reviewId: randomUUID() };
@@ -285,7 +292,7 @@ export class DecoderExecutionService implements DecoderExecutionApi {
     const active = { operationId, controller, generation }; this.active.set(brainId, active);
     const calibratedContext = { ...context, requestId: operationId, jobId: operationId };
     try {
-      const value = await this.dependencies.dispatch<DecoderExecutionCalibration>("decoder_execution_calibrate",
+      const value = await this.dispatch<DecoderExecutionCalibration>("decoder_execution_calibrate",
         { brainId, storagePath: owner.storagePath, operationId, reviewed: structuredClone(lease.review.binding),
           ...(samples === undefined ? {} : { samplesPerCandidate: samples }) }, controller.signal, calibratedContext);
       controller.signal.throwIfAborted();
@@ -310,14 +317,14 @@ export class DecoderExecutionService implements DecoderExecutionApi {
       this.invalidateCustody(brainId); throw new Error("Decoder owner changed after calibration; calibrate again.");
     }
     this.proposals.delete(proposalId);
-    const value = await this.dependencies.dispatch<DecoderExecutionStatus>("decoder_execution_apply",
+    const value = await this.dispatch<DecoderExecutionStatus>("decoder_execution_apply",
       { brainId, storagePath: owner.storagePath, proposalId, proposalSha256: row.proposalSha256 },
       new AbortController().signal, context);
     await this.recheck(owner, generation); return checkedStatus(value, brainId);
   }
   async status(brainId: string): Promise<DecoderExecutionStatus> {
     identifier(brainId, "brain id"); const { owner, generation } = await this.capture(brainId, "Reading decoder execution status");
-    const value = await this.dependencies.control<DecoderExecutionStatus>("decoder_execution_status", { brainId, storagePath: owner.storagePath });
+    const value = await this.control<DecoderExecutionStatus>("decoder_execution_status", { brainId, storagePath: owner.storagePath });
     await this.recheck(owner, generation); return checkedStatus(value, brainId);
   }
   async stop(input: { brainId: string; operationId?: string }): Promise<DecoderExecutionStatus> {
@@ -327,7 +334,7 @@ export class DecoderExecutionService implements DecoderExecutionApi {
     const active = this.active.get(brainId), operationId = requested ?? active?.operationId;
     if (active && (!requested || requested === active.operationId) && !active.controller.signal.aborted)
       active.controller.abort(new Error("This exact decoder calibration was stopped."));
-    const value = await this.dependencies.control<DecoderExecutionStatus>("decoder_execution_stop",
+    const value = await this.control<DecoderExecutionStatus>("decoder_execution_stop",
       { brainId, storagePath: owner.storagePath, ...(operationId ? { operationId } : {}) });
     await this.recheck(owner, generation); const result = checkedStatus(value, brainId);
     // The flags-only control cannot release retained GPU tensors. Queue exact

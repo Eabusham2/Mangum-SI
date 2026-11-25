@@ -93,7 +93,7 @@ selections remain unchanged. New/unverified devices stay unavailable.
 
 ## Evidence and remaining qualification
 
-- `engine/tests/test_retained_context_capacity.py`:18 new stdlib/inert cases;
+- `tests/engine/test_retained_context_capacity.py`:18 new stdlib/inert cases;
   byte-only simulated GPU adapters, exact AST page/codec/core-policy seams,
   literal main/Python capacity parity, unified aliases, simultaneous
   RAM+VRAM+disk, indivisible pages, pressure, Stop, failed copies, refs and reload.
@@ -104,7 +104,7 @@ selections remain unchanged. New/unverified devices stay unavailable.
   capacity), and real card element props/callbacks. Not a mounted live GPU UI
   or hardware allocation proof. The prior regional allocation assertion is
   updated because storage permission no longer requires compute permission.
-- `engine/tests/test_retained_context_tensors.py`:one separate local check with
+- `tests/engine/test_retained_context_tensors.py`:one separate local check with
   real tiny CPU tensors and bounded safetensor I/O: noncontiguous input, partial
   tails, ordered fragment reads, spill checksum, refs and exact paged restore.
   Activations remain below64 KiB. Torch is deliberately absent from the fixed

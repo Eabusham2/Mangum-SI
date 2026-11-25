@@ -2,7 +2,7 @@
 
 Steer directions are durable presentation history above the composer. Each entry identifies the exact successor input and predecessor turn, shows its actual acceptance or completion state, and can be dismissed without changing the conversation or learned state. The original human task and its published reply remain intact.
 
-This implements the compact direction history requested in `REQUEST_VERBATIM.md` line 187 and the later instruction that revising an applied direction creates a new direction. Pending queue drafts remain editable in the existing queue. Applied source content and receipts are immutable.
+Revising an applied direction creates a new direction. Pending queue drafts remain editable in the existing queue. Applied source content and receipts are immutable.
 
 ## Stored source and actual states
 

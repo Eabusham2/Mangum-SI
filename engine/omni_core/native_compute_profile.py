@@ -44,8 +44,10 @@ def native_projection_tensor_budget(activity_rows: int, input_features: int, out
         "integerConcatenationBytes": samples * outputs * 8,
         "floatingOutputWorkingBytes": samples * outputs * 4 * 2,
         "quantizationWorkingBytes": samples * width * 4 * 2,
-        # Metal's three int32 dispatch fields; safe extra allowance on CPU.
-        "backendDescriptorBytes": 12,
+        # Keep the three int32 ordinary fields (12B) while an optional exact
+        # matrix variant binds five Python int64 scalars (40B). Round their
+        # simultaneous 52B control payload up; harmless allowance on CPU.
+        "backendDescriptorBytes": 64,
     }
     values["sampleTensorBytes"] = sum(values[key] for key in (
         "inputActivityBytes", "packedSignBytes", "connectionStateBytes", "weightScaleBytes"))

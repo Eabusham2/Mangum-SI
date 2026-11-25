@@ -1,7 +1,10 @@
 import type { EvolutionRun, EvolutionStartRequest } from "./types";
 import { normalizeCompatibleArchitectureMutation } from "./architectureMutation";
+import { validateWeightPatch } from "./weightSpace";
+import { validateNapRequest } from "./nap";
+import { validateAutonomousPracticeRequest } from "./autonomousPractice";
 
-export type NativeCandidateKind = "neural" | "data" | "substrate" | "architecture";
+export type NativeCandidateKind = "neural" | "data" | "substrate" | "architecture" | "weights";
 export type NativeCandidateToolState = "queued" | "waiting-load" | "waiting-boundary" | "running" | "stopping" | "complete" | "failed" | "cancelled" | "uncertain" | "dormant";
 export interface NativeCandidateToolJob {
   format: "omni-native-candidate-tool-job";
@@ -28,12 +31,12 @@ export interface NativeCandidateToolJob {
   /** Historical request/result evidence, not a copied live grant. */
   liveAuthorityPersisted: false;
 }
-export const NATIVE_CANDIDATE_KINDS: readonly NativeCandidateKind[] = ["neural", "data", "substrate", "architecture"];
+export const NATIVE_CANDIDATE_KINDS: readonly NativeCandidateKind[] = ["neural", "data", "substrate", "architecture", "weights"];
 export function isNativeCandidateKind(value: unknown): value is NativeCandidateKind {
   return typeof value === "string" && NATIVE_CANDIDATE_KINDS.includes(value as NativeCandidateKind);
 }
 const fields = new Set(["candidateKind", "objective", "recursive", "parentCandidateId", "texts", "sourceIds", "epochs", "learningRate",
-  "latentReplay", "objectives", "provenance", "architectureChange", "addExperts", "geometryHoldouts"]);
+  "latentReplay", "nap", "practice", "objectives", "provenance", "architectureChange", "addExperts", "geometryHoldouts", "weightPatch"]);
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be typed data.`);
   return value as Record<string, unknown>;
@@ -72,14 +75,24 @@ export function nativeCandidateToolRequest(brainId: string, input: Record<string
   if (!isNativeCandidateKind(input.candidateKind)) throw new Error("Select an explicit native candidate kind.");
   if (Object.keys(input).some(key => !fields.has(key))) throw new Error("Unknown/native-incompatible candidate operand; source edits/worktree/tests are not a native proposal.");
   if (typeof input.objective !== "string" || !input.objective.trim() || input.objective.includes("\0")) throw new Error("An exact native candidate objective is required.");
-  for (const field of ["recursive", "latentReplay"] as const) if (input[field] !== undefined && typeof input[field] !== "boolean") throw new Error(`${field} must be boolean.`);
+  for (const field of ["recursive", "latentReplay", "nap", "practice"] as const) if (input[field] !== undefined && typeof input[field] !== "boolean") throw new Error(`${field} must be boolean.`);
   if (input.parentCandidateId !== undefined && (typeof input.parentCandidateId !== "string" || !input.parentCandidateId || input.parentCandidateId.includes("\0"))) throw new Error("Invalid native parent candidate identity.");
   const request: EvolutionStartRequest & { candidateKind: NativeCandidateKind } = { brainId, objective: input.objective, candidateKind: input.candidateKind };
+  if (input.candidateKind === "weights") {
+    for (const field of ["texts", "sourceIds", "epochs", "learningRate", "latentReplay", "architectureChange", "addExperts", "geometryHoldouts"]) {
+      if (Object.hasOwn(input, field)) throw new Error("Direct weight patches cannot silently mix training or architecture changes.");
+    }
+    request.weightPatch = validateWeightPatch(input.weightPatch, brainId);
+  } else if (Object.hasOwn(input, "weightPatch")) {
+    throw new Error("A direct weight patch requires a weights candidate.");
+  }
   for (const field of ["texts", "sourceIds", "objectives"] as const) { const value = strings(input[field], field); if (value !== undefined) request[field] = value; }
   const epochs = positive(input.epochs, "epochs", true), learningRate = positive(input.learningRate, "learningRate");
   if (epochs !== undefined) request.epochs = epochs; if (learningRate !== undefined) request.learningRate = learningRate;
   if (input.recursive !== undefined) request.recursive = input.recursive as boolean;
   if (input.latentReplay !== undefined) request.latentReplay = input.latentReplay as boolean;
+  if (input.nap !== undefined) request.nap = input.nap as boolean;
+  if (input.practice !== undefined) request.practice = input.practice as boolean;
   if (input.parentCandidateId !== undefined) request.parentCandidateId = input.parentCandidateId as string;
   if (input.provenance !== undefined) request.provenance = structuredClone(record(input.provenance, "Declared provenance"));
   if (input.architectureChange !== undefined || input.addExperts !== undefined) {
@@ -89,7 +102,7 @@ export function nativeCandidateToolRequest(brainId: string, input: Record<string
   }
   if (input.candidateKind === "architecture" && !request.architectureChange) throw new Error("A native architecture proposal requires an explicit typed change.");
   if (input.geometryHoldouts !== undefined) {
-    if (input.candidateKind !== "architecture") throw new Error("Geometry holdouts require an architecture candidate.");
+    if (input.candidateKind !== "architecture" && request.nap !== true) throw new Error("Geometry holdouts require an architecture or Nap candidate.");
     const value = record(input.geometryHoldouts, "Geometry holdouts");
     if (Object.keys(value).some(key => !["token", "modality", "tool"].includes(key))) throw new Error("Unknown geometry holdout category.");
     const normalized: NonNullable<EvolutionStartRequest["geometryHoldouts"]> = { token: [], modality: [], tool: [] };
@@ -112,6 +125,8 @@ export function nativeCandidateToolRequest(brainId: string, input: Record<string
     request.geometryHoldouts = normalized;
   }
   if (request.candidateKind === "data" && !request.texts?.length && !request.sourceIds?.length && request.latentReplay !== true) throw new Error("A data candidate requires exact source evidence or explicit latent replay.");
+  validateNapRequest(request);
+  validateAutonomousPracticeRequest(request);
   return request;
 }
 

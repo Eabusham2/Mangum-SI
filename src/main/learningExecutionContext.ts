@@ -1,6 +1,8 @@
 import type { ToolExecutionResult, ToolInvocation } from "../shared/types";
 import type { WebLearningPolicy } from "../shared/learning";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
+import type { BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
+import type { VoiceTranscriptSource } from "../shared/voiceTranscript";
 
 /** Host-owned correlation. This is never read from generated tool arguments. */
 export interface LearningExecutionContext {
@@ -13,6 +15,8 @@ export interface LearningExecutionContext {
   observe(invocation: ToolInvocation, result: ToolExecutionResult): Promise<void>;
 }
 
+export type AwaitNativeCandidateReplyCommit = (signal: AbortSignal) => Promise<void>;
+
 export interface ToolExecutionContext {
   /** Stable controller event identity, separate from one approval attempt. */
   actionEventId: string;
@@ -24,5 +28,12 @@ export interface ToolExecutionContext {
   mcpAppViewId?: string;
   /** Live main-owned extension lease; never generated operands or persisted grants. */
   originAuthority?: HostActionOriginAuthority;
+  /** Main's external-agent gateway only; never a tool argument. */
+  helperAgentId?: string;
+  bestWorkDeferredEffect?: BestWorkDeferredEffect;
+  /** Main-owned live gate; the job receipt is allowed before the parent reply, its work is not. */
+  awaitNativeCandidateReplyCommit?: AwaitNativeCandidateReplyCommit;
+  /** Exact current raw-mic owner; never an operand, remote agent or delegated tool grant. */
+  currentVoiceTranscriptSource?: () => VoiceTranscriptSource;
   learning?: LearningExecutionContext;
 }

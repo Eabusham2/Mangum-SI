@@ -7,6 +7,7 @@ import { BrainService } from "../src/main/brainService";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 import { GIB, MIB, ResourcePlanner } from "../src/main/resourcePlanner";
 import { DEFAULT_CONFIG } from "../src/shared/types";
+import { requireOutputRamOnlyConfiguration } from "../src/main/resourceConfigurationGuard";
 
 function checkpointBytes(name: string, size: number): Buffer {
   const prefix = Buffer.alloc(8); prefix.writeBigUInt64LE(248n);
@@ -15,6 +16,27 @@ function checkpointBytes(name: string, size: number): Buffer {
 }
 
 describe("resource configuration wiring", () => {
+  it("keeps pending-output RAM recovery separate from context, device and storage replacements", () => {
+    const current = { ...DEFAULT_CONFIG, deviceResources: { version: 1 as const, allowStorageSpill: true,
+      autoIncreaseStorage: false, storageDirectories: [], allocations: [
+        { deviceId: "ram:system", enabled: true, mode: "manual" as const, percent: 40, autoIncrease: false },
+        { deviceId: "gpu:0", enabled: true, mode: "manual" as const, percent: 50, autoIncrease: false }
+      ] } };
+    const increase = { ...current, systemRamMode: "manual" as const, systemRamSharePercent: 60,
+      deviceResources: { ...current.deviceResources, allocations: current.deviceResources.allocations.map(value =>
+        value.deviceId === "ram:system" ? { ...value, percent: 60 } : value) } };
+    expect(() => requireOutputRamOnlyConfiguration(current, increase)).not.toThrow();
+    for (const patch of [{ contextWindowTokens: current.contextWindowTokens + 1 }, { name: "Different" },
+      { storagePoolBytes: current.storagePoolBytes + 1 }, { bestWorkEnabled: !current.bestWorkEnabled },
+      { deviceResources: { ...increase.deviceResources, allocations: increase.deviceResources.allocations.map(value =>
+        value.deviceId === "gpu:0" ? { ...value, percent: 60 } : value) } },
+      { deviceResources: { ...increase.deviceResources, autoIncreaseStorage: true } },
+      { deviceResources: { ...increase.deviceResources, allocations: increase.deviceResources.allocations.map(value =>
+        value.deviceId === "ram:system" ? { ...value, autoIncrease: true } : value) } }]) {
+      expect(() => requireOutputRamOnlyConfiguration(current, { ...increase, ...patch })).toThrow(/RAM ceiling increase only/);
+    }
+  });
+
   let temporaryRoot: string;
   let repository: BrainRepository;
 
@@ -99,7 +121,7 @@ describe("resource configuration wiring", () => {
       { hardwareTier: "gpu" }
     );
     expect(plan.resources.systemRamMode).toBe("auto");
-    expect(plan.resources.autoSystemRamSharePercent).toBe(75);
+    expect(plan.resources.autoSystemRamSharePercent).toBe(60);
     expect(plan.offload.benchmark.storageBytesPerSecond).toBe(
       roundedStorageRate
     );
@@ -182,6 +204,9 @@ describe("resource configuration wiring", () => {
     // This case covers an already explicitly loaded runtime's policy update;
     // the lifecycle suite separately proves the offline path does not load.
     vi.spyOn(service.instanceLifecycle, "isLoaded").mockReturnValue(true);
+    // Resource planning is the subject here. Do not launch an unawaited
+    // background evidence drain against the fixture during its teardown.
+    vi.spyOn(service, "selectCompletedActionLearningOwner").mockImplementation(() => undefined);
     const brain = await repository.create({
       ...DEFAULT_CONFIG,
       name: "Preflighted resource mind"

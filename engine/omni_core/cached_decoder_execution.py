@@ -11,7 +11,9 @@ import threading
 import uuid
 import weakref
 
-from .whole_path_execution import WholePathRecorder, digest, select_whole_path_candidate
+from .whole_path_execution import WholePathRecorder, digest, select_issued_whole_path, select_whole_path_candidate
+from .native_speed_calibration import calibration_rounds, reservation_samples
+from .native_speed_profiles import prepare_speed_profile, record_speed_profile, speed_profile_selector
 from .whole_path_scheduler import qualification_allowed
 
 WORK_KIND = "native.decoder.cached-next-token-sampling"
@@ -176,9 +178,11 @@ class CachedDecoderExecution:
                         or not self.ops.frontier_unchanged(frontier, self.owner_session)):
                     raise RuntimeError("original learned/cache/input/RNG frontier changed")
             current()
-            with self.ops.calibration_reservation(self._samples, len(self._review["candidates"])), self.ops.pure_scope(private_stop):
-                for sample in range(-1, self._samples):
-                    for index, candidate in enumerate(self._review["candidates"]):
+            profile = prepare_speed_profile(self.ops, frontier, self._review, self._review["candidates"])
+            with self.ops.calibration_reservation(reservation_samples(self._samples), len(self._review["candidates"])), self.ops.pure_scope(private_stop):
+                for sample, ordered in calibration_rounds(self._review["candidates"], self._review["currentCandidate"], self._samples,
+                        preferred_plan_sha=None if profile is None else profile.preferred_plan_sha):
+                    for index, candidate, calibration in ordered:
                         current()
                         with self._lock:
                             self._progress = {"candidate": index + 1, "candidates": len(self._review["candidates"]),
@@ -204,6 +208,7 @@ class CachedDecoderExecution:
                                 status="cancelled" if failure and (isinstance(failure, InterruptedError) or private_stop.is_set()) else "failed" if failure else "completed",
                                 error=type(failure).__name__ if failure else None)
                         receipt["exactCacheSamplingEquality"] = exact
+                        receipt["calibration"] = calibration
                         receipt["actualOutputContractSha256"] = None if trial is None else trial.contract
                         receipt["receiptSha256"] = digest({key: value for key, value in receipt.items() if key != "receiptSha256"})
                         self.ops.append_receipt(job, {"phase": "warmup" if sample < 0 else "measured",
@@ -218,16 +223,17 @@ class CachedDecoderExecution:
                             else: trial.close()
                         if failure is not None: raise failure
                 with self._lock: self._progress["stage"] = "selecting"
-                decision = select_whole_path_candidate(self.ops.receipts(job), identity=identity,
+                decision = select_issued_whole_path(self.ops.receipts(job), selector=speed_profile_selector(profile, select_whole_path_candidate),
+                    issued=(issued_head, issued_count), identity=identity,
                     current_candidate=self.primitive(self._review["currentCandidate"]),
                     verify_receipt=lambda row: row["observerId"] == self.recorder.observer_id, minimum_samples=self._samples)
-                if self.ops.receipt_head(job) != (issued_head, issued_count): raise RuntimeError("cached evidence custody head differs")
                 current()
                 if decision["decision"] == "propose-at-quiescence":
                     target = next(item for item in self._review["candidates"] if item["planSha256"] == decision["proposedCandidate"]["planSha256"])
                     if self.ops.auto_allowed(target):
                         chosen = retained.pop(target["planSha256"])
                         self._selected = copy.deepcopy(target)
+                record_speed_profile(profile, decision, self._selected if chosen is not None else self._review["currentCandidate"])
                 self.ops.append_receipt(job, {"phase": "selection", "operationId": operation,
                     "comparison": decision, "exactCacheSamplingRequired": True})
             # Private scopes have ended before the genuine world/cancel boundary.

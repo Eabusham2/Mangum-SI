@@ -6,8 +6,8 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, readFile, readdir } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import type { BrainStorageOperationHooks } from "./brainStorageOperations";
@@ -15,10 +15,20 @@ import { assertSafeArchivePath, streamFileSha256, type StreamingZipSource } from
 import { copyMutableFileIsolated, snapshotMutableSqliteIsolated, writeMutableFileIsolated } from "./mutableFileIsolation";
 import { collectConnectedExecutionInputs, validateConnectedExecutionArchive } from "./connectedExecutionPortability";
 import { sqliteFilename } from "./sqliteFilename";
+import { validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
+import { validateBasicConnectedArchitectureDescriptor, type BasicConnectedArchitectureDescriptor,
+  type BasicConnectedRegionData } from "./basicConnectedArchitecture";
+import { assertBasicConnectedBirthData, verifyBasicMssRoleFile } from "./basicCheckpoint";
+import { basicIdentityLinks, readBasicIdentityTransport } from "./basicIdentityTransport";
+import { basicCatalogDataDigest, readWholeBrainCatalogMetadata, admitWholeBrainCatalogMemory,
+  type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
+import { canonicalNativeJsonMember, omitNativeJsonObjectMember } from "./nativeJsonValues";
+import { verifyPortableReplaySqlite } from "./portableReplayIntegrity";
 
 const FORMAT = "omni-connected-dependency-archive";
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const BASIC_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const hash = (value: Uint8Array | string): string => createHash("sha256").update(value).digest("hex");
 const fileHash = async (path: string, signal?: AbortSignal): Promise<string> => {
   const digest = createHash("sha256");
@@ -42,7 +52,12 @@ export interface ConnectedArchive {
   /** Keys are validated logical paths relative to an instance, never host paths. */
   files: Map<string, StreamingZipSource>;
 }
-export interface ConnectedArchiveScope { engine: string; metadata: unknown }
+type BasicFileResolver = (relative: string) => Promise<StreamingZipSource | undefined>;
+export interface ConnectedArchiveScope {
+  engine: string; metadata: unknown;
+  /** Main-owned actual Root tree or extracted entries, never a JSON proof flag. */
+  resolveBasicFile?: BasicFileResolver;
+}
 export interface ConnectedSourceScope extends ConnectedArchiveScope { sourceEngine: string }
 type SubstrateCollector = (engine: string, prefix: string, metadata: unknown, signal?: AbortSignal) =>
   Promise<{ sources: StreamingZipSource[] } | undefined>;
@@ -149,6 +164,132 @@ async function sourceBytes(source: StreamingZipSource): Promise<Buffer> {
   return source.contents ? Buffer.from(source.contents) : readFile(source.sourcePath!);
 }
 
+async function admittedArchiveJson(source: StreamingZipSource, expected: DependencyDescriptor,
+  options: WholeBrainCatalogReadOptions): Promise<Record<string, unknown>> {
+  if (source.sourcePath) return record((await readWholeBrainCatalogMetadata(source.sourcePath, options, expected)).value);
+  await admitWholeBrainCatalogMemory(options, expected.bytes * 8 + 65536, "Basic archived metadata scratch");
+  const raw = Buffer.from(source.contents!);
+  if (raw.byteLength !== expected.bytes || hash(raw) !== expected.sha256) throw new Error("Basic archived metadata changed its original committed bytes.");
+  return record(JSON.parse(raw.toString("utf8")));
+}
+
+function basicArchiveDescriptor(metadata: Record<string, unknown>) {
+  const config = metadata.config;
+  if (!config || typeof config !== "object" || Array.isArray(config)) return undefined;
+  const value = (config as Record<string, unknown>).native_architecture;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const version = (value as Record<string, unknown>).formatVersion;
+  return version === 6 ? validateBasicNativeArchitectureDescriptor(value)
+    : version === 7 ? validateBasicConnectedArchitectureDescriptor(value) : undefined;
+}
+
+/** Actual selected MSS FILE closure. This authenticates transport bytes, not
+ * a fresh model, a genesis replay, or a neural Source/availability grant. */
+async function basicMssClosure(metadata: Record<string, unknown>, resolveFile: BasicFileResolver,
+  options: WholeBrainCatalogReadOptions, rootExpected?: DependencyDescriptor) {
+  const descriptor = basicArchiveDescriptor(metadata);
+  if (!descriptor) throw new Error("Basic archive MSS requires its actual architecture6/7 descriptor.");
+  const stamps: Array<{ path: string; identity: string; real: string }> = [];
+  const buffers: Array<{ source: StreamingZipSource; sha256: string }> = [];
+  const files = new Map<string, StreamingZipSource>();
+  const stamp = (value: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) =>
+    [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(":");
+  const file = async (path: string): Promise<StreamingZipSource> => {
+    assertSafeArchivePath(path); options.signal?.throwIfAborted();
+    let source = files.get(path);
+    if (!source) {
+      source = await resolveFile(path);
+      if (!source || source.sourcePath === undefined && source.contents === undefined) throw new Error("Basic selected archive FILE is missing: " + path);
+      if (source.sourcePath !== undefined) {
+        const info = await lstat(source.sourcePath, { bigint: true });
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error("Basic archive source is not an actual regular FILE.");
+        stamps.push({ path: source.sourcePath, identity: stamp(info), real: await realpath(source.sourcePath) });
+      }
+      files.set(path, source);
+    }
+    return source;
+  };
+  const json = async (path: string, expected?: unknown, expectedBytes?: number) => {
+    if (expected !== undefined && (typeof expected !== "string" || !HASH.test(expected))) throw new Error("Basic selected JSON has another raw SHA.");
+    const source = await file(path);
+    if (source.sourcePath !== undefined) {
+      const info = await lstat(source.sourcePath);
+      if (expectedBytes !== undefined && info.size !== expectedBytes) throw new Error("Basic selected JSON changed its committed FILE extent.");
+      return readWholeBrainCatalogMetadata(source.sourcePath, options,
+        expected === undefined ? undefined : { bytes: info.size, sha256: expected as string });
+    }
+    if (expectedBytes !== undefined && source.contents!.byteLength !== expectedBytes) throw new Error("Basic selected JSON changed its committed buffer extent.");
+    await admitWholeBrainCatalogMemory(options, source.contents!.byteLength * 8 + 65536, "Basic archive JSON scratch");
+    const raw = Buffer.from(source.contents!);
+    if (expected !== undefined && hash(raw) !== expected) throw new Error("Basic archive JSON changed its actual selected raw bytes.");
+    buffers.push({ source, sha256: hash(raw) });
+    return { raw, value: JSON.parse(raw.toString("utf8")) as unknown };
+  };
+  const actualRoot = await json("brain.json", rootExpected?.sha256, rootExpected?.bytes);
+  if (canonical(actualRoot.value) !== canonical(metadata)) throw new Error("Basic archive Root differs from its actual selected FILE.");
+  if (descriptor.formatVersion === 7) {
+    const connected = record(metadata.connected_regions);
+    const raw = canonicalNativeJsonMember(actualRoot.raw.toString("utf8"), "connected_regions");
+    if (connected.sha256 !== descriptor.connectedDescriptorSha256 || hash(omitNativeJsonObjectMember(raw, "sha256")) !== connected.sha256)
+      throw new Error("Basic7 archive connected descriptor differs from its actual raw Root bytes.");
+  }
+  const pointer = record(metadata.mutable_state), generationId = pointer.activeGeneration;
+  const pointerKeys = ["format", "formatVersion", "activeGeneration", "contentSha256", "generationManifest", "generationManifestSha256", "replayCount"];
+  if (Object.keys(pointer).length !== pointerKeys.length || pointerKeys.some(key => !Object.hasOwn(pointer, key))
+    || pointer.format !== "omni-mutable-state" || pointer.formatVersion !== 1 || typeof generationId !== "string" || !HASH.test(generationId)
+    || pointer.contentSha256 !== generationId || pointer.generationManifest !== `generations/${generationId}/manifest.json`
+    || typeof pointer.generationManifestSha256 !== "string" || !HASH.test(pointer.generationManifestSha256)
+    || !Number.isSafeInteger(pointer.replayCount) || Number(pointer.replayCount) < 0)
+    throw new Error("Basic archive lost its exact selected immutable MSS pointer.");
+  const selected = await json("state/" + pointer.generationManifest, pointer.generationManifestSha256), generation = record(selected.value);
+  const body = canonicalNativeJsonMember(`{"body":${omitNativeJsonObjectMember(selected.raw.toString("utf8"), "contentSha256")}}`, "body");
+  const saved = record(generation.metadata), domain = record(metadata.basicNativeDomain);
+  if (hash(body) !== generationId || generation.contentSha256 !== generationId || generation.format !== "omni-mutable-state"
+    || generation.formatVersion !== 1 || generation.brainId !== metadata.brain_id || generation.safeTensorOnly !== true || generation.transactional !== true
+    || domain.sourceId !== metadata.brain_id || basicCatalogDataDigest(saved.basicNativeDomain) !== basicCatalogDataDigest(domain)
+    || basicCatalogDataDigest(saved.basicLearning) !== basicCatalogDataDigest(domain.learningHead)
+    || basicCatalogDataDigest(metadata.basicLearning) !== basicCatalogDataDigest(domain.learningHead)
+    || basicCatalogDataDigest(saved.basicBirth) !== basicCatalogDataDigest(metadata.basicBirth))
+    throw new Error("Basic archive Root/MSS selected domain, head, birth or raw/content hash differs.");
+  if (descriptor.formatVersion === 7) assertBasicConnectedBirthData(metadata.basicBirth, descriptor);
+  // Resolve the existing identity reader's exact finite paths to the same
+  // actual archive FILEs. Original role headers retain their genuine sourceId.
+  const identityPaths = new Map<string, string>();
+  for (const value of basicIdentityLinks(metadata)) {
+    const root = record(value.sourceRoot);
+    for (const path of [String(root.path), "state/" + record(value.sourceState).generationManifest,
+      "state/" + record(value.targetState).generationManifest]) {
+      const source = await file(path);
+      if (!source.sourcePath) throw new Error("Basic identity provenance needs its actual immutable FILE.");
+      identityPaths.set(path, source.sourcePath);
+    }
+  }
+  const identity = await readBasicIdentityTransport("", metadata, generation, { ...options, resolvePath: path => {
+    const actual = identityPaths.get(path);
+    if (!actual) throw new Error("Basic archive identity reader requested an undeclared original FILE.");
+    return actual;
+  } });
+  const roles = record(generation.roles);
+  if (Object.keys(roles).sort().join(",") !== "core,optimizer,plasticity") throw new Error("Basic MSS archive has another exact role set.");
+  for (const role of ["core", "plasticity", "optimizer"] as const) {
+    const spec = record(roles[role]);
+    if (typeof spec.sha256 !== "string" || !HASH.test(spec.sha256) || spec.path !== `blobs/${spec.sha256}.safetensors`
+      || !Number.isSafeInteger(spec.bytes) || Number(spec.bytes) < 10) throw new Error("Basic archive role lost its immutable selected hash path/extent.");
+    const source = await file("state/" + spec.path);
+    if (!source.sourcePath) throw new Error("Basic canonical roles need their actual extracted immutable FILEs.");
+    await verifyBasicMssRoleFile(dirname(source.sourcePath), metadata, generation, role, source.sourcePath,
+      identity.roleSourceIds[role]!, options);
+  }
+  const replay = await file("state/replay.sqlite3");
+  if (!replay.sourcePath) throw new Error("Basic archive replay needs its actual saved SQLite FILE.");
+  verifyPortableReplaySqlite(replay.sourcePath, generation.replay);
+  if (record(generation.replay).count !== pointer.replayCount) throw new Error("Basic archive replay count differs from the selected MSS pointer.");
+  for (const witness of stamps) if (stamp(await lstat(witness.path, { bigint: true })) !== witness.identity || await realpath(witness.path) !== witness.real)
+    throw new Error("Basic archive original FILE identity changed across actual admission callbacks.");
+  for (const witness of buffers) if (hash(witness.source.contents!) !== witness.sha256) throw new Error("Basic archive original JSON bytes changed across callbacks.");
+  return { descriptor, generation };
+}
+
 async function addFile(archive: ConnectedArchive, path: string, source: StreamingZipSource, signal?: AbortSignal): Promise<void> {
   safeDependencyPath(path);
   signal?.throwIfAborted();
@@ -177,10 +318,12 @@ export async function collectConnectedArchive(options: {
   stagingDirectory: string;
   collectSubstrate: SubstrateCollector;
   operation?: BrainStorageOperationHooks;
+  catalogOptions?: WholeBrainCatalogReadOptions;
 }): Promise<ConnectedArchive | undefined> {
   const { instanceRoot, scopes, operation } = options;
   if (!scopes.some(scope => record(scope.metadata).connected_regions !== undefined)) return undefined;
   const archive = emptyArchive();
+  const hasBasic = scopes.some(scope => basicArchiveDescriptor(record(scope.metadata))?.formatVersion === 7);
   const add = (path: string, source: StreamingZipSource) => addFile(archive, path, source, operation?.signal);
   await mkdir(options.stagingDirectory, { recursive: true });
   const snapshotSqlite = async (source: string): Promise<string> => {
@@ -268,7 +411,10 @@ export async function collectConnectedArchive(options: {
     if (await exists(join(scope.sourceEngine, ".connected-working-publication.json"))) {
       throw new Error("Recover the unfinished inherited working-page publication before copying this connected checkpoint.");
     }
-    await collectGraphs(scope.sourceEngine, scope.engine, metadata.connected_graph_states);
+    if (basicArchiveDescriptor(metadata)?.formatVersion === 7) {
+      if (metadata.connected_graph_states !== undefined && metadata.connected_graph_states !== null)
+        throw new Error("Basic7 current plain memories cannot be replaced by a legacy graph side-store.");
+    } else await collectGraphs(scope.sourceEngine, scope.engine, metadata.connected_graph_states);
     const collectInputs = async (relative: string): Promise<void> => {
       const sourceDirectory = await inside(scope.sourceEngine, relative);
       for (const entry of await readdir(sourceDirectory, { withFileTypes: true })) {
@@ -316,7 +462,9 @@ export async function collectConnectedArchive(options: {
     }
   };
   for (const [path, source] of archive.files) {
-    if (/^merge\/parents\/.+\/(?:brain|origin)\.json$/.test(path)) collectReferences(JSON.parse((await sourceBytes(source)).toString("utf8")));
+    if (/^merge\/parents\/.+\/(?:brain|origin)\.json$/.test(path)) collectReferences(hasBasic
+      ? await admittedArchiveJson(source, archive.manifest.files[path]!, { ...options.catalogOptions, signal: operation?.signal ?? options.catalogOptions?.signal })
+      : JSON.parse((await sourceBytes(source)).toString("utf8")));
     if (/^merge\/parents\/.+\/activity\/ledger\.sqlite3$/.test(path)) {
       const db = new DatabaseSync(sqliteFilename(source.sourcePath!), { readOnly: true });
       try {
@@ -335,7 +483,9 @@ export async function collectConnectedArchive(options: {
       await add(path, { name: path, sourcePath });
     }
   }
-  await validateConnectedArchive(archive, scopes, operation?.signal);
+  await validateConnectedArchive(archive, scopes.map(scope => ({ ...scope,
+    resolveBasicFile: scope.resolveBasicFile ?? (async path => ({ name: path, sourcePath: await inside(scope.sourceEngine, path) }))
+  })), operation?.signal, options.catalogOptions);
   return archive;
 }
 
@@ -408,7 +558,10 @@ export async function readConnectedArchiveDirectory(root: string, prefix = "conn
  * (Python float canonicalization differs); their referenced file bytes are
  * independently authenticated here, without rewriting those descriptors.
  */
-export async function validateConnectedArchive(archive: ConnectedArchive | undefined, scopes: ConnectedArchiveScope[], signal?: AbortSignal): Promise<void> {
+export async function validateConnectedArchive(archive: ConnectedArchive | undefined, scopes: ConnectedArchiveScope[], signal?: AbortSignal,
+  catalogOptions: WholeBrainCatalogReadOptions = {}): Promise<void> {
+  signal = signal ?? catalogOptions.signal;
+  const readOptions = { ...catalogOptions, signal };
   const connected = scopes.filter(scope => record(scope.metadata).connected_regions !== undefined);
   if (!connected.length) { if (archive) throw new Error("Unconnected engine has undeclared connected dependencies."); return; }
   if (!archive) throw new Error("Connected checkpoint is missing its portable dependency closure.");
@@ -419,15 +572,47 @@ export async function validateConnectedArchive(archive: ConnectedArchive | undef
     if (!source || !descriptor || (expected !== undefined && descriptor.sha256 !== expected)) throw new Error(`Connected dependency is missing or changed: ${path}`);
     return source;
   };
-  const json = async (path: string, expected?: unknown): Promise<Record<string, unknown>> =>
-    record(JSON.parse((await sourceBytes(requireFile(path, expected))).toString("utf8")));
+  const json = async (path: string, expected?: unknown, admitted = false): Promise<Record<string, unknown>> => {
+    const source = requireFile(path, expected);
+    return admitted ? admittedArchiveJson(source, archive.manifest.files[path]!, readOptions)
+      : record(JSON.parse((await sourceBytes(source)).toString("utf8")));
+  };
+  const basicFiles = (engine: string): BasicFileResolver => async path => requireFile(`${engine}/${path}`);
+  const basicRegion = async (metadata: Record<string, unknown>, engine: string, region: Record<string, unknown>, expected: BasicConnectedRegionData) => {
+    const rawRoot = { ...archive.manifest.files[`${engine}/brain.json`]!, sha256: String(region.metadataSha256) };
+    const proof = await basicMssClosure(metadata, basicFiles(engine), readOptions, rawRoot), pointer = record(metadata.mutable_state), domain = record(metadata.basicNativeDomain);
+    const roles = record(proof.generation.roles);
+    if (proof.descriptor.formatVersion !== expected.formatVersion || metadata.brain_id !== expected.sourceId
+      || region.regionId !== expected.regionId || region.parentId !== expected.sourceId || region.metadataSha256 !== expected.metadataSha256
+      || region.neuralSha256 !== expected.completeStateSha256 || pointer.activeGeneration !== expected.stateGeneration
+      || pointer.generationManifestSha256 !== expected.generationManifestSha256 || basicCatalogDataDigest(domain) !== expected.domainSha256
+      || basicCatalogDataDigest(metadata.basicBirth) !== expected.birthSha256 || basicCatalogDataDigest(domain.constructor) !== expected.constructorSha256
+      || record(roles.core).sha256 !== region.coreSha256 || record(roles.plasticity).sha256 !== region.plasticitySha256
+      || canonical(region.config) !== canonical(metadata.config)) throw new Error("Basic retained parent MSS paths/provenance differ from the exact connected constructor.");
+    return proof.descriptor;
+  };
+  const basicOriginClosure = async (metadata: Record<string, unknown>, engine: string): Promise<void> => {
+    const originPath = `${engine}/origin/brain.json`;
+    if (!archive.files.has(originPath)) return;
+    const rawRoot = { ...archive.manifest.files[originPath]! };
+    const origin = await json(originPath, undefined, true), original = basicArchiveDescriptor(origin), current = basicArchiveDescriptor(metadata);
+    if (!original || !current || original.formatVersion !== current.formatVersion || original.sha256 !== current.sha256)
+      throw new Error("Basic parent origin cannot convert or replace its immutable architecture.");
+    await basicMssClosure(origin, basicFiles(`${engine}/origin`), readOptions, rawRoot);
+    if (origin.connected_regions !== undefined) {
+      if (original.formatVersion !== 7) throw new Error("Solo Basic6 cannot substitute a connected origin alias.");
+      await inputAliases(origin.connected_regions, `${engine}/origin`, original);
+    }
+  };
   const checkedParents = new Set<string>();
-  const parentClosure = async (descriptorValue: unknown, root: string): Promise<void> => {
+  const parentClosure = async (descriptorValue: unknown, root: string, basic?: BasicConnectedArchitectureDescriptor): Promise<void> => {
     const descriptor = record(descriptorValue);
     if (descriptor.format !== "omni-connected-native-regions" || descriptor.formatVersion !== 1 || !HASH.test(String(descriptor.sha256)) ||
       !Array.isArray(descriptor.regions) || !descriptor.regions.length || !Array.isArray(descriptor.parents) || descriptor.parents.length < 2) {
       throw new Error("Invalid connected parent descriptor.");
     }
+    if (basic && (basic.connectedDescriptorSha256 !== descriptor.sha256 || basic.regions.length !== descriptor.regions.length
+      || canonical(basic.parents) !== canonical(descriptor.parents))) throw new Error("Basic7 parent closure differs from its immutable constructor ancestry.");
     const indexPath = `${root}merge/parents.jsonl`;
     if (!checkedParents.has(indexPath)) {
       checkedParents.add(indexPath);
@@ -454,7 +639,7 @@ export async function validateConnectedArchive(archive: ConnectedArchive | undef
             })) throw new Error("Connected parent index lost its sealed parent generations.");
             continue;
           }
-          if (!ID.test(String(row.parentId)) || typeof row.path !== "string" || !HASH.test(String(row.sha256)) ||
+          if (!(basic ? BASIC_ID : ID).test(String(row.parentId)) || typeof row.path !== "string" || !HASH.test(String(row.sha256)) ||
             !Number.isSafeInteger(row.bytes) || Number(row.bytes) < 0) throw new Error("Connected parent index path or digest is unsafe.");
           assertSafeArchivePath(row.path);
           const path = `${root}merge/parents/${row.parentId}/${row.path}`;
@@ -466,32 +651,64 @@ export async function validateConnectedArchive(archive: ConnectedArchive | undef
       const marker = await json(`${root}full-merge.json`);
       if (marker.format !== "omni-full-brain-merge" || marker.formatVersion !== 1) throw new Error("Connected host merge provenance is invalid.");
     }
-    const ids = new Set<string>();
-    for (const value of descriptor.regions) {
+    const ids = new Set<string>(), verifiedBasicParents = new Set<string>();
+    for (const [index, value] of descriptor.regions.entries()) {
       const region = record(value);
-      if (!ID.test(String(region.regionId)) || ids.has(String(region.regionId)) || !ID.test(String(region.parentId)) ||
+      if (!(basic ? BASIC_ID : ID).test(String(region.regionId)) || ids.has(String(region.regionId)) || !(basic ? BASIC_ID : ID).test(String(region.parentId)) ||
         region.enginePath !== `merge/parents/${region.parentId}/engine` ||
         ["metadataSha256", "coreSha256", "plasticitySha256", "generationSha256", "neuralSha256"].some(key => !HASH.test(String(region[key])))) {
         throw new Error("Connected immutable parent path or digest is unsafe.");
       }
       ids.add(String(region.regionId));
       const engine = `${root}${region.enginePath}`;
-      const metadata = await json(`${engine}/brain.json`, region.metadataSha256);
-      requireFile(`${engine}/core.safetensors`, region.coreSha256);
-      requireFile(`${engine}/plasticity.safetensors`, region.plasticitySha256);
-      if (metadata.brain_id !== region.parentId) throw new Error("Connected immutable parent identity changed.");
-      if (metadata.connected_regions !== undefined) {
-        await parentClosure(metadata.connected_regions, `${root}merge/parents/${region.parentId}/`);
-        await inputAliases(metadata.connected_regions, engine);
+      let metadata: Record<string, unknown>;
+      if (basic) {
+        // Read the exact hash-bound parent JSON through the admitted reader
+        // before following its selected MSS paths. Do not invent legacy files.
+        metadata = await json(`${engine}/brain.json`, region.metadataSha256, true);
+        const parent = await basicRegion(metadata, engine, region, basic.regions[index]!);
+        verifiedBasicParents.add(String(region.parentId));
+        if (metadata.connected_regions !== undefined) {
+          if (parent.formatVersion !== 7) throw new Error("Solo Basic6 cannot stand in for a connected7 parent.");
+          await parentClosure(metadata.connected_regions, `${root}merge/parents/${region.parentId}/`, parent);
+          await inputAliases(metadata.connected_regions, engine, parent);
+        }
+        await basicOriginClosure(metadata, engine);
+      } else {
+        metadata = await json(`${engine}/brain.json`, region.metadataSha256);
+        if (basicArchiveDescriptor(metadata)) throw new Error("Basic preserved parents require their actual Basic7 connected Root, not a mixed legacy archive.");
+        requireFile(`${engine}/core.safetensors`, region.coreSha256);
+        requireFile(`${engine}/plasticity.safetensors`, region.plasticitySha256);
+        if (metadata.connected_regions !== undefined) {
+          await parentClosure(metadata.connected_regions, `${root}merge/parents/${region.parentId}/`);
+          await inputAliases(metadata.connected_regions, engine);
+        }
       }
+      if (metadata.brain_id !== region.parentId) throw new Error("Connected immutable parent identity changed.");
     }
     const parents = new Set<string>();
     for (const value of descriptor.parents) {
       const parent = record(value);
-      if (!ID.test(String(parent.parentId)) || parents.has(String(parent.parentId)) || !ids.has(String(parent.regionId)) ||
+      if (!(basic ? BASIC_ID : ID).test(String(parent.parentId)) || parents.has(String(parent.parentId)) || !ids.has(String(parent.regionId)) ||
         !HASH.test(String(parent.generationSha256))) throw new Error("Connected parent provenance is invalid.");
       parents.add(String(parent.parentId));
       requireFile(`${root}merge/parents/${parent.parentId}/brain.json`);
+      if (basic && !verifiedBasicParents.has(String(parent.parentId))) {
+        // A complete-state dedup alias retains its OWN history and selected
+        // MSS. Its sourceId/roles need not be the retained region's values.
+        const engine = `${root}merge/parents/${parent.parentId}/engine`;
+        const rawRoot = { ...archive.manifest.files[`${engine}/brain.json`]! };
+        const metadata = await json(`${engine}/brain.json`, undefined, true);
+        if (metadata.brain_id !== parent.parentId) throw new Error("Basic historical alias changed its own saved identity.");
+        const own = await basicMssClosure(metadata, basicFiles(engine), readOptions, rawRoot);
+        if (metadata.connected_regions !== undefined) {
+          if (own.descriptor.formatVersion !== 7) throw new Error("Solo Basic6 cannot replace a connected historical alias.");
+          await parentClosure(metadata.connected_regions, `${root}merge/parents/${parent.parentId}/`, own.descriptor);
+          await inputAliases(metadata.connected_regions, engine, own.descriptor);
+        }
+        await basicOriginClosure(metadata, engine);
+        verifiedBasicParents.add(String(parent.parentId));
+      }
     }
   };
   const graphClosure = async (value: unknown, engine: string, descriptorValue?: unknown): Promise<void> => {
@@ -528,25 +745,36 @@ export async function validateConnectedArchive(archive: ConnectedArchive | undef
       }
     }
   };
-  const inputAliases = async (descriptorValue: unknown, engine: string): Promise<void> => {
+  const inputAliases = async (descriptorValue: unknown, engine: string, basic?: BasicConnectedArchitectureDescriptor): Promise<void> => {
     const descriptor = record(descriptorValue), prefix = `${engine}/connected-inputs/`;
     if (![...archive.files.keys()].some(path => path.startsWith(prefix))) return;
-    for (const value of descriptor.regions as unknown[]) {
+    for (const [index, value] of (descriptor.regions as unknown[]).entries()) {
       const region = record(value);
-      if (region.enginePath !== `merge/parents/${region.parentId}/engine` || !ID.test(String(region.parentId))) {
+      if (region.enginePath !== `merge/parents/${region.parentId}/engine` || !(basic ? BASIC_ID : ID).test(String(region.parentId))) {
         throw new Error("Connected input alias has an unsafe parent path.");
       }
       const path = `${prefix}${region.enginePath}`;
-      const metadata = await json(`${path}/brain.json`, region.metadataSha256);
-      requireFile(`${path}/core.safetensors`, region.coreSha256);
-      requireFile(`${path}/plasticity.safetensors`, region.plasticitySha256);
-      if (metadata.brain_id !== region.parentId) throw new Error("Connected input alias changed parent identity.");
-      if (metadata.connected_regions !== undefined) {
-        await graphClosure(metadata.connected_graph_states, path, metadata.connected_regions);
-        await inputAliases(metadata.connected_regions, path);
+      let metadata: Record<string, unknown>;
+      if (basic) {
+        metadata = await json(`${path}/brain.json`, region.metadataSha256, true);
+        const parent = await basicRegion(metadata, path, region, basic.regions[index]!);
+        if (metadata.connected_regions !== undefined) {
+          if (parent.formatVersion !== 7) throw new Error("Solo Basic6 cannot substitute a connected alias parent.");
+          await inputAliases(metadata.connected_regions, path, parent);
+        }
+      } else {
+        metadata = await json(`${path}/brain.json`, region.metadataSha256);
+        requireFile(`${path}/core.safetensors`, region.coreSha256);
+        requireFile(`${path}/plasticity.safetensors`, region.plasticitySha256);
+        if (metadata.connected_regions !== undefined) {
+          await graphClosure(metadata.connected_graph_states, path, metadata.connected_regions);
+          await inputAliases(metadata.connected_regions, path);
+        }
       }
+      if (metadata.brain_id !== region.parentId) throw new Error("Connected input alias changed parent identity.");
       const originPath = `${path}/origin/brain.json`;
-      if (archive.files.has(originPath)) {
+      if (basic) await basicOriginClosure(metadata, path);
+      else if (archive.files.has(originPath)) {
         const origin = await json(originPath);
         if (origin.connected_regions !== undefined) {
           await graphClosure(origin.connected_graph_states, `${path}/origin`, origin.connected_regions);
@@ -566,12 +794,22 @@ export async function validateConnectedArchive(archive: ConnectedArchive | undef
   sqlite("merge/host-history.sqlite3");
   for (const scope of connected) {
     const metadata = record(scope.metadata);
-    await parentClosure(metadata.connected_regions, "");
-    await graphClosure(metadata.connected_graph_states, scope.engine, metadata.connected_regions);
-    await inputAliases(metadata.connected_regions, scope.engine);
+    const basic = basicArchiveDescriptor(metadata);
+    if (basic) {
+      if (basic.formatVersion !== 7 || !scope.resolveBasicFile) throw new Error("Connected Basic Root requires its actual7 selected MSS FILE resolver.");
+      if (metadata.connected_graph_states !== undefined && metadata.connected_graph_states !== null)
+        throw new Error("Basic7 plain current memories cannot be replaced by legacy graph sidecars.");
+      await basicMssClosure(metadata, scope.resolveBasicFile, readOptions);
+      await parentClosure(metadata.connected_regions, "", basic);
+      await inputAliases(metadata.connected_regions, scope.engine, basic);
+    } else {
+      await parentClosure(metadata.connected_regions, "");
+      await graphClosure(metadata.connected_graph_states, scope.engine, metadata.connected_regions);
+      await inputAliases(metadata.connected_regions, scope.engine);
+    }
     await validateConnectedExecutionArchive(metadata, scope.engine, (path) => archive.files.get(path));
     if (metadata.connected_runtime_adoption !== undefined) sqlite(`${scope.engine}/connected-runtime.sqlite3`);
-    if (scope.engine === "engine/origin") requireFile(`${scope.engine}/connected-origin.json`);
+    if (scope.engine === "engine/origin" && !basic) requireFile(`${scope.engine}/connected-origin.json`);
   }
   for (const [path, descriptor] of Object.entries(archive.manifest.files)) {
     if (/^merge\/(?:shared-blobs|blobs)\/[a-f0-9]{64}$/.test(path) && path.split("/").at(-1) !== descriptor.sha256) {
