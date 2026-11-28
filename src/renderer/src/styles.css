@@ -2024,6 +2024,18 @@ textarea:focus-visible,
   outline-offset: 2px;
 }
 
+/* Keep the caret and active control, but don't paint a click as keyboard focus.
+   Selection controls and menu options keep their own focus and selected styles. */
+:root[data-pointer-focus] :is(
+  button, summary, [role="button"], .message-stream, .composer > textarea, .side-chat-composer textarea
+):not(:where(
+  [aria-pressed], [aria-selected], [aria-checked], [role="tab"], [role="option"],
+  [role^="menuitem"], [role="radio"], [role="checkbox"], [role="switch"],
+  [role="menu"] *, [role="listbox"] *, .composer__attach-options button, .library-export-option
+)):focus-visible {
+  outline: none;
+}
+
 /* Chrome at a clipped viewport edge cannot paint a positive-offset ring.
    Keep edge controls keyboard-visible in every theme without changing their
    measured box or selected-state geometry. */
@@ -7374,7 +7386,7 @@ textarea:focus-visible,
   box-shadow: 0 -8px 35px rgba(8, 8, 13, 0.7), 0 10px 28px rgba(0, 0, 0, 0.18);
 }
 
-.composer:focus-within {
+:where(:root:not([data-pointer-focus])) .composer:has(> textarea:focus-visible) {
   border-color: rgba(156, 132, 246, 0.36);
   box-shadow: 0 -8px 35px rgba(8, 8, 13, 0.7), 0 0 0 3px rgba(119, 90, 218, 0.05);
 }

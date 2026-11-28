@@ -28,6 +28,7 @@ import { LinkedVaultAccess } from "./LinkedVaultAccess";
 import { PermissionGroups } from "./PermissionGroups";
 import { permissionToolLabel } from "./permissionGrouping";
 import { useAppSettings } from "./useAppSettings";
+import { usePointerFocusStyles } from "./usePointerFocusStyles";
 import { DesktopUpdateControls } from "./DesktopUpdateControls";
 import { DictationPreferencesContext, DictationShortcutSetting } from "./DictationPreferences";
 import { useComposerDictation } from "./useComposerDictation";
@@ -10475,6 +10476,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
 
 /** One native window/appearance owner; retained sessions are presentation peers. */
 export function App() {
+  usePointerFocusStyles();
   const demo = !window.omni;
   const [onboardingOpen, setOnboardingOpen] = useState(() => shouldOfferOnboarding(localTutorialStorage()));
   const [personalizationOpen, setPersonalizationOpen] = useState(false);

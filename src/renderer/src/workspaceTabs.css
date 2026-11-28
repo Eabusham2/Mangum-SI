@@ -6,7 +6,6 @@
 .workspace-tabs-toolbar button { min-height: 26px; border-radius: 5px; font-size: 11px; padding: 2px 8px; }
 .workspace-tabs-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .workspace-pane-chrome { position: absolute; pointer-events: none; border: 1px solid var(--border); }
-.workspace-pane-chrome.is-focused { border-color: color-mix(in srgb, var(--accent, #9b87f5) 55%, var(--border)); }
 .workspace-pane-tabbar { height: var(--workspace-tab-h); display: flex; align-items: stretch; overflow: auto hidden; pointer-events: auto; background: var(--bg-1, var(--bg-0)); padding: 3px 3px 0; gap: 2px; }
 .workspace-tab { display: flex; align-items: center; flex: 0 1 200px; min-width: 75px; border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0; }
 .workspace-tab.is-active { border-color: var(--border); background: var(--bg-0); }

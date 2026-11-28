@@ -3,6 +3,7 @@ import type { SideChatApi, SideChatDock as Dock, SideChatSnapshot, SideChatWindo
 import { Icon } from "./icons";
 import { DictationMicButton } from "./DictationMicButton";
 import { useComposerDictation } from "./useComposerDictation";
+import { usePointerFocusStyles } from "./usePointerFocusStyles";
 import "./sideChat.css";
 
 type Placement = Dock | "float";
@@ -204,6 +205,7 @@ function SideChatPanel({ snapshot, api, placement, setPlacement, drag, resize }:
 }
 
 export function SideChatDetachedWindow({ api, id }: { api?: SideChatApi; id: string }) {
+  usePointerFocusStyles();
   const snapshot = useSideSnapshot(api, id, true);
   return snapshot && api ? <SideChatPanel snapshot={snapshot} api={api} placement="detached" /> :
     <p role="status">Waiting for the temporary side chat…</p>;
