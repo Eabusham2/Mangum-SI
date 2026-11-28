@@ -14,21 +14,23 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
   const presentation = useWorkspacePresentation();
   const [state, setState] = useState<InstanceLifecycleState>();
   const [fit, setFit] = useState<InstanceLoadFit>();
-  const [open, setOpen] = useState(false), [waiting, setWaiting] = useState(false), [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false), [waiting, setWaiting] = useState<false | "automatic" | "explicit">(false), [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null), generation = useRef(0), stateCallback = useRef(onState);
   const latestState = useRef<InstanceLifecycleState | undefined>(undefined);
-  const loadRef = useRef<() => Promise<void>>(async () => undefined);
+  const loadRef = useRef<(intent: "automatic" | "explicit") => Promise<void>>(async () => undefined);
   const title = useId(); stateCallback.current = onState;
   const accept = (next: InstanceLifecycleState) => {
     if (next.brainId !== brainId || latestState.current && next.revision < latestState.current.revision) return;
     latestState.current = next; setState(next); stateCallback.current(next);
   };
-  loadRef.current = async () => {
-    if (!api || busy) return;
+  loadRef.current = async (intent) => {
+    const current = latestState.current ?? state;
+    if (!api || busy || intent === "automatic" && current?.explicitResumeRequired === true) return;
     const currentGeneration = generation.current; setBusy(true); setError("");
     try {
-      const next = await api.load({ brainId, ...(state?.resume ? { expectedCheckpointId: state.resume.checkpointId } : {}) });
+      const next = await api.load({ brainId, ...(current?.resume ? { expectedCheckpointId: current.resume.checkpointId } : {}),
+        ...(intent === "automatic" ? { automatic: true } : {}) });
       if (generation.current !== currentGeneration) return;
       accept(next);
       if (next.phase === "loaded") { setWaiting(false); setOpen(false); }
@@ -45,6 +47,7 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
       if (latestState.current && next.revision < latestState.current.revision) return;
       latestState.current = next; setState(next); stateCallback.current(next);
       if (next.resumeCompatibility?.compatible === false) setWaiting(false);
+      else if (next.explicitResumeRequired === true) setWaiting(value => value === "automatic" ? false : value);
     };
     const unsubscribe = api.onLifecycle(update);
     const refresh = async (initial: boolean) => {
@@ -53,7 +56,7 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
         if (currentGeneration !== generation.current) return;
         update(next);
         if (initial && next.phase !== "loaded" && !(next.phase === "suspended" && next.learnedRuntimeResident)) {
-          setOpen(true); setWaiting(next.autoLoad && next.resumeCompatibility?.compatible !== false);
+          setOpen(true); setWaiting(next.autoLoad && next.resumeCompatibility?.compatible !== false && next.explicitResumeRequired !== true ? "automatic" : false);
         }
       } catch (reason) { if (currentGeneration === generation.current) setError(reason instanceof Error ? reason.message : "Lifecycle status is unavailable."); }
       finally { if (currentGeneration === generation.current) timer = window.setTimeout(() => void refresh(false), 2500); }
@@ -76,7 +79,7 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
         const next = await api.loadFit(brainId);
         if (!active) return;
         setFit(next); setError("");
-        if (waiting && next.allowed) await loadRef.current();
+        if (waiting && next.allowed) await loadRef.current(waiting);
       } catch (reason) { if (active) setError(reason instanceof Error ? reason.message : "Live fit check is unavailable."); }
       finally { if (active) timer = window.setTimeout(() => void refresh(), 2500); }
     };
@@ -130,7 +133,7 @@ export function InstanceLifecycleControls({ brainId, name, api, onState, onEditS
           .catch((reason: unknown) => { if (generation.current === currentGeneration) setError(reason instanceof Error ? reason.message : "Preference save failed."); }); }} /> Auto-load when opening this instance (off by default)</label>
       <div className="instance-load-dialog__actions">
         {state?.resumeCompatibility?.compatible === false ? <button type="button" className="button" disabled={busy} onClick={() => void stopSaved()}>Stop saved work</button> : null}
-        <button type="button" className="button button--primary" disabled={!api || busy || Boolean(transition) || state?.resumeCompatibility?.compatible === false} onClick={() => { setWaiting(true); if (fit?.allowed) void loadRef.current(); }}>
+        <button type="button" className="button button--primary" disabled={!api || busy || Boolean(transition) || state?.resumeCompatibility?.compatible === false} onClick={() => { setWaiting("explicit"); if (fit?.allowed) void loadRef.current("explicit"); }}>
           {state?.resume ? "Load and continue same turn" : state?.inheritedExecutions?.pending ? "Load and continue saved turns" : fit?.allowed ? "Load instance" : "Wait for fit and load"}
         </button>
         <button type="button" className="button" disabled={busy} onClick={() => { close(); onEditSettings(); }}>Edit resource settings</button>

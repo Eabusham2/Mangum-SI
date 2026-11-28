@@ -1836,8 +1836,13 @@ def rehearse_capabilities(
     active_heads = {name: head for name, head in heads.items() if name not in protected}
     if any(tuple(head.parameters()) for head in heads.values()):
         raise RuntimeError("native capability replay cannot introduce floating learned head parameters")
-    from .capability_rollback import CapabilityRollbackSnapshot
-    snapshot = CapabilityRollbackSnapshot(brain, heads, label="native capability retention transaction")
+    mini = getattr(brain, "_mini_native_host", None) is not None
+    if mini:
+        from .mini_capability_rehearsal import MiniCapabilityReplay
+        snapshot = MiniCapabilityReplay(brain, heads)
+    else:
+        from .capability_rollback import CapabilityRollbackSnapshot
+        snapshot = CapabilityRollbackSnapshot(brain, heads, label="native capability retention transaction")
     restored = False
 
     @torch.no_grad()
@@ -1861,55 +1866,60 @@ def rehearse_capabilities(
     try:
         for head in heads.values():
             head.eval()
-        samples = _samples(brain)
-        before = _measure(brain, samples)
-        before_rows = retention_rows(samples)
+        samples = snapshot.read_samples(_samples) if mini else _samples(brain)
+        with snapshot.read_scope() if mini else nullcontext():
+            before = _measure(brain, samples)
+            before_rows = retention_rows(samples)
         before_checksum = snapshot.before_checksum
         language, internal, targets, routes, route_targets, arguments = samples
         budget = min(32, int(policy.maximum_action_steps))
         argument_steps = 0
         last_losses: Dict[str, float] = {}
-        pager_method = getattr(brain.decoder, "_working_pager", None)
-        pager = pager_method() if callable(pager_method) else None
-        scratch = sum(int(getattr(module, "logical_ternary_parameter_count", 0))
-            for head in active_heads.values() for module in head.modules())
-        for step in range(budget):
-            boundary = getattr(brain, "_check_neural_learning_boundary", None)
-            if callable(boundary):
-                boundary("declared-capability-replay")
-            for name, head in heads.items():
-                # Generic placeholders are not evidence for replacing real
-                # private routes/values. This read-only mode lasts only for
-                # maintenance; ordinary confirmed/schema learning is unchanged.
-                head.train(name not in protected)
-            if pager is not None:
-                # A packed logical step holds bounded transient derivatives,
-                # never a persistent floating learned weight master.
-                feature_bytes = sum(value.numel() * value.element_size()
-                    for value in (language, internal, targets, routes, route_targets))
-                pager.admit_compute(scratch * 5 + feature_bytes * 4 + 8192,
-                    "declared capability packed-gradient transaction", device=brain.device)
-            with pager.activate() if pager is not None else nullcontext():
-                action_loss = 0.5 * (F.cross_entropy(heads["action_policy"](language), targets)
-                    + F.cross_entropy(heads["internal_action_policy"](internal), targets))
-                route_loss = F.cross_entropy(heads["tool_route_head"].forward_internal(routes), route_targets)
-                terms = [action_loss]
-                if "tool_route_head" not in protected:
-                    terms.append(route_loss)
-                if arguments and "action_argument_head" not in protected:
-                    terms.append(heads["action_argument_head"].supervised_loss(*arguments[step % len(arguments)]))
-                    argument_steps += 1
-                loss = torch.stack(terms).mean()
-                if not bool(torch.isfinite(loss)):
-                    raise RuntimeError("non-finite declared capability replay loss")
-                with packed_online_step(tuple(active_heads.values()), max_scratch_synapses=max(1, scratch)):
-                    loss.backward()
-                last_losses = {"actionLoss": float(action_loss.detach()),
-                    "routeLoss": float(route_loss.detach()), "jointLoss": float(loss.detach())}
+        if mini:
+            argument_steps, last_losses = snapshot.train_candidate(samples, active_heads, budget, before["routeLoss"])
+        else:
+            pager_method = getattr(brain.decoder, "_working_pager", None)
+            pager = pager_method() if callable(pager_method) else None
+            scratch = sum(int(getattr(module, "logical_ternary_parameter_count", 0))
+                for head in active_heads.values() for module in head.modules())
+            for step in range(budget):
+                boundary = getattr(brain, "_check_neural_learning_boundary", None)
+                if callable(boundary):
+                    boundary("declared-capability-replay")
+                for name, head in heads.items():
+                    # Generic placeholders are not evidence for replacing real
+                    # private routes/values. This read-only mode lasts only for
+                    # maintenance; ordinary confirmed/schema learning is unchanged.
+                    head.train(name not in protected)
+                if pager is not None:
+                    # A packed logical step holds bounded transient derivatives,
+                    # never a persistent floating learned weight master.
+                    feature_bytes = sum(value.numel() * value.element_size()
+                        for value in (language, internal, targets, routes, route_targets))
+                    pager.admit_compute(scratch * 5 + feature_bytes * 4 + 8192,
+                        "declared capability packed-gradient transaction", device=brain.device)
+                with pager.activate() if pager is not None else nullcontext():
+                    action_loss = 0.5 * (F.cross_entropy(heads["action_policy"](language), targets)
+                        + F.cross_entropy(heads["internal_action_policy"](internal), targets))
+                    route_loss = F.cross_entropy(heads["tool_route_head"].forward_internal(routes), route_targets)
+                    terms = [action_loss]
+                    if "tool_route_head" not in protected:
+                        terms.append(route_loss)
+                    if arguments and "action_argument_head" not in protected:
+                        terms.append(heads["action_argument_head"].supervised_loss(*arguments[step % len(arguments)]))
+                        argument_steps += 1
+                    loss = torch.stack(terms).mean()
+                    if not bool(torch.isfinite(loss)):
+                        raise RuntimeError("non-finite declared capability replay loss")
+                    with packed_online_step(tuple(active_heads.values()), max_scratch_synapses=max(1, scratch)):
+                        loss.backward()
+                    last_losses = {"actionLoss": float(action_loss.detach()),
+                        "routeLoss": float(route_loss.detach()), "jointLoss": float(loss.detach())}
         for head in heads.values():
             head.eval()
-        candidate = _measure(brain, samples)
-        candidate_rows = retention_rows(samples)
+        with snapshot.read_scope() if mini else nullcontext():
+            candidate = _measure(brain, samples)
+            candidate_rows = retention_rows(samples)
         candidate_checksum = tensor_checksum(value for head in heads.values() for value in head.state_dict().values())
         local_retention = (all(candidate[key] <= before[key] + max(1e-7, before[key] * policy.regression_tolerance)
                 for key in ("actionLoss", "routeLoss", "argumentLoss"))
@@ -1929,6 +1939,8 @@ def rehearse_capabilities(
             for old, new in zip(before_rows["argumentLosses"], candidate_rows["argumentLosses"]))
         candidate_baseline_ok = (phase != "final" or baseline <= 0.0
             or candidate["minimumExpectedProbability"] >= baseline - policy.regression_tolerance)
+        if mini:
+            snapshot.check_cancelled()
         if not local_retention or not candidate_baseline_ok:
             restore()
         after = before if restored else candidate

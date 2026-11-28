@@ -119,6 +119,9 @@ def basic_neural_live_lifetime(method):
     def invoke(brain, current, *args, **kwargs):
         from .basic_learning import basic_domain_for_brain, _SESSION
         if basic_domain_for_brain(brain) is None:
+            if getattr(brain, "_mini_native_host", None) is not None:
+                from .mini_live_packet_learning import integrate_mini_live_packet
+                return integrate_mini_live_packet(method, brain, current, *args, **kwargs)
             return method(brain, current, *args, **kwargs)
         if kwargs.get("retention", "neural") == "working":
             with torch.no_grad(): return method(brain, current, *args, **kwargs)

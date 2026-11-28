@@ -20,6 +20,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>OmniBroadcastAppGroup</key>
+	<string>$(OMNI_IOS_BROADCAST_GROUP)</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
@@ -27,6 +29,12 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Omni AGI connects to the paired Omni AGI Studio brain on your trusted local network.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Omni AGI uses the camera only when you choose a photo for a task or explicitly share live frames with your paired Studio brain.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Omni AGI uses the microphone when you start a voice conversation, choose a clip for a task, or explicitly share live audio with your paired Studio brain.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Omni AGI uses on-device speech recognition when you start voice conversation, then sends the recognized text as chat to your selected Studio brain.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

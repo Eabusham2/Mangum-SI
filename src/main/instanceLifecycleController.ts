@@ -8,7 +8,7 @@ import type { InstanceLoadFit, NativeInstanceStatus } from "../shared/instanceLi
 interface LifecycleDependencies {
   inspect(brainId: string): Promise<NativeInstanceStatus>;
   fit(brainId: string, native: NativeInstanceStatus): Promise<InstanceLoadFit>;
-  load(brainId: string): Promise<void>;
+  load(brainId: string, selected: NativeInstanceStatus): Promise<void>;
   suspend(brainId: string, update: (waitingFor: InstanceLifecycleState["waitingFor"]) => void): Promise<NativeInstanceStatus>;
   resumeBackground?(brainId: string): void;
   releaseDispatch?(brainId: string): void;
@@ -45,6 +45,7 @@ interface RuntimeReplacementState {
 export class InstanceLifecycleController {
   private readonly states = new Map<string, InstanceLifecycleState>();
   private readonly operations = new Map<string, Promise<InstanceLifecycleState>>();
+  private readonly explicitWarmMiniResumes = new Map<string, { checkpointId: string; rootSha256: string }>();
   private readonly preferenceWrites = new Map<string, Promise<InstanceLifecycleState>>();
   private readonly operationKinds = new Map<string, "load" | "unload">();
   private readonly listeners = new Set<(state: InstanceLifecycleState) => void>();
@@ -152,6 +153,18 @@ export class InstanceLifecycleController {
     if (this.states.get(brainId)?.resumeCompatibility?.compatible === false) throw new Error(this.states.get(brainId)!.resumeCompatibility!.reason ?? "The exact saved execution is incompatible with this runtime.");
     if (!this.canRun(brainId, turnId)) throw new Error("Load this instance and continue its saved turn before starting new neural work. Unload preserves its supported paused turn.");
   }
+  ownsExplicitWarmMiniResume(brainId: string, checkpointId: string, rootSha256: string): boolean {
+    const admitted = this.explicitWarmMiniResumes.get(brainId);
+    return this.isLoaded(brainId) && this.states.get(brainId)?.resume?.checkpointId === checkpointId &&
+      admitted?.checkpointId === checkpointId && admitted.rootSha256 === rootSha256;
+  }
+  ownsLoadedResume(brainId: string, frontier: InstanceResumeFrontier): boolean {
+    const selected = this.states.get(brainId)?.resume;
+    return this.canRun(brainId, frontier.turnId) && selected?.checkpointId === frontier.checkpointId &&
+      selected.turnId === frontier.turnId && selected.inputSha256 === frontier.inputSha256 && selected.phase === frontier.phase &&
+      selected.exactSupportedResume === true && selected.lastStreamSequence === frontier.lastStreamSequence &&
+      selected.sampledTokens === frontier.sampledTokens && selected.publishedTokens === frontier.publishedTokens;
+  }
   rememberReconnect(brainId: string, requirement: InstanceReconnectRequirement): void {
     const entries = this.externalReconnect.get(brainId) ?? new Map<string, InstanceReconnectRequirement>();
     entries.set(requirement.id, requirement); this.externalReconnect.set(brainId, entries);
@@ -235,6 +248,7 @@ export class InstanceLifecycleController {
       phase: this.isLoaded(brainId) ? "loaded" : native.learnedRuntimeResident && (native.waitingFor || prior.phase === "suspending")
         ? "suspending" : (native.resume || native.inheritedExecutions?.pending) && (!native.learnedRuntimeResident || prior.phase === "suspended") ? "suspended" : "unloaded",
       resume: native.resume, resumeCompatibility: native.resumeCompatibility, inheritedExecutions: native.inheritedExecutions,
+      explicitResumeRequired: native.explicitResumeRequired,
       reconnect: this.reconnect(brainId, native), waitingFor: native.waitingFor });
     for (const wake of this.waiters.get(brainId) ?? []) wake();
     if ((prior.resume || prior.inheritedExecutions?.rootMutationHeld) && this.canRun(brainId)) {
@@ -275,15 +289,31 @@ export class InstanceLifecycleController {
     void operation.finally(() => { if (this.preferenceWrites.get(brainId) === operation) this.preferenceWrites.delete(brainId); }).catch(() => undefined);
     return operation;
   }
-  async load(brainId: string, expectedCheckpointId?: string, replacement?: InstanceRuntimeReplacement): Promise<InstanceLifecycleState> {
+  async load(brainId: string, expectedCheckpointId?: string, replacement?: InstanceRuntimeReplacement, automatic = false): Promise<InstanceLifecycleState> {
     if (replacement) { if (replacement.brainId !== brainId) throw new Error("Foreign replacement owner."); this.replacement(replacement); }
     else this.newIntent(brainId);
     const ongoing = this.operations.get(brainId);
-    if (ongoing) { if (this.operationKinds.get(brainId) === "load") return ongoing; await ongoing; return this.load(brainId, expectedCheckpointId, replacement); }
+    if (ongoing) {
+      if (this.operationKinds.get(brainId) === "load") {
+        const result = await ongoing;
+        if (expectedCheckpointId && result.phase === "loaded" && result.resume?.checkpointId !== expectedCheckpointId)
+          throw new Error("Another saved checkpoint was loaded. Review the current Resume receipt.");
+        return result;
+      }
+      await ongoing;
+      return this.load(brainId, expectedCheckpointId, replacement, automatic);
+    }
     await this.initial(brainId);
-    if (this.operations.has(brainId)) return this.load(brainId, expectedCheckpointId, replacement);
+    if (this.operations.has(brainId)) return this.load(brainId, expectedCheckpointId, replacement, automatic);
+    this.explicitWarmMiniResumes.delete(brainId);
     const previous = this.states.get(brainId);
     const warmPause = !replacement && previous?.phase === "suspended" && previous.learnedRuntimeResident;
+    const waitForExplicitResume = (native: NativeInstanceStatus): InstanceLifecycleState => {
+      this.admitted.delete(brainId);
+      return this.update(brainId, { phase: "suspended", resume: native.resume, resumeCompatibility: native.resumeCompatibility,
+        explicitResumeRequired: true, learnedRuntimeResident: native.learnedRuntimeResident,
+        minimumContextTokens: observedInstanceContextMinimum(native.minimumContextTokens), reconnect: this.reconnect(brainId, native), waitingFor: undefined });
+    };
     const operation = (async () => {
       this.update(brainId, { phase: "checking", minimumContextTokens: undefined, error: undefined, waitingFor: { kind: "resources", label: "Checking the saved shape and current resource envelope" } });
       try {
@@ -291,6 +321,8 @@ export class InstanceLifecycleController {
         if (replacement) this.replacement(replacement);
         if (native.resumeCompatibility?.compatible === false) throw new Error(native.resumeCompatibility.reason ?? "This saved frontier cannot resume exactly on this runtime.");
         if (expectedCheckpointId && native.resume?.checkpointId !== expectedCheckpointId) throw new Error("The saved execution checkpoint changed. Review its current resume receipt.");
+        if (native.explicitResumeRequired === true && native.resume && (automatic || expectedCheckpointId !== native.resume.checkpointId))
+          return waitForExplicitResume(native);
         const fit = await this.dependencies.fit(brainId, native);
         if (replacement) this.replacement(replacement);
         if (!fit.allowed) return this.update(brainId, { phase: native.resume || native.inheritedExecutions?.pending ? "suspended" : "unloaded",
@@ -299,15 +331,22 @@ export class InstanceLifecycleController {
           error: { code: "RESOURCE_FIT", message: fit.blockers.join(" "), recoverable: true } });
         this.update(brainId, { phase: native.resume ? "resuming" : "loading", minimumContextTokens: undefined, resume: native.resume, resumeCompatibility: native.resumeCompatibility, inheritedExecutions: native.inheritedExecutions,
           reconnect: this.reconnect(brainId, native), waitingFor: undefined });
-        if (!(warmPause && native.learnedRuntimeResident && (native.resume || native.inheritedExecutions?.rootMutationHeld))) {
-          await this.dependencies.load(brainId);
+        const reusedResident = warmPause && native.learnedRuntimeResident && Boolean(native.resume || native.inheritedExecutions?.rootMutationHeld);
+        if (!reusedResident) {
+          await this.dependencies.load(brainId, native);
         }
         if (replacement) this.replacement(replacement);
         const loaded = await this.dependencies.inspect(brainId);
         if (replacement) this.replacement(replacement);
         if (!loaded.learnedRuntimeResident) throw new Error("The worker has not acknowledged a resident learned runtime.");
-        if (warmPause && expectedCheckpointId && loaded.resume?.checkpointId !== expectedCheckpointId)
+        if (loaded.explicitResumeRequired === true && loaded.resume && (automatic || expectedCheckpointId !== loaded.resume.checkpointId))
+          return waitForExplicitResume(loaded);
+        if ((expectedCheckpointId ?? native.resume?.checkpointId) &&
+            loaded.resume?.checkpointId !== (expectedCheckpointId ?? native.resume?.checkpointId))
           throw new Error("The saved reply changed before Resume could release it.");
+        if (!automatic && reusedResident && expectedCheckpointId && native.connectedMini &&
+            loaded.connectedMini?.selectedRootSha256 === native.connectedMini.selectedRootSha256 && loaded.resume?.checkpointId === expectedCheckpointId)
+          this.explicitWarmMiniResumes.set(brainId, { checkpointId: expectedCheckpointId, rootSha256: native.connectedMini.selectedRootSha256 });
         this.admitted.add(brainId);
         const state = this.update(brainId, { phase: "loaded", learnedRuntimeResident: true, minimumContextTokens: observedInstanceContextMinimum(loaded.minimumContextTokens), resume: loaded.resume, resumeCompatibility: loaded.resumeCompatibility, inheritedExecutions: loaded.inheritedExecutions,
           reconnect: this.reconnect(brainId, loaded), waitingFor: undefined, error: undefined });
@@ -325,6 +364,7 @@ export class InstanceLifecycleController {
     try { return await operation; } finally { if (this.operations.get(brainId) === operation) { this.operations.delete(brainId); this.operationKinds.delete(brainId); } }
   }
   async unload(brainId: string, replacement?: InstanceRuntimeReplacement): Promise<InstanceLifecycleState> {
+    this.explicitWarmMiniResumes.delete(brainId);
     if (replacement) { if (replacement.brainId !== brainId) throw new Error("Foreign replacement owner."); this.replacement(replacement); }
     else this.newIntent(brainId);
     const ongoing = this.operations.get(brainId);
@@ -364,9 +404,11 @@ export class InstanceLifecycleController {
       if (signal?.aborted) abort(); else wake();
     });
   }
-  noteFrontier(brainId: string, resume: InstanceResumeFrontier, composerPaused = false): void {
+  noteFrontier(brainId: string, resume: InstanceResumeFrontier, composerPaused = false, explicitResumeRequired = false): void {
+    this.explicitWarmMiniResumes.delete(brainId);
     this.admitted.delete(brainId);
     if (this.states.has(brainId)) this.update(brainId, { resume, minimumContextTokens: undefined, resumeCompatibility: undefined,
+      explicitResumeRequired: explicitResumeRequired ? true : undefined,
       ...(composerPaused ? { phase: "suspended", waitingFor: undefined } : {}) });
   }
   noteBestWorkActionFrontier(brainId: string, resume: InstanceResumeFrontier): void {
@@ -391,13 +433,15 @@ export class InstanceLifecycleController {
       ...(composerPaused ? { phase: "suspended", waitingFor: undefined } : {}) });
   }
   completed(brainId: string): void {
+    this.explicitWarmMiniResumes.delete(brainId);
     if (this.states.has(brainId)) {
-      this.update(brainId, { resume: undefined, minimumContextTokens: undefined, resumeCompatibility: undefined });
+      this.update(brainId, { resume: undefined, minimumContextTokens: undefined, resumeCompatibility: undefined, explicitResumeRequired: undefined });
       for (const wake of this.waiters.get(brainId) ?? []) wake();
       if (this.canRun(brainId)) { this.dependencies.releaseDispatch?.(brainId); this.dependencies.resumeBackground?.(brainId); }
     }
   }
   workerClosed(owner?: string): void {
+    if (owner === undefined) this.explicitWarmMiniResumes.clear(); else this.explicitWarmMiniResumes.delete(owner);
     for (const [brainId, token] of this.activeReplacements) {
       if (owner !== undefined && owner !== brainId) continue;
       const replacement = this.replacements.get(token)!;

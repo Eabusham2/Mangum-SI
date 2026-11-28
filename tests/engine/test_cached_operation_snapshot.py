@@ -90,6 +90,35 @@ class RecursiveCacheOwnershipCases(unittest.TestCase):
         self.assertEqual(source.attention[0].key.references[0], before)
         self.assertFalse(source.workspace[0].queries.closed)
 
+    def test_partial_failure_keeps_its_original_retirement_if_page_release_refuses(self):
+        source = ordinary()
+        page = source.attention[0].value
+        original = page.fork
+
+        def fork_with_one_refused_close():
+            child = original()
+            close = child.close
+            pending = True
+
+            def close_once():
+                nonlocal pending
+                if pending:
+                    pending = False
+                    raise OSError("fixture page release failed")
+                close()
+
+            child.close = close_once
+            return child
+
+        page.fork = fork_with_one_refused_close
+        with self.assertRaisesRegex(RuntimeError, "admission refused") as captured:
+            self.fork(source, fail=[8])
+        retirement = captured.exception.retirement_owner
+        self.assertEqual(page.references[0], 2)
+        retirement.close()
+        self.assertEqual([source.workspace[0].queries.references[0], source.attention[0].key.references[0], page.references[0]],
+            [1, 1, 1])
+
     def test_adoption_keeps_original_owner_alive_and_recursive_page_ownership_until_close(self):
         child = ordinary(); root = Connected(3, "root", [[]], [[]], [([1], [2], [3])], [[4]], [child])
         fork, leases = self.fork(root); adopted = fork.take()

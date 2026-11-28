@@ -88,6 +88,30 @@ def _checkpoint_files(scope, checkpoint, action_id, visible_id):
     if execution is None:
         if visible_id != action_id:
             raise ValueError("ordinary selected Start has another action identity")
+        mounted = getattr(root, "_mini_connected_mount", None)
+        if mounted is not None:
+            from .mini_connected_execution_selection import require_mini_connected_execution_selection
+            from .unlearning_fence import require_snapshot_source_fence
+
+            if (scope.brain is not root or mounted.retiring or mounted.request.worker is not scope.worker
+                    or mounted.checkpoint.decoder is not root.decoder or root.resource_policy is not scope.policy):
+                raise ValueError("Connected Mini selected Start lost its original mounted parent")
+            mounted.require_owner()
+            original = mounted.checkpoint.selected_root
+            selected = require_mini_connected_execution_selection(original)
+            if (selected["checkpointId"] != checkpoint or selected["turnId"] != scope.turn_id
+                    or original["brain_id"] != author):
+                raise ValueError("Connected Mini Start does not own the exact selected Root cursor")
+            require_snapshot_source_fence(author, original, engine)
+            directory = engine / ".execution" / checkpoint
+            manifest = directory / ("m-" + selected["manifestSha256"] + ".json")
+            files = [(root_head, _file(root_head, expected=mounted.root_sha256)[0]),
+                     (manifest, _file(manifest, expected=selected["manifestSha256"])[0])]
+            # Connected Mini has only the authority selected in brain.json.
+            # A derived legacy active.json may not compete with it.
+            absent = (directory.parent / "active.json", directory / UNSELECTED_FILE, directory / "PASSIVE.json")
+            _verify_files(files, absent)
+            return tuple(files), absent, None
     else:
         entry = _inherited_entry(root, scope.execution_id)
         if (entry != execution.entry or entry["status"] != "suspended" or entry["resumeCheckpointId"] != checkpoint
@@ -131,6 +155,8 @@ def _checkpoint_files(scope, checkpoint, action_id, visible_id):
 def pin_best_work_checkpoint_ram(scope, worker_state, checkpoint, action_id, visible_id):
     """Called only at Worker publication after the real decoder/inbox Store cut."""
     from .chat_output_custody import require_chat_output_request
+    from .offload import NeuralStateResourcePause
+    from .unlearning_fence import SourceCleanupRequired
     old = _ORIGINS.get(scope)  # Already captured by the exact request before generation, no new quota callback.
     if old is None: return
     action = next((row for row in worker_state["actions"] if row.get("actionId") == action_id), None)
@@ -155,7 +181,7 @@ def pin_best_work_checkpoint_ram(scope, worker_state, checkpoint, action_id, vis
             "declaration": dict(old["declaration"]), "ledger": old["ledger"], "ledgerOwner": policy.shared_ledger,
             "ram": old["ram"], "secret": secrets.token_bytes(32),
             "queried": False, "lastToken": None, "lastAck": None, "lastBody": None, "phase": None}
-    except (OSError, ValueError):
+    except (OSError, ValueError, NeuralStateResourcePause, SourceCleanupRequired):
         # A refused RAM-review witness does not alter the already selected
         # suspension or turn it into an exception that reopens generation.
         return
@@ -201,6 +227,19 @@ def _require(worker, root, origin):
     execution = origin["query"]["source"]["inheritedExecutionId"]
     if execution is not None and _entry_identity(_inherited_entry(root, execution)) != origin["inherited"]:
         raise ValueError("selected Start RAM review no longer owns the original inherited queue selection")
+    mounted = getattr(root, "_mini_connected_mount", None)
+    if mounted is not None:
+        from .mini_connected_execution_selection import require_mini_connected_execution_selection
+        from .unlearning_fence import require_snapshot_source_fence
+
+        if mounted.retiring or mounted.request.worker is not worker:
+            raise ValueError("selected Start RAM review lost its Connected Mini mount")
+        mounted.require_owner()
+        original = mounted.checkpoint.selected_root
+        selected = require_mini_connected_execution_selection(original)
+        if (selected["checkpointId"], selected["turnId"]) != (origin["query"]["source"]["checkpointId"], origin["query"]["source"]["turnId"]):
+            raise ValueError("selected Start RAM review no longer names the exact Connected Mini cursor")
+        require_snapshot_source_fence(brain_id, original, Path(root.engine_path))
     _verify_files(origin["files"], origin["absent"])
 
 

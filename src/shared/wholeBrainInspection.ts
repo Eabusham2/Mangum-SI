@@ -13,6 +13,16 @@ export interface WholeBrainSnapshotFence {
   catalogSha256: string | null;
   nativeSource?: UltraCatalogSourceBinding;
   basicSource?: BasicCatalogSourceBinding;
+  miniSource?: MiniCatalogSourceBinding;
+}
+export interface MiniCatalogSourceBinding {
+  format: "omni-mini-application-checkpoint-1";
+  coreSha256: string; generationSha256: string; nativeArchitectureSha256: string;
+}
+export interface MiniCatalogFactorStream {
+  field: "_mini_packed_weights" | "_mini_packed_bias" | "_mini_fp16_values" | "_mini_fp32_masters";
+  tensorKey: string; byteLength: number; sha256: string;
+  encoding: "littlebit-binary-f16" | "f16le" | "f32le-training-master";
 }
 export interface BasicCatalogSourceBinding {
   format: "omni-basic-native-mss-catalog-binding"; version: 1; sourceId: string; stateGeneration: string; domainSha256: string;
@@ -49,11 +59,12 @@ export interface WholeBrainRegisteredOwner {
   kind: "owner"; id: string; canonicalAlias: string; className: string;
   packedFields: Array<{ field: string; shape: number[]; storageDtype?: "U8"; encoding?: "omni-basic-radix3-g128-f16";
     part?: "radix3-codes" | "scales-f16le"; logicalShape?: number[]; logicalCount?: number; groups?: number; codeBits?: number; codeBytes?: number; scaleBytes?: number }>;
-  sourceKind?: "basic-unified-mss"; sourceGeneration?: string;
+  sourceKind?: "basic-unified-mss" | "mini-unified-mss"; sourceGeneration?: string;
   canonicalAllocation?: false; storageOwnerId?: string; storageOwnerIds?: string[];
   originalId?: string; memoryModulePath?: string; routerModulePath?: string; structureKey?: string;
   logicalStart?: number; logicalCount?: number; neuronIndex?: number;
   nativeOwnerId?: string;
+  miniStreams?: MiniCatalogFactorStream[];
   nativeVectorId?: string;
   nativeRegionId?: string; originalNativeOwnerId?: string; sourceStateVersion?: 3; connectedOwnershipSha256?: string;
   memoryRegionId?: string; nativeMemoryOwnerId?: string; originalNativeVectorOwnerId?: string;

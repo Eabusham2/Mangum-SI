@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { NativeAgentCoordinatorEvent, NativeAgentJob, NativeAgentSummary, NativeAgentsApi } from "../../shared/nativeAgents";
+import { architectureChoiceLabel, isArchitectureChoice } from "../../shared/brainArchitecture";
 import { conciseUiMessage } from "./uiPresentation";
 import "./nativeAgents.css";
 
@@ -14,7 +15,7 @@ const cancellable = (job: NativeAgentJob): boolean => ["queued", "sending", "pre
 const pendingMerge = (job: NativeAgentJob): boolean => job.kind === "merge" && ["queued", "previewing", "applying", "interrupted"].includes(job.state);
 const ownChild = (child: NativeAgentSummary, parentId: string): boolean => child.parentId === parentId && child.id !== parentId && child.kind === "native" &&
   typeof child.id === "string" && typeof child.name === "string" && typeof child.rootId === "string" &&
-  ["basic", "standard", "ultra"].includes(child.architecture) && ["running", "idle", "unknown"].includes(child.state);
+  isArchitectureChoice(child.architecture) && ["running", "idle", "unknown"].includes(child.state);
 const ownJob = (job: NativeAgentJob, parentId: string): boolean => job.parentId === parentId && job.childId !== parentId &&
   typeof job.id === "string" && typeof job.childId === "string" && typeof job.requestId === "string" && typeof job.updatedAt === "string" &&
   (job.kind === "message" ? typeof job.text === "string" && ["queued", "sending", "complete", "failed", "interrupted", "cancelled"].includes(job.state)
@@ -143,7 +144,7 @@ export function NativeAgentsPanel({ brainId, api = currentApi(), onOpenBrain }: 
       className={`native-agents-panel__card${value.id === selected ? " is-selected" : ""}`} aria-pressed={value.id === selected} onClick={() => {
         const owner = current(); if (!owner || !owner.children.has(value.id)) return; owner.selected = value.id; setError(""); publish(owner);
       }}><strong>{value.name}</strong><span>{value.state === "unknown" ? "State unavailable" : value.state === "running" ? "Running" : "Idle"}</span>
-      <small>{value.architecture === "ultra" ? "Ultra" : value.architecture === "basic" ? "Basic" : "Standard"} · self-fork</small></button>)}</div>
+      <small>{architectureChoiceLabel(value.architecture)} · self-fork</small></button>)}</div>
     {child ? <section className="native-agents-panel__session" aria-label="Selected self-fork">
       <div className="native-agents-panel__row"><strong>{child.name}</strong>
         {onOpenBrain ? <button type="button" className="button button--ghost" onClick={() => { const owner = current(); if (owner?.children.has(child.id)) onOpenBrain(child.id); }}>Open fork</button> : null}

@@ -10,6 +10,15 @@ import { adoptWholeBrainCatalog, collectWholeBrainCatalog, collectWholeBrainCata
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
+
+it("copies a saved native owner with a null no-ancestor catalog selection", async () => {
+  const metadata = { brain_id: "fresh-owner", whole_brain_catalog_lineage: null };
+  const result = await adoptWholeBrainCatalog("/unused-no-catalog", metadata, metadata,
+    "fresh-owner", { sameIdentity: true });
+  expect(result).toEqual({ metadata, current: false, files: new Map() });
+  await expect(collectWholeBrainCatalogLineage("/unused-no-catalog", { ...metadata, whole_brain_catalog_lineage: false }))
+    .rejects.toThrow(/lineage pointer/);
+});
 async function fixture(brainId = "source-brain") {
   const root = await mkdtemp(join(tmpdir(), "omni-whole-catalog-")); roots.push(root);
   const metadata: Record<string, unknown> = { brain_id: brainId,

@@ -6,7 +6,7 @@ Omni AGI Studio is a desktop app for Windows, macOS, and Linux. Each **brain** i
 
 Omni is research software. A new brain needs training, and its responses and generated media depend on its learning and available hardware.
 
-**Basic**, **Standard** and **Ultra** are normal architecture choices, not fixed intelligence levels. Basic uses plain grouped ternary connections with shared scales; Standard keeps its native16 design (16 strength levels) with regional, learning and sensory refinements; Ultra uses 26-level connection strengths and its six-role processing design. New Standard and Ultra brains start with an untrained scaffold sized from the built-in lessons and selected initial material, not from the amount of RAM allocated. **Auto** plans the resources needed to run your choice. Availability does not mean that unrun full-brain, device or cross-platform checks have passed; actual resource, compatibility and ownership checks still apply.
+**Mini**, **Basic**, **Standard** and **Ultra** are architecture choices, not fixed intelligence levels. New Mini brains use one fixed starting core size with a choice of 0.10, 0.30 (default), or 0.55 BPW LittleBit presets. These figures describe packed weights, not the whole save or the RAM it needs. Mini keeps its learned state on CPU. With Acceleration on, eligible chat work can also use compatible Metal, CUDA, Vulkan or ROCm GPUs, or a selected NPU, TPU, LPU or Intel XPU. The app keeps CPU execution where the device path is unavailable, changes results, or is slower. Basic uses plain grouped ternary connections with shared scales; Standard adds 16 connection-strength levels and regional, learning and sensory refinements; Ultra uses 26 strength levels and six processing roles. New Basic, Standard and Ultra brains start with an untrained scaffold sized from the built-in lessons and selected initial material. **Auto** plans resources within your choice. Actual resource, compatibility and ownership checks still apply.
 
 [Get started](docs/v2/USER_GUIDE.md) · [Downloads](https://github.com/Eabusham2/Omni-AGI/releases) · [Documentation](docs/README.md)
 
@@ -33,7 +33,7 @@ Choose an asset for your operating system and processor from the [release downlo
 
 Packaged desktop apps include their runtime. Node.js and Python are needed only when [running from source](docs/DEVELOPMENT.md). Leave disk space for your learning material, saved brains, and backups. Studio checks the available resources during setup. Use the release notes for the matching package; the platform list is not a claim that every architecture/device combination has completed full lifecycle testing.
 
-In builds with **Updates** in the title bar, use **Check for updates**, then **Download** and **Install**. Automatic checks can be turned off there. Omni verifies the stable GitHub release and downloads the package for your platform. In-place updates wait for saved work and leave portable workspace data in place. Some packages instead open your system installer or disk image for you to finish. If your build doesn’t have the Updates control yet, install a newer package once from GitHub.
+In builds with **Updates** in the title bar, use **Check for updates**, then **Download**. Automatic checks can be turned off there. Omni verifies the stable GitHub release and downloads the package for your platform. **Install** waits for saved work before replacing the application or opening the system installer. For eligible macOS and Linux portable workspaces, [Install in place](docs/v2/portable-workspaces.md#update-a-portable-workspace) updates the runtime without replacing saved files. A fresh portable copy is the option for moving to another device or path. If your build doesn’t have the Updates control yet, install a newer package once from GitHub.
 
 The Android and iPhone/iPad companions connect to a running Studio brain. Follow the [companion guide](docs/v2/mobile-companions.md) for pairing and installation details.
 
@@ -42,7 +42,7 @@ The Android and iPhone/iPad companions connect to a running Studio brain. Follow
 1. Open Studio and follow the tour. Use **Fast play** or **Skip tutorial**, or reopen it later with **Guide**.
 2. On Home, choose **Build a new brain** and give it a name.
 3. Choose initial learning material. You can combine your own sources with downloadable starter selections.
-4. In **Memory & storage**, choose **Basic**, **Standard** or **Ultra**, then review resources and tool access. **Auto** plans RAM/context/storage without switching architecture. Standard and Ultra keep their material-based starting target if the allocation is too small; increase the allocation or enable the corresponding automatic budget increase. A 90% RCC pause can also clear after reducing agents, once the retained work fits a fresh resource check. Studio reports resource, format and supported-device blockers before creation.
+4. In **Memory & storage**, choose **Mini**, **Basic**, **Standard** or **Ultra**, then review resources and tool access. **Auto** plans RAM/context/storage without switching architecture. Basic, Standard and Ultra keep their material-based starting target if the allocation is too small. Increase the allocation or enable a supported automatic budget increase. A 90% RCC pause can also clear after reducing agents, once the retained work fits a fresh resource check. Studio reports resource, format and supported-device blockers before creation.
 5. Choose **Create** and let initial learning finish.
 6. Open the brain, review its fit when prompted, and start a conversation.
 
@@ -105,3 +105,12 @@ Developed by **Eabusham2 (Eyad Abushama)**. [GitHub](https://github.com/Eabusham
 ## License
 
 See the [PolyForm Noncommercial License 1.0.0](LICENSE.md), [commercial licensing information](COMMERCIAL_LICENSE.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Search keywords (ignore)
+
+`experimental-ai`, `ai-research`, `continual-learning`, `local-ai`, `neural-networks`, `ternary-neural-networks`,
+`spiking-neural-networks`, `stdp`, `liquid-neural-networks`, `fast-weights`, `associative-memory`, `recurrent-networks`,
+`neural-plasticity`, `pytorch`, `python`, `electron`, `typescript`, `react`,
+`desktop-app`, `windows`, `macos`, `linux`, `multimodal-learning`, `model-training`,
+`checkpoints`, `model-forking`, `content-addressed-storage`, `model-context-protocol`, `mcp`, `tool-permissions`,
+`plugin-sdk`, `sandboxed-artifacts`, `android-companion`, `ios-companion`, `streaming-archives`, `language-model`

@@ -6,12 +6,14 @@ import "./onboarding.css";
 const actionLabels = {
   check: "Check for updates",
   download: "Download update",
+  savePackage: "Save verified package…",
   install: "Install update"
 };
 const failures = {
   check: "Could not check for updates. Try again.",
   download: "Could not download the update. Check for updates to try again.",
-  install: "Could not start the updater. Check for updates to try again.",
+  savePackage: "Could not save the verified package. Try again.",
+  install: "Could not start the updater. Try again.",
   setAutomatic: "Could not save the automatic update setting. Try again."
 };
 
@@ -25,7 +27,9 @@ function describeUpdate(state?: DesktopUpdateState): string {
     case "current": return "Omni Studio is up to date.";
     case "available": return "An update is available.";
     case "downloading": return "Downloading the update…";
-    case "ready": return "The update is ready to install.";
+    case "ready": return state.portableInPlace ? "The verified update is ready for this portable workspace."
+      : state.portableCopy ? "The verified update is ready for a new portable copy."
+      : state.portablePackage ? "The verified package is ready to save." : "The update is ready to install.";
     case "installing": return "Starting the updater…";
     case "error": return "The update could not proceed. Check for updates to try again.";
   }
@@ -102,9 +106,12 @@ export function DesktopUpdateControls({ api }: { api: DesktopUpdatesApi }) {
     }
   };
 
-  const phase = failure ? "error" : state?.phase;
+  // An IPC failure is not a new Main snapshot. Keep the save action when
+  // Main's most recent state still owns an authenticated portable download.
+  const readyPortablePackage = state?.phase === "ready" && state.portablePackage === true;
+  const phase = failure && !readyPortablePackage ? "error" : state?.phase;
   const action = phase === "available" || phase === "downloading" ? "download" :
-    phase === "ready" || phase === "installing" ? "install" : "check";
+    phase === "ready" || phase === "installing" ? (state?.portablePackage && !state.portableInPlace ? "savePackage" : "install") : "check";
   const locked = busy || phase === "checking" || phase === "downloading" || phase === "installing";
   const updateWaiting = phase === "available" || phase === "ready";
   const progress = phase === "downloading" && state?.progress !== undefined && Number.isFinite(state.progress)
@@ -121,12 +128,18 @@ export function DesktopUpdateControls({ api }: { api: DesktopUpdatesApi }) {
     {open ? <UpdateDialog id={id} onClose={() => setOpen(false)}>
       {state ? <p>Installed version: <strong>{state.currentVersion}</strong></p> : null}
       {state?.availableVersion ? <p>Update version: <strong>{state.availableVersion}</strong></p> : null}
-      <p role={phase === "error" ? "alert" : "status"}>{failure || describeUpdate(state)}</p>
+      <p role={failure || phase === "error" ? "alert" : "status"}>{failure || describeUpdate(state)}</p>
       {phase === "downloading" ? <div>
         <progress aria-label="Update download progress" max={100} value={progress} />
         {progress === undefined ? null : <small>{Math.floor(progress)}%</small>}
       </div> : null}
-      {phase === "ready" ? <p>Installing may restart Omni Studio or open your system installer.</p> : null}
+      {phase === "ready" ? <p>{state?.portableInPlace
+        ? "Install in place replaces only the verified application runtime after saving. This portable workspace and its saved files stay at their current paths."
+        : state?.portableCopy
+          ? "To create a new portable workspace without extracting anything yourself, go to Brain Library → Portable workspace → Create a portable copy and choose the verified update. This copy stays unchanged."
+        : state?.portablePackage
+          ? "Save and extract the package outside this workspace. Use it to create a new portable workspace from your current saved brain. This copy stays unchanged."
+          : "Installing may restart Omni Studio or open your system installer."}</p> : null}
       {state && phase !== "disabled" ? <div className="appearance-notifications">
         <button type="button" role="switch" aria-label="Check for updates automatically" aria-describedby={help}
           aria-checked={state.automatic} disabled={locked} onClick={() => void run("setAutomatic", () => api.setAutomatic(!state.automatic))}>
@@ -136,7 +149,12 @@ export function DesktopUpdateControls({ api }: { api: DesktopUpdatesApi }) {
       </div> : null}
       {phase !== "disabled" ? <button type="button"
         className={`button button--${action === "check" ? "secondary" : "primary"} desktop-updates-action`}
-        disabled={locked || !phase} onClick={() => void run(action, () => api[action]())}>{actionLabels[action]}</button> : null}
+        disabled={locked || !phase} onClick={() => void run(action, () => api[action]())}>
+        {action === "install" && state?.portableInPlace ? "Install in place" : actionLabels[action]}</button> : null}
+      {readyPortablePackage && action !== "savePackage" ? <button type="button"
+        className="button button--secondary desktop-updates-action" disabled={locked}
+        onClick={() => void run("savePackage", () => api.savePackage())}>
+        {actionLabels.savePackage}</button> : null}
     </UpdateDialog> : null}
   </>;
 }

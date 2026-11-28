@@ -69,7 +69,7 @@ import { IPC } from "../shared/ipc";
 import { checkedBestWorkSteeringRequest } from "../shared/bestWorkSteering";
 import { configureBrainAdviceActivation } from "./externalAdviceActivation";
 import { requireAgentForkSettingsUpdate } from "./agentForkPolicy";
-import { createPortableWorkspaceFromIntent } from "./portableWorkspaceIpc";
+import { createPortableWorkspaceFromIntent, type WithVerifiedPortableRuntime } from "./portableWorkspaceIpc";
 import { requireMcpRootCommand, selectMcpRootsFromIntent } from "./mcpRootsIntent";
 import type { FullMergeStartRequest } from "../shared/fullMerge";
 import { BRAIN_EXPORT_CONFIRMATION_DETAIL } from "../shared/brainExportDisclosure";
@@ -102,6 +102,7 @@ import { requireWorkingMemoryPlanRequest } from "./resourcePlanRequest";
 import { personalizedBuildChoice } from "../shared/buildLearningMaterial";
 import type { PersonalizedBuildMaterialService } from "./personalizedBuildMaterial";
 import { BrainStorageOperationManager } from "./brainStorageOperations";
+import { saveStudioNativeFork } from "./studioNativeFork";
 import type { IdleCognitionScheduler } from "./idleCognitionScheduler";
 import type { DeviceResourceService, DeviceTopologyRequest } from "./deviceResourceService";
 import type { UserQuestionService } from "./userQuestions";
@@ -156,6 +157,7 @@ export interface IpcDependencies {
   cachedDecoderExecution?: import("../shared/cachedDecoderExecution").CachedDecoderExecutionApi;
   regionalExecution?: import("../shared/regionalExecution").RegionalExecutionApi;
   portableWorkspace?: Pick<import("./portableWorkspaceService").PortableWorkspaceService, "create" | "prepare" | "status" | "reviewDestination" | "approveDestination">;
+  portableUpdateRuntime?: WithVerifiedPortableRuntime;
   advice?: import("./externalAdviceService").ExternalAdviceService;
   adviceAuthority?: import("./externalAdviceAuthority").ExternalAdviceAuthorityStore;
   actionReviewer?: import("./actionReviewer").ActionReviewer;
@@ -702,6 +704,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     ) {
       throw new Error("Invalid initial learning resources.");
     }
+    for (const resource of request.initialResources ?? []) {
+      if (resource.kind === "selection" && await buildSelections.isMobileSelection(resource.selectionId))
+        throw new Error("A mobile Build source cannot be adopted by a separate Studio Build.");
+    }
     const window = senderWindow(event);
     const uiRequestId = request.uiRequestId === undefined ? undefined : requireId(request.uiRequestId, "build UI request id");
     let buildSequence = 0;
@@ -868,8 +874,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   });
   handle(IPC.brain.loadFit, (_event, id: string) => service.instanceLoadFit(requireId(id)));
   handle(IPC.brain.load, (_event, request: import("../shared/instanceLifecycle").InstanceLoadRequest) => {
-    if (!isRecord(request) || request.expectedCheckpointId !== undefined && (typeof request.expectedCheckpointId !== "string" || request.expectedCheckpointId.length > 256)) throw new Error("Invalid instance load request.");
-    return service.loadInstance(requireId(request.brainId), request.expectedCheckpointId);
+    if (!isRecord(request) || request.expectedCheckpointId !== undefined && (typeof request.expectedCheckpointId !== "string" || request.expectedCheckpointId.length > 256) ||
+        request.automatic !== undefined && request.automatic !== true) throw new Error("Invalid instance load request.");
+    return service.loadInstance(requireId(request.brainId), request.expectedCheckpointId, request.automatic === true);
   });
   handle(IPC.brain.unload, (_event, request: import("../shared/instanceLifecycle").InstanceUnloadRequest) => {
     if (!isRecord(request)) throw new Error("Invalid instance unload request.");
@@ -936,21 +943,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     const operationId = requestedOperationId
       ? requireId(requestedOperationId, "storage operation id")
       : randomUUID();
-    const session = storageOperations.create(operationId, "fork", brainId);
-    try {
-      const brain = await repository.fork(
-        brainId,
-        typeof name === "string" ? name : undefined,
-        session.hooks
-      );
-      session.complete({ targetBrainId: brain.id });
-      return brain;
-    } catch (error) {
-      session.fail(error);
-      throw error;
-    } finally {
-      storageOperations.finish(operationId);
-    }
+    return saveStudioNativeFork(repository, storageOperations, brainId, typeof name === "string" ? name : undefined, operationId);
   });
   handle(IPC.brain.pauseStorageOperation, (_event, operationId: string) =>
     storageOperations.pause(requireId(operationId, "storage operation id"))
@@ -1166,22 +1159,37 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     return dependencies.portableWorkspace.approveDestination({ reviewId: requireId(request.reviewId, "destination review"), reviewSha256: request.reviewSha256 });
   });
   handle(IPC.portable.create, async (event, request: unknown) => {
-    if (!dependencies.portableWorkspace) throw new Error("Portable workspace creation is unavailable.");
+    const portableWorkspace = dependencies.portableWorkspace;
+    if (!portableWorkspace) throw new Error("Portable workspace creation is unavailable.");
     return createPortableWorkspaceFromIntent({
-      portable: dependencies.portableWorkspace,
+      portable: portableWorkspace,
       brain: id => repository.get(id, false),
-      confirm: async name => (await dialog.showMessageBox(senderWindow(event), {
-        type: "warning", title: "Create a portable Windows workspace?",
-        message: `Include the complete saved ${name} instance?`, detail: BRAIN_EXPORT_CONFIRMATION_DETAIL + "\n\nChoose an Omni Windows app folder and a new output folder. Device credentials and live grants are not transferred. Empty reservation capacity is planned on the destination drive, not shipped as padding.",
-        buttons: ["Cancel", "Create private portable copy"], defaultId: 0, cancelId: 0, noLink: true
-      })).response === 1,
+      withVerifiedRuntime: currentRemoteHostOutputInvocation() ? undefined : dependencies.portableUpdateRuntime,
+      confirm: async (name, updateVersion) => {
+        if (updateVersion && (await portableWorkspace.status()).state !== "ready") {
+          throw new Error("Prepare and approve this portable workspace before creating an updated copy.");
+        }
+        return (await dialog.showMessageBox(senderWindow(event), {
+          type: "warning", title: updateVersion ? `Create a portable copy with Omni ${updateVersion}?` : "Create a portable workspace?",
+          message: `Include the complete saved ${name} instance?`,
+          detail: BRAIN_EXPORT_CONFIRMATION_DETAIL + (updateVersion
+            ? "\n\nOmni will extract the verified update to a new workspace with the selected saved instance. Your current workspace stays unchanged."
+            : "\n\nUse a packaged Omni app and choose a new output folder.") +
+            " Device credentials and live grants are not transferred. Empty reservation capacity is planned on the destination drive, not shipped as padding.",
+          buttons: ["Cancel", updateVersion ? "Create updated portable copy" : "Create private portable copy"], defaultId: 0, cancelId: 0, noLink: true
+        })).response === 1;
+      },
       chooseRuntime: async () => {
         if (process.platform === "win32" && app.isPackaged) return dirname(process.execPath);
-        const chosen = await dialog.showOpenDialog(senderWindow(event), { title: "Select the Windows Omni app folder containing Omni AGI Studio.exe", properties: ["openDirectory"] });
+        if (process.platform === "darwin" && app.isPackaged && !(await portableWorkspace.status()).portable) return dirname(dirname(dirname(process.execPath)));
+        const chosen = await dialog.showOpenDialog(senderWindow(event), process.platform === "darwin"
+          ? { title: "Select the extracted Omni AGI Studio.app", properties: ["openFile"], filters: [{ name: "Omni application", extensions: ["app"] }] }
+          : { title: process.platform === "linux" ? "Select the extracted Omni Linux application folder containing omni-agi-studio" : "Select the Windows Omni app folder containing Omni AGI Studio.exe", properties: ["openDirectory"] });
         return chosen.canceled ? null : chosen.filePaths[0] ?? null;
       },
-      chooseDestination: async name => {
-        const chosen = await dialog.showSaveDialog(senderWindow(event), { title: "Choose a new portable workspace folder", defaultPath: `${safeName(name)}-Windows-Portable`, buttonLabel: "Create folder" });
+      chooseDestination: async (name, updateVersion) => {
+        const chosen = await dialog.showSaveDialog(senderWindow(event), { title: updateVersion ? "Choose a new folder outside your current workspace" : "Choose a new portable workspace folder",
+          defaultPath: `${safeName(name)}-Portable${updateVersion ? `-${updateVersion}` : ""}`, buttonLabel: "Create folder" });
         return chosen.canceled ? null : chosen.filePath ?? null;
       },
       session: (id, brainId) => storageOperations.create(id, "export", brainId),
@@ -1231,18 +1239,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       : randomUUID();
     const session = storageOperations.create(operationId, "export", brain.id);
     try {
-      if (mode !== "origin") {
-        await service.flushNeuralCheckpoint(
-          brain.id,
-          operationId,
-          session.hooks
-        );
-      }
       await repository.exportBundle(
         brain.id,
         destination,
         mode,
-        session.hooks
+        session.hooks,
+        async () => {
+          if (mode === "origin") return;
+          const pausedMini = (mode === "current" || mode === "private-archive") &&
+            (await repository.readConnectedMiniLifecycleSource(brain.id, session.hooks.signal))?.suspendedCheckpointId;
+          if (!pausedMini) await service.flushNeuralCheckpoint(brain.id, operationId, session.hooks);
+        }
       );
       session.complete();
       return destination;
@@ -1777,10 +1784,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
   );
   handle(IPC.data.listBuildResources, async () => (await buildSelections.list())
     .filter(selection => !dependencies.personalizedBuildMaterials?.isManagedSelection(selection.id)));
-  handle(IPC.data.discardBuildResource, (_event, selectionId: string) => {
+  handle(IPC.data.discardBuildResource, async (_event, selectionId: string) => {
     const id = requireId(selectionId, "build resource selection id");
     if (dependencies.personalizedBuildMaterials?.isManagedSelection(id))
       throw new Error("Private personalized material belongs to its Build/recovery, not the ordinary source picker.");
+    if (await buildSelections.isMobileSelection(id))
+      throw new Error("Private mobile material belongs to its paired device or owned Build.");
     if (dependencies.stagedLearningText?.owns(id)) return dependencies.stagedLearningText.discard(id);
     return dependencies.starterMaterials ? dependencies.starterMaterials.discard(id) : buildSelections.delete(id);
   });
@@ -1796,6 +1805,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       );
       if (dependencies.personalizedBuildMaterials?.isManagedSelection(selectionId))
         throw new Error("Private personalized material is taught only by its owned initial-learning Build.");
+      if (await buildSelections.isMobileSelection(selectionId))
+        throw new Error("Private mobile material is taught only by its owned initial Build.");
       const selection = await buildSelections.get(selectionId);
       if (!selection) {
         throw new Error("The selected build resource is no longer available.");

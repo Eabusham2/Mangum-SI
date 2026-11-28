@@ -771,8 +771,12 @@ class SharedResourceLedger:
         safe = (1 << 53) - 1
         identifier = lambda value: type(value) is str and 0 < len(value) <= 256 and not any(ord(char) < 32 for char in value)
         execution = grant.get("execution_device")
+        vulkan = (type(execution) is str and re.fullmatch(r"vulkan:(?!0{32}$)[a-f0-9]{32}", execution) is not None
+            and grant.get("device_id") == execution and grant.get("memory_group_id") in (execution, "ram:system"))
+        graph_npu = (type(execution) is str and re.fullmatch(r"graphnpu:(?:intel|amd|qualcomm):(?:0|[1-9][0-9]*)", execution) is not None
+            and grant.get("device_id") == execution and grant.get("memory_group_id") == "ram:system")
         valid_execution = (execution == "mps" or type(execution) is str
-            and re.fullmatch(r"(?:cuda|xpu|npu|tpu|lpu):(?:0|[1-9][0-9]*)", execution) is not None)
+            and re.fullmatch(r"(?:cuda|xpu|npu|tpu|lpu):(?:0|[1-9][0-9]*)", execution) is not None or vulkan or graph_npu)
         digest = grant.get("selection_sha256")
         return (all(identifier(grant.get(name)) for name in ("owner", "device_id", "memory_group_id", "session"))
             and valid_execution and type(grant.get("ceiling")) is int and 0 <= grant["ceiling"] <= safe

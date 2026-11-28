@@ -110,6 +110,8 @@ interface DatasetProgressPointer {
 export interface DatasetManifestStoreOptions {
   /** Main-owned preference, not a manifest field or a model setting. */
   readAccelerationEnabled?: () => Promise<boolean>;
+  /** Format-9 policy: keep the selected inode/hash; the native parser rejects live WAL and sidecars. */
+  preserveOriginalSqlite?: (brainId: string) => Promise<boolean>;
   /** Fault-injection hook used by restart-safety tests. */
   compatibilityMaterializationHook?: (
     phase: "after-authoritative" | "after-cursor" | "after-coverage",
@@ -760,10 +762,12 @@ export interface DatasetManifestCreateOptions {
   signal?: AbortSignal;
   onProgress?: (progress: DatasetManifestCreateProgress) => void;
   parserSelection?: PluginTrainingFormatSelection;
-  /** Trusted host observation, not accepted from arbitrary renderer operands. */
-  sourceMediaType?: SourceMediaType;
+  /** Trusted host observation. Null means the original remote response supplied no MIME; do not sniff the spool. */
+  sourceMediaType?: SourceMediaType | null;
   /** Trusted actual remote source name; generated spool extensions are not selectors. */
   parserSourceName?: string;
+  /** Internal one-file parser-web receipt identity, already scoped to source bytes and the owning lease. */
+  parserWebManifestId?: string;
 }
 
 export class DatasetManifestStore {
@@ -1263,9 +1267,14 @@ export class DatasetManifestStore {
     if (inputPaths.length === 0)
       throw new Error("Choose at least one dataset path.");
     throwIfCancelled(options.signal);
-    if (options.sourceMediaType !== undefined && !validSourceMediaType(options.sourceMediaType)) throw new Error("Dataset source MIME observation is invalid.");
+    if (options.sourceMediaType !== undefined && options.sourceMediaType !== null && !validSourceMediaType(options.sourceMediaType))
+      throw new Error("Dataset source MIME observation is invalid.");
     if (options.parserSourceName !== undefined && (typeof options.parserSourceName !== "string" || !options.parserSourceName || options.parserSourceName.length > 32_768 || options.parserSourceName.includes("\0"))) throw new Error("Dataset original parser source name is invalid.");
     if (options.parserSelection !== undefined && !validPluginTrainingFormatSelection(options.parserSelection)) throw new Error("Explicit dataset parser selection is invalid.");
+    const parserWebManifestId = options.parserWebManifestId;
+    if (parserWebManifestId !== undefined && (!/^[a-f0-9]{64}$/.test(parserWebManifestId) || inputPaths.length !== 1 ||
+        !options.parserSourceName || !options.parserSelection || options.sourceMediaType === undefined))
+      throw new Error("Dataset parser web identity requires one exact host-owned source and parser selection.");
     const acceleration = this.options.readAccelerationEnabled
       ? await this.options.readAccelerationEnabled().then(value => value === true, () => false)
       : true;
@@ -1273,10 +1282,13 @@ export class DatasetManifestStore {
     const roots = [...new Set(inputPaths.map((value) => resolve(value)))].sort(
       comparePathNames,
     );
-    const id = randomUUID();
+    const id = parserWebManifestId ?? randomUUID();
     const directory = this.manifestDirectory(brainId, id);
     const entryPath = join(directory, "entries.ndjson");
-    await mkdir(directory, { recursive: true });
+    if (parserWebManifestId) {
+      await mkdir(dirname(directory), { recursive: true });
+      await mkdir(directory); // Never replace another durable parser web cursor.
+    } else await mkdir(directory, { recursive: true });
     const output = createWriteStream(entryPath, {
       encoding: "utf8",
       flags: "wx",
@@ -1287,6 +1299,7 @@ export class DatasetManifestStore {
     let discoveredBytes = 0;
     let hashedFiles = 0;
     let hashedBytes = 0;
+    let originalSqlite: Promise<boolean> | undefined;
     let lastProgressAt = 0;
     let lastProgressBytes = 0;
     const publish = (
@@ -1324,7 +1337,7 @@ export class DatasetManifestStore {
         let rejection = entry.rejection;
         let sourceMediaType: SourceMediaType | undefined;
         if (!rejection) {
-          try { sourceMediaType = options.sourceMediaType ?? await observeLocalSourceMediaType(entry.path, signal); }
+          try { sourceMediaType = options.sourceMediaType === null ? undefined : options.sourceMediaType ?? await observeLocalSourceMediaType(entry.path, signal); }
           catch (error) { throwIfCancelled(signal); rejection = `Could not observe selected source MIME: ${error instanceof Error ? error.message : String(error)}`; }
         }
         const extensionFormat = detectDatasetFormat(entry.path);
@@ -1355,7 +1368,7 @@ export class DatasetManifestStore {
         if (!rejection) {
           let currentFileHashedBytes = 0;
           try {
-            if (format === "sqlite") {
+            if (format === "sqlite" && !(await (originalSqlite ??= this.options.preserveOriginalSqlite?.(brainId) ?? Promise.resolve(false)))) {
               const snapshot = await snapshotSqliteDatabase(
                 entry.path,
                 directory,

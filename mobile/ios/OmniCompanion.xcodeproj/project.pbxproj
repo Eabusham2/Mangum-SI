@@ -18,6 +18,20 @@
 		100000000000000000000210 /* COMMERCIAL_LICENSE.md in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000111 /* COMMERCIAL_LICENSE.md */; };
 		100000000000000000000211 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000112 /* THIRD_PARTY_NOTICES.md */; };
 		100000000000000000000212 /* licenses in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000113 /* licenses */; };
+		100000000000000000000213 /* ForegroundMediaCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000114 /* ForegroundMediaCapture.swift */; };
+		100000000000000000000214 /* LiveObservation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000115 /* LiveObservation.swift */; };
+		100000000000000000000215 /* ForegroundLiveSensors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000116 /* ForegroundLiveSensors.swift */; };
+		100000000000000000000216 /* VoiceConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000117 /* VoiceConversation.swift */; };
+		100000000000000000000217 /* ForegroundVoiceAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000118 /* ForegroundVoiceAudio.swift */; };
+		100000000000000000000221 /* AccessControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000121 /* AccessControls.swift */; };
+		100000000000000000000224 /* CompanionEndpointSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000122 /* CompanionEndpointSecurity.swift */; };
+		100000000000000000000225 /* SystemScreenBroadcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000123 /* SystemScreenBroadcast.swift */; };
+		100000000000000000000226 /* SystemScreenBroadcastSensor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000124 /* SystemScreenBroadcastSensor.swift */; };
+		100000000000000000000227 /* CompanionEndpointSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000122 /* CompanionEndpointSecurity.swift */; };
+		100000000000000000000228 /* SystemScreenBroadcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000123 /* SystemScreenBroadcast.swift */; };
+		100000000000000000000229 /* LiveObservation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000115 /* LiveObservation.swift */; };
+		100000000000000000000230 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000125 /* SampleHandler.swift */; };
+		100000000000000000000231 /* OmniScreenBroadcast.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 100000000000000000000904 /* OmniScreenBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,7 +49,26 @@
 			remoteGlobalIDString = 100000000000000000000401;
 			remoteInfo = OmniCompanion;
 		};
+		100000000000000000000812 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 100000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 100000000000000000000404;
+			remoteInfo = OmniScreenBroadcast;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		100000000000000000000513 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (100000000000000000000231 /* OmniScreenBroadcast.appex in Embed App Extensions */,);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		100000000000000000000101 /* OmniCompanionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniCompanionApp.swift; sourceTree = "<group>"; };
@@ -51,15 +84,29 @@
 		100000000000000000000111 /* COMMERCIAL_LICENSE.md */ = {isa = PBXFileReference; lastKnownFileType = text; name = COMMERCIAL_LICENSE.md; path = ../../COMMERCIAL_LICENSE.md; sourceTree = "<group>"; };
 		100000000000000000000112 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = text; name = THIRD_PARTY_NOTICES.md; path = ../../THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
 		100000000000000000000113 /* licenses */ = {isa = PBXFileReference; lastKnownFileType = folder; name = licenses; path = ../../licenses; sourceTree = "<group>"; };
+		100000000000000000000114 /* ForegroundMediaCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForegroundMediaCapture.swift; sourceTree = "<group>"; };
+		100000000000000000000115 /* LiveObservation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveObservation.swift; sourceTree = "<group>"; };
+		100000000000000000000116 /* ForegroundLiveSensors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForegroundLiveSensors.swift; sourceTree = "<group>"; };
+		100000000000000000000117 /* VoiceConversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceConversation.swift; sourceTree = "<group>"; };
+		100000000000000000000118 /* ForegroundVoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForegroundVoiceAudio.swift; sourceTree = "<group>"; };
+		100000000000000000000121 /* AccessControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessControls.swift; sourceTree = "<group>"; };
 		100000000000000000000901 /* Omni AGI Companion.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Omni AGI Companion.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		100000000000000000000902 /* OmniCompanionTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OmniCompanionTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		100000000000000000000903 /* OmniCompanionUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OmniCompanionUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		100000000000000000000122 /* CompanionEndpointSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionEndpointSecurity.swift; sourceTree = "<group>"; };
+		100000000000000000000123 /* SystemScreenBroadcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScreenBroadcast.swift; sourceTree = "<group>"; };
+		100000000000000000000124 /* SystemScreenBroadcastSensor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemScreenBroadcastSensor.swift; sourceTree = "<group>"; };
+		100000000000000000000125 /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		100000000000000000000126 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		100000000000000000000127 /* ScreenBroadcast.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ScreenBroadcast.entitlements; sourceTree = "<group>"; };
+		100000000000000000000904 /* OmniScreenBroadcast.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OmniScreenBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		100000000000000000000511 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		100000000000000000000521 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		100000000000000000000531 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		100000000000000000000541 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -67,6 +114,7 @@
 			isa = PBXGroup;
 			children = (
 				100000000000000000000004 /* OmniCompanion */,
+				100000000000000000000008 /* OmniScreenBroadcast */,
 				100000000000000000000007 /* Legal */,
 				100000000000000000000005 /* OmniCompanionTests */,
 				100000000000000000000006 /* OmniCompanionUITests */,
@@ -80,6 +128,7 @@
 				100000000000000000000901 /* Omni AGI Companion.app */,
 				100000000000000000000902 /* OmniCompanionTests.xctest */,
 				100000000000000000000903 /* OmniCompanionUITests.xctest */,
+				100000000000000000000904 /* OmniScreenBroadcast.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -89,6 +138,16 @@
 			children = (
 				100000000000000000000101 /* OmniCompanionApp.swift */,
 				100000000000000000000106 /* ContentView.swift */,
+				100000000000000000000114 /* ForegroundMediaCapture.swift */,
+				100000000000000000000115 /* LiveObservation.swift */,
+				100000000000000000000116 /* ForegroundLiveSensors.swift */,
+				100000000000000000000122 /* CompanionEndpointSecurity.swift */,
+				100000000000000000000123 /* SystemScreenBroadcast.swift */,
+				100000000000000000000124 /* SystemScreenBroadcastSensor.swift */,
+				100000000000000000000127 /* ScreenBroadcast.entitlements */,
+				100000000000000000000117 /* VoiceConversation.swift */,
+				100000000000000000000118 /* ForegroundVoiceAudio.swift */,
+				100000000000000000000121 /* AccessControls.swift */,
 				100000000000000000000105 /* CompanionViewModel.swift */,
 				100000000000000000000104 /* GatewayClient.swift */,
 				100000000000000000000102 /* Models.swift */,
@@ -123,6 +182,12 @@
 			name = Legal;
 			sourceTree = "<group>";
 		};
+		100000000000000000000008 /* OmniScreenBroadcast */ = {
+			isa = PBXGroup;
+			children = (100000000000000000000125 /* SampleHandler.swift */, 100000000000000000000126 /* Info.plist */,);
+			path = OmniScreenBroadcast;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -133,9 +198,10 @@
 				100000000000000000000510 /* Sources */,
 				100000000000000000000511 /* Frameworks */,
 				100000000000000000000512 /* Resources */,
+				100000000000000000000513 /* Embed App Extensions */,
 			);
 			buildRules = ();
-			dependencies = ();
+			dependencies = (100000000000000000000803 /* PBXTargetDependency */,);
 			name = OmniCompanion;
 			productName = "Omni AGI Companion";
 			productReference = 100000000000000000000901 /* Omni AGI Companion.app */;
@@ -171,6 +237,17 @@
 			productReference = 100000000000000000000903 /* OmniCompanionUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		100000000000000000000404 /* OmniScreenBroadcast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 100000000000000000000704 /* Build configuration list for PBXNativeTarget "OmniScreenBroadcast" */;
+			buildPhases = (100000000000000000000540 /* Sources */, 100000000000000000000541 /* Frameworks */,);
+			buildRules = ();
+			dependencies = ();
+			name = OmniScreenBroadcast;
+			productName = OmniScreenBroadcast;
+			productReference = 100000000000000000000904 /* OmniScreenBroadcast.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -184,6 +261,7 @@
 					100000000000000000000401 = {CreatedOnToolsVersion = 16.4; };
 					100000000000000000000402 = {CreatedOnToolsVersion = 16.4; TestTargetID = 100000000000000000000401; };
 					100000000000000000000403 = {CreatedOnToolsVersion = 16.4; TestTargetID = 100000000000000000000401; };
+					100000000000000000000404 = {CreatedOnToolsVersion = 16.4; };
 				};
 			};
 			buildConfigurationList = 100000000000000000000700 /* Build configuration list for PBXProject "OmniCompanion" */;
@@ -199,6 +277,7 @@
 				100000000000000000000401 /* OmniCompanion */,
 				100000000000000000000402 /* OmniCompanionTests */,
 				100000000000000000000403 /* OmniCompanionUITests */,
+				100000000000000000000404 /* OmniScreenBroadcast */,
 			);
 		};
 /* End PBXProject section */
@@ -230,27 +309,50 @@
 				100000000000000000000204 /* GatewayClient.swift in Sources */,
 				100000000000000000000205 /* CompanionViewModel.swift in Sources */,
 				100000000000000000000206 /* ContentView.swift in Sources */,
+				100000000000000000000213 /* ForegroundMediaCapture.swift in Sources */,
+				100000000000000000000214 /* LiveObservation.swift in Sources */,
+				100000000000000000000215 /* ForegroundLiveSensors.swift in Sources */,
+				100000000000000000000224 /* CompanionEndpointSecurity.swift in Sources */,
+				100000000000000000000225 /* SystemScreenBroadcast.swift in Sources */,
+				100000000000000000000226 /* SystemScreenBroadcastSensor.swift in Sources */,
+				100000000000000000000216 /* VoiceConversation.swift in Sources */,
+				100000000000000000000217 /* ForegroundVoiceAudio.swift in Sources */,
+				100000000000000000000221 /* AccessControls.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		100000000000000000000520 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000207 /* GatewayClientTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
 		100000000000000000000530 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000208 /* CompanionSmokeTests.swift in Sources */,); runOnlyForDeploymentPostprocessing = 0; };
+		100000000000000000000540 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000000000000000000227 /* CompanionEndpointSecurity.swift in Sources */,
+				100000000000000000000228 /* SystemScreenBroadcast.swift in Sources */,
+				100000000000000000000229 /* LiveObservation.swift in Sources */,
+				100000000000000000000230 /* SampleHandler.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
 		100000000000000000000801 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 100000000000000000000401 /* OmniCompanion */; targetProxy = 100000000000000000000810 /* PBXContainerItemProxy */; };
 		100000000000000000000802 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 100000000000000000000401 /* OmniCompanion */; targetProxy = 100000000000000000000811 /* PBXContainerItemProxy */; };
+		100000000000000000000803 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 100000000000000000000404 /* OmniScreenBroadcast */; targetProxy = 100000000000000000000812 /* PBXContainerItemProxy */; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
-		100000000000000000000601 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_TESTABILITY = YES; GCC_C_LANGUAGE_STANDARD = gnu17; GCC_OPTIMIZATION_LEVEL = 0; IPHONEOS_DEPLOYMENT_TARGET = 16.0; ONLY_ACTIVE_ARCH = YES; SDKROOT = iphoneos; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
-		100000000000000000000602 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; COPY_PHASE_STRIP = NO; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; ENABLE_NS_ASSERTIONS = NO; GCC_C_LANGUAGE_STANDARD = gnu17; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SDKROOT = iphoneos; SWIFT_COMPILATION_MODE = wholemodule; VALIDATE_PRODUCT = YES; }; name = Release; };
-		100000000000000000000611 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; DEVELOPMENT_TEAM = ""; ENABLE_PREVIEWS = YES; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniCompanion/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion; PRODUCT_NAME = "Omni AGI Companion"; PRODUCT_MODULE_NAME = OmniCompanion; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
-		100000000000000000000612 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniCompanion/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion; PRODUCT_NAME = "Omni AGI Companion"; PRODUCT_MODULE_NAME = OmniCompanion; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
+		100000000000000000000601 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_TESTABILITY = YES; GCC_C_LANGUAGE_STANDARD = gnu17; GCC_OPTIMIZATION_LEVEL = 0; IPHONEOS_DEPLOYMENT_TARGET = 16.0; OMNI_IOS_BROADCAST_GROUP = "group.$(OMNI_IOS_BUNDLE_ID).screenbroadcast"; OMNI_IOS_BUNDLE_ID = ai.omniagi.companion; ONLY_ACTIVE_ARCH = YES; SDKROOT = iphoneos; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+		100000000000000000000602 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; COPY_PHASE_STRIP = NO; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; ENABLE_NS_ASSERTIONS = NO; GCC_C_LANGUAGE_STANDARD = gnu17; IPHONEOS_DEPLOYMENT_TARGET = 16.0; OMNI_IOS_BROADCAST_GROUP = "group.$(OMNI_IOS_BUNDLE_ID).screenbroadcast"; OMNI_IOS_BUNDLE_ID = ai.omniagi.companion; SDKROOT = iphoneos; SWIFT_COMPILATION_MODE = wholemodule; VALIDATE_PRODUCT = YES; }; name = Release; };
+		100000000000000000000611 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = OmniCompanion/ScreenBroadcast.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; DEVELOPMENT_TEAM = ""; ENABLE_PREVIEWS = YES; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniCompanion/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = "$(OMNI_IOS_BUNDLE_ID)"; PRODUCT_NAME = "Omni AGI Companion"; PRODUCT_MODULE_NAME = OmniCompanion; PROVISIONING_PROFILE_SPECIFIER = "$(OMNI_IOS_PROVISIONING_PROFILE)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
+		100000000000000000000612 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = OmniCompanion/ScreenBroadcast.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; DEVELOPMENT_TEAM = ""; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniCompanion/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 16.0; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = "$(OMNI_IOS_BUNDLE_ID)"; PRODUCT_NAME = "Omni AGI Companion"; PRODUCT_MODULE_NAME = OmniCompanion; PROVISIONING_PROFILE_SPECIFIER = "$(OMNI_IOS_PROVISIONING_PROFILE)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
 		100000000000000000000621 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion.tests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Omni AGI Companion.app/Omni AGI Companion"; }; name = Debug; };
 		100000000000000000000622 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {BUNDLE_LOADER = "$(TEST_HOST)"; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion.tests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Omni AGI Companion.app/Omni AGI Companion"; }; name = Release; };
 		100000000000000000000631 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = OmniCompanion; }; name = Debug; };
 		100000000000000000000632 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 16.0; PRODUCT_BUNDLE_IDENTIFIER = ai.omniagi.companion.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = OmniCompanion; }; name = Release; };
+		100000000000000000000641 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = OmniCompanion/ScreenBroadcast.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniScreenBroadcast/Info.plist; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = "$(OMNI_IOS_BUNDLE_ID).screenbroadcast"; PRODUCT_NAME = OmniScreenBroadcast; PROVISIONING_PROFILE_SPECIFIER = "$(OMNI_IOS_BROADCAST_PROVISIONING_PROFILE)"; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
+		100000000000000000000642 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = OmniCompanion/ScreenBroadcast.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 20000; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = OmniScreenBroadcast/Info.plist; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"; MARKETING_VERSION = 2.0.0; PRODUCT_BUNDLE_IDENTIFIER = "$(OMNI_IOS_BUNDLE_ID).screenbroadcast"; PRODUCT_NAME = OmniScreenBroadcast; PROVISIONING_PROFILE_SPECIFIER = "$(OMNI_IOS_BROADCAST_PROVISIONING_PROFILE)"; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Release; };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -258,6 +360,7 @@
 		100000000000000000000701 /* Build configuration list for PBXNativeTarget "OmniCompanion" */ = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000611 /* Debug */, 100000000000000000000612 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		100000000000000000000702 /* Build configuration list for PBXNativeTarget "OmniCompanionTests" */ = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000621 /* Debug */, 100000000000000000000622 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		100000000000000000000703 /* Build configuration list for PBXNativeTarget "OmniCompanionUITests" */ = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000631 /* Debug */, 100000000000000000000632 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		100000000000000000000704 /* Build configuration list for PBXNativeTarget "OmniScreenBroadcast" */ = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000641 /* Debug */, 100000000000000000000642 /* Release */,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 	};
 	rootObject = 100000000000000000000001 /* Project object */;

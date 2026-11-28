@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../src/shared/types";
-import { FullBrainMergeCoordinator, type FullMergeAssemblyInput, type FullMergeHooks,
+import { FullBrainMergeCoordinator, fullMergeTargetDirectory, type FullMergeAssemblyInput, type FullMergeHooks,
   type FullMergeRequest } from "../src/main/fullBrainMerge";
 
 const cleanup: string[] = [];
@@ -21,7 +21,7 @@ async function fixture(): Promise<{ root: string; hooks: FullMergeHooks; observa
   for (const parent of ["a", "b"]) {
     await mkdir(join(root, parent, "engine"), { recursive: true });
     await writeFile(join(root, parent, "engine", "core.safetensors"), "same-packed-weights");
-    await writeFile(join(root, parent, "engine", "brain.json"), JSON.stringify({ brain_id: parent, revision: 1 }));
+    await writeFile(join(root, parent, "engine", "brain.json"), JSON.stringify({ brain_id: parent, revision: 1, config: { architecture_choice: "standard" } }));
     // Same event ID with different actual content must never be collapsed.
     await writeFile(join(root, parent, "history.json"), JSON.stringify([{ id: "shared-id", fact: parent }]));
   }
@@ -48,6 +48,50 @@ async function fixture(): Promise<{ root: string; hooks: FullMergeHooks; observa
 }
 
 describe("complete native merge transaction", () => {
+  it("keeps native Mini staging under the original operation with the real target basename", () => {
+    const root = join(process.cwd(), "fixture-library");
+    const config = { ...request().config, architectureChoice: "mini" as const };
+    const mini = { ...request(), config };
+    expect(fullMergeTargetDirectory(root, mini, "new-native-id")).toBe(join(root, ".full-merges", "merge-one", "target", "new-native-id"));
+    expect(fullMergeTargetDirectory(root, request(), "new-native-id")).toBe(join(root, ".full-merges", "merge-one", "target"));
+    expect(() => fullMergeTargetDirectory(root, mini, "../foreign")).toThrow(/identity/);
+  });
+
+  it("preserves exact sealed connected-parent SQLite images while routing to a private Mini assembly", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-nested-mini-coordinator-"));
+    cleanup.push(root);
+    const originals = new Map<string, Buffer>();
+    const relative = `engine/mini-connected-state/${"a".repeat(32)}/conversation.sqlite3`;
+    for (const parent of ["a", "b"]) {
+      const engine = join(root, parent, "engine"), path = join(root, parent, relative);
+      await mkdir(join(engine, "mini-connected-state", "a".repeat(32)), { recursive: true });
+      const database = new DatabaseSync(path);
+      try { database.exec("PRAGMA journal_mode=DELETE; PRAGMA application_id=112233; CREATE TABLE selected(payload TEXT)");
+        database.prepare("INSERT INTO selected VALUES (?)").run(`fixture for ${parent}`);
+      } finally { database.close(); }
+      const bytes = await readFile(path);
+      originals.set(parent, bytes);
+      await writeFile(join(engine, "brain.json"), JSON.stringify({ format: "omni-mini-connected-engine", formatVersion: 1,
+        brain_id: parent, architectureSha256: sha(parent), applicationState: { conversation: { path: relative.slice(7),
+          bytes: bytes.length, sha256: sha(bytes) } } }));
+    }
+    const rejected = new Error("Stopped fixture before any native brain is created");
+    const hooks: FullMergeHooks = { withParentsFrozen: async (_ids, action) => action(),
+      sealParent: async (brainId) => ({ brainId, name: brainId, ancestry: [], generationSha256: sha(brainId) }),
+      validateSettings: async () => undefined, reserve: async () => undefined, verify: async () => { throw new Error("No reopen in this fixture"); },
+      assemble: async input => {
+        for (const parent of input.parents) {
+          const selected = [...input.files(parent.brainId)].find(file => file.path === relative)!;
+          expect(selected.sha256).toBe(sha(originals.get(parent.brainId)!));
+          expect(await readFile(join(await input.materializeParent(parent.brainId), relative))).toEqual(originals.get(parent.brainId));
+        }
+        throw rejected;
+      }
+    };
+    const coordinator = new FullBrainMergeCoordinator(root, hooks);
+    await expect(coordinator.start({ ...request(), config: { ...request().config, architectureChoice: "mini" } })).rejects.toBe(rejected);
+    for (const [parent, bytes] of originals) expect(await readFile(join(root, parent, relative))).toEqual(bytes);
+  });
   it("publishes a new instance, preserves parents, and deduplicates only exact bytes", async () => {
     const { root, hooks, observations } = await fixture();
     const before = await Promise.all(["a", "b"].map((id) => readFile(join(root, id, "engine", "brain.json"), "utf8")));
@@ -93,7 +137,7 @@ describe("complete native merge transaction", () => {
     await expect(coordinator.start(request())).rejects.toThrow();
     await expect(coordinator.start({ ...request(), name: "Different" })).rejects.toThrow("review a new");
     // Preserve the original job request after rejection.
-    await writeFile(join(root, "a", "engine", "brain.json"), JSON.stringify({ brain_id: "a", revision: 2 }));
+    await writeFile(join(root, "a", "engine", "brain.json"), JSON.stringify({ brain_id: "a", revision: 2, config: { architecture_choice: "standard" } }));
     await expect(coordinator.start(request())).rejects.toThrow("parent changed");
   });
 

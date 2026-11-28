@@ -92,8 +92,10 @@ def native_weight_program_step(brain, params, *, cancelled=lambda: False):
         raise ValueError("private native task cannot substitute another brain")
     if cancelled():
         raise InterruptedError("private native task stopped before sampling")
+    mini = getattr(brain, "_mini_connected_mount", None) is not None
     if stage == "verify":
-        _require_cleared_context(brain)
+        if not mini:
+            _require_cleared_context(brain)
         prompt = build_recall_check_prompt(params["topic"])
     else:
         prompt = _text(params["prompt"], "Scoped native task")
@@ -104,22 +106,28 @@ def native_weight_program_step(brain, params, *, cancelled=lambda: False):
     request = NativeSamplingInput(brain_id, request_id, "", (("user", prompt),), budget,
         0.0, (), prompt_sha256, len(prompt.encode("utf-8")) + 3)
     before = _checksum(brain)
-    try:
-        result = sample_native_mcp(brain, request, cancelled=cancelled, fresh_activity=True)
-    except NativeSamplingCancelled as error:
-        raise InterruptedError(str(error)) from error
+    if mini:
+        from .mini_connected_private_weights import sample_mini_connected_private_weights
+        response = sample_mini_connected_private_weights(brain, request, stage, cancelled=cancelled)
+    else:
+        try:
+            result = sample_native_mcp(brain, request, cancelled=cancelled, fresh_activity=True)
+        except NativeSamplingCancelled as error:
+            raise InterruptedError(str(error)) from error
+        if (type(result) is not dict or result.get("brainId") != brain_id or result.get("requestId") != request_id
+                or result.get("inputSha256") != prompt_sha256 or result.get("privateWorkspace") is not True
+                or result.get("parametersMutated") is not False or result.get("model") != "OmniCortex/" + brain_id
+                or type(result.get("content")) is not dict or result["content"].get("type") != "text"
+                or type(result["content"].get("text")) is not str):
+            raise RuntimeError("private native task did not return its actual same-brain sampling receipt")
+        response = result["content"]["text"]
     after = _checksum(brain)
     if before != after:
         raise RuntimeError("private native task changed learned parameters; no nonlearning receipt can be issued")
-    if (type(result) is not dict or result.get("brainId") != brain_id or result.get("requestId") != request_id
-            or result.get("inputSha256") != prompt_sha256 or result.get("privateWorkspace") is not True
-            or result.get("parametersMutated") is not False or result.get("model") != "OmniCortex/" + brain_id
-            or type(result.get("content")) is not dict or result["content"].get("type") != "text"
-            or type(result["content"].get("text")) is not str):
+    if type(response) is not str:
         raise RuntimeError("private native task did not return its actual same-brain sampling receipt")
     if cancelled():
         raise InterruptedError("private native task stopped after sampling")
-    response = result["content"]["text"]
     return {"format": "omni-native-weight-programming-step", "version": 1,
         "brainId": brain_id, "requestId": request_id, "promptSha256": prompt_sha256,
         "response": response, "responseSha256": hashlib.sha256(response.encode("utf-8")).hexdigest(),
@@ -144,9 +152,14 @@ def clear_weight_program_context(brain, params, *, cancelled=lambda: False):
         raise InterruptedError("private native context clear stopped before its atomic boundary")
     before = _checksum(brain)
     tokens_before = _context_tokens(brain)
-    # No cancellation callback runs after mutation starts. The original
-    # canonical save must reach its actual commit/rollback boundary first.
-    result = brain.start_fresh_attention(request_id)
+    mini = getattr(brain, "_mini_connected_mount", None) is not None
+    if mini:
+        from .mini_connected_private_weights import clear_mini_connected_private_weight_context
+        result = clear_mini_connected_private_weight_context(brain, request_id, cancelled=cancelled)
+    else:
+        # No cancellation callback runs after mutation starts. The original
+        # canonical save must reach its actual commit/rollback boundary first.
+        result = brain.start_fresh_attention(request_id)
     after = _checksum(brain)
     if before != after:
         raise RuntimeError("context clearing changed learned parameters")
@@ -157,7 +170,8 @@ def clear_weight_program_context(brain, params, *, cancelled=lambda: False):
             or type(result["boundary"].get("epoch")) is not int or result["boundary"]["epoch"] < 1
             or result.get("rawPriorDialogueEligible") is not False or result.get("pagedCleanupPending")):
         raise RuntimeError("context clear did not return a fully committed usable native boundary")
-    _require_cleared_context(brain)
+    if not mini:
+        _require_cleared_context(brain)
     return {"format": "omni-native-context-clear", "version": 1, "brainId": brain_id,
         "requestId": request_id, "phase": params["phase"], "parameterChecksumBefore": before,
         "parameterChecksumAfter": after, "contextTokensBefore": tokens_before,

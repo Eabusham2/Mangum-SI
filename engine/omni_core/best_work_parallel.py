@@ -125,7 +125,20 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled):
                 continue
             lifetime.enter_context(held)
             batch = requests[offset:offset + count]
-            recall = PreparedConnectedRecallWave(decoder, policy, cancelled=cancelled)
+            try:
+                recall = PreparedConnectedRecallWave(decoder, policy, cancelled=cancelled)
+            except (ValueError, NeuralStateResourcePause) as error:
+                if vars(decoder).get("mini_memory") is None or getattr(error, "retirement_owner", None) is not None:
+                    raise
+                # The optional Mini source capture refused before any worker
+                # ran. Return its envelope before the original owner forwards.
+                lifetime.close()
+                request = requests[offset]
+                request.run(cancelled)
+                if request.error is not None: raise request.error
+                waves += 1
+                offset += 1
+                continue
             lifetime.callback(recall.close)
             def execute(request, stopped):
                 request.run(stopped, recall_wave=recall)

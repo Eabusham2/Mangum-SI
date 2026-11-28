@@ -250,7 +250,8 @@ async function existingMediaPrepared(
     admitMemory: bytes => host.admitParserRead(input.brainId, bytes),
     checkDisk: async (directory, bytes) => { await requireDiskWrite(directory, { operationWriteBytes: bytes }); }
   });
-  return { path: bundlePath, parserFormat: "archive", provenance, cleanup };
+  return { path: bundlePath, parserFormat: "archive", provenance,
+    mediaAssets: Object.freeze(media.assets.map(asset => Object.freeze({ ...asset }))), cleanup };
   } finally {
     await receiptLease.release();
   }
@@ -506,7 +507,8 @@ export class PluginRuntimeStreamParser implements PluginRuntimeStreamParserRunne
         : `Runtime media parser visited all ${inputBytes.toLocaleString()} source bytes and emitted no assets; no modality updates will run.`);
       const cleanup = async (): Promise<void> => { await Promise.all([result!.cleanup(), rm(receiptPath, { force: true })]); };
       return result.state === "ready"
-        ? { path: result.bundlePath, parserFormat: "archive", provenance, cleanup }
+        ? { path: result.bundlePath, parserFormat: "archive", provenance,
+          mediaAssets: Object.freeze(media.assets.map(asset => Object.freeze({ ...asset }))), cleanup }
         : { state: "no-assets", parserFormat: "archive", provenance: { ...provenance, outputKind: "media-assets", outputAssets: 0 }, cleanup };
     } catch (error) {
       const state = request.signal?.aborted ? "cancelled" : "failed";

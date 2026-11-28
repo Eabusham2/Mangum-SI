@@ -336,6 +336,10 @@ def inspect_weights(brain, *, target=None, component="weight", offset=0, count=1
     if base_parameter_checksum is not None and (type(base_parameter_checksum) is not str or not _SHA.fullmatch(base_parameter_checksum)):
         raise ValueError("Invalid inspection parameter checksum")
     _cancel(cancelled)
+    if getattr(brain, "_mini_native_host", None) is not None or getattr(brain, "_mini_connected_mount", None) is not None:
+        from .mini_weight_inspection import inspect_mini_weights
+        return inspect_mini_weights(brain, target=target, component=component, offset=offset, count=count,
+            base_parameter_checksum=base_parameter_checksum, cancelled=lambda: _cancel(cancelled))
     with brain.resource_policy.reserve_ram(65536 + count * 2048, "Weight-space inspection page"):
         _cancel(cancelled)
         before = brain.parameter_checksum()

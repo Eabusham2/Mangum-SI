@@ -161,7 +161,19 @@ export interface PluginPreparedTrainingSourceReady {
   path: string;
   parserFormat: "jsonl" | "archive";
   provenance: PluginParserExecutionProvenance;
+  /** Internal ordered inventory of the already verified media-only spool. */
+  mediaAssets?: readonly PluginPreparedMediaAsset[];
   cleanup(): Promise<void>;
+}
+
+export interface PluginPreparedMediaAsset {
+  readonly ordinal: number;
+  readonly assetId: string;
+  readonly kind: PluginRuntimeMediaKind;
+  readonly mimeType: string;
+  readonly memberName: string;
+  readonly bytes: number;
+  readonly sha256: string;
 }
 
 export interface PluginPreparedTrainingSourceEmpty {

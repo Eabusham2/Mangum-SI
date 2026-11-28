@@ -8,10 +8,10 @@ const brain = (id: string): BrainSummary => ({ id, name: id, preset: "whole-brai
 
 describe("Home selected-brain management", () => {
   it("allows only same-architecture parents, with legacy summaries remaining Standard", () => {
-    for (const architectureChoice of ["basic", "standard", "ultra"] as const) {
+    for (const architectureChoice of ["mini", "basic", "standard", "ultra"] as const) {
       const first = { ...brain("one"), architectureChoice }, second = { ...brain("two"), architectureChoice };
       expect(librarySelection([first, second], new Set(["one", "two"])).canMerge).toBe(true);
-      for (const other of ["basic", "standard", "ultra"] as const) {
+      for (const other of ["mini", "basic", "standard", "ultra"] as const) {
         if (other === architectureChoice) continue;
         const mixed = librarySelection([first, { ...second, architectureChoice: other }], new Set(["one", "two"]));
         expect(mixed.canMerge).toBe(false);

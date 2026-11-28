@@ -772,11 +772,13 @@ class RetainedContextCapacityCases(unittest.TestCase):
 
     def test_live_context_policy_change_refuses_before_retiring_sessions_or_mutating_configuration(self):
         update = source_method("engine/omni_core/brain.py", "AdaptiveBrain", "update_config")
+        update_runtime = source_method("engine/omni_core/brain.py", "AdaptiveBrain", "_update_runtime_config")
         events = []
         config = types.SimpleNamespace(working_memory_mode="auto", max_seq_len=1024)
         current = types.SimpleNamespace(config=config, working_attention_pager=types.SimpleNamespace(status=lambda: {"livePages": 1}),
             core_pager=types.SimpleNamespace(status=lambda: {"pinnedOwners": 0}),
             _native_operation_auto=types.SimpleNamespace(close=lambda: events.append("retired")))
+        current._update_runtime_config = types.MethodType(update_runtime, current)
         with self.assertRaises(Pause): update(current, {"workingMemoryMode": "manual"})
         self.assertEqual(config.working_memory_mode, "auto"); self.assertEqual(events, [])
 

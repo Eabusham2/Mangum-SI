@@ -32,7 +32,8 @@ struct CompanionProtocolSmoke {
         }
 
         let frames = FrameCollector()
-        try await client.streamChat(brainID: brain.id, input: "Hello from Swift", turnID: UUID().uuidString) { frame in
+        try await client.streamChat(brainID: brain.id, input: "Hello from Swift", turnID: UUID().uuidString,
+                                    attachmentIDs: [], replacesTurnID: nil) { frame in
             await frames.append(frame)
         }
         let received = await frames.frames
@@ -55,10 +56,26 @@ struct CompanionProtocolSmoke {
               receipt.sourceCount == 1,
               receipt.fileName == "swift skill 100%.skill",
               progress.read() == 2 * 1024 * 1024 else {
-            throw GatewayError(status: nil, message: "The streamed experience upload was incomplete.")
+            throw GatewayError(status: nil, message: "Unexpected fixture receipt: bytes=\(receipt.bytes), sources=\(receipt.sourceCount), name=\(receipt.fileName), progress=\(progress.read()).")
         }
         let requested = try await client.cancel(brainID: brain.id, turnID: "synthetic-ended-turn")
         guard requested == 1 else { throw GatewayError(status: nil, message: "Cancel request receipt missing.") }
-        print("Swift protocol-2 fake-gateway smoke passed: pairing, history paging, correlated NDJSON, cancel request, and 2 MiB .skill-named upload. Synthetic transport only; no model or archive learning ran.")
+        let microphone = try await client.openLiveObservation(brainID: brain.id, source: .microphone)
+        let pcm = Data([0, 0, 0, 63])
+        guard try await client.pushLiveObservation(microphone, packet: pcm) else {
+            throw GatewayError(status: nil, message: "The fixture did not receive the exact PCM frame.")
+        }
+        try await client.closeLiveObservation(microphone)
+        do {
+            _ = try await client.pushLiveObservation(microphone, packet: pcm)
+            throw GatewayError(status: nil, message: "A frame reached an ended working-memory session.")
+        } catch let error as GatewayError where error.status == 404 {}
+        let camera = try await client.openLiveObservation(brainID: brain.id, source: .camera)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5bQAAAAASUVORK5CYII=")!
+        guard camera.width == 1, camera.height == 1, try await client.pushLiveObservation(camera, packet: png) else {
+            throw GatewayError(status: nil, message: "The fixture did not receive the negotiated PNG frame.")
+        }
+        try await client.closeLiveObservation(camera)
+        print("Swift protocol-2 fake-gateway smoke passed: pairing, history, NDJSON, cancel, file upload, and bounded live PCM/PNG with Stop. Synthetic transport only; no model or sensors ran.")
     }
 }

@@ -67,6 +67,101 @@ class FakeFloatingRunner:
 
 class StandardMeasuredTests(unittest.TestCase):
     @torch.no_grad()
+    def test_cpu_home_standard_compares_the_confirmed_exact_cuda_family_kernel(self):
+        cooperative = importlib.import_module(PACKAGE + ".cooperative_projection")
+        for variant, launched, exact, native_ns, chosen in (
+                ("native-packed", True, True, 20, "native-packed"),
+                ("native-packed", True, True, 900, "torch"),
+                ("native-packed", False, True, 20, "torch"),
+                ("native-packed", True, False, 20, "torch"),
+                ("vulkan-linux", True, True, 20, "vulkan-linux")):
+            with self.subTest(variant=variant, launched=launched, exact=exact, native_ns=native_ns):
+                policy, owner = policy_fixture()
+                row = {"id": "cuda:fixture", "executionDevice": "cuda:0", "backend": "cuda", "kind": "gpu",
+                       "memoryGroupId": "cuda:fixture", "totalBytes": 1 << 30, "unifiedMemory": False}
+                policy.device_resources.topology.return_value = {"devices": [row]}
+                policy.device_resources.settings["allocations"] = [{"deviceId": row["id"], "enabled": True}]
+                policy.reserve_ram = lambda *_args, **_kwargs: Lease()
+                adapter = S._StandardSearch(policy)
+                self.addCleanup(adapter.close)
+                policy._standard_measured_projection = adapter
+                clock, dispatches, native_available = [0], [], [launched]
+                native_error = [None]
+                a = torch.tensor([[-128, 127, -1, 3, 5]], dtype=torch.int8)
+                s = torch.tensor([[0x92, 0x54]], dtype=torch.uint8)
+                t = torch.tensor([[0, 1, 15, 7, 0xF3]], dtype=torch.uint8)
+                expected = torch.tensor([[-378]], dtype=torch.int64)
+
+                def qualify(runner, _function, identity, _cancelled):
+                    if runner.receipt is None or runner.receipt.identity != identity:
+                        runner.receipt = cooperative._GpuReceipt(identity)
+                    runner._native_kernel_qualified = True
+                    runner._native_implementation = variant
+
+                def simulate_transport(runner, function, activity, signs, states, width, rows, cancelled,
+                                       *, implementation=None):
+                    cooperative._check(cancelled)
+                    mode = implementation or runner._execution_mode
+                    dispatches.append(mode)
+                    if mode == variant and native_error[0] is not None:
+                        raise native_error[0]
+                    runner._last_native_executed = mode == variant and native_available[0]
+                    clock[0] += native_ns if mode == variant else 600
+                    output = function(activity, signs, states, width, rows, validate_reserved=False)
+                    return output + 1 if mode == variant and not exact else output
+
+                search = adapter.search.execute
+                adapter.search.clock_ns = lambda: clock[0]
+
+                def time_cpu_incumbent(**trial):
+                    run = trial["run"]
+
+                    def timed(plan, axis, stop):
+                        output = run(plan, axis, stop)
+                        if plan[0][0] == "cpu":
+                            clock[0] += 1000
+                        return output
+
+                    return search(**{**trial, "run": timed})
+
+                with patch.object(S._GpuRunner, "qualify", qualify), \
+                        patch.object(S._GpuRunner, "execute", simulate_transport), \
+                        patch.object(adapter.search, "execute", side_effect=time_cpu_incumbent), \
+                        patch.object(cooperative.time, "perf_counter_ns", side_effect=(0, 1000, 1000, 1600,
+                            1600, 1600 + native_ns, 1600 + native_ns, 2200 + native_ns)):
+                    self.assertTrue(torch.equal(S.maybe_standard_measured_projection(N.packed_forward_i8,
+                        a, s, t, 5, 1, owner), expected))
+                    self.assertEqual(adapter.last["selectedDevices"], ["cuda:0"])
+                    self.assertEqual(dispatches[:2], ["torch", variant])
+                    dispatches.clear()
+                    self.assertTrue(torch.equal(S.maybe_standard_measured_projection(N.packed_forward_i8,
+                        a, s, t, 5, 1, owner), expected))
+                    self.assertEqual(dispatches, [chosen])
+                    dispatches.clear()
+                    if chosen == variant:
+                        unsettled = RuntimeError("fixture native retirement has no acknowledgement")
+                        unsettled.retirement_owner = object()
+                        unsettled.status = {"memoryPressure": True}
+                        native_error[0] = unsettled
+                        with self.assertRaises(RuntimeError) as blocked:
+                            S.maybe_standard_measured_projection(N.packed_forward_i8, a, s, t, 5, 1, owner)
+                        self.assertIs(blocked.exception, unsettled)
+                        self.assertEqual(dispatches, [variant])
+                        dispatches.clear()
+                        native_error[0] = None
+                        native_available[0] = False
+                        self.assertTrue(torch.equal(S.maybe_standard_measured_projection(N.packed_forward_i8,
+                            a, s, t, 5, 1, owner), expected))
+                        self.assertTrue(adapter.last["cachedRouteUnavailable"])
+                        self.assertEqual(dispatches.count(variant), 1)
+                        dispatches.clear()
+                    with ACCEL.acceleration_scope(False):
+                        self.assertIsNone(S.maybe_standard_measured_projection(N.packed_forward_i8,
+                            a, s, t, 5, 1, owner))
+                        self.assertTrue(torch.equal(N.packed_forward_i8(a, s, t, 5, 1, validate_reserved=False), expected))
+                    self.assertEqual(dispatches, [])
+
+    @torch.no_grad()
     def test_fitted_graph_npu_replays_exact_receipt_without_compiling_and_respects_stop(self):
         graph = importlib.import_module(PACKAGE + ".graph_npu")
         fitted = importlib.import_module(PACKAGE + ".fitted_standard_projection")

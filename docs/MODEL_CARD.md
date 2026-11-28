@@ -53,7 +53,7 @@ must never be used to hide training-data provenance.
 - Evaluation scope, checkpoint/source identity, operating system and execution device:
 - Unrun integration, device and packaging checks:
 
-Basic, Standard and Ultra are normal choices, not fixed intelligence ratings.
+Mini, Basic, Standard and Ultra are architecture choices, not fixed intelligence ratings.
 Standard retains the existing native16 architecture (16 strength levels) with
 the six shared regional, attention, dynamics, learning, sensory and completion
 refinements.
@@ -70,6 +70,7 @@ container headers or runtime memory.
 
 | Architecture | Canonical learned connection representation |
 | --- | --- |
+| Mini | Packed LittleBit sign factors with separate FP16 scales and, where applicable, a residual factor path. Report the actual packed weight bits per original weight separately from training state, container metadata and runtime memory. |
 | Basic | Bit-contiguous 203-bit ranks for each full group of 128 ternary values, with one shared positive FP16 scale per group. No per-connection strength or resistance stream. |
 | Standard | Two-bit ternary signs plus four-bit strength (16 levels, native16) and four-bit resistance per contact, with additional row/control and topology state. |
 | Ultra | Two-bit ternary signs plus five-bit strength (26 valid levels) and four-bit resistance per contact, with additional row/control and topology state. |
@@ -85,7 +86,7 @@ any of these complete brains or their process memory as "1.58-bit".
 These format descriptions do not establish trained quality or deployment
 validation. Basic's codec, CPU matrix operators and component save/restore have
 bounded checks; full application and connected-brain lifecycle acceptance
-remain unverified. Basic, Standard and Ultra are normal architecture choices;
+remain unverified. Mini, Basic, Standard and Ultra are architecture choices;
 availability does not mean that unrun integration checks passed. Actual
 resource, descriptor, permission, ownership and supported-device checks still
 apply independently of that availability policy.

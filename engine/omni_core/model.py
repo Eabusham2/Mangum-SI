@@ -5387,6 +5387,15 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
             )
             hooks = pager.saved_activation_hooks() if torch.is_grad_enabled() else nullcontext()
             with hooks:
+                if (use_global_workspace is True and labels is None and attention_mask is None
+                        and not torch.is_grad_enabled() and acceleration_enabled()
+                        and self.__dict__.get("_mini_native_metal_route") is True):
+                    from .mini_solo_metal_acceleration import _SOLO_FORWARD
+
+                    route = _SOLO_FORWARD.get()
+                    if route is not None:
+                        return route(self, input_ids, memory_bias,
+                            lambda: self._forward_bounded(input_ids, memory_bias, None, True, None))
                 return self._forward_bounded(input_ids, memory_bias, labels, use_global_workspace, attention_mask)
 
     def _forward_bounded(
@@ -5581,8 +5590,14 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                     key = self.global_workspace.key(embedded).unsqueeze(1)
                     value = self.global_workspace.value(embedded).unsqueeze(1)
                     if keys is None:
-                        keys = pager.sequence(key)
-                        values = pager.sequence(value)
+                        if getattr(pager, "retained_kv_spill_only", False) is True:
+                            # These are workspace projections, not the causal
+                            # decoder cache the primary disk review covers.
+                            keys = pager.sequence(key, _retained_context=False)
+                            values = pager.sequence(value, _retained_context=False)
+                        else:
+                            keys = pager.sequence(key)
+                            values = pager.sequence(value)
                     else:
                         keys.append(key)
                         values.append(value)
@@ -5962,7 +5977,17 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         _ultra_working_source=None,
         _idle_presentation_owner=None,
         _standard_best_pick_binding=None,
+        _mini_selected_replay_append=None,
     ) -> Tuple[torch.Tensor, List[float]]:
+        selected_append = None
+        if _mini_selected_replay_append is not None:
+            from .mini_solo_metal_acceleration import _SelectedReplayAppend
+
+            if (type(_mini_selected_replay_append) is not _SelectedReplayAppend or not use_cache
+                    or layer_loop is not None or resume_cursor is not None):
+                raise ValueError("Mini append requires a fresh, ordinary selected replay cache")
+            if allow_cached_execution and acceleration_enabled():
+                selected_append = _mini_selected_replay_append.claim(self, input_ids, memory_bias)
         if _standard_best_pick_binding is not None:
             from .standard_regional_generation import StandardBestPickBinding
             from .standard_connected_runtime import ConnectedStandardBestPickBinding, connected_standard_routes
@@ -6010,6 +6035,7 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                     **({"_idle_presentation_boundary": presentation} if presentation is not None else {}),
                     **({"_ultra_working_source": _ultra_working_source} if _ultra_working_source is not None else {}),
                     **({"_standard_best_pick_binding": _standard_best_pick_binding} if _standard_best_pick_binding is not None else {}),
+                    **({"_mini_selected_append": selected_append} if selected_append is not None else {}),
                 )
         except WorkingAttentionCancelled:
             # Cancellation before any sample or prefill mutation.
@@ -6178,6 +6204,7 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         _idle_presentation_boundary=None,
         _standard_staged_owner=None,
         _portable_lookahead_owner=None,
+        _mini_selected_append=None,
     ) -> Tuple[torch.Tensor, List[float]]:
         """Sample from the decoder with invocation-local inference state.
 
@@ -6199,6 +6226,9 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         self.last_generation_self_wait_id = None
         generated = input_ids
         inference_cache: Optional[_DecoderInferenceCache] = None
+        adopted_mini_cache = None  # Weak witness from this invocation's most recent ordinary adoption.
+        mini_resume_append = None
+        connected_resume_append = None
         entropies: List[float] = []
         input_device_type = input_ids.device.type
         if input_device_type != "cpu" and hasattr(self, "_ultra_native_cortical_registry"):
@@ -6322,6 +6352,23 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 setattr(self, name, value)
             if _cache_owner is not None:
                 _cache_owner[0] = inference_cache
+                solo_cache = type(inference_cache) is _DecoderInferenceCache and self.__dict__.get("_mini_native_metal_route") is True
+                joined_cache = inference_cache is not None and getattr(type(self), "_mini_connected_cached_gpu", False)
+                if (acceleration_enabled() and use_cache and (solo_cache or joined_cache) and layer_loop is None
+                        and not window_start and exact_context_tokens is None and resumed_conditioning is None
+                        and pending_activity is None and inference_cache.length + 1 == generated.shape[1]
+                        and input_ids.shape[1] < generated.shape[1]):
+                    if solo_cache:
+                        from .mini_solo_resume_acceleration import claim_mini_resume_append
+
+                        mini_resume_append = claim_mini_resume_append(self, input_ids, resume_cursor)
+                        if mini_resume_append is not None:
+                            from weakref import ref
+                            adopted_mini_cache = (int(generated.shape[1] - input_ids.shape[1]) - 1, ref(inference_cache))
+                    elif joined_cache:
+                        from .mini_connected_cached_acceleration import claim_connected_resume_append
+
+                        connected_resume_append = claim_connected_resume_append(self, input_ids, resume_cursor)
             resume_cursor.cache = None
             if hasattr(self, "_ultra_native_cortical_registry"):
                 from .ultra_native_cortical_runtime import UltraGenerationActivity, ACTIVITY_FIELD
@@ -6429,6 +6476,10 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 raise ValueError("live observation conditioning lacks its exact bindings")
             return refined, bindings
 
+        mini_capture = getattr(conditioning_callback, "mini_resume_capture", None)
+        take_neural_visual = getattr(conditioning_callback, "take_connected_mini_neural_frame", None)
+        service_working_snapshot = getattr(conditioning_callback, "service_connected_mini_working_snapshot", None)
+        neural_capture_boundary = resume_cursor is None or getattr(conditioning_callback, "connected_mini_capture_resume", None) is True
         while token_budget is None or generated.shape[1] - input_ids.shape[1] < token_budget:
             if self_wait_requested():
                 self.last_generation_stop_reason = "self-wait"
@@ -6482,6 +6533,20 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                     suspended.resource_pause = error
                     raise suspended from error
             adopt_pending_exact()
+            if callable(service_working_snapshot) and resume_cursor is None and pending_activity is None and not _defer_forward:
+                service_working_snapshot(step)
+            if (callable(take_neural_visual) and neural_capture_boundary and pending_activity is None
+                    and resumed_conditioning is None and exact_context_tokens is None and not _defer_forward):
+                frame = take_neural_visual(step)
+                if frame is not None:
+                    from .mini_connected_suspended_capture import _FRAME_FIELD
+
+                    cursor = NativeGenerationCursor.capture(generated=generated, input_length=input_ids.shape[1],
+                        memory_bias=memory_bias, cache=inference_cache, entropies=entropies, generator=generator,
+                        text_boundaries=text_boundaries, last_text_boundary=last_text_boundary, emission_start=emission_start,
+                        token_budget=token_budget, options=sampling_options, decoder=self, window_start=window_start)
+                    vars(cursor)[_FRAME_FIELD] = frame  # Volatile; the Root writer removes it before serialization.
+                    raise NativeGenerationSuspended(cursor)
             pending_observation_bindings = []
             peek_best_work_wait = getattr(activity_callback, "peek_best_work_wait", None)
             take_best_work_wait = getattr(activity_callback, "take_best_work_wait", None)
@@ -6517,7 +6582,11 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                         # original speech frontier instead of draining twice.
                         continue
             if conditioning_callback is not None or resumed_conditioning is not None:
-                conditioning = resumed_conditioning or conditioning_callback(memory_bias, step)
+                if mini_capture is not None and resumed_conditioning is None and pending_activity is None:
+                    with mini_capture.condition():
+                        conditioning = conditioning_callback(memory_bias, step)
+                else:
+                    conditioning = resumed_conditioning or conditioning_callback(memory_bias, step)
                 resumed_conditioning = None
                 if isinstance(conditioning, Mapping) and "memoryBias" in conditioning:
                     refined, pending_observation_bindings = live_conditioning(conditioning)
@@ -6526,6 +6595,18 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                         inference_cache.close()
                         inference_cache = None
                         if _cache_owner is not None: _cache_owner[0] = None
+                if mini_capture is not None and mini_capture.pending:
+                    checkpoint = NativeGenerationCursor.capture(generated=generated, input_length=input_ids.shape[1],
+                        memory_bias=memory_bias, cache=None, entropies=entropies, generator=generator,
+                        text_boundaries=text_boundaries, last_text_boundary=last_text_boundary, emission_start=emission_start,
+                        token_budget=token_budget, options=sampling_options, decoder=self, window_start=window_start,
+                        resumed_conditioning={"memoryBias": memory_bias, "observationBindings": pending_observation_bindings},
+                        exact_context_tokens=exact_context_tokens, exact_context_proof=exact_context_proof,
+                        pending_activity=pending_activity)
+                    try:
+                        conditioning_callback.checkpoint_mini_sensory(checkpoint)
+                    finally:
+                        checkpoint.close()
             apply_directions = getattr(activity_callback, "apply_best_work_directions", None)
             if callable(apply_directions):
                 steered_bias = apply_directions(memory_bias, step)
@@ -6615,12 +6696,59 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                         return False
                     return True
                 def ordinary_cached(*, serve_boundary=True):
-                    nonlocal inference_cache
+                    nonlocal inference_cache, adopted_mini_cache
                     from .exact_prefix_reuse import ordinary_prefix_forward
                     with layer_loop_scope(layer_loop), ordinary_prefix_forward(self, window, memory_bias, original_cache):
-                        logits, cache = self._generation_step(window, memory_bias, original_cache)
+                        cached_mini = append_mini = None
+                        append_owned = False
+                        if ((resume_cursor is None and allow_cached_execution or mini_resume_append is not None) and serve_boundary
+                                and (step == 0 or adopted_mini_cache is not None)
+                                and not window_start and not exact_count
+                                and not pending_observation_bindings and pending_activity is None and layer_loop is None
+                                and self.__dict__.get("_mini_native_metal_route") is True):
+                            from .mini_solo_cached_metal import _CACHED_APPEND, _CACHED_FORWARD, same_cache_append
+                            # Carry only a witness to the cache this ordinary
+                            # loop just adopted. The backend, not token index,
+                            # decides whether the current append is qualified.
+                            if resume_cursor is not None:
+                                append_mini = mini_resume_append  # Never borrow the fresh Chat or Best Work hook.
+                            else:
+                                append_mini = _mini_selected_append if _mini_selected_append is not None else _CACHED_APPEND.get()
+                                if step == 0 and original_cache is None and _mini_selected_append is None:
+                                    cached_mini = _CACHED_FORWARD.get()
+                            append_owned = (append_mini is not None and step > 0 and original_cache is not None
+                                and adopted_mini_cache is not None and adopted_mini_cache[0] == step - 1
+                                and adopted_mini_cache[1]() is original_cache
+                                and _cache_owner is not None and _cache_owner[0] is original_cache)
+                        adopted_mini_cache = None  # Consumed or invalidated before numerical work.
+                        if cached_mini is not None:
+                            logits, cache = cached_mini(self, window, memory_bias,
+                                lambda: self._generation_step(window, memory_bias, original_cache))
+                        elif append_owned:
+                            logits, cache = append_mini(self, window, memory_bias, original_cache,
+                                lambda: self._generation_step(window, memory_bias, original_cache), step=step)
+                        elif (serve_boundary and not _defer_forward
+                                and ((connected_resume_append is not None and original_cache is not None
+                                      and _cache_owner is not None and _cache_owner[0] is original_cache)
+                                     or (resume_cursor is None and allow_cached_execution
+                                         and getattr(type(self), "_mini_connected_cached_gpu", False)))
+                                and not window_start and not exact_count and not pending_observation_bindings
+                                and pending_activity is None and layer_loop is None):
+                            if connected_resume_append is None:
+                                from .mini_connected_cached_acceleration import connected_cached_forward
+                            else:
+                                connected_cached_forward = connected_resume_append
+                            logits, cache = connected_cached_forward(self, window, memory_bias, original_cache,
+                                lambda: self._generation_step(window, memory_bias, original_cache))
+                        else:
+                            logits, cache = self._generation_step(window, memory_bias, original_cache)
                     if serve_boundary:
                         if not record_forward(cache, self.last_generation_neural_state): return None
+                        if (append_mini is not None and type(cache) is _DecoderInferenceCache
+                                and _cache_owner is not None and _cache_owner[0] is cache
+                                and (step == 0 and original_cache is None or append_owned and same_cache_append(original_cache, cache))):
+                            from weakref import ref
+                            adopted_mini_cache = (step, ref(cache))
                     else:
                         # A genuine boundary already ran. Do not repeat a world
                         # control callback if its RNG was unexpectedly replaced.

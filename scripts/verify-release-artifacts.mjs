@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { supportsMiniCudaDesktopSidecar } from "./mini-cuda-desktop-target.cjs";
 import {
   publicReleaseAssetName,
   releaseArtifactName
@@ -147,6 +148,34 @@ function validateWorkerSmoke(smoke, label, expectedVersion) {
   );
 }
 
+function requireMiniCudaSidecars(reports, platform, arch, label) {
+  if (!supportsMiniCudaDesktopSidecar(platform, arch)) {
+    requireValue(reports.every((report) => report == null), `${label} must not carry a Mini CUDA sidecar.`);
+    return;
+  }
+  const workerArchitecture = platform === "win32" ? "x64" : arch;
+  const workerArchitectures = workerArchitecture === "arm64" ? ["aarch64", "arm64"] : ["amd64", "x86_64"];
+  const spark = platform === "win32" && arch === "arm64";
+  const compiler = spark ? /^Cuda compilation tools, release 13\.4, V13\.4\.92\s*$/mu :
+    /^Cuda compilation tools, release 12\.8, V12\.8\.93\s*$/mu;
+  const filename = `omni_mini_littlebit_cuda_f64.${platform === "win32" ? "dll" : "so"}`;
+  const digests = new Set();
+  for (const report of reports) {
+    const manifest = report?.manifest;
+    requireValue(report?.built === true && report?.verified === true && report?.sourceAndFrozenCopiesVerified === true &&
+      report?.deviceQualificationPerformed === false && /^[a-f0-9]{64}$/u.test(report?.nvidiaLicenseSha256) &&
+      report?.desktopArchitecture === arch && report?.workerArchitecture === workerArchitecture &&
+      report?.toolkitVersion === (spark ? "13.4" : "12.8") && manifest?.sm === (spark ? "121" : null) &&
+      compiler.test(manifest?.compiler ?? "") && manifest?.platform === platform && workerArchitectures.includes(manifest?.architecture) &&
+      manifest?.file === filename && manifest?.format === "omni-mini-cuda-f64-kernel" &&
+      manifest?.backend === "cuda" && manifest?.abi === 1 && manifest?.deviceQualificationPerformed === false &&
+      /^[a-f0-9]{64}$/u.test(manifest?.sha256) && /^[a-f0-9]{64}$/u.test(manifest?.sourceSha256),
+    `${label} is missing verified Mini CUDA sidecar evidence for a distribution format.`);
+    digests.add(`${manifest.sha256}:${manifest.sourceSha256}:${report.nvidiaLicenseSha256}`);
+  }
+  requireValue(digests.size === 1, `${label} has inconsistent Mini CUDA sidecar evidence across distribution formats.`);
+}
+
 const directory = resolve(option("--directory") ?? "artifacts");
 const packageDocument = JSON.parse(await readFile("package.json", "utf8"));
 const product = packageDocument.build.productName;
@@ -162,6 +191,8 @@ const packagedExpected = requiredNames(product, version);
 const expected = packagedExpected.map((name) => publicReleaseAssetName(name));
 const generatedMetadata = new Set(["SHA256SUMS.txt", "RELEASE-MANIFEST.json"]);
 const allowed = new Set([...expected, ...generatedMetadata]);
+// GitHub Releases applies this strict limit to each individual uploaded file.
+const releaseAssetLimitBytes = 2 ** 31;
 
 const packagedEntries = await readdir(directory, { withFileTypes: true });
 const nonFiles = packagedEntries.filter((entry) => !entry.isFile()).map((entry) => entry.name);
@@ -186,7 +217,9 @@ const files = new Map(
 );
 for (const name of expected) {
   requireValue(files.has(name), `Release set requires exactly one ${name}; found 0.`);
-  requireValue((await stat(files.get(name))).size > 0, `${name} is empty.`);
+  const { size } = await stat(files.get(name));
+  requireValue(size > 0, `${name} is empty.`);
+  requireValue(size < releaseAssetLimitBytes, `${name} is ${size} bytes; GitHub release assets must be under 2 GiB.`);
 }
 requireValue(files.size === expected.length, "Release set contains duplicate or missing required names.");
 
@@ -240,6 +273,7 @@ for (const arch of ["x64", "arm64"]) {
   );
   validateWorkerSmoke(windows.zip?.rpcSmoke, `Windows ${arch} ZIP worker`, version);
   validateWorkerSmoke(windows.nsis?.rpcSmoke, `Windows ${arch} installed worker`, version);
+  requireMiniCudaSidecars([windows.zip?.miniCudaSidecar, windows.nsis?.miniCudaSidecar], "win32", arch, `Windows ${arch} package`);
   for (const [kind, layout] of [["ZIP", windows.zip], ["NSIS", windows.nsis]]) {
     const portable = layout?.portableRuntime;
     requireValue(portable?.portableProtocol === 1 && portable?.runtimeReceiptVerified === true &&
@@ -280,6 +314,15 @@ for (const arch of ["x64", "arm64"]) {
     portableProtocol: 1,
     runtimeReceiptVerified: true,
     signing: windowsSigning.state
+  };
+  const validatePosixPortable = (smoke, platform, archive, label) => {
+    const portable = smoke.portableRuntime;
+    requireValue(smoke.verifiedArchive === archive && portable?.portableProtocol === 1 &&
+      portable.runtimeLayout === "portable-posix-native-v1" && portable.platform === platform && portable.runtimeReceiptVerified === true &&
+      portable.appVersion === version && portable.sourceCommit === sourceCommit &&
+      portable.desktopArchitecture === arch && portable.workerArchitecture === arch &&
+      portable.selectedInstanceTested === false && portable.destinationReservationTested === false && portable.neuralAcceptanceTested === false,
+    `${label} lacks commit-bound portable runtime evidence.`);
   };
 
   requireValue(
@@ -327,6 +370,7 @@ for (const arch of ["x64", "arm64"]) {
     `${product}-${version}-macOS-${arch}.dmg`,
     `${product}-${version}-macOS-${arch}.zip`
   ];
+  validatePosixPortable(mac, "darwin", `${product}-${version}-macOS-${arch}.zip`, `macOS ${arch} ZIP`);
   requireValue(
     Array.isArray(mac.artifacts) && mac.artifacts.length === expectedMacArtifacts.length,
     `macOS ${arch} evidence has an unexpected artifact count.`
@@ -346,6 +390,8 @@ for (const arch of ["x64", "arm64"]) {
   }
   platformStatus.macOS[arch] = {
     workerArchitecture: arch,
+    portableProtocol: 1,
+    runtimeReceiptVerified: true,
     signing: mac.signing.state
   };
 
@@ -382,10 +428,12 @@ for (const arch of ["x64", "arm64"]) {
       })
     )
   ];
+  validatePosixPortable(linux, "linux", releaseArtifactName({ product, version, platform: "linux", architecture: arch, extension: "tar.gz" }), `Linux ${arch} tar.gz`);
   requireValue(
     Array.isArray(linux.artifacts) && linux.artifacts.length === expectedLinuxArtifacts.length,
     `Linux ${arch} evidence has an unexpected artifact count.`
   );
+  requireMiniCudaSidecars(expectedLinuxArtifacts.map((name) => linux.artifactMiniCudaSidecar?.[name]), "linux", arch, `Linux ${arch} package`);
   for (const name of expectedLinuxArtifacts) {
     validatePackagedCompliance(
       linux.artifactCompliance?.[name],
@@ -401,6 +449,8 @@ for (const arch of ["x64", "arm64"]) {
   }
   platformStatus.linux[arch] = {
     workerArchitecture: arch,
+    portableProtocol: 1,
+    runtimeReceiptVerified: true,
     signing: "not-applicable"
   };
 }

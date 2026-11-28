@@ -417,12 +417,21 @@ def measured_process_comparison(*, passed, wall_seconds, statistics=None, parent
     return value
 
 
+def _selected_evolution_tensor_files(engine_path):
+    from .basic_evolution_checkpoint import evolution_tensor_files
+    from .mini_evolution_checkpoint import is_mini_evolution_checkpoint, selected_mini_evolution_state
+    return selected_mini_evolution_state(engine_path)[0] if is_mini_evolution_checkpoint(engine_path) else evolution_tensor_files(engine_path)
+
+
 def _bundle_checksum(engine_path: Path) -> str:
-    from .basic_evolution_checkpoint import is_basic_checkpoint, basic_bundle_checksum, evolution_tensor_files
+    from .basic_evolution_checkpoint import is_basic_checkpoint, basic_bundle_checksum
+    from .mini_evolution_checkpoint import is_mini_evolution_checkpoint, selected_mini_evolution_state
     if is_basic_checkpoint(engine_path):
         return basic_bundle_checksum(engine_path)
+    if is_mini_evolution_checkpoint(engine_path):
+        return selected_mini_evolution_state(engine_path)[1]
     digest = hashlib.sha256()
-    for tensor_path, prefix in evolution_tensor_files(engine_path):
+    for tensor_path, prefix in _selected_evolution_tensor_files(engine_path):
         reader = BoundedTensorFile(tensor_path)
         for key, spec in reader.specs.items():
             digest.update((prefix + key).encode("utf-8"))
@@ -455,16 +464,18 @@ def _substrate_content_checksum(engine_path: Path) -> str:
 
 
 def _architecture_signature(engine_path: Path) -> Dict[str, Any]:
-    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
+    from .basic_evolution_checkpoint import is_basic_checkpoint
+    from .mini_evolution_checkpoint import is_mini_evolution_checkpoint
     metadata = read_json(engine_path / "brain.json")
-    basic = is_basic_checkpoint(engine_path)
+    basic, mini = is_basic_checkpoint(engine_path), is_mini_evolution_checkpoint(engine_path)
     tensors = {
         prefix + name: spec
-        for tensor_path, prefix in evolution_tensor_files(engine_path)
+        for tensor_path, prefix in _selected_evolution_tensor_files(engine_path)
         for name, spec in file_tensor_inventory(tensor_path).items()
     }
     return {
         **({"nativeFormat": "basic-ternary", "nativeArchitecture": metadata["config"]["native_architecture"]} if basic else {}),
+        **({"nativeFormat": "mini-littlebit", "nativeArchitecture": metadata["config"]["native_architecture"]} if mini else {}),
         "fixedTensors": {
             name: {
                 "shape": tensor["shape"],
@@ -486,7 +497,7 @@ def _architecture_signature(engine_path: Path) -> Dict[str, Any]:
         },
         "tensorInventory": {name: {"shape": tensor["shape"], "dtype": tensor["dtype"]} for name, tensor in sorted(tensors.items())},
         "expertCount": int(metadata.get("expert_count", 0)),
-        "expertFormat": "basic-native-regions-v1" if basic else "ternary-residual-expert-v1",
+        "expertFormat": "basic-native-regions-v1" if basic else "mini-littlebit" if mini else "ternary-residual-expert-v1",
         "layers": int(metadata.get("config", {}).get("n_layers", 0)),
         "routerNeurons": int(metadata.get("config", {}).get("router_neurons", 0)),
         "expertRoutingBaselineCount": int(metadata.get("config", {}).get("expert_routing_baseline_count", -1)),
@@ -518,7 +529,7 @@ def _architecture_compatible(
     mutation: Optional[Mapping[str, Any]],
     geometry_inventory: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    if baseline.get("nativeFormat") == "basic-ternary" or candidate.get("nativeFormat") == "basic-ternary":
+    if {baseline.get("nativeFormat"), candidate.get("nativeFormat")} & {"basic-ternary", "mini-littlebit"}:
         # Direct edits preserve the complete Basic6/7 declaration and tensor
         # layout. No implicit conversion or geometry migration is admitted.
         return mutation is None and baseline == candidate
@@ -615,10 +626,11 @@ def _architecture_compatible(
 
 
 def _tensor_resources(engine_path: Path) -> Dict[str, int]:
-    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
-    tensor_files = evolution_tensor_files(engine_path)
+    from .basic_evolution_checkpoint import is_basic_checkpoint
+    from .mini_evolution_checkpoint import is_mini_evolution_checkpoint
+    tensor_files = _selected_evolution_tensor_files(engine_path)
     specs = [spec for path, _prefix in tensor_files for spec in BoundedTensorFile(path).specs.values()]
-    if is_basic_checkpoint(engine_path):
+    if is_basic_checkpoint(engine_path) or is_mini_evolution_checkpoint(engine_path):
         return {"tensorCount": len(specs), "elementCount": sum(spec.numel for spec in specs),
             "tensorBytes": sum(spec.byte_count for spec in specs),
             "checkpointBytes": snapshot_required_bytes(engine_path), "substrateShardFiles": 0, "substrateShardBytes": 0}
@@ -643,12 +655,14 @@ def _tensor_resources(engine_path: Path) -> Dict[str, int]:
 
 
 def _diff_checksum(baseline_path: Path, candidate_path: Path) -> Tuple[str, float]:
-    from .basic_evolution_checkpoint import evolution_tensor_files, is_basic_checkpoint
-    if is_basic_checkpoint(baseline_path) != is_basic_checkpoint(candidate_path):
-        raise ValueError("Evolution cannot compare a Basic checkpoint with another weight format")
+    from .basic_evolution_checkpoint import is_basic_checkpoint
+    from .mini_evolution_checkpoint import is_mini_evolution_checkpoint
+    if (is_basic_checkpoint(baseline_path), is_mini_evolution_checkpoint(baseline_path)) != (
+            is_basic_checkpoint(candidate_path), is_mini_evolution_checkpoint(candidate_path)):
+        raise ValueError("Evolution cannot compare different native weight formats")
     digest = hashlib.sha256()
     squared_norm = 0.0
-    for (left_path, prefix), (right_path, other_prefix) in zip(evolution_tensor_files(baseline_path), evolution_tensor_files(candidate_path)):
+    for (left_path, prefix), (right_path, other_prefix) in zip(_selected_evolution_tensor_files(baseline_path), _selected_evolution_tensor_files(candidate_path), strict=True):
         if prefix != other_prefix: raise ValueError("Evolution tensor role order changed")
         left_reader, right_reader = BoundedTensorFile(left_path), BoundedTensorFile(right_path)
         for key in sorted(set(left_reader.specs).union(right_reader.specs)):
@@ -726,17 +740,21 @@ class NeuralEvolutionManager:
     def _model_path(self, candidate_dir: Path) -> Path:
         model = candidate_dir / "model"
         engine = model / "engine"
-        from .basic_evolution_checkpoint import evolution_tensor_files
         if not (engine / "brain.json").is_file(): raise ValueError("candidate model is missing brain.json")
-        for path, _prefix in evolution_tensor_files(engine):
+        for path, _prefix in _selected_evolution_tensor_files(engine):
             if not path.is_file(): raise ValueError("candidate model is missing its selected neural role")
         return model
 
     def _admit_isolated_load(self, engine_path: Path) -> int:
-        from .basic_evolution_checkpoint import is_basic_checkpoint, evolution_tensor_files
-        if is_basic_checkpoint(engine_path):
-            nonweight = sum(spec.byte_count for path, _prefix in evolution_tensor_files(engine_path)
-                for spec in BoundedTensorFile(path).specs.values() if spec.dtype != torch.uint8)
+        from .basic_evolution_checkpoint import is_basic_checkpoint
+        from .mini_evolution_checkpoint import is_mini_evolution_checkpoint
+        mini = is_mini_evolution_checkpoint(engine_path)
+        if is_basic_checkpoint(engine_path) or mini:
+            # Solo resident Mini duplicates its actual packed and master
+            # allocations as well as the control state. A uint8 container is
+            # not evidence that those bytes will live on disk during Load.
+            nonweight = sum(spec.byte_count for path, _prefix in _selected_evolution_tensor_files(engine_path)
+                for spec in BoundedTensorFile(path).specs.values() if mini or spec.dtype != torch.uint8)
             resident = 2 * nonweight + 4 * (engine_path / "brain.json").stat().st_size + 2 * 1024 * 1024
         else:
             resident = isolated_checkpoint_resident_bytes(engine_path)
@@ -1188,7 +1206,11 @@ class NeuralEvolutionManager:
         nap_prepared=None,
         practice_prepared=None,
     ) -> Dict[str, Any]:
+        from .mini_factor_candidate import is_mini_factor_patch
+        mini_factor = is_mini_factor_patch(weight_patch)
         if self.brain.__dict__.get("_ultra_native_host") is not None:
+            if mini_factor:
+                raise ValueError("A Mini factor patch cannot edit or convert an Ultra candidate")
             from .ultra_native_evolution import propose
             return propose(self, texts=texts, source_ids=source_ids, epochs=epochs, learning_rate=learning_rate,
                 latent_replay=latent_replay, objectives=objectives, provenance=provenance,
@@ -1198,7 +1220,14 @@ class NeuralEvolutionManager:
         proposal_started = time.monotonic()
         assert_architecture_quiescent(self.brain)
         weight_admission = weight_admission_record = None
-        if weight_patch is not None:
+        if mini_factor:
+            from .mini_factor_candidate import admit_mini_factor_patch
+            if (texts or source_ids or type(epochs) is not int or epochs != 1 or learning_rate is not None or latent_replay
+                    or architecture_change is not None or geometry_holdouts is not None or recursive_parent_candidate_id is not None
+                    or nap_prepared is not None or practice_prepared is not None):
+                raise ValueError("A Mini factor candidate uses its existing saved benchmark; do not mix training, replay or geometry")
+            weight_patch, weight_admission_record = admit_mini_factor_patch(self.brain, weight_patch, cancelled=cancel_check)
+        elif weight_patch is not None:
             from .weight_space import validate_weight_patch, admit_weight_patch, weight_patch_admission_record
             weight_patch = validate_weight_patch(weight_patch, self.brain.brain_id, detach=False)
             if architecture_change is not None or latent_replay or learning_rate is not None:
@@ -1247,14 +1276,18 @@ class NeuralEvolutionManager:
 
         # Save first so the parent checksum and rollback point describe the
         # complete live neural state, including fast synapses and replay.
-        self.brain.save()
+        if not mini_factor:
+            self.brain.save()
         from .basic_evolution_checkpoint import is_basic_checkpoint
         basic_native_candidate = (weight_patch is not None or nap_prepared is not None or practice_prepared is not None) and is_basic_checkpoint(self.engine_path)
         parent_parameter_checksum = self.brain.parameter_checksum()
-        if weight_admission_record is not None and parent_parameter_checksum != weight_admission_record["appliedParentParameterChecksum"]:
+        if weight_admission_record is not None and parent_parameter_checksum != weight_admission_record[
+                "parameterChecksum" if mini_factor else "appliedParentParameterChecksum"]:
             raise ValueError("Current native parent changed after inspected-page admission")
         parent_state_checksum = _bundle_checksum(self.engine_path)
         parent_metadata_sha256 = _file_sha256(self.engine_path / "brain.json")
+        if mini_factor and parent_metadata_sha256 != weight_admission_record["parentRootSha256"]:
+            raise ValueError("The Mini factor candidate's original Root changed before snapshot")
         candidate_id, candidate_dir = self.brain._begin_candidate(
             "neural-evolution"
         )
@@ -1263,6 +1296,7 @@ class NeuralEvolutionManager:
             status="editing" if weight_patch is not None else "training",
             candidateType=candidate_type,
             **({"nativeFormat": "basic-ternary"} if basic_native_candidate else {}),
+            **({"nativeFormat": "mini-littlebit", "promotionAvailable": False} if mini_factor else {}),
             parentParameterChecksum=parent_parameter_checksum,
             parentStateChecksum=parent_state_checksum,
             parentMetadataSha256=parent_metadata_sha256,
@@ -1406,7 +1440,7 @@ class NeuralEvolutionManager:
             if weight_patch is not None:
                 from .weight_space import patch_sha256
                 baseline_manifest["weightPatch"] = weight_patch
-                baseline_manifest["weightPatchSha256"] = patch_sha256(weight_patch)
+                baseline_manifest["weightPatchSha256"] = weight_admission_record["patchSha256"] if mini_factor else patch_sha256(weight_patch)
                 baseline_manifest["weightPatchAdmission"] = weight_admission_record
             if practice_prepared is not None:
                 from .autonomous_practice_proof import capture_practice_baseline
@@ -1521,8 +1555,13 @@ class NeuralEvolutionManager:
                 training = run_nap(candidate, candidate_dir, nap_prepared,
                     learning_rate=learning_rate, progress=progress, cancelled=cancel_check)
             elif weight_patch is not None:
-                from .weight_space import apply_weight_patch
-                weight_patch_receipt = apply_weight_patch(candidate, weight_patch, cancelled=cancel_check, admission=weight_admission)
+                if mini_factor:
+                    from .mini_factor_candidate import apply_mini_factor_patch
+                    weight_patch_receipt = apply_mini_factor_patch(self.brain, candidate, candidate_dir, candidate_id,
+                        weight_patch, weight_admission_record, cancelled=cancel_check)
+                else:
+                    from .weight_space import apply_weight_patch
+                    weight_patch_receipt = apply_weight_patch(candidate, weight_patch, cancelled=cancel_check, admission=weight_admission)
                 training = {"mode": "direct-weight-edit", "trainingPerformed": False, "steps": 0,
                     "promoted": False, "reason": "Direct patch completed; evaluation is still required"}
             elif clean_texts:
@@ -1612,8 +1651,17 @@ class NeuralEvolutionManager:
             changed = candidate_state_checksum != parent_state_checksum
             training_promoted = bool(training.get("promoted", False))
             if weight_patch_receipt is not None:
-                training_promoted = weight_patch_receipt["completed"] and weight_patch_receipt["changedContacts"] > 0
+                training_promoted = weight_patch_receipt["completed"] and weight_patch_receipt["changedFactors" if mini_factor else "changedContacts"] > 0
                 changed = candidate_parameter_checksum != parent_parameter_checksum
+            if mini_factor:
+                from .mini_factor_candidate import verify_mini_factor_candidate
+                mini_record = {"nativeFormat": "mini-littlebit", "promotionAvailable": False,
+                    "candidateParameterChecksum": candidate_parameter_checksum, "weightPatchReceipt": weight_patch_receipt}
+                verify_mini_factor_candidate(self.brain, candidate, candidate_dir, candidate_id, mini_record,
+                    baseline_manifest, cancelled=cancel_check)
+                if (_file_sha256(self.engine_path / "brain.json") != parent_metadata_sha256
+                        or self.brain.parameter_checksum() != parent_parameter_checksum):
+                    raise ValueError("The original Mini owner changed during private factor staging")
             if geometry_change:
                 training_promoted = _geometry_training_complete(training, epochs=epochs,
                     fingerprints=baseline_manifest["objectiveTextFingerprints"], latent_replay=bool(latent_replay),
@@ -1683,6 +1731,7 @@ class NeuralEvolutionManager:
                 **({"practice": training["practice"]} if practice_prepared is not None else {}),
                 **({"practiceTrainingProofSha256": practice_measurement_sha} if practice_measurement_sha is not None else {}),
                 **({"weightPatchReceipt": weight_patch_receipt} if weight_patch_receipt is not None else {}),
+                **({"directPatchCompleted": True, "promotionAvailable": False} if mini_factor else {}),
                 proposalWallSeconds=time.monotonic() - proposal_started,
                 **({"geometryTrainingMeasurementSha256": training_measurement_sha} if geometry_change else {}),
                 preliminaryMetrics={
@@ -1696,8 +1745,9 @@ class NeuralEvolutionManager:
                 resources=resources,
                 architectureMutation=architecture_result,
                 unsafeTensorFiles=unsafe_files,
-                modelFiles=({"metadata": "model/engine/brain.json", "nativeState": "Root-selected immutable MSS roles"}
-                    if basic_native_candidate else {
+                modelFiles=({"metadata": "model/engine/brain.json", "nativeState": "Root-selected immutable MSS roles",
+                            **({"factorEditJournal": "mini-factor-edit.json"} if mini_factor else {})}
+                    if basic_native_candidate or mini_factor else {
                     "metadata": "model/engine/brain.json",
                     "core": "model/engine/core.safetensors",
                     "plasticity": "model/engine/plasticity.safetensors",
@@ -1777,6 +1827,12 @@ class NeuralEvolutionManager:
             if record.get("candidateMetadataSha256") is not None:
                 integrity_passed = integrity_passed and _file_sha256(model_engine / "brain.json") == record["candidateMetadataSha256"]
             candidate_architecture = _architecture_signature(model_engine)
+            from .mini_factor_candidate import is_mini_factor_patch, verify_mini_factor_candidate
+            mini_factor = is_mini_factor_patch(baseline.get("weightPatch"))
+            if (record.get("nativeFormat") == "mini-littlebit") != mini_factor:
+                raise ValueError("Mini factor candidate lost its exact paired evaluation method")
+            mini_audit = (verify_mini_factor_candidate(self.brain, candidate, candidate_dir, candidate_id,
+                record, baseline, cancelled=cancel_check) if mini_factor else None)
             nap_training = None
             practice_training = None
             if nap_candidate:
@@ -1840,8 +1896,8 @@ class NeuralEvolutionManager:
                 resource_passed = not admission.get("memoryPressure", True) and not admission.get("diskPressure", True)
             resources["growthBytes"] = growth_bytes
             resources["host"] = resource_readings
-            audit = candidate._ternary_audit()
-            ternary_passed = (
+            audit = mini_audit if mini_factor else candidate._ternary_audit()
+            native_integrity_passed = (
                 float(audit.get("coverage", 0.0)) == 1.0
                 and not audit.get("violations")
             )
@@ -1853,7 +1909,7 @@ class NeuralEvolutionManager:
             preliminary = record.get("preliminaryMetrics", {})
             baseline_objective = float(baseline["baselineObjectiveLoss"])
             objective_loss = float(
-                practice_training["candidateObjectiveLoss"] if practice_training is not None else
+                retention_loss if mini_factor else practice_training["candidateObjectiveLoss"] if practice_training is not None else
                 nap_training["candidateObjectiveLoss"] if nap_training is not None else
                 geometry_training["candidateObjectiveLoss"] if geometry_training is not None else preliminary.get("candidateObjectiveLoss", math.inf)
             )
@@ -1883,6 +1939,8 @@ class NeuralEvolutionManager:
                 retention_passed = math.isfinite(retention_loss) and retention_loss <= float(baseline["baselineRetentionLoss"]) + 1e-12
                 if candidate.parameter_checksum() != record["candidateParameterChecksum"]:
                     raise ValueError("Practice evaluation altered authoritative learned parameters")
+            if mini_factor and candidate.parameter_checksum() != record["candidateParameterChecksum"]:
+                raise ValueError("Mini paired evaluation altered authoritative factors")
             changed = state_checksum != baseline["parentStateChecksum"]
             if nap_candidate or practice_candidate:
                 changed = candidate.parameter_checksum() != baseline["parentParameterChecksum"]
@@ -1890,13 +1948,15 @@ class NeuralEvolutionManager:
                 "integrity": integrity_passed,
                 "architectureCompatible": architecture_passed,
                 "resources": resource_passed,
-                "ternaryCoverage": ternary_passed,
+                "miniPackedIntegrity" if mini_factor else "ternaryCoverage": native_integrity_passed,
                 "objectiveNonRegression": objective_passed,
                 "capabilityRetention": capability_passed,
                 "neuralRetention": retention_passed,
                 "changed": changed,
             }
-            if "weightPatch" in baseline:
+            if mini_factor:
+                checks["directPatchCompleted"] = mini_audit is not None
+            elif "weightPatch" in baseline:
                 from .weight_space import valid_patch_receipt
                 checks["directPatchCompleted"] = valid_patch_receipt(record, baseline, candidate.parameter_checksum())
             if nap_candidate:
@@ -1945,7 +2005,7 @@ class NeuralEvolutionManager:
                 "failures": failures,
                 "metrics": metrics,
                 "resources": resources,
-                "ternaryAudit": audit,
+                **({"miniPackedAudit": audit, "promotionAvailable": False} if mini_factor else {"ternaryAudit": audit}),
                 "architectureMutation": record.get(
                     "architectureMutation"
                 ),
@@ -2068,6 +2128,8 @@ class NeuralEvolutionManager:
         }
 
     def promote(self, candidate_id: str, *, geometry_authorization: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_mini_native_host") is not None or self.brain.__dict__.get("_mini_connected_mount") is not None:
+            raise ValueError("Mini candidate promotion requires a native installation protocol; no live checkpoint was replaced")
         if self.brain.__dict__.get("_ultra_native_host") is not None:
             from .ultra_native_evolution import UltraNativeEvolutionIncomplete
             raise UltraNativeEvolutionIncomplete("native promotion requires main's permission-checked complete snapshot installation; no live engine file was replaced")
@@ -2208,6 +2270,8 @@ class NeuralEvolutionManager:
         }
 
     def rollback(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
+        if self.brain.__dict__.get("_mini_native_host") is not None or self.brain.__dict__.get("_mini_connected_mount") is not None:
+            raise ValueError("Mini candidate rollback requires native installation custody; no live checkpoint was replaced")
         if self.brain.__dict__.get("_ultra_native_host") is not None:
             from .ultra_native_evolution import UltraNativeEvolutionIncomplete
             raise UltraNativeEvolutionIncomplete("native rollback requires main's exact complete snapshot recovery path; no legacy16 files were accessed")

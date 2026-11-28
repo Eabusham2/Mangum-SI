@@ -3,9 +3,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { freemem, tmpdir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { miniCudaDesktopStage } from "./mini-cuda-desktop-target.cjs";
 import { releaseArtifactName } from "./release-artifact-names.mjs";
 import { verifyDesktopCompliance } from "./verify-packaged-compliance.mjs";
+import { verifyPosixPortableRuntimeReceipt } from "./portable-runtime-receipt.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -75,6 +77,19 @@ function run(command, args, options = {}) {
       }
     });
   });
+}
+
+async function verifyMiniCudaSidecar(worker) {
+  if (platform === "linux" && process.env.GITHUB_ACTIONS === "true") {
+    await run(process.env.OMNI_BUILD_PYTHON || "python3", [resolve("scripts/verify-mini-vulkan-package.py"),
+      "--resources", dirname(dirname(worker)), "--platform", "linux", "--worker-arch", arch]);
+  }
+  if (!miniCudaStage) return undefined;
+  const { stdout } = await run(process.env.OMNI_BUILD_PYTHON || "python3", [
+    resolve("scripts/build-mini-cuda-kernel.py"), "--verify-desktop-package", dirname(dirname(worker)),
+    "--staged-directory", miniCudaStage, "--desktop-arch", arch
+  ], { capture: true });
+  return JSON.parse(stdout);
 }
 
 function probe(command, args, options = {}) {
@@ -150,6 +165,7 @@ const expectedPlatform = platform === "mac" ? "darwin" : "linux";
 if (process.platform !== expectedPlatform) {
   throw new Error(`A ${platform} package must be smoked on ${expectedPlatform}.`);
 }
+const miniCudaStage = miniCudaDesktopStage(expectedPlatform, arch);
 function expectation(name) {
   const value = (process.env[name] ?? "0").trim();
   if (!["0", "1"].includes(value)) throw new Error(`${name} must be 0 or 1.`);
@@ -212,6 +228,7 @@ const artifactCompliance = {
     `${basename(sourceArchive)} compliance`
   )
 };
+const artifactMiniCudaSidecar = {};
 const payloadFiles = await walk(payloadRoot);
 
 const workers = payloadFiles.filter(
@@ -223,6 +240,7 @@ if (workers.length !== 1) {
   throw new Error(`Expected one archived ${platform}-${arch} neural worker; found ${workers.length}.`);
 }
 const worker = workers[0];
+artifactMiniCudaSidecar[basename(sourceArchive)] = await verifyMiniCudaSidecar(worker);
 
 const apps =
   platform === "mac"
@@ -239,6 +257,10 @@ if (apps.length !== 1) {
   throw new Error(`Expected one archived ${platform}-${arch} desktop executable; found ${apps.length}.`);
 }
 const desktopExecutable = apps[0];
+const portableRuntime = await verifyPosixPortableRuntimeReceipt({
+  directory: platform === "mac" ? dirname(dirname(dirname(desktopExecutable))) : dirname(desktopExecutable),
+  platform: expectedPlatform, architecture: arch, version: packageDocument.version, sourceCommit
+});
 
 for (const executable of [worker, desktopExecutable]) {
   if (!existsSync(executable)) throw new Error(`Missing packaged executable ${executable}`);
@@ -365,6 +387,7 @@ if (platform === "mac") {
   if (debWorkers.length !== 1 || debApps.length !== 1) {
     throw new Error("DEB must contain exactly one desktop and one neural worker executable.");
   }
+  artifactMiniCudaSidecar[basename(deb)] = await verifyMiniCudaSidecar(debWorkers[0]);
   for (const executable of [debWorkers[0], debApps[0]]) {
     const inspection = await run("file", [executable], { capture: true });
     const pattern = arch === "arm64" ? /(arm64|aarch64)/i : /(x86[_-]64|x86-64)/i;
@@ -396,6 +419,7 @@ if (platform === "mac") {
   if (appImageWorkers.length !== 1 || appImageApps.length !== 1) {
     throw new Error("AppImage must contain exactly one desktop and one neural worker executable.");
   }
+  artifactMiniCudaSidecar[basename(appImage)] = await verifyMiniCudaSidecar(appImageWorkers[0]);
   for (const executable of [appImageWorkers[0], appImageApps[0]]) {
     const inspection = await run("file", [executable], { capture: true });
     const pattern = arch === "arm64" ? /(arm64|aarch64)/i : /(x86[_-]64|x86-64)/i;
@@ -502,6 +526,8 @@ const evidence = {
   architecture: arch,
   artifacts: artifactEvidence,
   artifactCompliance,
+  artifactMiniCudaSidecar,
+  portableRuntime,
   verifiedArchive: basename(sourceArchive),
   packagedWorker: relative(payloadRoot, worker),
   desktopExecutable: relative(payloadRoot, desktopExecutable),

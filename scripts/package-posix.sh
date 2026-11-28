@@ -43,6 +43,7 @@ if [[ "${HOST_PLATFORM}" != "${TARGET_PLATFORM}" || "${HOST_ARCH}" != "${TARGET_
 fi
 
 cd "${REPO_ROOT}"
+export OMNI_RELEASE_COMMIT="${OMNI_RELEASE_COMMIT:-$(git rev-parse --verify 'HEAD^{commit}')}"
 npm run build
 bash scripts/build-engine-posix.sh "${TARGET_PLATFORM}"
 

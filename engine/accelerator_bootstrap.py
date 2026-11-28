@@ -27,18 +27,24 @@ def configure_accelerator_backend(*, environment=None, importer=importlib.import
     if not selected:
         _STATUS = status
         return dict(status)
-    if selected not in {"npu", "tpu", "lpu", "xpu"}:
-        status["warnings"].append("Optional accelerator backend must be npu, tpu, lpu or xpu; normal Torch discovery remains available.")
+    if selected not in {"npu", "tpu", "lpu", "xpu", "rocm", "graphnpu"}:
+        status["warnings"].append("Unknown optional accelerator backend; normal Torch discovery remains available.")
+    elif selected == "graphnpu":
+        # Graph runtimes are inspected and qualified separately on a
+        # measured device; no eager vendor import or guessed CPU fallback.
+        pass
     elif selected == "lpu":
         status["warnings"].append("LPU support uses the selected vendor's registered Torch tensor runtime. No universal LPU SDK is assumed or auto-imported; native packed arithmetic must qualify separately.")
     else:
-        name = {"npu": "torch_npu", "tpu": "torch_tpu", "xpu": "torch"}[selected]
+        name = {"npu": "torch_npu", "tpu": "torch_tpu", "xpu": "torch", "rocm": "torch"}[selected]
         status["module"] = name
         previous_autoload = os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD")
         os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
         try:
             with redirect_stdout(sys.stderr):
-                importer(name)
+                backend = importer(name)
+            if selected == "rocm" and not getattr(getattr(backend, "version", None), "hip", None):
+                raise RuntimeError("Torch has no HIP backend")
             status["activated"] = True
         except (ImportError, RuntimeError, OSError, ValueError) as error:
             status["warnings"].append("Optional %s SDK activation was unavailable (%s). Use a compatible installed Torch runtime; existing CPU operation and saved brains remain unchanged." % (selected.upper(), type(error).__name__))

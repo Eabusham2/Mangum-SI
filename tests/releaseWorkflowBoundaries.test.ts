@@ -19,10 +19,12 @@ it("keeps package CI on fixed source contracts and health-only worker paths", as
     "tests/engine/test_mixed_region_schedule.py",
     "tests/engine/test_outer_learning_pipeline.py",
     "tests/engine/test_native_kernel_packaging_integrity.py",
+    "tests/engine/test_engine_schema_lock_contract.py",
     "tests/engine/test_retained_context_capacity.py",
     "tests/engine/test_ponder_episode_provenance.py",
     "tests/engine/test_stdio_shutdown_reserve.py",
-    "tests/engine/test_live_sensory_handoff.py"
+    "tests/engine/test_live_sensory_handoff.py",
+    "tests/engine/test_teach_fact.py"
   ]);
   expect(manifest.files.every(value => /^[a-f0-9]{64}$/.test(value.sha256))).toBe(true);
   for (const name of ["windows", "macos", "linux", "release"]) {
@@ -38,6 +40,20 @@ it("keeps package CI on fixed source contracts and health-only worker paths", as
   const rejected = spawnSync(process.execPath, [script, "tests/engine/test_chat_single_pass.py"], { cwd: root, encoding: "utf8", shell: false, timeout: 15_000 });
   expect(rejected.status).not.toBe(0);
   expect(rejected.stderr).toContain("fixed selection");
+});
+
+it("does not skip the sidecar compiler on the Linux ARM64 package runner", async () => {
+  const action = await readFile(resolve(".github/actions/stage-mini-cuda-sidecar/action.yml"), "utf8");
+  expect(action.match(/^    - if: runner\.os == 'Linux'.*$/gm)).toEqual(["    - if: runner.os == 'Linux'"]);
+});
+
+it("refuses to package a Linux ARM64 CI build without its staged CUDA artifact", () => {
+  const absent = spawnSync(process.execPath, ["-e",
+    "const { Arch } = require('builder-util'); require('./scripts/portable-runtime-after-pack.cjs')({ electronPlatformName: 'linux', arch: Arch.arm64 });"
+  ], { cwd: resolve("."), encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, GITHUB_ACTIONS: "true", OMNI_MINI_CUDA_SIDECAR_STAGE: "" } });
+  expect(absent.status).not.toBe(0);
+  expect(absent.stderr).toContain("The linux-arm64 CI package needs its compiled Mini CUDA sidecar stage.");
 });
 
 it("registers focused chronology, source and surface cases once in reachable bounded selectors without discovery", async () => {

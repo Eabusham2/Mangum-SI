@@ -13,6 +13,7 @@ from contextvars import ContextVar, copy_context
 import json
 import math
 import threading
+import time
 import weakref
 
 import torch
@@ -26,6 +27,7 @@ _ACTIVE = ContextVar("ultra_measured_projection", default=False)
 _ROUTERS = weakref.WeakKeyDictionary()
 _ROUTERS_LOCK = threading.RLock()
 _BACKENDS = frozenset({"mps", "cuda", "npu", "tpu", "lpu", "xpu"})
+_CPU_ONLY_REFRESH_SECONDS = 5.0
 
 
 def _check(cancelled):
@@ -81,10 +83,15 @@ class UltraOperatorRouter:
         with _ROUTERS_LOCK: _ROUTERS.setdefault(self.policy, weakref.WeakSet()).add(self)
 
     def _identity(self):
+        from .shared_resource_ledger import SharedQuotaPause
         manager = self.policy.device_resources
         topology = manager.topology()
-        enabled = {item["deviceId"] for item in manager.settings.get("allocations", ()) if item.get("enabled") is True}
-        rows, frames = {}, []
+        explicit = manager.settings.get("allocations", ())
+        declared = {item["deviceId"] for item in explicit}
+        resolve = getattr(manager, "effective_allocations", None)
+        choices = resolve(observed_topology=topology) if callable(resolve) else explicit
+        enabled = {item["deviceId"] for item in choices if item.get("enabled") is True}
+        rows, frames, pending = {}, [], []
         for row in topology["devices"]:
             name, backend = row.get("executionDevice"), row.get("backend")
             if row.get("id") not in enabled or backend not in _BACKENDS or row.get("projectionOnly"):
@@ -94,11 +101,21 @@ class UltraOperatorRouter:
                 continue
             if row.get("tensorStorageSupported") is not True and backend not in {"cuda", "mps"}:
                 continue
-            grant = self.policy.shared_ledger.device_grant(self.policy.shared_resource_owner_id, name)
+            try:
+                grant = self.policy.shared_ledger.device_grant(self.policy.shared_resource_owner_id, name)
+            except SharedQuotaPause as error:
+                if (row["id"] in declared or error.status.get("deviceGrantVerified") is not False
+                        or error.status.get("executionDevice") != name):
+                    raise
+                # RCC's automatic selection isn't a grant. A probed default
+                # may use the original route until Main authorizes this device.
+                pending.append((name, _row_identity(row)))
+                continue
             frames.append((name, tuple(sorted(grant.items())), _row_identity(row)))
             rows[name] = row
-        binding = (id(manager), str(torch.__version__), json.dumps(manager.settings, sort_keys=True, separators=(",", ":")), tuple(frames))
-        return binding, rows
+        binding = (id(manager), str(torch.__version__), json.dumps(manager.settings, sort_keys=True, separators=(",", ":")),
+            tuple(frames), tuple(pending))
+        return binding, rows, bool(pending)
 
     def _cpu_key(self, owner):
         manager = self.policy.device_resources
@@ -109,8 +126,11 @@ class UltraOperatorRouter:
 
     def cpu_incumbent_only(self, owner, values):
         # Preserve original parallel CPU role work when no compatible extra
-        # operator exists. A timing controller must not serialize that work.
-        return values.device.type == "cpu" and not self.closed and self._cpu_only == self._cpu_key(owner)
+        # operator exists. Revisit automatic discovery periodically even if no
+        # other call touches the device manager or manual settings.
+        cached = self._cpu_only
+        return (values.device.type == "cpu" and not self.closed and cached is not None
+            and time.monotonic() < cached[1] and cached[0] == self._cpu_key(owner))
 
     def _pool(self, count):
         if count < 2 or self.workers >= count: return
@@ -217,7 +237,7 @@ class UltraOperatorRouter:
                 return original()  # No implicit narrowing of an F64 activity.
             batch, returned = math.prod(values.shape[:-1]), matrix.columns if transpose else matrix.rows
             if not batch or not returned: return original()
-            binding, rows = self._identity()
+            binding, rows, awaiting_default = self._identity()
             input_origin = (values._version, tuple(values.shape), tuple(values.stride()))
             activity = current_device_activity()
             if home != "cpu" and activity is None:
@@ -255,9 +275,9 @@ class UltraOperatorRouter:
                 if home != "cpu": names.append("cpu")
                 names = tuple(dict.fromkeys(names))
                 if len(names) == 1:
-                    if home == "cpu" and all((name, law, source_contract, _row_identity(row)) in self.unavailable
+                    if home == "cpu" and not awaiting_default and all((name, law, source_contract, _row_identity(row)) in self.unavailable
                             for name, row in rows.items() if name != home):
-                        self._cpu_only = self._cpu_key(owner)
+                        self._cpu_only = (self._cpu_key(owner), time.monotonic() + _CPU_ONLY_REFRESH_SECONDS)
                     with native_scope(): return original()
                 self._cpu_only = None
                 self._pool(len(names))

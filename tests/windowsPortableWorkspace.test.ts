@@ -1,7 +1,8 @@
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, cp, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, cp, symlink, lstat, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { createPackage } from "@electron/asar";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -85,6 +86,260 @@ async function fixture() {
       return { boot, repo, service: new PortableWorkspaceService(deps), deps };
     } };
 }
+
+async function posixRuntime(root: string, platform: "linux" | "darwin", build: { version: string; sourceCommit: string | null } = { version: "1.1.1", sourceCommit: null }) {
+  const mac = platform === "darwin", directory = mac ? join(root, "Selected.app") : join(root, "extracted");
+  const executable = mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+  const resources = mac ? "Contents/Resources" : "resources";
+  const bytes = Buffer.alloc(64);
+  if (mac) {
+    bytes.writeUInt32LE(0xfeedfacf, 0);
+    bytes.writeUInt32LE(0x0100000c, 4);
+  } else {
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+    bytes.writeUInt16LE(62, 18);
+  }
+  await mkdir(dirname(join(directory, executable)), { recursive: true });
+  await mkdir(join(directory, resources, "engine-runtime"), { recursive: true });
+  await writeFile(join(directory, executable), bytes, { mode: 0o755 });
+  await writeFile(join(directory, resources, "engine-runtime", "omni-engine"), bytes, { mode: 0o755 });
+  const asar = Buffer.from("Inert POSIX package fixture");
+  await writeFile(join(directory, resources, "app.asar"), asar);
+  if (!mac) await mkdir(join(directory, resources, "tools"));
+  await writeFile(join(directory, resources, mac ? "portable-runtime.json" : "tools/portable-runtime.json"), JSON.stringify({
+    format: "omni-portable-runtime", version: 1, portableProtocol: 1, runtimeLayout: "portable-posix-native-v1",
+    appVersion: build.version, sourceCommit: build.sourceCommit, platform, architecture: mac ? "arm64" : "x64", workerArchitecture: mac ? "arm64" : "x64",
+    executable, appAsar: { path: `${resources}/app.asar`, bytes: asar.length, sha256: portableSha256(asar) }
+  }));
+  if (mac) {
+    await writeFile(join(directory, "Contents", "Info.plist"), "<plist>Inert fixture</plist>");
+    const framework = join(directory, "Contents", "Frameworks", "Electron Framework.framework");
+    await mkdir(join(framework, "Versions", "A"), { recursive: true });
+    await writeFile(join(framework, "Versions", "A", "Electron Framework"), bytes, { mode: 0o755 });
+    await symlink("A", join(framework, "Versions", "Current"));
+    await symlink("Versions/Current/Electron Framework", join(framework, "Electron Framework"));
+  }
+  return { directory, resources };
+}
+
+describe("POSIX portable workspace native layout (inert fixtures only)", () => {
+  it.runIf(process.platform === "darwin")("uses the exact original or replacement runtime seal at the same boot path across an interrupted exchange", async () => {
+    const f = await fixture(), oldPkg = await posixRuntime(f.root, "darwin");
+    const previous = await f.service.create({ brainId, requestId: "seal-old", runtimeDirectory: oldPkg.directory,
+      destination: f.output, presentation }, f.session("seal-old").hooks);
+    const nextPkg = await posixRuntime(join(f.root, "updated-release"), "darwin", { version: "2.1.0", sourceCommit: "e".repeat(40) });
+    const nextOutput = join(f.root, "test-next-runtime");
+    await f.service.create({ brainId, requestId: "seal-next", runtimeDirectory: nextPkg.directory, destination: nextOutput,
+      presentation }, f.session("seal-next").hooks);
+    const macApp = "Omni AGI Studio.app", runtimeReceipt = `${macApp}/Contents/Resources/portable-runtime.json`;
+    const boot = readPortableBootstrap({ platform: "darwin", packaged: true,
+      executablePath: join(f.output, macApp, "Contents/MacOS/Omni AGI Studio"), installedUserDataRoot: f.host })!;
+    const repo = fakeRepository(boot.brainRoot, f.imports); await repo.initialize();
+    const deps = { ...f.dependencies, bootstrap: boot, repository: repo, userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot };
+    const original = new PortableWorkspaceService(deps);
+    await original.prepare({ requestId: "old-adoption" }, f.session("old-adoption").hooks);
+    await original.approveDestination(await original.reviewDestination());
+    const latest = join(boot.brainRoot, brainId, "context.fixture"); await writeFile(latest, "current saved graph");
+    const marker = await readFile(join(f.output, "omni-portable.json"));
+    const approval = await readFile(join(boot.deviceDataRoot, "portable-destination.json"));
+    const capture = async (root: string) => ({
+      slot: null, receiptSha256: portableSha256(await readFile(join(root, runtimeReceipt))),
+      runtime: JSON.parse(await readFile(join(root, "portable-workspace.json"), "utf8")).runtime
+    });
+    const control = join(f.output, ".omni-portable-runtime"); await mkdir(control, { mode: 0o700 });
+    const journal = JSON.stringify({ format: "omni-portable-runtime-transition", version: 1,
+      workspaceId: previous.workspaceId, manifestSha256: boot.manifestSha256, platform: "darwin",
+      previous: await capture(f.output), replacement: { ...await capture(nextOutput), release: {
+        appVersion: "2.1.0", sourceCommit: "e".repeat(40), archiveSha256: "f".repeat(64)
+      } }
+    });
+    const journalPath = join(control, "transition.json");
+    await writeFile(journalPath, journal, { mode: 0o600 });
+    const beforeCommit = new PortableWorkspaceService(deps);
+    await beforeCommit.initialize(); expect((await beforeCommit.status()).state).toBe("ready");
+    // Independently model the post-exchange crash state. The real native
+    // atomic exchange primitive is tested separately from this boot contract.
+    await rename(join(f.output, macApp), join(control, "previous.bundle"));
+    await rename(join(nextOutput, macApp), join(f.output, macApp));
+    await expect(new PortableWorkspaceService(deps).initialize()).rejects.toThrow(/checksum|matching transition/i);
+    const authorityPath = join(boot.deviceDataRoot, "portable-runtime-authority.json");
+    await writeFile(authorityPath, JSON.stringify({ format: "omni-portable-runtime-authority", version: 1, workspaceId: boot.workspaceId,
+      manifestSha256: boot.manifestSha256, locationSha256: boot.locationSha256, transitionSha256s: [portableSha256(journal)] }), { mode: 0o600 });
+    await writeFile(journalPath, journal + " ");
+    await expect(new PortableWorkspaceService(deps).initialize()).rejects.toThrow(/checksum|matching transition/i);
+    await writeFile(journalPath, journal);
+    const afterCommit = new PortableWorkspaceService(deps);
+    await afterCommit.initialize(); expect((await afterCommit.status()).state).toBe("ready");
+    expect(await readFile(join(f.output, "omni-portable.json"))).toEqual(marker);
+    expect(await readFile(join(boot.deviceDataRoot, "portable-destination.json"))).toEqual(approval);
+    expect(await readFile(latest, "utf8")).toBe("current saved graph");
+    await writeFile(join(f.output, macApp, "Contents/MacOS/Omni AGI Studio"), Buffer.alloc(64, 1));
+    await expect(new PortableWorkspaceService(deps).initialize()).rejects.toThrow(/runtime|native/i);
+  });
+
+  it("publishes a new release seal with the latest saved data without touching the old seal or approval", async () => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    const original = await f.service.create({ brainId, requestId: "original-portable", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("original-portable").hooks);
+    const boot = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: join(f.output, "omni-agi-studio"), installedUserDataRoot: f.host })!;
+    const repo = fakeRepository(boot.brainRoot, f.imports); await repo.initialize();
+    const current = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, repository: repo, userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot });
+    await current.prepare({ requestId: "prepare-old" }, f.session("prepare-old").hooks);
+    await current.approveDestination(await current.reviewDestination());
+    const latest = join(boot.brainRoot, brainId, "context.fixture");
+    await writeFile(latest, "newer saved continuation, not the source cargo");
+    const oldManifest = await readFile(join(boot.root, "portable-workspace.json"));
+    const oldApproval = await readFile(join(boot.deviceDataRoot, "portable-destination.json"));
+    const sourceCommit = "a".repeat(40), updatedPackage = join(f.root, "verified-update-package");
+    const updated = await posixRuntime(updatedPackage, "linux", { version: "2.1.0", sourceCommit });
+    const pickerAlias = join(f.root, "picker-alias"); await symlink(f.root, pickerAlias);
+    const destination = join(pickerAlias, "updated-portable");
+    const hooks = f.session("install-new-copy").hooks;
+    const result = await current.create({ brainId, requestId: "install-new-copy", runtimeDirectory: updated.directory, destination, presentation,
+      verifiedRuntime: { platform: "linux", architecture: "x64", appVersion: "2.1.0", sourceCommit, archiveSha256: "b".repeat(64) }
+    }, { ...hooks, checkpoint: async update => {
+      if (update?.phase === "portable-publication") { await rm(pickerAlias); await symlink(boot.root, pickerAlias); }
+      await hooks.checkpoint(update);
+    } });
+    expect(result.workspaceId).not.toBe(original.workspaceId);
+    expect(result.destinationReviewRequired).toBe(true);
+    expect(await readFile(join(boot.root, "portable-workspace.json"))).toEqual(oldManifest);
+    expect(await readFile(join(boot.deviceDataRoot, "portable-destination.json"))).toEqual(oldApproval);
+    expect(await readFile(latest, "utf8")).toBe("newer saved continuation, not the source cargo");
+    expect(await readdir(boot.root)).not.toContain("updated-portable");
+    const installed = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: join(result.destination, "omni-agi-studio"), installedUserDataRoot: f.host })!;
+    const installedRepo = fakeRepository(installed.brainRoot, f.imports); await installedRepo.initialize();
+    const opened = new PortableWorkspaceService({ ...f.dependencies, bootstrap: installed, repository: installedRepo, userDataRoot: installed.userDataRoot, deviceDataRoot: installed.deviceDataRoot });
+    await opened.prepare({ requestId: "prepare-updated" }, f.session("prepare-updated").hooks);
+    expect(await opened.status()).toMatchObject({ state: "review-required", brainId });
+    expect(await readFile(join(installed.brainRoot, brainId, "context.fixture"), "utf8")).toBe("newer saved continuation, not the source cargo");
+  });
+
+  it("refuses an update whose native runtime receipt is for a different release commit", async () => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    const request = { brainId, requestId: "wrong-release-commit", runtimeDirectory: runtime.directory,
+      destination: f.output, presentation, verifiedRuntime: { platform: "linux" as const, architecture: "x64" as const,
+        appVersion: "1.1.1", sourceCommit: "a".repeat(40), archiveSha256: "b".repeat(64) } };
+    await expect(f.service.create(request, f.session(request.requestId).hooks)).rejects.toThrow(/verified release/i);
+    expect(await readdir(f.root)).not.toContain("portable-output");
+  });
+
+  it("never creates a new copy inside the sealed source workspace when its runtime comes from a separate update", async () => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    await f.service.create({ brainId, requestId: "initial-portable", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("initial-portable").hooks);
+    const boot = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: join(f.output, "omni-agi-studio"), installedUserDataRoot: f.host })!;
+    const updater = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, deviceDataRoot: boot.deviceDataRoot });
+    const alias = join(f.root, "old-workspace-alias"); await symlink(f.output, alias);
+    const initial = (await readdir(f.output)).sort();
+    await expect(updater.create({ brainId, requestId: "nested-update", runtimeDirectory: runtime.directory,
+      destination: join(alias, "new-workspace"), presentation }, f.session("nested-update").hooks)).rejects.toThrow(/outside.*workspace/i);
+    expect((await readdir(f.output)).sort()).toEqual(initial);
+  });
+
+  it.each(["linux", "darwin"] as const)("publishes runnable %s file modes and holds the exact saved cargo for destination review", async platform => {
+    if (process.platform === "win32" || (platform === "darwin" && process.platform !== "darwin")) return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, platform);
+    const sourceData = platform === "linux" ? join(runtime.directory, "data") : join(f.root, "data");
+    await mkdir(sourceData);
+    await writeFile(join(sourceData, "integration-secrets.json"), "inert excluded credential fixture");
+    const request = { brainId, requestId: "posix-create", runtimeDirectory: runtime.directory, destination: f.output, presentation };
+    const created = await f.service.create(request, f.session(request.requestId).hooks);
+    expect(await f.service.create(request, f.session(request.requestId).hooks)).toEqual(created);
+    expect(await readdir(f.output)).not.toContain("data");
+    const executable = platform === "darwin" ? "Omni AGI Studio.app/Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+    expect((await lstat(join(f.output, executable))).mode & 0o777).toBe(0o755);
+    const manifest = JSON.parse(await readFile(join(f.output, "portable-workspace.json"), "utf8"));
+    expect(manifest).toMatchObject({ runtime: { platform, executable }, reservation: { shippedPaddingBytes: 0 } });
+    if (platform === "darwin") {
+      const bundle = join(f.output, "Omni AGI Studio.app");
+      expect(await readdir(bundle)).toEqual(["Contents"]);
+      expect(await readlink(join(bundle, "Contents", "Frameworks", "Electron Framework.framework", "Electron Framework"))).toBe("Versions/Current/Electron Framework");
+    }
+    const boot = readPortableBootstrap({ platform, packaged: true, executablePath: join(f.output, executable), installedUserDataRoot: f.host })!;
+    expect(boot.userDataRoot).toBe(join(boot.root, "data"));
+    expect(boot.deviceDataRoot).not.toContain(boot.root);
+    const repo = fakeRepository(boot.brainRoot, f.imports);
+    await repo.initialize();
+    const destination = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, repository: repo, userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot });
+    await destination.initialize();
+    expect(await destination.status()).toMatchObject({ state: "preparation-required", brainId });
+    expect(f.imports.count).toBe(0);
+    expect(() => destination.assertRuntimeAllowed()).toThrow();
+    await destination.prepare({ requestId: "posix-prepare" }, f.session("posix-prepare").hooks);
+    expect(await readFile(join(boot.brainRoot, brainId, "context.fixture"), "utf8")).toContain("pending progress=3");
+    const review = await destination.reviewDestination();
+    expect(review).toMatchObject({ copiedExternalAuthorityDormant: true, credentialsTransferred: false });
+    await destination.approveDestination(review);
+    expect(() => destination.assertRuntimeAllowed()).not.toThrow();
+  });
+
+  it("rejects runtime symlinks to outside the selected application before publishing", async () => {
+    if (process.platform !== "darwin") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "darwin");
+    const link = join(runtime.directory, "Contents", "Frameworks", "escaping");
+    await symlink("../../../../source", link);
+    await expect(f.service.create({ brainId, requestId: "escaping", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("escaping").hooks)).rejects.toThrow(/escap|relative/i);
+    expect(await readdir(f.root)).not.toContain("portable-output");
+  });
+
+  it("refuses a Linux runtime link into excluded data even when the source target exists", async () => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    await mkdir(join(runtime.directory, "data"));
+    await writeFile(join(runtime.directory, "data", "private.fixture"), "Device-private inert fixture");
+    await symlink("../../data/private.fixture", join(runtime.directory, "resources", "engine-runtime", "forbidden.so"));
+    await expect(f.service.create({ brainId, requestId: "link-excluded", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("link-excluded").hooks)).rejects.toThrow(/outside the copied runtime inventory/);
+    expect(await readdir(f.root)).not.toContain("portable-output");
+  });
+
+  it.runIf(process.platform === "darwin")("preserves native bundle metadata without changing the source app", async () => {
+    const f = await fixture(), runtime = await posixRuntime(f.root, "darwin");
+    const attribute = "com.omniagi.portable-test";
+    execFileSync("/usr/bin/xattr", ["-w", attribute, "inert bundle metadata", runtime.directory]);
+    await f.service.create({ brainId, requestId: "mac-metadata", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("mac-metadata").hooks);
+    const copied = join(f.output, "Omni AGI Studio.app");
+    expect(execFileSync("/usr/bin/xattr", ["-p", attribute, copied], { encoding: "utf8" }).trim()).toBe("inert bundle metadata");
+    expect(await readdir(runtime.directory)).toEqual(["Contents"]);
+  });
+
+  it("blocks a POSIX workspace before adoption if a shipped worker no longer matches the native receipt", async () => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    await f.service.create({ brainId, requestId: "worker-changed", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("worker-changed").hooks);
+    const worker = join(f.output, "resources", "engine-runtime", "omni-engine");
+    const bytes = await readFile(worker);
+    bytes.writeUInt16LE(183, 18);
+    await writeFile(worker, bytes);
+    const boot = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: join(f.output, "omni-agi-studio"), installedUserDataRoot: f.host });
+    expect(boot).toBeDefined();
+    const destination = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, deviceDataRoot: boot!.deviceDataRoot });
+    await expect(destination.initialize()).rejects.toThrow(/architecture|checksum/);
+    expect(await destination.status()).toMatchObject({ state: "blocked" });
+    expect(f.imports.count).toBe(0);
+  });
+
+  it.each(["startup", "approval"] as const)("blocks same-architecture runtime substitution at %s", async phase => {
+    if (process.platform === "win32") return;
+    const f = await fixture(), runtime = await posixRuntime(f.root, "linux");
+    const sidecar = join(runtime.directory, runtime.resources, "engine-runtime", "native-sidecar.so");
+    await writeFile(sidecar, "original fixture");
+    await f.service.create({ brainId, requestId: "same-architecture", runtimeDirectory: runtime.directory, destination: f.output, presentation }, f.session("same-architecture").hooks);
+    const boot = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: join(f.output, "omni-agi-studio"), installedUserDataRoot: f.host })!;
+    const repo = fakeRepository(boot.brainRoot, f.imports); await repo.initialize();
+    const service = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, repository: repo, userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot });
+    let review;
+    if (phase === "approval") {
+      await service.initialize();
+      await service.prepare({ requestId: "posix-prepare" }, f.session("posix-prepare").hooks);
+      review = await service.reviewDestination();
+    }
+    await writeFile(join(f.output, "resources", "engine-runtime", "native-sidecar.so"), "modified fixture");
+    await expect(review ? service.approveDestination(review) : service.initialize()).rejects.toThrow(/checksum.*native-sidecar/);
+    expect(() => service.assertRuntimeAllowed()).toThrow(/checksum/);
+  });
+});
 
 describe("Windows portable workspace source contract (tiny fake files; no model/package execution)", () => {
   it("copies the chosen runtime, complete synthetic selected archive and typed settings without private runtime data, padding or old device grants", async () => {

@@ -9,7 +9,12 @@ export interface NativeInstanceStatus {
   brainId: string;
   learnedRuntimeResident: boolean;
   minimumContextTokens: number;
+  connectedMini?: { formatVersion: 9; architectureSha256: string; selectedRootSha256: string };
+  /** Internal Worker witness from the selected resident manifest; not projected to the renderer. */
+  soloMiniProjectionResume?: true;
+  connectedMiniProjectionResume?: true;
   resume?: InstanceResumeFrontier;
+  explicitResumeRequired?: true;
   resumeCompatibility?: { compatible: boolean; reason?: string };
   inheritedExecutions?: InstanceInheritedExecutions;
   waitingFor?: InstanceLifecycleState["waitingFor"];

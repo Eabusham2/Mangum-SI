@@ -84,6 +84,34 @@ describe("durable pre-effect tool intent", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  it("can settle an original native inline dispatch from actual file custody after a reply is lost", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "omni-inline-lost-ack-")), owner = join(directory, "fixture");
+    await mkdir(owner);
+    let executionId = "";
+    const context = { chatTurnId: "turn", nativeActionId: "c".repeat(32), actionEventId: "event" };
+    const service = { repository: { brainDirectory: () => owner },
+      listToolPermissions: async () => [{ toolId: "modality.imagine", level: "auto", updatedAt: "revision" }],
+      authorizeInlineImagination: vi.fn(async (_invocation: ToolInvocation, id: string) => { executionId = id; }),
+      recoverCompletedNativeEffect: vi.fn(async () => executionId ? ({ id: executionId, toolId: "modality.imagine", action: "generate",
+        state: "complete", startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), dispatchStarted: true,
+        output: { mediaUrl: "omni-media://original" }, recoveredEffectReceipt: { evidenceId: "f".repeat(64),
+          originalBrainId: "fixture", originalActionEventId: context.actionEventId } }) : undefined),
+      queueCompletedToolExecution: vi.fn(async () => undefined)
+    } as unknown as BrainService;
+    const executor = new ToolExecutor(service, {} as RuntimeJobManager, undefined, { execute: vi.fn() });
+    vi.spyOn(executor as unknown as { audit(): Promise<void> }, "audit").mockResolvedValue(undefined);
+    const dispatch = vi.spyOn(executor as unknown as { dispatch(): Promise<unknown> }, "dispatch").mockRejectedValue(new Error("original Worker reply lost"));
+    const invocation = { brainId: "fixture", toolId: "modality.imagine", action: "generate",
+      arguments: { modality: "image", chatTurnId: context.chatTurnId, neuralActionId: context.nativeActionId } };
+    try {
+      const execution = await executor.execute(invocation, undefined, "request", undefined, context);
+      expect(execution).toMatchObject({ id: executionId, state: "complete", output: { mediaUrl: "omni-media://original" } });
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(service.recoverCompletedNativeEffect).toHaveBeenCalledTimes(2);
+      expect(service.queueCompletedToolExecution).toHaveBeenCalledOnce();
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it("writes a synced independent receipt without retaining raw argument values", async () => {
     const directory = await mkdtemp(join(tmpdir(), "omni-intent-fixture-"));
     try {

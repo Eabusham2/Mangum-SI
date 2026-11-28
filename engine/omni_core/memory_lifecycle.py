@@ -989,6 +989,10 @@ class OrganicMemoryLifecycle:
             if scores["reinforcement"] > 0.0:
                 self.reinforcement_events += 1
                 plain_memory = plain_basic_memory(memory)
+                if plain_memory is None:
+                    from .mini_substrate import MiniNeuralSubstrate
+                    if type(memory) is MiniNeuralSubstrate:
+                        plain_memory = memory
                 if plain_memory is not None:
                     plain_memory.reinforce_contacts(related_synapses, scores["reinforcement"], salience)
                 for synapse in (() if plain_memory is not None else related_synapses):

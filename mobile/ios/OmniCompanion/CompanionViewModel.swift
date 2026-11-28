@@ -16,12 +16,48 @@ final class CompanionViewModel: ObservableObject {
         didSet {
             guard !restoringBrainSelection else { return }
             guard selectedBrainID != oldValue else { return }
-            if isChatting || isLearning || !queuedMessages.isEmpty {
+            if isChatting || isLearning || !queuedMessages.isEmpty || !draftTaskFiles.isEmpty {
                 restoringBrainSelection = true
                 selectedBrainID = oldValue
                 restoringBrainSelection = false
                 return
             }
+            liveObservation.stop()
+            voiceConversation.stop()
+            bestWork = nil
+            bestWorkTarget = -1
+            questionList = []
+            showingQuestions = false
+            isCheckingQuestions = false
+            instanceState = nil
+            showingInstanceControls = false
+            isCheckingInstance = false
+            brainMapPage = nil
+            showingBrainMap = false
+            isCheckingMap = false
+            recoveryPoints = nil
+            isOperatingRecovery = false
+            evolutionRuns = []
+            isCheckingEvolution = false
+            evolutionStatus = nil
+            evolutionRequestID = UUID()
+            agents = nil
+            isCheckingAgents = false
+            agentStatus = nil
+            agentMergeReview = nil
+            agentRequestID = UUID()
+            clearBackupExport()
+            resources = nil
+            isReviewingResources = false
+            resourcesError = nil
+            accelerators = nil
+            isReviewingAccelerators = false
+            acceleratorError = nil
+            clearBrainSettings()
+            clearGeneratedGallery()
+            openedToolReview = nil
+            openedReviewOwner = nil
+            isReviewingTool = false
             historyRequestID = UUID()
             guard !selectedBrainID.isEmpty else { return }
             defaults.set(selectedBrainID, forKey: Keys.brainID)
@@ -32,13 +68,71 @@ final class CompanionViewModel: ObservableObject {
     @Published var draft = ""
     @Published private(set) var status = "Pair this device to the same persistent brain in Studio."
     @Published private(set) var isChatting = false
+    @Published private(set) var isCheckingResume = false
+    @Published private(set) var bestWork: BestWorkProgress?
+    @Published var bestWorkTarget = -1
+    @Published private(set) var isSteering = false
+    @Published private(set) var pendingToolReviews: [String] = []
+    @Published var openedToolReview: MobileToolReview?
+    @Published private(set) var isReviewingTool = false
+    private var openedReviewOwner: (brainID: String, turnID: String)?
+    @Published private(set) var questionList: [MobileQuestion] = []
+    @Published var showingQuestions = false
+    @Published private(set) var isCheckingQuestions = false
+    @Published private(set) var instanceState: MobileInstanceState?
+    @Published var showingInstanceControls = false
+    @Published private(set) var isCheckingInstance = false
+    @Published private(set) var brainMapPage: MobileBrainMapPage?
+    @Published var showingBrainMap = false
+    @Published private(set) var isCheckingMap = false
+    @Published private(set) var draftTaskFiles: [MobileTaskFile] = []
+    @Published private(set) var recoveryPoints: MobileRecoveryPoints?
+    @Published private(set) var isOperatingRecovery = false
+    @Published private(set) var recoveryError: String?
+    @Published private(set) var evolutionRuns: [MobileEvolutionRun] = []
+    @Published private(set) var isCheckingEvolution = false
+    @Published private(set) var evolutionStatus: String?
+    @Published private(set) var agents: MobileAgentStatus?
+    @Published private(set) var isCheckingAgents = false
+    @Published private(set) var agentStatus: String?
+    @Published private(set) var resources: MobileResourceSettings?
+    @Published private(set) var isReviewingResources = false
+    @Published private(set) var resourcesError: String?
+    @Published private(set) var accelerators: MobileAcceleratorSettings?
+    @Published private(set) var isReviewingAccelerators = false
+    @Published private(set) var acceleratorError: String?
+    @Published private(set) var brainSettings: MobileBrainSettings?
+    @Published private(set) var isReviewingBrainSettings = false
+    @Published private(set) var brainSettingsError: String?
+    private var brainSettingsRequest = UUID()
+    @Published private(set) var generatedGallery: MobileGeneratedMediaPage?
+    @Published private(set) var generatedFile: MobileGeneratedMediaFile?
+    @Published private(set) var isLoadingGeneratedGallery = false
+    @Published private(set) var generatedGalleryError: String?
+    private var generatedGalleryRequest = UUID()
+    private var generatedGalleryTask: Task<Void, Never>?
+    @Published private(set) var isCopyingArchive = false
+    @Published private(set) var isBuildingOnHost = false
+    @Published private(set) var isMergingOnHost = false
+    @Published private(set) var mergeStatus: String?
+    @Published private(set) var mergeOperations: [MobileMergeOperation] = []
+    @Published private(set) var isCheckingMerges = false
+    @Published private(set) var buildError: String?
+    @Published private(set) var buildMaterials: [MobileBuildMaterial] = []
+    @Published private(set) var isPreparingBuildFiles = false
+    @Published private(set) var exportedArchive: MobileBackupArtifact?
+    @Published private(set) var isAttaching = false
     @Published private(set) var isStopping = false
+    @Published private(set) var isPausing = false
+    @Published private(set) var isWarmingSteer = false
     @Published private(set) var queuedMessages: [QueuedMessage] = []
     var queuedCount: Int { queuedMessages.count }
     @Published private(set) var isLearning = false
     @Published private(set) var learningProgress: Double?
     @Published private(set) var hasOlderMessages = false
     @Published private(set) var isLoadingHistory = false
+    let liveObservation = MobileLiveObservationController()
+    let voiceConversation = CompanionVoiceConversation()
 
     private enum Keys {
         static let endpoint = "omni.companion.endpoint"
@@ -51,13 +145,21 @@ final class CompanionViewModel: ObservableObject {
     private let usesPersistentPairing: Bool
     private var client: (any CompanionGateway)?
     private var sessionRevision = UUID()
+    private var evolutionRequestID = UUID()
+    private var agentRequestID = UUID()
+    private var agentMergeReview: MobileNativeMergeReview?
     private var restoringBrainSelection = false
     private var historyRequestID = UUID()
     private var nextBeforeSequence: Int?
     private var activeTurnID: String?
+    private var warmingTurnID: String?
+    private var warmingSteerTask: Task<Void, Never>?
+    private var priorReplyTask: Task<Void, Never>?
+    private var backupExportTask: (id: UUID, work: Task<Void, Never>)?
     private var activeTurnBrainID: String?
     private var activeBrainMessageID: String?
     private var activeChatTask: Task<Void, Never>?
+    private var activeVoiceTurn: (id: String, ticket: UUID, result: String?)?
     private var activeLearningTask: Task<Void, Never>?
     private var turnFailure: String?
     private var turnStatus: String?
@@ -90,6 +192,65 @@ final class CompanionViewModel: ObservableObject {
         selectedBrain?.name ?? "Persistent brain"
     }
 
+    var captureTarget: CompanionCaptureTarget? {
+        guard !voiceConversation.isBusy else { return nil }
+        return readyCaptureTarget
+    }
+
+    private var readyCaptureTarget: CompanionCaptureTarget? {
+        guard isPaired, !liveObservation.isBusy, !isChatting, !isLearning, !isCheckingResume, !isLoadingHistory,
+              let brain = selectedBrain, brain.readiness == "ready" else { return nil }
+        return CompanionCaptureTarget(brainID: brain.id, sessionRevision: sessionRevision)
+    }
+
+    var voiceTarget: CompanionCaptureTarget? {
+        guard !voiceConversation.isBusy else { return nil }
+        return readyVoiceTarget
+    }
+
+    private var readyVoiceTarget: CompanionCaptureTarget? {
+        guard !isAttaching, !isStopping, !isWarmingSteer, !isBuildingOnHost, !isMergingOnHost,
+              queuedMessages.isEmpty, draftTaskFiles.isEmpty, client != nil else { return nil }
+        return readyCaptureTarget
+    }
+
+    func startVoice(audio: any CompanionVoiceAudio, target: CompanionCaptureTarget, allowSpokenInterrupt: Bool = false) {
+        guard voiceTarget == target else { return }
+        let checkPairing: (() async throws -> Void)?
+        if let gateway = client as? GatewayClient { checkPairing = { try await gateway.checkVoicePairing() } }
+        else { checkPairing = nil }
+        voiceConversation.start(audio: audio, allowSpokenInterrupt: allowSpokenInterrupt, checkPairing: checkPairing, accessLost: { [weak self] error in
+            if (error as? GatewayError)?.status == 401 { self?.handle(error) }
+        }) { [weak self] text, ticket in
+            guard let self, self.readyVoiceTarget == target else { return false }
+            self.startChat(text, voiceTicket: ticket)
+            return true
+        }
+    }
+
+    func stopVoice() {
+        let cancel = activeVoiceTurn.map { voiceConversation.isWaiting(ticket: $0.ticket) } == true
+        voiceConversation.stop()
+        if cancel { stopTurn() }
+    }
+
+    func startLiveObservation(_ source: MobileLiveSource, target: CompanionCaptureTarget, sensor: any MobileLiveSensor) {
+        guard source != .deviceScreen, captureTarget == target, let gateway = client as? any MobileLiveObservationGateway else { return }
+        liveObservation.start(brainID: target.brainID, source: source, gateway: gateway, sensor: sensor)
+    }
+
+    #if canImport(UIKit)
+    func startDeviceScreen(target: CompanionCaptureTarget) {
+        guard captureTarget == target, let gateway = client as? GatewayClient else { return }
+        guard let sensor = SystemScreenBroadcastSensor(address: gateway.pairingEndpoint.absoluteString,
+            updatePicker: { [weak liveObservation] visible in liveObservation?.updateBroadcastPicker(visible) }) else {
+            liveObservation.explain("Full device screen sharing requires a provisioned iPhone or iPad companion. App screen is separate.")
+            return
+        }
+        liveObservation.start(brainID: target.brainID, source: .deviceScreen, gateway: gateway, sensor: sensor)
+    }
+    #endif
+
     func pair() {
         guard !isConnecting else { return }
         isConnecting = true
@@ -121,20 +282,54 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func disconnect() {
+        liveObservation.stop()
+        voiceConversation.stop()
+        activeVoiceTurn = nil
         sessionRevision = UUID()
         historyRequestID = UUID()
         activeChatTask?.cancel()
         activeChatTask = nil
+        warmingSteerTask?.cancel()
+        priorReplyTask?.cancel()
+        warmingSteerTask = nil
+        priorReplyTask = nil
+        warmingTurnID = nil
+        isWarmingSteer = false
         activeLearningTask?.cancel()
         activeLearningTask = nil
+        clearBackupExport()
         if usesPersistentPairing { KeychainStore.delete(account: Keys.token) }
         defaults.removeObject(forKey: Keys.brainID)
         defaults.removeObject(forKey: Keys.deviceID)
         client = nil
         brains = []
         messages = []
+        isCopyingArchive = false
+        isBuildingOnHost = false
+        isMergingOnHost = false
+        mergeStatus = nil
+        mergeOperations = []
+        isCheckingMerges = false
+        buildError = nil
+        buildMaterials = []
+        isPreparingBuildFiles = false
+        draftTaskFiles = []
+        accelerators = nil
+        isReviewingAccelerators = false
+        acceleratorError = nil
+        clearBrainSettings()
+        clearGeneratedGallery()
+        isAttaching = false
         isChatting = false
+        isCheckingResume = false
+        bestWork = nil
+        isSteering = false
+        pendingToolReviews = []
+        openedToolReview = nil
+        openedReviewOwner = nil
+        isReviewingTool = false
         isStopping = false
+        isPausing = false
         isLearning = false
         isConnecting = false
         learningProgress = nil
@@ -160,12 +355,14 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func sendOrQueue() {
+        guard !isAttaching else { return }
         let input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, !isStopping else { return }
         guard client != nil, selectedBrain?.readiness == "ready" else {
             status = "Choose a ready brain before sending. Your draft is kept."
             return
         }
+        voiceConversation.stop()
         draft = ""
         if isChatting {
             queuedMessages.append(QueuedMessage(input: input))
@@ -175,14 +372,52 @@ final class CompanionViewModel: ObservableObject {
         startChat(input)
     }
 
+    func resumeSavedTurn() {
+        guard !isChatting, !isLearning, !isCheckingResume, let client, let brain = selectedBrain,
+              brain.readiness == "ready" else { return }
+        voiceConversation.stop()
+        let revision = sessionRevision
+        isCheckingResume = true
+        Task {
+            defer { if revision == sessionRevision { isCheckingResume = false } }
+            do {
+                let saved = try await client.savedTurn(brainID: brain.id)
+                guard revision == sessionRevision, selectedBrainID == brain.id, !isChatting, !isLearning else { return }
+                guard let saved else { status = "No detached saved reply is ready to resume."; return }
+                startChat("", resuming: saved)
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { handle(error) }
+            }
+        }
+    }
+
+    func pauseTurn() {
+        guard !isStopping, !isPausing, !isWarmingSteer, let client, let brainID = activeTurnBrainID, let turnID = activeTurnID else { return }
+        voiceConversation.stop()
+        let revision = sessionRevision
+        isPausing = true
+        Task {
+            do {
+                let requested = try await client.pause(brainID: brainID, turnID: turnID)
+                guard revision == sessionRevision, activeTurnID == turnID else { return }
+                isPausing = requested
+                status = requested ? "Waiting for Studio to save the paused reply…" : "This turn can’t pause at its current point."
+            } catch {
+                if revision == sessionRevision, activeTurnID == turnID { isPausing = false; handle(error) }
+            }
+        }
+    }
+
     func stopTurn() {
         guard !isStopping, let client, let brainID = activeTurnBrainID, let turnID = activeTurnID else { return }
-        let revision = sessionRevision
+        voiceConversation.stop()
+        let revision = sessionRevision, replacement = warmingTurnID
         isStopping = true
         stopRequested = true
         status = "Stopping this turn…"
         Task {
             do {
+                if let replacement { _ = try? await client.cancel(brainID: brainID, turnID: replacement) }
                 let requested = try await client.cancel(brainID: brainID, turnID: turnID)
                 guard revision == sessionRevision, activeTurnID == turnID else { return }
                 // Acceptance is not worker acknowledgement. Keep receiving the
@@ -193,6 +428,693 @@ final class CompanionViewModel: ObservableObject {
                 isStopping = false
                 if (error as? GatewayError)?.status == 401 { handle(error) }
                 else { status = "Stop is not confirmed: \(Self.friendly(error))" }
+            }
+        }
+    }
+
+    func steerBestWork(broadcast: Bool = false) {
+        guard !isStopping, !isSteering, let progress = bestWork, progress.active,
+              let client, let turnID = activeTurnID, let brainID = activeTurnBrainID else { return }
+        let original = draft, text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        voiceConversation.stop()
+        let revision = sessionRevision, target = broadcast ? -1 : bestWorkTarget
+        isSteering = true
+        Task {
+            defer { if revision == sessionRevision, activeTurnID == turnID { isSteering = false } }
+            do {
+                try await client.steerBestWork(brainID: brainID, turnID: turnID, episodeID: progress.episodeId,
+                    branchIndex: target < 0 ? nil : target, text: text)
+                guard revision == sessionRevision, activeTurnID == turnID else { return }
+                if draft == original { draft = "" }
+                status = target < 0 ? "Direction sent to all branches." : "Direction sent to branch \(target + 1)."
+            } catch {
+                if revision == sessionRevision, activeTurnID == turnID { handle(error) }
+            }
+        }
+    }
+
+    func steerReply() {
+        if bestWork?.active == true { steerBestWork(broadcast: true); return }
+        guard !isStopping, !isPausing, !isWarmingSteer, let client,
+              let predecessor = activeTurnID, let brainID = activeTurnBrainID else { return }
+        let original = draft, input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return }
+        voiceConversation.stop()
+        let revision = sessionRevision, turnID = UUID().uuidString, replyID = "pending-\(turnID)"
+        warmingTurnID = turnID
+        isWarmingSteer = true
+        status = "Steer requested; waiting for the original reply’s safe boundary…"
+        warmingSteerTask = Task { [weak self] in
+            guard let self else { return }
+            var caught: Error?
+            do {
+                try await client.streamChat(brainID: brainID, input: input, turnID: turnID,
+                    attachmentIDs: [], replacesTurnID: predecessor) { [weak self] frame in
+                    await self?.receiveSteeredReply(frame, brainID: brainID, predecessor: predecessor, turnID: turnID,
+                        replyID: replyID, input: input, original: original, revision: revision)
+                }
+            } catch { caught = error }
+            guard revision == self.sessionRevision else { return }
+            if self.activeTurnID == turnID {
+                self.finishTurn(error: caught, replyID: replyID, turnID: turnID, revision: revision)
+            } else if self.warmingTurnID == turnID {
+                self.warmingTurnID = nil
+                self.isWarmingSteer = false
+                self.status = caught.map(Self.friendly) ?? "Studio did not accept the Steer. Queued messages were kept."
+            }
+            if self.warmingTurnID == nil { self.warmingSteerTask = nil }
+        }
+    }
+
+    private func receiveSteeredReply(_ frame: ChatFrame, brainID: String, predecessor: String, turnID: String,
+        replyID: String, input: String, original: String, revision: UUID) {
+        guard revision == sessionRevision, selectedBrainID == brainID else { return }
+        if warmingTurnID == turnID {
+            switch frame {
+            case .inputAccepted, .token, .replyCommitted, .result:
+                guard !stopRequested, activeTurnID == predecessor || activeTurnID == nil else { return }
+                priorReplyTask = activeChatTask
+                activeChatTask = warmingSteerTask
+                activeTurnID = turnID
+                activeTurnBrainID = brainID
+                activeBrainMessageID = replyID
+                warmingTurnID = nil
+                isWarmingSteer = false
+                isChatting = true
+                isStopping = false
+                isPausing = false
+                stopRequested = false
+                turnFailure = nil
+                turnStatus = nil
+                bestWork = nil
+                if draft == original { draft = "" }
+                messages.append(DisplayMessage(id: "local-human-\(turnID)", role: "human", content: input, pending: false))
+                messages.append(DisplayMessage(id: replyID, role: "brain", content: "", pending: true))
+                status = "Steered reply started."
+            case .failure(let message, _):
+                status = message
+                warmingTurnID = nil
+                isWarmingSteer = false
+                return
+            default: return
+            }
+        }
+        consume(frame, replyID: replyID, turnID: turnID, revision: revision)
+    }
+
+    func openToolReview(_ id: String) {
+        guard !isReviewingTool, pendingToolReviews.contains(id), let client,
+              let brainID = activeTurnBrainID, let turnID = activeTurnID else { return }
+        let revision = sessionRevision
+        isReviewingTool = true
+        Task {
+            defer { if revision == sessionRevision, activeTurnID == turnID { isReviewingTool = false } }
+            do {
+                let review = try await client.toolReview(brainID: brainID, turnID: turnID, actionID: id)
+                guard revision == sessionRevision, activeTurnID == turnID, pendingToolReviews.contains(id) else { return }
+                openedReviewOwner = (brainID, turnID)
+                openedToolReview = review
+            } catch {
+                if revision == sessionRevision, activeTurnID == turnID { handle(error) }
+            }
+        }
+    }
+
+    func openOutstandingToolReview() {
+        guard !isReviewingTool, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let revision = sessionRevision
+        isReviewingTool = true
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brain.id { isReviewingTool = false } }
+            do {
+                let references = try await client.outstandingToolReviews(brainID: brain.id)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                guard let reference = references.first else { status = "No outstanding phone tool reviews."; return }
+                let review = try await client.toolReview(brainID: brain.id, turnID: reference.turnId, actionID: reference.actionEventId)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                openedReviewOwner = (brain.id, reference.turnId)
+                openedToolReview = review
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { handle(error) }
+            }
+        }
+    }
+
+    func resolveToolReview(_ review: MobileToolReview, approve: Bool) {
+        guard !isReviewingTool, openedToolReview == review, let client, let owner = openedReviewOwner,
+              selectedBrainID == owner.brainID else { return }
+        let brainID = owner.brainID, turnID = owner.turnID
+        let revision = sessionRevision
+        isReviewingTool = true
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brainID { isReviewingTool = false } }
+            do {
+                let state = try await client.resolveToolReview(brainID: brainID, turnID: turnID, review: review, approve: approve)
+                guard revision == sessionRevision, selectedBrainID == brainID else { return }
+                if state != "approval-required" { pendingToolReviews.removeAll { $0 == review.actionEventId } }
+                openedToolReview = nil
+                status = state == "approval-required" ? "The review changed. Open the new proposal."
+                    : (state == "failed" ? "The approved tool did not complete." : (approve ? "Tool approval recorded." : "Tool declined."))
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brainID { openedToolReview = nil; handle(error) }
+            }
+        }
+    }
+
+    func openBrainMap() { readBrainMap(regionID: nil, cursor: nil) }
+
+    func readBrainMap(regionID: String?, cursor: String? = nil) {
+        guard !isCheckingMap, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let session = sessionRevision
+        isCheckingMap = true
+        Task {
+            defer { if session == sessionRevision, selectedBrainID == brain.id { isCheckingMap = false } }
+            do {
+                let next = try await client.brainMap(brainID: brain.id, regionID: regionID, cursor: cursor)
+                guard session == sessionRevision, selectedBrainID == brain.id else { return }
+                if cursor != nil, let previous = brainMapPage, previous.regionId == next.regionId {
+                    var ids = Set(previous.records.map(\.id))
+                    brainMapPage = MobileBrainMapPage(schemaVersion: next.schemaVersion, regionId: next.regionId,
+                        available: next.available, reason: next.reason,
+                        records: previous.records + next.records.filter { ids.insert($0.id).inserted }, nextCursor: next.nextCursor)
+                } else { brainMapPage = next }
+                showingBrainMap = true
+            } catch {
+                if session == sessionRevision, selectedBrainID == brain.id { showingBrainMap = false; handle(error) }
+            }
+        }
+    }
+
+    func refreshResources(mode: String? = nil, percent: Int? = nil, context: Int? = nil) {
+        guard !isReviewingResources, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let revision = sessionRevision, existing = resources
+        if mode != nil && existing == nil { return }
+        isReviewingResources = true
+        resourcesError = nil
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brain.id { isReviewingResources = false } }
+            do {
+                let result = try await client.resourceSettings(brainID: brain.id, reviewed: mode == nil ? nil : existing,
+                    mode: mode, percent: percent, context: context)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                resources = result
+                if mode != nil { status = "Resource settings saved on Studio." }
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { resourcesError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func inspectInstance() { refreshInstance(operation: nil, revision: nil) }
+
+    func refreshAccelerators(brainID: String, reviewedHash: String? = nil, allocation: MobileAcceleratorAllocation? = nil) {
+        guard !isReviewingAccelerators, let client, let brain = selectedBrain,
+              brain.id == brainID, brain.readiness == "ready" else { return }
+        let reviewed = accelerators
+        if allocation != nil {
+            guard !isChatting, !isLearning, let reviewed, reviewed.configSha256 == reviewedHash else {
+                acceleratorError = "Refresh and review the current Studio settings before applying."
+                return
+            }
+        }
+        let revision = sessionRevision
+        isReviewingAccelerators = true
+        acceleratorError = nil
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brainID { isReviewingAccelerators = false } }
+            do {
+                let current = try await client.acceleratorSettings(brainID: brainID, reviewed: reviewed, allocation: allocation)
+                guard revision == sessionRevision, selectedBrainID == brainID else { return }
+                accelerators = current
+                if allocation != nil { status = "Accelerator allocation saved on Studio." }
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brainID { acceleratorError = Self.friendly(error) }
+            }
+        }
+    }
+
+    private func clearBackupExport() {
+        exportedArchive = nil
+        if let export = backupExportTask {
+            backupExportTask = nil
+            export.work.cancel()
+            isCopyingArchive = false
+        }
+    }
+
+    func withCompanionAccess<T: Sendable>(brainID: String,
+        perform: @Sendable (any MobileAccessGateway) async throws -> T) async throws -> T {
+        guard isPaired, selectedBrainID == brainID, selectedBrain?.readiness == "ready",
+              let gateway = client as? any MobileAccessGateway else {
+            throw GatewayError(status: nil, message: "Select a ready brain on the paired Studio host.")
+        }
+        let session = sessionRevision
+        do {
+            let result = try await perform(gateway)
+            try Task.checkCancellation()
+            guard session == sessionRevision, selectedBrainID == brainID else { throw CancellationError() }
+            return result
+        } catch {
+            if session == sessionRevision, (error as? GatewayError)?.status == 401 { handle(error) }
+            throw error
+        }
+    }
+
+    private func clearBrainSettings() {
+        brainSettingsRequest = UUID()
+        brainSettings = nil
+        isReviewingBrainSettings = false
+        brainSettingsError = nil
+    }
+
+    func reviewBrainSettings(brainID: String, reviewed: MobileBrainSettings? = nil, change: MobileBrainSettingChange? = nil) {
+        guard !isReviewingBrainSettings, let client, let brain = selectedBrain,
+              brain.id == brainID, brain.readiness == "ready" else { return }
+        if change != nil {
+            guard !isChatting, !isLearning, let reviewed, reviewed == brainSettings else {
+                brainSettingsError = "Finish the current work and review this brain again."
+                return
+            }
+        }
+        let session = sessionRevision, request = UUID()
+        brainSettingsRequest = request
+        brainSettings = nil
+        isReviewingBrainSettings = true
+        brainSettingsError = nil
+        Task {
+            defer { if session == sessionRevision, request == brainSettingsRequest { isReviewingBrainSettings = false } }
+            do {
+                let saved = try await client.brainSettings(brainID: brainID, reviewed: reviewed, change: change)
+                guard session == sessionRevision, request == brainSettingsRequest, selectedBrainID == brainID else { return }
+                brainSettings = saved
+                if let reviewed, saved.configSha256 != reviewed.configSha256 {
+                    resources = nil
+                    accelerators = nil
+                }
+                if change != nil { status = "Brain setting saved on Studio." }
+            } catch {
+                if session == sessionRevision, request == brainSettingsRequest, selectedBrainID == brainID {
+                    brainSettingsError = Self.friendly(error)
+                }
+            }
+        }
+    }
+
+    private func clearGeneratedGallery() {
+        generatedGalleryTask?.cancel()
+        generatedGalleryTask = nil
+        generatedGalleryRequest = UUID()
+        generatedGallery = nil
+        generatedFile = nil
+        isLoadingGeneratedGallery = false
+        generatedGalleryError = nil
+    }
+
+    func reviewGeneratedGallery(brainID: String, cursor: String? = nil, download: MobileGeneratedArtifact? = nil) {
+        guard !isLoadingGeneratedGallery, let client, let brain = selectedBrain, brain.id == brainID, brain.readiness == "ready" else { return }
+        if let download {
+            guard download.canDownload, generatedGallery?.artifacts.contains(where: {
+                $0.id == download.id && $0.playbackId == download.playbackId && $0.bytes == download.bytes && $0.mimeType == download.mimeType
+            }) == true else { return }
+        }
+        if let cursor, cursor != generatedGallery?.nextCursor { return }
+        let session = sessionRevision, request = UUID()
+        generatedGalleryRequest = request
+        isLoadingGeneratedGallery = true
+        generatedGalleryError = nil
+        generatedFile = nil
+        if download == nil { generatedGallery = nil }
+        generatedGalleryTask = Task {
+            @MainActor func current() -> Bool { session == sessionRevision && request == generatedGalleryRequest && selectedBrainID == brainID }
+            defer { if current() { isLoadingGeneratedGallery = false; generatedGalleryTask = nil } }
+            do {
+                if let download {
+                    let file = try await client.downloadGeneratedMedia(brainID: brainID, artifact: download)
+                    if current() { generatedFile = file }
+                } else {
+                    let page = try await client.generatedMedia(brainID: brainID, cursor: cursor)
+                    if current() { generatedGallery = page }
+                }
+            } catch {
+                if current() { generatedGalleryError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func exportBackup(mode: MobileBackupMode) {
+        guard !isCopyingArchive, !isChatting, !isLearning, let client, let brain = selectedBrain,
+              brain.readiness == "ready" else { return }
+        let revision = sessionRevision, requestID = UUID()
+        clearBackupExport()
+        isCopyingArchive = true
+        status = "Preparing private backup on Studio…"
+        let work = Task {
+            defer {
+                if backupExportTask?.id == requestID {
+                    backupExportTask = nil
+                    isCopyingArchive = false
+                }
+            }
+            do {
+                let file = try await client.exportBackup(brainID: brain.id, mode: mode)
+                guard revision == sessionRevision, backupExportTask?.id == requestID, selectedBrainID == brain.id else { return }
+                guard file.brainID == brain.id, file.mode == mode else {
+                    throw GatewayError(status: nil, message: "Studio returned a backup for another brain or mode.")
+                }
+                exportedArchive = file
+                status = "Backup is ready to share or save."
+            } catch {
+                if revision == sessionRevision, backupExportTask?.id == requestID { handle(error) }
+            }
+        }
+        backupExportTask = (requestID, work)
+    }
+
+    func importBackup(_ file: URL) {
+        guard !isCopyingArchive, !isChatting, !isLearning, let client else { return }
+        let revision = sessionRevision
+        isCopyingArchive = true
+        status = "Uploading the backup to Studio…"
+        Task {
+            let scoped = file.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { file.stopAccessingSecurityScopedResource() }
+                if revision == sessionRevision { isCopyingArchive = false }
+            }
+            do {
+                let name = try await client.importBackup(fileURL: file)
+                guard revision == sessionRevision else { return }
+                try await loadBrains()
+                if revision == sessionRevision { status = "Imported \(name) on Studio. It was not loaded automatically." }
+            } catch {
+                if revision == sessionRevision { handle(error) }
+            }
+        }
+    }
+
+    func buildOnHost(name: String, architecture: String, miniBpw: String?, personalized: Bool) {
+        guard !isBuildingOnHost, !isPreparingBuildFiles, !isMergingOnHost, !isChatting, !isLearning, !isCopyingArchive, let client else { return }
+        let revision = sessionRevision, selected = buildMaterials.map(\.id)
+        isBuildingOnHost = true
+        buildError = nil
+        status = "Studio is building the brain…"
+        Task {
+            defer { if revision == sessionRevision { isBuildingOnHost = false } }
+            do {
+                let savedName = try await client.buildOnHost(name: name, architecture: architecture, miniBpw: miniBpw,
+                    personalized: personalized, selectionIDs: selected)
+                guard revision == sessionRevision else { return }
+                buildMaterials.removeAll { selected.contains($0.id) }
+                try await loadBrains()
+                if revision == sessionRevision { status = "\(savedName) is ready on Studio." }
+            } catch {
+                if revision == sessionRevision { buildError = Self.friendly(error); handle(error) }
+            }
+        }
+    }
+
+    func stageBuildMaterials(_ files: [URL]) {
+        guard !files.isEmpty, !isBuildingOnHost, !isPreparingBuildFiles, let client else { return }
+        let revision = sessionRevision
+        isPreparingBuildFiles = true
+        buildError = nil
+        Task {
+            defer { if revision == sessionRevision { isPreparingBuildFiles = false } }
+            do {
+                for url in files {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let selection = try await client.stageBuildMaterial(fileURL: url)
+                    guard revision == sessionRevision else { return }
+                    buildMaterials.append(selection)
+                }
+            } catch {
+                if revision == sessionRevision { buildError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func refreshBuildMaterials() {
+        guard !isBuildingOnHost, !isPreparingBuildFiles, let client else { return }
+        let revision = sessionRevision
+        isPreparingBuildFiles = true
+        buildError = nil
+        Task {
+            defer { if revision == sessionRevision { isPreparingBuildFiles = false } }
+            do {
+                let selections = try await client.listBuildMaterials()
+                if revision == sessionRevision { buildMaterials = selections }
+            } catch {
+                if revision == sessionRevision { buildError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func removeBuildMaterial(_ material: MobileBuildMaterial) {
+        guard !isBuildingOnHost, !isPreparingBuildFiles, buildMaterials.contains(material), let client else { return }
+        let revision = sessionRevision
+        isPreparingBuildFiles = true
+        Task {
+            defer { if revision == sessionRevision { isPreparingBuildFiles = false } }
+            do {
+                try await client.removeBuildMaterial(id: material.id)
+                if revision == sessionRevision { buildMaterials.removeAll { $0.id == material.id } }
+            } catch {
+                if revision == sessionRevision { buildError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func mergeOnHost(name: String, parentIDs: [String]) {
+        guard !isMergingOnHost, !isBuildingOnHost, !isChatting, !isLearning, !isCopyingArchive,
+              parentIDs.count >= 2, let client else { return }
+        let revision = sessionRevision
+        isMergingOnHost = true
+        mergeStatus = nil
+        status = "Studio is merging the selected brains…"
+        Task {
+            defer { if revision == sessionRevision { isMergingOnHost = false } }
+            do {
+                let result = try await client.mergeOnHost(name: name, parentIDs: parentIDs)
+                guard revision == sessionRevision else { return }
+                if result.state == "complete" { try await loadBrains() }
+                if revision == sessionRevision {
+                    status = result.state == "complete" ? "\(name) is ready on Studio." :
+                        (result.error ?? "Merge \(result.state) on Studio. Check its saved operation before retrying.")
+                    mergeStatus = status
+                    refreshMergeOperations()
+                }
+            } catch {
+                if revision == sessionRevision { mergeStatus = Self.friendly(error); handle(error) }
+            }
+        }
+    }
+
+    func refreshMergeOperations(id: String? = nil, command: String? = nil) {
+        guard !isCheckingMerges, let client else { return }
+        let revision = sessionRevision
+        isCheckingMerges = true
+        Task {
+            defer { if revision == sessionRevision { isCheckingMerges = false } }
+            do {
+                if let id, let command {
+                    let result = try await client.controlMerge(id: id, command: command)
+                    guard revision == sessionRevision else { return }
+                    if result.state == "complete" { try await loadBrains() }
+                    if revision == sessionRevision { mergeStatus = result.error ?? "Merge \(result.state) on Studio." }
+                }
+                let operations = try await client.mergeOperations()
+                if revision == sessionRevision { mergeOperations = operations }
+            } catch {
+                if revision == sessionRevision { mergeStatus = Self.friendly(error) }
+            }
+        }
+    }
+
+    func refreshEvolution(brainID: String, intent: MobileEvolutionIntent? = nil) {
+        guard !isCheckingEvolution, let client, selectedBrainID == brainID, selectedBrain?.readiness == "ready" else { return }
+        if let intent {
+            if case .control(.stop, _) = intent {} else if isChatting || isLearning || !queuedMessages.isEmpty { return }
+        }
+        let session = sessionRevision, requestID = UUID()
+        evolutionRequestID = requestID
+        isCheckingEvolution = true
+        evolutionStatus = nil
+        Task {
+            let current = { self.sessionRevision == session && self.selectedBrainID == brainID && self.evolutionRequestID == requestID }
+            defer { if current() { isCheckingEvolution = false } }
+            do {
+                if let intent {
+                    let result = try await client.evolveOnHost(brainID: brainID, intent: intent)
+                    guard current() else { return }
+                    evolutionStatus = result
+                }
+                let runs = try await client.evolutionRuns(brainID: brainID)
+                if current() { evolutionRuns = runs }
+            } catch {
+                if current() { evolutionStatus = Self.friendly(error) }
+            }
+        }
+    }
+
+    func reviewAgentMerge(brainID: String, childID: String, onReviewed: @escaping (MobileNativeMergeReview) -> Void) {
+        guard !isCheckingAgents, let client, selectedBrainID == brainID, agents?.canReviewMerge == true,
+              agents?.native.contains(where: { $0.id == childID }) == true else { return }
+        let session = sessionRevision, requestID = UUID()
+        agentRequestID = requestID
+        isCheckingAgents = true
+        agentStatus = "Preparing the exact merge review on Studio…"
+        agentMergeReview = nil
+        Task {
+            let current = { self.sessionRevision == session && self.selectedBrainID == brainID && self.agentRequestID == requestID }
+            defer { if current() { isCheckingAgents = false } }
+            do {
+                let review = try await client.reviewAgentMerge(brainID: brainID, childID: childID)
+                guard current() else { return }
+                if review.canApply {
+                    agentMergeReview = review
+                    agentStatus = nil
+                    onReviewed(review)
+                } else {
+                    agentStatus = review.conflicts > 0 ? "Studio found merge conflicts. Review them on Studio; no merge was queued."
+                        : "Studio found no transferable learned state. No merge was queued."
+                }
+            } catch {
+                if current() { agentStatus = Self.friendly(error) }
+            }
+        }
+    }
+
+    func refreshAgents(brainID: String, intent: MobileAgentIntent? = nil, onAccepted: (() -> Void)? = nil) {
+        guard !isCheckingAgents, let client, selectedBrainID == brainID, selectedBrain?.readiness == "ready" else { return }
+        if let intent {
+            guard let agents, agents.brainId == brainID else { return }
+            switch intent {
+            case let .createFork(reviewID, _):
+                guard agents.canMessage, agents.forkReview?.id == reviewID else { return }
+            case let .message(childID, _, _):
+                guard agents.canMessage, agents.native.contains(where: { $0.id == childID }) else { return }
+            case let .stopMessage(jobID):
+                guard agents.jobs.contains(where: { $0.id == jobID && $0.kind == "message" && $0.canStop }) else { return }
+            case let .confirmMerge(reviewID, childID):
+                guard let review = agentMergeReview, review.id == reviewID, review.childId == childID, review.parentId == brainID,
+                      review.canApply, agents.native.contains(where: { $0.id == childID }) else { return }
+                agentMergeReview = nil
+            case let .stopMerge(jobID):
+                guard agents.jobs.contains(where: { $0.id == jobID && $0.kind == "merge" && $0.canStop }) else { return }
+            case let .stopHelper(helperID):
+                guard agents.helpers.contains(where: { $0.id == helperID && $0.canStop }) else { return }
+            }
+        }
+        let session = sessionRevision, requestID = UUID()
+        agentRequestID = requestID
+        isCheckingAgents = true
+        agentStatus = nil
+        Task {
+            let current = { self.sessionRevision == session && self.selectedBrainID == brainID && self.agentRequestID == requestID }
+            defer { if current() { isCheckingAgents = false } }
+            var receipt: String?
+            do {
+                if let intent {
+                    let saved = try await client.controlAgent(brainID: brainID, intent: intent)
+                    guard current() else { return }
+                    receipt = saved
+                    agentStatus = saved
+                    onAccepted?()
+                }
+                let view = try await client.agentStatus(brainID: brainID)
+                if current() { agents = view }
+            } catch {
+                if current() { agentStatus = receipt.map { "\($0) Refresh agent status to see the latest list." } ?? Self.friendly(error) }
+            }
+        }
+    }
+
+    func refreshRecoveryPoints(label: String? = nil, restoring point: MobileRecoveryPoint? = nil) {
+        guard !isOperatingRecovery, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        if label != nil || point != nil {
+            guard !isChatting, !isLearning, queuedMessages.isEmpty, draftTaskFiles.isEmpty else { return }
+        }
+        let session = sessionRevision, revision = recoveryPoints?.revision
+        isOperatingRecovery = true
+        recoveryError = nil
+        Task {
+            defer { if session == sessionRevision, selectedBrainID == brain.id { isOperatingRecovery = false } }
+            do {
+                if let label { try await client.createRecoveryPoint(brainID: brain.id, label: label) }
+                if let point, let revision {
+                    try await client.restoreRecoveryPoint(brainID: brain.id, point: point, revision: revision)
+                    guard session == sessionRevision, selectedBrainID == brain.id else { return }
+                    showingInstanceControls = false
+                    await loadHistory()
+                    status = "Recovery Point restored on Studio."
+                    return
+                }
+                let points = try await client.recoveryPoints(brainID: brain.id)
+                guard session == sessionRevision, selectedBrainID == brain.id else { return }
+                recoveryPoints = points
+            } catch {
+                if session == sessionRevision, selectedBrainID == brain.id { recoveryError = Self.friendly(error) }
+            }
+        }
+    }
+
+    func operateInstance(_ operation: String) {
+        guard !isChatting, !isLearning, let current = instanceState, current.operation == operation else { return }
+        refreshInstance(operation: operation, revision: current.revision)
+    }
+
+    private func refreshInstance(operation: String?, revision: Int?) {
+        guard !isCheckingInstance, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let session = sessionRevision
+        isCheckingInstance = true
+        Task {
+            defer { if session == sessionRevision, selectedBrainID == brain.id { isCheckingInstance = false } }
+            do {
+                let state = try await client.instanceState(brainID: brain.id, operation: operation, revision: revision)
+                guard session == sessionRevision, selectedBrainID == brain.id else { return }
+                instanceState = state
+                if operation == nil { showingInstanceControls = true }
+                else { status = state.status ?? "Brain \(state.phase)." }
+            } catch {
+                if session == sessionRevision, selectedBrainID == brain.id { showingInstanceControls = false; handle(error) }
+            }
+        }
+    }
+
+    func openQuestions() {
+        guard !isCheckingQuestions, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let revision = sessionRevision
+        isCheckingQuestions = true
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brain.id { isCheckingQuestions = false } }
+            do {
+                let items = try await client.listQuestions(brainID: brain.id)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                questionList = items
+                showingQuestions = true
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { handle(error) }
+            }
+        }
+    }
+
+    func answerQuestion(_ question: MobileQuestion, optionIDs: [String], text: String?) {
+        guard !isCheckingQuestions, questionList.contains(question), let client,
+              let brain = selectedBrain, brain.readiness == "ready" else { return }
+        let revision = sessionRevision
+        isCheckingQuestions = true
+        Task {
+            defer { if revision == sessionRevision, selectedBrainID == brain.id { isCheckingQuestions = false } }
+            do {
+                try await client.answerQuestion(brainID: brain.id, question: question, optionIDs: optionIDs, text: text)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                questionList.removeAll { $0.id == question.id }
+                showingQuestions = false
+                status = "Answer saved."
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { showingQuestions = false; handle(error) }
             }
         }
     }
@@ -211,16 +1133,71 @@ final class CompanionViewModel: ObservableObject {
         Task { await loadHistory(earlier: true) }
     }
 
-    func learn(files: [URL]) {
-        guard !isLearning, !files.isEmpty, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
+    func removeTaskFile(_ file: MobileTaskFile) {
+        guard !isChatting, !isLearning, draftTaskFiles.contains(file), let client, let brain = selectedBrain else { return }
+        let revision = sessionRevision
+        Task {
+            do {
+                try await client.removeTaskFile(brainID: brain.id, fileID: file.id)
+                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                draftTaskFiles.removeAll { $0.id == file.id }
+            } catch {
+                if revision == sessionRevision, selectedBrainID == brain.id { handle(error) }
+            }
+        }
+    }
+
+    /// Takes ownership of a private temporary recording. Its original bytes go
+    /// to Attach only; the existing draft is never rewritten or submitted here.
+    func attachCapturedTaskMedia(_ fileURL: URL, kind: CapturedTaskMediaKind, target: CompanionCaptureTarget) {
+        guard captureTarget == target, let client else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+        isLearning = true
+        isAttaching = true
+        status = "Attaching \(kind.displayName)…"
+        activeLearningTask = Task {
+            defer {
+                try? FileManager.default.removeItem(at: fileURL)
+                if target.sessionRevision == sessionRevision {
+                    activeLearningTask = nil
+                    isLearning = false
+                    isAttaching = false
+                    learningProgress = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else {
+                    status = "No media was captured. Try again."
+                    return
+                }
+                let attached = try await client.uploadTaskFile(brainID: target.brainID, fileURL: fileURL,
+                    fileName: kind.displayName, mimeType: kind.mimeType, onProgress: { _, _ in })
+                guard target.sessionRevision == sessionRevision, selectedBrainID == target.brainID else { return }
+                draftTaskFiles.append(attached)
+                status = "Attached \(attached.displayName) to this task. Review your draft before sending."
+            } catch {
+                if target.sessionRevision == sessionRevision { status = "Attachment failed: \(Self.friendly(error))" }
+            }
+        }
+    }
+
+    func learn(files: [URL], taskOnly: Bool = false) {
+        guard !isLearning, (!taskOnly || !isChatting), !files.isEmpty, let client, let brain = selectedBrain,
+              brain.readiness == "ready" else { return }
         let revision = sessionRevision
         isLearning = true
+        isAttaching = taskOnly
         learningProgress = 0
         status = "Opening \(files.count) experience\(files.count == 1 ? "" : "s")…"
         activeLearningTask = Task {
             defer {
                 if revision == sessionRevision {
                     isLearning = false
+                    isAttaching = false
                     learningProgress = nil
                     activeLearningTask = nil
                 }
@@ -235,14 +1212,9 @@ final class CompanionViewModel: ObservableObject {
                     let values = try fileURL.resourceValues(forKeys: [.nameKey, .fileSizeKey, .contentTypeKey])
                     let name = values.name ?? fileURL.lastPathComponent
                     let total = Int64(values.fileSize ?? 0)
-                    status = "Learning from \(name)…"
+                    status = taskOnly ? "Attaching \(name)…" : "Learning from \(name)…"
                     let completedBeforeUpload = completed
-                    let receipt = try await client.uploadExperience(
-                        brainID: brain.id,
-                        fileURL: fileURL,
-                        fileName: name,
-                        mimeType: values.contentType?.preferredMIMEType ?? "application/octet-stream"
-                    ) { [weak self] sent, expected in
+                    let report: @Sendable (Int64, Int64) -> Void = { [weak self] sent, expected in
                         Task { @MainActor in
                             guard let self, revision == self.sessionRevision, self.isLearning else { return }
                             let denominator = expected > 0 ? expected : total
@@ -250,17 +1222,26 @@ final class CompanionViewModel: ObservableObject {
                             self.learningProgress = (Double(completedBeforeUpload) + withinFile) / Double(max(files.count, 1))
                         }
                     }
+                    let mime = values.contentType?.preferredMIMEType ?? "application/octet-stream"
+                    if taskOnly {
+                        let file = try await client.uploadTaskFile(brainID: brain.id, fileURL: fileURL, fileName: name, mimeType: mime, onProgress: report)
+                        guard revision == sessionRevision else { return }
+                        draftTaskFiles.append(file)
+                    } else {
+                        let receipt = try await client.uploadExperience(brainID: brain.id, fileURL: fileURL, fileName: name, mimeType: mime, onProgress: report)
+                        guard revision == sessionRevision else { return }
+                        warnings.append(contentsOf: receipt.warnings)
+                    }
                     guard revision == sessionRevision else { return }
-                    warnings.append(contentsOf: receipt.warnings)
                     completed += 1
                     learningProgress = Double(completed) / Double(max(files.count, 1))
                 } catch {
                     guard revision == sessionRevision else { return }
-                    status = "Learning paused at \(fileURL.lastPathComponent): \(Self.friendly(error))"
+                    status = "\(taskOnly ? "Attachment" : "Learning") paused at \(fileURL.lastPathComponent): \(Self.friendly(error))"
                     return
                 }
             }
-            status = warnings.isEmpty
+            status = taskOnly ? "Added \(completed) task-only file\(completed == 1 ? "" : "s")." : warnings.isEmpty
                 ? "Sent all \(completed) selected file\(completed == 1 ? "" : "s") through Learn."
                 : "Upload processed with \(warnings.count) learning notice\(warnings.count == 1 ? "" : "s"). Review the sources in Studio."
         }
@@ -286,6 +1267,10 @@ final class CompanionViewModel: ObservableObject {
         let revision = sessionRevision
         let available = try await client.listBrains()
         guard revision == sessionRevision, !isChatting, !isLearning else { return }
+        if !available.contains(where: { $0.id == selectedBrainID && $0.readiness == "ready" }) {
+            liveObservation.stop()
+            voiceConversation.stop("The selected Studio brain is no longer ready.")
+        }
         brains = available
         guard !available.isEmpty else {
             selectedBrainID = ""
@@ -325,7 +1310,8 @@ final class CompanionViewModel: ObservableObject {
         }
     }
 
-    private func startChat(_ input: String) {
+    private func startChat(_ input: String, resuming: SavedTurnResume? = nil, voiceTicket: UUID? = nil) {
+        guard !isAttaching else { return }
         guard let client, let brain = selectedBrain else {
             status = "Choose a ready brain first."
             return
@@ -334,29 +1320,45 @@ final class CompanionViewModel: ObservableObject {
             status = "This brain is still completing its initial learning."
             return
         }
-        let turnID = UUID().uuidString
+        let turnID = resuming?.turnId ?? UUID().uuidString
+        let attachmentIDs = resuming == nil && voiceTicket == nil ? draftTaskFiles.map(\.id) : []
+        if voiceTicket == nil { voiceConversation.stop() }
+        activeVoiceTurn = voiceTicket.map { (turnID, $0, nil) }
         let revision = sessionRevision
         let replyID = "pending-\(turnID)"
         activeTurnID = turnID
         activeTurnBrainID = brain.id
         activeBrainMessageID = replyID
         isChatting = true
+        bestWork = nil
+        bestWorkTarget = -1
+        isSteering = false
         isStopping = false
         stopRequested = false
         turnFailure = nil
         turnStatus = nil
         historyRequestID = UUID()
         isLoadingHistory = false
-        messages.append(DisplayMessage(id: "local-human-\(turnID)", role: "human", content: input, pending: false))
-        messages.append(DisplayMessage(id: replyID, role: "brain", content: "", pending: true))
-        status = "Neural turn started…"
+        if resuming == nil {
+            messages.append(DisplayMessage(id: "local-human-\(turnID)", role: "human", content: input, pending: false))
+        }
+        if let existing = messages.firstIndex(where: { $0.id == replyID }) {
+            messages[existing].pending = true
+        } else {
+            messages.append(DisplayMessage(id: replyID, role: "brain", content: "", pending: true))
+        }
+        status = resuming == nil ? "Neural turn started…" :
+            (resuming?.executionId == nil ? "Resuming the saved reply…" : "Resuming the inherited saved reply on Studio…")
         activeChatTask = Task { [weak self] in
             guard let self else { return }
             var caught: Error?
             do {
-                try await client.streamChat(brainID: brain.id, input: input, turnID: turnID) { [weak self] frame in
+                let onFrame: @Sendable (ChatFrame) async -> Void = { [weak self] frame in
                     await self?.consume(frame, replyID: replyID, turnID: turnID, revision: revision)
                 }
+                if let resuming { try await client.resumeTurn(brainID: brain.id, saved: resuming, onFrame: onFrame) }
+                else { try await client.streamChat(brainID: brain.id, input: input, turnID: turnID, attachmentIDs: attachmentIDs,
+                    replacesTurnID: nil, onFrame: onFrame) }
             } catch {
                 caught = error
             }
@@ -368,8 +1370,14 @@ final class CompanionViewModel: ObservableObject {
         guard revision == sessionRevision, activeTurnID == turnID else { return }
         guard let index = messages.firstIndex(where: { $0.id == replyID }) else { return }
         switch frame {
+        case .inputAccepted: break
         case .token(let delta):
             messages[index].content += delta
+        case .attachmentsBound(let ids):
+            draftTaskFiles.removeAll { ids.contains($0.id) }
+        case .resumedPrefix(let text, let reset):
+            if reset { messages[index].content = text }
+            else { messages[index].content += text }
         case .state(let state, let detail):
             status = detail ?? Self.stateLabel(state)
             if ["failed", "cancelled", "stopped", "suspended", "detached", "steered", "no-reply"].contains(state) {
@@ -384,6 +1392,7 @@ final class CompanionViewModel: ObservableObject {
         case .result(let content):
             if !content.isEmpty { messages[index].content = content }
             messages[index].pending = false
+            if activeVoiceTurn?.id == turnID { activeVoiceTurn?.result = content }
         case .replyCommitted(let content):
             messages[index].content = content
             messages[index].pending = false
@@ -393,6 +1402,27 @@ final class CompanionViewModel: ObservableObject {
         case .activity(let label):
             status = label
             if ["Approval needed in Studio", "Answer needed in Studio"].contains(label) { turnStatus = label }
+        case .toolReview(let id, let pending, let label):
+            if pending || label == "Approval needed in Studio" { voiceConversation.stop("Voice stopped for a tool review.") }
+            if pending {
+                if !pendingToolReviews.contains(id) { pendingToolReviews.append(id) }
+                status = "Tool approval needed."
+            } else {
+                pendingToolReviews.removeAll { $0 == id }
+                if openedToolReview?.actionEventId == id { openedToolReview = nil }
+                status = label
+            }
+        case .bestWork(let progress):
+            if let previous = bestWork, previous.episodeId == progress.episodeId, progress.branches == nil {
+                bestWork = BestWorkProgress(episodeId: progress.episodeId, active: progress.active,
+                    completed: progress.completed, total: progress.total, branches: previous.branches)
+            } else {
+                if bestWork?.episodeId != progress.episodeId ||
+                    !(progress.branches ?? []).contains(where: { $0.index == bestWorkTarget }) {
+                    bestWorkTarget = -1
+                }
+                bestWork = progress
+            }
         case .failure(let message, let cancelled):
             turnFailure = message
             if turnStatus == nil { turnStatus = cancelled ? "Stopped. Queued messages are kept." : message }
@@ -403,6 +1433,8 @@ final class CompanionViewModel: ObservableObject {
 
     private func finishTurn(error: Error?, replyID: String, turnID: String, revision: UUID) {
         guard revision == sessionRevision, activeTurnID == turnID else { return }
+        let voiceTurn = activeVoiceTurn?.id == turnID ? activeVoiceTurn : nil
+        activeVoiceTurn = nil
         if let index = messages.firstIndex(where: { $0.id == replyID }) {
             messages[index].pending = false
             if messages[index].content.isEmpty {
@@ -411,6 +1443,11 @@ final class CompanionViewModel: ObservableObject {
         }
         isChatting = false
         isStopping = false
+        isPausing = false
+        if !pendingToolReviews.isEmpty { turnStatus = "A tool approval is still pending. Queued messages were kept." }
+        pendingToolReviews = []
+        openedToolReview = nil
+        isReviewingTool = false
         activeTurnID = nil
         activeTurnBrainID = nil
         activeBrainMessageID = nil
@@ -420,7 +1457,11 @@ final class CompanionViewModel: ObservableObject {
                 status = "Stop was requested, but the connection ended before confirmation. Check Studio. Queued messages are kept."
             } else { handle(error) }
         } else { status = turnStatus ?? turnFailure ?? (stopRequested ? "Turn finished. Queued messages are kept." : "Ready.") }
-        if !queuedMessages.isEmpty, error == nil, turnFailure == nil, turnStatus == nil, !stopRequested {
+        if let voiceTurn {
+            let usable = error == nil && turnFailure == nil && turnStatus == nil && !stopRequested
+            voiceConversation.receiveReply(usable ? voiceTurn.result : nil, ticket: voiceTurn.ticket)
+        }
+        if !queuedMessages.isEmpty, error == nil, turnFailure == nil, turnStatus == nil, !stopRequested, warmingTurnID == nil {
             startChat(queuedMessages.removeFirst().input)
         }
     }

@@ -2314,6 +2314,17 @@ describe("BrainRepository lifecycle", () => {
     expect(await readFile(join(root, f.imagePath))).toEqual(f.image);
   });
 
+  it("keeps a classic fork invisible when Main revokes its final saved-copy publication", async () => {
+    const parent = await repository.create({ ...DEFAULT_CONFIG, name: "Fork authority fixture" });
+    const signal = new AbortController().signal, revoke = vi.fn(async () => { throw new Error("Companion authority expired."); });
+    await expect(repository.fork(parent.id, "Unpublished fixture fork", {
+      signal, checkpoint: async () => {}, checkDisk: async () => safeDiskTelemetry(), beforeForkPublication: revoke
+    })).rejects.toThrow("Companion authority expired.");
+    expect(revoke).toHaveBeenCalledOnce();
+    expect((await repository.list()).map(row => row.id)).toEqual([parent.id]);
+    expect((await repository.get(parent.id)).name).toBe(parent.name);
+  });
+
   it("creates an immutable origin and copy-on-write neural fork", async () => {
     const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Ada" });
     await repository.updateToolPermission(brain.id, "system.files", "System Files", "full", {

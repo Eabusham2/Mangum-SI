@@ -6,7 +6,7 @@ import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } f
 /** Explicitly incomplete UI-only display fragments. These are not complete
  * descriptors, model/Source fixtures, fit decisions or execution receipts. */
 function displayPlan(choice: ArchitectureChoice, selectedTokens = 2_048): WorkingMemoryResourcePlan {
-  return { nativeArchitecture: { formatVersion: { basic: 6, standard: 5, ultra: 3 }[choice] },
+  return { nativeArchitecture: { formatVersion: { mini: 8, basic: 6, standard: 5, ultra: 3 }[choice] },
     context: { selectedTokens } } as unknown as WorkingMemoryResourcePlan;
 }
 
@@ -27,7 +27,7 @@ it("keeps immutable separate display histories and does not remember null, wrong
 });
 
 it("prefers current same-architecture stats and keeps previous numbers visible during pending or error requests", () => {
-  for (const choice of ["basic", "standard", "ultra"] as const) {
+  for (const choice of ["mini", "basic", "standard", "ultra"] as const) {
     const previous = displayPlan(choice), current = displayPlan(choice, 4_096);
     const history = rememberBuilderStats({}, choice, previous);
     expect(builderStatsDisplay(choice, current, history)).toEqual({ plan: current, previous: false });

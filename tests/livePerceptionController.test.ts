@@ -442,10 +442,9 @@ describe("LivePerceptionController", () => {
     live.emitEvent({ type: "control", session: session(), control: requested });
     await vi.waitFor(() => expect(live.modality.resolveObservationControl).toHaveBeenCalledOnce());
 
-    expect(live.reconfigure).toHaveBeenCalledWith(
-      expect.objectContaining({ mode: "detail" })
-    );
+    expect(live.reconfigure).toHaveBeenCalledOnce();
     const appliedRequest = live.reconfigure.mock.calls[0]?.[0];
+    expect(appliedRequest).toMatchObject({ mode: "detail" });
     expect(appliedRequest.width).toBeLessThanOrEqual(baseCapture.sourceNativeWidth!);
     expect(appliedRequest.height).toBeLessThanOrEqual(baseCapture.sourceNativeHeight!);
     expect(appliedRequest.width * appliedRequest.height * appliedRequest.fps)
@@ -465,6 +464,22 @@ describe("LivePerceptionController", () => {
       state: "reverted",
       actual: expect.objectContaining({ width: 960, height: 540, mode: "auto" })
     });
+  });
+
+  it("retires a measured capture if the original camera cannot apply the exact Working-only resolution", async () => {
+    const live = harness();
+    const measured = session({ retention: "working", capabilities: { ...session().capabilities, measuredConfigure: true } });
+    live.modality.startObservation.mockResolvedValueOnce(measured);
+    live.reconfigure.mockRejectedValueOnce(new Error("The original track cannot measure this resolution"));
+    await live.controller.start("camera", planLivePerception({ hardwareTier: "personal" }), "working");
+    live.emitEvent({ type: "control", session: measured, control: control("configure",
+      { mode: "auto", width: 480, height: 270, fps: baseCapture.fps, durationMs: 1000 }, "human") });
+    await vi.waitFor(() => {
+      expect(live.captureStop).toHaveBeenCalledOnce();
+      expect(live.modality.cancelObservation).toHaveBeenCalledWith(measured.id);
+    });
+    expect(live.modality.resolveObservationControl).toHaveBeenCalledWith(expect.objectContaining({ state: "rejected" }));
+    expect(live.controller.getState().enabled).toBe(false);
   });
 
   it("ingests every native snapshot frame before resolving the traced control", async () => {

@@ -67,7 +67,8 @@ function mediaHeaders(artifact: AuthorizedMediaArtifact): Headers {
  */
 export function authorizedMediaResponse(
   request: Request,
-  artifact: AuthorizedMediaArtifact
+  artifact: AuthorizedMediaArtifact,
+  openRange = (start: number, end: number): Readable => createReadStream(artifact.path, { start, end })
 ): Response {
   const headers = mediaHeaders(artifact);
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -87,7 +88,7 @@ export function authorizedMediaResponse(
   if (range) headers.set("Content-Range", `bytes ${start}-${end}/${artifact.size}`);
   const body = request.method === "HEAD"
     ? null
-    : Readable.toWeb(createReadStream(artifact.path, { start, end })) as unknown as BodyInit;
+    : Readable.toWeb(openRange(start, end)) as unknown as BodyInit;
   return new Response(body, {
     status: range ? 206 : 200,
     headers

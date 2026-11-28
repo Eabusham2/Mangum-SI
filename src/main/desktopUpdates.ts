@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, opendir, readFile, rename, rm, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants, createWriteStream, type BigIntStats } from "node:fs";
+import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, readFile, realpath, rename, rm, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
 import type { DesktopUpdateState } from "../shared/desktopUpdates";
 
 const slug = "Eabusham2/Omni-AGI";
@@ -17,7 +19,11 @@ const downloadMarker = ".omni-update-download.json";
 const downloadFormat = "omni-desktop-update-download";
 const publishedAsset = /^Omni\.AGI\.Studio-\d+\.\d+\.\d+-(?:Windows-(?:x64|arm64)\.zip|macOS-(?:x64|arm64)\.(?:zip|dmg)|Linux-(?:x86_64|amd64|arm64|x64)\.(?:AppImage|deb|tar\.gz))$/;
 
-export type DesktopUpdateMode = "windows-installed" | "windows-portable" | "mac" | "mac-manual" | "linux-appimage" | "linux-managed" | "linux-portable";
+type PortableWorkspaceUpdateMode = "mac-portable-workspace" | "linux-portable-workspace";
+export type DesktopUpdateMode = "windows-installed" | "windows-portable" | "mac" | "mac-manual" | "linux-appimage" | "linux-managed" | "linux-portable" | PortableWorkspaceUpdateMode;
+export function isPortableWorkspaceUpdateMode(mode?: DesktopUpdateMode): mode is PortableWorkspaceUpdateMode {
+  return mode === "mac-portable-workspace" || mode === "linux-portable-workspace";
+}
 type Arch = "x64" | "arm64";
 type Row = Record<string, unknown>;
 export interface DesktopUpdateCandidate {
@@ -34,7 +40,12 @@ interface Options {
   stagingRoot: string;
   preferencesPath: string;
   fetch?: (url: string, init?: RequestInit) => Promise<Response>;
-  prepareInstall(candidate: DesktopUpdateCandidate, file: string): Promise<PreparedDesktopUpdate>;
+  portablePackage?: {
+    chooseDirectory(): Promise<string | undefined>;
+    protectedRoots: readonly string[];
+    inspectRecovery?(candidate: Readonly<DesktopUpdateCandidate>, file: string, archiveIdentity: string, signal: AbortSignal): Promise<boolean>;
+  };
+  prepareInstall(candidate: DesktopUpdateCandidate, file: string, archiveIdentity: string): Promise<PreparedDesktopUpdate>;
   requestQuit(): void;
   changed?(state: DesktopUpdateState): void;
 }
@@ -46,11 +57,13 @@ export function desktopUpdateAssetName(mode: DesktopUpdateMode, arch: Arch, vers
     // path on update: it can recursively remove files outside the runtime set.
     case "windows-installed":
     case "windows-portable": return `${prefix}Windows-${arch}.zip`;
-    case "mac": return `${prefix}macOS-${arch}.zip`;
+    case "mac":
+    case "mac-portable-workspace": return `${prefix}macOS-${arch}.zip`;
     case "mac-manual": return `${prefix}macOS-${arch}.dmg`;
     case "linux-appimage": return `${prefix}Linux-${arch === "x64" ? "x86_64" : arch}.AppImage`;
     case "linux-managed": return `${prefix}Linux-${arch === "x64" ? "amd64" : arch}.deb`;
-    case "linux-portable": return `${prefix}Linux-${arch}.tar.gz`;
+    case "linux-portable":
+    case "linux-portable-workspace": return `${prefix}Linux-${arch}.tar.gz`;
   }
 }
 
@@ -58,6 +71,7 @@ function row(value: unknown): Row {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("GitHub returned invalid stable release metadata.");
   return value as Row;
 }
+const fileIdentity = ({ dev, ino, size, ctimeNs, mtimeNs }: BigIntStats): string => [dev, ino, size, ctimeNs, mtimeNs].join(":");
 function newer(version: string, current: string): boolean {
   const previous = current.split(".").map(Number);
   for (const [i, value] of version.split(".").map(Number).entries()) if (value !== previous[i]) return value > previous[i]!;
@@ -98,6 +112,23 @@ async function jsonResponse(response: Response, limit: number, expected?: { size
   return row(JSON.parse(Buffer.concat(chunks).toString("utf8")));
 }
 
+async function resolvePackageDestination(directory: string, protectedRoots: readonly string[]): Promise<string | undefined> {
+  if (!isAbsolute(directory)) return;
+  const target = await realpath(directory);
+  const folded = (path: string) => process.platform === "linux" ? path : path.toLowerCase();
+  for (const root of protectedRoots) {
+    let current: string;
+    try { current = await realpath(root); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      continue;
+    }
+    const path = relative(folded(current), folded(target));
+    if (!path || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))) return;
+  }
+  return target;
+}
+
 export class DesktopUpdateService {
   private state: DesktopUpdateState;
   private readonly getResponse: NonNullable<Options["fetch"]>;
@@ -105,6 +136,7 @@ export class DesktopUpdateService {
   private downloadFile?: { directory: string; file: string };
   private prepared?: PreparedDesktopUpdate;
   private handoffLaunched = false;
+  private portableDownloadLeased = false;
   private operation?: Promise<DesktopUpdateState>;
   private timer?: ReturnType<typeof setTimeout>;
   private timerStarted = false;
@@ -115,9 +147,11 @@ export class DesktopUpdateService {
 
   constructor(private readonly options: Options) {
     this.getResponse = options.fetch ?? fetch;
-    const supported = !!options.mode && (options.arch === "x64" || options.arch === "arm64") &&
+    const portablePackage = isPortableWorkspaceUpdateMode(options.mode);
+    const supported = !!options.mode && (!portablePackage || !!options.portablePackage) && (options.arch === "x64" || options.arch === "arm64") &&
       stableVersion.exec(options.currentVersion)?.[0] === options.currentVersion;
     this.state = { currentVersion: options.currentVersion, automatic: true, phase: supported ? "idle" : "disabled",
+      ...(supported && portablePackage ? { portablePackage: true } : {}),
       ...(supported ? {} : { message: "Updates are available in supported packaged desktop builds." }) };
   }
   get(): DesktopUpdateState { return { ...this.state }; }
@@ -128,7 +162,7 @@ export class DesktopUpdateService {
   private failure(error: unknown): void {
     // URLs may include signed CDN details; never expose network exceptions verbatim.
     const message = error instanceof Error && !/https?:|\n/.test(error.message) ? error.message.slice(0, 300) : "The update could not be completed.";
-    this.update({ phase: "error", message, progress: undefined });
+    this.update({ phase: "error", message, progress: undefined, portableInPlace: undefined });
   }
 
   initialize(): Promise<void> {
@@ -259,7 +293,7 @@ export class DesktopUpdateService {
       this.candidate = undefined;
       await this.clearDownload();
       this.update({ phase: "checking", message: undefined, availableVersion: undefined,
-        releaseUrl: undefined, progress: undefined, downloadedBytes: undefined, totalBytes: undefined });
+        releaseUrl: undefined, progress: undefined, downloadedBytes: undefined, totalBytes: undefined, portableCopy: undefined, portableInPlace: undefined });
       const latest = await jsonResponse(await this.request(`${api}/releases/latest`, "json", 15_000), MiB);
       const tag = latest.tag_name;
       if (latest.draft !== false || typeof latest.prerelease !== "boolean" || typeof tag !== "string") throw new Error("GitHub did not return a published stable release.");
@@ -278,15 +312,17 @@ export class DesktopUpdateService {
       if (manifest.sourceCommit !== await this.exactTagCommit(tag)) throw new Error("The release manifest source commit does not match the GitHub tag.");
       const arch = this.options.arch as Arch;
       let mode = this.options.mode!;
+      const signing = (manifest.platformStatus as { macOS?: Partial<Record<Arch, { signing?: string }>> } | null)?.macOS?.[arch]?.signing;
       if (mode === "mac") {
-        const status = (manifest.platformStatus as { macOS?: Partial<Record<Arch, { signing?: string }>> } | null)?.macOS?.[arch];
-        if (status?.signing !== "signed-and-notarized") mode = "mac-manual";
+        if (signing !== "signed-and-notarized") mode = "mac-manual";
       }
       const asset = exactAsset(latest.assets, tag, desktopUpdateAssetName(mode, arch, version), 2 * GiB);
       const matches = manifest.artifacts.map(row).filter(item => item.name === asset.name);
       if (matches.length !== 1 || matches[0]!.bytes !== asset.size || matches[0]!.sha256 !== asset.sha256) throw new Error("The download does not match the verified release manifest.");
       this.candidate = { mode, arch, version, sourceCommit: manifest.sourceCommit, ...asset };
+      const canInstallPortable = mode === "linux-portable-workspace" || mode === "mac-portable-workspace" && signing === "signed-and-notarized";
       this.update({ phase: "available", availableVersion: version, totalBytes: asset.size, releaseUrl: `${release}/tag/${tag}`,
+        ...(canInstallPortable ? { portableCopy: true } : {}),
         ...(mode === "mac-manual" ? { message: "Open the verified disk image to install with macOS." }
           : mode === "linux-managed" ? { message: "Your system package installer handles this update." } : {}) });
     });
@@ -327,12 +363,24 @@ export class DesktopUpdateService {
         };
         await pipeline(read(this), createWriteStream(file, { flags: "wx", mode: 0o600 }), { signal: this.lifetime.signal });
         if (length !== candidate.size || hash.digest("hex") !== candidate.sha256) throw new Error("Downloaded update integrity check failed. Nothing was installed.");
-        this.update({ phase: "ready", progress: 100, downloadedBytes: length });
+        let portableInPlace: true | undefined;
+        const packageOptions = this.options.portablePackage, signal = this.lifetime.signal;
+        if (this.state.portableCopy && packageOptions?.inspectRecovery) {
+          const identity = await this.verifyFile(candidate, file);
+          // No recognized receipt leaves the verified package available to
+          // save or use for a new copy. It is not an in-place update offer.
+          const recovery = await packageOptions.inspectRecovery({ ...candidate }, file, identity, signal).catch(() => false);
+          signal.throwIfAborted();
+          const current = await lstat(file, { bigint: true });
+          if (!current.isFile() || fileIdentity(current) !== identity) throw new Error("The staged update is no longer the verified package.");
+          if (recovery === true) portableInPlace = true;
+        }
+        this.update({ phase: "ready", progress: 100, downloadedBytes: length, portableInPlace });
       } catch (error) { await this.clearDownload(); throw error; }
     });
   }
 
-  private async verifyFile(candidate: DesktopUpdateCandidate, path: string): Promise<void> {
+  private async verifyFile(candidate: DesktopUpdateCandidate, path: string): Promise<string> {
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const before = await file.stat({ bigint: true });
@@ -344,17 +392,92 @@ export class DesktopUpdateService {
       const current = await lstat(path, { bigint: true });
       if (!current.isFile() || current.dev !== before.dev || current.ino !== before.ino ||
           before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || current.mtimeNs !== after.mtimeNs ||
+          current.ctimeNs !== after.ctimeNs || current.size !== before.size ||
           hash.digest("hex") !== candidate.sha256) throw new Error("The staged update is no longer the verified package.");
+      // Same identity vocabulary as the extractor; it refuses a substitution
+      // between hashing this file and opening it in private staging.
+      return fileIdentity(before);
     } finally { await file.close(); }
+  }
+  async withVerifiedPortableDownload<T>(version: string, use: (candidate: Readonly<DesktopUpdateCandidate>, file: string,
+    identity: string, signal: AbortSignal) => Promise<T>): Promise<T> {
+    const candidate = this.candidate, download = this.downloadFile, signal = this.lifetime.signal;
+    if (this.portableDownloadLeased || this.operation || this.state.phase !== "ready" || !this.state.portableCopy ||
+        !candidate || !isPortableWorkspaceUpdateMode(candidate.mode) || version !== candidate.version || !download || signal.aborted) {
+      throw new Error("The requested verified update download is not ready for a portable copy.");
+    }
+    this.portableDownloadLeased = true;
+    try {
+      let identity: string;
+      try { identity = await this.verifyFile(candidate, download.file); }
+      catch (error) { this.failure(error); throw error; }
+      signal.throwIfAborted();
+      return await use({ ...candidate }, download.file, identity, signal);
+    } finally { this.portableDownloadLeased = false; }
+  }
+  savePackage(): Promise<DesktopUpdateState> {
+    if (this.operation) return this.operation;
+    const candidate = this.candidate, downloaded = this.downloadFile, packageOptions = this.options.portablePackage;
+    if (this.state.phase !== "ready" || !candidate || !isPortableWorkspaceUpdateMode(candidate.mode) || !downloaded ||
+        !packageOptions || this.portableDownloadLeased || this.lifetime.signal.aborted) return Promise.resolve(this.get());
+    return this.exclusive(async () => {
+      await this.verifyFile(candidate, downloaded.file);
+      const chosen = await packageOptions.chooseDirectory();
+      if (!chosen || this.lifetime.signal.aborted) return;
+      this.update({ message: "Saving the verified package…" });
+      try {
+        const directory = await resolvePackageDestination(chosen, packageOptions.protectedRoots);
+        if (!directory) {
+          this.update({ message: "Choose a folder outside this portable workspace and its saved data." });
+          return;
+        }
+        const parent = await lstat(directory, { bigint: true });
+        if (!parent.isDirectory()) throw new Error("The package destination is not a directory.");
+        const scratch = await mkdtemp(join(directory, ".omni-update-package-"));
+        const temporary = join(scratch, candidate.name);
+        try {
+          await copyFile(downloaded.file, temporary, constants.COPYFILE_EXCL);
+          await this.verifyFile(candidate, temporary);
+          if (process.platform === "darwin" && candidate.mode === "mac-portable-workspace") {
+            await promisify(execFile)("/usr/bin/xattr", ["-w", "com.apple.quarantine",
+              `0081;${Math.floor(Date.now() / 1000).toString(16)};Omni AGI Studio;`, temporary], { timeout: 10_000, maxBuffer: 8192 });
+          }
+          this.lifetime.signal.throwIfAborted();
+          const current = await lstat(directory, { bigint: true });
+          if (!current.isDirectory() || current.dev !== parent.dev || current.ino !== parent.ino) throw new Error("The package destination changed while saving.");
+          // Publish only a complete verified file, without replacing any existing destination.
+          await link(temporary, join(directory, candidate.name));
+        } finally {
+          await unlink(temporary).catch(() => undefined);
+          await rmdir(scratch).catch(() => undefined);
+        }
+        this.update({ message: "Verified package saved. This portable workspace was not changed." });
+      } catch (error) {
+        this.update({ message: (error as NodeJS.ErrnoException).code === "EEXIST"
+          ? "The package already exists in that folder. Choose another folder; nothing was overwritten."
+          : "Could not save the verified package. Choose another writable local folder." });
+      }
+    });
   }
   install(): Promise<DesktopUpdateState> {
     if (this.operation) return this.operation;
     const candidate = this.candidate, downloaded = this.downloadFile;
-    if (this.state.phase !== "ready" || !candidate || !downloaded || this.lifetime.signal.aborted) return Promise.resolve(this.get());
+    if (this.state.phase !== "ready" || !candidate || isPortableWorkspaceUpdateMode(candidate.mode) && !this.state.portableInPlace ||
+        this.portableDownloadLeased || !downloaded ||
+        this.lifetime.signal.aborted) return Promise.resolve(this.get());
     return this.exclusive(async () => {
       this.update({ phase: "installing", message: "Preparing the verified update…" });
-      await this.verifyFile(candidate, downloaded.file);
-      const prepared = await this.options.prepareInstall(candidate, downloaded.file);
+      const archiveIdentity = await this.verifyFile(candidate, downloaded.file);
+      let prepared: PreparedDesktopUpdate;
+      try { prepared = await this.options.prepareInstall(candidate, downloaded.file, archiveIdentity); }
+      catch (error) {
+        if (!isPortableWorkspaceUpdateMode(candidate.mode)) throw error;
+        if (await this.verifyFile(candidate, downloaded.file) !== archiveIdentity) throw new Error("The staged update is no longer the verified package.");
+        this.lifetime.signal.throwIfAborted();
+        this.update({ phase: "ready", portableInPlace: undefined,
+          message: "Could not prepare the in-place update. Save the verified package or create a new portable copy." });
+        return;
+      }
       this.prepared = prepared;
       this.update({ message: "Waiting for Omni to finish saving before installing…" });
       try { this.options.requestQuit(); }
@@ -369,7 +492,7 @@ export class DesktopUpdateService {
   async performAfterShutdown(): Promise<boolean> {
     const pending = this.prepared;
     if (!pending) {
-      if (!this.handoffLaunched && !this.operation) await this.clearDownload().catch(() => undefined);
+      if (!this.handoffLaunched && !this.operation && !this.portableDownloadLeased) await this.clearDownload().catch(() => undefined);
       return false;
     }
     this.prepared = undefined;

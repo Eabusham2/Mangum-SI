@@ -19,7 +19,7 @@ from .registered_geometry_holdouts import load_registered_geometry_holdouts, _re
 from .paired_geometry_statistics import PairedLossWriter
 
 
-def _rows(path, policy):
+def _rows(path, policy, *, hold_ram=False):
     with path.open("rb") as source:
         while True:
             begin, size = source.tell(), 0
@@ -30,15 +30,30 @@ def _rows(path, policy):
             if not size: return
             if policy.status(estimated_ram_bytes=size * 16).get("memoryPressure"):
                 raise RuntimeError("geometry JSON record decoding paused at the physical memory reserve")
-            source.seek(begin); payload = source.read(size)
-            if payload.strip(): yield json.loads(payload)
+            with (policy.reserve_ram(16 * size + 65536, "owned paired geometry source record") if hold_ram else nullcontext()):
+                source.seek(begin); payload = source.read(size)
+                if payload.strip(): yield json.loads(payload)
+
+
+def _token_loss_windows(brain, text, vector, check):
+    """Unchanged stock conditioned token targets; both paired arms reuse this."""
+    for ids in brain.tokenizer.window_tensors(text, brain.device,
+            max_length=min(brain.config.max_seq_len, brain._runtime_training_max_seq_len), add_bos=True, add_eos=True):
+        check()
+        loss = brain.decoder(ids, memory_bias=brain.idea_adapter(vector), labels=ids)["loss"]
+        yield float(loss.item()), int(ids.shape[1]) - 1
 
 
 @torch.no_grad()
 def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected_benchmark_sha256=None,
-    registered_manifest=None, cancelled=None, score_path=None):
+    registered_manifest=None, cancelled=None, score_path=None, _source_owner=None, _writer_factory=None):
     from .native_action_protocol import validate_structural_value
     from .evolution import _utf8_fingerprint
+    from .unlearning_fence import reject_source
+
+    if _source_owner is not None and (_source_owner.brain_id != brain.brain_id
+            or _source_owner.resource_policy is not brain.resource_policy):
+        raise ValueError("native holdout source fence belongs to another installed owner")
     manifest = registered_manifest or load_registered_geometry_holdouts(brain.engine_path, cancelled=cancelled)
     if expected_benchmark_sha256 is not None and manifest["benchmarkSha256"] != expected_benchmark_sha256:
         raise ValueError("native holdout benchmark changed")
@@ -52,7 +67,8 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
     modes = [root.training for root in roots]
     metrics, peak, accelerator_peak = {}, 0, 0
     if score_path is None: raise ValueError("statistical geometry evaluation requires protected paired-loss storage")
-    observations = PairedLossWriter(score_path, brain.resource_policy,
+    writer_factory = PairedLossWriter if _writer_factory is None else _writer_factory
+    observations = writer_factory(score_path, brain.resource_policy,
         sum(value["examples"] for value in manifest["categories"].values()))
     def check():
         nonlocal peak, accelerator_peak
@@ -64,7 +80,9 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
             raise RuntimeError("native geometry evaluation paused at the selected resource envelope")
     def idea(text):
         if not isinstance(text, str) or not text.strip() or "\x00" in text: raise ValueError("holdout needs literal valid text")
-        if _utf8_fingerprint(text)["sha256"] in excluded: raise ValueError("held-out input overlaps candidate training")
+        digest = _utf8_fingerprint(text)["sha256"]
+        if digest in excluded: raise ValueError("held-out input overlaps candidate training")
+        if _source_owner is not None: reject_source(_source_owner, hashes=(digest,))
         return brain._idea_model_vector(brain.memory.vector_for_text(text)).detach().reshape(1, -1).to(brain.device)
     try:
         for root in roots: root.eval()
@@ -73,39 +91,39 @@ def evaluate_isolated_geometry_holdouts(brain, *, excluded_text_sha256, expected
                 total, elements, records = 0., 0, 0
                 for file_index, item in enumerate(data["files"]):
                     check(); path = _registered_file(Path(manifest["root"]), item["path"])
+                    if _source_owner is not None: reject_source(_source_owner, hashes=(item["sha256"],))
                     def record_key(ordinal):
                         return hashlib.sha256((category + "\0" + item["sha256"] + "\0" + str(file_index) + "\0" + str(ordinal)).encode()).hexdigest()
                     if category in {"token", "tool"}:
-                        for record_index, row in enumerate(_rows(path, brain.resource_policy)):
+                        for record_index, row in enumerate(_rows(path, brain.resource_policy, hold_ram=_source_owner is not None)):
                             check()
                             record_total, record_elements = 0., 0
                             if category == "token":
                                 if not isinstance(row, dict) or set(row) != {"text"}: raise ValueError("token holdout must contain exact text records")
                                 text = row["text"]; vector = idea(text)
-                                for ids in brain.tokenizer.window_tensors(text, brain.device,
-                                    max_length=min(brain.config.max_seq_len, brain._runtime_training_max_seq_len), add_bos=True, add_eos=True):
-                                    check()
-                                    loss = brain.decoder(ids, memory_bias=brain.idea_adapter(vector), labels=ids)["loss"]
-                                    count = int(ids.shape[1]) - 1
-                                    total += float(loss.item()) * count; elements += count
-                                    record_total += float(loss.item()) * count; record_elements += count
+                                for loss, count in _token_loss_windows(brain, text, vector, check):
+                                    total += loss * count; elements += count
+                                    record_total += loss * count; record_elements += count
                             else:
                                 if not isinstance(row, dict) or set(row) != {"context", "schemas", "expectedIndex", "arguments"}: raise ValueError("tool holdout schema is invalid")
                                 schemas, index = row["schemas"], row["expectedIndex"]
                                 if not isinstance(schemas, list) or not schemas or type(index) is not int or not 0 <= index < len(schemas): raise ValueError("tool holdout target is invalid")
                                 if any(not isinstance(schema, dict) or len(schema.get("actions", [])) != 1 for schema in schemas): raise ValueError("holdout candidate schemas need exactly one typed action")
-                                state = idea(row["context"])
                                 head, arguments = brain.decoder.tool_route_head, brain.decoder.action_argument_head
-                                features = torch.stack([head.encode(schema["id"] + " " + schema["actions"][0]) for schema in schemas]).to(brain.device)
-                                logits = head.forward_internal(state, candidate_features=features)
-                                selected = schemas[index]; action = selected["actions"][0]
-                                structural = brain._tool_action_input_schema(selected, action)
-                                if structural is None or not validate_structural_value(row["arguments"], structural): raise ValueError("heldout arguments violate the typed schema")
-                                encoded = arguments.schema_features(selected["id"], action, selected)
-                                if encoded is None: raise ValueError("heldout action is disabled or unavailable")
-                                loss = F.cross_entropy(logits, torch.tensor([index + 1], device=brain.device)) + arguments.supervised_loss(state, encoded[None].to(brain.device), row["arguments"])
-                                total += float(loss.item()); elements += 1
-                                record_total, record_elements = float(loss.item()), 1
+                                hold = (brain.resource_policy.reserve_ram(65536 + 16 * head.feature_width * (len(schemas) + 1),
+                                    "owned paired typed tool feature rows") if _source_owner is not None else nullcontext())
+                                with hold:
+                                    state = idea(row["context"])
+                                    features = torch.stack([head.encode(schema["id"] + " " + schema["actions"][0]) for schema in schemas]).to(brain.device)
+                                    logits = head.forward_internal(state, candidate_features=features)
+                                    selected = schemas[index]; action = selected["actions"][0]
+                                    structural = brain._tool_action_input_schema(selected, action)
+                                    if structural is None or not validate_structural_value(row["arguments"], structural): raise ValueError("heldout arguments violate the typed schema")
+                                    encoded = arguments.schema_features(selected["id"], action, selected)
+                                    if encoded is None: raise ValueError("heldout action is disabled or unavailable")
+                                    loss = F.cross_entropy(logits, torch.tensor([index + 1], device=brain.device)) + arguments.supervised_loss(state, encoded[None].to(brain.device), row["arguments"])
+                                    total += float(loss.item()); elements += 1
+                                    record_total, record_elements = float(loss.item()), 1
                             if record_elements < 1: raise ValueError("heldout record produced no scored targets")
                             observations.add(category, record_key(record_index), record_total / record_elements, record_elements)
                             records += 1

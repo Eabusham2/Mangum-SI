@@ -10,14 +10,22 @@
 extern "C" void* MTLCopyAllDevices();
 #endif
 #include <vulkan/vulkan.h>
+#define OMNI_VK_IMPLEMENTATION
 #include "packed_vulkan_integer.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <new>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -32,6 +40,8 @@ namespace {
 constexpr uint64_t magic = 0x4f4d4e49564b4931ull;
 constexpr uint64_t wait_ns = 100000000;  // bounded100ms; unknown work stays owned
 constexpr uint64_t maximum_allocation = OMNI_VK_BUFFER_BYTES + 65536;
+static_assert(OMNI_VK_SAMPLES * OMNI_VK_MINI_COLUMNS * 8 <= OMNI_VK_SIGNS_WORD * 4);
+static_assert(sizeof(OmniMiniVulkanDevice) == 336 && offsetof(OmniMiniVulkanDevice, capacity) == 48);
 
 #define OMNI_INSTANCE_API(F) \
     F(vkDestroyInstance) F(vkEnumeratePhysicalDevices) F(vkGetPhysicalDeviceProperties) \
@@ -59,12 +69,16 @@ struct Api {
 
 struct Context {
     uint64_t tag{magic}, registry{}, allocated{};
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     std::array<uint8_t, VK_UUID_SIZE> uuid{};
+    VkPhysicalDevice physical{};
+    PFN_vkGetPhysicalDeviceMemoryProperties2 memory2{};
+    OmniMiniVulkanDevice mini{};
 #endif
     int64_t pid{};
     std::mutex mutex;
     void* driver{};
+    PFN_vkGetInstanceProcAddr address{};
     Api api;
     VkInstance instance{};
     VkDevice device{};
@@ -101,7 +115,9 @@ struct Context {
             if (api.vkDestroyDevice) api.vkDestroyDevice(device, nullptr);
         }
         if (instance && api.vkDestroyInstance) api.vkDestroyInstance(instance, nullptr);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        if (driver) FreeLibrary(static_cast<HMODULE>(driver));
+#else
         if (driver) dlclose(driver);
 #endif
         tag = 0;
@@ -112,7 +128,7 @@ int64_t current_pid() {
 #if !defined(_WIN32)
     return getpid();
 #else
-    return -1;  // no fabricated Windows host-runtime qualification
+    return GetCurrentProcessId();
 #endif
 }
 
@@ -173,13 +189,13 @@ void barrier(Context& c, VkPipelineStageFlags source_stage, VkAccessFlags source
     c.api.vkCmdPipelineBarrier(c.command, source_stage, target_stage, 0, 1, &dependency, 0, nullptr, 0, nullptr);
 }
 
-#if defined(__linux__)
-bool linux_physical_device(Context& c, PFN_vkGetInstanceProcAddr address, const uint8_t* uuid,
+#if defined(__linux__) || defined(_WIN32)
+bool physical_device_by_uuid(Context& c, const uint8_t* uuid,
         VkPhysicalDevice& physical) {
     // TensorFold's bounded Vulkan enumeration, bound to the granted hardware
     // UUID instead of ranking by device type/name or using an ordinal.
     auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>
-        (address(c.instance, "vkGetPhysicalDeviceProperties2"));
+        (c.address(c.instance, "vkGetPhysicalDeviceProperties2"));
     if (!properties2) return false;
     uint32_t count = 0;
     std::array<VkPhysicalDevice, 32> devices{};
@@ -205,23 +221,26 @@ bool linux_physical_device(Context& c, PFN_vkGetInstanceProcAddr address, const 
 }
 #endif
 
-bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t bytes, uint64_t registry,
-        const uint8_t* expected_uuid = nullptr) {
-#if !defined(__APPLE__) && !defined(__linux__)
-    (void)c; (void)path; (void)spirv; (void)bytes; (void)registry; (void)expected_uuid;
-    return false;
-#else
+bool initialize_instance(Context& c, const char* path) {
     if (!path || std::strlen(path) > 4096) return false;
-#if defined(__APPLE__)
-    if (expected_uuid || !registry || only_metal_registry() != registry) return false;
+#if defined(_WIN32)
+    // Never load Electron's adjacent Vulkan DLL or any search-path override.
+    if (*path) return false;
+    std::array<wchar_t, 32768> system{};
+    const auto length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+    constexpr wchar_t loader[] = L"\\vulkan-1.dll";
+    if (!length || length + std::size(loader) > system.size()) return false;
+    std::wmemcpy(system.data() + length, loader, std::size(loader));
+    c.driver = LoadLibraryExW(system.data(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!c.driver) return false;
+    c.address = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(static_cast<HMODULE>(c.driver), "vkGetInstanceProcAddr"));
 #else
-    if (path[0] != '/' || registry || !expected_uuid
-        || std::none_of(expected_uuid, expected_uuid + VK_UUID_SIZE, [](uint8_t value) { return value != 0; }))
-        return false;
-#endif
+    if (path[0] != '/') return false;
     c.driver = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!c.driver) return false;
-    auto address = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(c.driver, "vkGetInstanceProcAddr"));
+    c.address = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(c.driver, "vkGetInstanceProcAddr"));
+#endif
+    auto address = c.address;
     if (!address) return false;
     auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(address(nullptr, "vkCreateInstance"));
     auto instance_extensions_query = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>
@@ -251,6 +270,120 @@ bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t by
 #define INSTANCE(name) c.api.name = reinterpret_cast<PFN_##name>(address(c.instance, #name)); if (!c.api.name) return false;
     OMNI_INSTANCE_API(INSTANCE)
 #undef INSTANCE
+    return true;
+}
+
+bool compute_limits(const VkPhysicalDeviceProperties& properties) {
+    return properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
+        && properties.limits.maxComputeWorkGroupInvocations >= OMNI_VK_THREADS
+        && properties.limits.maxComputeWorkGroupSize[0] >= OMNI_VK_THREADS
+        && properties.limits.maxComputeWorkGroupCount[0] >= OMNI_VK_ROWS * OMNI_VK_SAMPLES
+        && properties.limits.maxComputeSharedMemorySize >= OMNI_VK_THREADS * 12
+        && properties.limits.maxStorageBufferRange >= OMNI_VK_BUFFER_BYTES
+        && properties.limits.maxPushConstantsSize >= 12;
+}
+
+uint32_t compute_queue(Context& c, VkPhysicalDevice physical) {
+    uint32_t count = 0;
+    c.api.vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
+    std::array<VkQueueFamilyProperties, 64> queues{};
+    if (!count || count > queues.size()) return UINT32_MAX;
+    c.api.vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, queues.data());
+    for (uint32_t i = 0; i < count; ++i)
+        if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) return i;
+    return UINT32_MAX;
+}
+
+#if defined(__linux__) || defined(_WIN32)
+constexpr auto mini_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+bool budget_heap(Context& c, VkPhysicalDevice physical, uint32_t requested_heap, OmniMiniVulkanDevice& output) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext = &budget;
+    c.memory2(physical, &properties);
+    const auto& memory = properties.memoryProperties;
+    if (memory.memoryHeapCount > VK_MAX_MEMORY_HEAPS || memory.memoryTypeCount > VK_MAX_MEMORY_TYPES) return false;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if (budget.heapUsage[i] > std::numeric_limits<uint64_t>::max() - output.process_used) return false;
+        output.process_used += budget.heapUsage[i];  // Count opaque growth beyond the selected buffer heap too.
+    }
+    uint64_t room = 0;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+        const auto& type = memory.memoryTypes[i];
+        const auto index = type.heapIndex;
+        if ((type.propertyFlags & mini_flags) != mini_flags || index >= memory.memoryHeapCount
+                || (requested_heap != UINT32_MAX && index != requested_heap))
+            continue;
+        const auto& heap = memory.memoryHeaps[index];
+        if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || (heap.flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT)
+                || !budget.heapBudget[index] || budget.heapBudget[index] > heap.size) continue;
+        auto available = budget.heapBudget[index] - std::min(budget.heapBudget[index], budget.heapUsage[index]);
+        if (!output.capacity || available > room) {
+            output.heap = index;
+            output.capacity = heap.size;
+            output.budget = budget.heapBudget[index];
+            output.used = budget.heapUsage[index];
+            room = available;
+        }
+    }
+    return output.capacity != 0;
+}
+
+bool mini_device(Context& c, VkPhysicalDevice physical, uint32_t requested_heap, OmniMiniVulkanDevice& output) {
+    auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>
+        (c.address(c.instance, "vkGetPhysicalDeviceProperties2"));
+    c.memory2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>
+        (c.address(c.instance, "vkGetPhysicalDeviceMemoryProperties2"));
+    if (!properties2 || !c.memory2) return false;
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 assembled{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    assembled.pNext = &id;
+    properties2(physical, &assembled);
+    const auto& p = assembled.properties;
+    // Software/virtual ICDs are not a GPU path. Main's topology separately
+    // suppresses aliases of its already-observed CUDA/HIP/XPU transports.
+    if (!p.vendorID
+            || (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+            || p.apiVersion < VK_API_VERSION_1_1 || !compute_limits(p) || compute_queue(c, physical) == UINT32_MAX
+            || std::none_of(id.deviceUUID, id.deviceUUID + VK_UUID_SIZE, [](uint8_t b) { return b != 0; })
+            || std::none_of(id.driverUUID, id.driverUUID + VK_UUID_SIZE, [](uint8_t b) { return b != 0; })) return false;
+    uint32_t extension_count = 0;
+    std::array<VkExtensionProperties, 512> extensions{};
+    if (c.api.vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, nullptr) != VK_SUCCESS
+        || !extension_count || extension_count > extensions.size()
+        || c.api.vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, extensions.data()) != VK_SUCCESS
+        || std::none_of(extensions.begin(), extensions.begin() + extension_count, [](const auto& extension) {
+            return std::strcmp(extension.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+        })) return false;
+    if (!budget_heap(c, physical, requested_heap, output)) return false;
+    std::memcpy(output.uuid, id.deviceUUID, sizeof(output.uuid));
+    std::memcpy(output.driver, id.driverUUID, sizeof(output.driver));
+    output.vendor = p.vendorID;
+    output.kind = p.deviceType;
+    std::memcpy(output.name, p.deviceName, sizeof(output.name));
+    output.name[sizeof(output.name) - 1] = '\0';
+    return true;
+}
+
+bool same_device_heap(const OmniMiniVulkanDevice& a, const OmniMiniVulkanDevice& b) {
+    return !std::memcmp(a.uuid, b.uuid, sizeof(a.uuid)) && !std::memcmp(a.driver, b.driver, sizeof(a.driver))
+        && a.vendor == b.vendor && a.kind == b.kind && a.heap == b.heap && a.capacity == b.capacity;
+}
+#endif
+
+bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t bytes, uint64_t registry,
+        const uint8_t* expected_uuid, const OmniMiniVulkanDevice* admitted = nullptr, uint64_t allocation_limit = 0) {
+#if defined(__APPLE__)
+    if (expected_uuid || admitted || !registry || only_metal_registry() != registry) return false;
+#elif defined(__linux__) || defined(_WIN32)
+    if (registry || !expected_uuid
+        || std::none_of(expected_uuid, expected_uuid + VK_UUID_SIZE, [](uint8_t value) { return value != 0; }))
+        return false;
+#else
+    return false;
+#endif
+    if (!initialize_instance(c, path)) return false;
     VkPhysicalDevice physical{};
 #if defined(__APPLE__)
     // The existing mps interface represents one GPU. Refuse ambiguity rather
@@ -258,27 +391,16 @@ bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t by
     uint32_t count = 0;
     if (c.api.vkEnumeratePhysicalDevices(c.instance, &count, nullptr) != VK_SUCCESS || count != 1) return false;
     if (c.api.vkEnumeratePhysicalDevices(c.instance, &count, &physical) != VK_SUCCESS || count != 1) return false;
-#else
-    if (!linux_physical_device(c, address, expected_uuid, physical)) return false;
+#elif defined(__linux__) || defined(_WIN32)
+    if (!physical_device_by_uuid(c, expected_uuid, physical)) return false;
+    if (admitted && (!mini_device(c, physical, admitted->heap, c.mini) || !same_device_heap(c.mini, *admitted)
+            || c.mini.used >= c.mini.budget || c.mini.budget - c.mini.used < allocation_limit)) return false;
+    c.physical = physical;
 #endif
     VkPhysicalDeviceProperties properties{};
     c.api.vkGetPhysicalDeviceProperties(physical, &properties);
-    if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
-        || properties.limits.maxComputeWorkGroupInvocations < OMNI_VK_THREADS
-        || properties.limits.maxComputeWorkGroupSize[0] < OMNI_VK_THREADS
-        || properties.limits.maxComputeWorkGroupCount[0] < OMNI_VK_ROWS * OMNI_VK_SAMPLES
-        || properties.limits.maxStorageBufferRange < OMNI_VK_BUFFER_BYTES
-        || properties.limits.maxPushConstantsSize < 12) return false;
-    uint32_t queue_count = 0;
-    c.api.vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, nullptr);
-    if (!queue_count || queue_count > 64) return false;
-    std::array<VkQueueFamilyProperties, 64> queues{};
-    c.api.vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, queues.data());
-    uint32_t family = queue_count;
-    for (uint32_t i = 0; i < queue_count; ++i) if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
-        family = i; break;
-    }
-    if (family == queue_count) return false;
+    const auto family = compute_queue(c, physical);
+    if (!compute_limits(properties) || family == UINT32_MAX) return false;
     const float priority = 1;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = family; queue_info.queueCount = 1; queue_info.pQueuePriorities = &priority;
@@ -331,6 +453,8 @@ bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t by
     uint32_t memory_type = memory_properties.memoryTypeCount;
     const auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (uint32_t i = 0; i < memory_properties.memoryTypeCount && i < 32; ++i) {
+        if (admitted && (memory_properties.memoryTypes[i].heapIndex != admitted->heap
+                || !(memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) continue;
         if ((requirements.memoryTypeBits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & required) == required) {
             memory_type = i; break;
         }
@@ -383,10 +507,10 @@ bool initialize(Context& c, const char* path, const uint32_t* spirv, uint64_t by
     if (c.api.vkAllocateCommandBuffers(c.device, &command_allocate, &c.command) != VK_SUCCESS) return false;
     VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     return c.api.vkCreateFence(c.device, &fence_info, nullptr, &c.fence) == VK_SUCCESS;
-#endif
 }
 int create_context(const char* runtime, const uint32_t* spirv, uint64_t spirv_bytes,
-        uint64_t expected_registry, const uint8_t* expected_uuid, void** pointer) {
+        uint64_t expected_registry, const uint8_t* expected_uuid, void** pointer,
+        const OmniMiniVulkanDevice* admitted = nullptr, uint64_t allocation_limit = 0) {
     if (!pointer) return 1;
     *pointer = nullptr;
     if (!spirv || spirv_bytes < 20 || spirv_bytes > 65536 || spirv_bytes % 4 || spirv[0] != 0x07230203) return 1;
@@ -394,7 +518,7 @@ int create_context(const char* runtime, const uint32_t* spirv, uint64_t spirv_by
     if (!c) return 2;
     c->pid = current_pid();
     try {
-        if (!initialize(*c, runtime, spirv, spirv_bytes, expected_registry, expected_uuid)) { delete c; return 1; }
+        if (!initialize(*c, runtime, spirv, spirv_bytes, expected_registry, expected_uuid, admitted, allocation_limit)) { delete c; return 1; }
     } catch (...) { delete c; return 2; }
     *pointer = c;
     return 0;
@@ -432,29 +556,40 @@ OMNI_VK_EXPORT int omni_vulkan_integer_linux_uuid(void* pointer, uint8_t* uuid, 
 }
 #endif
 
-OMNI_VK_EXPORT int omni_vulkan_integer_project(void* pointer, const int8_t* input,
+namespace {
+int project(void* pointer, const void* input,
         const uint8_t* signs, const uint8_t* states, int64_t samples, int64_t width,
-        int64_t rows, int64_t* output, int (*cancelled)(void*), void* cancellation) {
+        int64_t rows, int64_t* output, int (*cancelled)(void*), void* cancellation,
+        bool mini = false) {
     auto* c = checked(pointer);
     if (!c || !input || !signs || !output || !geometry(samples, width, rows)) return 1;
     std::lock_guard<std::mutex> guard(c->mutex);
     if (c->pending) return 5;
     auto* bytes = static_cast<uint8_t*>(c->mapped);
     auto* words = static_cast<uint32_t*>(c->mapped);
+    const auto* activity = static_cast<const uint8_t*>(input);
     const int64_t sign_stride = (width + 3) / 4;
+    const int64_t tile_columns = mini ? OMNI_VK_MINI_COLUMNS : OMNI_VK_COLUMNS, entry_bytes = mini ? 8 : 1;
     for (int64_t sample = 0; sample < samples; sample += OMNI_VK_SAMPLES) {
         const auto count = std::min<int64_t>(OMNI_VK_SAMPLES, samples - sample);
         for (int64_t row = 0; row < rows; row += OMNI_VK_ROWS) {
             const auto row_count = std::min<int64_t>(OMNI_VK_ROWS, rows - row);
-            for (int64_t column = 0; column < width; column += OMNI_VK_COLUMNS) {
+            for (int64_t column = 0; column < width; column += tile_columns) {
                 if (cancelled && cancelled(cancellation)) return 4;
-                const auto columns = std::min<int64_t>(OMNI_VK_COLUMNS, width - column);
+                const auto columns = std::min(tile_columns, width - column);
                 for (int64_t b = 0; b < count; ++b)
-                    std::memcpy(bytes + OMNI_VK_INPUT_WORD * 4 + b * OMNI_VK_COLUMNS,
-                        input + (sample + b) * width + column, static_cast<size_t>(columns));
+                    std::memcpy(bytes + OMNI_VK_INPUT_WORD * 4 + b * tile_columns * entry_bytes,
+                        activity + ((sample + b) * width + column) * entry_bytes, static_cast<size_t>(columns * entry_bytes));
                 for (int64_t r = 0; r < row_count; ++r) {
-                    std::memcpy(bytes + OMNI_VK_SIGNS_WORD * 4 + r * (OMNI_VK_COLUMNS / 4),
-                        signs + (row + r) * sign_stride + column / 4, static_cast<size_t>((columns + 3) / 4));
+                    auto* sign_output = bytes + OMNI_VK_SIGNS_WORD * 4 + r * (OMNI_VK_COLUMNS / 4);
+                    if (mini) {
+                        const auto bit_at = (row + r) * width + column;
+                        const auto shift = static_cast<uint32_t>(bit_at % 8);
+                        words[OMNI_VK_STATES_WORD + r] = shift;
+                        std::memcpy(sign_output, signs + bit_at / 8, static_cast<size_t>((columns + shift + 7) / 8));
+                    } else {
+                        std::memcpy(sign_output, signs + (row + r) * sign_stride + column / 4, static_cast<size_t>((columns + 3) / 4));
+                    }
                     if (states) std::memcpy(bytes + OMNI_VK_STATES_WORD * 4 + r * OMNI_VK_COLUMNS,
                         states + (row + r) * width + column, static_cast<size_t>(columns));
                 }
@@ -469,7 +604,7 @@ OMNI_VK_EXPORT int omni_vulkan_integer_project(void* pointer, const int8_t* inpu
                 c->api.vkCmdBindPipeline(c->command, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
                 c->api.vkCmdBindDescriptorSets(c->command, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->descriptor, 0, nullptr);
                 const uint32_t push[] = {static_cast<uint32_t>(row_count), static_cast<uint32_t>(columns),
-                    uint32_t(states ? 1 : 0) | uint32_t(column == 0 ? 2 : 0)};
+                    uint32_t(states ? 1 : 0) | uint32_t(column == 0 ? 2 : 0) | uint32_t(mini ? OMNI_VK_MINI_FLAG : 0)};
                 c->api.vkCmdPushConstants(c->command, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
                 c->api.vkCmdDispatch(c->command, static_cast<uint32_t>(count * row_count), 1, 1);
                 barrier(*c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -495,6 +630,80 @@ OMNI_VK_EXPORT int omni_vulkan_integer_project(void* pointer, const int8_t* inpu
     }
     return 0;
 }
+}  // namespace
+
+OMNI_VK_EXPORT int omni_vulkan_integer_project(void* pointer, const int8_t* input,
+        const uint8_t* signs, const uint8_t* states, int64_t samples, int64_t width,
+        int64_t rows, int64_t* output, int (*cancelled)(void*), void* cancellation) {
+    return project(pointer, input, signs, states, samples, width, rows, output, cancelled, cancellation);
+}
+
+#if defined(__linux__) || defined(_WIN32)
+OMNI_VK_EXPORT int omni_mini_vulkan_query(const char* runtime, const uint8_t* uuid,
+        OmniMiniVulkanDevice* devices, uint32_t capacity, uint32_t* count) {
+    if (!count || !devices || !capacity || capacity > 32) return 1;
+    *count = 0;
+    try {
+        Context c;
+        if (!initialize_instance(c, runtime)) return 1;
+        std::array<VkPhysicalDevice, 32> physicals{};
+        uint32_t n = 0;
+        if (c.api.vkEnumeratePhysicalDevices(c.instance, &n, nullptr) != VK_SUCCESS || n > physicals.size()) return 1;
+        if (!n) return 0;
+        const auto initial = n;
+        if (c.api.vkEnumeratePhysicalDevices(c.instance, &n, physicals.data()) != VK_SUCCESS || n != initial) return 1;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!physicals[i]) return 1;
+            OmniMiniVulkanDevice record{};
+            VkPhysicalDevice bound{};
+            if (!mini_device(c, physicals[i], UINT32_MAX, record) || (uuid && std::memcmp(uuid, record.uuid, VK_UUID_SIZE))
+                    || !physical_device_by_uuid(c, record.uuid, bound) || bound != physicals[i]) continue;
+            if (*count == capacity) return 1;
+            devices[(*count)++] = record;
+        }
+        return 0;
+    } catch (...) { return 2; }
+}
+
+OMNI_VK_EXPORT int omni_mini_vulkan_create(const char* runtime, const uint32_t* spirv, uint64_t size,
+        const OmniMiniVulkanDevice* admitted, uint64_t allocation_limit, void** pointer) {
+    if (!pointer) return 1;
+    *pointer = nullptr;
+    if (!admitted || allocation_limit < maximum_allocation) return 1;
+    return create_context(runtime, spirv, size, 0, admitted->uuid, pointer, admitted, allocation_limit);
+}
+
+OMNI_VK_EXPORT int omni_mini_vulkan_inspect(void* pointer, OmniMiniVulkanDevice* device) {
+    auto* c = checked(pointer);
+    if (!c || !device || !c->mini.capacity) return 1;
+    OmniMiniVulkanDevice reading{};
+    if (!mini_device(*c, c->physical, c->mini.heap, reading) || !same_device_heap(c->mini, reading)) return 1;
+    *device = reading;
+    return 0;
+}
+
+OMNI_VK_EXPORT int omni_mini_vulkan_project_i64(void* pointer, const int64_t* input, const uint8_t* signs,
+        uint64_t sign_bytes, int64_t samples, int64_t width, int64_t rows, int64_t* output,
+        int (*cancelled)(void*), void* cancellation) {
+    auto* c = checked(pointer);
+    if (!c || !c->mini.capacity || !input || samples > 32 || !geometry(samples, width, rows)
+            || !product_fits(samples * width, 8) || !product_fits(samples * width, rows)) return 1;
+    const auto bits = width * rows;
+    if (uint64_t(bits / 8 + (bits % 8 != 0)) != sign_bytes || samples * width * rows > 2000000) return 1;
+    constexpr uint64_t limit = uint64_t(1) << 53;
+    for (int64_t sample = 0; sample < samples; ++sample) {
+        if (cancelled && cancelled(cancellation)) return 4;
+        uint64_t bound = 0;
+        for (int64_t column = 0; column < width; ++column) {
+            const uint64_t raw = static_cast<uint64_t>(input[sample * width + column]);
+            const auto magnitude = (raw >> 63) ? uint64_t(0) - raw : raw;
+            if (magnitude >= limit - bound) return 1;
+            bound += magnitude;
+        }
+    }
+    return project(pointer, input, signs, nullptr, samples, width, rows, output, cancelled, cancellation, true);
+}
+#endif
 
 OMNI_VK_EXPORT int omni_vulkan_integer_poll(void* pointer) {
     auto* c = checked(pointer); if (!c) return 1;

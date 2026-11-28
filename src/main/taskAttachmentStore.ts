@@ -116,6 +116,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   ".py": "text/x-python", ".rs": "text/x-rust", ".go": "text/x-go", ".java": "text/x-java-source",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
   ".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/opus",
+  ".weba": "audio/webm",
   ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
   ".pdf": "application/pdf", ".zip": "application/zip", ".parquet": "application/vnd.apache.parquet"
 };

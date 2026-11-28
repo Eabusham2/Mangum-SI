@@ -81,7 +81,7 @@ def retained_context_pools(topology, budgets, *, manual=False, minimums=None, pa
                      or (backend == "mps" and execution == "mps")
                      or (backend in {"xpu", "npu", "tpu", "lpu"} and device.get("tensorStorageSupported") is True
                          and isinstance(execution, str) and re.fullmatch(re.escape(backend) + r":[0-9]+", execution)))
-        if (not supported or device.get("kind") not in {"gpu", "npu", "tpu", "lpu"} or not isinstance(group, str)
+        if (not supported or device.get("miniCudaDirect") is True or device.get("kind") not in {"gpu", "npu", "tpu", "lpu"} or not isinstance(group, str)
                 or group in ram_groups or device.get("unifiedMemory") is not False
                 or budget.get("enabled") is not True or budget.get("memoryGroupId") != group
                 or not _count(device.get("totalBytes")) or not device["totalBytes"]

@@ -58,6 +58,7 @@ class ChatToolObservationInbox:
         self.receipts = {}
         self.awaiting = set()
         self.closed = False
+        self.live_result_activity = False  # Never reset by duplicate suppression or by close().
         self.lock = threading.RLock()
         self.ready = threading.Condition(self.lock)
         self.cancelled, self.wait_seconds = cancelled, max(0.0, float(wait_seconds))
@@ -100,6 +101,7 @@ class ChatToolObservationInbox:
                   "observationId": value["observationId"], "accepted": False}
         with self.lock:
             if self.closed: return {**result, "reason": "turn-output-closed"}
+            self.live_result_activity = True
             if self.unsupported_imagination.get(value["neuralActionId"]) == (_tool(value["toolId"]), value["action"]):
                 return {**result, "reason": "imagination-consequence-participant-unavailable"}
             if self.expected.get(value["neuralActionId"]) != (_tool(value["toolId"]), value["action"]):
@@ -243,7 +245,10 @@ class ChatToolObservationInbox:
         if type(action_id) is not str or not re.fullmatch(r"[a-f0-9]{32}", action_id):
             raise ValueError("invalid terminal action correlation")
         with self.ready:
-            if self.closed or action_id not in self.awaiting:
+            if self.closed:
+                return False
+            self.live_result_activity = True
+            if action_id not in self.awaiting:
                 return False
             self.awaiting.remove(action_id)
             self.ready.notify_all()

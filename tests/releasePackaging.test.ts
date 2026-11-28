@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  truncateSync,
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,6 +94,20 @@ function workerSmoke(): Record<string, unknown> {
   };
 }
 
+function miniCudaSidecar(platform: "win32" | "linux", arch: "x64" | "arm64" = "x64") {
+  const workerArchitecture = platform === "win32" ? "x64" : arch;
+  const spark = platform === "win32" && arch === "arm64", toolkitVersion = spark ? "13.4" : "12.8";
+  return {
+    built: true, verified: true, sourceAndFrozenCopiesVerified: true, deviceQualificationPerformed: false,
+    nvidiaLicenseSha256: "d".repeat(64), desktopArchitecture: arch, workerArchitecture, toolkitVersion,
+    manifest: { format: "omni-mini-cuda-f64-kernel", backend: "cuda", abi: 1,
+      platform, architecture: workerArchitecture === "arm64" ? "aarch64" : platform === "win32" ? "amd64" : "x86_64",
+      sm: spark ? "121" : null, compiler: `Cuda compilation tools, release ${toolkitVersion}, V${toolkitVersion}.${spark ? 92 : 93}`,
+      file: `omni_mini_littlebit_cuda_f64.${platform === "win32" ? "dll" : "so"}`,
+      sha256: "a".repeat(64), sourceSha256: "b".repeat(64), deviceQualificationPerformed: false }
+  };
+}
+
 function writeReleaseFixture(): string {
   const directory = mkdtempSync(join(tmpdir(), "omni-release-verifier-"));
   temporaryDirectories.push(directory);
@@ -134,6 +149,7 @@ function writeReleaseFixture(): string {
           desktopArchitecture: arch,
           desktopSignature: { valid: false },
           portableRuntime,
+          miniCudaSidecar: miniCudaSidecar("win32", arch),
           rpcSmoke: workerSmoke()
         },
         nsis: {
@@ -147,6 +163,7 @@ function writeReleaseFixture(): string {
           installerSignature: { valid: false },
           desktopSignature: { valid: false },
           portableRuntime,
+          miniCudaSidecar: miniCudaSidecar("win32", arch),
           rpcSmoke: workerSmoke()
         },
         signing: {
@@ -163,6 +180,8 @@ function writeReleaseFixture(): string {
         architecture: arch,
         platform: "mac",
         artifacts: [macDmg, macZip],
+        verifiedArchive: macZip.name,
+        portableRuntime: { ...portableRuntime, runtimeLayout: "portable-posix-native-v1", platform: "darwin", workerArchitecture: arch },
         artifactCompliance: {
           [macDmg.name]: packagedCompliance("desktop-artifact-compliance"),
           [macZip.name]: packagedCompliance("desktop-artifact-compliance")
@@ -191,10 +210,17 @@ function writeReleaseFixture(): string {
         architecture: arch,
         platform: "linux",
         artifacts: [linuxAppImage, linuxDeb, linuxTar],
+        verifiedArchive: linuxTar.name,
+        portableRuntime: { ...portableRuntime, runtimeLayout: "portable-posix-native-v1", platform: "linux", workerArchitecture: arch },
         artifactCompliance: {
           [linuxAppImage.name]: packagedCompliance("desktop-artifact-compliance"),
           [linuxDeb.name]: packagedCompliance("desktop-artifact-compliance"),
           [linuxTar.name]: packagedCompliance("desktop-artifact-compliance")
+        },
+        artifactMiniCudaSidecar: {
+          [linuxAppImage.name]: miniCudaSidecar("linux", arch),
+          [linuxDeb.name]: miniCudaSidecar("linux", arch),
+          [linuxTar.name]: miniCudaSidecar("linux", arch)
         },
         desktopShellLaunched: true,
         neuralAcceptanceTested: false,
@@ -305,6 +331,14 @@ afterEach(() => {
 });
 
 describe("stable release artifact gate", () => {
+  it.each(["mac", "linux"])("requires the extracted %s portable archive receipt without claiming instance or neural acceptance", platform => {
+    const directory = writeReleaseFixture();
+    const path = join(directory, `${platform}-package-smoke-arm64.json`);
+    const smoke = JSON.parse(readFileSync(path, "utf8"));
+    delete smoke.portableRuntime;
+    writeFileSync(path, JSON.stringify(smoke));
+    expect(() => verify(directory)).toThrow(/commit-bound portable runtime evidence/u);
+  });
   it("rejects health evidence from a stale worker even when artifact hashes match", () => {
     const directory = writeReleaseFixture();
     const path = join(directory, "linux-package-smoke-x64.json");
@@ -561,6 +595,76 @@ describe("stable release artifact gate", () => {
     expect(() => verify(directory)).toThrow(/hash does not match/);
   });
 
+  // The fixture is sparse on POSIX; don't allocate a real 2 GiB file on NTFS.
+  it.skipIf(process.platform === "win32")("rejects a 2 GiB asset before reading it or trusting its smoke receipt", () => {
+    const directory = writeReleaseFixture();
+    const target = `${packageDocument.build.productName}-${packageDocument.version}-Windows-x64.zip`;
+    truncateSync(join(directory, target), 2 ** 31);
+    expect(() => verify(directory)).toThrow(/Windows-x64\.zip .*under 2 GiB/);
+    expect(existsSync(join(directory, "SHA256SUMS.txt"))).toBe(false);
+  });
+
+  it("rejects x64 package formats that omit the staged Mini CUDA sidecar evidence", () => {
+    const windowsDirectory = writeReleaseFixture();
+    const windowsEvidence = join(windowsDirectory, "windows-package-smoke-x64.json");
+    const windows = JSON.parse(readFileSync(windowsEvidence, "utf8"));
+    delete windows.nsis.miniCudaSidecar;
+    writeFileSync(windowsEvidence, JSON.stringify(windows));
+    expect(() => verify(windowsDirectory)).toThrow(/Windows x64 .*Mini CUDA sidecar evidence/);
+
+    const linuxDirectory = writeReleaseFixture();
+    const linuxEvidence = join(linuxDirectory, "linux-package-smoke-x64.json");
+    const linux = JSON.parse(readFileSync(linuxEvidence, "utf8"));
+    const archive = Object.keys(linux.artifactMiniCudaSidecar).find(name => name.endsWith(".tar.gz"))!;
+    linux.artifactMiniCudaSidecar[archive].manifest.sha256 = "c".repeat(64);
+    writeFileSync(linuxEvidence, JSON.stringify(linux));
+    expect(() => verify(linuxDirectory)).toThrow(/Linux x64 .*Mini CUDA sidecar evidence/);
+  });
+
+  it("requires a Mini CUDA sidecar in every Linux ARM64 distribution format", () => {
+    const directory = writeReleaseFixture();
+    const path = join(directory, "linux-package-smoke-arm64.json");
+    const linux = JSON.parse(readFileSync(path, "utf8"));
+    const archive = linux.artifacts.find(({ name }: { name: string }) => name.endsWith(".tar.gz"));
+    delete linux.artifactMiniCudaSidecar[archive.name];
+    writeFileSync(path, JSON.stringify(linux));
+    expect(() => verify(directory)).toThrow(/Linux arm64 .*Mini CUDA sidecar evidence/);
+  });
+
+  it("requires Mini CUDA sidecar evidence for the Windows ARM64 shell's x64 worker", () => {
+    const directory = writeReleaseFixture();
+    const path = join(directory, "windows-package-smoke-arm64.json");
+    const windows = JSON.parse(readFileSync(path, "utf8"));
+    delete windows.nsis.miniCudaSidecar;
+    writeFileSync(path, JSON.stringify(windows));
+    expect(() => verify(directory)).toThrow(/Windows arm64 .*Mini CUDA sidecar evidence/);
+  });
+
+  it.each([
+    ["platform-native ARM64", { architecture: "arm64" }],
+    ["ordinary x64 CUDA 12.8", { compiler: "Cuda compilation tools, release 12.8, V12.8.93", sm: null }],
+  ])("rejects a %s sidecar substituted for the Windows ARM64 worker's Spark build", (_label, foreignManifest) => {
+    const directory = writeReleaseFixture();
+    const path = join(directory, "windows-package-smoke-arm64.json");
+    const windows = JSON.parse(readFileSync(path, "utf8"));
+    for (const report of [windows.zip.miniCudaSidecar, windows.nsis.miniCudaSidecar]) {
+      Object.assign(report.manifest, foreignManifest);
+    }
+    writeFileSync(path, JSON.stringify(windows));
+    expect(() => verify(directory)).toThrow(/Windows arm64 .*Mini CUDA sidecar evidence/);
+  });
+
+  it("rejects Linux x64 Mini CUDA receipts substituted into Linux ARM64 packages", () => {
+    const directory = writeReleaseFixture();
+    const path = join(directory, "linux-package-smoke-arm64.json");
+    const linux = JSON.parse(readFileSync(path, "utf8"));
+    for (const name of Object.keys(linux.artifactMiniCudaSidecar)) {
+      linux.artifactMiniCudaSidecar[name] = miniCudaSidecar("linux", "x64");
+    }
+    writeFileSync(path, JSON.stringify(linux));
+    expect(() => verify(directory)).toThrow(/Linux arm64 .*Mini CUDA sidecar evidence/);
+  });
+
   it("rejects mobile artifacts without verified emulator and signing evidence", () => {
     const directory = writeReleaseFixture();
     const evidencePath = join(directory, "android-package-smoke.json");
@@ -632,7 +736,7 @@ describe("stable release artifact gate", () => {
     );
     expect(workflow).toContain("commit: ${{ steps.release.outputs.commit }}");
     expect(workflow).toContain('echo "commit=$VERIFIED_COMMIT" >> "$GITHUB_OUTPUT"');
-    expect(workflow.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu)).toHaveLength(6);
+    expect(workflow.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu)).toHaveLength(7);
     expect(workflow).not.toContain("ref: ${{ needs.verify.outputs.tag }}");
     expect(workflow.match(/(?:SourceCommit|source-commit)/gu)?.length ?? 0).toBeGreaterThanOrEqual(5);
     expect(workflow).toContain("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}");

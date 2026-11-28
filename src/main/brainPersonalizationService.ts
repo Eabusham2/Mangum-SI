@@ -27,7 +27,7 @@ export interface BrainPersonalizationServiceOptions {
   materials: Pick<PersonalizedBuildMaterialService, "estimate" | "stage" | "claim" | "verifiedSource" | "attachJob"
     | "commitManifest" | "completeSelection" | "prepareRetry" | "abandonRetry" | "retire">;
   jobs: Pick<RuntimeJobManager, "startBuildResource" | "startIngestion" | "wait" | "list">;
-  service: Pick<BrainService, "preflightStart">;
+  service: Pick<BrainService, "preflightStart"> & Partial<Pick<BrainService, "requireInstanceLoaded">>;
   statePath: string;
   resources?: UserProfileResourceAdmission;
 }
@@ -163,7 +163,12 @@ export class BrainPersonalizationService {
     return operation;
   }
   private async startOne(brainId: string): Promise<UserProfilePersonalizationResult> {
-    await this.options.repository.get(brainId);
+    const brain = await this.options.repository.get(brainId);
+    // Connected Mini's packed regional learner accepts its actual native
+    // Encode operation, not the ordinary private pretrain request format.
+    const connectedMiniProfile = brain.config.nativeArchitecture?.formatVersion === 9;
+    const policy = connectedMiniProfile ? "encode" : "pretrain";
+    if (connectedMiniProfile) this.options.service.requireInstanceLoaded?.(brainId);
     const facts = await this.options.materials.estimate(true);
     if (!facts.bytes) return { state: "empty", revision: facts.revision };
     await this.options.service.preflightStart(brainId);
@@ -199,10 +204,11 @@ export class BrainPersonalizationService {
       });
     } else await this.options.materials.prepareRetry(pending.material.selectionId, brainId);
     const material = pending.material, source = await this.options.materials.verifiedSource(material.selectionId, brainId);
-    const job = source.manifestId ? this.options.jobs.startIngestion({ brainId, manifestId: source.manifestId, policy: "pretrain", epochs: 1, resume: true })
-      : this.options.jobs.startBuildResource({ brainId, selectionId: material.selectionId, policy: "pretrain", epochs: 1 }, source.paths,
+    const job = source.manifestId ? this.options.jobs.startIngestion(
+      { brainId, manifestId: source.manifestId, policy, epochs: 1, resume: true }, undefined, connectedMiniProfile)
+      : this.options.jobs.startBuildResource({ brainId, selectionId: material.selectionId, policy, epochs: 1 }, source.paths,
         manifestId => this.options.materials.commitManifest(material.selectionId, manifestId),
-        () => this.options.materials.completeSelection(material.selectionId));
+        () => this.options.materials.completeSelection(material.selectionId), undefined, connectedMiniProfile);
     let ready!: () => void;
     const setup = new Promise<void>(resolve => { ready = resolve; });
     const result = this.observe(brainId, material, job.id, setup);

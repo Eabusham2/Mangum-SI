@@ -16,7 +16,7 @@ const health = await import(pathToFileURL(resolve("scripts/packaged-worker-healt
   packagedWorkerHealthDiagnostic(value: unknown, platform: string): Record<string, unknown>;
 };
 const app = resolve("work/Kernel fixture.app");
-const nativeLibraries = ["omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib",
+const stockNativeLibraries = ["omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib",
   "omni_basic_radix3_kernel.dylib", "omni_basic_radix3_tables_kernel.dylib",
   "omni_basic_radix3_gains_kernel.dylib", "omni_basic_radix3_convolution_kernel.dylib"].flatMap(library => [
     join(app, "Contents/Resources/engine/omni_core/native", library),
@@ -28,15 +28,47 @@ const visionManifests = visionLibraries.map(library => join(dirname(library), "b
 const basicCpuWorkerLibraries = ["engine/omni_core", "engine-runtime/_internal/omni_core"].map(module =>
   join(app, "Contents/Resources", module, "native", "omni_basic_radix3_workers_kernel.dylib"));
 const basicCpuWorkerManifests = basicCpuWorkerLibraries.map(library => join(dirname(library), "basic-cpu-workers-manifest.json"));
+const miniLibraries = ["engine/omni_core", "engine-runtime/_internal/omni_core"].map(module =>
+  join(app, "Contents/Resources", module, "native", "omni_mini_littlebit_kernel.dylib"));
+const miniManifests = miniLibraries.map(library => join(dirname(library), "mini-littlebit-manifest.json"));
+const miniFiles = [...miniLibraries, ...miniManifests];
+const nativeLibraries = [...stockNativeLibraries, ...miniLibraries];
+const inspectFiles = (found: ReadonlySet<string>) => async (path: string) => {
+  if (!found.has(path)) throw Object.assign(new Error("fixture has no file"), { code: "ENOENT" });
+  return { isFile: () => true };
+};
+const requiredFiles = inspectFiles(new Set(miniFiles));
 
 describe("native macOS kernel package custody", () => {
-  it("delegates original signing options and reseals only after all six native ABI children in both roots", async () => {
+  it("requires both Mini compiler pairs and both signed Mini dylibs before sealing", async () => {
+    let seals = 0;
+    const found = new Set<string>();
+    const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path,
+      inspectFile: inspectFiles(found),
+      finalize: () => { seals += 1; }
+    });
+    await expect(setup()).rejects.toThrow("Mini LittleBit signing requires both complete copies");
+    for (const path of [...miniLibraries, miniManifests[0]!]) found.add(path);
+    await expect(setup()).rejects.toThrow("Mini LittleBit signing requires both complete copies");
+    found.add(miniManifests[1]!);
+    const wrapped = await setup();
+    for (const path of [...stockNativeLibraries, miniLibraries[0]!]) wrapped.options.optionsForFile(path);
+    expect(() => wrapped.options.optionsForFile(app)).toThrow("cannot precede");
+    expect(seals).toBe(0);
+    wrapped.options.optionsForFile(miniLibraries[1]!);
+    wrapped.options.optionsForFile(app);
+    wrapped.assertCompleted();
+    expect(seals).toBe(1);
+  });
+
+  it("delegates original signing options and reseals only after all native ABI children in both roots", async () => {
     const events: string[] = [];
     const perFile = { entitlements: "original.entitlements", hardenedRuntime: true };
     const original = { app, platform: "darwin", identity: "original-identity-hash", keychain: "original-keychain",
       hardenedRuntime: true, optionsForFile: () => perFile };
     const wrapped = await signer.createNativeKernelSignOptions(original, { resolveReal: async (path: string) => path,
-      resolveFile: (path: string) => path, finalize: () => { events.push("manifest-seal"); } });
+      resolveFile: (path: string) => path, inspectFile: requiredFiles, finalize: () => { events.push("manifest-seal"); } });
     for (const key of ["identity", "keychain", "hardenedRuntime"]) expect(wrapped.options[key]).toBe(original[key as keyof typeof original]);
     for (const path of nativeLibraries) {
       expect(await wrapped.options.optionsForFile(path)).toBe(perFile);
@@ -54,7 +86,8 @@ describe("native macOS kernel package custody", () => {
   it("rejects missing children, foreign roots, after-root callbacks and incomplete signers", async () => {
     let seals = 0;
     const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
-      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, finalize: () => { seals += 1; } });
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile: requiredFiles,
+      finalize: () => { seals += 1; } });
     const first = await setup();
     expect(() => first.options.optionsForFile(app)).toThrow("cannot precede");
     expect(() => first.assertCompleted()).toThrow("expected native app root");
@@ -70,13 +103,9 @@ describe("native macOS kernel package custody", () => {
 
   it("requires both complete vision copies and signs both child dylibs before resealing", async () => {
     let seals = 0;
-    const found = new Set([...visionLibraries, ...visionManifests]);
-    const inspectFile = async (path: string) => {
-      if (!found.has(path)) throw Object.assign(new Error("fixture has no file"), { code: "ENOENT" });
-      return { isFile: () => true };
-    };
+    const found = new Set([...miniFiles, ...visionLibraries, ...visionManifests]);
     const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
-      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile,
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile: inspectFiles(found),
       finalize: () => { seals += 1; return { basicVisionForward: { available: true } }; } });
     const missing = visionManifests[1]!;
     found.delete(missing);
@@ -93,14 +122,10 @@ describe("native macOS kernel package custody", () => {
   });
 
   it("checks the separate CPU worker pair in both roots and waits for both signed libraries", async () => {
-    const found = new Set([...basicCpuWorkerLibraries, ...basicCpuWorkerManifests]);
-    const inspectFile = async (path: string) => {
-      if (!found.has(path)) throw Object.assign(new Error("fixture has no file"), { code: "ENOENT" });
-      return { isFile: () => true };
-    };
+    const found = new Set([...miniFiles, ...basicCpuWorkerLibraries, ...basicCpuWorkerManifests]);
     let seals = 0, available = true;
     const setup = () => signer.createNativeKernelSignOptions({ app, platform: "darwin" }, {
-      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile,
+      resolveReal: async (path: string) => path, resolveFile: (path: string) => path, inspectFile: inspectFiles(found),
       finalize: () => { seals += 1; return { basicCpuWorkers: { available } }; } });
     found.delete(basicCpuWorkerManifests[1]!);
     await expect(setup()).rejects.toThrow("both complete copies");
@@ -137,7 +162,7 @@ describe("native macOS kernel package custody", () => {
       optionsForFile: () => ({ entitlements: "owned-original.entitlements", hardenedRuntime: true,
         additionalArguments: ["--identifier", "owned.native.fixture"] }) };
     const wrapped = await signer.createNativeKernelSignOptions(original, { resolveReal: async (path: string) => path,
-      resolveFile: (path: string) => path, finalize: () => { events.push("manifest-seal"); } });
+      resolveFile: (path: string) => path, inspectFile: requiredFiles, finalize: () => { events.push("manifest-seal"); } });
     // Execute the installed signing loop with inert process callbacks only.
     // An async optionsForFile loses entitlements and leaves rootSeen false here.
     await owned.exports.signApp(wrapped.options); wrapped.assertCompleted();
@@ -149,13 +174,15 @@ describe("native macOS kernel package custody", () => {
     }
   });
 
-  it("requires separate verified compiled finalizer reports for all six ABIs", async () => {
+  it("requires separate verified finalizer reports for stock and Mini kernels", async () => {
     const calls: unknown[][] = [];
+    const miniCopy = { architecture: "x86_64", compiledPayloadUnchanged: true, sha256: "a".repeat(64), sourceSha256: "d".repeat(64) };
     const report = { nativeKernels: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "a".repeat(64) })),
       ultraNativeKernels: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "b".repeat(64) })),
       basicNativeKernels: [3, 4, 5, 6].map(abi => ({ abi,
         copies: Array.from({ length: 2 }, () => ({ compiledPayloadUnchanged: true, sha256: "c".repeat(64) })) })),
-      basicVisionForward: { available: false, copies: [] }, basicCpuWorkers: { available: false, copies: [] } };
+      basicVisionForward: { available: false, copies: [] }, basicCpuWorkers: { available: false, copies: [] },
+      miniLittleBitKernels: [miniCopy, { ...miniCopy, sha256: "b".repeat(64) }] };
     expect(await signer.finalizeAppNativeKernels(app, async (...args) => { calls.push(args); return { stdout: JSON.stringify(report) }; })).toEqual(report);
     expect(calls).toHaveLength(1);
     expect(calls[0]![1]).toEqual(["-I", resolve("scripts/finalize-native-kernel-manifest.py"), "--app-root", app]);
@@ -166,6 +193,11 @@ describe("native macOS kernel package custody", () => {
     await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({
       ...report, basicNativeKernels: report.basicNativeKernels.slice(0, 3)
     }) }))).rejects.toThrow("both copies of ABI3/4/5/6");
+    for (const invalid of [undefined, [miniCopy], [miniCopy, { ...miniCopy, sourceSha256: "f".repeat(64) }]]) {
+      await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify({
+        ...report, miniLittleBitKernels: invalid
+      }) }))).rejects.toThrow("Mini LittleBit finalization did not verify both compiler copies");
+    }
     const visionCopy = { architecture: "arm64", compiledPayloadUnchanged: true, sha256: "d".repeat(64), sourceSha256: "e".repeat(64) };
     const complete = { ...report, basicVisionForward: { available: true, copies: [visionCopy, visionCopy] } };
     await expect(signer.finalizeAppNativeKernels(app, async () => ({ stdout: JSON.stringify(complete) }))).resolves.toEqual(complete);
@@ -197,7 +229,8 @@ describe("native macOS kernel package custody", () => {
     const pkg = JSON.parse(readFileSync(resolve("package.json"), "utf8")) as { build: { mac: { sign: string }; afterPack: string } };
     expect(pkg.build.mac.sign).toBe("./scripts/mac-native-kernel-sign.cjs");
     const afterPack = readFileSync(resolve(pkg.build.afterPack), "utf8");
-    expect(afterPack).toContain('context.electronPlatformName === "darwin"');
+    expect(afterPack).toContain("const platform = context.electronPlatformName");
+    expect(afterPack).toMatch(/if \(platform === "darwin"\) \{[\s\S]*?await finalizeAppNativeKernels\(directory\)/u);
     expect(afterPack).toContain("writeWindowsPortableRuntimeReceipt");
     const source = readFileSync(resolve("scripts/mac-native-kernel-sign.cjs"), "utf8");
     expect(source).toContain('await import("@electron/osx-sign")');

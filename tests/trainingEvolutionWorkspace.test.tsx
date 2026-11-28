@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LearningWorkspace } from "../src/renderer/src/LearningWorkspace";
 import { EvolutionWorkspace } from "../src/renderer/src/EvolutionWorkspace";
+import { buildConnectedMiniEvolutionStartRequest } from "../src/renderer/src/evolutionView";
 import { UniversalSourcePicker } from "../src/renderer/src/UniversalSourcePicker";
 import { InitialLearningMaterials } from "../src/renderer/src/InitialLearningMaterials";
 import type { StarterMaterialsApi } from "../src/shared/starterMaterials";
@@ -34,6 +35,15 @@ function nodes(value: ReactNode): ReactElement<Record<string, any>>[] {
 const brain = { id: "one", config: { recursiveImprovement: true }, toolPermissions: [{ toolId: "source.self-modify", level: "ask" }] } as BrainDocument;
 
 describe("one Training & Evolution surface", () => {
+  it("offers a single packed router append with literal text or actual retained replay", () => {
+    expect(buildConnectedMiniEvolutionStartRequest("one", " append ", " facts ", 0, 0, 8)).toEqual({
+      brainId: "one", objective: "append", recursive: false, candidateKind: "architecture",
+      architectureChange: { mutation: "grow-router", addNeurons: 8 }, texts: ["facts"]
+    });
+    expect(buildConnectedMiniEvolutionStartRequest("one", "append", "", 0, 0, 8)).toMatchObject({ latentReplay: true });
+    expect(() => buildConnectedMiniEvolutionStartRequest("one", "append", "", 1, 0, 8)).toThrow("Choose one native growth option");
+  });
+
   it("renders one universal source form and no duplicate evolution goal/kind/recursive controls", () => {
     vi.stubGlobal("window", {});
     const html = renderToStaticMarkup(<LearningWorkspace brainId="one" embedded

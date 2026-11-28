@@ -106,13 +106,28 @@ class NeuralConversationLedger:
     def append(self, kind: str, values: Iterable[Mapping[str, Any]]) -> None:
         if kind not in {"message", "action", "trace"}:
             raise ValueError("unsupported neural conversation ledger kind")
+        self._append_rows(((kind, value) for value in values))
+
+    def append_idle_speech_pair(self, message, trace, *, require_current):
+        """Put one private spontaneous message and its receipt in one SQLite commit."""
+        if self.connection.in_transaction or not callable(require_current):
+            raise ValueError("idle speech requires its own exact conversation write boundary")
+        self._append_rows((("message", message), ("trace", trace)), require_new=True, require_current=require_current)
+
+    def append_idle_tool_trace(self, trace, *, require_current):
+        """A selected tool trace is a once-only proposal, never an execution."""
+        if self.connection.in_transaction or not callable(require_current):
+            raise ValueError("idle tool needs its exact private conversation write boundary")
+        self._append_rows((("trace", trace),), require_new=True, require_current=require_current)
+
+    def _append_rows(self, rows, *, require_new=False, require_current=None):
         last = self.connection.execute(
             "SELECT sequence,row_sha256 FROM entries ORDER BY sequence DESC LIMIT 1"
         ).fetchone()
         sequence = int(last[0]) if last else 0
         previous = str(last[1]) if last else ZERO_HASH
         with self.connection:
-            for raw in values:
+            for kind, raw in rows:
                 value = dict(raw)
                 key = self._key(kind, value)
                 payload_json = self._canonical(value)
@@ -126,22 +141,28 @@ class NeuralConversationLedger:
                     excluded = next((row for row in reversed(fence["selected"])
                         if row["store"] == "native-" + kind and row["logicalId"] == logical), None)
                     if excluded is not None and payload_sha256 != excluded.get("replacementSha256"):
+                        if require_new:
+                            raise ValueError("idle speech cannot append an excluded native source")
                         continue
                     turn = value.get("turn_id", value.get("turnId"))
                     if turn and any(row.get("turnId") == turn for row in fence["selected"]) and (
                             excluded is None or payload_sha256 != excluded.get("replacementSha256")):
+                        if require_new:
+                            raise ValueError("idle speech cannot append an excluded native turn")
                         continue
                 content = value.get("content")
                 if kind == "message" and type(content) is str and self.connection.execute(
                         "SELECT 1 FROM unlearning_learning_exclusions WHERE source_text_sha256=? LIMIT 1",
                         (hashlib.sha256(content.encode("utf-8")).hexdigest(),)).fetchone() is not None:
+                    if require_new:
+                        raise ValueError("idle speech cannot append excluded text")
                     continue
                 existing = self.connection.execute(
                     "SELECT e.payload_sha256,r.current_sha256 FROM entries e LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key WHERE e.entry_key=?",
                     (key,),
                 ).fetchone()
                 if existing is not None:
-                    if payload_sha256 not in {str(existing[0]), str(existing[1])}:
+                    if require_new or payload_sha256 not in {str(existing[0]), str(existing[1])}:
                         raise ValueError("neural conversation idempotency conflict")
                     continue
                 sequence += 1
@@ -177,6 +198,8 @@ class NeuralConversationLedger:
                     ),
                 )
                 previous = digest
+            if require_current is not None:
+                require_current()
 
     def backfill(
         self,

@@ -62,6 +62,79 @@ describe("controller-owned durable steering receipts (synthetic native boundary 
     expect((await directions.list("owner")).entries[0]).toMatchObject({ state: "stopped", failure: "stopped" });
   });
 
+  it.each(["refused", "lost acknowledgement", "normal completion"] as const)(
+    "a phone warm handoff with %s never starts an ordinary reply", async scenario => {
+      let release!: (value: ChatResult) => void;
+      const held = new Promise<ChatResult>(resolve => { release = resolve; });
+      const original = accepted("original-task");
+      const firstResult = result(original.humanMessage);
+      const strictSteer = vi.fn(async () => {
+        if (scenario === "refused") return false;
+        if (scenario === "lost acknowledgement") throw new Error("Unknown native handoff.");
+        release(firstResult);
+        return true;
+      });
+      const service: ActionChatService = { currentChatAttentionEpoch: async () => 3, steerMobileChat: strictSteer,
+        chat: vi.fn(async (...args) => args[4] === "original-task" ? held : result(accepted(args[4]!, args[1]).humanMessage)) };
+      const { controller: actions } = controller(service);
+      const transfer = vi.fn(async () => undefined);
+      actions.setWarmTaskAttachmentTransfer(transfer);
+      const signal = new AbortController().signal;
+      const first = actions.sendMobileTurn("owner", "Original", signal, "original-task", async () => undefined);
+      await vi.waitFor(() => expect(service.chat).toHaveBeenCalledTimes(1));
+      const next = actions.sendMobileTurn("owner", "Use the blue version", signal, "direction-one", async () => undefined, undefined, metadata());
+      try {
+        await expect(next).rejects.toThrow();
+        expect(strictSteer).toHaveBeenCalledWith("owner", "original-task", "direction-one");
+        expect(service.chat).toHaveBeenCalledTimes(1);
+        expect(transfer).not.toHaveBeenCalled();
+      } finally {
+        release(firstResult);
+        await first;
+      }
+    }
+  );
+
+  it("moves a phone direction only after the matching predecessor yields", async () => {
+    let release!: (value: ChatResult) => void;
+    const held = new Promise<ChatResult>(resolve => { release = resolve; });
+    const firstResult = result(accepted("original-task").humanMessage, "steered");
+    const service: ActionChatService = { currentChatAttentionEpoch: async () => 3,
+      steerMobileChat: async () => { release(firstResult); return true; },
+      chat: vi.fn(async (...args) => args[4] === "original-task" ? held : result(accepted(args[4]!, args[1]).humanMessage)) };
+    const { controller: actions } = controller(service), transfer = vi.fn(async () => undefined);
+    actions.setWarmTaskAttachmentTransfer(transfer);
+    const signal = new AbortController().signal;
+    const first = actions.sendMobileTurn("owner", "Original", signal, "original-task", async () => undefined);
+    await vi.waitFor(() => expect(service.chat).toHaveBeenCalledTimes(1));
+    await actions.sendMobileTurn("owner", "Use the blue version", signal, "direction-one", async () => undefined, undefined, metadata());
+    await first;
+    expect(transfer).toHaveBeenCalledOnce();
+    expect(service.chat).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a concurrent Studio direction replace a reserved phone handoff", async () => {
+    let release!: (value: ChatResult) => void, admit!: () => void;
+    const held = new Promise<ChatResult>(resolve => { release = resolve; });
+    const review = new Promise<void>(resolve => { admit = resolve; });
+    const firstResult = result(accepted("original-task").humanMessage, "steered");
+    const desktopSteer = vi.fn();
+    const service: ActionChatService = { currentChatAttentionEpoch: async () => 3, steerChat: desktopSteer,
+      steerMobileChat: async () => { release(firstResult); return true; },
+      chat: vi.fn(async (...args) => args[4] === "original-task" ? held : result(accepted(args[4]!, args[1]).humanMessage)) };
+    const { controller: actions } = controller(service);
+    const signal = new AbortController().signal;
+    const first = actions.sendMobileTurn("owner", "Original", signal, "original-task", async () => undefined);
+    await vi.waitFor(() => expect(service.chat).toHaveBeenCalledTimes(1));
+    const next = actions.sendMobileTurn("owner", "Phone direction", signal, "direction-phone", () => review, undefined, metadata());
+    try {
+      await expect(actions.send("owner", "Desktop direction", signal, "direction-desktop", metadata())).rejects.toThrow(/already handing off/);
+    } finally { admit(); }
+    await Promise.all([first, next]);
+    expect(desktopSteer).not.toHaveBeenCalled();
+    expect(service.chat).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps an acknowledged detached native frontier received/dormant, never falsely stopped or failed", async () => {
     const actual = accepted(), service: ActionChatService = { chat: vi.fn(async (...args) => {
       args[3]?.({ type: "chat-input-accepted", sequence: 0, ...actual }); throw new InstanceContinuationDetachedError("owner", "direction-one");

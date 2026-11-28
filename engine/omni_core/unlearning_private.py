@@ -14,22 +14,24 @@ from .unlearning_fence import read_source_fence, marker_for
 
 _CURRENT = ContextVar("omni_actual_private_unlearning_request", default=None)
 _METHODS = {"weight_program", "weight_inspect", "weight_clear_context", "weight_unlearning_sources",
-    "weight_unlearning_count_tokens", "weight_unlearning_prepare_sources", "weight_unlearning_apply"}
+    "weight_unlearning_count_tokens", "weight_unlearning_prepare_sources", "weight_unlearning_apply", "connected_mini_factor"}
 
 
 class _Scope:
-    def __init__(self, worker, brain, fence):
+    def __init__(self, worker, brain, fence, fence_sha256):
         self.worker, self.brain = weakref.ref(worker), weakref.ref(brain)
         self.brain_id, self.engine = brain.brain_id, Path(brain.engine_path).resolve()
         self.operation_id, self.marker = fence["operationId"], marker_for(fence)
+        self.fence_sha256 = fence_sha256
         self.method = None
 
-    def require(self):
+    def require(self, *, exact_file=False):
         worker, brain = self.worker(), self.brain()
         if (worker is None or brain is None or worker.brains.get(self.brain_id) is not brain
                 or Path(brain.engine_path).resolve() != self.engine):
             raise RuntimeError("private unlearning operation lost its exact loaded worker owner")
-        fence = read_source_fence(self.brain_id, policy=brain.resource_policy)
+        fence = read_source_fence(self.brain_id, policy=brain.resource_policy,
+            expected_file_sha256=self.fence_sha256 if exact_file else None)
         if (fence is None or fence["operationId"] != self.operation_id or marker_for(fence) != self.marker
                 or fence["state"] not in ("selecting", "committing", "complete")):
             raise RuntimeError("private unlearning operation lost its exact current source policy")
@@ -50,7 +52,7 @@ def begin_private_operation(worker, brain, operation_id, fence_sha256):
     for key, old in list(registry.items()):
         if old.brain_id == brain.brain_id: registry.pop(key, None)
     token = secrets.token_hex(32)
-    registry[token] = _Scope(worker, brain, fence)
+    registry[token] = _Scope(worker, brain, fence, fence_sha256)
     return {"format": "omni-private-unlearning-operation", "version": 1, "brainId": brain.brain_id,
         "operationId": operation_id, "token": token}
 
@@ -78,4 +80,29 @@ def permits_brain(brain, fence):
     return brain is scope.brain() and scope.method in _METHODS
 
 
-__all__ = ["begin_private_operation", "private_operation_request", "permits_brain"]
+def require_private_source_cleanup(brain, marker):
+    """Only the actual Worker-issued apply RPC may enter Root publication."""
+    scope = _CURRENT.get()
+    if (scope is None or scope.method != "weight_unlearning_apply" or scope.brain() is not brain
+            or scope.marker != marker):
+        raise RuntimeError("native source cleanup needs its original private apply authority")
+    fence = scope.require(exact_file=True)
+    if fence["state"] not in ("committing", "complete") or not fence["hostClean"] or fence["chatConsent"] == "pending":
+        raise RuntimeError("native source cleanup needs the actual consented host source selection")
+    return fence
+
+
+def require_private_mini_weight_operation(brain, method):
+    """Require the original issued token, not the existence of a saved policy."""
+    scope = _CURRENT.get()
+    if (method not in ("weight_program", "weight_clear_context", "connected_mini_factor") or scope is None or scope.method != method
+            or scope.brain() is not brain):
+        raise PermissionError("Connected Mini private weight work needs its exact Main-issued unlearning request")
+    fence = scope.require(exact_file=True)
+    if not permits_brain(brain, fence):
+        raise PermissionError("Connected Mini private weight work lost its original source scope")
+    return fence
+
+
+__all__ = ["begin_private_operation", "private_operation_request", "permits_brain", "require_private_source_cleanup",
+    "require_private_mini_weight_operation"]

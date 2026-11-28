@@ -179,7 +179,7 @@ class TeachFactContracts(unittest.TestCase):
         native = ModuleType("omni_core"); native.__path__ = package.__path__
         with patch.dict(sys.modules, {"omni_core": native, "omni_core.teach_fact": T}):
             self.assertEqual(route(worker, params, "transport-a"), {"brainId": "fixture", "committed": True, "teachFactReceipt": receipt, "metrics": {"trainingSteps": 1}})
-            worker._get.assert_called_once_with(params)  # No allow_load=True.
+            worker._get.assert_called_once_with(params, allow_mini_connected=True)  # No allow_load=True.
             worker._require_pending_idle_output_settled.assert_called_once_with(params)
             worker._get.side_effect = Fault(-32004, "Explicit Load required")
             with self.assertRaises(Fault): route(worker, params, "transport-b")

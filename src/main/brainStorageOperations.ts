@@ -24,6 +24,8 @@ export interface BrainStorageOperationHooks {
   readonly signal: AbortSignal;
   checkpoint(update?: BrainStorageProgressUpdate): Promise<void>;
   checkDisk(path: string, operationWriteBytes: number): Promise<DiskSpaceTelemetry>;
+  /** Main-owned fence for a reviewed fork's actual visibility write. */
+  beforeForkPublication?(): Promise<void>;
 }
 
 function abortError(message = "Storage operation cancelled."): Error {

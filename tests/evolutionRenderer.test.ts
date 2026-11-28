@@ -6,7 +6,7 @@ import type {
   EvolutionRun
 } from "../src/shared/types";
 import {
-  buildEvolutionStartRequest,
+  buildEvolutionStartRequest, buildConnectedMiniEvolutionStartRequest,
   canApproveEvolution,
   canRollbackEvolution,
   canStopEvolution,
@@ -33,6 +33,23 @@ function candidate(
 }
 
 describe("evolution renderer model", () => {
+  it("sends one reviewed Connected Mini proposal with supplied text or actual retained latent replay", () => {
+    expect(buildConnectedMiniEvolutionStartRequest("joined", "  Evaluate a proposal  ", "A real corpus.")).toEqual({
+      brainId: "joined", objective: "Evaluate a proposal", recursive: false, candidateKind: "data", texts: ["A real corpus."]
+    });
+    expect(buildConnectedMiniEvolutionStartRequest("joined", "Rehearse original memory", "  ")).toEqual({
+      brainId: "joined", objective: "Rehearse original memory", recursive: false, candidateKind: "substrate", latentReplay: true
+    });
+    expect(buildConnectedMiniEvolutionStartRequest("joined", "Evaluate a larger decoder", "", 2)).toEqual({
+      brainId: "joined", objective: "Evaluate a larger decoder", recursive: false, candidateKind: "architecture", latentReplay: true,
+      architectureChange: { mutation: "grow-depth", addLayers: 2 }
+    });
+    expect(buildConnectedMiniEvolutionStartRequest("joined", "Evaluate an expert", "literal source", 0, 3)).toEqual({
+      brainId: "joined", objective: "Evaluate an expert", recursive: false, candidateKind: "architecture", texts: ["literal source"],
+      architectureChange: { mutation: "grow-experts", addExperts: 3 }
+    });
+    expect(() => buildConnectedMiniEvolutionStartRequest("joined", "Use just one", "", 2, 3)).toThrow(/one.*growth/i);
+  });
   it("builds route-specific requests without behavioral prompts or sliders", () => {
     expect(
       buildEvolutionStartRequest({

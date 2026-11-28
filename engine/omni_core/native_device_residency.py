@@ -190,7 +190,9 @@ class MetalModuleResidency(NativeModuleResidency):
     def reading(self):
         if os.getpid() != self.pid or self.ledger.pid != self.pid:
             raise NativeModuleResidencyUnavailable("Vulkan cannot inherit another process's driver residency")
-        used = self.policy.device_resources.torch.mps.driver_allocated_memory()
+        direct = getattr(self.runner, "direct_mini_metal", None)
+        used = (direct.driver_allocated_bytes() if direct is not None
+                else self.policy.device_resources.torch.mps.driver_allocated_memory())
         stamp = time.time_ns()
         if type(used) is not int or not 0 <= used <= (1 << 53) - 1 or stamp < self.minimum_ns:
             raise NativeModuleResidencyUnavailable("Metal process-driver residency is unavailable")
@@ -306,20 +308,33 @@ def require_native_module_scope(value):
     return value
 
 
-def prepare_native_module(runner, amount, *, eligible=True, implementation=None):
+def prepare_native_module(runner, amount, *, eligible=True, implementation=None, module_kernel=None):
     """Optional candidate selection only; never change a configured budget."""
+    if (implementation == "mini-packed-f64" and not runner.device.startswith("cuda:")
+            or implementation == "mini-metal-f64" and runner.device != "mps"):
+        return False, 0
     if runner.device.startswith("cuda:"):
         observer_type = NativeModuleResidency
         if implementation == "vulkan-linux":
             from .vulkan_packed_integer import linux_artifact_present as artifact_present, needs_initialization
             new_session = needs_initialization(runner)
+        elif implementation == "mini-packed-f64":
+            from .mini_cuda_packed_runtime import mini_cuda_artifact_present as artifact_present
+            # Another operator's existing warm module is not evidence for
+            # this optional Mini image. Only reuse this exact process handle.
+            new_session = module_kernel is None or not module_warm(runner.row["id"], kernel=module_kernel)
         else:
             from .cuda_packed_integer import artifact_present
             new_session = False
     elif runner.device == "mps":
-        from .vulkan_packed_integer import artifact_present, needs_initialization
         observer_type = MetalModuleResidency
-        new_session = needs_initialization(runner)
+        if implementation == "mini-metal-f64":
+            from .mini_metal_packed_runtime import shader_present as artifact_present
+            # A warm Vulkan or Torch pipeline is not this shader's code/JIT.
+            new_session = module_kernel is None or not module_warm(runner.row["id"], kernel=module_kernel)
+        else:
+            from .vulkan_packed_integer import artifact_present, needs_initialization
+            new_session = needs_initialization(runner)
     else:
         return False, 0
     resident = module_resident(runner.row["id"])

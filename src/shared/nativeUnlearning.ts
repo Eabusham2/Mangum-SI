@@ -49,6 +49,8 @@ export interface NativeUnlearningJob {
   createdAt: string;
   updatedAt: string;
   revision: number;
+  /** Connected Mini exact source exclusion; any factor installation has its own receipt. */
+  mode?: "source-context-only";
   candidateJobId?: string;
   candidateState?: string;
   runId?: string;
@@ -69,6 +71,7 @@ export interface NativeUnlearningJob {
   contextClearAfter?: NativeContextClearReceipt;
   chatCleanup?: { state: "awaiting-consent" | "declined" | "cleaning" | "complete" | "failed"; questionId?: string; receipt?: ChatCleanupReceipt };
   sourceCleanup?: { state: "pending" | "complete" | "blocked"; revision?: number; selectionSha256?: string;
+    scope?: "native-source-exclusion-and-attention"; freshAttentionEpoch?: number; selectedSourceRecords?: number; oldReplayIneligible?: number;
     automaticRelearningBlocked: boolean; unknownReplayState: "none" | "unresolved" | "resolved" };
   /** A generic failure summary, not raw model output or private target text. */
   error?: string;
@@ -88,6 +91,21 @@ export function isNativeUnlearningAction(value: { toolId?: string; action?: stri
 }
 
 export function nativeUnlearningStatusLabel(job: NativeUnlearningJob): string {
+  if (job.mode === "source-context-only") {
+    if (job.state === "complete" && job.promotionState === "awaiting-review")
+      return "Sources excluded · weight edit awaiting review in Evolution";
+    if (job.state === "complete" && job.promotionState === "promoted")
+      return job.contextClearAfter?.committed && job.verification?.outcome === "not_recalled_in_check"
+        ? "Weight edit installed · not recalled in final check"
+        : job.contextClearAfter?.committed && job.verification?.outcome === "recalled_in_check"
+          ? "Weight edit installed · still recalled in final check" : "Weight edit installed · recall check inconclusive";
+    if (job.state === "complete") return job.sourceCleanup?.scope === "native-source-exclusion-and-attention"
+      ? job.sourceCleanup.selectedSourceRecords === 0 ? "No stored matches · active context cleared" : "Sources excluded · active context cleared"
+      : "Source cleanup not confirmed";
+    if (job.state === "queued") return "Source cleanup queued";
+    if (job.state === "failed" || job.state === "uncertain") return "Source cleanup not confirmed";
+    if (job.state === "cancelled") return "Source cleanup stopped";
+  }
   if (job.state === "complete") {
     const outcome = job.verification?.outcome;
     const recall = outcome === "not_recalled_in_check" ? "Not recalled in final check"

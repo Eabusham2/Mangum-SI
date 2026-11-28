@@ -1,7 +1,7 @@
 export const IPC = {
   mcpLibrary: { search: "omni:mcp-library:search", suggest: "omni:mcp-library:suggest", stage: "omni:mcp-library:stage" },
   desktopUpdates: { get: "omni:desktop-updates:get", check: "omni:desktop-updates:check", download: "omni:desktop-updates:download",
-    install: "omni:desktop-updates:install", setAutomatic: "omni:desktop-updates:set-automatic", changed: "omni:desktop-updates:changed" },
+    savePackage: "omni:desktop-updates:save-package", install: "omni:desktop-updates:install", setAutomatic: "omni:desktop-updates:set-automatic", changed: "omni:desktop-updates:changed" },
   sideChat: {
     open: "omni:side-chat:open", get: "omni:side-chat:get", current: "omni:side-chat:current",
     send: "omni:side-chat:send", finish: "omni:side-chat:finish", detach: "omni:side-chat:detach",

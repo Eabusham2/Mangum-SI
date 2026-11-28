@@ -357,6 +357,8 @@ def snapshot_required_bytes(
     root_before = (source / "brain.json").stat(follow_symlinks=False)
     metadata = read_json(source / "brain.json")
     declaration = metadata.get("config", {}).get("native_architecture")
+    from .mini_native_architecture import is_mini_descriptor
+    mini = is_mini_descriptor(declaration)
     basic7 = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
               and declaration["formatVersion"] == 7)
     basic = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
@@ -364,12 +366,12 @@ def snapshot_required_bytes(
     if basic7 and not isinstance(metadata.get("connected_regions"), dict):
         raise ValueError("Basic7 snapshot omitted its actual connected ancestry")
     identity7 = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-    if basic7 and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
+    if (basic7 or mini) and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
             or identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)):
-        raise ValueError("Basic7 snapshot Root changed during its original metadata read")
+        raise ValueError(("Mini" if mini else "Basic7") + " snapshot Root changed during its original metadata read")
     total = sum(
         (source / filename).stat().st_size
-        for filename in (("brain.json",) if basic else ("brain.json", "core.safetensors", "plasticity.safetensors"))
+        for filename in (("brain.json",) if basic or mini else ("brain.json", "core.safetensors", "plasticity.safetensors"))
     )
     from .app_observation_audit import app_observation_audit_snapshot_files
     total += sum(path.stat().st_size for path in app_observation_audit_snapshot_files(source, metadata).values())
@@ -442,11 +444,11 @@ def snapshot_required_bytes(
         replay = store / "replay.sqlite3"
         if replay.is_file():
             total += replay.stat().st_size
-            if basic:
+            if basic or mini:
                 wal = store / "replay.sqlite3-wal"
                 if wal.exists():
                     if wal.is_symlink() or not wal.is_file():
-                        raise ValueError("Basic7 snapshot replay journal is unsafe")
+                        raise ValueError(("Mini" if mini else "Basic7") + " snapshot replay journal is unsafe")
                     total += wal.stat().st_size
         if basic:
             from .basic_identity_transport import identity_links
@@ -463,7 +465,7 @@ def snapshot_required_bytes(
                     if path.is_symlink() or not path.is_file():
                         raise ValueError("Basic7 snapshot identity provenance is missing or unsafe")
                     total += path.stat().st_size
-    if include_packed_ternary and not basic:
+    if include_packed_ternary and not (basic or mini):
         packed = source / "packed-ternary"
         if packed.is_dir():
             total += sum(
@@ -474,6 +476,13 @@ def snapshot_required_bytes(
     conversation = source / "conversation.sqlite3"
     if conversation.is_file() and not conversation.is_symlink():
         total += conversation.stat().st_size
+    if mini:
+        for name in ("state/working-memory.sqlite3", "state/working-memory.sqlite3-wal", "conversation.sqlite3-wal"):
+            database = source / name
+            if database.is_symlink() or database.exists() and not database.is_file():
+                raise ValueError("Mini snapshot SQLite owner is unsafe")
+            if database.is_file():
+                total += database.stat().st_size
     from .registered_geometry_holdouts import registered_geometry_snapshot_files
     total += sum(path.stat().st_size for path in registered_geometry_snapshot_files(source).values())
     if metadata.get("nap_development_registration") is not None:
@@ -509,27 +518,31 @@ def snapshot_required_bytes(
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError("connected origin marker is unsafe")
             total += marker.stat().st_size
-    if basic7 and identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before):
-        raise ValueError("Basic7 snapshot sizing lost its original selected Root")
+    if (basic7 or mini) and identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before):
+        raise ValueError(("Mini" if mini else "Basic7") + " snapshot sizing lost its original selected Root")
     return max(0, int(total))
 
 
-def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> None:
+def snapshot_files(source: Path, destination: Path, *, resource_policy=None, _frozen_solo_mini=False, cancelled=None) -> None:
     destination.mkdir(parents=True, exist_ok=False)
     root_before = (source / "brain.json").stat(follow_symlinks=False)
     metadata = read_json(source / "brain.json")
     declaration = metadata.get("config", {}).get("native_architecture")
+    from .mini_native_architecture import is_mini_descriptor
+    mini = is_mini_descriptor(declaration)
+    if _frozen_solo_mini and not mini:
+        raise ValueError("Only exact native Mini Merge may copy already-sealed solo SQLite images")
     basic7 = (type(declaration) is dict and type(declaration.get("formatVersion")) is int
               and declaration["formatVersion"] == 7)
     if basic7 and not isinstance(metadata.get("connected_regions"), dict):
         raise ValueError("Basic7 snapshot omitted its actual connected ancestry")
     identity7 = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-    if basic7 and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
+    if (basic7 or mini) and ((source / "brain.json").is_symlink() or not (source / "brain.json").is_file()
             or identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)):
-        raise ValueError("Basic7 snapshot Root changed during its original metadata read")
-    root_sha7 = _file_sha256(source / "brain.json") if basic7 else None
+        raise ValueError(("Mini" if mini else "Basic7") + " snapshot Root changed during its original metadata read")
+    root_sha7 = _file_sha256(source / "brain.json") if basic7 or mini else None
     basic = isinstance(declaration, dict) and declaration.get("formatVersion") == 6
-    for filename in (("brain.json",) if basic or basic7 else ("brain.json", "core.safetensors", "plasticity.safetensors")):
+    for filename in (("brain.json",) if basic or basic7 or mini else ("brain.json", "core.safetensors", "plasticity.safetensors")):
         source_file = source / filename
         if not source_file.exists():
             raise FileNotFoundError(str(source_file))
@@ -537,13 +550,19 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
     if basic7:
         if metadata.get("substrate", {}).get("persistence") is not None or not isinstance(metadata.get("mutable_state"), dict):
             raise ValueError("Basic7 snapshot requires its shared MSS/plain memory, not legacy shard references")
-    else:
+    elif not mini:
         copy_substrate_snapshot(source, destination)
     # Imported lazily because the offload store itself builds on the atomic
     # persistence primitives in this module.
     from .offload import copy_mutable_state_snapshot
 
-    if basic7:
+    if _frozen_solo_mini:
+        from .mini_connected_merge_solo import copy_frozen_mini_solo_state
+        copy_frozen_mini_solo_state(source, destination, metadata, policy=resource_policy, cancelled=cancelled)
+    elif mini:
+        from .mini_snapshot_transport import copy_mini_snapshot_state
+        copy_mini_snapshot_state(source, destination, metadata, policy=resource_policy)
+    elif basic7:
         copy_mutable_state_snapshot(source, destination, metadata=metadata)
     else:
         copy_mutable_state_snapshot(source, destination)
@@ -589,9 +608,10 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
             shutil.copy2(path, target)
             IdView(destination, descriptor, brain_id=header["brainId"], turn_id=header["turnId"])
     conversation = source / "conversation.sqlite3"
-    if conversation.is_file() and not conversation.is_symlink():
+    if not mini and conversation.is_file() and not conversation.is_symlink():
         shutil.copy2(str(conversation), str(destination / "conversation.sqlite3"))
-    metadata = read_json(source / "brain.json")
+    if not mini:
+        metadata = read_json(source / "brain.json")
     from .app_observation_audit import copy_app_observation_audit_snapshot
     copy_app_observation_audit_snapshot(source, destination, metadata, policy=resource_policy)
     from .whole_brain_catalog import iter_catalog_files, iter_catalog_lineage_files
@@ -652,9 +672,9 @@ def snapshot_files(source: Path, destination: Path, *, resource_policy=None) -> 
             if marker.is_symlink() or not marker.is_file():
                 raise ValueError("connected origin marker is unsafe")
             shutil.copy2(marker, destination / marker.name)
-    if basic7 and (identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)
+    if (basic7 or mini) and (identity7((source / "brain.json").stat(follow_symlinks=False)) != identity7(root_before)
             or _file_sha256(destination / "brain.json") != root_sha7):
-        raise ValueError("Basic7 snapshot changed its original selected Root bytes/identity")
+        raise ValueError(("Mini" if mini else "Basic7") + " snapshot changed its original selected Root bytes/identity")
 
 
 class EventLog:
@@ -757,6 +777,22 @@ class EventLog:
             }
             for row in cursor.fetchall()
         ]
+
+    def append_once(self, kind, payload, *, event_id, job_id=None):
+        """Settle one actual deterministic effect, including a lost SQLite ACK."""
+        serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        checksum = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        expected = (str(kind), self.brain_id, job_id, serialized, checksum)
+        original = self.connection.execute(
+            "SELECT kind,brain_id,job_id,payload_json,payload_sha256 FROM events WHERE event_id=?", (event_id,)
+        ).fetchone()
+        if original is None:
+            self.connection.execute("""INSERT INTO events
+                (event_id,created_at,kind,brain_id,job_id,payload_json,payload_sha256)
+                VALUES (?,?,?,?,?,?,?)""", (event_id, time.time(), *expected))
+        elif original != expected:
+            raise ValueError("The same native effect event id has a different original payload")
+        return event_id
 
     def integrity(self) -> str:
         row = self.connection.execute("PRAGMA quick_check").fetchone()

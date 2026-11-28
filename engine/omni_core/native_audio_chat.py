@@ -149,10 +149,15 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
     if not brain.config.audio_enabled:
         raise ValueError("this brain's native audio region is disabled")
     dimensions = brain.config.vsa_dim
+    bind_window, regional_hubs = None, ()
+    if getattr(brain, "_mini_connected_mount", None) is not None:
+        from .mini_connected_chat_audio import mini_audio_window_binding
+        bind_window, regional_hubs = mini_audio_window_binding(brain)
+    hubs = (brain.modalities, *regional_hubs)
     receipt = {"sourceBytes": identity["attachment"]["bytes"], "sourceSha256": identity["attachment"]["contentSha256"],
                "decodedWindows": 0, "wholeInputTraversed": False, "nativeSensory": False, "transcriptUsed": False}
+    modes = {module: module.training for hub in hubs for module in hub.modules()}
     source = OwnedAudioSource(brain, identity, cancelled)
-    modes = [(module, module.training) for module in brain.modalities.modules()]
     pager = getattr(brain, "working_attention_pager", None)
     def check():
         if cancelled():
@@ -164,7 +169,8 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
         with brain.resource_policy.reserve_ram(dimensions * 48 + 131072, "native audio shared-space accumulator"):
             total = torch.zeros(dimensions, dtype=torch.float32)
             correction = torch.zeros_like(total)
-            brain.modalities.eval()
+            for hub in hubs:
+                hub.eval()
             with torch.no_grad(), native_parameter_read_only(), pager.activate(cancelled) if pager is not None else nullcontext():
                 windows = _audio_windows(brain, source, receipt, cancelled)
                 try:
@@ -176,9 +182,12 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
                             embedding = perceive_native(brain, "audio", tensor)
                             if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("native audio perception returned invalid shared activity")
-                            vector = brain._sensory_substrate_vector(embedding, "audio", source.sha256)
-                            position = brain.memory.space.symbol("native-audio-window:%d" % index)
-                            bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
+                            if bind_window is not None:
+                                bound = bind_window(embedding, index)
+                            else:
+                                vector = brain._sensory_substrate_vector(embedding, "audio", source.sha256)
+                                position = brain.memory.space.symbol("native-audio-window:%d" % index)
+                                bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
                             increment = bound * max(1e-6, float(elapsed)) - correction
                             updated = total + increment
                             correction = (updated - total) - increment
@@ -191,7 +200,7 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
                     raise ValueError("native audio produced no fully traversed sensory activity")
                 receipt.update(wholeInputTraversed=True, nativeSensory=True)
                 cue = F.normalize(total.reshape(1, -1), dim=-1)[0]
-            for module, mode in modes:
+            for module, mode in modes.items():
                 module.training = mode
             yield cue, receipt
     except WorkingAttentionCancelled as error:
@@ -199,7 +208,7 @@ def encode_native_audio(brain, identity, *, cancelled=lambda: False):
             raise InterruptedError("native audio read stopped at its safe boundary") from error
         raise
     finally:
-        for module, mode in modes:
+        for module, mode in modes.items():
             module.training = mode
         source.close()
 
@@ -228,6 +237,9 @@ def admit_native_audio_experience(brain, identity, cue, decoded, recalled):
 
 def accepted_audio_cue(brain, accepted):
     receipt = validate_native_audio_receipt(accepted.get("nativeAudioInput"), input_sha256=accepted["inputSha256"])
+    if getattr(brain, "_mini_connected_mount", None) is not None:
+        from .mini_connected_chat_audio import retained_mini_chat_audio
+        return retained_mini_chat_audio(brain, accepted, receipt), receipt
     assembly_id = receipt["assemblyId"]
     if assembly_id not in brain.memory.neuron_vectors:
         raise RuntimeError("accepted native audio lost its actual packed sensory assembly")

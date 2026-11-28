@@ -144,6 +144,37 @@ class WebImageSource(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "actual native action"):
                 selected_tool_output(wrong)
 
+    def test_connected_mini_verified_web_reference_uses_original_pixel_cues_only(self):
+        from omni_core.chat_tool_observation import ChatToolObservationInbox
+        from omni_core.ultra_inherited_tool_timing import observation_identity
+        from tests.engine.test_native_task_media import Hub, NativeTaskMediaCases
+
+        with tempfile.TemporaryDirectory() as directory:
+            brain, selected, evidence, *_ = self.fixture(directory)
+            brain.config.vsa_dim, brain.config.idea_dim = 8, 4
+            brain.modalities = Hub()
+            calls = NativeTaskMediaCases.mini_regions(self, brain)
+            body = canonical({"outputPresent": True, "output": selected})
+            observation = {"format": "omni-chat-tool-observation-v1", "brainId": brain.brain_id, "turnId": "chat-turn",
+                "toolId": "web.fetch", "action": "inspect-image", "payloadJson": body, "actionEventId": evidence["actionEventId"],
+                "executionId": evidence["executionId"], "completedAt": "2026-10-13T15:00:02Z", "neuralActionId": "3" * 32,
+                "payloadSha256": hashlib.sha256(body.encode()).hexdigest()}
+            observation["observationId"] = observation_identity(observation)
+            inbox = ChatToolObservationInbox(brain.brain_id, "chat-turn", lambda _: True)
+            inbox.register(observation["neuralActionId"], {"kind": "tool", "toolId": "web.fetch", "action": "inspect-image"})
+            self.assertTrue(inbox.offer(observation)["accepted"])
+            retained, = inbox.drain()
+            with patch("omni_core.web_image_observation._image_windows", self.windows):
+                result = AdaptiveBrain._generation_observation_callback(brain, lambda: [retained])(None, 0)
+                informal = AdaptiveBrain._generation_observation_callback(brain, lambda: [dict(observation)])
+                with self.assertRaisesRegex(ValueError, "retained"):
+                    informal(None, 0)
+            receipt = result["observationBindings"][0]["webImagePerception"]
+            self.assertEqual(receipt["selectionSha256"], selected["selectionSha256"])
+            self.assertTrue(receipt["nativeSensory"])
+            self.assertFalse(receipt["parametersChanged"] or receipt["rawSourceTextInjected"])
+            self.assertEqual(calls, [(0, (1, 2)), (1, (1, 2))] * 2)
+
     def test_changed_file_registry_wrong_turn_and_resource_pressure_never_reach_perception(self):
         with tempfile.TemporaryDirectory() as directory:
             brain, selected, *_ = self.fixture(directory)

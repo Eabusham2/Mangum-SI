@@ -31,6 +31,10 @@ const SOURCES: Array<{ id: LivePerceptionSource; label: string }> = [
   { id: "camera", label: "Camera" },
   { id: "screen", label: "Screen" }
 ];
+const CONNECTED_MIC_SOURCES: typeof SOURCES = [
+  { id: "microphone", label: "Microphone" },
+  { id: "mixed", label: "Camera + microphone" }
+];
 
 const EMPTY_STATE: LivePerceptionState = {
   enabled: false,
@@ -89,21 +93,25 @@ function controlLabel(state: LivePerceptionState): string | null {
 
 export function LivePerceptionPanel({
   brain,
-  runtimeLoaded = true
+  runtimeLoaded = true,
+  retainConnectedCapture = false
 }: {
   brain: BrainDocument;
   runtimeLoaded?: boolean;
+  retainConnectedCapture?: boolean;
 }) {
   // A different instance must never inherit a view of the previous device handle.
-  return <CameraScreenPanel key={brain.id} brain={brain} runtimeLoaded={runtimeLoaded} />;
+  return <CameraScreenPanel key={brain.id} brain={brain} runtimeLoaded={runtimeLoaded} retainConnectedCapture={retainConnectedCapture} />;
 }
 
 function CameraScreenPanel({
   brain,
-  runtimeLoaded = true
+  runtimeLoaded = true,
+  retainConnectedCapture = false
 }: {
   brain: BrainDocument;
   runtimeLoaded?: boolean;
+  retainConnectedCapture?: boolean;
 }) {
   const domId = useWorkspaceDomIds();
   const captureAdapter = useMemo(() => createBrowserLivePerceptionCapture(), []);
@@ -125,10 +133,18 @@ function CameraScreenPanel({
       : "screen"
   );
   const [delivery, setDelivery] = useState<"continuous" | "snapshots">("continuous");
+  const connectedMini = brain.config.nativeArchitecture?.formatVersion === 9;
+  const [retention, setRetention] = useState<"neural" | "working">("neural");
+  const workingOnly = connectedMini && retention === "working";
+  const sources = connectedMini && brain.readiness.state === "ready" && captureAdapter.capabilities.microphone
+    ? [...SOURCES, ...CONNECTED_MIC_SOURCES] : SOURCES;
+  const usesMicrophone = source === "microphone" || source === "mixed";
   const [resolutionMode, setResolutionMode] =
-    useState<LivePerceptionSnapshotResolution>("native");
+    useState<LivePerceptionSnapshotResolution>(connectedMini ? "current" : "native");
   const [customWidth, setCustomWidth] = useState("1280");
   const [customHeight, setCustomHeight] = useState("720");
+  const [temporaryWidth, setTemporaryWidth] = useState("");
+  const [temporaryHeight, setTemporaryHeight] = useState("");
   const [burstCount, setBurstCount] = useState(3);
   const [intervalMs, setIntervalMs] = useState(250);
   const [pending, setPending] = useState(false);
@@ -201,13 +217,19 @@ function CameraScreenPanel({
   }, [brain.id, captureAdapter]);
 
   useEffect(() => {
-    if (runtimeLoaded) return;
+    const controller = controllerRef.current;
+    if (runtimeLoaded) { controller?.setPacketDeliveryPaused(false); return; }
+    const session = controller?.getState().session;
+    if (retainConnectedCapture && controller?.getState().enabled &&
+        (session?.retention === "working" || session?.capabilities.retainedNeuralPauseCapture === true)) {
+      controller.setPacketDeliveryPaused(true);
+      return;
+    }
     operation.current += 1;
     setPending(false);
-    const controller = controllerRef.current;
     // Invalidates a pending OS prompt too; its eventual stream is closed by the owner.
     void controller?.cancel();
-  }, [runtimeLoaded]);
+  }, [runtimeLoaded, retainConnectedCapture]);
 
   useEffect(() => {
     setBurstCount((current) => Math.min(Math.max(1, current), plan.maxSnapshotBurst));
@@ -247,8 +269,8 @@ function CameraScreenPanel({
 
   const requestSnapshot = (): void => {
     void run((controller) => controller.requestSnapshot({
-      resolutionMode,
-      ...(resolutionMode === "custom"
+      resolutionMode: connectedMini ? "current" : resolutionMode,
+      ...(!connectedMini && resolutionMode === "custom"
         ? { width: Number(customWidth), height: Number(customHeight) }
         : {}),
       burstCount,
@@ -263,9 +285,14 @@ function CameraScreenPanel({
   const capture = state.negotiatedCapture ?? state.session?.capture;
   const selectedMode = state.enabled ? capture?.mode ?? plan.mode : plan.mode;
   const snapshotBusy = state.snapshot?.state === "capturing";
+  const connectedConfigureBusy = connectedMini && (state.activeControl?.kind === "configure" ||
+    state.lastControl?.kind === "configure" && state.lastControl.state === "applied");
+  const workingResolution = workingOnly && state.enabled && !usesMicrophone && state.session?.capabilities.measuredConfigure === true;
+  const snapshotAvailable = runtimeLoaded && !usesMicrophone && (!connectedMini ||
+    state.session?.capabilities.fixedCurrentSnapshotBurst === true && !connectedConfigureBusy);
   const sessionNeedsClose = !state.enabled && state.session?.state === "active";
   const status = state.phase === "observing"
-    ? "Sharing"
+    ? !runtimeLoaded && retainConnectedCapture ? "Sharing paused" : "Sharing"
     : state.phase === "requesting"
       ? "Requesting permission"
       : state.phase === "stopping"
@@ -290,7 +317,7 @@ function CameraScreenPanel({
         <div className="live-perception-toolbar">
           <fieldset>
             <legend>Source</legend>
-            {SOURCES.map((item) => {
+            {sources.map((item) => {
               const available = sourceAvailable(item.id, captureAdapter.capabilities);
               return (
                 <button
@@ -299,17 +326,30 @@ function CameraScreenPanel({
                   aria-pressed={source === item.id}
                   disabled={!available || state.enabled || state.phase === "requesting" || state.phase === "stopping"}
                   title={available ? `Share ${item.label.toLocaleLowerCase()} after Start` : `${item.label} is unavailable in this runtime`}
-                  onClick={() => setSource(item.id)}
+                  onClick={() => {
+                    setSource(item.id);
+                    if (item.id === "microphone" || item.id === "mixed") setDelivery("continuous");
+                  }}
                 >
                   {item.label}
                 </button>
               );
             })}
           </fieldset>
+          {connectedMini ? <fieldset>
+            <legend>Retention</legend>
+            {(["neural", "working"] as const).map(mode => <button type="button" key={mode} aria-pressed={retention === mode}
+              disabled={state.enabled || state.phase === "requesting" || state.phase === "stopping"}
+              title={mode === "working" ? "Temporary activity for this capture only; it is not learned, saved, or sent into Chat" : "Learn from accepted capture into this mind"}
+              onClick={() => setRetention(mode)}>{mode === "working" ? "Working only" : "Neural"}</button>)}
+            {retention === "neural" && delivery === "continuous" ? <small>{usesMicrophone
+              ? "First let this session learn a complete microphone clip using the verified local codec. During an ordinary reply, learning one clip or frame pauses the reply. Choose Resume to continue."
+              : "Learning a camera or screen frame during an ordinary reply pauses that reply at a saved checkpoint. Choose Resume to continue."}</small> : null}
+          </fieldset> : null}
           <fieldset>
             <legend>Sharing mode</legend>
             {(["continuous", "snapshots"] as const).map(mode => <button type="button" key={mode} aria-pressed={delivery === mode}
-              disabled={state.enabled || state.phase === "requesting" || state.phase === "stopping"}
+              disabled={state.enabled || state.phase === "requesting" || state.phase === "stopping" || usesMicrophone && mode === "snapshots"}
               title={mode === "continuous" ? "Share frames continuously within the device resource plan" : "Share only audited snapshots requested by you or the brain"}
               onClick={() => setDelivery(mode)}>{mode === "continuous" ? "Stream" : "Snapshots"}</button>)}
           </fieldset>
@@ -319,7 +359,7 @@ function CameraScreenPanel({
                 type="button"
                 className="is-primary"
                 disabled={!runtimeLoaded || pending || !sourceAvailable(source, captureAdapter.capabilities)}
-                onClick={() => void run((controller) => controller.start(source, plan, "neural", delivery))}
+                onClick={() => void run((controller) => controller.start(source, plan, workingOnly ? "working" : "neural", delivery))}
               >
                 <Icon name="play" size={12} /> Start
               </button>
@@ -334,7 +374,7 @@ function CameraScreenPanel({
                 Cancel request
               </button>
             ) : null}
-            {state.enabled ? <button type="button" disabled={pending || snapshotBusy} onClick={requestSnapshot} title="Capture an audited snapshot burst with the selected resolution">
+            {state.enabled && snapshotAvailable ? <button type="button" disabled={pending || snapshotBusy} onClick={requestSnapshot} title="Capture an audited snapshot burst with the selected resolution">
               <Icon name="image" size={12} /> Snapshot
             </button> : null}
           </div>
@@ -350,14 +390,30 @@ function CameraScreenPanel({
             <fieldset className="camera-screen-quality">
               <legend>Capture priority</legend>
               {CAPTURE_MODES.map((mode) => <button type="button" key={mode} aria-pressed={selectedMode === mode}
-                disabled={pending || state.phase === "requesting" || state.phase === "stopping"}
+                disabled={pending || state.phase === "requesting" || state.phase === "stopping" || state.enabled && (usesMicrophone ||
+                  connectedMini && (workingOnly || state.session?.capabilities.measuredConfigure !== true || connectedConfigureBusy || snapshotBusy))}
                 title={mode === "motion" ? "Prioritize movement and frame rate" : mode === "detail" ? "Prioritize still-image detail" : mode === "auto" ? "Adapt to actual source and device resources" : "Balance detail and movement"}
                 onClick={() => selectMode(mode)}>{mode === "detail" ? "Detail" : titleCase(mode)}</button>)}
             </fieldset>
+            {workingResolution ? <fieldset>
+              <legend>Temporary capture resolution</legend>
+              <div className="live-perception-custom-size">
+                <label><span>Width</span><input inputMode="numeric" placeholder={String(capture?.width ?? "")}
+                  value={temporaryWidth} onChange={event => setTemporaryWidth(event.target.value)} /></label>
+                <span aria-hidden="true">×</span>
+                <label><span>Height</span><input inputMode="numeric" placeholder={String(capture?.height ?? "")}
+                  value={temporaryHeight} onChange={event => setTemporaryHeight(event.target.value)} /></label>
+              </div>
+              <button type="button" disabled={!runtimeLoaded || pending || connectedConfigureBusy || snapshotBusy || !temporaryWidth || !temporaryHeight}
+                onClick={() => void run(controller => controller.requestConfigure({ width: Number(temporaryWidth),
+                  height: Number(temporaryHeight), durationMs: 15_000 }))}>Apply for 15 seconds</button>
+              <small>Uses this same source, priority, and frame rate. Nothing is learned or saved.</small>
+            </fieldset> : null}
             <section className="live-perception-snapshot" aria-labelledby={domId("snapshot-burst-title")}>
               <div>
                 <strong id={domId("snapshot-burst-title")}>Snapshot burst</strong>
-                <small>Native, current, or custom resolution. Each frame is submitted separately.</small>
+                <small>{workingOnly ? "Uses the current resolution for temporary Working-only activity. Nothing is learned or saved." : connectedMini
+                  ? "Uses the current capture resolution. Each frame is submitted separately." : "Native, current, or custom resolution. Each frame is submitted separately."}</small>
               </div>
               <fieldset>
                 <legend>Resolution</legend>
@@ -366,7 +422,7 @@ function CameraScreenPanel({
                     key={resolution}
                     type="button"
                     aria-pressed={resolutionMode === resolution}
-                    disabled={snapshotBusy}
+                    disabled={snapshotBusy || connectedMini && resolution !== "current"}
                     onClick={() => setResolutionMode(resolution)}
                   >
                     {titleCase(resolution)}
@@ -394,7 +450,7 @@ function CameraScreenPanel({
                 <button
                   className="is-primary"
                   type="button"
-                  disabled={!state.enabled || pending || snapshotBusy}
+                  disabled={!state.enabled || !snapshotAvailable || pending || snapshotBusy}
                   onClick={requestSnapshot}
                 >
                   <Icon name="image" size={12} /> Capture burst

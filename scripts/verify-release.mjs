@@ -103,28 +103,22 @@ const iosProject = await readFile(
   "mobile/ios/OmniCompanion.xcodeproj/project.pbxproj",
   "utf8"
 );
-const iosMarketingVersions = [
-  ...iosProject.matchAll(/\bMARKETING_VERSION = ([^;]+);/gu)
-].map((match) => match[1]);
-const iosBuildNumbers = [
-  ...iosProject.matchAll(/\bCURRENT_PROJECT_VERSION = ([^;]+);/gu)
-].map((match) => match[1]);
-requireValue(
-  iosMarketingVersions.length === 2 &&
-    iosMarketingVersions.every((version) => version === packageDocument.version),
-  `Every iOS app configuration must use MARKETING_VERSION ${packageDocument.version}.`
-);
-requireValue(
-  iosBuildNumbers.length === 2 &&
-    iosBuildNumbers.every((build) => build === String(androidVersionCode)),
-  `Every iOS app configuration must use build number ${androidVersionCode} for ${packageDocument.version}.`
-);
-const iosInfo = await readFile("mobile/ios/OmniCompanion/Info.plist", "utf8");
-requireValue(
-  iosInfo.includes("<string>$(MARKETING_VERSION)</string>") &&
+const iosConfigurations = [...iosProject.matchAll(/^\s*[A-F0-9]{24} \/\* (Debug|Release) \*\/ = \{isa = XCBuildConfiguration; buildSettings = \{([^\n]*)\}; name = \1; \};$/gmu)];
+for (const [target, bundle] of [["OmniCompanion", "$(OMNI_IOS_BUNDLE_ID)"], ["OmniScreenBroadcast", "$(OMNI_IOS_BUNDLE_ID).screenbroadcast"]]) {
+  const configurations = iosConfigurations.filter(match => match[2].includes(`PRODUCT_BUNDLE_IDENTIFIER = "${bundle}";`));
+  requireValue(configurations.length === 2 && new Set(configurations.map(match => match[1])).size === 2,
+    `The ${target} iOS target must have one verified Debug and Release configuration.`);
+  for (const [_, name, settings] of configurations) {
+    requireValue(settings.match(/\bMARKETING_VERSION = ([^;]+);/u)?.[1] === packageDocument.version,
+      `${target} ${name} must use MARKETING_VERSION ${packageDocument.version}.`);
+    requireValue(settings.match(/\bCURRENT_PROJECT_VERSION = ([^;]+);/u)?.[1] === String(androidVersionCode),
+      `${target} ${name} must use build number ${androidVersionCode} for ${packageDocument.version}.`);
+  }
+  const iosInfo = await readFile(`mobile/ios/${target}/Info.plist`, "utf8");
+  requireValue(iosInfo.includes("<string>$(MARKETING_VERSION)</string>") &&
     iosInfo.includes("<string>$(CURRENT_PROJECT_VERSION)</string>"),
-  "The iOS bundle must source its marketing and build versions from the verified project settings."
-);
+    `The ${target} bundle must source both versions from its verified project settings.`);
+}
 
 const enginePackage = await readFile("engine/omni_core/__init__.py", "utf8");
 requireValue(
@@ -294,7 +288,7 @@ for (const [path, source] of workflows) {
   );
 }
 for (const [path, runner] of [
-  [".github/workflows/windows.yml", "windows-latest"],
+  [".github/workflows/windows.yml", "windows-2022"],
   [".github/workflows/windows.yml", "windows-11-arm"],
   [".github/workflows/macos.yml", "macos-15-intel"],
   [".github/workflows/macos.yml", "macos-15"],
@@ -371,7 +365,7 @@ for (const [path, jobName] of [
   [".github/workflows/release.yml", "windows"]
 ]) {
   requireArchitecture(path, jobName, "x64", {
-    runner: "windows-latest",
+    runner: "windows-2022",
     node_arch: "x64",
     python_arch: "x64",
     worker_arch: "x64"
@@ -425,6 +419,43 @@ for (const [path, jobName, entries] of [
   for (const [architecture, fields] of entries) {
     requireArchitecture(path, jobName, architecture, fields);
   }
+}
+
+for (const [path, jobName, windows] of [
+  [".github/workflows/windows.yml", "test-and-package", true], [".github/workflows/release.yml", "windows", true],
+  [".github/workflows/linux.yml", "test-and-package", false], [".github/workflows/release.yml", "linux", false]
+]) {
+  const staging = workflowStep(path, jobName, "Build direct Mini CUDA worker sidecar");
+  const guard = staging.match(/^\s*if: (.+)$/mu)?.[1];
+  requireValue(staging.includes("uses: ./.github/actions/stage-mini-cuda-sidecar") &&
+    !staging.includes("profile:") &&
+    (windows ? guard === "matrix.arch == 'x64'" : guard === undefined),
+    `${path} ${jobName} must compile the standard Mini CUDA sidecar on ${windows ? "its Windows x64 lane" : "both native architectures"}.`);
+  const vulkan = workflowStep(path, jobName, "Prepare Mini Vulkan build inputs");
+  requireValue(!/^\s*if:/mu.test(vulkan) && vulkan.includes(windows ? "scripts/stage-mini-vulkan-sdk.py" : "libvulkan-dev libvulkan1 glslang-tools"),
+    `${path} ${jobName} must prepare Mini Vulkan build inputs on both worker targets.`);
+}
+
+for (const [path, jobName, stable] of [
+  [".github/workflows/windows.yml", "test-and-package", false], [".github/workflows/release.yml", "windows", true]
+]) {
+  const producer = workflowJob(path, "windows-arm64-cuda-sidecar"), consumer = workflowJob(path, jobName);
+  const compile = workflowStep(path, "windows-arm64-cuda-sidecar", "Compile RTX Spark Mini CUDA for the x64 worker");
+  const download = workflowStep(path, jobName, "Download same-run Mini CUDA sidecar for Windows ARM64");
+  const adopt = workflowStep(path, jobName, "Select the x64 Mini CUDA stage for the ARM64 package");
+  const source = stable ? "ref: ${{ needs.verify.outputs.commit }}" : "ref: ${{ github.sha }}";
+  const artifact = "name: mini-cuda-worker-for-windows-arm64";
+  const stage = "path: ${{ runner.temp }}/omni-mini-cuda-sidecar";
+  requireValue(producer.includes("runs-on: windows-2022") && producer.includes("architecture: x64") &&
+    producer.includes(source) && (!stable || producer.includes("needs: verify")) &&
+    compile.includes("profile: windows-arm64-spark") && compile.includes("uses: ./.github/actions/stage-mini-cuda-sidecar") &&
+    producer.includes("uses: actions/upload-artifact@") && producer.includes(artifact) && producer.includes(stage) &&
+    producer.includes("if-no-files-found: error") && consumer.includes(source) &&
+    consumer.includes(stable ? "needs: [verify, windows-arm64-cuda-sidecar]" : "needs: windows-arm64-cuda-sidecar") &&
+    download.includes("if: matrix.arch == 'arm64'") && download.includes("uses: actions/download-artifact@") &&
+    !/\b(?:run-id|github-token|repository):/u.test(download) && download.includes(artifact) && download.includes(stage) &&
+    adopt.includes("if: matrix.arch == 'arm64'") && adopt.includes("OMNI_MINI_CUDA_SIDECAR_STAGE=") && adopt.includes("$env:GITHUB_ENV"),
+  `${path} ${jobName} must package the exact same-commit, same-run native x64 RTX Spark sidecar in the ARM64 shell.`);
 }
 
 const desktopPythonContracts = [
@@ -590,7 +621,7 @@ const commitBoundCheckouts = (
   stableRelease.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu) ?? []
 ).length;
 requireValue(
-  commitBoundCheckouts === 6 &&
+  commitBoundCheckouts === 7 &&
     !stableRelease.includes("ref: ${{ needs.verify.outputs.tag }}") &&
     stableRelease.includes("--source-commit") &&
     stableRelease.includes("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}"),
@@ -639,6 +670,15 @@ for (const [path, job] of [
 ]) {
   requireValue(workflowJob(path, job).includes("run: npm run test:python:ci:contracts"),
     `${path} ${job} must run bounded Python source contracts, not full neural test discovery.`);
+}
+for (const [path, job] of [
+  [".github/workflows/windows.yml", "test-and-package"],
+  [".github/workflows/release.yml", "windows"]
+]) {
+  const gate = workflowStep(path, job, "Test native Windows encoded audio without a brain");
+  requireValue(gate.includes("run: python -I scripts/run-windows-live-audio-tests.py") &&
+    !/^\s+(?:if|continue-on-error):/mu.test(gate),
+    `${path} ${job} must require the real Win32 encoded-audio gate for every Windows worker.`);
 }
 const publishJob = workflowJob(".github/workflows/release.yml", "publish");
 requireValue(publishJob.includes("persist-credentials: false") && publishJob.includes("GIT_CONFIG_COUNT=1") &&

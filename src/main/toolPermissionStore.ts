@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import type {
   ToolPermissionLevel,
   ToolPermissionRecord
@@ -19,9 +21,18 @@ export interface ToolPermissionSnapshot {
   records: ToolPermissionRecord[];
 }
 
+/** Data and final synchronous check for a trusted local fork. No receipts,
+ * connection records or external credentials are part of this selection. */
+export interface InstalledForkToolPolicy {
+  readonly records: readonly Readonly<ToolPermissionRecord>[];
+  requireCurrent(publish?: () => void): void;
+}
+
 export interface ToolPermissionMutationOptions {
   requestId: string;
   expectedRevision?: number;
+  /** Synchronous Main-only admission, after CAS and before any policy write. */
+  beforeCommit?: () => void;
 }
 
 interface StoredRequest {
@@ -186,6 +197,50 @@ export class ToolPermissionStore {
     return { revision: instance.revision, records: rows.map((record) => ({ ...record })) };
   }
 
+  captureInstalledForkPolicy(brainId: string): InstalledForkToolPolicy {
+    requireBrainId(brainId);
+    const identity = () => {
+      const directory = lstatSync(this.directory, { bigint: true }), file = lstatSync(this.path, { bigint: true });
+      const selected = realpathSync(this.path);
+      if (!directory.isDirectory() || !file.isFile() || file.nlink !== 1n || selected !== join(realpathSync(this.directory), basename(this.path)))
+        throw new Error("Native fork needs the actual installed tool policy database.");
+      return { path: selected, stamp: [selected, directory.dev, directory.ino, directory.birthtimeNs, file.dev, file.ino, file.birthtimeNs].join("\0") };
+    };
+    const pinned = identity(), changed = () => new Error("Connected Mini Fork's installed parent tool policy changed during staging.");
+    const requireDatabase = () => { if (identity().stamp !== pinned.stamp) throw changed(); };
+    const inspect = (check?: (snapshot: ToolPermissionSnapshot) => void, lock = false): ToolPermissionSnapshot => {
+      requireDatabase();
+      const filename = sqliteFilename(pinned.path);
+      // Only the final synchronous rename borrows the existing DB's short
+      // writer lock. This never creates a policy database or updates a row.
+      const database = lock ? new DatabaseSync(filename.startsWith("file:") ? `${filename}&mode=rw` : `${pathToFileURL(filename).href}?mode=rw`)
+        : new DatabaseSync(filename, { readOnly: true });
+      try {
+        requireDatabase();
+        database.exec(`PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100; BEGIN${lock ? " IMMEDIATE" : ""}`);
+        try {
+          const snapshot = this.snapshot(database, brainId);
+          if (!snapshot) throw new Error("Connected Mini Fork needs its existing installed parent tool policy; saved JSON cannot initialize it.");
+          if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 1 || snapshot.records.some(record =>
+            !Number.isSafeInteger(record.revision) || record.revision! < 1 || record.revision! > snapshot.revision))
+            throw new Error("Connected Mini Fork found an invalid installed parent policy revision.");
+          normalizedRecords(snapshot.records, snapshot.revision); // Validate the same shape accepted by the stock fork initializer.
+          requireDatabase();
+          check?.(snapshot);
+          database.exec("COMMIT"); return snapshot;
+        } catch (error) { database.exec("ROLLBACK"); throw error; }
+      } finally { database.close(); }
+    };
+    const original = inspect(), wire = JSON.stringify(original);
+    return Object.freeze({ records: Object.freeze(original.records.map(record => Object.freeze(record))),
+      requireCurrent(publish?: () => void) {
+        inspect(current => {
+          if (JSON.stringify(current) !== wire) throw changed();
+          if (publish && publish() !== undefined) throw new Error("Tool policy publication must be synchronous.");
+        }, publish !== undefined);
+      } });
+  }
+
   private initializeInTransaction(
     database: DatabaseSync,
     brainId: string,
@@ -300,6 +355,7 @@ export class ToolPermissionStore {
         if (options.expectedRevision !== undefined && options.expectedRevision !== snapshot.revision) {
           throw new Error("Tool permissions changed since this settings view was loaded.");
         }
+        options.beforeCommit?.();
         const existing = snapshot.records.find((record) => record.toolId === toolId);
         if (!existing || existing.level !== level || existing.label !== label) {
           const revision = snapshot.revision + 1;

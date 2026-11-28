@@ -262,12 +262,21 @@ def encode_task_media(brain, selected, *, turn_id=None, cancelled=lambda: False)
     enabled = (brain.config.image_enabled or brain.config.vision_enabled) if modality == "image" else getattr(brain.config, modality + "_enabled")
     if not enabled:
         raise ValueError("this brain's selected native sensory region is disabled")
+    embedded_audio_enabled = modality == "video" and brain.config.audio_enabled
+    bound_windows, regional_modules = {}, ()
+    if getattr(brain, "_mini_connected_mount", None) is not None:
+        from .mini_connected_sensory_windows import mini_sensory_window_binding
+        bound_windows[modality], regional_modules = mini_sensory_window_binding(brain, modality, f"task-media:{modality}:window:")
+        if embedded_audio_enabled:
+            bound_windows["audio"], _ = mini_sensory_window_binding(brain, "audio", "task-media:audio:window:", optional=True)
+            embedded_audio_enabled = bound_windows["audio"] is not None
+    hubs = (brain.modalities, *regional_modules)
+    dimensions, modes = int(brain.config.vsa_dim), {module: module.training for hub in hubs for module in hub.modules()}
     _check(brain, cancelled); verify_task_media_registry(brain, selected)
     # This existing FD owner is format-neutral: it hashes/binds exact bytes and
     # lends the decoder a non-closing view. No web provenance is asserted.
     source = _OwnedTaskMediaSource(brain, {"attachment": attachment, "download": {"sha256": attachment["contentSha256"],
         "mimeType": attachment["mimeType"], "bytes": attachment["bytes"]}}, cancelled)
-    dimensions, modes = int(brain.config.vsa_dim), [(module, module.training) for module in brain.modalities.modules()]
     receipt = {"format": "omni-task-media-perception", "version": 1, "selectionSha256": selected["selectionSha256"],
         "attachmentId": attachment["attachmentId"], "modality": modality, "sourceSha256": source.sha256, "sourceBytes": attachment["bytes"],
         "sourceFrames": 0, "decodedWindows": 0, "wholeInputTraversed": False, "nativeSensory": False,
@@ -287,24 +296,28 @@ def encode_task_media(brain, selected, *, turn_id=None, cancelled=lambda: False)
                             embedding = perceive_native(brain, kind, tensor, live_sequence=kind == "video")
                             if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("attached media returned invalid same-brain sensory activity")
-                            vector = brain._sensory_substrate_vector(embedding, kind, source.sha256).detach().cpu().float().reshape(-1)
-                            if vector.numel() != dimensions or not bool(torch.isfinite(vector).all()):
-                                raise ValueError("attached media sensory projection has invalid dimensions")
-                            position = brain.memory.space.symbol("task-media:%s:window:%d" % (kind, index))
-                            bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
+                            binder = bound_windows.get(kind)
+                            if binder is not None:
+                                bound = binder(embedding, index)
+                            else:
+                                vector = brain._sensory_substrate_vector(embedding, kind, source.sha256).detach().cpu().float().reshape(-1)
+                                if vector.numel() != dimensions or not bool(torch.isfinite(vector).all()):
+                                    raise ValueError("attached media sensory projection has invalid dimensions")
+                                position = brain.memory.space.symbol("task-media:%s:window:%d" % (kind, index))
+                                bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
                             increment = bound * max(1e-6, float(elapsed)) - correction
                             updated = total + increment; correction = (updated - total) - increment; total = updated
                             contributions += 1
                 finally: windows.close()
                 details["wholeInputTraversed"] = True
-            brain.modalities.eval()
+            for hub in hubs: hub.eval()
             with torch.no_grad(), native_parameter_read_only(), pager.activate(cancelled) if pager is not None else nullcontext():
                 windows = (_image_windows(brain, source, receipt, cancelled) if modality == "image" else
                     _audio_windows(brain, source, receipt, cancelled) if modality == "audio" else _video_windows(brain, source, receipt, cancelled))
                 encode(windows, modality, receipt)
                 if modality == "video":
                     receipt["realFrameSequence"] = True; receipt["temporalPadding"] = "none"
-                    if brain.config.audio_enabled:
+                    if embedded_audio_enabled:
                         expected = _video_format(source)
                         try:
                             for _piece in _video_codec_chunks(brain, source, expected, ["-map", "0:a:0", "-t", "0", "-f", "null", "-"],
@@ -323,8 +336,8 @@ def encode_task_media(brain, selected, *, turn_id=None, cancelled=lambda: False)
                     raise ValueError("attached media produced no fully traversed native perception")
                 receipt.update(wholeInputTraversed=True, nativeSensory=True)
                 cue = F.normalize(total.reshape(1, -1), dim=-1)[0]
-            for module, mode in modes: module.training = mode
+            for module, mode in modes.items(): module.training = mode
             yield cue, receipt
     finally:
-        for module, mode in modes: module.training = mode
+        for module, mode in modes.items(): module.training = mode
         source.close()

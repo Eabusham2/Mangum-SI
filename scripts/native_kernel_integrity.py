@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 import stat
 import struct
 
@@ -26,10 +27,18 @@ BASIC_CPU_WORKER_MANIFEST = "basic-cpu-workers-manifest.json"
 BASIC_CPU_WORKER_SOURCE = "basic_radix3_workers.cpp"
 BASIC_CPU_WORKER_STOCK_SOURCE = "basic_radix3.cpp"
 BASIC_CPU_WORKER_FORMAT = "omni-basic-abi3-cpu-workers"
+MINI_LITTLEBIT_STEM = "omni_mini_littlebit_kernel"
+MINI_LITTLEBIT_LIBRARY = MINI_LITTLEBIT_STEM + ".dylib"
+MINI_LITTLEBIT_MANIFEST = "mini-littlebit-manifest.json"
+MINI_LITTLEBIT_SOURCE = "mini_littlebit.cpp"
+MINI_LITTLEBIT_METAL_SOURCES = ("mini_littlebit_metal_host.mm", "mini_littlebit_metal_fp64.metal")
+MINI_LITTLEBIT_FORMAT = "omni-mini-littlebit-native-kernel"
 ZIG_PCM24_LIBRARY = "_native_zig_pcm24.so"
 ZIG_PCM24_RECEIPT = "_native_zig_pcm24.json"
 _CPU_WORKER_FIELDS = frozenset({"format", "version", "abi", "stockAbi", "platform", "architecture",
     "file", "sha256", "sourceSha256", "stockSourceSha256", "machoPayloadVersion", "machoPayloadSha256"})
+_MINI_LITTLEBIT_FIELDS = frozenset({"format", "version", "abi", "platform", "architecture",
+    "file", "sha256", "sourceSha256", "machoPayloadVersion", "machoPayloadSha256"})
 
 
 def vision_pair_present(directory):
@@ -65,7 +74,7 @@ def macho_payload(path, *, raw=None, library_name="omni_packed_kernel.dylib"):
     if library_name not in {"omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib", "omni_basic_radix3_kernel.dylib", "omni_basic_radix3_tables_kernel.dylib",
             "omni_basic_radix3_gains_kernel.dylib", "omni_basic_radix3_convolution_kernel.dylib",
             "omni_vulkan_packed_integer.dylib", "libMoltenVK.dylib", VISION_LIBRARY, SWIGLU_LIBRARY,
-            BASIC_CPU_WORKER_LIBRARY, ZIG_PCM24_LIBRARY}:
+            BASIC_CPU_WORKER_LIBRARY, MINI_LITTLEBIT_LIBRARY, ZIG_PCM24_LIBRARY}:
         raise ValueError("native kernel Mach-O profile is not recognized")
     raw = Path(path).read_bytes() if raw is None else raw
     if len(raw) < 32:
@@ -163,7 +172,7 @@ def finalize_zig_pcm24(module, package_root):
     replacement.replace(receipt)
 
 
-def _profile(abi, *, vision=False, swiglu=False, basic_cpu_workers=False):
+def _profile(abi, *, vision=False, swiglu=False, basic_cpu_workers=False, mini_littlebit=False):
     profiles = {
         1: ("manifest.json", "omni_packed_kernel.dylib", "weighted_ternary.cpp"),
         2: ("ultra-manifest.json", "omni_ultra_packed_kernel.dylib", "ultra_weighted_ternary.cpp"),
@@ -174,6 +183,10 @@ def _profile(abi, *, vision=False, swiglu=False, basic_cpu_workers=False):
     }
     if type(abi) is not int or abi not in profiles:
         raise ValueError("native kernel ABI profile is not recognized")
+    if mini_littlebit:
+        if abi != 1 or vision or swiglu or basic_cpu_workers:
+            raise ValueError("Mini LittleBit requires its separate ABI1 profile")
+        return MINI_LITTLEBIT_MANIFEST, MINI_LITTLEBIT_LIBRARY, MINI_LITTLEBIT_SOURCE
     if basic_cpu_workers:
         if abi != 1 or vision or swiglu:
             raise ValueError("Basic CPU workers require their separate ABI1 companion profile")
@@ -210,18 +223,43 @@ def _basic_cpu_worker_source_agrees(manifest, stock):
         and manifest.get("stockSourceSha256") == hashlib.sha256(stock.read_bytes()).hexdigest())
 
 
+def _mini_littlebit_manifest_agrees(manifest, source):
+    fields = _MINI_LITTLEBIT_FIELDS
+    if "metalSourceSha256" in manifest:
+        paths = tuple(source.with_name(name) for name in MINI_LITTLEBIT_METAL_SOURCES)
+        if (manifest.get("architecture") != "x86_64" or any(
+                path.resolve() != path or not path.is_file() or not 0 < path.stat().st_size <= 65536 for path in paths)
+                or manifest["metalSourceSha256"] != mini_metal_source_sha256(path.read_bytes() for path in paths)):
+            return False
+        fields = fields | {"metalSourceSha256"}
+    return (manifest.keys() == fields and manifest.get("format") == MINI_LITTLEBIT_FORMAT
+        and all(type(manifest.get(key)) is int and manifest[key] == 1
+            for key in ("version", "machoPayloadVersion"))
+        and isinstance(manifest.get("sha256"), str) and re.fullmatch("[a-f0-9]{64}", manifest["sha256"])
+        and not source.is_symlink())
+
+
+def mini_metal_source_sha256(bodies):
+    return hashlib.sha256(b"".join(len(item).to_bytes(8, "big") + item for item in bodies)).hexdigest()
+
+
 def finalize_manifest(module_root, package_root, *, compiled_manifest, abi=1, vision=False, swiglu=False,
-                      basic_cpu_workers=False, check_only=False):
+                      basic_cpu_workers=False, mini_littlebit=False, check_only=False):
+    if mini_littlebit and Path(module_root).absolute() != Path(module_root).resolve(strict=True):
+        raise ValueError("Mini LittleBit package module root cannot be redirected")
     module_root, package_root = Path(module_root).resolve(), Path(package_root).resolve()
     module_root.relative_to(package_root)
     native = module_root / "native"
-    manifest_name, library_name, source_name = _profile(abi, vision=vision, swiglu=swiglu, basic_cpu_workers=basic_cpu_workers)
+    manifest_name, library_name, source_name = _profile(abi, vision=vision, swiglu=swiglu,
+        basic_cpu_workers=basic_cpu_workers, mini_littlebit=mini_littlebit)
     if vision and not vision_pair_present(native):
         raise ValueError("Basic vision forward package has no compiler pair")
     if swiglu and not swiglu_pair_present(native):
         raise ValueError("Standard CPU SwiGLU package has no compiler pair")
     if basic_cpu_workers and not basic_cpu_worker_pair_present(native):
         raise ValueError("Basic CPU worker package has no compiler pair")
+    if mini_littlebit and not _optional_pair_present(native, library_name, manifest_name, "Mini LittleBit"):
+        raise ValueError("Mini LittleBit package has no compiler pair")
     manifest_path = native / manifest_name
     library = native / library_name
     source = module_root / "kernels" / source_name
@@ -230,7 +268,8 @@ def finalize_manifest(module_root, package_root, *, compiled_manifest, abi=1, vi
     paths = (manifest_path, library, source, stock) if vision or swiglu or basic_cpu_workers else (manifest_path, library, source)
     for path in paths:
         path.resolve(strict=True).relative_to(package_root)
-        if not path.is_file() or path == manifest_path and path.is_symlink():
+        if (not path.is_file() or path == manifest_path and path.is_symlink()
+                or mini_littlebit and path.resolve() != path):
             raise ValueError("native kernel package custody requires regular contained files")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (type(manifest) is not dict or type(manifest.get("abi")) is not int or manifest["abi"] != abi or manifest.get("platform") != "darwin"
@@ -238,7 +277,8 @@ def finalize_manifest(module_root, package_root, *, compiled_manifest, abi=1, vi
             or manifest.get("sourceSha256") != hashlib.sha256(source.read_bytes()).hexdigest()
             or vision and (source.is_symlink() or not _vision_source_agrees(manifest, stock))
             or swiglu and (source.is_symlink() or not _swiglu_source_agrees(manifest, stock))
-            or basic_cpu_workers and (source.is_symlink() or not _basic_cpu_worker_source_agrees(manifest, stock))):
+            or basic_cpu_workers and (source.is_symlink() or not _basic_cpu_worker_source_agrees(manifest, stock))
+            or mini_littlebit and not _mini_littlebit_manifest_agrees(manifest, source)):
         raise ValueError("native kernel manifest ABI/source/payload custody is invalid")
     if (set(manifest) != set(compiled_manifest) or any(type(manifest[key]) is not type(value) or manifest[key] != value
             for key, value in compiled_manifest.items() if key != "sha256")):
@@ -264,16 +304,20 @@ def finalize_manifest(module_root, package_root, *, compiled_manifest, abi=1, vi
     return report
 
 
-def checked_compiled_manifest(module_root, *, abi=1, vision=False, swiglu=False, basic_cpu_workers=False, directory=None):
+def checked_compiled_manifest(module_root, *, abi=1, vision=False, swiglu=False,
+                             basic_cpu_workers=False, mini_littlebit=False, directory=None):
     module_root = Path(module_root)
     directory = module_root / "native" if directory is None else Path(directory)
-    manifest_name, library_name, source_name = _profile(abi, vision=vision, swiglu=swiglu, basic_cpu_workers=basic_cpu_workers)
+    manifest_name, library_name, source_name = _profile(abi, vision=vision, swiglu=swiglu,
+        basic_cpu_workers=basic_cpu_workers, mini_littlebit=mini_littlebit)
     if vision and not vision_pair_present(directory):
         raise ValueError("Basic vision forward has no compiler pair")
     if swiglu and not swiglu_pair_present(directory):
         raise ValueError("Standard CPU SwiGLU has no compiler pair")
     if basic_cpu_workers and not basic_cpu_worker_pair_present(directory):
         raise ValueError("Basic CPU worker has no compiler pair")
+    if mini_littlebit and not _optional_pair_present(directory, library_name, manifest_name, "Mini LittleBit"):
+        raise ValueError("Mini LittleBit compiler pair is missing")
     library = directory / library_name
     source = module_root / "kernels" / source_name
     manifest = json.loads((directory / manifest_name).read_text(encoding="utf-8"))
@@ -288,6 +332,7 @@ def checked_compiled_manifest(module_root, *, abi=1, vision=False, swiglu=False,
             or swiglu and (source.is_symlink() or not _swiglu_source_agrees(manifest, module_root / "kernels/weighted_ternary.cpp"))
             or basic_cpu_workers and (source.is_symlink() or not _basic_cpu_worker_source_agrees(
                 manifest, module_root / "kernels" / BASIC_CPU_WORKER_STOCK_SOURCE))
+            or mini_littlebit and not _mini_littlebit_manifest_agrees(manifest, source)
             or manifest.get("sha256") != hashlib.sha256(raw).hexdigest()):
         raise ValueError("compiler-issued native kernel source/payload/full-file custody is invalid")
     return manifest

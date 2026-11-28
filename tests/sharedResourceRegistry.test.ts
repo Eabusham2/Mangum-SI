@@ -33,6 +33,20 @@ afterEach(async () => {
 });
 
 describe("main-owned shared resource declarations", () => {
+  it("issues and retires Mini graph and Vulkan projection grants without enabling general device placement", async () => {
+    const { registry, path } = await fixture();
+    const selection = registry.selectActiveRuntime("mini", GIB, GIB);
+    const db = new DatabaseSync(path); connections.push(db);
+    for (const id of ["graphnpu:intel:0", "vulkan:1234567890abcdef1234567890abcdef"]) {
+      const declaration = { deviceId: id, executionDevice: id, memoryGroupId: "ram:system", ceilingBytes: 128 * 1024 ** 2, sharedWithRam: true };
+      expect(() => registry.declareActiveRuntimeDevices(selection, [declaration])).toThrow();
+      const grant = registry.issueMiniOptionalProjectionGrant(selection, declaration);
+      expect(db.prepare("SELECT execution_device, shared_with_ram FROM active_runtime_devices").get()).toEqual({ execution_device: id, shared_with_ram: 1 });
+      expect(grant.settle("not-written")).toBe(true);
+      expect(db.prepare("SELECT * FROM active_runtime_devices").all()).toEqual([]);
+    }
+  });
+
   it("issues exact main-session accelerator grants without a second unified RAM pool", async () => {
     const { registry, path } = await fixture();
     const selection = registry.selectActiveRuntime("ultra", 32 * GIB, 7 * GIB);
@@ -273,7 +287,7 @@ describe("main-owned shared resource declarations", () => {
     expect(managedWorkerMemoryEnvironment(inherited).OMNI_SHARED_RESOURCE_LEDGER).toBeUndefined();
     expect(() => managedWorkerMemoryEnvironment(inherited, "relative.sqlite3")).toThrow(/absolute trusted path/i);
     const supervisor = readFileSync(resolve("src/main/engineSupervisor.ts"), "utf8");
-    expect(supervisor).toContain("managedWorkerMemoryEnvironment(process.env, this.options.sharedResourceLedgerPath, this.options.memoryOwnerMode, this.options.memoryOwnerBrainId, this.options.memoryOwnerSession)");
+    expect(supervisor.includes("managedWorkerMemoryEnvironment(workerEnvironment, this.options.sharedResourceLedgerPath, this.options.memoryOwnerMode, this.options.memoryOwnerBrainId, this.options.memoryOwnerSession)")).toBe(true);
     expect(supervisor).toMatch(/new EngineSupervisor\(\s*this\.options,\s*"inspection"/u);
   });
 

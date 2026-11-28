@@ -404,6 +404,15 @@ def basic_domain_for_brain(brain):
     """Actual full source only; a component/marker cannot borrow Brain APIs."""
     from .brain import AdaptiveBrain
     if type(brain) is not AdaptiveBrain: return None
+    connected_mini = getattr(brain, "_mini_connected_mount", None)
+    if connected_mini is not None:
+        from .mini_connected_adoption import _Mount
+        from .mini_connected_decoder import MiniConnectedDecoder
+        if (type(connected_mini) is not _Mount or connected_mini.retiring or connected_mini.checkpoint is None
+                or type(brain.decoder) is not MiniConnectedDecoder or connected_mini.checkpoint.decoder is not brain.decoder):
+            raise ValueError("Connected Mini is not the original live LittleBit graph")
+        connected_mini.require_owner()
+        return None  # Its cortex callables are not a Basic packed module forest.
     domain = basic_domain_for_roots(tuple(AdaptiveBrain._trainable_modules(brain)))
     if domain is not None:
         from .basic_native_factory import require_basic_host_ready

@@ -58,6 +58,17 @@ describe("owned incomplete copy custody (fake files, no engine)", () => {
     expect(await custody.pending(targetId)).toBe(false);
     await absent(join(root, targetId, MARKER));
   });
+  it("does not make staged fork metadata visible after its Main publication authority has expired", async () => {
+    const targetId = randomUUID(), custody = new BrainCloneCustody(root);
+    const operation = await custody.begin("source", targetId, "fork");
+    await writeFile(join(root, targetId, "brain.json"), "unpublished fixture data");
+    await expect(operation.complete(async () => { throw new Error("The reviewed pairing expired."); }))
+      .rejects.toThrow("The reviewed pairing expired.");
+    expect(await custody.pending(targetId)).toBe(true);
+    await operation.writerUnwound();
+    expect(await operation.abort()).toMatchObject({ state: "removed" });
+    await absent(join(root, targetId, "brain.json"));
+  });
   it("preserves committed output after a crash between commit and metadata cleanup", async () => {
     const targetId = randomUUID(), custody = new BrainCloneCustody(root);
     await custody.begin("source", targetId, "duplicate"); await writeFile(join(root, targetId, "brain.json"), "complete");

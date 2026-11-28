@@ -13,6 +13,8 @@ const visionLibrary = "omni_basic_radix3_convolution_vision_kernel.dylib";
 const visionManifest = "basic-convolution-vision-manifest.json";
 const basicCpuWorkerLibrary = "omni_basic_radix3_workers_kernel.dylib";
 const basicCpuWorkerManifest = "basic-cpu-workers-manifest.json";
+const miniLittleBitLibrary = "omni_mini_littlebit_kernel.dylib";
+const miniLittleBitManifest = "mini-littlebit-manifest.json";
 const swigluLibrary = "omni_standard_cpu_swiglu.dylib";
 const swigluManifest = "standard-cpu-swiglu-manifest.json";
 
@@ -53,6 +55,13 @@ function checkedFinalization(stdout) {
         !/^[a-f0-9]{64}$/.test(value.sha256 || "") || !/^[a-f0-9]{64}$/.test(value.sourceSha256 || "") ||
         !/^[a-f0-9]{64}$/.test(value.stockSourceSha256 || ""))) {
     throw new Error("macOS Basic CPU worker finalization did not verify its optional compiler pair and both sources");
+  }
+  const miniLittleBit = report.miniLittleBitKernels;
+  if (!Array.isArray(miniLittleBit) || miniLittleBit.length !== 2 || miniLittleBit.some(value =>
+    !["arm64", "x86_64"].includes(value?.architecture) || value.architecture !== miniLittleBit[0]?.architecture ||
+    value.compiledPayloadUnchanged !== true || !/^[a-f0-9]{64}$/.test(value.sha256 || "") ||
+    !/^[a-f0-9]{64}$/.test(value.sourceSha256 || "") || value.sourceSha256 !== miniLittleBit[0]?.sourceSha256)) {
+    throw new Error("macOS Mini LittleBit finalization did not verify both compiler copies");
   }
   const swiglu = report.standardCpuSwiGLU;
   if (swiglu && (typeof swiglu.available !== "boolean" || !Array.isArray(swiglu.copies) ||
@@ -105,9 +114,15 @@ async function createNativeKernelSignOptions(options, { resolveReal = realpath, 
   const hasVision = await completePair(visionLibrary, visionManifest, "Basic vision");
   const hasSwiGLU = await completePair(swigluLibrary, swigluManifest, "Standard CPU SwiGLU");
   const hasBasicCpuWorkers = await completePair(basicCpuWorkerLibrary, basicCpuWorkerManifest, "Basic CPU worker");
+  if (!(await completePair(miniLittleBitLibrary, miniLittleBitManifest, "Mini LittleBit"))) {
+    throw new Error("Mini LittleBit signing requires both complete copies");
+  }
+  const miniCopies = await Promise.all(moduleRoots.map(module => resolveReal(join(module, "native", miniLittleBitLibrary))));
+  if (new Set(miniCopies).size !== moduleRoots.length) throw new Error("Mini LittleBit signing requires distinct library paths");
   const libraries = await Promise.all(["omni_packed_kernel.dylib", "omni_ultra_packed_kernel.dylib", ...basicLibraries,
     ...(hasVision ? [visionLibrary] : []), ...(hasSwiGLU ? [swigluLibrary] : []), ...(hasBasicCpuWorkers ? [basicCpuWorkerLibrary] : [])]
     .flatMap(library => moduleRoots.map(module => resolveReal(join(module, "native", library)))));
+  libraries.push(...miniCopies);
   if (libraries.some(path => !contained(root, path))) throw new Error("Native kernel signer encountered a foreign library root");
   const signedChildren = new Set();
   let rootSeen = false;

@@ -1134,16 +1134,36 @@ def _conversation_training_text(
     return "".join(pieces).strip(), provenance
 
 
+def _strict_connected_jsonl_text(text):
+    if type(text) is not str or not text.strip() or "\x00" in text:
+        raise ValueError("Connected Mini JSONL needs nonempty literal text without NUL characters")
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ValueError("Connected Mini JSONL text is not a valid UTF-8 literal") from None
+
+
 def _training_value(
-    value: Any,
+    value: Any, *, _strict_inline_connected: bool = False,
 ) -> Tuple[str, Dict[str, Any], Optional[str]]:
     """Resolve one structured row into training content and provenance."""
 
     if isinstance(value, str):
+        if _strict_inline_connected:
+            _strict_connected_jsonl_text(value)
         return value, {}, None
     if isinstance(value, Mapping):
         if "messages" in value:
             messages = value.get("messages")
+            if _strict_inline_connected:
+                if type(messages) is not list or not messages:
+                    raise ValueError("Connected Mini JSONL needs original ordered typed dialogue messages")
+                for message in messages:
+                    role = message.get("role") if type(message) is dict else None
+                    if (type(role) is not str or role.strip().lower() not in
+                            {"system", "developer", "user", "human", "assistant", "brain"}):
+                        raise ValueError("Connected Mini JSONL refuses unsupported dialogue roles or values")
+                    _strict_connected_jsonl_text(message.get("content"))
             # A native nested scalar may already have needed a whole-scalar
             # library allocation under explicit admission. Do not add a
             # second giant joined transcript/list of literal target copies,
@@ -1158,6 +1178,9 @@ def _training_value(
                     if size_hint > INLINE_TEXT_BYTES:
                         break
             if size_hint > INLINE_TEXT_BYTES:
+                if _strict_inline_connected:
+                    raise DatasetResourcePause("Connected Mini JSONL dialogue needs an unadmitted target spool",
+                        {"requiredJsonlDialogueBytes": size_hint})
                 lease = TypedDialogueLease()
                 transferred = False
                 try:
@@ -1188,6 +1211,8 @@ def _training_value(
                 finally:
                     if not transferred: lease.close()
             text, dialogue = _conversation_training_text(value.get("messages"))
+            if _strict_inline_connected and len(dialogue["assistantSpans"]) != len(dialogue["dialoguePairs"]):
+                raise ValueError("Connected Mini JSONL assistant messages need their preceding human target context")
             if text:
                 return (
                     text,
@@ -1214,6 +1239,8 @@ def _training_value(
                     **_row_provenance(value, {field_name}), "selectedField": field_name,
                 }, None
             if isinstance(content, str) and content and not content.isspace():
+                if _strict_inline_connected:
+                    _strict_connected_jsonl_text(content)
                 return (
                     content,
                     {
@@ -1225,6 +1252,8 @@ def _training_value(
         normalized_keys = {str(key).strip().lower() for key in value}
         if normalized_keys and normalized_keys.issubset(_METADATA_ONLY_FIELDS):
             return "", _row_provenance(value, set()), "metadata-only row has no trainable content"
+    if _strict_inline_connected:
+        return "", {}, "no recognized literal text or typed dialogue in this row"
     try:
         builder = TextBuilder(clean=True)
         try:
@@ -1327,11 +1356,15 @@ def _structured_record(
     bytes_read: int,
     coverage: DatasetCoverage,
     source_directory: Optional[Path] = None,
+    *,
+    _strict_inline_connected: bool = False,
 ) -> Optional[DatasetRecord]:
     if isinstance(value, Mapping):
         format_value = value.get("format")
         if isinstance(format_value, ColumnarTextValue) and len(format_value.buffer) <= 64:
             format_value = "".join(format_value.chunks())
+        if _strict_inline_connected and format_value in ("omni-teacher-media-pair-1", "omni-speech-pair-1"):
+            raise ValueError("Connected Mini JSONL refuses paired media and secondary asset access")
         if format_value == "omni-teacher-media-pair-1":
             # This is an exact local JSONL contract. Reject malformed typed rows
             # rather than quietly teaching their labels as ordinary text.
@@ -1344,7 +1377,8 @@ def _structured_record(
                     scalar = "".join(scalar.chunks())
                 descriptor[field_name] = scalar
             return _speech_pair_record(descriptor, value.get("text"), name, bytes_read, coverage, source_directory)
-    text, provenance, rejection = _training_value(value)
+    text, provenance, rejection = (_training_value(value, _strict_inline_connected=True)
+                                   if _strict_inline_connected else _training_value(value))
     if rejection is not None:
         coverage.discovered_records += 1
         coverage.processed_bytes += max(0, int(bytes_read))
@@ -1437,88 +1471,113 @@ def _iter_delimited(
     path: Path, delimiter: str, coverage: DatasetCoverage
 ) -> Iterator[DatasetRecord]:
     with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
-        chars = BoundedCharacters(stream)
         with path.open("rb") as prefix:
             bom_bytes = 3 if prefix.read(3) == b"\xef\xbb\xbf" else 0
-        index = 0
-        while True:
-            row_start_bytes = chars.byte_position
-            builder = TextBuilder()
-            builder.write("[")
-            in_quotes = False
-            at_field_start = True
-            field_open = False
-            row_started = False
-            pending = []
-            eof = False
-            def start_field():
-                nonlocal field_open, row_started
-                if not field_open:
-                    builder.write('"')
-                    field_open = True
-                    row_started = True
-            def flush_field():
-                if pending:
-                    write_json_string_piece(builder, "".join(pending))
-                    pending.clear()
-            try:
-                while True:
-                    char = chars.get()
-                    if not char:
-                        eof = True
-                        break
-                    if in_quotes:
-                        if char == '"':
-                            following = chars.get()
-                            if following == '"':
-                                pending.append('"')
-                            else:
-                                in_quotes = False
-                                chars.unread(following)
+        yield from _iter_delimited_stream(stream, path.name, delimiter, coverage, bom_bytes=bom_bytes)
+
+
+def _iter_delimited_stream(
+    stream, name: str, delimiter: str, coverage: DatasetCoverage, *, bom_bytes: int = 0, strict_csv: bool = False
+) -> Iterator[DatasetRecord]:
+    chars = BoundedCharacters(stream)
+    if strict_csv:
+        # A held UTF-8 stream includes the optional prefix; count it in
+        # physical coverage without adding it to the first column's value.
+        first = chars.get()
+        if first == "\ufeff":
+            bom_bytes = 3
+        else:
+            chars.unread(first)
+    index = 0
+    while True:
+        row_start_bytes = chars.byte_position
+        builder = TextBuilder()
+        builder.write("[")
+        in_quotes = False
+        at_field_start = True
+        field_open = False
+        row_started = False
+        pending = []
+        eof = False
+
+        def start_field():
+            nonlocal field_open, row_started
+            if not field_open:
+                builder.write('"')
+                field_open = True
+                row_started = True
+
+        def flush_field():
+            if pending:
+                write_json_string_piece(builder, "".join(pending))
+                pending.clear()
+
+        try:
+            while True:
+                char = chars.get()
+                if not char:
+                    if strict_csv and in_quotes:
+                        raise ValueError("invalid CSV: unterminated quoted field")
+                    eof = True
+                    break
+                if strict_csv and char == "\0":
+                    raise ValueError("invalid CSV: embedded NUL")
+                if in_quotes:
+                    if char == '"':
+                        following = chars.get()
+                        if following == '"':
+                            pending.append('"')
                         else:
-                            pending.append(char)
-                    elif char == delimiter:
-                        start_field()
-                        flush_field()
-                        builder.write('",')
-                        field_open = False
-                        at_field_start = True
-                        # A trailing delimiter means a final empty field.
-                        row_started = True
-                    elif char in {"\r", "\n"}:
-                        if char == "\r":
-                            following = chars.get()
-                            if following != "\n":
-                                chars.unread(following)
-                        break
+                            if strict_csv and following not in ("", delimiter, "\r", "\n"):
+                                raise ValueError("invalid CSV: data after a closing quote")
+                            in_quotes = False
+                            chars.unread(following)
                     else:
-                        start_field()
-                        if at_field_start and char == '"':
-                            in_quotes = True
-                        else:
-                            pending.append(char)
-                        at_field_start = False
-                    if len(pending) >= TEXT_BLOCK_CHARS:
-                        flush_field()
-                if eof and not row_started:
-                    builder.close()
-                    return
-                if row_started:
+                        pending.append(char)
+                elif char == delimiter:
                     start_field()
                     flush_field()
-                    builder.write('"')
-                builder.write("]")
-                payload = builder.finish()
-                index += 1
-                record = _payload_record(payload, "%s#row-%d" % (path.name, index),
-                                         chars.byte_position - row_start_bytes + (bom_bytes if index == 1 else 0), coverage)
-                if record is not None:
-                    yield record
-                if eof:
-                    return
-            except BaseException:
+                    builder.write('",')
+                    field_open = False
+                    at_field_start = True
+                    # A trailing delimiter means a final empty field.
+                    row_started = True
+                elif char in {"\r", "\n"}:
+                    if char == "\r":
+                        following = chars.get()
+                        if following != "\n":
+                            chars.unread(following)
+                    break
+                else:
+                    start_field()
+                    if at_field_start and char == '"':
+                        in_quotes = True
+                    else:
+                        if strict_csv and char == '"':
+                            raise ValueError("invalid CSV: quote in an unquoted field")
+                        pending.append(char)
+                    at_field_start = False
+                if len(pending) >= TEXT_BLOCK_CHARS:
+                    flush_field()
+            if eof and not row_started:
                 builder.close()
-                raise
+                return
+            if row_started:
+                start_field()
+                flush_field()
+                builder.write('"')
+            builder.write("]")
+            payload = builder.finish()
+            index += 1
+            record = _payload_record(payload, "%s#row-%d" % (name, index),
+                                     chars.byte_position - row_start_bytes + (bom_bytes if index == 1 else 0), coverage)
+            if record is not None:
+                yield record
+            if eof:
+                return
+        except BaseException:
+            builder.close()
+            raise
 
 
 def _iter_jsonl(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
@@ -1528,14 +1587,34 @@ def _iter_jsonl(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord
 
 def _iter_jsonl_stream(stream: BinaryIO, name: str, source_directory: Path,
                        coverage: DatasetCoverage, *, start_line: int = 0,
-                       framed_source=None) -> Iterator[DatasetRecord]:
+                       framed_source=None, _strict_inline_connected: bool = False) -> Iterator[DatasetRecord]:
     index = start_line
     accelerated = acceleration_enabled()
+
+    def unique(pairs):
+        seen = {}
+        for key, value in pairs:
+            if key in seen:
+                raise ValueError("Connected Mini JSONL has a duplicate object field")
+            seen[key] = value
+        return seen
+
+    def nonfinite(_value):
+        raise ValueError("Connected Mini JSONL cannot contain nonfinite constants")
+
+    if _strict_inline_connected and (source_directory is not None or start_line != 0 or framed_source is not None):
+        raise ValueError("Connected Mini JSONL needs one original serial held byte stream")
+    record_options = {"_strict_inline_connected": True} if _strict_inline_connected else {}
     while True:
+        if _strict_inline_connected:
+            check_parser_cancellation()
         line = stream.readline(INLINE_TEXT_BYTES + 1)
         if not line:
             break
         index += 1
+        if _strict_inline_connected and len(line) > INLINE_TEXT_BYTES:
+            raise DatasetResourcePause("Connected Mini JSONL row needs an unadmitted parser spool",
+                {"requiredJsonlRowBytesAtLeast": len(line), "inlineJsonlRowBytes": INLINE_TEXT_BYTES})
         if len(line) > INLINE_TEXT_BYTES and not line.endswith(b"\n"):
             # An independent frame is already a sealed exact raw-row spool.
             # Reuse it instead of duplicating a giant record just to decode it.
@@ -1630,14 +1709,21 @@ def _iter_jsonl_stream(stream: BinaryIO, name: str, source_directory: Path,
                 return
             continue
         physical_bytes = len(line)
-        line = line.decode("utf-8-sig" if index == 1 else "utf-8", errors="replace")
+        try:
+            line = line.decode("utf-8-sig" if index == 1 else "utf-8",
+                               errors="strict" if _strict_inline_connected else "replace")
+        except UnicodeDecodeError:
+            raise ValueError("Connected Mini JSONL source requires strict UTF-8") from None
         stripped = line.strip()
         if not stripped:
             coverage.processed_bytes += physical_bytes
             continue
         try:
-            value = json.loads(stripped)
+            value = (json.loads(stripped, object_pairs_hook=unique, parse_constant=nonfinite)
+                     if _strict_inline_connected else json.loads(stripped))
         except json.JSONDecodeError as error:
+            if _strict_inline_connected:
+                raise ValueError("Connected Mini JSONL contains a malformed row") from None
             coverage.processed_bytes += physical_bytes
             coverage.reject(
                 "%s#line-%d" % (name, index),
@@ -1650,7 +1736,10 @@ def _iter_jsonl_stream(stream: BinaryIO, name: str, source_directory: Path,
             physical_bytes,
             coverage,
             source_directory=source_directory,
+            **record_options,
         )
+        if _strict_inline_connected and record is None:
+            raise ValueError("Connected Mini JSONL contains a rejected row")
         if record is not None:
             yield record
 
@@ -3046,6 +3135,14 @@ def _iter_huggingface_manifest(
         )
 
 
+def _pdf_text_pages(reader, before_page=None):
+    for index, page in enumerate(reader.pages):
+        check_parser_cancellation()
+        if before_page is not None:
+            before_page(page)
+        yield index, page.extract_text() or ""
+
+
 def _iter_pdf(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
     try:
         from pypdf import PdfReader
@@ -3054,9 +3151,7 @@ def _iter_pdf(path: Path, coverage: DatasetCoverage) -> Iterator[DatasetRecord]:
             "PDF ingestion requires pypdf from engine/requirements.txt"
         ) from error
     reader = PdfReader(str(path))
-    for index, page in enumerate(reader.pages):
-        check_parser_cancellation()
-        text = page.extract_text() or ""
+    for index, text in _pdf_text_pages(reader):
         record = _record(
             text,
             "%s#page-%d" % (path.name, index + 1),

@@ -574,6 +574,20 @@ class VectorQuantizer(nn.Module):
         return quantized, commitment
 
 
+def _owned_media_trial_random(component, reference, *, integer_high=None):
+    draw = basic_media_random(component, reference, integer_high=integer_high)
+    if draw is not NotImplemented or not hasattr(component.encoder_projection, "owner"):
+        return draw
+    from .mini_native_modalities import mini_media_random
+
+    draw = mini_media_random(component, reference, integer_high=integer_high)
+    if draw is not NotImplemented:
+        return draw
+    from .ultra_native_regional import native_media_random
+
+    return native_media_random(component, reference, integer_high=integer_high)
+
+
 def _codec_token_logits(predicted: torch.Tensor, codebook: PackedTernaryTable) -> torch.Tensor:
     """Project a learned latent onto actual packed-codebook IDs, with no new head."""
     actual_table = isinstance(codebook, PackedTernaryTable)
@@ -582,6 +596,9 @@ def _codec_token_logits(predicted: torch.Tensor, codebook: PackedTernaryTable) -
         if type(codebook) is BasicColumnCodebook:
             require_basic_table(codebook, kind="column-codebook")
             actual_table = True
+        else:
+            from .mini_native_tables import MiniNativeColumnCodebook
+            actual_table = type(codebook) is MiniNativeColumnCodebook
     if (predicted.ndim != 3 or not actual_table or
             predicted.shape[1] != codebook.dimensions):
         raise ValueError("audio codec token projection has incompatible shapes")
@@ -810,12 +827,9 @@ class TinyImageImagination(nn.Module):
         quantized, commitment = self.quantizer(latent)
         timestep = 0.55
         alpha = 1.0 - timestep * 0.72
-        noise = basic_media_random(self, quantized)
+        noise = _owned_media_trial_random(self, quantized)
         if noise is NotImplemented:
-            if hasattr(self.encoder_projection, "owner"):
-                from .ultra_native_regional import native_media_random
-                noise = native_media_random(self, quantized)
-            else: noise = torch.randn_like(quantized)
+            noise = torch.randn_like(quantized)
         noisy = alpha**0.5 * quantized + (1.0 - alpha) ** 0.5 * noise
         predicted_noise = self.denoiser(noisy, idea, timestep=timestep)
         diffusion_loss = F.mse_loss(predicted_noise, noise)
@@ -956,12 +970,9 @@ class TinyAudioCodec(nn.Module):
         # unknown suffix is zero, so predicting its IDs cannot simply copy the
         # target vectors through the noncausal latent transformer.
         length = quantized.shape[-1]
-        prefix_lengths = basic_media_random(self, quantized, integer_high=length)
+        prefix_lengths = _owned_media_trial_random(self, quantized, integer_high=length)
         if prefix_lengths is NotImplemented:
-            if hasattr(self.encoder_projection, "owner"):
-                from .ultra_native_regional import native_media_random
-                prefix_lengths = native_media_random(self, quantized, integer_high=length)
-            else: prefix_lengths = torch.randint(0, length, (quantized.shape[0],), device=latent.device)
+            prefix_lengths = torch.randint(0, length, (quantized.shape[0],), device=latent.device)
         unknown = torch.arange(length, device=latent.device)[None, :] >= prefix_lengths[:, None]
         known = (~unknown).unsqueeze(1)
         predicted_tokens = self.token_generator(quantized.detach() * known, idea, timestep=0.0)
@@ -1160,12 +1171,9 @@ class TinyVideoImagination(nn.Module):
         condition = self._condition(idea)
         timestep = 0.6
         alpha = 1.0 - timestep * 0.7
-        noise = basic_media_random(self, latent)
+        noise = _owned_media_trial_random(self, latent)
         if noise is NotImplemented:
-            if hasattr(self.encoder_projection, "owner"):
-                from .ultra_native_regional import native_media_random
-                noise = native_media_random(self, latent)
-            else: noise = torch.randn_like(latent)
+            noise = torch.randn_like(latent)
         noisy = alpha**0.5 * latent + (1.0 - alpha) ** 0.5 * noise
         predicted_noise = self._evolve(noisy + 0.1 * condition)
         diffusion_loss = F.mse_loss(predicted_noise, noise)
@@ -1296,12 +1304,13 @@ class ModalityHub(nn.Module):
         )
         if hasattr(self.image.encoder_projection, "owner"):
             from .ultra_native_construction import current_ultra_native_construction
-            from .ultra_native_regional import UltraRegionalHeads
-            from .model import ACTION_KINDS
-            self.ultra_regional = UltraRegionalHeads(config.idea_dim, channels, ACTION_KINDS,
-                backend=current_ultra_native_construction())
-            for component in (self.vision, self.image, self.audio, self.video):
-                component.ultra_regional = self.ultra_regional
+            backend = current_ultra_native_construction()
+            if backend is not None:
+                from .ultra_native_regional import UltraRegionalHeads
+                from .model import ACTION_KINDS
+                self.ultra_regional = UltraRegionalHeads(config.idea_dim, channels, ACTION_KINDS, backend=backend)
+                for component in (self.vision, self.image, self.audio, self.video):
+                    component.ultra_regional = self.ultra_regional
 
     def imagination_logits(self, idea: torch.Tensor) -> torch.Tensor:
         return self.imagination_selector(idea)

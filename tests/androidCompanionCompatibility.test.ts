@@ -56,9 +56,10 @@ describe("Android companion current mobile protocol source", () => {
 
   it("keeps queue and typed disposition on suspended, detached, steered, native-stop, and failures", () => {
     const finish = section(activity, "    private fun finishChat", "    private fun stopCurrentTurn");
-    expect(finish).toContain('turnOutcome in setOf("suspended", "detached", "steered")');
+    expect(finish).toContain('if (pendingToolReviews.isNotEmpty() && turnOutcome == null) turnOutcome = "approval-required"');
+    expect(finish).toContain('turnOutcome in setOf("suspended", "detached", "steered", "approval-required")');
     expect(finish).toContain("error == null && !stopWasRequested && !wasCancelled");
-    expect(finish).toContain('"native-stop"');
+    expect(finish).toContain('turnOutcome !in setOf("suspended", "detached", "native-stop", "stopped", "cancelled", "steered", "approval-required")');
     expect(finish).toContain("next.brainId == completedBrainId && selectedBrain?.id == completedBrainId");
     expect(activity).toContain('frame.generationEnd in setOf("native-stop", "stopped", "cancelled")');
     expect(activity).toContain("private data class QueuedMessage(val brainId: String, val text: String)");
@@ -80,7 +81,8 @@ describe("Android companion current mobile protocol source", () => {
     expect(activity).toContain("client === gateway && activeBrainId == brain.id && activeTurnId == turnId");
     expect(activity).toContain("generation != historyGeneration");
     expect(activity).toContain("if (client == null || brain.readiness != \"ready\" || historyLoading) return");
-    expect(activity).toContain("if (client !== gateway || selectedBrain?.id != brain.id || !learningActive) return@post");
+    const learning = section(activity, "    private fun uploadFile(", "    private fun metadata(");
+    expect(learning).toContain("if (client !== gateway || selectedBrain?.id != brainId || !learningActive) return@post");
   });
 
   it("Learn accepts archive/skill MIME types and never relabels ingestion as confirmed weight changes", () => {

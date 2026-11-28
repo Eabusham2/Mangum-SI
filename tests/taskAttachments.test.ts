@@ -37,6 +37,17 @@ describe("plain current-task attachments", () => {
     return { root, repository, brain, attachments: new TaskAttachmentService(repository) };
   }
 
+  it("keeps browser microphone WebM in the audio attachment lane", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-task-audio-container-"));
+    roots.push(root);
+    const file = join(root, "microphone.weba");
+    await writeFile(file, Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const store = new TaskAttachmentStore(root, "synthetic-owner");
+    await expect(store.stagePaths("audio-fixture", [{ path: file }], "files")).resolves.toMatchObject([
+      { kind: "audio", mimeType: "audio/webm", displayName: "microphone.weba", state: "staged" }
+    ]);
+  });
+
   it("stages exact bytes without learning, binds one immutable task set, and pages reads", async () => {
     const fixture = await harness("Attachment boundaries");
     const source = join(fixture.root, "private-note.txt");

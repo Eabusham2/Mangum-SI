@@ -27,7 +27,7 @@ export function regionalExecutionDeviceChoices(devices: ResourceDevice[], settin
     const allocationEnabled = settings?.allocations.some(value => value.deviceId === device.id && value.enabled) ?? false;
     if ((device.backend === "cpu" || device.backend === "mps") && device.nativeComputeSupported) return [{ device, mode: "native" as const,
       allocationEnabled, label: `${device.label} · ${device.backend === "mps" ? "Metal native" : "CPU native"} · allocation ${allocationEnabled ? "enabled" : "will be enabled"}` }];
-    if (device.backend === "cuda") return [{ device, mode: "packed-cpu-tile-fallback" as const, allocationEnabled,
+    if (device.backend === "cuda" && !device.miniCudaDirect) return [{ device, mode: "packed-cpu-tile-fallback" as const, allocationEnabled,
       label: `${device.label} · packed CPU-tile fallback · allocation ${allocationEnabled ? "enabled" : "will be enabled"}` }];
     return [];
   });

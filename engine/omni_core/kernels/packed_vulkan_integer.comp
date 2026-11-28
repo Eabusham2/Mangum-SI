@@ -10,9 +10,46 @@ layout(local_size_x = OMNI_VK_THREADS) in;
 layout(set=0, binding=0, std430) buffer Bytes { uint word[]; } data;
 layout(push_constant) uniform Geometry { uint rows; uint columns; uint flags; } tile;
 shared int partial[OMNI_VK_THREADS];
+shared uvec2 mini_partial[OMNI_VK_THREADS];
 
 uint byte_at(uint base, uint at) {
     return (data.word[base + at / 4u] >> ((at % 4u) * 8u)) & 255u;
+}
+
+uvec2 add_words(uvec2 a, uvec2 b) {
+    uint low = a.x + b.x;
+    return uvec2(low, a.y + b.y + uint(low < a.x));
+}
+
+void mini_dot(uint group, uint sample_index, uint row, uint lane) {
+    // The host proves all FP64 prefixes exactly representable as signed
+    // fixed-point units. Preserve those integers with two 32-bit words.
+    uvec2 value = uvec2(0);
+    for (uint column = lane; column < tile.columns; column += OMNI_VK_THREADS) {
+        uint bit_index = data.word[OMNI_VK_STATES_WORD + row] + column;
+        uint sign = (byte_at(OMNI_VK_SIGNS_WORD,
+            row * (OMNI_VK_COLUMNS / 4u) + bit_index / 8u) >> (bit_index % 8u)) & 1u;
+        uint at = OMNI_VK_INPUT_WORD + (sample_index * OMNI_VK_MINI_COLUMNS + column) * 2u;
+        uvec2 input_value = uvec2(data.word[at], data.word[at + 1u]);
+        if (sign == 0u) {
+            input_value.x = 0u - input_value.x;
+            input_value.y = ~input_value.y + uint(input_value.x == 0u);
+        }
+        value = add_words(value, input_value);
+    }
+    mini_partial[lane] = value;
+    barrier();
+    for (uint step = OMNI_VK_THREADS / 2u; step != 0u; step /= 2u) {
+        if (lane < step) mini_partial[lane] = add_words(mini_partial[lane], mini_partial[lane + step]);
+        barrier();
+    }
+    if (lane == 0u) {
+        uint at = OMNI_VK_OUTPUT_WORD + group * 2u;
+        uvec2 result = mini_partial[0];
+        if ((tile.flags & 2u) == 0u) result = add_words(uvec2(data.word[at], data.word[at + 1u]), result);
+        data.word[at] = result.x;
+        data.word[at + 1u] = result.y;
+    }
 }
 
 void main() {
@@ -20,6 +57,10 @@ void main() {
     uint sample_index = group / tile.rows;
     uint row = group % tile.rows;
     uint lane = gl_LocalInvocationID.x;
+    if ((tile.flags & OMNI_VK_MINI_FLAG) != 0u) {
+        mini_dot(group, sample_index, row, lane);
+        return;
+    }
     int value = 0;
     for (uint column = lane; column < tile.columns; column += OMNI_VK_THREADS) {
         uint code = (byte_at(OMNI_VK_SIGNS_WORD,

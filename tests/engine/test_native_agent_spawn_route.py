@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import re
 import unittest
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -22,8 +23,9 @@ def extracted_route():
     branch = copy.deepcopy(selected)
     branch.orelse = []
     boundary = source.with_name("best_work_boundary.py")
-    bindings = {"_DEFERRED_HANDOFF", "_DEFERRED_START", "_NATIVE_START_ARGUMENTS"}
-    functions = {"best_work_deferred_handoff_scope", "best_work_deferred_protocol", "best_work_deferred_start_enabled"}
+    bindings = {"_DEFERRED_HANDOFF", "_DEFERRED_START", "_CONNECTED_MINI_SPAWN", "_NATIVE_SPAWN_SOURCE", "_NATIVE_START_ARGUMENTS"}
+    functions = {"best_work_deferred_handoff_scope", "best_work_deferred_protocol", "best_work_deferred_start_enabled",
+                 "best_work_deferred_action_enabled"}
     protocol_nodes = [node for node in ast.parse(boundary.read_text()).body
                       if (isinstance(node, ast.FunctionDef) and node.name in functions)
                       or (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in bindings
@@ -44,7 +46,7 @@ def extracted_route():
     )
     function = scaffold.body[0]
     function.body.extend([InlineBoundaryImport().visit(branch), ast.Return(value=ast.Name(id="actions", ctx=ast.Load()))])
-    namespace = {"contextmanager": contextmanager, "ContextVar": ContextVar}
+    namespace = {"contextmanager": contextmanager, "ContextVar": ContextVar, "re": re}
     exec(compile(ast.Module(body=protocol_nodes, type_ignores=[]), str(boundary), "exec"), namespace)
     exec(compile(ast.fix_missing_locations(scaffold), str(source), "exec"), namespace)
     return namespace["route"]
@@ -154,6 +156,16 @@ class NativeAgentSpawnRouteTests(unittest.TestCase):
                              {"agent.fork": {"start"}}, [], "Inspect the crash")
         self.assertEqual(actions[0]["action"], "start")
         self.assertEqual(materialize.call_args.kwargs["action"], "start")
+
+    def test_connected_mini_accepts_an_exact_saved_alternate_spawn_source(self):
+        can_defer = self.route.__globals__["best_work_deferred_action_enabled"]
+        for identifier, allowed in (("existing-agent42", True), ("sidechat-temporary", False),
+                                    ("../another-owner", False), (None, False)):
+            with self.subTest(identifier=identifier):
+                action = {"kind": "agent", "toolId": "agent.fork", "action": "spawn",
+                          "arguments": {"objective": "Continue their work", "forkFromAgentId": identifier}}
+                self.assertIs(can_defer(action, spawn=True, start=False, connected_mini_spawn=True), allowed)
+                self.assertFalse(can_defer(action, spawn=False, start=True, connected_mini_spawn=True))
 
     def test_no_enabled_route_cannot_invent_a_fork(self):
         materialize = Mock(return_value=None)

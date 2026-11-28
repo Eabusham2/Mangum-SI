@@ -68,6 +68,22 @@ afterEach(async () => {
 });
 
 describe("independent external agents", () => {
+  it("stops the exact active helper even when its launch crosses the stop queue", async () => {
+    const f = await fixture(), saving = deferred<void>(), release = deferred<void>(), checkedStop = deferred<void>();
+    let count = 0;
+    f.config.uuid = () => `synthetic-${++count}`;
+    vi.mocked(f.config.admitWrite).mockImplementationOnce(async () => { saving.resolve(); await release.promise; });
+    vi.mocked(f.model.turn).mockImplementation((_input, signal) => abortable(new Promise<never>(() => {}), signal));
+    const starting = f.service.start("parent-a", { requestId: "start-held", objective: "Fixture goal" });
+    await saving.promise;
+    const stopping = f.service.cancel("parent-a", "external-synthetic-1", async () => { checkedStop.resolve(); });
+    await checkedStop.promise;
+    release.resolve();
+    await starting;
+    expect((await stopping).state).toBe("cancelled");
+    expect(f.service.activeCount("parent-a")).toBe(0);
+  });
+
   it("rolls the oldest completed exchange out of model context after an exact context-limit rejection", async () => {
     const ContextOverflow = (agentProtocol as unknown as { ExternalAgentContextOverflow?: new () => Error }).ExternalAgentContextOverflow;
     const f = await fixture();

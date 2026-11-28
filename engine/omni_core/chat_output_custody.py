@@ -1019,11 +1019,43 @@ class ChatOutputDeliveryPending(RuntimeError):
         super().__init__("committed chat result retains its original delivery: " + type(cause).__name__ + ": " + str(cause)[:256])
 
 
+class _ConnectedMiniSelectedOutput:
+    """A new delivery of an existing selected result; no live cursor or effects."""
+
+    def __init__(self, key, scope, result):
+        from .mini_connected_application_state import mini_connected_completed_turn_rows
+
+        require_chat_output_request(scope)
+        mount = getattr(scope.brain, "_mini_connected_mount", None)
+        if (key is not _KEY or mount is None or scope.execution_id is not None or scope.permit is not None
+                or scope.root is not scope.brain or scope.result is not None or type(result) is not dict
+                or result.get("brainId") != scope.brain_id or result.get("turnCommitted") is not True
+                or result.get("idempotentCompletion") is not True or result.get("actions") != []):
+            raise ValueError("Connected Mini output retry needs its original selected receipt")
+        receipt = result.get("turnReceipt")
+        if (type(receipt) is not dict or receipt.get("turnId") != scope.turn_id
+                or receipt.get("inputSha256") != scope.input_sha256):
+            raise ValueError("Connected Mini output retry changed its exact observed input identity")
+        expected = mini_connected_completed_turn_rows(scope.brain, receipt)
+        if tuple(result.get(name) for name in ("humanMessage", "message", "trace")) != expected:
+            raise ValueError("Connected Mini output retry changed its original selected native payload")
+        self.scope, self.result = scope, result
+        self.finalization_cursor = self.lease = None
+        self.active, self.allocated, self.yielded = True, True, False
+        _PERMITS.add(self)
+        scope.permit, scope.result = self, result
+
+
+def retain_connected_mini_selected_output(scope, result):
+    return _ConnectedMiniSelectedOutput(_KEY, scope, result)
+
+
 class ChatOutputCustodian:
     """Actual root result/body, retained until Main's durable host receipt."""
     def __init__(self, key, scope, result):
         require_chat_output_request(scope)
-        if (key is not _KEY or type(scope.permit) is not ChatOutputMaterializationPermit or scope.permit not in _PERMITS
+        if (key is not _KEY or type(scope.permit) not in (ChatOutputMaterializationPermit, _ConnectedMiniSelectedOutput)
+                or scope.permit not in _PERMITS
                 or not scope.permit.allocated or scope.permit.result is not result or scope.result is not result
                 or type(result) is not dict or result.get("brainId") != scope.brain_id or result.get("turnCommitted") is not True
                 or scope.custodian is not None or "chatDelivery" in result or scope.engine_path is None):
@@ -1088,7 +1120,7 @@ class ChatOutputCustodian:
     def _root_proof(self):
         self._open(self.engine_path.parent, True); self._open(self.engine_path, True)
         parent_path, ledger_path = self.engine_path / "brain.json", self.engine_path / "conversation.sqlite3"
-        descriptor = self._open(parent_path); self._open(ledger_path)
+        descriptor = self._open(parent_path)
         count = os.fstat(descriptor).st_size
         if self.parent_lease is None: self.parent_lease = self._reserve(1048576 + count * 48, "ordinary committed output selected-parent proof")
         self._require_files()
@@ -1102,6 +1134,26 @@ class ChatOutputCustodian:
         metadata = json.loads(raw, object_pairs_hook=unique)
         if type(metadata) is not dict or metadata.get("brain_id") != self.brain_id or _canonical(metadata) != raw:
             raise ValueError("chat selected root parent is not the actual canonical commit")
+        mount = getattr(self.brain, "_mini_connected_mount", None)
+        if mount is not None:
+            from .mini_connected_application_state import mini_connected_completed_turn_rows, validate_application_state
+            from .mini_creation_origin import _owned_file
+
+            root_sha = hashlib.sha256(raw).hexdigest()
+            receipt = self.result.get("turnReceipt")
+            if (self.scope.execution_id is not None or root_sha != mount.root_sha256 or metadata != mount.checkpoint.selected_root
+                    or type(receipt) is not dict or receipt.get("turnId") != self.scope.turn_id
+                    or receipt.get("inputSha256") != self.scope.input_sha256):
+                raise ValueError("Connected Mini output lost its exact selected turn scope")
+            image = validate_application_state(metadata.get("applicationState"))["conversation"]
+            self._open(_owned_file(self.engine_path, image["path"]))
+            human, message, trace = mini_connected_completed_turn_rows(self.brain, receipt)
+            if (tuple(self.result.get(key) for key in ("humanMessage", "message", "trace")) != (human, message, trace)
+                    or any(self.result.get(key) != message.get("content") for key in ("text", "response", "content"))):
+                raise ValueError("Connected Mini result differs from the selected native conversation")
+            self._require_files()
+            return root_sha, hashlib.sha256(_canonical(receipt)).hexdigest()
+        self._open(ledger_path)
         receipts = [item for item in metadata.get("completed_chat_turns", []) if type(item) is dict
             and item.get("turnId") == self.scope.turn_id and item.get("inputSha256") == self.scope.input_sha256]
         receipt = self.result.get("turnReceipt")

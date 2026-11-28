@@ -30,7 +30,8 @@ export interface BrainCloneOperationBinding {
 export interface BrainCloneRemovalBinding extends BrainCloneOperationBinding { readonly accountingOperationId?: string; }
 export interface BrainCloneAbortResult { readonly state: "published" | "removed" | "retained"; }
 type HandleOperations = {
-  binding: Readonly<BrainCloneOperationBinding>; validate(): Promise<void>; complete(): Promise<void>; abort(): Promise<Readonly<BrainCloneAbortResult>>;
+  binding: Readonly<BrainCloneOperationBinding>; validate(): Promise<void>;
+  complete(beforePublication?: () => Promise<void>): Promise<void>; abort(): Promise<Readonly<BrainCloneAbortResult>>;
   writerUnwound(): Promise<void>; referenceAccounting(operationId: string): Promise<void>; expectPublication(sha256: string): Promise<void>;
 };
 const handles = new WeakMap<BrainCloneHandle, HandleOperations>();
@@ -45,7 +46,9 @@ export class BrainCloneHandle {
   }
   binding(): Readonly<BrainCloneOperationBinding> { requireBrainCloneHandle(this); return handles.get(this)!.binding; }
   async validate(): Promise<void> { requireBrainCloneHandle(this); await handles.get(this)!.validate(); }
-  async complete(): Promise<void> { requireBrainCloneHandle(this); await handles.get(this)!.complete(); }
+  async complete(beforePublication?: () => Promise<void>): Promise<void> {
+    requireBrainCloneHandle(this); await handles.get(this)!.complete(beforePublication);
+  }
   async abort(): Promise<Readonly<BrainCloneAbortResult>> { requireBrainCloneHandle(this); return handles.get(this)!.abort(); }
   async writerUnwound(): Promise<void> { requireBrainCloneHandle(this); await handles.get(this)!.writerUnwound(); }
   async referenceAccounting(operationId: string): Promise<void> { requireBrainCloneHandle(this); await handles.get(this)!.referenceAccounting(operationId); }
@@ -153,11 +156,14 @@ async function syncDirectory(path: string): Promise<void> {
   const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try { await file.sync(); } finally { await file.close(); }
 }
-async function publish(path: string, value: unknown, stagingDirectory: string): Promise<void> {
+async function publish(path: string, value: unknown, stagingDirectory: string, beforePublication?: () => Promise<void>): Promise<void> {
   const temporary = join(stagingDirectory, `.record-${randomUUID()}.tmp`);
   const file = await open(temporary, "wx", 0o600);
   try { await file.writeFile(JSON.stringify(value)); await file.sync(); } finally { await file.close(); }
-  try { await rename(temporary, path); await syncDirectory(stagingDirectory); }
+  try {
+    if (beforePublication) await beforePublication();
+    await rename(temporary, path); await syncDirectory(stagingDirectory);
+  }
   finally { await unlink(temporary).catch(error => { if (!missing(error)) throw error; }); }
 }
 function live(pid: number): boolean {
@@ -337,7 +343,7 @@ export class BrainCloneCustody {
         const selected = await current();
         if (!selected.writerUnwound) { record = { ...selected, writerUnwound: true }; await publish(path, record, paths.directory); }
       }),
-      complete: () => serial(async () => {
+      complete: beforePublication => serial(async () => {
         if (settled === "published") return;
         if (settled === "removed") throw new Error("Removed installation cannot be published.");
         const selected = await current();
@@ -347,7 +353,8 @@ export class BrainCloneCustody {
           throw new Error("Import publication requires its exact final-document selector before completion.");
         if (selected.expectedFinalDocumentSha256 && await documentSha(target) !== selected.expectedFinalDocumentSha256)
           throw new Error("Installation final document differs from its publication selector.");
-        record = { ...selected, phase: "complete" }; await publish(path, record, paths.directory); settled = "published";
+        const completed = { ...selected, phase: "complete" as const };
+        await publish(path, completed, paths.directory, beforePublication); record = completed; settled = "published";
         await this.cleanup(record, paths.directory, true).catch(error => this.options.warning?.(error));
       }),
       abort: () => serial(async () => {

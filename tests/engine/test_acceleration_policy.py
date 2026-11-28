@@ -12,6 +12,7 @@ class AccelerationPolicyTests(unittest.TestCase):
     def setUp(self):
         self.worker = SimpleNamespace(
             worker_role="neural", brains={}, _cleanup_expired_inline_generations=lambda: None,
+            _brain_id=Worker._brain_id,
             methods={"fixture": lambda params, _id: (acceleration_enabled(), params)},
         )
 

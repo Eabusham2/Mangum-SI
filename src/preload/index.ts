@@ -191,6 +191,7 @@ const api: OmniApi = {
     get: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.get),
     check: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.check),
     download: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.download),
+    savePackage: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.savePackage),
     install: () => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.install),
     setAutomatic: (enabled: boolean) => invoke<import("../shared/desktopUpdates").DesktopUpdateState>(IPC.desktopUpdates.setAutomatic, enabled),
     onChanged: (listener: (state: import("../shared/desktopUpdates").DesktopUpdateState) => void) => {

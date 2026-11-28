@@ -2,7 +2,6 @@
 import ast
 import base64
 import binascii
-import contextvars
 import hashlib
 import importlib.util
 import sys
@@ -14,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ENGINE = (Path(__file__).resolve().parents[2] / "engine")
+SENSORY_FIXTURE_PACKAGE = "owned_sensory_stdlib_fixture"
 
 
 def load(name):
@@ -34,19 +34,20 @@ worker = load("worker_live_sensory")
 def core_stdlib(name):
     # Load only reviewed, stdlib-only helpers without importing omni_core's
     # neural package initializer. Their real functions remain under test.
-    package_name = "owned_sensory_stdlib_fixture"
-    if package_name not in sys.modules:
-        package = types.ModuleType(package_name)
+    if SENSORY_FIXTURE_PACKAGE not in sys.modules:
+        package = types.ModuleType(SENSORY_FIXTURE_PACKAGE)
         package.__path__ = [str(ENGINE / "omni_core")]
-        sys.modules[package_name] = package
-    return importlib.import_module(package_name + "." + name)
+        sys.modules[SENSORY_FIXTURE_PACKAGE] = package
+    return importlib.import_module(SENSORY_FIXTURE_PACKAGE + "." + name)
 
 
 quiet_wait = core_stdlib("chat_self_wait")
 ponder_frontier = core_stdlib("ponder_frontier")
+reply_planner = core_stdlib("reply_execution_planner")
+world_scheduler = core_stdlib("whole_path_scheduler")
 
 
-def extracted(path, name, namespace):
+def extracted(path, name, namespace, *, definition=ast.FunctionDef):
     # These deliberately non-Basic/non-connected scalar fixtures have no
     # native custody scope. Supply the actual extraction's newer dependency,
     # not a fabricated production owner or a changed runtime assertion.
@@ -56,11 +57,26 @@ def extracted(path, name, namespace):
     namespace.setdefault("self_wait_requested", quiet_wait.self_wait_requested)
     namespace.setdefault("NativePonderSuspended", ponder_frontier.NativePonderSuspended)
     tree = ast.parse((ENGINE / path).read_text())
-    node = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name)
+    node = next(node for node in ast.walk(tree) if isinstance(node, definition) and node.name == name)
     node.decorator_list = []
     code = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], node], type_ignores=[])
     exec(compile(ast.fix_missing_locations(code), str(path), "exec"), namespace)
     return namespace[name]
+
+
+@contextmanager
+def observation_callback_fixture():
+    # Only the real exception type is needed from offload; importing that
+    # whole module would load torch. The inbox and world wrapper run unchanged.
+    offload = types.ModuleType(SENSORY_FIXTURE_PACKAGE + ".offload")
+    offload.NeuralStateResourcePause = extracted(
+        "omni_core/offload.py", "NeuralStateResourcePause", {}, definition=ast.ClassDef)
+    with patch.dict(sys.modules, {offload.__name__: offload}):
+        inbox = core_stdlib("chat_tool_observation")
+        callback = extracted("omni_core/brain.py", "_generation_observation_callback", {
+            "__package__": SENSORY_FIXTURE_PACKAGE, "__name__": SENSORY_FIXTURE_PACKAGE + "._extracted",
+            "NeuralStateResourcePause": offload.NeuralStateResourcePause})
+        yield callback, inbox
 
 
 class Lease:
@@ -148,6 +164,21 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(lease.releases, 1)
         self.assertEqual(len(self.responses), 1)
 
+    def test_ordinary_snapshot_reservation_cannot_be_consumed_or_overtaken_by_generic_drain(self):
+        first = self.request(modality="video", settings={"observationControlId": "active-burst", "burstIndex": 0})
+        frame, holding = Lease(), Lease()
+        reserved = self.inbox.offer(first, frame, self.binding, ordinary_snapshot=True)
+        self.inbox.offer(self.request(sequence=2), holding, self.binding)
+        self.assertFalse(self.inbox.has_pending())
+        self.assertIsNone(self.inbox.take())
+        self.assertIs(self.inbox.take_ordinary_snapshot(), reserved)
+        self.inbox.finish(reserved, result={"accepted": True})
+        self.assertTrue(self.inbox.has_pending())
+        self.assertIsNone(self.inbox.take_ordinary_snapshot())
+        self.inbox.close()
+        self.assertEqual((frame.releases, holding.releases), (1, 1))
+        self.assertEqual(self.responses[-1]["error"]["code"], -32800)
+
     def test_unadmitted_or_cross_owner_requests_cannot_enter(self):
         with self.assertRaisesRegex(ValueError, "ordinary admitted RAM"):
             self.inbox.offer(self.request(), None, self.binding)
@@ -209,18 +240,13 @@ class HandoffTests(unittest.TestCase):
         return host, host.open_live_sensory(("brain", "turn"), "rpc")
 
     def barrier(self):
-        self.private = contextvars.ContextVar("synthetic-private-operation", default=False)
-        namespace = {"contextmanager": contextmanager, "PRIVATE_OPERATION": self.private,
-            "_WORLD_BARRIER": contextvars.ContextVar("synthetic-world-depth", default=0)}
-        actual = contextmanager(extracted("omni_core/whole_path_scheduler.py", "world_effect_barrier", namespace))
-        module = types.ModuleType("omni_core.whole_path_scheduler")
-        module.world_effect_barrier = actual
+        self.private = world_scheduler.PRIVATE_OPERATION
         parent = types.ModuleType("omni_core"); parent.__path__ = []
         activity = types.ModuleType("omni_core.ultra_app_activity")
         activity.native_activity_call = lambda _owner, method, *args, **kwargs: method(*args, **kwargs)
         connected = types.ModuleType("omni_core.standard_connected_runtime")
         connected.connected_standard_routes = lambda _decoder: False
-        return patch.dict(sys.modules, {"omni_core": parent, "omni_core.whole_path_scheduler": module,
+        return patch.dict(sys.modules, {"omni_core": parent, "omni_core.whole_path_scheduler": world_scheduler,
             "omni_core.ultra_app_activity": activity, "omni_core.standard_connected_runtime": connected})
 
     def test_actual_control_and_conditioning_callback_defer_ack_until_owner_integration(self):
@@ -244,9 +270,8 @@ class HandoffTests(unittest.TestCase):
             def __call__(self): return []
             def live_sensory_conditioning(self, current, step, episode):
                 return host.drain_live_sensory(inbox, brain, brain, current, step, episode)
-        callback_factory = extracted("omni_core/brain.py", "_generation_observation_callback", {})
-        with self.barrier():
-            result = callback_factory(object(), Provider(), "real-current-episode")(3, 9)
+        with self.barrier(), observation_callback_fixture() as (callback_factory, _):
+            result = callback_factory(object(), reply_planner.world_callback(Provider()), "real-current-episode")(3, 9)
         self.assertEqual(result["memoryBias"], 10)
         self.assertEqual(brain.assert_episode, "real-current-episode")
         self.assertEqual(order, ["actual-inert-conditioner"])
@@ -273,16 +298,27 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(lease.releases, 1)
 
     def test_failed_sensory_admission_releases_already_dequeued_tool_observation_leases(self):
-        released = []
-        observation = types.SimpleNamespace(release=lambda: released.append(True))
-        class Provider:
-            def __call__(self): return [observation]
-            def live_sensory_conditioning(self, *_):
-                raise worker.LiveSensoryIntegrationFailed("inert actual-owner admission failure")
-        factory = extracted("omni_core/brain.py", "_generation_observation_callback", {})
-        with self.assertRaises(worker.LiveSensoryIntegrationFailed):
-            factory(object(), Provider(), "episode")(3, 0)
-        self.assertEqual(released, [True])
+        lease = Lease()
+        def fail_live_conditioning(*_):
+            raise worker.LiveSensoryIntegrationFailed("inert actual-owner admission failure")
+        with observation_callback_fixture() as (factory, tool):
+            inbox = tool.ChatToolObservationInbox("brain", "turn", lambda _bytes: True)
+            action_id = "a" * 32
+            inbox.register(action_id, {"kind": "tool", "toolId": "system.files", "action": "read"})
+            payload = '{"outputPresent":false}'
+            value = {"format": tool.FORMAT, "brainId": "brain", "turnId": "turn", "neuralActionId": action_id,
+                "actionEventId": "action", "executionId": "execution", "toolId": "system.files", "action": "read",
+                "completedAt": "2026-10-20T00:00:00Z", "payloadJson": payload,
+                "payloadSha256": hashlib.sha256(payload.encode()).hexdigest()}
+            value["observationId"] = core_stdlib("ultra_inherited_tool_timing").observation_identity(value)
+            self.assertTrue(inbox.offer(value, allocation=lease)["accepted"])
+            self.assertEqual(lease.releases, 0)
+            inbox.live_sensory_conditioning = fail_live_conditioning
+            callback = factory(object(), reply_planner.world_callback(inbox), "episode")
+            with self.assertRaises(worker.LiveSensoryIntegrationFailed):
+                callback(3, 0)
+            self.assertFalse(inbox.pending)
+        self.assertEqual(lease.releases, 1)
 
     def test_reply_controls_retire_once_when_actual_inbox_setup_fails(self):
         tree = ast.parse((ENGINE / "worker.py").read_text())
@@ -456,10 +492,13 @@ class HandoffTests(unittest.TestCase):
 
     def test_unknown_inherited_effects_fence_real_root_instead_of_claiming_view_close_rolls_back(self):
         tree = ast.parse((ENGINE / "worker.py").read_text())
-        handler = next(node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler) and
+        chat = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_chat")
+        settle_capture = next(node for node in chat.body if isinstance(node, ast.FunctionDef) and
+            node.name == "settle_unselected_mini_capture")
+        handler = next(node for node in ast.walk(chat) if isinstance(node, ast.ExceptHandler) and
             any(isinstance(item, ast.Attribute) and item.attr == "_connected_recovery_required" for item in ast.walk(node)))
-        function = ast.parse("def failed_turn(self, brain, authority_brain, execution_session, error):\n    pass").body[0]
-        function.body = [ast.Try(body=[ast.Raise(exc=ast.Name(id="error", ctx=ast.Load()))],
+        function = ast.parse("def failed_turn(self, brain, authority_brain, execution_session, error, resume_payload=None):\n    pass").body[0]
+        function.body = [settle_capture, ast.Try(body=[ast.Raise(exc=ast.Name(id="error", ctx=ast.Load()))],
             handlers=[handler], orelse=[], finalbody=[])]
         namespace = {"LiveSensoryIntegrationFailed": worker.LiveSensoryIntegrationFailed,
             "prior_ledger_head": None, "turn_id": "turn", "input_sha256": "fixture-input", "output_scope": None}
@@ -519,9 +558,9 @@ class HandoffTests(unittest.TestCase):
         provider = Provider()
         boundary = boundary_module.SensoryTurnBoundary(provider, "episode")
         current = boundary.poll(Number(3), 0)["memoryBias"]
-        callback = extracted("omni_core/brain.py", "_generation_observation_callback", {})(object(), provider,
-            "episode", sensory_boundary=boundary)
-        retained = callback.suspension_conditioning(current)
+        with observation_callback_fixture() as (factory, _):
+            callback = factory(object(), provider, "episode", sensory_boundary=boundary)
+            retained = callback.suspension_conditioning(current)
         self.assertEqual(consumed, ["episode"])
         self.assertEqual(retained["observationBindings"], [binding])
         self.assertEqual(boundary.bindings, [])

@@ -79,4 +79,101 @@ class CompanionProtocolTest {
         assertEquals(1, receipt.warningCount)
         assertFalse(receipt.summary.contains("complete source coverage"))
     }
+
+    @Test fun acceleratorUpdateUsesOnlyAnObservedDeviceAndExactReviewedConfiguration() {
+        val hash = "b".repeat(64)
+        val review = OmniGatewayClient.validatedAcceleratorSettings(JSONObject("""
+            {"schemaVersion":1,"configSha256":"$hash","allowAutomaticIncrease":true,"devices":[
+              {"id":"gpu:inert","label":"Inert GPU","kind":"gpu","backend":"mps","totalBytes":8192,
+                "availableBytes":null,"unifiedMemory":true,"allocation":{"deviceId":"gpu:inert","enabled":true,
+                  "mode":"auto","percent":90,"autoIncrease":false}}]}
+        """.trimIndent()))
+        val original = review.devices.single().allocation
+        val body = OmniGatewayClient.confirmedAcceleratorUpdate(review,
+            original.copy(mode = "manual", percent = 42.0, autoIncrease = true))
+        assertEquals(hash, body.getString("configSha256"))
+        assertTrue(body.getBoolean("confirmed"))
+        assertEquals(3, body.length())
+        val allocation = body.getJSONObject("allocation")
+        assertEquals("gpu:inert", allocation.getString("deviceId"))
+        assertEquals("manual", allocation.getString("mode"))
+        assertEquals(42, allocation.getInt("percent"))
+        assertTrue(allocation.getBoolean("autoIncrease"))
+        rejects { OmniGatewayClient.confirmedAcceleratorUpdate(review, original.copy(deviceId = "gpu:unreviewed")) }
+        rejects { OmniGatewayClient.confirmedAcceleratorUpdate(review, original.copy(percent = 101.0)) }
+        val fixedCap = review.copy(allowAutomaticIncrease = false)
+        rejects { OmniGatewayClient.confirmedAcceleratorUpdate(fixedCap, original.copy(autoIncrease = true)) }
+        assertFalse(OmniGatewayClient.confirmedAcceleratorUpdate(fixedCap, original)
+            .getJSONObject("allocation").getBoolean("autoIncrease"))
+    }
+
+    @Test fun brainSettingChangeRequiresReviewedOwnerAndAutoLoadRevision() {
+        val hash = "d".repeat(64)
+        val value = JSONObject("""
+            {"schemaVersion":1,"brainId":"brain","configSha256":"$hash","onlineLearning":true,
+             "activeMode":false,"bestWorkEnabled":false,"bestWorkExplorationBranches":16,"autoLoad":false,"autoLoadRevision":4}
+        """.trimIndent())
+        val saved = OmniGatewayClient.validatedBrainSettings("brain", value)
+        val body = OmniGatewayClient.confirmedBrainSettingChange("brain", saved, MobileBrainSettingChange.Toggle(MobileBrainToggle.AUTO_LOAD, true))
+        assertEquals(6, body.length())
+        assertEquals("brain", body.getString("brainId"))
+        assertEquals(hash, body.getString("configSha256"))
+        assertEquals(4L, body.getLong("autoLoadRevision"))
+        assertEquals("autoLoad", body.getString("setting"))
+        assertTrue(body.getBoolean("value"))
+        assertTrue(body.getBoolean("confirmed"))
+        rejects { OmniGatewayClient.validatedBrainSettings("other", value) }
+        rejects { OmniGatewayClient.validatedBrainSettings("brain", JSONObject(value.toString()).put("onlineLearning", "true")) }
+        rejects { OmniGatewayClient.confirmedBrainSettingChange("brain", saved, MobileBrainSettingChange.Candidates(17)) }
+    }
+
+    @Test fun generatedMediaRequiresExactOwnerCursorAndSignature() {
+        val value = JSONObject("""
+            {"schemaVersion":1,"brainId":"brain","nextCursor":"exact-cursor","artifacts":[
+              {"id":"native-picture","modality":"image","mimeType":"image/png","bytes":128,
+               "createdAt":"2026-11-27T00:00:00Z","available":true,"playbackId":"local-lease"}]}
+        """.trimIndent())
+        val reviewed = OmniGatewayClient.validatedGeneratedMedia("brain", null, value)
+        assertEquals("exact-cursor", reviewed.nextCursor)
+        assertTrue(reviewed.artifacts.single().canDownload)
+        rejects { OmniGatewayClient.validatedGeneratedMedia("other", null, value) }
+        rejects { OmniGatewayClient.validatedGeneratedMedia("brain", "exact-cursor", value) }
+        assertTrue(MobileGeneratedArtifact.matchesType(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10), "image/png"))
+        assertFalse(MobileGeneratedArtifact.matchesType("<svg/>".toByteArray(), "image/png"))
+    }
+
+    @Test fun nativeControlRetainsAnExactTargetWithoutExposingMergeStop() {
+        val value = JSONObject("""
+            {"schemaVersion":1,"brainId":"brain","canMessage":true,"helpers":[],
+             "native":[{"id":"fork","name":"Native fixture","state":"idle"}],
+             "jobs":[{"id":"job","childId":"fork","kind":"merge","state":"queued","updatedAt":"2026-11-27T00:00:00Z","canStop":false}]}
+        """.trimIndent())
+        val saved = OmniGatewayClient.validatedAgentStatus(value, "brain")
+        assertEquals("fork", saved.native.single().id)
+        assertFalse(saved.jobs.single().canStop)
+        rejects { OmniGatewayClient.validatedAgentStatus(value, "other-brain") }
+        val bad = JSONObject(value.toString())
+        bad.getJSONArray("jobs").getJSONObject(0).put("state", "applying").put("canStop", true)
+        rejects { OmniGatewayClient.validatedAgentStatus(bad, "brain") }
+        val body = OmniGatewayClient.confirmedAgentRequest(MobileAgentIntent.Message("fork", "actual-request", "Hello"))
+        assertEquals("message-native", body.getString("command"))
+        assertEquals("fork", body.getString("childId"))
+        assertEquals("actual-request", body.getString("requestId"))
+        assertTrue(body.getBoolean("confirmed"))
+        assertEquals(5, body.length())
+        rejects { OmniGatewayClient.confirmedAgentRequest(MobileAgentIntent.Message("fork", "id", "é".repeat(2049))) }
+        val create = OmniGatewayClient.confirmedAgentRequest(MobileAgentIntent.CreateFork("review", "Reviewed fork"))
+        assertEquals("create-native-fork", create.getString("command"))
+        assertEquals("review", create.getString("reviewId"))
+        assertEquals("Reviewed fork", create.getString("name"))
+        assertTrue(create.getBoolean("confirmed"))
+        assertEquals(4, create.length())
+        rejects { OmniGatewayClient.confirmedAgentRequest(MobileAgentIntent.CreateFork("review", "unsafe\nname")) }
+        val confirm = OmniGatewayClient.confirmedAgentRequest(MobileAgentIntent.ConfirmMerge("merge-review", "fork"))
+        assertEquals("confirm-native-merge", confirm.getString("command"))
+        assertEquals("merge-review", confirm.getString("reviewId"))
+        assertEquals("fork", confirm.getString("childId"))
+        assertTrue(confirm.getBoolean("confirmed"))
+        assertEquals(4, confirm.length())
+    }
 }

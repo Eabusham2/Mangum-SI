@@ -782,6 +782,10 @@ class ResourcePolicy:
     _ram_reservation_definition = (reserve_ram, id(reserve_ram.__code__))
 
     def reserve_spill(self, estimated_bytes: int, operation: str = "native spill allocation", allocation_key=None):
+        if operation == "working activity page":
+            primary_kv = getattr(self, "_mini_primary_kv_owner", None)
+            if primary_kv is not None:
+                primary_kv.require_current()
         status = self.require_disk(estimated_bytes, operation)
         module = sys.modules.get(__package__ + ".exact_prefix_reuse")
         if module is not None and module.best_work_prefix_trial_active():
@@ -3570,6 +3574,7 @@ class MutableStateStore:
         optimizer_state: Mapping[str, Any],
         replay: DurableReplayBuffer,
         metadata: Mapping[str, Any],
+        _mini_host=None,
     ) -> Dict[str, Any]:
         optimizer_tensors: Dict[str, torch.Tensor] = {}
         optimizer_structure = _encode_safe_tree(optimizer_state, optimizer_tensors)
@@ -3582,8 +3587,10 @@ class MutableStateStore:
             + self._tensor_bytes_estimate(optimizer_tensors)
         )
         self.policy.require_disk(estimate, "neural-state checkpoint")
+        if _mini_host is not None and core:
+            raise ValueError("Mini checkpoint cannot also stage a legacy core")
         roles = {
-            "core": self._write_tensor_blob(core, role="core"),
+            "core": self._write_tensor_blob(core, role="core") if _mini_host is None else self._write_mini_host_blob(_mini_host),
             "plasticity": self._write_tensor_blob(
                 plasticity, role="plasticity"
             ),
@@ -3623,6 +3630,33 @@ class MutableStateStore:
             "generationManifestSha256": manifest_sha,
             "replayCount": int(generation["replay"]["count"]),
         }
+
+    def _write_mini_host_blob(self, host):
+        from .bounded_tensor_io import BoundedTensorFile
+        from .mini_native_host import MiniNativeHost
+        from .mini_native_host_checkpoint import save_mini_host
+
+        if type(host) is not MiniNativeHost or host.memory.policy is not self.policy:
+            raise ValueError("Mini checkpoint store has another native resource owner")
+        directory = self.path / "blobs"
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = directory / (".mini." + uuid.uuid4().hex + ".tmp")
+        try:
+            save_mini_host(host, temporary)
+            checksum = _file_sha256(temporary)
+            with self.policy.reserve_ram(65536 + 8192 * len(host.owners()), "Mini mutable-state blob index"):
+                count = len(BoundedTensorFile(temporary).specs)
+            destination = directory / (checksum + ".safetensors")
+            if destination.exists():
+                if destination.is_symlink() or _file_sha256(destination) != checksum:
+                    raise ValueError("content-addressed Mini host blob conflicts")
+            else:
+                os.replace(str(temporary), str(destination))
+            return {"path": "blobs/" + destination.name, "sha256": checksum,
+                    "bytes": destination.stat().st_size, "tensorCount": count}
+        finally:
+            if temporary.exists():
+                temporary.unlink()
 
     def _generation(self, pointer: Mapping[str, Any]) -> Dict[str, Any]:
         generation_id = str(pointer.get("activeGeneration", ""))

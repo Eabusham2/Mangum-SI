@@ -10,12 +10,14 @@ from .cached_activity_snapshot import CacheFork
 
 
 def fork_operation_cache(cache, *, kind, activity, tensor, workspace, attention, ordinary, connected, reserve_metadata):
-    result, acquired, assembled, seen = CacheFork(), [], {}, set()
+    result, assembled, seen = CacheFork(), {}, set()
     stack = [(cache, False)]
     def clone(value):
         if value is None: return None
         shared = activity(value)
-        if shared is not None: acquired.append(shared); return shared
+        if shared is not None:
+            result._unattached.append(shared)
+            return shared
         copied, lease = tensor(value)
         if lease is not None: result.leases.append(lease)
         return copied
@@ -53,9 +55,20 @@ def fork_operation_cache(cache, *, kind, activity, tensor, workspace, attention,
                     [None if child is None else assembled.pop(id(child)) for child in node.nested])
             assembled[id(node)] = value
         result.cache = assembled.pop(id(cache))
+        result._unattached.clear()  # The complete cache now owns the pages.
         return result
-    except BaseException:
-        if result.cache is None:
-            for owner in reversed(acquired): owner.close()
-        result.close()
+    except BaseException as error:
+        try:
+            result.close()
+        except BaseException as cleanup:
+            try:
+                error.cache_fork_retirement_owner = result
+                error.cache_fork_cleanup_error = cleanup
+                if getattr(error, "retirement_owner", None) is None:
+                    error.retirement_owner = result
+                if getattr(error, "cleanup_error", None) is None:
+                    error.cleanup_error = cleanup
+            except BaseException:
+                pass
+            raise error from cleanup
         raise

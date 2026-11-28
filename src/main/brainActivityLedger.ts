@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { access, copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import type {
   BrainActivityLedgerSummary,
   JournalEntry,
@@ -13,6 +15,14 @@ import type {
 import { normalizeSourceMediaType } from "../shared/sourceMediaType";
 import { sqliteFilename } from "./sqliteFilename";
 import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
+import { checkedConnectedMiniCsvCoverage, checkedConnectedMiniJsonlCoverage, checkedConnectedMiniParquetCoverage, checkedConnectedMiniTextCoverage,
+  checkedConnectedMiniArrowCoverage, checkedConnectedMiniPdfCoverage, checkedConnectedMiniSqliteCoverage,
+  isConnectedMiniArrowName, isConnectedMiniPdfName, isConnectedMiniSqliteName, isConnectedMiniDocumentKind,
+  connectedMiniFileEncodeProfiles, isConnectedMiniJsonlName, isConnectedMiniParquetName, type ConnectedMiniFileKind,
+  type ConnectedMiniJsonlReceipt, checkedConnectedMiniPreparedJsonl, type ConnectedMiniTextReceipt,
+  checkedConnectedMiniParserAlias, type ConnectedMiniParserAlias, checkedConnectedMiniEmptyMediaParser } from "./miniConnectedFileEncode";
+
+type ConnectedMiniParserSourceIdentity = Readonly<Pick<TrainingSource, "parserBindingSha256" | "parserExecution">>;
 
 const FORMAT = "omni-brain-activity-ledger";
 const FORMAT_VERSION = 1;
@@ -48,6 +58,11 @@ const SOURCE_KINDS = new Set([
   "unknown"
 ]);
 const SOURCE_POLICIES = new Set(["encode", "consolidate", "pretrain", "archive"]);
+const CONNECTED_MINI_WEB_KINDS = new Set<TrainingSource["kind"]>(["text", "image", "audio", "video"]);
+const CONNECTED_MINI_QUARANTINE_FIELDS = new Set(["id", "name", "kind", "bytes", "learnedIdeas", "learnedConcepts", "learnedSynapses", "parserBindingSha256",
+  "learnedRecords", "learnedParameterSteps", "parametersChanged", "importedAt", "rawTextRetained", "contentHash", "blobHash", "policy",
+  "requestedUrl", "provenanceUrl", "license", "licenseUrl"]);
+const CONNECTED_MINI_SOURCE_PROOF_BYTES = 16_384;
 
 export const ACTIVITY_LEDGER_DIRECTORY = "activity";
 export const ACTIVITY_LEDGER_DATABASE = "ledger.sqlite3";
@@ -136,6 +151,50 @@ function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+function safeConnectedMiniWebUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !/^https?:\/\//iu.test(value) || value.length > 4_096 || /[\s\\\u0000-\u001f\u007f]/u.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname) && !url.username && !url.password;
+  } catch { return false; }
+}
+
+function connectedMiniQuarantineSource(source: TrainingSource, brainId: string): boolean {
+  const { provenanceUrl, contentHash, parserBindingSha256 } = source;
+  return source.policy === "archive" && CONNECTED_MINI_WEB_KINDS.has(source.kind) && Number.isSafeInteger(source.bytes) && source.bytes > 0 &&
+    source.name.trim().length > 0 && typeof contentHash === "string" && /^[a-f0-9]{64}$/.test(contentHash) && contentHash !== ZERO_HASH &&
+    (source.blobHash === undefined || source.blobHash === contentHash) && source.rawTextRetained === false && source.rawText === undefined &&
+    source.path === undefined && (parserBindingSha256 === undefined || /^[a-f0-9]{64}$/.test(parserBindingSha256)) &&
+    source.parserExecution === undefined && source.parametersChanged === false &&
+    source.learnedIdeas === 0 && source.learnedConcepts === 0 && source.learnedSynapses === 0 && source.learnedRecords === 0 && source.learnedParameterSteps === 0 &&
+    safeConnectedMiniWebUrl(provenanceUrl) && (source.requestedUrl === undefined || safeConnectedMiniWebUrl(source.requestedUrl)) &&
+    (source.licenseUrl === undefined || safeConnectedMiniWebUrl(source.licenseUrl)) &&
+    source.id === connectedMiniWebQuarantineId(brainId, provenanceUrl, contentHash, source.kind, parserBindingSha256);
+}
+
+export function connectedMiniWebQuarantineId(brainId: string, url: string, contentHash: string, kind: TrainingSource["kind"],
+  parserBindingSha256?: string): string {
+  return sha256([parserBindingSha256 ? "omni-mini-web-quarantine-v2" : "omni-mini-web-quarantine-v1", brainId, url, contentHash, kind,
+    ...(parserBindingSha256 ? [parserBindingSha256] : [])].join("\0"));
+}
+
+function connectedMiniQuarantineJournalId(source: TrainingSource): string {
+  return sha256(`${source.id}\0host-quarantine-v1`);
+}
+
+function connectedMiniQuarantineJournal(source: TrainingSource, journal: JournalEntry): boolean {
+  return journal.id === connectedMiniQuarantineJournalId(source) && journal.kind === "learning" && journal.createdAt === source.importedAt &&
+    journal.summary.trim().length > 0 && Buffer.byteLength(JSON.stringify(journal), "utf8") <= CONNECTED_MINI_SOURCE_PROOF_BYTES;
+}
+
+function connectedMiniEncodedFileSource(source: TrainingSource): boolean {
+  return source.policy === "encode" && Object.hasOwn(connectedMiniFileEncodeProfiles, source.kind) && /^[a-f0-9]{64}$/.test(source.id) &&
+    source.rawTextRetained === false && source.rawText === undefined && source.blobHash === undefined &&
+    source.parserBindingSha256 === undefined && source.parserExecution === undefined && typeof source.path === "string" && source.bytes > 0 &&
+    source.parametersChanged === true && Number.isSafeInteger(source.learnedRecords) && Number(source.learnedRecords) > 0 &&
+    Number.isSafeInteger(source.learnedParameterSteps) && Number(source.learnedParameterSteps) > 0;
 }
 
 function safeInteger(value: unknown, label: string): number {
@@ -758,6 +817,29 @@ export class BrainActivityLedger {
     return join(this.directory(brainDirectory), ACTIVITY_LEDGER_DATABASE);
   }
 
+  /** Inspect prior native-file projection without creating/migrating a ledger. */
+  static openConnectedMiniFileEvidence(brainDirectory: string, brainId: string): BrainActivityLedger | undefined {
+    if (!SAFE_BRAIN_ID.test(brainId)) throw new Error("Invalid Connected Mini prior activity identity.");
+    const path = this.databasePath(brainDirectory);
+    const owned = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!owned) return undefined;
+    if (!owned.isFile() || owned.nlink !== 1n || realpathSync(path) !== path)
+      throw new Error("Connected Mini prior activity needs its exact same-owner ledger.");
+    const database = new DatabaseSync(sqliteFilename(path), { readOnly: true, allowExtension: false });
+    try {
+      database.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
+      summary(database, brainId);
+      const current = lstatSync(path, { bigint: true });
+      if (!current.isFile() || current.nlink !== 1n || current.dev !== owned.dev || current.ino !== owned.ino ||
+          current.size !== owned.size || current.ctimeNs !== owned.ctimeNs || current.mtimeNs !== owned.mtimeNs || realpathSync(path) !== path)
+        throw new Error("Connected Mini prior activity changed during its exact read-only selection.");
+      return new BrainActivityLedger(brainDirectory, brainId, path, database);
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  }
+
   static async open(brainDirectory: string, brainId: string): Promise<BrainActivityLedger> {
     if (!SAFE_BRAIN_ID.test(brainId)) throw new Error("Invalid brain activity identity.");
     const directory = this.directory(brainDirectory);
@@ -946,9 +1028,25 @@ export class BrainActivityLedger {
     return summary(this.database, this.brainId);
   }
 
+  private activityWrite<T>(use: () => T): T {
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const result = use();
+      this.database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   appendJournals(values: JournalEntry[]): BrainActivityLedgerSummary {
     if (!values.length) return this.getSummary();
     const entries = values.map(normalizeJournal);
+    return this.activityWrite(() => this.appendJournalsInTransaction(entries));
+  }
+
+  private appendJournalsInTransaction(entries: JournalEntry[]): BrainActivityLedgerSummary {
     const current = this.getSummary();
     let sequence = current.journalHeadSequence;
     let previous = current.journalHeadSha256;
@@ -964,61 +1062,54 @@ export class BrainActivityLedger {
     `);
     const updateMeta = this.database.prepare("UPDATE meta SET value=? WHERE key=?");
     const hasCleanupTombstones = Boolean(this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_cleanup_tombstones'").get());
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      for (const entry of entries) {
-        if (hasCleanupTombstones && this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=?").get(entry.id)) continue;
-        const payloadJson = JSON.stringify(entry);
-        const payloadSha256 = sha256(payloadJson);
-        const prior = existing.get(entry.id) as { payload_sha256?: string } | undefined;
-        if (prior) {
-          if (prior.payload_sha256 !== payloadSha256) {
-            throw new Error("Brain activity journal idempotency conflict.");
-          }
-          continue;
+    for (const entry of entries) {
+      if (hasCleanupTombstones && this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=?").get(entry.id)) continue;
+      const payloadJson = JSON.stringify(entry);
+      const payloadSha256 = sha256(payloadJson);
+      const prior = existing.get(entry.id) as { payload_sha256?: string } | undefined;
+      if (prior) {
+        if (prior.payload_sha256 !== payloadSha256) {
+          throw new Error("Brain activity journal idempotency conflict.");
         }
-        sequence += 1;
-        const marker = entry.kind === "fork"
-          ? "fork"
-          : /^Imported from /i.test(entry.summary)
-            ? "import"
-            : "";
-        const base: Omit<JournalRow, "row_sha256"> = {
-          sequence,
-          entry_id: entry.id,
-          created_at: entry.createdAt,
-          journal_kind: entry.kind,
-          summary: entry.summary,
-          lineage_marker: marker,
-          payload_json: payloadJson,
-          payload_sha256: payloadSha256,
-          previous_sha256: previous
-        };
-        const digest = journalRowHash(base);
-        insert.run(
-          sequence,
-          entry.id,
-          entry.createdAt,
-          entry.kind,
-          entry.summary,
-          marker,
-          payloadJson,
-          payloadSha256,
-          previous,
-          digest
-        );
-        previous = digest;
-        inserted += 1;
+        continue;
       }
-      if (inserted) {
-        updateMeta.run(String(current.journalCount + inserted), "journalCount");
-        updateMeta.run(String(sequence), "journalHeadSequence");
-        updateMeta.run(previous, "journalHeadSha256");
-      }
-      this.database.exec("COMMIT");
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
+      sequence += 1;
+      const marker = entry.kind === "fork"
+        ? "fork"
+        : /^Imported from /i.test(entry.summary)
+          ? "import"
+          : "";
+      const base: Omit<JournalRow, "row_sha256"> = {
+        sequence,
+        entry_id: entry.id,
+        created_at: entry.createdAt,
+        journal_kind: entry.kind,
+        summary: entry.summary,
+        lineage_marker: marker,
+        payload_json: payloadJson,
+        payload_sha256: payloadSha256,
+        previous_sha256: previous
+      };
+      const digest = journalRowHash(base);
+      insert.run(
+        sequence,
+        entry.id,
+        entry.createdAt,
+        entry.kind,
+        entry.summary,
+        marker,
+        payloadJson,
+        payloadSha256,
+        previous,
+        digest
+      );
+      previous = digest;
+      inserted += 1;
+    }
+    if (inserted) {
+      updateMeta.run(String(current.journalCount + inserted), "journalCount");
+      updateMeta.run(String(sequence), "journalHeadSequence");
+      updateMeta.run(previous, "journalHeadSha256");
     }
     return this.getSummary();
   }
@@ -1026,6 +1117,10 @@ export class BrainActivityLedger {
   upsertTrainingSources(values: TrainingSource[]): BrainActivityLedgerSummary {
     if (!values.length) return this.getSummary();
     const sources = values.map(normalizeSource);
+    return this.activityWrite(() => this.upsertTrainingSourcesInTransaction(sources));
+  }
+
+  private upsertTrainingSourcesInTransaction(sources: TrainingSource[]): BrainActivityLedgerSummary {
     const current = this.getSummary();
     let sequence = current.trainingSourceHeadSequence;
     let previous = current.trainingSourceHeadSha256;
@@ -1074,99 +1169,348 @@ export class BrainActivityLedger {
         row_sha256=excluded.row_sha256
     `);
     const updateMeta = this.database.prepare("UPDATE meta SET value=? WHERE key=?");
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      for (const source of sources) {
-        const payloadJson = JSON.stringify(source);
-        const payloadSha256 = sha256(payloadJson);
-        const prior = existing.get(source.id) as CurrentSourceRow | undefined;
-        if (prior?.payload_sha256 === payloadSha256) continue;
-        const valuesByField = {
-          trainingSourceBytes: source.bytes,
-          learnedIdeas: source.learnedIdeas,
-          learnedConcepts: source.learnedConcepts,
-          learnedSynapses: source.learnedSynapses,
-          learnedRecords: source.learnedRecords ?? 0,
-          learnedParameterSteps: source.learnedParameterSteps ?? 0,
-          parametersChangedSources: source.parametersChanged ? 1 : 0
-        };
-        const priorByField = {
-          trainingSourceBytes: Number(prior?.bytes ?? 0),
-          learnedIdeas: Number(prior?.learned_ideas ?? 0),
-          learnedConcepts: Number(prior?.learned_concepts ?? 0),
-          learnedSynapses: Number(prior?.learned_synapses ?? 0),
-          learnedRecords: Number(prior?.learned_records ?? 0),
-          learnedParameterSteps: Number(prior?.parameter_steps ?? 0),
-          parametersChangedSources: Number(prior?.parameters_changed ?? 0)
-        };
-        for (const key of Object.keys(totals) as Array<keyof typeof totals>) {
-          totals[key] = checkedAdd(
-            totals[key] - priorByField[key],
-            valuesByField[key],
-            key
-          );
-        }
-        sequence += 1;
-        versionCount += 1;
-        if (!prior) sourceCount += 1;
-        const base: Omit<SourceRow, "row_sha256"> = {
-          sequence,
-          source_id: source.id,
-          imported_at: source.importedAt,
-          source_name: source.name,
-          content_hash: source.contentHash ?? null,
-          learned_records: source.learnedRecords ?? 0,
-          payload_json: payloadJson,
-          payload_sha256: payloadSha256,
-          previous_sha256: previous
-        };
-        const digest = sourceRowHash(base);
-        insertVersion.run(
-          sequence,
-          source.id,
-          source.importedAt,
-          source.name,
-          source.contentHash ?? null,
-          source.learnedRecords ?? 0,
-          payloadJson,
-          payloadSha256,
-          previous,
-          digest
+    for (const source of sources) {
+      const payloadJson = JSON.stringify(source);
+      const payloadSha256 = sha256(payloadJson);
+      const prior = existing.get(source.id) as CurrentSourceRow | undefined;
+      if (prior?.payload_sha256 === payloadSha256) continue;
+      const valuesByField = {
+        trainingSourceBytes: source.bytes,
+        learnedIdeas: source.learnedIdeas,
+        learnedConcepts: source.learnedConcepts,
+        learnedSynapses: source.learnedSynapses,
+        learnedRecords: source.learnedRecords ?? 0,
+        learnedParameterSteps: source.learnedParameterSteps ?? 0,
+        parametersChangedSources: source.parametersChanged ? 1 : 0
+      };
+      const priorByField = {
+        trainingSourceBytes: Number(prior?.bytes ?? 0),
+        learnedIdeas: Number(prior?.learned_ideas ?? 0),
+        learnedConcepts: Number(prior?.learned_concepts ?? 0),
+        learnedSynapses: Number(prior?.learned_synapses ?? 0),
+        learnedRecords: Number(prior?.learned_records ?? 0),
+        learnedParameterSteps: Number(prior?.parameter_steps ?? 0),
+        parametersChangedSources: Number(prior?.parameters_changed ?? 0)
+      };
+      for (const key of Object.keys(totals) as Array<keyof typeof totals>) {
+        totals[key] = checkedAdd(
+          totals[key] - priorByField[key],
+          valuesByField[key],
+          key
         );
-        upsertCurrent.run(
-          source.id,
-          sequence,
-          source.importedAt,
-          source.name,
-          source.contentHash ?? null,
-          trainingSourceEvidenceFingerprint(source),
-          source.learnedRecords ?? 0,
-          source.bytes,
-          source.learnedIdeas,
-          source.learnedConcepts,
-          source.learnedSynapses,
-          source.learnedParameterSteps ?? 0,
-          source.parametersChanged ? 1 : 0,
-          payloadJson,
-          payloadSha256,
-          previous,
-          digest
-        );
-        previous = digest;
       }
-      updateMeta.run(String(sourceCount), "trainingSourceCount");
-      updateMeta.run(String(versionCount), "trainingSourceVersionCount");
-      updateMeta.run(String(sequence), "trainingSourceHeadSequence");
-      updateMeta.run(previous, "trainingSourceHeadSha256");
-      for (const [key, value] of Object.entries(totals)) {
-        updateMeta.run(String(value), key);
-      }
-      this.database.exec("COMMIT");
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
+      sequence += 1;
+      versionCount += 1;
+      if (!prior) sourceCount += 1;
+      const base: Omit<SourceRow, "row_sha256"> = {
+        sequence,
+        source_id: source.id,
+        imported_at: source.importedAt,
+        source_name: source.name,
+        content_hash: source.contentHash ?? null,
+        learned_records: source.learnedRecords ?? 0,
+        payload_json: payloadJson,
+        payload_sha256: payloadSha256,
+        previous_sha256: previous
+      };
+      const digest = sourceRowHash(base);
+      insertVersion.run(
+        sequence,
+        source.id,
+        source.importedAt,
+        source.name,
+        source.contentHash ?? null,
+        source.learnedRecords ?? 0,
+        payloadJson,
+        payloadSha256,
+        previous,
+        digest
+      );
+      upsertCurrent.run(
+        source.id,
+        sequence,
+        source.importedAt,
+        source.name,
+        source.contentHash ?? null,
+        trainingSourceEvidenceFingerprint(source),
+        source.learnedRecords ?? 0,
+        source.bytes,
+        source.learnedIdeas,
+        source.learnedConcepts,
+        source.learnedSynapses,
+        source.learnedParameterSteps ?? 0,
+        source.parametersChanged ? 1 : 0,
+        payloadJson,
+        payloadSha256,
+        previous,
+        digest
+      );
+      previous = digest;
+    }
+    updateMeta.run(String(sourceCount), "trainingSourceCount");
+    updateMeta.run(String(versionCount), "trainingSourceVersionCount");
+    updateMeta.run(String(sequence), "trainingSourceHeadSequence");
+    updateMeta.run(previous, "trainingSourceHeadSha256");
+    for (const [key, value] of Object.entries(totals)) {
+      updateMeta.run(String(value), key);
     }
     return this.getSummary();
+  }
+
+  /** A new manifest must not silently write over another transaction's source. */
+  private requireConnectedMiniFileContentOwner(kind: ConnectedMiniFileKind, contentHash: string, sourceId: string,
+    previousEpochSourceId?: string, preparedPlugin?: ConnectedMiniParserSourceIdentity): void {
+    const label = kind === "image" ? "image" : connectedMiniFileEncodeProfiles[kind].label;
+    if (![contentHash, sourceId].every(value => /^[a-f0-9]{64}$/.test(value))) throw new Error(`Invalid Connected Mini ${label} source identity.`);
+    if (previousEpochSourceId !== undefined) {
+      const previous = /^[a-f0-9]{64}$/.test(previousEpochSourceId) && this.trainingSourceById(previousEpochSourceId);
+      if (!previous || previous.id === sourceId || previous.contentHash !== contentHash || previous.kind !== kind || previous.policy !== "encode" ||
+          previous.parserBindingSha256 !== preparedPlugin?.parserBindingSha256 ||
+          !isDeepStrictEqual(previous.parserExecution, preparedPlugin?.parserExecution))
+        throw new Error(`Connected Mini ${label} later pass has no exact projected previous pass.`);
+      return;
+    }
+    for (const prior of this.connectedMiniContentSources(contentHash, sourceId)) {
+      if (!prior || !this.isConnectedMiniWebQuarantinePair(prior))
+        throw new Error(`Connected Mini ${label} content already belongs to a different training transaction.`);
+    }
+  }
+
+  requireConnectedMiniFileUnprojected(kind: ConnectedMiniFileKind, contentHash: string, sourceId: string, journalId: string,
+    previousEpochSourceId?: string, preparedPlugin?: ConnectedMiniParserSourceIdentity): void {
+    this.requireConnectedMiniFileContentOwner(kind, contentHash, sourceId, previousEpochSourceId, preparedPlugin);
+    this.requireConnectedMiniUnprojected(sourceId, journalId, kind === "image" ? "image" : connectedMiniFileEncodeProfiles[kind].label);
+  }
+
+  requireConnectedMiniTeachUnprojected(sourceId: string): void {
+    if (!/^teach-[a-f0-9]{48}$/.test(sourceId)) throw new Error("Connected Mini Teach host identity is invalid.");
+    this.requireConnectedMiniUnprojected(sourceId, sourceId, "Teach");
+  }
+
+  private requireConnectedMiniUnprojected(sourceId: string, journalId: string, label: string): void {
+    if (this.database.prepare("SELECT 1 FROM training_source_versions WHERE source_id=? LIMIT 1").get(sourceId) ||
+        this.database.prepare("SELECT 1 FROM training_source_current WHERE source_id=?").get(sourceId) ||
+        this.database.prepare("SELECT 1 FROM journal_entries WHERE entry_id=?").get(journalId) ||
+        this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_cleanup_tombstones'").get() &&
+          this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=?").get(journalId)) {
+      throw new Error(`Connected Mini ${label} host history exists without the original selected native receipt.`);
+    }
+  }
+
+  commitConnectedMiniTeachFact(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void): BrainActivityLedgerSummary {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    if (!/^teach-[a-f0-9]{48}$/.test(source.id) || journal.id !== source.id || source.name !== "Taught fact" || source.kind !== "text" ||
+        source.rawTextRetained || source.rawText !== undefined || source.path !== undefined || source.blobHash !== undefined ||
+        source.parserBindingSha256 !== undefined || source.parserExecution !== undefined || source.policy !== undefined ||
+        source.bytes < 1 || source.bytes > 2000 || !source.contentHash || !/^[a-f0-9]{64}$/.test(source.contentHash) ||
+        typeof source.learnedParameterSteps !== "number" || source.learnedParameterSteps < 1 || source.learnedParameterSteps > source.bytes + 1 ||
+        source.parametersChanged !== true || journal.kind !== "learning" || journal.createdAt !== source.importedAt) {
+      throw new Error("Connected Mini Teach requires one hash-only source and journal pair.");
+    }
+    // An explicit new Teach request can reinforce a known fact. Only the same
+    // owner-derived request identity is idempotent, not every equal digest.
+    return this.commitConnectedMiniActivityPair(source, journal, "Teach", requireCurrent);
+  }
+
+  commitConnectedMiniWebQuarantine(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void): BrainActivityLedgerSummary {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    if (Object.entries(rawSource).some(([key, value]) => value !== undefined && !CONNECTED_MINI_QUARANTINE_FIELDS.has(key)) ||
+        !connectedMiniQuarantineSource(source, this.brainId) || !connectedMiniQuarantineJournal(source, journal) ||
+        Buffer.byteLength(JSON.stringify(source), "utf8") > CONNECTED_MINI_SOURCE_PROOF_BYTES)
+      throw new Error("Connected Mini web quarantine requires its exact same-owner host-only archive and zero-work journal pair.");
+    return this.commitConnectedMiniActivityPair(source, journal, "web quarantine", requireCurrent);
+  }
+
+  commitConnectedMiniParserNoAssets(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void,
+    recovery = false): BrainActivityLedgerSummary {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    checkedConnectedMiniEmptyMediaParser(source.parserExecution, source.contentHash, source.bytes);
+    if (source.kind !== "archive" || source.policy !== "encode" || source.blobHash !== undefined ||
+        source.rawTextRetained || source.rawText !== undefined || !source.parserBindingSha256 ||
+        !/^[a-f0-9]{64}$/.test(source.id) || journal.id !== sha256(`${source.id}\0zero-assets-host-journal-v1`) ||
+        source.learnedRecords !== 0 || source.learnedParameterSteps !== 0 || source.parametersChanged !== false ||
+        source.learnedIdeas !== 0 || source.learnedConcepts !== 0 || source.learnedSynapses !== 0 ||
+        journal.createdAt !== source.importedAt || journal.kind !== "learning")
+      throw new Error("Connected Mini zero-asset parser host receipt cannot claim native learning.");
+    if (recovery) {
+      requireCurrent();
+      this.requireExactConnectedMiniActivityPair(source, journal, "zero-assets parser");
+      requireCurrent();
+      return this.getSummary();
+    }
+    return this.commitConnectedMiniActivityPair(source, journal, "zero-assets parser", requireCurrent);
+  }
+
+  requireConnectedMiniParserMediaUnprojected(sourceId: string): void {
+    if (!/^[a-f0-9]{64}$/.test(sourceId)) throw new Error("Connected Mini parser media activity needs its exact native source.");
+    this.requireConnectedMiniUnprojected(sourceId, sha256(`${sourceId}\0plugin-media-host-journal-v1`), "parser media");
+  }
+
+  commitConnectedMiniParserMedia(rawSource: TrainingSource, rawJournal: JournalEntry,
+    requireCurrent: () => void): BrainActivityLedgerSummary {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    const execution = source.parserExecution, records = source.learnedRecords, steps = source.learnedParameterSteps;
+    if (source.kind !== "archive" || source.policy !== "encode" || source.rawTextRetained || source.rawText !== undefined || source.blobHash !== undefined ||
+        !source.contentHash || !source.parserBindingSha256 || execution?.outputKind !== "media-assets" ||
+        execution.abi !== "omni-runtime-record-stream-1" || execution.outputBytes < 1 ||
+        execution.sourceSha256 !== source.contentHash || execution.sourceBytes !== source.bytes ||
+        typeof records !== "number" || records < 1 || execution.outputAssets !== records || execution.outputRecords !== records ||
+        typeof steps !== "number" || steps < records || source.parametersChanged !== true ||
+        source.learnedIdeas !== 0 || source.learnedConcepts !== 0 || source.learnedSynapses !== 0 ||
+        !/^[a-f0-9]{64}$/.test(source.id) || journal.id !== sha256(`${source.id}\0plugin-media-host-journal-v1`) ||
+        journal.createdAt !== source.importedAt || journal.kind !== "learning")
+      throw new Error("Connected Mini parser media activity requires the original archive source and exact native work.");
+    return this.commitConnectedMiniActivityPair(source, journal, "parser media", requireCurrent);
+  }
+
+  commitConnectedMiniImageIngest(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniFileIngest("image", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniAudioIngest(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniFileIngest("audio", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniVideoIngest(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniFileIngest("video", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniTextIngest(rawSource: TrainingSource, rawJournal: JournalEntry, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniFileIngest("text", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniCsvIngest(rawSource: TrainingSource, rawJournal: JournalEntry, normalizedBytes: number,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    checkedConnectedMiniCsvCoverage({ sourceBytes: rawSource.bytes, normalizedBytes, records: rawSource.learnedRecords,
+      windows: rawSource.learnedParameterSteps }, rawSource.bytes);
+    return this.commitConnectedMiniFileIngest("csv", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniJsonlIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniJsonlReceipt,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniDialogueIngest("json", rawSource, rawJournal, coverage, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniParquetIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniJsonlReceipt,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniDialogueIngest("parquet", rawSource, rawJournal, coverage, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniArrowIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniJsonlReceipt,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    return this.commitConnectedMiniDialogueIngest("arrow", rawSource, rawJournal, coverage, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniPdfIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniTextReceipt,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    const reviewed = checkedConnectedMiniPdfCoverage({ ...coverage }, rawSource.bytes);
+    if (!isConnectedMiniPdfName(rawSource.name) || rawSource.learnedRecords !== reviewed.records || rawSource.learnedParameterSteps !== reviewed.windows)
+      throw new Error("Connected Mini PDF activity does not match the original pages and native optimizer updates.");
+    return this.commitConnectedMiniFileIngest("pdf", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniSqliteIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniTextReceipt,
+    requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    const reviewed = checkedConnectedMiniSqliteCoverage({ ...coverage }, rawSource.bytes);
+    if (!isConnectedMiniSqliteName(rawSource.name) || rawSource.learnedRecords !== reviewed.records || rawSource.learnedParameterSteps !== reviewed.windows)
+      throw new Error("Connected Mini SQLite activity does not match the original rows and native optimizer updates.");
+    return this.commitConnectedMiniFileIngest("sqlite", rawSource, rawJournal, requireCurrent, previousEpochSourceId);
+  }
+
+  commitConnectedMiniAliasIngest(rawSource: TrainingSource, rawJournal: JournalEntry, coverage: ConnectedMiniTextReceipt | undefined,
+    alias: ConnectedMiniParserAlias, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    const kind = rawSource.kind;
+    if (!isConnectedMiniDocumentKind(kind) && kind !== "image" && kind !== "audio" && kind !== "video")
+      throw new Error("Connected Mini alias activity requires the exact native document kind.");
+    const checked = checkedConnectedMiniParserAlias(alias, kind);
+    if (kind === "image" || kind === "audio" || kind === "video") {
+      if (coverage !== undefined) throw new Error("Connected Mini media alias must preserve its native modality receipt.");
+      return this.commitConnectedMiniFileIngest(kind, rawSource, rawJournal, requireCurrent, previousEpochSourceId, checked);
+    }
+    const validate = kind === "text" ? checkedConnectedMiniTextCoverage : kind === "csv" ? checkedConnectedMiniCsvCoverage
+      : kind === "pdf" ? checkedConnectedMiniPdfCoverage : kind === "sqlite" ? checkedConnectedMiniSqliteCoverage : kind === "json" ? checkedConnectedMiniJsonlCoverage
+        : kind === "arrow" ? checkedConnectedMiniArrowCoverage : checkedConnectedMiniParquetCoverage;
+    const reviewed = validate({ ...coverage }, rawSource.bytes);
+    const pairs = "dialoguePairs" in reviewed ? reviewed.dialoguePairs : 0;
+    const steps = typeof pairs === "number" ? reviewed.windows + pairs : NaN;
+    if (!Number.isSafeInteger(steps) || rawSource.learnedRecords !== reviewed.records || rawSource.learnedParameterSteps !== steps)
+      throw new Error("Connected Mini alias activity differs from its original rows and native updates.");
+    return this.commitConnectedMiniFileIngest(kind, rawSource, rawJournal, requireCurrent, previousEpochSourceId, checked);
+  }
+
+  private commitConnectedMiniDialogueIngest(kind: "json" | "parquet" | "arrow", rawSource: TrainingSource, rawJournal: JournalEntry,
+    coverage: ConnectedMiniJsonlReceipt, requireCurrent: () => void, previousEpochSourceId?: string): BrainActivityLedgerSummary {
+    const preparedPlugin = kind === "json" && (rawSource.parserBindingSha256 !== undefined || rawSource.parserExecution !== undefined)
+      ? checkedConnectedMiniPreparedJsonl({ parserBindingSha256: rawSource.parserBindingSha256, parserExecution: rawSource.parserExecution },
+          rawSource.contentHash, rawSource.bytes) : undefined;
+    const check = kind === "parquet" ? checkedConnectedMiniParquetCoverage : kind === "arrow" ? checkedConnectedMiniArrowCoverage : checkedConnectedMiniJsonlCoverage;
+    const supportedName = kind === "parquet" ? isConnectedMiniParquetName : kind === "arrow" ? isConnectedMiniArrowName : isConnectedMiniJsonlName;
+    const reviewed = check({ ...coverage }, preparedPlugin?.parserExecution.outputBytes ?? rawSource.bytes);
+    if ((preparedPlugin ? preparedPlugin.parserExecution.outputRecords !== reviewed.records
+      : !supportedName(rawSource.name)) || rawSource.learnedRecords !== reviewed.records ||
+        rawSource.learnedParameterSteps !== reviewed.windows + reviewed.dialoguePairs)
+      throw new Error(`Connected Mini ${connectedMiniFileEncodeProfiles[kind].label} activity does not match the original rows and native optimizer updates.`);
+    return this.commitConnectedMiniFileIngest(kind, rawSource, rawJournal, requireCurrent, previousEpochSourceId, preparedPlugin);
+  }
+
+  /** One native file checkpoint projects exactly one source and learning
+   * journal; they advance together, and a retry must observe the same pair. */
+  private commitConnectedMiniFileIngest(kind: ConnectedMiniFileKind, rawSource: TrainingSource, rawJournal: JournalEntry,
+    requireCurrent: () => void, previousEpochSourceId?: string, preparedPlugin?: ConnectedMiniParserSourceIdentity): BrainActivityLedgerSummary {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    const label = kind === "image" ? "image" : connectedMiniFileEncodeProfiles[kind].label;
+    if (kind === "text") checkedConnectedMiniTextCoverage({ sourceBytes: source.bytes, records: source.learnedRecords,
+      windows: source.learnedParameterSteps }, source.bytes);
+    if (source.kind !== kind || source.policy !== "encode" || source.rawTextRetained || source.rawText !== undefined ||
+        source.blobHash !== undefined || source.parserBindingSha256 !== preparedPlugin?.parserBindingSha256 ||
+        !isDeepStrictEqual(source.parserExecution, preparedPlugin?.parserExecution) ||
+        (!isConnectedMiniDocumentKind(kind) && source.learnedRecords !== 1) ||
+        (kind === "image" ? source.learnedParameterSteps !== 1 : !(typeof source.learnedParameterSteps === "number" && source.learnedParameterSteps >= 1)) ||
+        source.parametersChanged !== true ||
+        source.bytes < 1 || !source.contentHash || journal.kind !== "learning" || journal.createdAt !== source.importedAt ||
+        !/^[a-f0-9]{64}$/.test(journal.id)) throw new Error(`Connected Mini requires one exact encoded ${label} activity pair.`);
+    const contentHash = source.contentHash;
+    return this.commitConnectedMiniActivityPair(source, journal, label, requireCurrent, () => {
+      this.requireConnectedMiniFileContentOwner(kind, contentHash, source.id, previousEpochSourceId, preparedPlugin);
+    });
+  }
+
+  private commitConnectedMiniActivityPair(source: TrainingSource, journal: JournalEntry, label: string,
+    requireCurrent: () => void, requireSourceOwner?: () => void): BrainActivityLedgerSummary {
+    const sourceJson = JSON.stringify(source), journalJson = JSON.stringify(journal);
+    return this.activityWrite(() => {
+      requireCurrent();
+      if (this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_cleanup_tombstones'").get() &&
+          this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=?").get(journal.id)) {
+        throw new Error(`Connected Mini ${label} learning journal is excluded by current cleanup policy.`);
+      }
+      const priorSource = this.database.prepare(`SELECT sequence,payload_json=? AND payload_sha256=? AS same
+        FROM training_source_current WHERE source_id=?`).get(sourceJson, sha256(sourceJson), source.id);
+      const priorJournal = this.database.prepare(`SELECT payload_json=? AND payload_sha256=? AS same
+        FROM journal_entries WHERE entry_id=?`).get(journalJson, sha256(journalJson), journal.id);
+      if (Boolean(priorSource) !== Boolean(priorJournal) || priorSource && (priorSource.same !== 1 || priorJournal?.same !== 1)) {
+        throw new Error(`Connected Mini ${label} activity conflicts with an existing or partial projection.`);
+      }
+      requireSourceOwner?.();
+      if (priorSource) {
+        const sequence = priorSource.sequence;
+        if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1)
+          throw new Error(`Connected Mini ${label} projection has an invalid source version.`);
+        const version = this.database.prepare(`SELECT v.payload_json=? AND v.payload_sha256=? AND v.row_sha256=c.row_sha256 AS same
+          FROM training_source_versions v JOIN training_source_current c USING(source_id,sequence) WHERE v.source_id=? AND v.sequence=?`)
+          .get(sourceJson, sha256(sourceJson), source.id, sequence);
+        if (version?.same !== 1 || !this.trainingSourceById(source.id) || !this.journalById(journal.id))
+          throw new Error(`Connected Mini ${label} projection lost its exact activity rows.`);
+      } else {
+        if (this.database.prepare("SELECT 1 FROM training_source_versions WHERE source_id=? LIMIT 1").get(source.id))
+          throw new Error(`Connected Mini ${label} projection conflicts with existing source history.`);
+        this.upsertTrainingSourcesInTransaction([source]);
+        this.appendJournalsInTransaction([journal]);
+      }
+      const summary = this.getSummary();
+      requireCurrent();
+      return summary;
+    });
   }
 
   /** Source metadata only. Original files and learned training sources are
@@ -1289,6 +1633,66 @@ export class BrainActivityLedger {
         ? { nextCursor: `${oldest.sequence}.${lookahead.row_sha256}` }
         : {})
     };
+  }
+
+  /** Bounded one-row-at-a-time metadata; an oversized row cannot be treated as a verified archive. */
+  private *connectedMiniContentSources(contentHash: string, exceptSourceId = ""): IterableIterator<TrainingSource | undefined> {
+    const rows = this.database.prepare(`SELECT sequence,source_id,octet_length(payload_json) AS bytes
+      FROM training_source_current WHERE content_hash=? AND source_id<>? ORDER BY sequence DESC`)
+      .iterate(contentHash, exceptSourceId) as unknown as Iterable<{ source_id: string; sequence: number; bytes: number }>;
+    const read = this.database.prepare(`SELECT * FROM training_source_current WHERE source_id=? AND sequence=?
+      AND octet_length(payload_json) BETWEEN 2 AND ?`);
+    for (const row of rows) {
+      const selected = typeof row.source_id === "string" && Number.isSafeInteger(row.sequence) && Number.isSafeInteger(row.bytes) &&
+        row.bytes >= 2 && row.bytes <= CONNECTED_MINI_SOURCE_PROOF_BYTES
+        ? read.get(row.source_id, row.sequence, CONNECTED_MINI_SOURCE_PROOF_BYTES) as CurrentSourceRow | undefined : undefined;
+      yield selected ? presentSource(selected).source : undefined;
+    }
+  }
+
+  private isConnectedMiniWebQuarantinePair(source: TrainingSource): boolean {
+    if (!connectedMiniQuarantineSource(source, this.brainId)) return false;
+    const row = this.database.prepare("SELECT * FROM journal_entries WHERE entry_id=? AND octet_length(payload_json) BETWEEN 2 AND ?")
+      .get(connectedMiniQuarantineJournalId(source), CONNECTED_MINI_SOURCE_PROOF_BYTES) as JournalRow | undefined;
+    if (!row) return false;
+    const journal = presentJournal(row).entry;
+    if (!connectedMiniQuarantineJournal(source, journal)) return false;
+    this.requireExactConnectedMiniActivityPair(source, journal, "web quarantine");
+    return true;
+  }
+
+  connectedMiniPriorFileSource(contentHash: string, sourceId?: string): TrainingSource | undefined {
+    if (!/^[a-f0-9]{64}$/.test(contentHash) || sourceId !== undefined && !/^[a-f0-9]{64}$/.test(sourceId))
+      throw new Error("Invalid Connected Mini prior file proof.");
+    if (sourceId !== undefined) {
+      const source = this.trainingSourceById(sourceId);
+      return source?.contentHash === contentHash && connectedMiniEncodedFileSource(source) ? source : undefined;
+    }
+    for (const source of this.connectedMiniContentSources(contentHash)) {
+      if (!source) return undefined;
+      if (connectedMiniEncodedFileSource(source)) return source;
+      if (!this.isConnectedMiniWebQuarantinePair(source)) return undefined;
+    }
+    return undefined;
+  }
+
+  requireConnectedMiniPriorFilePair(rawSource: TrainingSource, rawJournal: JournalEntry): void {
+    this.requireExactConnectedMiniActivityPair(rawSource, rawJournal, "prior native file");
+  }
+
+  private requireExactConnectedMiniActivityPair(rawSource: TrainingSource, rawJournal: JournalEntry, label: string): void {
+    const source = normalizeSource(rawSource), journal = normalizeJournal(rawJournal);
+    const sourceJson = JSON.stringify(source), journalJson = JSON.stringify(journal);
+    const sourceSha = sha256(sourceJson), journalSha = sha256(journalJson);
+    const selectedSource = this.database.prepare(`SELECT 1 FROM training_source_current c JOIN training_source_versions v USING(source_id,sequence)
+      WHERE c.source_id=? AND c.payload_json=? AND c.payload_sha256=? AND v.payload_json=c.payload_json
+      AND v.payload_sha256=c.payload_sha256 AND v.row_sha256=c.row_sha256`).get(source.id, sourceJson, sourceSha);
+    const selectedJournal = this.database.prepare("SELECT 1 FROM journal_entries WHERE entry_id=? AND payload_json=? AND payload_sha256=?")
+      .get(journal.id, journalJson, journalSha);
+    if (!selectedSource || !selectedJournal || !this.trainingSourceById(source.id) || !this.journalById(journal.id) ||
+        this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_cleanup_tombstones'").get() &&
+        this.database.prepare("SELECT 1 FROM journal_cleanup_tombstones WHERE entry_id=? LIMIT 1").get(journal.id))
+      throw new Error(`Connected Mini ${label} lost its exact eligible activity source and journal pair.`);
   }
 
   journalById(id: string): JournalEntry | undefined {

@@ -70,11 +70,20 @@ def binding_from_metadata(metadata, *, _native_source=None):
     substrate = (metadata.get("substrate") or {}).get("persistence") or {}
     from .ultra_whole_brain_catalog import native_source_binding
     from .basic_whole_brain_catalog import basic_source_binding, basic_catalog_data_digest
+    mini = None
+    config = metadata.get("config")
+    declared = config.get("native_architecture") if isinstance(config, Mapping) else None
+    if ("mini_application_checkpoint" in metadata
+            or isinstance(declared, Mapping) and declared.get("formatVersion") in (8, 9)):
+        from .mini_whole_brain_catalog import mini_catalog_source_binding
+        mini = mini_catalog_source_binding(metadata)
     basic = basic_source_binding(metadata)
     native = native_source_binding(metadata) if _native_source is None else _native_source
+    if mini is not None and (basic is not None or native is not None):
+        raise ValueError("Mini catalog cannot mix its native MSS with another catalog source")
     if basic is not None and native is not None:
         raise ValueError("whole-brain catalog cannot mix Basic MSS and Ultra Store2 sources")
-    if native is None and basic is None and (not _sha(core.get("activeGeneration")) or not _sha(substrate.get("activeGeneration"))):
+    if all(n is None for n in (native, basic, mini)) and (not _sha(core.get("activeGeneration")) or not _sha(substrate.get("activeGeneration"))):
         raise ValueError("whole-brain catalog needs actual committed cortical/substrate generations")
     connected = metadata.get("connected_regions")
     graph_states = metadata.get("connected_graph_states")
@@ -84,11 +93,13 @@ def binding_from_metadata(metadata, *, _native_source=None):
             raise ValueError("whole-brain connected descriptor checksum differs")
     overlay = metadata.get("attention_overlay") or {}
     return {"brainId": brain_id, "coreGeneration": native["neural"]["manifestSha256"] if native else core["activeGeneration"],
-            "substrateGeneration": basic["stateGeneration"] if basic else native["memory"]["manifestSha256"] if native else substrate["activeGeneration"],
+            "substrateGeneration": (mini["generationSha256"] if mini else basic["stateGeneration"] if basic else
+                                    native["memory"]["manifestSha256"] if native else substrate["activeGeneration"]),
             "attentionOverlaySha256": basic_catalog_data_digest(overlay) if basic else digest(overlay),
             "connectedDescriptorSha256": connected.get("sha256") if connected else None,
             "connectedGraphStatesSha256": graph_states.get("sha256") if graph_states else None,
-            **({"nativeSource": native} if native else {}), **({"basicSource": basic} if basic else {})}
+            **({"nativeSource": native} if native else {}), **({"basicSource": basic} if basic else {}),
+            **({"miniSource": mini} if mini else {})}
 
 
 def read_owned_json(root, relative, *, admit, cancelled=None, expected_sha=None, _verified_source=None):
@@ -184,13 +195,19 @@ def _region_identity(module, parent, brain_id, native_path=()):
             "evidence": "actual-NativeRegion-identity"}
 
 
-def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_disk, cancelled=None, tensor_registry=None, _basic_scope=None):
+def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_disk, cancelled=None,
+                               tensor_registry=None, _basic_scope=None, _mini_scope=None):
     """Save hook AFTER staged source pointers, BEFORE atomic brain.json publication.
 
     Caller owns the native writer and lifetime RAM/disk admission. Unreferenced
     immutable shards after interruption are not a learned-state publication.
     """
-    if _basic_scope is None:
+    if _mini_scope is not None:
+        from .mini_whole_brain_catalog import require_mini_catalog_read
+        if _basic_scope is not None or tensor_registry is not None:
+            raise TypeError("Mini catalog cannot borrow a legacy tensor registry")
+        require_mini_catalog_read(_mini_scope, brain, metadata)
+    elif _basic_scope is None:
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(brain) is not None:
             from .basic_whole_brain_catalog import publish_basic_whole_brain_catalog
@@ -205,8 +222,11 @@ def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_
     brain_id = binding["brainId"]
     if getattr(brain, "brain_id", None) != brain_id:
         raise ValueError("whole-brain catalog current owner differs")
-    roots = _basic_scope.roots if _basic_scope is not None else brain._ternary_export_roots()
-    required = {"decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities"} | ({"memory"} if _basic_scope is not None else set())
+    if (binding.get("miniSource") is not None) != (_mini_scope is not None):
+        raise TypeError("Mini catalog cannot substitute saved receipt DATA for the actual native owner")
+    scope = _mini_scope if _mini_scope is not None else _basic_scope
+    roots = scope.roots if scope is not None else brain._ternary_export_roots()
+    required = {"decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities"} | ({"memory"} if scope is not None else set())
     if not isinstance(roots, Mapping) or set(roots) != required:
         raise ValueError("whole-brain actual trainable-role roots differ")
     engine_path = Path(engine_path)
@@ -256,19 +276,22 @@ def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_
                 key = str(id(module))  # temporary equality grouping ONLY
                 if key in ancestors:
                     raise ValueError("cyclic registered module graph is unsupported")
-                native_region = _region_identity(module, memberships[-1], brain_id, native_path)
+                # Solo Mini module internals may use names such as identity
+                # for ordinary layers. They are not connected-region handles.
+                native_region = _region_identity(module, memberships[-1], brain_id, native_path) if _mini_scope is None else None
                 if native_region:
                     region(native_region)
                     memberships = (*memberships, native_region["id"])
                     native_path = tuple(native_region["nativeRegionPath"])
                 buffers = getattr(module, "_buffers", {})
                 packed = [] if _basic_scope is None else _basic_scope.packed_fields(module)
-                if _basic_scope is None:
+                if scope is None:
                     for name in sorted(_PACKED.intersection(buffers)):
                         value = buffers[name]
                         if value is not None:
                             packed.append({"field": name, "shape": [int(n) for n in value.shape]})
-                value = {"registeredAlias": alias, "className": type(module).__name__, "packedFields": packed}
+                value = {"registeredAlias": alias, "className": type(module).__name__, "packedFields": packed,
+                         **(_mini_scope.owner_data(alias, module) if _mini_scope is not None else {})}
                 charge(value)
                 database.execute("INSERT INTO aliases VALUES(?,?,?)", (alias, key, canonical(value).decode()))
                 for field in packed:
@@ -290,7 +313,7 @@ def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_
                 children = getattr(module, "regions", None)
                 from .connected_regions import _JoinedArgumentTransition, RegionExchange
                 argument_exchange = type(module) is _JoinedArgumentTransition
-                if children is not None and (hasattr(module, "workspace_exchange") and hasattr(module, "cortical_exchange") or argument_exchange):
+                if _mini_scope is None and children is not None and (hasattr(module, "workspace_exchange") and hasattr(module, "cortical_exchange") or argument_exchange):
                     actual_regions = [_region_identity(child, memberships[-1], brain_id, native_path) for child in children]
                     if any(item is None for item in actual_regions):
                         raise ValueError("connected exchange has an unidentified actual parent")
@@ -324,7 +347,7 @@ def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_
                         frontier_bytes += len(child_alias) + 128 + (len(ancestors) + 1) * 16
                         admit(512 * 1024 + frontier_bytes, "whole-brain registered traversal frontier")
                         stack.append((child_alias, child, memberships, ancestors | {key}, native_path))
-        if _basic_scope is not None: _basic_scope.finish_inventory()
+        if scope is not None: scope.finish_inventory()
         database.commit()
         database.execute("CREATE TABLE owners AS SELECT object_key,MIN(alias) AS alias FROM aliases GROUP BY object_key")
         database.execute("CREATE UNIQUE INDEX owner_objects ON owners(object_key)")
@@ -353,6 +376,8 @@ def publish_whole_brain_catalog(brain, metadata, engine_path, *, admit, reserve_
             value = json.loads(body)
             append({"kind": "owner", "id": owner_id(alias), "canonicalAlias": alias, "className": value["className"],
                     "packedFields": value["packedFields"], "evidence": "actual-registered-object",
+                    **({name: value[name] for name in ("sourceKind", "sourceGeneration", "nativeOwnerId", "miniStreams")}
+                       if _mini_scope is not None and value.get("sourceKind") == "mini-unified-mss" else {}),
                     **({"sourceKind": "basic-unified-mss", "sourceGeneration": binding["basicSource"]["stateGeneration"]} if _basic_scope is not None else {})})
             counts["owners"] += 1
         for alias, canonical_alias in database.execute("SELECT a.alias,o.alias FROM aliases a JOIN owners o USING(object_key) ORDER BY a.alias"):
@@ -407,6 +432,14 @@ def validate_catalog_pointer(pointer, metadata=None):
     base_fields = {"brainId", "coreGeneration", "substrateGeneration", "attentionOverlaySha256", "connectedDescriptorSha256", "connectedGraphStatesSha256"}
     native = binding.get("nativeSource") if isinstance(binding, Mapping) else None
     basic = binding.get("basicSource") if isinstance(binding, Mapping) else None
+    mini = binding.get("miniSource") if isinstance(binding, Mapping) else None
+    if mini is not None:
+        from .mini_whole_brain_catalog import validate_mini_catalog_binding
+        validate_mini_catalog_binding(mini)
+        if (basic is not None or native is not None or binding.get("coreGeneration") != mini["generationSha256"]
+                or binding.get("substrateGeneration") != mini["generationSha256"]
+                or binding.get("connectedDescriptorSha256") is not None or binding.get("connectedGraphStatesSha256") is not None):
+            raise ValueError("Mini catalog needs the same native MSS generation for both roles")
     if basic is not None:
         from .basic_whole_brain_catalog import validate_basic_catalog_binding
         validate_basic_catalog_binding(basic)
@@ -418,7 +451,8 @@ def validate_catalog_pointer(pointer, metadata=None):
         validate_native_binding(native)
         if binding.get("coreGeneration") != native["neural"]["manifestSha256"] or binding.get("substrateGeneration") != native["memory"]["manifestSha256"]:
             raise ValueError("Ultra catalog source hashes differ from its actual child manifests")
-    if (not isinstance(binding, Mapping) or set(binding) != base_fields | ({"nativeSource"} if native is not None else set()) | ({"basicSource"} if basic is not None else set())
+    source_fields = {name for name, value in (("nativeSource", native), ("basicSource", basic), ("miniSource", mini)) if value is not None}
+    if (not isinstance(binding, Mapping) or set(binding) != base_fields | source_fields
             or not isinstance(binding.get("brainId"), str) or not binding["brainId"]
             or any(not _sha(binding.get(name)) for name in ("coreGeneration", "substrateGeneration", "attentionOverlaySha256"))
             or any(binding.get(name) is not None and not _sha(binding[name]) for name in ("connectedDescriptorSha256", "connectedGraphStatesSha256"))):
@@ -430,6 +464,7 @@ def validate_catalog_pointer(pointer, metadata=None):
     counts = pointer.get("counts")
     if (not isinstance(counts, Mapping) or set(counts) != {"regions", "owners", "aliases", "memberships", "bridges", "inspections"}
             or any(type(value) is not int or value < 0 for value in counts.values()) or sum(counts.values()) != pointer.get("records")
+            or mini is not None and (counts["bridges"] or counts["inspections"])
             or type(pointer.get("shards")) is not int or pointer["shards"] < 1
             or pointer.get("semanticAxisMapping") is not False or pointer.get("activityObserved") is not False):
         raise ValueError("whole-brain catalog declared counts/evidence differ")
@@ -446,7 +481,14 @@ def iter_catalog_files(engine_path, metadata, *, admit, cancelled=None):
     if pointer is None:
         return
     pointer = validate_catalog_pointer(pointer, metadata)
+    require_current = None
+    if pointer["binding"].get("miniSource") is not None:
+        from .mini_whole_brain_catalog import verify_mini_catalog_checkpoint
+        require_current = verify_mini_catalog_checkpoint(engine_path, metadata, pointer["binding"]["miniSource"],
+                                                         admit=admit, cancelled=cancelled)
     yield from _iter_pointer_files(engine_path, pointer, admit=admit, cancelled=cancelled)
+    if require_current is not None:
+        require_current()
 
 
 def _iter_pointer_files(engine_path, pointer, *, admit, cancelled=None):

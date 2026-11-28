@@ -51,7 +51,9 @@ describe("agent configuration and host wiring (no engine or saved brain)", () =>
     expect(source.includes("run: runNativeAgent,")).toBe(true);
     expect(source.includes("prepareTools: prepareNativeAgentTools")).toBe(true);
     expect(source).toContain("service.setInstanceExecutionGuard(id => agentForks.requireRunnable(id))");
-    expect(source).toContain("residency: await runtimeResidency(), registry: registry.status()");
+    const nativeSampler = source.match(/readResources: async \(rootBrainId, childIds\) => \{([\s\S]*?)\n    pauseBrain:/u)?.[1];
+    expect(nativeSampler).toContain("const residency = await runtimeResidency()");
+    expect(nativeSampler).toContain("agentResourceMeasurement({ rootBrainId, childIds, plan, residency, registry: registry.status() })");
     expect(source).toContain("agentForks.checkAll()");
     expect(source).toContain("if (agentForkMonitor) clearInterval(agentForkMonitor)");
   });

@@ -21,6 +21,7 @@ export interface InitialFoundationPlan {
   hardwareTier: HardwareTier;
   modalities: ModalityKind[];
   origin: "ground-up";
+  basicBirthArchitectureSha256?: string;
   /** Stable component budgets only; live total/free is always remeasured. */
   diskBudget?: {
     mandatoryReserveBytes: number;
@@ -102,10 +103,12 @@ function normalizeFoundation(value: unknown): InitialFoundationPlan {
   const input = value as Record<string, unknown>;
   const hardwareTier = String(input.hardwareTier) as HardwareTier;
   const origin = String(input.origin) as InitialFoundationPlan["origin"];
+  const basicBirth = input.basicBirthArchitectureSha256;
   if (
     !["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(hardwareTier) ||
     origin !== "ground-up" ||
     Object.hasOwn(input, "foundationModelId") ||
+    (basicBirth !== undefined && (typeof basicBirth !== "string" || !/^[a-f0-9]{64}$/.test(basicBirth))) ||
     !Array.isArray(input.modalities) ||
     input.modalities.some((item) => !["vision", "image", "audio", "video"].includes(String(item)))
   ) {
@@ -141,6 +144,7 @@ function normalizeFoundation(value: unknown): InitialFoundationPlan {
     hardwareTier,
     origin,
     modalities: [...new Set(input.modalities.map(String))] as ModalityKind[],
+    ...(basicBirth === undefined ? {} : { basicBirthArchitectureSha256: basicBirth }),
     ...(diskBudget
       ? { diskBudget: diskBudget as InitialFoundationPlan["diskBudget"] }
       : {})

@@ -25,7 +25,7 @@ you configure separately.
    About you facts and notes; switch it off to exclude them. This material also
    counts in its size estimate when enabled.
 3. In **Initial learning**, add your own material or select starter materials.
-4. In **Memory & storage**, choose **Basic**, **Standard** or **Ultra**.
+4. In **Memory & storage**, choose **Mini**, **Basic**, **Standard** or **Ultra**.
    **Auto** sizes resources within that choice; it does not change the
    architecture. Review RAM, working context and storage before continuing.
    If an architecture is unavailable, Studio shows the reason and blocks
@@ -56,6 +56,10 @@ that profile. See [About you](USER_PROFILE.md) for editing and privacy.
 In any brain's chat, send `/personalize` or `/repersonalize` to teach it your
 current saved facts and notes. Personalized brains offer a one-time refresh
 when you reopen them after those facts change; **Later** leaves learning to you.
+For Connected Mini, load the brain first. The lesson uses native Encode for
+supported personal files and does not keep a raw copy of the lesson in the
+learned state. A refresh skips an unchanged file only if its earlier native
+learning and activity records still match.
 
 The title-bar **Personalization** button opens About you without the tutorial.
 
@@ -113,8 +117,7 @@ for collection contents and size choices.
 
 ## Find your way around
 
-Home contains your saved brains. Each card identifies its architecture as **Basic**, **Standard** or
-**Ultra**. Architecture is separate from its RAM/storage allocation.
+Home contains your saved brains. Each card identifies its architecture as **Mini**, **Basic**, **Standard** or **Ultra**. Architecture is separate from its RAM/storage allocation.
 
 Within a brain, use these destinations:
 
@@ -270,6 +273,16 @@ also ends it. Neither the drafts nor the control train a separate model.
 **Active mode** allows a loaded brain to work while you are not messaging it.
 It can pursue activity within its tool permissions and resource allocation.
 Each enabled brain has its own activity; an unloaded brain waits for Load.
+Connected Mini uses Active Mode to catch up on saved chat replay when Online
+Learning is on. Once the queue is empty, it can rehearse eligible memories
+from the current attention. It can speak when its learned action policy
+chooses to speak from an already rehearsed memory. There is no hidden prompt,
+and only completed speech is added to chat. It can also propose calculator
+and offline conversion actions. The normal tool permission and approval rules
+still apply.
+With Online Learning on, Connected Mini can also learn from a successful
+calculator, offline conversion, or clock result that the original reply actually used.
+It does not run the tool again or learn a late or unpaired result.
 
 **Fresh attention** in Settings clears supported transient attention while
 preserving learned state and visible conversation history.
@@ -290,6 +303,12 @@ check the operation and arguments, then approve or decline it. A question answer
 does not grant tool access.
 
 ## Training & Evolution
+
+For a merged Mini brain, use **Encode** for supported text, structured
+documents, and media. For example, Parquet can supply text or ordered
+user/assistant messages. Eligible reviewed plug-in parsers can supply material
+for the same native Encode pipeline. Repeating a source uses the saved dataset
+and its original content checks; it does not replace previous learning receipts.
 
 ### Autonomous practice
 
@@ -337,6 +356,16 @@ the existing run cards. A rejected attempt keeps the previous brain in use.
 Normal chat does not run Nap's extra training loop. The updated connections
 remain part of the same brain, using its existing native representation.
 
+For Connected Mini, load the brain and stop any live capture before starting.
+Nap uses eligible saved human messages from the current attention. Supply both
+final evaluation data and practice checks together, or reuse the registered
+pair. Evolution shows the evaluation and keeps a passing candidate privately.
+Connected Mini archives that include its registered Nap data must be imported
+under the original, unused brain identity. The archive does not carry private candidates.
+Choose **Install evaluated candidate** to apply it explicitly while the
+original saved state is unchanged. Installation leaves the brain unloaded.
+Rollback is available only while that exact installed state remains current.
+
 Ultra currently uses the CPU-only private evolution path. Nap will report an
 unsupported device if that brain is running on an accelerator; it does not
 silently move your live brain between devices.
@@ -350,6 +379,16 @@ Edits use candidate copies and the existing evaluation, resource and rollback
 checks. A proposed edit is not automatically a proven improvement.
 Authenticated inspection receipts let unrelated learning continue; an edit
 must be reinspected if its targeted connections have changed.
+Mini inspection shows the actual LittleBit factor signs, scales, and packed
+biases. These pages are read-only and cannot be used as connection-edit receipts.
+An eligible Mini can propose up to 64 exact coefficient changes to one
+decoder projection (one region on Connected Mini) and evaluate a private candidate
+against its registered holdouts. For an ordinary edit, review the result,
+then choose **Install evaluated candidate**. Omni retires the original runtime
+and verifies the exact saved state before installing. You can load it again
+when ready, or roll it back as long as the installed state is still unchanged.
+If an installation is interrupted, keep the brain unloaded and refresh
+Evolution. It can recover the previous receipt without applying the edit again.
 
 You can ask the brain to **attempt to unlearn a selected topic**. The
 `brain.weights.unlearn` action uses the same brain privately—not a second model
@@ -406,6 +445,14 @@ To teach from material, open **Training & Evolution**:
 4. Choose **Learn** and follow the saved task.
 
 Initial learning and later Learn accept the same supported source materials.
+Connected Mini can repeat supported local files for the selected number of
+Encode passes. It resumes at a completed-file boundary and restores a committed
+pass without training it again.
+Connected Mini keeps web sources in quarantine by default without changing the
+brain. If your retention settings disallow source files, it keeps only the
+quarantine receipt. To learn from supported built-in text or media, choose **Encode** without
+quarantine. Web scope and date limits apply either way. An interrupted Encode
+keeps the original downloaded bytes and resumes its saved learning receipt.
 During setup, **Paste text → Add text** adds text to the initial source list.
 Choose a vault's folder to learn its supported notes, Canvas/Base files and
 media as a snapshot. Vault settings and plugins are excluded. This does not
@@ -432,6 +479,16 @@ The same goal field can be used with **Start improvement run**. Review candidate
 results and any required promotion approval in the Evolution area. Available
 learning and improvement actions follow the brain's current permissions.
 Recovery and rollback controls apply to the state identified by the operation.
+For a connected Mini, a local Recovery Point can keep a paused turn with no
+tool use, or an ordinary pause after calculator or offline conversion results
+have already been used. You can restore the exact pause, or restore it after
+the reply finishes only when Omni verifies that no new actions ran and the
+completion is still current. **Private archive** includes eligible paused
+Recovery Points. **Current** and **Private archive** can both carry the current
+pause if tools were off, or if only calculator and offline conversion were
+enabled and any results were already used. Unresolved tool activity and other
+live grants are not portable. Import where the original brain identity is
+unused; import neither activates the brain nor transfers live permissions.
 
 For full instructions, see [learning tasks and fact checking](learning.md) and
 [training, source formats and larger jobs](../TRAINING.md).
@@ -466,6 +523,7 @@ active context.
 
 Architecture and resource allocation are separate choices:
 
+- **Mini** offers 0.10, 0.30 (default), and 0.55 BPW LittleBit presets for packed weights. BPW is not the size of the saved brain or the RAM needed to train or run it. Mini keeps its learned state on CPU and uses the primary storage pool. With Acceleration on, eligible chat work can use compatible Metal on macOS, NVIDIA CUDA on supported Windows and Linux devices (including RTX Spark on Windows ARM64), and compatible Vulkan GPUs on Windows and Linux. A compatible ROCm, XPU, NPU, TPU, or LPU runtime can also provide acceleration. Auto considers eligible devices within the existing allocations; you can also select an available device in those controls. Omni keeps CPU execution where a device is unavailable, changes the result, or is slower.
 - **Basic** uses plain ternary connections with shared scales, without
   per-contact strength or resistance streams. Groups of 128 values use a
   203-bit radix-3 code and a shared FP16 scale, with padding and other state
@@ -480,7 +538,7 @@ Architecture and resource allocation are separate choices:
   connection and activity state must fit the selected allocation.
 
 These choices are not intelligence ratings. Training, available capacity and
-the task affect results. All three are normal choices; no experimental opt-in
+the task affect results. These are normal choices; no experimental opt-in
 is required. A saved brain loads its recorded architecture and learned geometry;
 changing RAM or context settings does not convert its connections. Supported
 learning-driven growth is separate from these settings. Actual
@@ -490,17 +548,24 @@ checks have passed.
 
 **Auto** plans from the available hardware and the saved brain. For manual
 control, adjust the RAM, accelerator and storage choices shown for your device.
-For new Standard and Ultra brains, the built-in lessons and selected initial
+For new Basic, Standard, and Ultra brains, the built-in lessons and selected initial
 material determine the starting-size estimate. It is a small untrained
 scaffold, not a simulated baby brain or a count of facts already learned.
 Unknown web material uses an estimate. Different RAM/context settings do not
 change this starting target. If it cannot fit, increase RCC rather than expect
-the model to become smaller. Basic retains its existing resource-derived sizing.
+the model to become smaller.
 Auto does not switch the architecture you selected. New Auto and Extended
 plans use at least a 2,048-token working window; this does not silently enlarge
 an older saved window or override its allocation. If the selected window cannot
 fit, review the allocation instead of assuming that a larger theoretical
 maximum is available at the current settings.
+On a solo Mini, **Extended** uses available CPU RAM for a larger working
+window. Changing that window on a saved Mini does not resize its learned
+workspace. To review a window that needs local disk, choose **Extended** and
+**Allow storage-backed overflow** during Build or in Settings while the Mini is
+unloaded. **Load** rechecks the selected primary storage pool after initial
+learning. Only context cache pages can spill; learned weights and workspace
+stay in RAM.
 Keep room for the operating system and other applications. Increasing context
 or parallel work also increases resource use. Studio checks the current fit;
 lowering a setting does not shrink the learned brain or discard occupied context.
@@ -575,8 +640,8 @@ you if other selected brains are outside it. **Clear** clears the selection and
 | **Merge** | A new brain from two or more eligible native parents. |
 | **Delete** | Permanently removes the confirmed brain. Export a backup first if you may need it. |
 
-Only brains of the same architecture may merge: Basic with Basic, Standard
-with Standard, or Ultra with Ultra. A merge preserves that architecture rather
+Only brains of the same architecture may merge: Mini with Mini, Basic with Basic,
+Standard with Standard, or Ultra with Ultra. A merge preserves that architecture rather
 than converting a parent. The selected architecture must support complete
 native assembly; a matching label alone does not establish eligibility.
 
@@ -585,6 +650,11 @@ access, and choose **Create merged brain**. The parents remain available. Follow
 the operation until the destination is published before opening it. Retained
 tasks may require source files, current permissions or a supported resume point.
 Merging combines native state and history; it does not guarantee better answers.
+
+Original and already-merged Mini brains can be combined when they do not share
+retained regions. Studio checks that each original Mini has no pending reply,
+learning, or active attention state it cannot carry into the new brain. Saved
+conversation history is retained, and neither parent is changed.
 
 Basic merges retain and interconnect learned regions inside one brain, with
 shared chat and imagination—not a separate model for each modality. Exact
@@ -776,16 +846,24 @@ Temporary output expires unless captured. Recording saves delivered material;
 it does not reconstruct output that was never retained. See
 [recording and replay](imagination-capture.md).
 
-## Use a phone companion
+## Use a companion
 
 Android and iOS companions connect to the brain hosted by Studio. Pair them with
 the gateway connection shown by the host, then choose an available brain. You
-can read recent and older messages, chat, queue messages, stop a turn and send
-material through **Learn**.
+can read recent and older messages, chat, queue messages, stop a turn, resume
+a detached saved reply, and send material through **Learn**. During a reply
+you start or resume on your phone, you can inspect and steer its Best Work
+branches.
 
-Keep the host available. Setup, resource allocation, merging and richer
-permission controls remain in Studio. If a companion asks you to review an
-action or answer in Studio, return to the host. See the
+Keep the host available. On a phone, you can answer ordinary task questions
+and review an eligible one-time tool request. You can also Build, Merge, manage
+backups and review basic RAM and context settings on Studio. Training &
+Evolution lets you start supported improvement runs and review saved results.
+Advanced setup and sensitive confirmations still use Studio.
+
+Choose **Open browser companion** from a new pairing screen to connect in a
+browser. Chat, branch steering, Learn, Build, Merge, recovery points, and
+Training & Evolution use the same Studio host. See the
 [companion guide](mobile-companions.md) for pairing and platform requirements.
 
 ## Troubleshooting

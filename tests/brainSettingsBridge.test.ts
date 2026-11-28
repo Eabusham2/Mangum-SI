@@ -1,6 +1,8 @@
 /** Metadata/documents, inert planner and real writer/receipt queues only.
  * No brain/model constructors, native worker, training, provider or plugin code. */
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { chromium } from "@playwright/test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,9 +11,10 @@ import { ChatWorkspaceControlService } from "../src/main/chatWorkspaceControlSer
 import { BrainRepository } from "../src/main/brainRepository";
 import { BrainService } from "../src/main/brainService";
 import { InstanceLifecycleController } from "../src/main/instanceLifecycleController";
+import { MobileGateway } from "../src/main/mobileGateway";
 import { withBrainWrite } from "../src/main/brainWriteCoordinator";
 import { assertResourceConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "../src/main/resourceConfigurationGuard";
-import { DEFAULT_CONFIG, type BrainConfig, type BrainDocument, type WorkingMemoryPlanRequest, type WorkingMemoryResourcePlan } from "../src/shared/types";
+import { DEFAULT_CONFIG, type BrainConfig, type BrainDocument, type BrainSummary, type WorkingMemoryPlanRequest, type WorkingMemoryResourcePlan } from "../src/shared/types";
 import type { ChatResourceOperation } from "../src/shared/chatWorkspaceControls";
 import type { AgentForkService } from "../src/main/agentForkService";
 import type { HostActionOriginAuthority } from "../src/shared/hostActionAuthority";
@@ -26,13 +29,13 @@ async function fixture() {
     readiness: { state: "ready", startedAt: "2026-11-18T00:00:00Z" }, lineage: { rootId: id, generation: 0 }, concepts: {}, synapses: {}, ideas: [], workingMemory: [],
     liquidState: { values: [], timeConstants: [], lastUpdatedAt: "2026-11-18T00:00:00Z" }, messages: [], traces: [], trainingSources: [],
     counters: { plasticityEvents: 0, inferenceCount: 0, consolidationCycles: 0 },
-    config: { ...structuredClone(DEFAULT_CONFIG), name: id, contextWindowTokens: 4096, workingMemoryMode: "manual", systemRamMode: "manual", systemRamSharePercent: 50,
+    config: { ...structuredClone(DEFAULT_CONFIG), name: id, idleCognition: false, contextWindowTokens: 4096, workingMemoryMode: "manual", systemRamMode: "manual", systemRamSharePercent: 50,
       deviceResources: { version: 1, allocations: [], storageDirectories: ["/already-selected/private-drive"], allowStorageSpill: true, autoIncreaseStorage: false } }
   } as BrainDocument]));
   const committed: BrainConfig[] = [];
   const commit = async (id: string, config: BrainConfig) => { docs.get(id)!.config = structuredClone(config); docs.get(id)!.name = config.name; committed.push(structuredClone(config)); return structuredClone(docs.get(id)!); };
   const repository = Object.assign(Object.create(BrainRepository.prototype), {
-    initialize: vi.fn(async () => undefined), get: vi.fn(async (id: string) => structuredClone(docs.get(id)!)),
+    root, initialize: vi.fn(async () => undefined), get: vi.fn(async (id: string) => structuredClone(docs.get(id)!)),
     list: vi.fn(async () => [...docs.values()]), prepareConfig: vi.fn((config: BrainConfig) => structuredClone(config)),
     save: vi.fn(async (brain: BrainDocument) => commit(brain.id, brain.config)), updateConfigUnlocked: vi.fn(commit),
     migrateIndependentActiveMode: vi.fn(async () => { throw new Error("No installation-wide migration is allowed in this fixture"); })
@@ -47,9 +50,13 @@ async function fixture() {
     offload: { residentMemoryItems: 64, estimatedSlowdownPercent: 0, benchmark: { storageBytesPerSecond: 1 } },
     deviceResources: { budgets: [{ deviceId: "ram:system", kind: "ram" }, { deviceId: "gpu:one", kind: "gpu" }, { deviceId: "storage:one", kind: "storage" }] }
   } as unknown as WorkingMemoryResourcePlan));
+  const nativeConfig = vi.fn(async () => undefined), nativeState = vi.fn(async () => ({ learnedRuntimeResident: false }));
   const service = Object.assign(Object.create(BrainService.prototype), { repository, instanceLifecycle: lifecycle, planWorkingMemory: plan,
     requireRuntimeAdmissionOpen: vi.fn(), pausedChatLearning: new Set(), chatSlowLearningTimers: new Map(), chatSlowLearning: new Set(),
-    engine: { cancelBackgroundRequest: vi.fn(() => false) }, updateChatParameterLearningRuntime: vi.fn(), selectCompletedActionLearningOwner: vi.fn(),
+    engine: { cancelBackgroundRequest: vi.fn(() => false), request: nativeConfig, tryRequest: nativeConfig },
+    updateChatParameterLearningRuntime: vi.fn(), selectCompletedActionLearningOwner: vi.fn(),
+    inspectNativeInstance: nativeState,
+    chatOutputBudgetRecovery: vi.fn(() => undefined), checkpointAgentRamWaits: new Map(), liveChatTurns: new Map(),
     updateConfig: vi.fn(async (id: string, config: BrainConfig, guard?: ResourceConfigurationGuard) => withBrainWrite(repository, id, async () => {
       await assertResourceConfiguration(docs.get(id)!.config, guard); await guard?.applying?.(); await assertResourceConfiguration(docs.get(id)!.config, guard);
       return commit(id, config);
@@ -67,9 +74,135 @@ async function fixture() {
   async function holdWriter() { const gate = deferred(), ready = deferred(); releases.push(gate.resolve);
     const done = withBrainWrite(repository, "one", async () => { ready.resolve(); await gate.promise; }); await ready.promise; return { release: gate.resolve, done }; }
   async function finish(receipt: ChatResourceOperation) { await vi.waitFor(async () => expect(["applied", "failed", "cancelled"]).toContain((await workspace.resourceStatus("one", receipt.id)).state)); return workspace.resourceStatus("one", receipt.id); }
-  return { root, docs, repository, service, workspace, bridge, source, authority, forks, cancelOptional, plan, applied, committed, lifecycle, forbidden, expected, execute, holdWriter, finish,
+  return { root, docs, repository, service, workspace, bridge, source, authority, forks, cancelOptional, plan, applied, committed, lifecycle, forbidden, expected, execute, holdWriter, finish, nativeConfig, nativeState,
     revoke: () => { current = false; }, deny: () => { resourceAllowed = false; } };
 }
+
+async function companionFixture(f: Awaited<ReturnType<typeof fixture>>) {
+  const gateway = new MobileGateway({ root: f.root, list: async () => [{ id: "one", name: "Settings fixture" } as BrainSummary], get: id => f.repository.get(id, false) },
+    { ingestPaths: f.forbidden }, Object.assign(new EventEmitter(), { sendMobileTurn: f.forbidden, cancel: () => 0 }));
+  gateway.attachBrainSettings(f.bridge);
+  const pairing = await gateway.startPairing({ allowLan: false });
+  const host = `http://127.0.0.1:${pairing.port}`;
+  const { token, device } = await (await fetch(host + "/v1/pair", { method: "POST",
+    headers: { "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ code: pairing.code, deviceName: "Temporary settings fixture" }) })).json();
+  const request = (body?: unknown, brainId = "one", authorized = true) => fetch(`${host}/v1/brains/${brainId}/settings`, {
+    method: body === undefined ? "GET" : "POST", headers: { connection: "close", "content-type": "application/json",
+      ...(authorized ? { authorization: `Bearer ${token}` } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
+  });
+  return { gateway, request, device, host };
+}
+
+describe("paired one-brain settings", () => {
+  it("publishes only safe reviewed choices and rejects unconfirmed, foreign and stale mutations", async () => {
+    const f = await fixture(), { gateway, request } = await companionFixture(f);
+    try {
+      expect((await request(undefined, "one", false)).status).toBe(401);
+      const opened = await request();
+      expect(opened.status).toBe(200);
+      const review = await opened.json();
+      expect(review).toEqual({ schemaVersion: 1, brainId: "one", configSha256: f.expected(), onlineLearning: true,
+        activeMode: false, bestWorkEnabled: false, bestWorkExplorationBranches: 16, autoLoad: false, autoLoadRevision: 0 });
+      const change = { brainId: "one", configSha256: review.configSha256, confirmed: true, setting: "onlineLearning", value: false };
+      for (const invalid of [{ ...change, confirmed: false }, { ...change, setting: "toolPermissions" }, { ...change, patch: { idleCognition: true } },
+        { ...change, setting: "deviceResources", value: "/private-drive" }, { ...change, setting: "bestWorkExplorationBranches", value: 17 }])
+        expect((await request(invalid)).status).toBe(400);
+      expect((await request(change, "peer")).status).toBe(400);
+      expect(f.committed).toHaveLength(0);
+      const saved = await request(change);
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ brainId: "one", onlineLearning: false });
+      expect((await request({ ...change, value: true })).status).toBe(409);
+      expect(f.docs.get("peer")!.config.onlineLearning).toBe(true);
+      expect(f.docs.get("one")!.config.onlineLearning).toBe(false);
+      expect(f.service.engine.cancelBackgroundRequest).toHaveBeenCalledWith("one", "consolidate_chat_learning");
+    } finally { await gateway.stop(); }
+  });
+
+  it("updates Active mode, Best Work and exact Auto-load without loading or replanning resources", async () => {
+    const f = await fixture(), { gateway, request } = await companionFixture(f);
+    try {
+      const before = structuredClone(f.docs.get("one")!.config);
+      const change = async (setting: string, value: boolean | number, autoLoadRevision?: number) => {
+        const response = await request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting, value,
+          ...(autoLoadRevision === undefined ? {} : { autoLoadRevision }) });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(await change("activeMode", true)).toMatchObject({ activeMode: true });
+      expect(await change("bestWorkEnabled", true)).toMatchObject({ bestWorkEnabled: true });
+      expect(await change("bestWorkExplorationBranches", 3)).toMatchObject({ bestWorkExplorationBranches: 3 });
+      expect(await change("autoLoad", true, 0)).toMatchObject({ autoLoad: true, autoLoadRevision: 1 });
+      expect((await request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting: "autoLoad", value: false, autoLoadRevision: 0 })).status).toBe(409);
+      expect(f.docs.get("one")!.config).toEqual({ ...before, idleCognition: true, bestWorkEnabled: true, bestWorkExplorationBranches: 3 });
+      expect(f.docs.get("peer")!.config).toMatchObject({ idleCognition: false, bestWorkEnabled: false, bestWorkExplorationBranches: 16 });
+      expect(f.service.updateConfig).not.toHaveBeenCalled();
+      expect(f.plan).not.toHaveBeenCalled();
+      expect(f.forbidden).not.toHaveBeenCalled();
+    } finally { await gateway.stop(); }
+  });
+
+  it("does not commit a reviewed mutation after the request loses its native pairing while waiting for the writer", async () => {
+    const f = await fixture(), { gateway, request, device } = await companionFixture(f), held = await f.holdWriter();
+    try {
+      const entered = deferred(), online = f.service.setOnlineLearning.bind(f.service);
+      f.service.setOnlineLearning = async (...args: Parameters<BrainService["setOnlineLearning"]>) => { entered.resolve(); return online(...args); };
+      const pending = request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting: "onlineLearning", value: false });
+      await Promise.race([entered.promise, pending.then(response => { throw new Error(`Expected an admitted settings write, got HTTP ${response.status}`); })]);
+      await gateway.revoke(device.id);
+      held.release(); await held.done;
+      expect((await pending).status).toBe(409);
+      expect(f.docs.get("one")!.config.onlineLearning).toBe(true);
+      expect(f.committed).toHaveLength(0);
+    } finally { held.release(); await gateway.stop(); }
+  });
+
+  it("sends only the warm worker's selected Best Work preference and restores it if pairing ends before the document commit", async () => {
+    const f = await fixture(), { gateway, request, device } = await companionFixture(f), entered = deferred(), replied = deferred();
+    try {
+      vi.spyOn(f.lifecycle, "isLoaded").mockReturnValue(true);
+      f.nativeState.mockResolvedValue({ learnedRuntimeResident: true });
+      f.nativeConfig.mockImplementationOnce(async () => { entered.resolve(); await replied.promise; });
+      const pending = request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting: "bestWorkExplorationBranches", value: 3 });
+      await Promise.race([entered.promise, pending.then(response => { throw new Error(`Expected the guarded Worker request, got HTTP ${response.status}`); })]);
+      expect(f.nativeConfig).toHaveBeenNthCalledWith(1, "update_config", {
+        brainId: "one", storagePath: join(f.root, "one"), config: { bestWorkExplorationBranches: 3 }
+      }, 300_000);
+      await gateway.revoke(device.id);
+      replied.resolve();
+      expect((await pending).status).toBe(409);
+      expect(f.committed).toHaveLength(0);
+      expect(f.nativeConfig).toHaveBeenNthCalledWith(2, "update_config", {
+        brainId: "one", storagePath: join(f.root, "one"), config: { bestWorkExplorationBranches: 16 }
+      }, 300_000);
+    } finally { replied.resolve(); await gateway.stop(); }
+  });
+
+  it.skipIf(!process.env.OMNI_BROWSER_TEST_CHROME)("pairs in Chromium and requires confirmation before an actual settings write", async () => {
+    const f = await fixture(), { gateway, host } = await companionFixture(f);
+    const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME, timeout: 8000 });
+    try {
+      const pairing = await gateway.startPairing({ allowLan: false });
+      const page = await browser.newPage(); page.setDefaultTimeout(3000);
+      await page.goto(host + "/companion/");
+      await page.locator("#pair-code").fill(pairing.code);
+      await page.locator("#pair button[type=submit]").click();
+      await page.locator("#brains").waitFor({ state: "visible" });
+      await page.getByText("Brain settings", { exact: true }).click();
+      await page.getByRole("button", { name: "Review brain settings" }).click();
+      const change = page.getByRole("button", { name: "Disable background learning" });
+      page.once("dialog", dialog => void dialog.dismiss());
+      await change.click();
+      expect(f.committed).toHaveLength(0);
+      page.once("dialog", dialog => void dialog.accept());
+      await change.click();
+      await page.getByRole("button", { name: "Enable background learning" }).waitFor();
+      expect(f.docs.get("one")!.config.onlineLearning).toBe(false);
+    } finally { await browser.close(); await gateway.stop(); }
+  }, 15_000);
+});
 
 describe("queued one-brain configuration adapters", () => {
   it("describes real editable operations and inspects metadata without paths, Load or peer reads", async () => {

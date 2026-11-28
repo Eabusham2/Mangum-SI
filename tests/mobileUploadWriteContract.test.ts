@@ -19,11 +19,11 @@ async function invoke(chunks: Buffer[], options: { shortWrites?: boolean; refuse
       ? { bytesWritten: 0, buffer } : rawWrite(buffer, offset, Math.min(7, length))) as typeof file.write;
     return file;
   });
-  const repository = { root, get: async () => ({ readiness: { state: "ready" } }) };
+  const repository = { root, get: async () => ({ readiness: { state: "ready" }, config: { architectureChoice: "standard" } }) };
   const service = { ingestPaths: async (_owner: string, paths: string[]) => { received.push(await files.readFile(paths[0]!)); return []; } };
   const gateway = new MobileGateway(repository as never, service as never, {} as never, () => false, async () => {
     diskReads++;
-    return { diskTotalBytes: 256 * 1024 ** 3, diskFreeBytes: diskReads > (options.refuseAfter ?? Infinity) ? 20 * 1024 ** 3 : 30 * 1024 ** 3 };
+    return { diskTotalBytes: 256 * 1024 ** 3, diskFreeBytes: diskReads > (options.refuseAfter ?? Infinity) ? 4 * 1024 ** 2 : 30 * 1024 ** 3 };
   });
   const request = { headers: { "x-omni-filename": "inert.bin" }, async *[Symbol.asyncIterator]() { yield* chunks; } };
   const response = { writeHead: vi.fn(), end: vi.fn() };

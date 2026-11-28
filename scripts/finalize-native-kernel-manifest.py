@@ -58,6 +58,17 @@ def finalize_basic_cpu_workers(compiled_root, modules, root, architecture):
         compiled_manifest=compiled, basic_cpu_workers=True) for module in modules]}
 
 
+def finalize_mini_littlebit(compiled_root, modules, root, architecture):
+    compiled = _INTEGRITY.checked_compiled_manifest(compiled_root, mini_littlebit=True)
+    if compiled["architecture"] != architecture:
+        raise ValueError("Mini LittleBit compiler pair has the wrong worker architecture")
+    # Validate all copies before resealing the first manifest.
+    for module in modules:
+        _INTEGRITY.finalize_manifest(module, root, compiled_manifest=compiled, mini_littlebit=True, check_only=True)
+    return [_INTEGRITY.finalize_manifest(module, root, compiled_manifest=compiled, mini_littlebit=True)
+        for module in modules]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker-root", type=Path)
@@ -82,6 +93,7 @@ def main():
     vision = finalize_vision(compiled_root, modules, root, basic[6]["architecture"])
     swiglu = finalize_swiglu(compiled_root, modules, root, compiled["architecture"])
     basic_cpu_workers = finalize_basic_cpu_workers(compiled_root, modules, root, basic[3]["architecture"])
+    mini_littlebit = finalize_mini_littlebit(compiled_root, modules, root, compiled["architecture"])
     for module in modules:
         _INTEGRITY.finalize_zig_pcm24(module, root)
     print(json.dumps({"nativeKernels": [_INTEGRITY.finalize_manifest(module, root, compiled_manifest=compiled) for module in modules],
@@ -90,6 +102,7 @@ def main():
             compiled_manifest=manifest, abi=abi) for module in modules]} for abi, manifest in basic.items()],
         "basicVisionForward": vision,
         "basicCpuWorkers": basic_cpu_workers,
+        "miniLittleBitKernels": mini_littlebit,
         "standardCpuSwiGLU": swiglu,
         "vulkanNativeKernels": [_VULKAN.finalize_manifest(module, root, compiled_manifest=vulkan) for module in modules]}))
 

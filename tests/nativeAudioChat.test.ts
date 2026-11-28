@@ -5,8 +5,12 @@ import { checkedNativeAudioInfo, nativeAudioIdentityJson, nativeAudioMessageInfo
 import { NativeAudioChatPreparations, prepareNativeAudioChat, revalidateNativeAudioChat } from "../src/main/nativeAudioChat";
 import { expectedChatInputHash, observedChatInputHash, verifiedNativeAudioInput } from "../src/main/nativeAudioIdentity";
 import { receivedChatInput, receivedChatInputFromLedger } from "../src/main/chatInputReceipt";
+import { BrainService } from "../src/main/brainService";
 import type { TaskAttachmentService } from "../src/main/taskAttachmentService";
 import { pcmWave } from "../src/renderer/src/nativeAudioCapture";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const payload = pcmWave([new Float32Array([0, .25, -.25, .5])], 16000);
@@ -96,6 +100,36 @@ describe("same-brain audio input protocol (no model)", () => {
     expect(result.humanMessage.nativeAudioInput?.sourceBrainId).toBe("audio-brain");
     expect(() => receivedChatInputFromLedger(raw, { ...human, content: "Audio message" })).toThrow(/transcript/);
     expect(() => receivedChatInputFromLedger(raw, { ...human, native_audio_input: { ...raw.nativeAudioInput, transcriptUsed: true } })).toThrow();
+  });
+  it("requires each selected Mini region to quote the same actual source-bound audio episode", async () => {
+    const fixture = staging(), input = await prepareNativeAudioChat(fixture.attachments, fixture.requireLease, "audio-brain", "audio-turn", request());
+    const assemblyId = sha("assembly:" + sha("sensory:audio-conversation:native-audio:" + input.inputSha256)).slice(0, 24);
+    const miniRegionIds = ["mini-region-0", "mini-region-1"];
+    const miniRegionalAdmissions = miniRegionIds.map(regionId => ({ regionId, assemblyId: `${regionId}/${assemblyId}` }));
+    const raw = { committed: true, turnId: "audio-turn", inputSha256: input.inputSha256, humanMessageId: "human-one", afterimageId: "",
+      createdAt: "2026-10-11T14:00:01Z", attentionEpoch: 0, miniRegionalAdmissions, nativeAudioInput: { ...receipt(input), assemblyId } };
+    const expected = { turnId: "audio-turn", input: "", nativeAudioInput: input, miniRegionIds };
+    const actual = receivedChatInput(raw, expected);
+    expect(actual.inputReceipt.miniRegionalAdmissions).toEqual(miniRegionalAdmissions);
+    expect(actual.humanMessage).toMatchObject({ content: "", nativeAudioInput: { assemblyId, transcriptUsed: false } });
+    expect(() => receivedChatInput({ ...raw, nativeAudioInput: { ...raw.nativeAudioInput, assemblyId: "a".repeat(24) } }, expected)).toThrow();
+    expect(() => receivedChatInput({ ...raw, miniRegionalAdmissions: miniRegionalAdmissions.slice(0, 1) }, expected)).toThrow();
+    expect(() => receivedChatInput(raw, { ...expected, input: "fabricated transcript" })).toThrow();
+  });
+  it("advertises Mini Chat audio only for the verified original region profile, without claiming trained speech", async () => {
+    const root = await mkdtemp(join(tmpdir(), "connected-mini-audio-capability-"));
+    try {
+      await mkdir(join(root, "engine"));
+      await writeFile(join(root, "engine", "brain.json"), JSON.stringify({ format: "omni-mini-connected-engine", brain_id: "audio-brain" }));
+      const descriptor = { hardwareTier: "micro" }, verify = vi.fn(() => ({ descriptor, pcmWavWindowSamples: 64 }));
+      const owner = { repository: { get: async () => ({ readiness: { state: "ready" }, config: { nativeArchitecture: { formatVersion: 9 } } }),
+        brainDirectory: () => root, connectedMiniChatSource: verify } } as unknown as BrainService;
+      await expect(BrainService.prototype.modalityCapabilities.call(owner, "audio-brain")).resolves.toMatchObject({
+        audioRegionAvailable: true, neuralSpeechRecognition: false, neuralSpeechSynthesis: false, speechPairedExamples: 0
+      });
+      verify.mockReturnValueOnce({ descriptor, pcmWavWindowSamples: undefined as unknown as number });
+      await expect(BrainService.prototype.modalityCapabilities.call(owner, "audio-brain")).resolves.toMatchObject({ audioRegionAvailable: false });
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("Stop aborts only this owned pending audio stage and waits for its IO boundary", async () => {
     const fixture = staging();

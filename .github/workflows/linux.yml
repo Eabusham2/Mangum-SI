@@ -68,6 +68,14 @@ jobs:
       - name: Test desktop app
         run: npm run test:node:ci
 
+      - name: Build direct Mini CUDA worker sidecar
+        uses: ./.github/actions/stage-mini-cuda-sidecar
+
+      - name: Prepare Mini Vulkan build inputs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev libvulkan1 glslang-tools
+
       - name: Package native Linux application
         env:
           OMNI_SKIP_BUILD_DEPENDENCY_INSTALL: "1"

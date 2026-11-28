@@ -110,12 +110,27 @@ class DarwinProcessMemoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity changed"):
             self.family(api)
 
-    def test_child_appearance_or_exit_invalidates_sample(self):
+    def test_transient_child_change_restarts_the_complete_observation(self):
+        api = FakeLibproc()
+        api.children[10] = [(11, 12), (11,)]
+        api.infos[10] = [info(10, 1, 900), info(10, 1, 800),
+                         info(10, 1, 150), info(10, 1, 200)]
+        self.assertEqual(self.family(api), {10: (1, 200), 11: (10, 200), 13: (11, 400)})
+
+    def test_continually_changing_children_fail_closed(self):
         for changed in ((11,), (11, 12, 14)):
             api = FakeLibproc()
-            api.children[10].append(changed)
+            api.children[10] = [(11, 12), changed, (11, 12), changed]
             with self.subTest(children=changed), self.assertRaisesRegex(ValueError, "family changed"):
                 self.family(api)
+
+    def test_child_change_cannot_repin_a_reused_root(self):
+        api = FakeLibproc()
+        api.children[10] = [(11, 12), (11,)]
+        api.infos[10] = [info(10, 1, 100), info(10, 1, 100),
+                         info(10, 1, 100, (101, 5))]
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            self.family(api)
 
     def test_inaccessible_or_short_native_info_fails_closed(self):
         for size in (0, 16, ctypes.sizeof(native.ProcTaskAllInfo) + 1):
@@ -168,7 +183,7 @@ class DarwinProcessMemoryTests(unittest.TestCase):
         with patch.object(native, "_api", return_value=api), \
                 patch("omni_core.managed_process_memory.sys.platform", "darwin"), \
                 patch("omni_core.managed_process_memory.os.name", "posix"), \
-                patch("omni_core.managed_process_memory.time.time_ns", side_effect=(1000, 2000, 3000)), \
+                patch("omni_core.managed_process_memory.time.time_ns", side_effect=(1000, 1500, 2000, 3000)), \
                 patch("omni_core.managed_process_memory._posix_table", side_effect=AssertionError("ps used")), \
                 patch("subprocess.Popen", side_effect=AssertionError("command launched")):
             first = sampler.sample(force=True)

@@ -25,6 +25,7 @@ FORMAT = "omni-core-delta-resume-1"
 CHUNK_BYTES = 64 * 1024
 _FLAGS = ("connection_state", "structural_state", "logical_columns", "implicit_zero_birth")
 _BASIC_FLAGS = ("basic_encoding", "basic_stream", "basic_scale_name", "basic_scale_sha256", "basic_logical_count")
+_MINI_FLAGS = ("mini_encoding", "mini_original_sha256")
 _FILES = ("controls.safetensors", "changed.sqlite")
 
 
@@ -116,6 +117,7 @@ def export_journal_state(journal, destination, *, binding_id):
             descriptor.update(shape=list(item["shape"]), elements=item["elements"])
             descriptor.update((flag, item[flag]) for flag in _FLAGS if flag in item)
             descriptor.update((flag, item[flag]) for flag in _BASIC_FLAGS if flag in item)
+            descriptor.update((flag, item[flag]) for flag in _MINI_FLAGS if flag in item)
             if item.get("implicit_zero_birth"):
                 parent = names.get(id(item["birth_parent"]))
                 if parent is None:
@@ -239,7 +241,7 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
             module = named.get(descriptor.get('owner'))
             if module is not item['module'] or descriptor.get('class') != _class_name(module) or descriptor.get('kind') != item['kind'] or descriptor.get('name') != item['name']:
                 raise ValueError("diagnostic original owner identity changed")
-            permitted = {'key', 'kind', 'owner', 'class', 'name', 'shape', 'dtype'} if item['kind'] == 'control' else {'key', 'kind', 'owner', 'class', 'name', 'shape', 'elements', *_FLAGS, *_BASIC_FLAGS, 'birthParent', 'birthKey'}
+            permitted = {'key', 'kind', 'owner', 'class', 'name', 'shape', 'dtype'} if item['kind'] == 'control' else {'key', 'kind', 'owner', 'class', 'name', 'shape', 'elements', *_FLAGS, *_BASIC_FLAGS, *_MINI_FLAGS, 'birthParent', 'birthKey'}
             if not set(descriptor) <= permitted:
                 raise ValueError("diagnostic owner has unsupported metadata")
             if item['kind'] == 'control':
@@ -262,6 +264,15 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
                 for flag in _BASIC_FLAGS:
                     if descriptor.get(flag) != item.get(flag):
                         raise ValueError("diagnostic Basic radix3/scaled physical baseline changed")
+                if descriptor.get("mini_encoding") != item.get("mini_encoding"):
+                    raise ValueError("diagnostic Mini master encoding changed")
+                if item.get("mini_encoding"):
+                    original_sha = descriptor.get("mini_original_sha256")
+                    if not _sha(original_sha) or any(field in descriptor for field in ("implicit_zero_birth", "birthParent", "birthKey")):
+                        raise ValueError("diagnostic Mini original master receipt is invalid")
+                    item["mini_original_sha256"] = original_sha
+                elif any(field in descriptor for field in _MINI_FLAGS):
+                    raise ValueError("diagnostic non-Mini owner cannot borrow a Mini master receipt")
                 if 'implicit_zero_birth' in descriptor and type(descriptor['implicit_zero_birth']) is not bool:
                     raise ValueError("diagnostic sparse birth flag is invalid")
                 if descriptor.get('implicit_zero_birth'):
@@ -273,6 +284,10 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
                 journal.by_module[id(module), item['name']] = item
                 journal.mark_version(item)
             journal.original[key] = item
+        journal._mini_native = any(item.get("mini_encoding") for item in inventory.values())
+        if journal._mini_native and (set(journal.original) != set(inventory)
+                or manifest["parallelTopology"] or manifest["sparseContainers"]):
+            raise ValueError("diagnostic Mini baseline lost its exact native owner census")
         if set(controls.specs) != expected_controls:
             raise ValueError("diagnostic resume contains unrelated control baselines")
         seen = set()
@@ -336,6 +351,10 @@ def import_journal_state(cls, roots, source, *, binding_id, expected_manifest_sh
         if any(item.get("basic_encoding") for item in journal.original.values()):
             from .basic_parameter_diagnostics import attach_basic_journal
             attach_basic_journal(journal)
+        if journal._mini_native:
+            from .mini_parameter_diagnostics import SCOPE
+            journal.scope = {**SCOPE, "modules": [name for name, _ in journal.roots]}
+            journal.delta_norm()  # Verify recovered first-original bytes against their typed native witnesses.
         _OBSERVERS.set((*_OBSERVERS.get(), journal))
         call = _CALL.get()
         if call is not None: call.append(journal)

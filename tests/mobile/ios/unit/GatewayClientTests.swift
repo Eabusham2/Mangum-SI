@@ -92,7 +92,8 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(history.first?.content, "Existing persisted conversation")
 
         let frames = FrameCollector()
-        try await client.streamChat(brainID: brain.id, input: "Hello", turnID: UUID().uuidString) { frame in
+        try await client.streamChat(brainID: brain.id, input: "Hello", turnID: UUID().uuidString,
+                                    attachmentIDs: [], replacesTurnID: nil) { frame in
             await frames.append(frame)
         }
         let receivedFrames = await frames.values

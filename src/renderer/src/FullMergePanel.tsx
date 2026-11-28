@@ -5,6 +5,7 @@ import type { ChatMergeReceipt, ChatMergeReview } from "../../shared/chatWorkspa
 import { DEFAULT_DEVICE_RESOURCE_SETTINGS } from "../../shared/deviceResources";
 import { librarySelection } from "./librarySelection";
 import { architectureChoiceLabel, brainArchitectureChoice } from "../../shared/brainArchitecture";
+import { miniMergeReview, type MiniMergeReview } from "./miniMergeReview";
 import "./fullMerge.css";
 import "./libraryManagement.css";
 import { useWorkspaceDomIds } from "./WorkspaceDomScope";
@@ -98,11 +99,28 @@ export function FullMergePanel({ summaries, selectedParentIds = [], open = false
   const parents = selectedParentIds;
   const selected = librarySelection(summaries, new Set(parents));
   const parentArchitecture = brainArchitectureChoice({ architectureChoice: selected.selected[0]?.architectureChoice });
+  const mini = parentArchitecture === "mini";
   const [draft, setDraft] = useState(() => ({
     config: chatReview?.config ?? { ...DEFAULT_CONFIG, name: "Merged instance", idleCognition: false },
     explicitBestWork: Boolean(chatReview)
   }));
-  const config = mergeBestWorkDefault(draft.config, parentArchitecture, draft.explicitBestWork || Boolean(chatReview));
+  const [miniSnapshot, setMiniSnapshot] = useState<{ version: number; review?: MiniMergeReview; error?: string }>();
+  const parentKey = JSON.stringify(parents), currentParents = useRef(parentKey); currentParents.current = parentKey;
+  const reviewContext = useRef({ parentKey, open, api, version: 0 });
+  if (reviewContext.current.parentKey !== parentKey || reviewContext.current.open !== open || reviewContext.current.api !== api) {
+    // Leaving and returning to the same selection must not revive an earlier approval.
+    reviewContext.current = { parentKey, open, api, version: reviewContext.current.version + 1 };
+  }
+  const contextVersion = reviewContext.current.version;
+  const currentMini = mini && miniSnapshot?.version === contextVersion ? miniSnapshot : undefined;
+  const miniReview = currentMini?.review;
+  const defaults = mergeBestWorkDefault(draft.config, parentArchitecture, draft.explicitBestWork || Boolean(chatReview));
+  const { deviceResources: _miniNotInherited, ...miniDefaults } = defaults;
+  const config = miniReview ? { ...miniDefaults, architectureChoice: "mini" as const,
+    workingMemorySlots: miniReview.workingMemorySlots, contextWindowTokens: miniReview.contextWindowTokens,
+    memoryResidentItems: Math.min(defaults.memoryResidentItems, miniReview.workingMemorySlots),
+    workingMemoryMode: defaults.workingMemoryMode === "manual" ? "manual" as const : "auto" as const,
+    extendedWorkingMemory: false, memoryOffloadBytes: 0, contextOffloadBudgetBytes: 0 } : defaults;
   const [settingsText, setSettingsText] = useState<string | null>(null);
   const json = settingsText ?? serial(config);
   const [tier, setTier] = useState<HardwareTier>(chatReview?.hardwareTier ?? "personal");
@@ -114,30 +132,47 @@ export function FullMergePanel({ summaries, selectedParentIds = [], open = false
   const [acknowledgedReview, setAcknowledgedReview] = useState("");
   const [error, setError] = useState("");
   const [spillSelection, setSpillSelection] = useState<{ selectionId: string; directories: string[] }>();
+  const reviewedSpill = mini ? undefined : spillSelection;
   const alive = useRef(true), submitted = useRef(false), completed = useRef(new Set<string>()), resuming = useRef(new Set<string>());
   const callback = useRef(onPublished); callback.current = onPublished;
   const chatCallback = useRef(onChatReceipt); chatCallback.current = onChatReceipt;
   const capable = Boolean(api?.brain.startFullMerge && (!chatReview || api.brain.workspaceControls?.confirmMerge));
   const mergeConfig = { ...config, architectureChoice: config.architectureChoice ?? parentArchitecture };
-  const mergeTier: HardwareTier = parentArchitecture === "ultra" ? "ultra-workstation"
-    : tier === "ultra-workstation" ? "personal" : tier;
+  const mergeTier: HardwareTier = miniReview?.hardwareTier ?? (parentArchitecture === "ultra" ? "ultra-workstation"
+    : tier === "ultra-workstation" ? "personal" : tier);
   const selectionError = new Set(parents).size !== parents.length ? "Choose each parent only once."
     : selected.selected.length !== parents.length ? "A selected parent is no longer available. Select the parents again."
       : selected.mergeReason;
   const destinationError = mergeConfig.architectureChoice !== parentArchitecture
-    ? `The merged brain must stay ${architectureChoiceLabel(parentArchitecture)}, like its parents.` : "";
+    ? `The merged brain must stay ${architectureChoiceLabel(parentArchitecture)}, like its parents.`
+    : currentMini?.error ?? (miniReview && !config.storagePoolBytes ? "Set a primary storage reservation for the new Mini brain." : "");
   const canEdit = capable && !selectionError;
-  const canMerge = canEdit && !destinationError;
-  const parentKey = JSON.stringify(parents), currentParents = useRef(parentKey); currentParents.current = parentKey;
-  const reviewContext = useRef({ parentKey, open, api, version: 0 });
-  if (reviewContext.current.parentKey !== parentKey || reviewContext.current.open !== open || reviewContext.current.api !== api) {
-    // Leaving and returning to the same selection must not revive an earlier approval.
-    reviewContext.current = { parentKey, open, api, version: reviewContext.current.version + 1 };
-  }
+  const canMerge = canEdit && !destinationError && (!mini || Boolean(miniReview));
   const reviewKey = fullMergeReviewKey({ parentIds: parents, config: mergeConfig, settingsText: json, hardwareTier: mergeTier,
-    permissions, spillSelectionId: spillSelection?.selectionId, contextVersion: reviewContext.current.version });
+    permissions, spillSelectionId: reviewedSpill?.selectionId, contextVersion: reviewContext.current.version });
   const reviewed = canMerge && acknowledgedReview === reviewKey;
   const setReviewed = (value: boolean): void => setAcknowledgedReview(value ? reviewKey : "");
+  useEffect(() => {
+    if (!open || !canEdit || !mini || !api) return;
+    let cancelled = false;
+    const ids = JSON.parse(parentKey) as string[];
+    void (async () => {
+      try {
+        const documents = await Promise.all(ids.map(id => api.brain.get(id)));
+        if (cancelled || reviewContext.current.version !== contextVersion) return;
+        if (documents.some((document, index) => document.id !== ids[index])) throw new Error("A selected Mini brain changed. Select the parents again.");
+        const review = miniMergeReview(documents);
+        setDraft(current => current.config.storagePoolBytes > 0 ? current : {
+          ...current, config: { ...current.config, storagePoolBytes: review.suggestedStoragePoolBytes }
+        });
+        setMiniSnapshot({ version: contextVersion, review });
+      } catch (reason) {
+        if (!cancelled && reviewContext.current.version === contextVersion) setMiniSnapshot({ version: contextVersion,
+          error: reason instanceof Error ? reason.message : "The selected Mini checkpoints could not be read." });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [open, canEdit, mini, api, parentKey, contextVersion]);
   const upsert = useCallback((operation: FullMergeProgress): void => {
     if (!alive.current || chatReview && operation.operationId !== chatReview.operationId) return;
     setOperations((current) => [operation, ...current.filter((entry) => entry.operationId !== operation.operationId)]);
@@ -200,11 +235,11 @@ export function FullMergePanel({ summaries, selectedParentIds = [], open = false
     try {
       if (json !== serial(config)) throw new Error("Apply the edited settings JSON before starting.");
       const selected = reviewedMergeConfig(mergeConfig);
-      if (selected.deviceResources?.storageDirectories.length && JSON.stringify(selected.deviceResources.storageDirectories) !== JSON.stringify(spillSelection?.directories)) throw new Error("Choose the reviewed destination drives with the native picker.");
+      if (selected.deviceResources?.storageDirectories.length && JSON.stringify(selected.deviceResources.storageDirectories) !== JSON.stringify(reviewedSpill?.directories)) throw new Error("Choose the reviewed destination drives with the native picker.");
       const request: FullMergeStartRequest = { operationId: chatReview?.operationId ?? crypto.randomUUID(), parentIds: [...parents], name: selected.name,
         config: selected, hardwareTier: mergeTier, accessPolicy: { credentials: "none", mcp: "disabled",
           toolPermissions: Object.entries(permissions).map(([toolId, level]) => ({ toolId, level })) },
-        ...(spillSelection ? { spillPoolSelectionId: spillSelection.selectionId } : {}) };
+        ...(reviewedSpill ? { spillPoolSelectionId: reviewedSpill.selectionId } : {}) };
       operationId = request.operationId;
       submitted.current = true; setCreating(true); onClose?.();
       if (chatReview) {
@@ -246,30 +281,39 @@ export function FullMergePanel({ summaries, selectedParentIds = [], open = false
       <fieldset disabled={!canEdit || loadingSettings}><legend>Selected parents</legend><ul className="full-merge-selected-parents">
         {selected.selected.map(brain => <li key={brain.id}>{brain.name} · {architectureChoiceLabel(brain.architectureChoice ?? "standard")}</li>)}
       </ul>
-        <button type="button" className="button" disabled={!parents[0] || loadingSettings} onClick={() => void loadParentSettings()}>{loadingSettings ? "Reading settings…" : "Use first selected parent's settings"}</button>
+        {mini ? !miniReview && !currentMini?.error && capable && !selectionError ? <p role="status">Reading the selected Mini checkpoints…</p> : null
+          : <button type="button" className="button" disabled={!parents[0] || loadingSettings} onClick={() => void loadParentSettings()}>{loadingSettings ? "Reading settings…" : "Use first selected parent's settings"}</button>}
       </fieldset>
-      <fieldset disabled={!canEdit || loadingSettings}><legend>New brain settings</legend><div className="full-merge-fields">
+      <fieldset disabled={!canEdit || loadingSettings || mini && !miniReview}><legend>New brain settings</legend><div className="full-merge-fields">
         <label>Name<input required maxLength={120} value={config.name} onChange={(event) => update({ ...config, name: event.target.value })} /></label>
         <label className="full-merge-wide">Description<textarea rows={2} value={config.description} onChange={(event) => update({ ...config, description: event.target.value })} /></label>
       </div><details className="full-merge-advanced"><summary>Memory and storage settings</summary><div className="full-merge-fields">
-        {parentArchitecture !== "ultra" ? <label>Hardware policy<select value={mergeTier} onChange={(event) => { setTier(event.target.value as HardwareTier); setReviewed(false); }}>{["micro", "personal", "gpu", "workstation"].map((value) => <option key={value} value={value}>{value}</option>)}</select></label> : null}
-        <label>Context tokens<input type="number" min={8} step={1} value={config.contextWindowTokens} onChange={(event) => update({ ...config, contextWindowTokens: Number(event.target.value) })} /></label>
-        <label>Working patterns<input type="number" min={1} step={1} value={config.workingMemorySlots} onChange={(event) => update({ ...config, workingMemorySlots: Number(event.target.value), memoryResidentItems: Math.min(config.memoryResidentItems, Number(event.target.value)) })} /></label>
+        {!mini && parentArchitecture !== "ultra" ? <label>Hardware policy<select value={mergeTier} onChange={(event) => { setTier(event.target.value as HardwareTier); setReviewed(false); }}>{["micro", "personal", "gpu", "workstation"].map((value) => <option key={value} value={value}>{value}</option>)}</select></label> : null}
+        <label>Context tokens<input type="number" min={8} step={1} readOnly={mini} value={mini && !miniReview ? "" : config.contextWindowTokens} onChange={(event) => update({ ...config, contextWindowTokens: Number(event.target.value) })} /></label>
+        <label>Working patterns<input type="number" min={1} step={1} readOnly={mini} value={mini && !miniReview ? "" : config.workingMemorySlots} onChange={(event) => update({ ...config, workingMemorySlots: Number(event.target.value), memoryResidentItems: Math.min(config.memoryResidentItems, Number(event.target.value)) })} /></label>
         <label>Resident working patterns<input type="number" min={1} max={config.workingMemorySlots} step={1} value={config.memoryResidentItems} onChange={(event) => update({ ...config, memoryResidentItems: Number(event.target.value) })} /></label>
-        <label>Working-memory policy<select value={config.workingMemoryMode} onChange={(event) => update({ ...config, workingMemoryMode: event.target.value as BrainConfig["workingMemoryMode"], extendedWorkingMemory: event.target.value === "extended" })}>{["auto", "extended", "manual"].map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label>Working-memory policy<select value={config.workingMemoryMode} onChange={(event) => update({ ...config, workingMemoryMode: event.target.value as BrainConfig["workingMemoryMode"], extendedWorkingMemory: event.target.value === "extended" })}>{(mini ? ["auto", "manual"] : ["auto", "extended", "manual"]).map((value) => <option key={value}>{value}</option>)}</select></label>
         <label>RAM selection<select value={config.systemRamMode} onChange={(event) => update({ ...config, systemRamMode: event.target.value as BrainConfig["systemRamMode"], systemRamSharePercent: event.target.value === "auto" ? 0 : 65 })}><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
         {config.systemRamMode === "manual" ? <label>Safe RAM pool %<input type="number" min={30} max={100} value={config.systemRamSharePercent} onChange={(event) => update({ ...config, systemRamSharePercent: Number(event.target.value) })} /></label> : null}
-        <label>Storage pool<select value={config.storagePoolMode} onChange={(event) => update({ ...config, storagePoolMode: event.target.value as BrainConfig["storagePoolMode"], storagePoolBytes: event.target.value === "manual" ? Math.max(1024 ** 3, config.storagePoolBytes) : config.storagePoolBytes })}><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
-        {config.storagePoolMode === "manual" ? <label>Storage reservation (GiB)<input type="number" min={0.01} step="any" value={config.storagePoolBytes / 1024 ** 3} onChange={(event) => update({ ...config, storagePoolBytes: Math.round(Number(event.target.value) * 1024 ** 3) })} /></label> : null}
+        <label>Storage pool<select value={config.storagePoolMode} onChange={(event) => update({ ...config, storagePoolMode: event.target.value as BrainConfig["storagePoolMode"], storagePoolBytes: !mini && event.target.value === "manual" ? Math.max(1024 ** 3, config.storagePoolBytes) : config.storagePoolBytes })}><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
+        {mini || config.storagePoolMode === "manual" ? <label>Storage reservation (GiB)<input type="number" min={0.01} step="any" value={config.storagePoolBytes / 1024 ** 3} onChange={(event) => update({ ...config, storagePoolBytes: Math.round(Number(event.target.value) * 1024 ** 3) })} /></label> : null}
         <label><input type="checkbox" checked={config.onlineLearning} onChange={(event) => update({ ...config, onlineLearning: event.target.checked })} /> Background parameter learning</label>
       </div>
       <p className="full-merge-muted">Parent architecture and saved windows are preserved. Capacity and exact parent checkpoints are validated before publication. Active mode starts separately after loading.</p>
-      <button type="button" className="button" onClick={() => void chooseDrives()}>Choose destination spill drives…</button>
-      {spillSelection ? <p>{spillSelection.directories.join(" · ")}</p> : null}
+      {mini ? <p className="full-merge-muted">Mini merges use CPU and the primary storage pool.{miniReview?.connectedParents &&
+        " Connected Mini keeps eligible live text if it fits the shared window, plus eligible saved replay and cold working pages. Proven pending text replay stays with its original regions. Active App, sensory, or paused execution state still prevents a merge."}
+        {miniReview?.mixedParents && " Studio verifies that each original Mini has no live work before combining it with an already-merged Mini."}</p> : <>
+        <button type="button" className="button" onClick={() => void chooseDrives()}>Choose destination spill drives…</button>
+        {spillSelection ? <p>{spillSelection.directories.join(" · ")}</p> : null}</>}
       </details><details><summary>Complete settings</summary><p>Changing future retention does not remove any parent's saved data.</p>
         <label>Destination configuration<textarea className="full-merge-json" spellCheck={false} rows={14} value={json} onChange={(event) => { setSettingsText(event.target.value); setReviewed(false); }} /></label>
         <button type="button" className="button" onClick={() => { try {
           const parsed = reviewedMergeConfig(JSON.parse(json));
+          if (miniReview && (parsed.architectureChoice !== "mini" || parsed.deviceResources || parsed.extendedWorkingMemory ||
+            !["auto", "manual"].includes(parsed.workingMemoryMode) || parsed.memoryOffloadBytes !== 0 || (parsed.contextOffloadBudgetBytes ?? 0) !== 0 ||
+            parsed.workingMemorySlots !== miniReview.workingMemorySlots || parsed.contextWindowTokens !== miniReview.contextWindowTokens)) {
+            throw new Error("Keep the reviewed Mini architecture, saved capacities, and primary storage without spill.");
+          }
           update(parsed, Object.hasOwn(parsed, "bestWorkEnabled"));
         } catch (reason) { setError(reason instanceof Error ? reason.message : "Invalid settings JSON."); } }}>Apply edited JSON</button>
       </details></fieldset>

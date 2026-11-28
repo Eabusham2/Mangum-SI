@@ -18,7 +18,7 @@ rollback remain the existing independent evolution evaluator's responsibility.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -136,6 +136,32 @@ def validate_request(*, nap, nap_development=None, architecture_change=None, wei
         raise ValueError("Nap cannot silently combine another architecture change, direct weight patch or legacy replay")
 
 
+def _nap_attention_rows(brain, ledger, epoch, cancelled, *, maximum_extent=None):
+    """Stock attention/learning filter, over the caller's authenticated ledger."""
+    before = (1 << 63) - 1
+    while True:
+        _check(cancelled)
+        # Inspect a scalar extent before admitting one decoded row. The
+        # ledger validates the actual payload hash and learning exclusions.
+        row = ledger.connection.execute(
+            "SELECT e.sequence,e.entry_key,length(CAST(e.payload_json AS BLOB)) FROM entries e "
+            "LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key "
+            "WHERE e.sequence<? AND e.kind='message' AND e.attention_epoch=? "
+            "AND COALESCE(r.suppressed,0)=0 AND NOT EXISTS(SELECT 1 FROM unlearning_learning_exclusions x "
+            "WHERE x.entry_key=e.entry_key) ORDER BY e.sequence DESC LIMIT 1", (before, epoch)).fetchone()
+        if row is None:
+            return
+        before, key, extent = row
+        if (type(extent) is not int or extent < 0 or not str(key).startswith("message:")
+                or maximum_extent is not None and extent > maximum_extent):
+            raise ValueError("Nap conversation source lost its exact retained extent")
+        identifier = str(key)[len("message:"):]
+        with brain.resource_policy.reserve_ram(65536 + extent * 16, "Nap admitted single conversation source"):
+            current = ledger.payload_by_id("message", identifier, learning=True)
+            if current is not None and current.get("role") == "human":
+                yield key, identifier, current
+
+
 def prepare_nap(brain, *, texts=(), source_ids=(), development=None, cancelled=None):
     """Resolve real accepted sources and independent registered data first.
 
@@ -166,30 +192,9 @@ def prepare_nap(brain, *, texts=(), source_ids=(), development=None, cancelled=N
                 selected.remove(source["id"])
         if selected: raise ValueError("Nap selected learning source is unavailable: " + ", ".join(sorted(selected)))
         if not sources:
-            before = (1 << 63) - 1
-            while True:
-                _check(cancelled)
-                # Inspect only scalar extent metadata before loading one
-                # actual JSON row; page() would decode it before RCC admits
-                # its size. The real ledger read still verifies its checksum
-                # and current unlearning redaction/exclusion afterwards.
-                row = brain.conversation.connection.execute(
-                    "SELECT e.sequence,e.entry_key,length(CAST(e.payload_json AS BLOB)) FROM entries e "
-                    "LEFT JOIN unlearning_redactions r ON r.entry_key=e.entry_key "
-                    "WHERE e.sequence<? AND e.kind='message' AND e.attention_epoch=? "
-                    "AND COALESCE(r.suppressed,0)=0 AND NOT EXISTS(SELECT 1 FROM unlearning_learning_exclusions x "
-                    "WHERE x.entry_key=e.entry_key) ORDER BY e.sequence DESC LIMIT 1",
-                    (before, brain._attention_epoch())).fetchone()
-                if row is None: break
-                before, key, extent = row
-                if type(extent) is not int or extent < 0 or not str(key).startswith("message:"):
-                    raise ValueError("Nap conversation source lost its exact retained extent")
-                identifier = str(key)[len("message:"):]
-                with brain.resource_policy.reserve_ram(65536 + extent * 16, "Nap admitted single conversation source"):
-                    current = brain.conversation.payload_by_id("message", identifier, learning=True)
-                    if current is not None and current.get("role") == "human":
-                        add(current.get("content"), logical_ids=(str(key),),
-                            turn_ids=(str(current.get("turn_id", "")),))
+            with closing(_nap_attention_rows(brain, brain.conversation, brain._attention_epoch(), cancelled)) as rows:
+                for key, _identifier, current in rows:
+                    add(current.get("content"), logical_ids=(str(key),), turn_ids=(str(current.get("turn_id", "")),))
             sources.reverse()
         with _protected(brain.engine_path, brain.resource_policy, cancelled) as (benchmark, protected):
             if protected & seen: raise ValueError("Nap learning contexts overlap protected final evaluation data")
@@ -254,11 +259,13 @@ def _prefix(brain, tokens):
     return logits, zero
 
 
-def _text_terms(brain, texts, *, scale=1., cancelled=None):
+def _text_terms(brain, texts, *, scale=1., cancelled=None, source_owner=None):
     count = len(texts)
     if not count: raise ValueError("Nap has no real source targets")
     for text in texts:
-        reject_source(brain, hashes=(_sha(text),))
+        # A private native readout can use the unchanged application's sole
+        # source fence without copying or borrowing its conversation ledger.
+        reject_source(brain if source_owner is None else source_owner, hashes=(_sha(text),))
         denominator = (_utf8_count(text) + 1) * count
         width = _training_window(brain)
         with brain.resource_policy.reserve_ram(65536 + width * 80, "Nap bounded causal source window"):
@@ -416,10 +423,11 @@ class _PracticeFence:
             self.seen.add(digest)
 
 
-def _development_loss(brain, texts, cancelled):
+def _development_loss(brain, texts, cancelled, *, source_owner=None):
     if type(texts) is _DevelopmentTexts: texts = texts.for_brain(brain)
     with _private_read(brain):
-        result = sum(float(term.detach().item()) for term in _text_terms(brain, texts, cancelled=cancelled))
+        result = sum(float(term.detach().item()) for term in _text_terms(brain, texts,
+            cancelled=cancelled, source_owner=source_owner))
     if not math.isfinite(result): raise ValueError("Nap development task evaluation is nonfinite")
     return result
 

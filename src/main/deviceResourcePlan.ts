@@ -5,7 +5,7 @@ import type {
 import { retainedContextPools } from "./retainedContextCapacity";
 import { demandAllocationIncrease } from "./demandAllocation";
 import { planMemoryTiering } from "../shared/memoryTiering";
-import { defaultDeviceAllocationEnabled, deviceProjectionSupported, nativeDeviceComputeSupported, deviceTensorTransportSupported } from "../shared/deviceResources";
+import { defaultDeviceAllocationEnabled, deviceProjectionSupported, nativeDeviceComputeSupported, deviceTensorTransportSupported, isMiniVulkanPhysicalId } from "../shared/deviceResources";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/;
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -37,7 +37,7 @@ export function validateDeviceResourceSettings(value: unknown): DeviceResourceSe
   const seen = new Set<string>();
   const allocations: DeviceResourceAllocation[] = value.allocations.map((entry) => {
     if (!record(entry) || typeof entry.deviceId !== "string" || !ID.test(entry.deviceId) || seen.has(entry.deviceId)
-      || typeof entry.enabled !== "boolean" || typeof entry.autoIncrease !== "boolean" || !["auto", "manual"].includes(String(entry.mode))
+      || typeof entry.enabled !== "boolean" || typeof entry.autoIncrease !== "boolean" || (entry.mode !== "auto" && entry.mode !== "manual")
       || typeof entry.percent !== "number" || !Number.isFinite(entry.percent) || entry.percent < (entry.deviceId === "ram:system" ? 30 : 1) || entry.percent > 100
       || Object.keys(entry).some((key) => !["deviceId", "enabled", "mode", "percent", "autoIncrease"].includes(key))) throw new Error("Invalid or duplicated device allocation.");
     seen.add(entry.deviceId);
@@ -74,10 +74,11 @@ export function validateDeviceResourceTopology(value: unknown): DeviceResourceTo
     if (!record(entry) || typeof entry.id !== "string" || !ID.test(entry.id) || ids.has(entry.id)
       || typeof entry.label !== "string" || typeof entry.memoryGroupId !== "string" || !ID.test(entry.memoryGroupId)
       || !["ram", "gpu", "tpu", "lpu", "npu", "storage"].includes(String(entry.kind))
-      || !["cpu", "cuda", "mps", "xpu", "npu", "tpu", "lpu", "directml", "filesystem"].includes(String(entry.backend))
+      || !["cpu", "cuda", "mps", "xpu", "npu", "tpu", "lpu", "vulkan", "directml", "filesystem"].includes(String(entry.backend))
       || !["totalBytes", "availableBytes", "allocatedBytes", "reservedBytes"].every((key) => nullableCount(entry[key]))
       || !(entry.unifiedMemory === null || typeof entry.unifiedMemory === "boolean") || typeof entry.nativeComputeSupported !== "boolean"
-      || (entry.executionDevice !== undefined && (typeof entry.executionDevice !== "string" || !/^(cpu|cuda:\d+|mps|xpu:\d+|npu:\d+|tpu:\d+|lpu:\d+|privateuseone(?::\d+)?|graphnpu:(?:intel|amd|qualcomm):\d+)$/.test(entry.executionDevice)))
+      || (entry.executionDevice !== undefined && (typeof entry.executionDevice !== "string" ||
+        !/^(cpu|cuda:\d+|mps|xpu:\d+|npu:\d+|tpu:\d+|lpu:\d+|privateuseone(?::\d+)?|graphnpu:(?:intel|amd|qualcomm):\d+)$/.test(entry.executionDevice) && !isMiniVulkanPhysicalId(entry.executionDevice)))
       || ["tensorStorageSupported", "allocatorLimitSupported"].some(key => entry[key] !== undefined && typeof entry[key] !== "boolean")
       || entry.projectionOnly !== undefined && typeof entry.projectionOnly !== "boolean"
       || entry.projectionRuntime !== undefined && !["openvino", "vitisai", "qnn"].includes(String(entry.projectionRuntime))
@@ -98,12 +99,44 @@ export function validateDeviceResourceTopology(value: unknown): DeviceResourceTo
       throw new Error("Invalid shared-RAM projection co-processor.");
     if (typeof entry.executionDevice === "string" && entry.executionDevice.startsWith("graphnpu:") && entry.projectionOnly !== true)
       throw new Error("A graph co-processor cannot be declared as a whole-brain device.");
+    const windowsUma = entry.miniCudaWindowsUma === true && String(value.platform).toLowerCase() === "windows" &&
+      entry.miniCudaDirect === true && entry.unifiedMemory === true && count(entry.recommendedLimitBytes) &&
+      count(entry.totalBytes) && count(entry.availableBytes) && entry.recommendedLimitBytes > 0 &&
+      entry.recommendedLimitBytes <= entry.totalBytes && entry.availableBytes <= entry.recommendedLimitBytes;
+    if (entry.miniCudaWindowsUma !== undefined && !windowsUma) throw new Error("Invalid Mini CUDA WDDM budget.");
+    if (entry.miniCudaDirect !== undefined && (entry.miniCudaDirect !== true || entry.kind !== "gpu" || entry.backend !== "cuda" ||
+        typeof entry.unifiedMemory !== "boolean" || entry.memoryGroupId !== (entry.unifiedMemory ? "ram:system" : entry.id) ||
+        entry.unifiedMemory && String(value.platform).toLowerCase() !== "linux" && !windowsUma || entry.tensorStorageSupported !== false ||
+        entry.allocatorLimitSupported !== false || entry.nativeComputeSupported !== false || entry.projectionOnly === true ||
+        entry.allocatedBytes !== null || entry.reservedBytes !== null || typeof entry.executionDevice !== "string" ||
+        !/^cuda:\d+$/.test(entry.executionDevice) || !Number.isSafeInteger(entry.totalBytes) || !Number.isSafeInteger(entry.availableBytes)))
+      throw new Error("Invalid Mini-only NVIDIA projection device.");
+    if ((entry.backend === "vulkan" || entry.miniVulkanDirect !== undefined || isMiniVulkanPhysicalId(entry.executionDevice)
+        || isMiniVulkanPhysicalId(entry.id)) &&
+        (entry.backend !== "vulkan" || entry.miniVulkanDirect !== true || entry.kind !== "gpu" ||
+          !isMiniVulkanPhysicalId(entry.id) || entry.executionDevice !== entry.id || typeof entry.unifiedMemory !== "boolean" ||
+          entry.memoryGroupId !== (entry.unifiedMemory ? "ram:system" : entry.id) || entry.tensorStorageSupported !== false ||
+          entry.allocatorLimitSupported !== false || entry.nativeComputeSupported !== false || entry.projectionOnly === true ||
+          entry.miniCudaDirect !== undefined || entry.nativeMiniMetal !== undefined || entry.measurement !== undefined ||
+          entry.allocatedBytes !== null || entry.reservedBytes !== null ||
+          !count(entry.totalBytes) || entry.totalBytes < 1 || !count(entry.availableBytes) || entry.availableBytes > entry.totalBytes ||
+          !count(entry.recommendedLimitBytes) || entry.recommendedLimitBytes < 1 || entry.recommendedLimitBytes > entry.totalBytes))
+      throw new Error("Invalid Mini-only physical Vulkan projection device.");
+    if (entry.miniRocmProjection !== undefined && (entry.miniRocmProjection !== true || entry.kind !== "gpu" || entry.backend !== "cuda" ||
+        entry.miniCudaDirect !== undefined || !deviceTensorTransportSupported(entry as unknown as ResourceDevice)))
+      throw new Error("Invalid ROCm projection observation.");
     ids.add(entry.id);
     rate(entry.measurement);
     const readMeasurement = rate(entry.readMeasurement);
     if (readMeasurement && (entry.kind !== "storage" || readMeasurement.scope !== "file-read")) throw new Error("Invalid storage read measurement.");
     return structuredClone(entry) as unknown as ResourceDevice;
   });
+  const hostRam = devices.find(entry => entry.id === "ram:system" && entry.memoryGroupId === "ram:system" &&
+    entry.backend === "cpu" && entry.kind === "ram" && entry.executionDevice === "cpu");
+  if (devices.some(entry => entry.miniCudaDirect && entry.unifiedMemory &&
+      (hostRam?.availableBytes == null || hostRam.totalBytes !== entry.totalBytes || entry.totalBytes == null || entry.totalBytes < 1 ||
+        entry.availableBytes == null || entry.availableBytes > Math.min(entry.totalBytes, hostRam.availableBytes))))
+    throw new Error("Mini CUDA must use measured shared host RAM, not an independent memory pool.");
   const links = value.links.map((entry) => {
     if (!record(entry) || typeof entry.from !== "string" || !ids.has(entry.from) || typeof entry.to !== "string" || !ids.has(entry.to)
       || entry.from === entry.to || !(entry.peerAccess === null || typeof entry.peerAccess === "boolean")) throw new Error("Invalid resource transfer link.");
@@ -155,7 +188,7 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
     }
     const enabled = selected.enabled && !(device.kind === "storage" && (!settings.allowStorageSpill || device.readOnly));
     if (enabled && capacity === null) blockers.push(`${device.label}: memory capacity is unknown.`);
-    const acknowledgedFallback = device.backend === "cuda" && settings.regionalExecution?.enabled
+    const acknowledgedFallback = device.backend === "cuda" && !device.miniCudaDirect && settings.regionalExecution?.enabled
       && settings.regionalExecution.routes.some(route => route.deviceId === device.id && route.executionMode === "packed-cpu-tile-fallback" && route.acknowledgePackedCpuFallback === true);
     const budget: DeviceResourceBudget = { deviceId: device.id, memoryGroupId: device.memoryGroupId, kind: device.kind, enabled,
       capacityBytes: capacity, ceilingBytes: enabled ? ceiling : 0, currentlyAvailableBytes: device.availableBytes,
@@ -208,6 +241,7 @@ export function planDeviceResources(rawTopology: DeviceResourceTopology, rawSett
     const device = devices.get(budget.deviceId)!;
     const unknownRocmPool = device.backend === "cuda" && device.unifiedMemory === null
       && device.memoryGroupId === "rocm:physical-unverified";
+    if (device.miniVulkanDirect) continue; // A transient projection heap never expands model placement capacity.
     if (device.kind !== "storage" && device.totalBytes !== null && !unknownRocmPool) physicalGroups.set(device.memoryGroupId, Math.max(physicalGroups.get(device.memoryGroupId) ?? 0, device.totalBytes));
     if (!budget.enabled) continue;
     memoryGroupCeilings[budget.memoryGroupId] = Math.max(memoryGroupCeilings[budget.memoryGroupId] ?? 0, budget.ceilingBytes);

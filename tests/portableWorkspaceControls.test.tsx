@@ -101,6 +101,15 @@ function select(node: ReactNode): ReactElement {
 const click = (element: ReactElement): void => (element.props as { onClick(): void }).onClick();
 
 describe("portable workspace controls with a synthetic typed API", () => {
+  it("describes all three native copy formats and surfaces a blocked workspace without an actionable review", async () => {
+    const value = api({ status: async () => status("blocked", { error: "Native runtime receipt is invalid." }) });
+    const harness = new HookHarness(); harness.render(props(value)); await flush();
+    const tree = harness.render(props(value));
+    expect(copy(tree)).toContain("Windows, macOS, or Linux");
+    expect(copy(tree)).toContain("Native runtime receipt is invalid.");
+    expect(copy(tree)).not.toContain("Review destination");
+    harness.unmount();
+  });
   it("clears the previous API owner immediately and ignores late status/create acknowledgements", async () => {
     const aStatus = deferred<PortableWorkspaceStatus>(), bStatus = deferred<PortableWorkspaceStatus>();
     const first = api({ status: vi.fn(() => aStatus.promise) }), second = api({ status: vi.fn(() => bStatus.promise) });
@@ -136,7 +145,7 @@ describe("portable workspace controls with a synthetic typed API", () => {
     expect(copy(tree)).toContain("Preparing saved files…"); await flush(); tree = harness.render(props(value));
     expect(copy(tree)).toContain("Preparing exact synthetic bytes…");
     click(button(tree, "Refresh workspace")); await flush(); tree = harness.render(props(value));
-    expect(copy(tree)).toContain("Review this PC before loading");
+    expect(copy(tree)).toContain("Review this device before loading");
     click(button(tree, "Review destination")); await flush(); tree = harness.render(props(value));
     expect(copy(tree)).toContain("24 GiB"); expect(copy(tree)).toContain("96 GiB"); expect(copy(tree)).toContain("131,072 tokens");
     expect(copy(tree)).toContain("Synthetic fit blocker"); expect((button(tree, "Approve this resource fit").props as { disabled?: boolean }).disabled).toBe(true);
@@ -155,5 +164,20 @@ describe("portable workspace controls with a synthetic typed API", () => {
     expect(created).not.toHaveBeenCalled(); expect(copy(tree)).not.toContain("Synthetic create failed");
     click(button(tree, "Create portable folder")); await flush(); tree = harness.render(props(value, created));
     expect(copy(tree)).toContain("Synthetic create failed"); expect(created).not.toHaveBeenCalled(); harness.unmount();
+  });
+
+  it("offers an in-app update copy only for a ready downloaded package and sends the exact version", async () => {
+    const value = api({ status: async () => status("ready") }), harness = new HookHarness();
+    const update = { currentVersion: "2.0.0", automatic: true, portablePackage: true as const, availableVersion: "2.1.0" };
+    const desktopUpdates = { get: async () => ({ ...update, phase: "ready" as const, portableCopy: true as const }), onChanged: () => () => undefined };
+    const view = { ...props(value), desktopUpdates };
+    harness.render(view); await flush();
+    let tree = harness.render(view);
+    (select(tree).props as { onChange(event: { target: { value: string } }): void }).onChange({ target: { value: BRAIN_ID } });
+    tree = harness.render(view); click(button(tree, "Create with verified 2.1.0 update"));
+    await flush();
+    expect(value.create).toHaveBeenCalledWith({ brainId: BRAIN_ID, presentation: PRESENTATION, updateVersion: "2.1.0",
+      requestId: expect.any(String) });
+    harness.unmount();
   });
 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import type { NativeUnlearningJob } from "../shared/nativeUnlearning";
 import { nativeCandidateArgumentsJson } from "../shared/nativeCandidateTool";
@@ -10,6 +11,7 @@ import { classifyNativeUnlearningSources, selectNativeUnlearningSpans } from "./
 import type { NativeUnlearningSourceLifecycle, NativeUnlearningSourceOperation, NativeUnlearningSourceTask } from "./nativeUnlearningService";
 import type { UnlearningSourceAdmission } from "./unlearningSourceAdmission";
 import type { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
+import { readWholeBrainCatalogMetadata } from "./wholeBrainCatalogPortability";
 
 type SourceRecord = Pick<ConversationCleanupSource, "id" | "logicalId" | "sha256" | "text" | "mode" | "sequence"> & {
   store: NativeUnlearningSourceSelection["store"]; messageId?: string; turnId?: string;
@@ -91,6 +93,27 @@ function exactNativeSpans(text: string, spans: NonNullable<NativeUnlearningSourc
   return merged.map((span, index) => ({ ...span, textSha256: hash(text.slice(positions[index]!.start, positions[index]!.end)) }));
 }
 
+/** JavaScript finds UTF-16 offsets; the host and native ledgers both own codepoint spans. */
+function exactLiteralSpans(text: string, needle: string, signal: AbortSignal) {
+  const spans: NonNullable<NativeUnlearningSourceSelection["spans"]> = [];
+  const digest = hash(needle);
+  let offset = 0, point = 0;
+  const advance = (end: number): number => {
+    while (offset < end) {
+      const character = text.codePointAt(offset)!;
+      if (character >= 0xD800 && character <= 0xDFFF) throw new Error("Cleanup text must be valid Unicode.");
+      offset += character > 0xFFFF ? 2 : 1; point++;
+    }
+    if (offset !== end) throw new Error("A literal cleanup match splits a Unicode codepoint.");
+    return point;
+  };
+  for (let start = text.indexOf(needle); start !== -1; start = text.indexOf(needle, start + needle.length)) {
+    signal.throwIfAborted();
+    spans.push({ start: advance(start), end: advance(start + needle.length), textSha256: digest, placeholder: true });
+  }
+  return spans;
+}
+
 /** Consent-scoped cleanup of the selected brain's stored chat sources. This
  * class never opens original source files, vaults, other brains or backups. */
 export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle {
@@ -113,9 +136,9 @@ export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle 
   private async fileHash(operation: SourceOperation): Promise<string> {
     return this.dependencies.fences.fileSha256(operation.fence!);
   }
-  private async activate(operation: SourceOperation, task: NativeUnlearningSourceTask): Promise<void> {
+  private async activate(operation: SourceOperation, task: NativeUnlearningSourceTask, phase = "sources"): Promise<void> {
     operation.admission?.close(); delete operation.admission;
-    const requestId = part(operation.handle.operationId, `private-source-scope:${operation.fence!.revision}`);
+    const requestId = part(operation.handle.operationId, `${phase === "sources" ? "private-source-scope" : "settled-factor-scope"}:${operation.fence!.revision}`);
     operation.admission = await this.dependencies.beginNative({ brainId: operation.handle.brainId, requestId,
       operationId: operation.handle.operationId, fenceSha256: await this.fileHash(operation) }, task);
     operation.authorities = [task.authority, task.cleanupAuthority];
@@ -138,6 +161,34 @@ export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle 
     }, task.signal);
   }
   private async classify(operation: SourceOperation, row: SourceRecord, target: string, task: NativeUnlearningSourceTask): Promise<NativeUnlearningSourceSelection | undefined> {
+    if (task.selectionMode === "exact-literal") {
+      const needle = target.trim();
+      await task.requireCurrent();
+      await this.dependencies.checkResources(operation.handle.brainId, 65536 + Buffer.byteLength(row.text) * 48,
+        "Exact literal forgetting-source selection");
+      const identity = { store: row.store, id: row.id, logicalId: row.logicalId, sha256: row.sha256,
+        ...(row.turnId ? { turnId: row.turnId } : {}) };
+      if (row.mode === "whole-record") {
+        // Search actual text values, not serialized JSON property names.
+        let value: unknown;
+        try { value = JSON.parse(row.text); } catch { value = row.text; }
+        const stack = [value];
+        while (stack.length) {
+          task.signal.throwIfAborted();
+          const current = stack.pop();
+          if (typeof current === "string" && current.includes(needle)) {
+            if (row.turnId) operation.affectedTurns.add(row.turnId);
+            return { ...identity, suppress: true };
+          }
+          if (current && typeof current === "object") for (const child of Object.values(current)) stack.push(child);
+        }
+        return undefined;
+      }
+      const spans = exactLiteralSpans(row.text, needle, task.signal);
+      if (!spans.length) return undefined;
+      if (row.turnId) operation.affectedTurns.add(row.turnId);
+      return { ...identity, spans };
+    }
     const handle = operation.handle, requestId = part(handle.operationId, `${row.store}:${row.id}:${row.sha256}`), alias = part(requestId, "source");
     const input = { brainId: handle.brainId, requestId, target, records: [{ id: alias, sha256: row.sha256, text: row.text }], signal: task.signal,
       requireCurrent: task.requireCurrent, admit: async (bytes: number) => { await task.requireCurrent(); await this.dependencies.checkResources(handle.brainId, bytes, "Private chat-source relevance selection"); } };
@@ -172,6 +223,10 @@ export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle 
   }
   async select(handle: NativeUnlearningSourceOperation, target: string, consent: boolean, task: NativeUnlearningSourceTask) {
     const operation = this.operation(handle); if (!operation.fence || !operation.frozen) throw new Error("Sources were not frozen before private selection.");
+    if (task.selectionMode === "exact-literal") {
+      if (!target.trim()) throw new Error("Source exclusion needs nonempty literal text.");
+      codePointOffsets(target.trim(), []); // reject unpaired surrogate code units before selecting either ledger
+    }
     await task.requireCurrent();
     const ledger = await ConversationLedger.open(this.dependencies.brainDirectory(handle.brainId), handle.brainId);
     const activity = await BrainActivityLedger.open(this.dependencies.brainDirectory(handle.brainId), handle.brainId);
@@ -320,19 +375,39 @@ export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle 
         const applied = await this.dependencies.native("weight_unlearning_apply", { brainId: handle.brainId, requestId, fenceSha256: await this.fileHash(operation) }, committingTask, operation.admission) as {
           format: string; version: number; brainId: string; requestId: string; revision: number; selectionSha256: string;
           parameterChecksumBefore: string; parameterChecksumAfter: string; committed: boolean; unknownReplayState: "none" | "unresolved" | "resolved";
+          scope?: "native-source-exclusion-and-attention"; selectedRootSha256?: string; freshAttentionEpoch?: number; contextTokensAfter?: number;
+          oldReplayIneligible?: number; factorErasureProven?: false; persistentCopiesDeleted?: false;
         };
         if (applied.format !== "omni-native-unlearning-source-cleanup" || applied.version !== 1 || applied.brainId !== handle.brainId || applied.requestId !== requestId ||
             applied.revision !== operation.fence.revision || applied.selectionSha256 !== operation.fence.selectionSha256 || applied.committed !== true ||
             !SHA.test(applied.parameterChecksumBefore) || applied.parameterChecksumAfter !== applied.parameterChecksumBefore ||
             applied.unknownReplayState !== operation.fence.unknownReplayState)
           throw new Error("Native source cleanup did not confirm the exact approved selection without weight changes.");
+        if (task.selectionMode === "exact-literal") {
+          if (applied.scope !== "native-source-exclusion-and-attention" || !SHA.test(applied.selectedRootSha256 ?? "") ||
+              typeof applied.freshAttentionEpoch !== "number" || !Number.isSafeInteger(applied.freshAttentionEpoch) || applied.freshAttentionEpoch < 1 ||
+              applied.contextTokensAfter !== 0 || applied.oldReplayIneligible !== (operation.fence.cutoffs.nativeReplay?.count ?? 0) ||
+              applied.factorErasureProven !== false || applied.persistentCopiesDeleted !== false)
+            throw new Error("Connected Mini source-only cleanup has no exact canonical attention and retained replay receipt.");
+          const saved = await readWholeBrainCatalogMetadata(join(this.dependencies.brainDirectory(handle.brainId), "engine", "brain.json"), {
+            signal: committingTask.signal, admit: (bytes, purpose) => this.dependencies.checkResources(handle.brainId, bytes, purpose) });
+          const root = saved.value as { format?: unknown; brain_id?: unknown; unlearningSourceFence?: { revision?: unknown; selectionSha256?: unknown };
+            fresh_attention_boundary?: { operationId?: unknown; epoch?: unknown; parameterChecksum?: unknown } } | undefined;
+          if (createHash("sha256").update(saved.raw).digest("hex") !== applied.selectedRootSha256 || root?.format !== "omni-mini-connected-engine" ||
+              root.brain_id !== handle.brainId || root.unlearningSourceFence?.revision !== applied.revision ||
+              root.unlearningSourceFence.selectionSha256 !== applied.selectionSha256 || root.fresh_attention_boundary?.operationId !== requestId ||
+              root.fresh_attention_boundary.epoch !== applied.freshAttentionEpoch || root.fresh_attention_boundary.parameterChecksum !== applied.parameterChecksumAfter)
+            throw new Error("Connected Mini did not select this exact approved source and attention Root.");
+        }
         operation.fence = await this.dependencies.fences.markNativeClean(operation.fence);
         operation.admission?.close(); delete operation.admission;
         this.dependencies.retireReferences(handle.brainId, operation.affectedTurns); operation.selected = additions;
         const after = ledger.summary(); operation.committedHostHead = { headSequence: after.headSequence, headSha256: after.headSha256 };
         operation.result = { chatCleanup: consent ? { state: "complete", receipt } : { state: "declined" },
           sourceCleanup: { state: applied.unknownReplayState === "unresolved" || operation.selectionUncertain ? "pending" : "complete", revision: operation.fence.revision,
-            selectionSha256: operation.fence.selectionSha256, automaticRelearningBlocked: true, unknownReplayState: applied.unknownReplayState } };
+            selectionSha256: operation.fence.selectionSha256, automaticRelearningBlocked: true, unknownReplayState: applied.unknownReplayState,
+            ...(task.selectionMode === "exact-literal" ? { scope: applied.scope, freshAttentionEpoch: applied.freshAttentionEpoch,
+              selectedSourceRecords: additions.length, oldReplayIneligible: applied.oldReplayIneligible } : {}) } };
         return operation.result;
       }
     } finally { ledger.close(); activity.close(); }
@@ -366,6 +441,19 @@ export class NativeUnlearningSources implements NativeUnlearningSourceLifecycle 
       } finally { ledger.close(); }
       return operation.result!;
     }, task.signal);
+  }
+  async authorizeSettledFactorPlanning(handle: NativeUnlearningSourceOperation, task: NativeUnlearningSourceTask): Promise<void> {
+    const operation = this.operation(handle);
+    // A newly issued read scope is tied to the currently loaded owner and
+    // completed fence; never reuse the token closed by the native commit.
+    if (task.selectionMode !== "exact-literal" || operation.fence?.state !== "complete" ||
+        operation.result?.sourceCleanup?.scope !== "native-source-exclusion-and-attention" ||
+        operation.result.sourceCleanup.state !== "complete")
+      throw new Error("Connected Mini private factor planning requires settled native source exclusion.");
+    await task.requireCurrent();
+    await this.dependencies.fences.assertCurrent(operation.fence);
+    await this.activate(operation, task, "settled-factor");
+    await task.requireCurrent();
   }
   async cancel(handle: NativeUnlearningSourceOperation, _task: NativeUnlearningSourceTask): Promise<boolean> {
     const operation = this.operation(handle), current = await this.dependencies.fences.read(handle.brainId);

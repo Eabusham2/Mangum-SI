@@ -108,6 +108,7 @@ export class ChatOutputIntegrityWindow {
 /** Only a completed real admitted receiver can issue this capability. */
 export class ChatOutputReceiveSource {
   readonly target: Readonly<ChatOutputDelivery>;
+  readonly connectedMini?: Readonly<{ architectureSha256: string }>;
   readonly bodyBytes: number;
   readonly bodyRawSha256: string;
   readonly brainDirectory: string;
@@ -133,8 +134,9 @@ export class ChatOutputReceiveSource {
     this.#reply = Object.freeze({ messageId: message.id, content: message.content, traceId: trace.id });
     this.target = checkedChatOutputDelivery(begin.delivery); this.bodyBytes = body.length; this.bodyRawSha256 = begin.bodyRawSha256;
     this.brainDirectory = proof.brainDirectory;
+    this.connectedMini = proof.connectedMini;
     sources.add(this); this.require();
-    for (const field of ["target", "bodyBytes", "bodyRawSha256", "brainDirectory"]) Object.defineProperty(this, field, { writable: false, configurable: false });
+    for (const field of ["target", "bodyBytes", "bodyRawSha256", "brainDirectory", "connectedMini"]) Object.defineProperty(this, field, { writable: false, configurable: false });
   }
   require(): void {
     if (!sources.has(this) || !this.#active || this.#ending) throw new Error("Chat output source has no active issued receive custody.");

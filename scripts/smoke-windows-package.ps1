@@ -10,6 +10,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($env:GITHUB_ACTIONS -ceq "true" -and -not $env:OMNI_MINI_CUDA_SIDECAR_STAGE) {
+  throw "The Windows $Arch CI package needs its compiled Mini CUDA sidecar stage."
+}
+if ($env:OMNI_MINI_CUDA_SIDECAR_STAGE -and $ExpectedWorkerArch -cne "x64") {
+  throw "The Windows Mini CUDA sidecar requires the verified x64 worker ABI."
+}
 $ExpectedSigningText = if ($env:OMNI_EXPECT_SIGNED) {
   $env:OMNI_EXPECT_SIGNED.Trim()
 } else {
@@ -270,6 +276,21 @@ function Get-InstalledAppExecutable {
   return $Matches[0]
 }
 
+function Get-MiniCudaSidecar([System.IO.FileInfo]$Worker) {
+  $Resources = Split-Path -Parent $Worker.DirectoryName
+  $Python = if ($env:OMNI_BUILD_PYTHON) { $env:OMNI_BUILD_PYTHON } else { "python" }
+  if ($env:GITHUB_ACTIONS -ceq "true") {
+    & $Python (Join-Path $PSScriptRoot "verify-mini-vulkan-package.py") --resources $Resources `
+      --platform windows --worker-arch $ExpectedWorkerArch | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Packaged Mini Vulkan sidecar verification failed." }
+  }
+  if (-not $env:OMNI_MINI_CUDA_SIDECAR_STAGE) { return }
+  $Receipt = & $Python (Join-Path $PSScriptRoot "build-mini-cuda-kernel.py") `
+    --verify-desktop-package $Resources --staged-directory $env:OMNI_MINI_CUDA_SIDECAR_STAGE --desktop-arch $Arch
+  if ($LASTEXITCODE -ne 0) { throw "Packaged Mini CUDA sidecar verification failed." }
+  return ($Receipt | ConvertFrom-Json)
+}
+
 try {
   $Zip = Get-OneArtifact -Extension "zip"
   $Installer = Get-OneArtifact -Extension "exe"
@@ -286,6 +307,7 @@ try {
   if ($ZipWorkerArch -ne $ExpectedWorkerArch) {
     throw "ZIP worker architecture $ZipWorkerArch does not match expected $ExpectedWorkerArch."
   }
+  $ZipMiniCuda = Get-MiniCudaSidecar $ZipWorkers[0]
   $ZipApps = @(
     Get-ChildItem -Path $ZipRoot -Recurse -Force -File -Filter "Omni AGI Studio.exe"
   )
@@ -321,6 +343,7 @@ try {
   if ($InstalledWorkerArch -ne $ExpectedWorkerArch) {
     throw "Installed worker architecture $InstalledWorkerArch does not match expected $ExpectedWorkerArch."
   }
+  $InstalledMiniCuda = Get-MiniCudaSidecar $InstalledWorkers[0]
   # Resolve the desktop binary immediately after installation. This separates
   # extraction failures from anything exercised by the neural worker smoke.
   $AppExecutable = Get-InstalledAppExecutable `
@@ -431,6 +454,7 @@ try {
       rpcSmoke = $ZipSmoke | ConvertFrom-Json
       compliance = $ZipCompliance
       portableRuntime = $ZipPortable
+      miniCudaSidecar = $ZipMiniCuda
     }
     nsis = @{
       name = $Installer.Name
@@ -448,6 +472,7 @@ try {
       desktopLaunchSkippedReason = $LaunchSkipReason
       compliance = $InstalledCompliance
       portableRuntime = $InstalledPortable
+      miniCudaSidecar = $InstalledMiniCuda
     }
     signing = @{
       expectedSigned = $ExpectedSigned

@@ -11,14 +11,17 @@ import { agentForkPolicy, requireAgentForkSettingsUpdate } from "./agentForkPoli
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { assertResourceConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { withBrainWrite } from "./brainWriteCoordinator";
+import type { MobileBrainSettingChange, MobileBrainSettingsSnapshot } from "./mobileBrainSettings";
+import type { ChatResourceOperation } from "../shared/chatWorkspaceControls";
+import { isSideChatForkId } from "../shared/sideChat";
 
 export interface BrainSettingsOperationDescriptor {
   id: string; label: string; mutates: boolean; requiresHumanReview: boolean; inputSchema: Record<string, unknown>;
 }
 export interface BrainSettingsBridgeDependencies {
   repository: BrainRepository;
-  service: Pick<BrainService, "planWorkingMemory" | "updateConfig" | "setOnlineLearning" | "instanceAutoLoadPreferences" | "setInstanceAutoLoad" | "requireRuntimeAdmissionOpen">;
-  workspaceControls: Pick<ChatWorkspaceControlService, "queueSettingsOperation" | "resourceStatus" | "cancelSettingsOperation">;
+  service: Pick<BrainService, "planWorkingMemory" | "updateConfig" | "setOnlineLearning" | "setBestWorkPreference" | "instanceAutoLoadPreferences" | "setInstanceAutoLoad" | "requireRuntimeAdmissionOpen">;
+  workspaceControls: Pick<ChatWorkspaceControlService, "queueSettingsOperation" | "resourceStatus" | "cancelSettingsOperation" | "settleSettingsOperation">;
   agentForks?: Pick<AgentForkService, "rootFor" | "check">;
   cancelOptionalCycle?(brainId: string): Promise<unknown>;
 }
@@ -53,6 +56,58 @@ function ownedId(value: unknown): string { if (typeof value !== "string" || !ID.
  * host paths, edits private BrainDocument state or grants any tool authority. */
 export class BrainSettingsBridge {
   constructor(private readonly dependencies: BrainSettingsBridgeDependencies) {}
+
+  async inspectCompanion(brainId: string): Promise<MobileBrainSettingsSnapshot> {
+    ownedId(brainId);
+    if (isSideChatForkId(brainId)) throw new Error("A temporary side chat has no companion settings.");
+    const { repository, service } = this.dependencies;
+    const brain = await repository.get(brainId, false);
+    if (brain.id !== brainId || brain.readiness.state !== "ready") throw new Error("No ready selected brain.");
+    const { config } = brain, autoLoad = await service.instanceAutoLoadPreferences(brainId);
+    if (autoLoad.brainId !== brainId) throw new Error("The Auto-load preference has a different owner.");
+    return { schemaVersion: 1, brainId, configSha256: resourceConfigurationHash(config), onlineLearning: config.onlineLearning,
+      activeMode: config.idleCognition, bestWorkEnabled: config.bestWorkEnabled ?? false,
+      bestWorkExplorationBranches: config.bestWorkExplorationBranches ?? 16, autoLoad: autoLoad.enabled, autoLoadRevision: autoLoad.revision };
+  }
+
+  async applyCompanion(brainId: string, change: MobileBrainSettingChange, requestId: string,
+    authority: HostActionOriginAuthority): Promise<MobileBrainSettingsSnapshot> {
+    const { repository, service, workspaceControls } = this.dependencies;
+    const assertCurrent = async () => {
+      authority.signal.throwIfAborted(); await authority.assertCurrent(); authority.signal.throwIfAborted();
+      service.requireRuntimeAdmissionOpen();
+    };
+    const currentAuthority = { ...authority, assertCurrent };
+    await assertCurrent();
+    const before = await this.inspectCompanion(brainId), expectedConfigSha256 = change.configSha256;
+    if (before.configSha256 !== expectedConfigSha256 || change.setting === "autoLoad" && before.autoLoadRevision !== change.autoLoadRevision)
+      throw new Error("The selected settings changed. Review them again.");
+    const { setting, value } = change;
+    let receipt: ChatResourceOperation;
+    if (change.setting === "bestWorkEnabled" || change.setting === "bestWorkExplorationBranches") {
+      const brain = await repository.get(brainId, false);
+      if (resourceConfigurationHash(brain.config) !== expectedConfigSha256) throw new Error("The selected settings changed.");
+      const patch = change.setting === "bestWorkEnabled" ? { bestWorkEnabled: change.value } : { bestWorkExplorationBranches: change.value };
+      receipt = await workspaceControls.queueSettingsOperation(brainId, { expectedConfigSha256,
+        reviewedConfigSha256: resourceConfigurationHash({ ...brain.config, ...patch }), settingOperation: "brain.configure" },
+      authority.signal, currentAuthority, guard => service.setBestWorkPreference(brainId, patch, guard));
+    } else {
+      const operation = setting === "onlineLearning" ? "brain.online-learning" : setting === "activeMode" ? "brain.active-mode" : "brain.auto-load";
+      receipt = await this.execute(brainId, operation, { expectedConfigSha256, enabled: value,
+        ...(change.setting === "autoLoad" ? { expectedAutoLoadRevision: change.autoLoadRevision } : {}) }, requestId, authority.signal, currentAuthority) as ChatResourceOperation;
+    }
+    const saved = await workspaceControls.settleSettingsOperation(brainId, receipt.id);
+    await assertCurrent();
+    if (saved.state !== "applied" || saved.error || saved.appliedConfigSha256 !== saved.reviewedConfigSha256)
+      throw new Error("Studio did not confirm the exact settings change.");
+    const result = await this.inspectCompanion(brainId);
+    await assertCurrent();
+    if (result.configSha256 !== saved.appliedConfigSha256 || result[setting] !== value ||
+        change.setting === "autoLoad" && result.autoLoadRevision !== change.autoLoadRevision + 1)
+      throw new Error("The saved settings changed. Review the current selection.");
+    return result;
+  }
+
   operations(): BrainSettingsOperationDescriptor[] {
     const change = (extra: Record<string, unknown>) => object({ expectedConfigSha256: hash, ...extra });
     return [
@@ -189,7 +244,10 @@ export class BrainSettingsBridge {
       if (operation === "brain.configure") return this.dependencies.service.updateConfig(brainId, desired, guard);
       if (operation === "brain.online-learning") return this.dependencies.service.setOnlineLearning(brainId, prepared.enabled as boolean, guard);
       if (operation === "brain.active-mode") {
-        if (brain.config.idleCognition && prepared.enabled === false) await this.dependencies.cancelOptionalCycle?.(brainId);
+        if (brain.config.idleCognition && prepared.enabled === false) {
+          await assertResourceConfiguration((await this.dependencies.repository.get(brainId, false)).config, guard);
+          await this.dependencies.cancelOptionalCycle?.(brainId);
+        }
         return (await this.dependencies.repository.setActiveMode(brainId, prepared.enabled as boolean, guard)).brain;
       }
       if (operation === "brain.agents") {

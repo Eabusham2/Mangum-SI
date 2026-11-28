@@ -27,15 +27,27 @@ describe("mobile companion transport security", () => {
     expect(network).not.toContain(">192.168.");
   });
 
-  it("keeps iOS ATS globally strict and pins normal plus upload sessions", () => {
+  it("keeps both iOS targets ATS-strict and shares the pin policy across native requests", () => {
     const plist = source("mobile/ios/OmniCompanion/Info.plist");
+    const extensionPlist = source("mobile/ios/OmniScreenBroadcast/Info.plist");
     const client = source("mobile/ios/OmniCompanion/GatewayClient.swift");
-    expect(plist).not.toContain("NSAllowsArbitraryLoads");
-    expect(plist).not.toContain("NSAllowsArbitraryLoadsInWebContent");
-    expect(client).toContain("HTTP companion access is limited to loopback");
-    expect(client).toContain("answerPinnedChallenge(");
-    expect(client.match(/answerPinnedChallenge\(/gu)).toHaveLength(3);
+    const security = source("mobile/ios/OmniCompanion/CompanionEndpointSecurity.swift");
+    const broadcast = source("mobile/ios/OmniCompanion/SystemScreenBroadcast.swift");
+    for (const value of [plist, extensionPlist]) {
+      expect(value).not.toContain("NSAllowsArbitraryLoads");
+      expect(value).not.toContain("NSAllowsArbitraryLoadsInWebContent");
+    }
+    expect(security).toContain("HTTP companion access is limited to loopback");
+    expect(security).toContain("certificateSha256(trust) == fingerprint");
+    expect(security).toContain("willPerformHTTPRedirection");
+    expect(security).toContain("completionHandler(nil)");
+    expect((client + security).match(/answerPinnedChallenge\(/gu)).toHaveLength(3);
+    expect(client).toContain("CertificatePinningDelegate(fingerprint: identity.certificateSha256)");
     expect(client).toContain('request.setValue("Bearer \\(token)", forHTTPHeaderField: "authorization")');
+    expect(broadcast).toContain("CompanionEndpointIdentity(address)");
+    expect(broadcast).toContain("CertificatePinningDelegate(fingerprint: identity.certificateSha256)");
+    expect(broadcast).toContain('request.setValue("OmniScreenBroadcast \\(credential)", forHTTPHeaderField: "Authorization")');
+    expect(broadcast).not.toMatch(/GatewayClient|Bearer|KeychainStore/u);
   });
 
   it("advertises certificate identity in Studio without exposing its key", () => {

@@ -2,7 +2,8 @@ import type { CortexPage } from "../shared/cortexInspection";
 import type { SubstratePage } from "../shared/types";
 import type { WholeBrainCatalogRecord, WholeBrainInspectionPage, WholeBrainInspectionQuery, WholeBrainSnapshotFence } from "../shared/wholeBrainInspection";
 import { checkedUltraQualifiedIdentity } from "../shared/ultraQualifiedIdentity";
-import { checkedBasicCatalogSourceBinding, checkedUltraCatalogSourceBinding } from "./wholeBrainCatalogPortability";
+import { checkMiniCatalogOwnerRecord, checkedBasicCatalogSourceBinding, checkedMiniCatalogSourceBinding,
+  checkedUltraCatalogSourceBinding } from "./wholeBrainCatalogPortability";
 import { ultraAsciiJson } from "../shared/ultraQualifiedIdentity";
 import { createHash } from "node:crypto";
 
@@ -436,11 +437,21 @@ export function checkedWholeBrainInspectionPage(
     const basic = checkedBasicCatalogSourceBinding(snapshot.basicSource);
     if (snapshot.nativeSource !== undefined || basic.stateGeneration !== snapshot.coreGeneration || basic.stateGeneration !== snapshot.substrateGeneration) throw new Error("Basic graph requires one exact unified MSS generation");
   }
+  const mini = snapshot.miniSource === undefined ? undefined : checkedMiniCatalogSourceBinding(snapshot.miniSource);
+  if (mini && (snapshot.nativeSource !== undefined || snapshot.basicSource !== undefined ||
+      snapshot.coreGeneration !== mini.generationSha256 || snapshot.substrateGeneration !== mini.generationSha256 ||
+      snapshot.connectedDescriptorSha256 !== null || snapshot.connectedGraphStatesSha256 !== null))
+    throw new Error("Mini catalog requires one exact solo native MSS generation.");
+  if (mini && requestedEntity !== "catalog") throw new Error("Mini catalog does not grant legacy tensor or sparse inspection.");
   const scope = object(row.scope); fields(scope, ["id", "sourceBrainId"], text); strings(scope.nativeRegionPath);
   const catalog = object(row.catalog); bool(catalog.available); text(catalog.reason); fields(catalog, ["records", "shards"], count);
   array(row.records); const records = row.records.map(catalogRecord);
   array(row.anchors); const anchors = row.anchors.map(catalogRecord);
   for (const record of [...records, ...anchors]) {
+    checkMiniCatalogOwnerRecord(record as unknown as Row, mini?.generationSha256);
+    if (mini && (record.kind === "bridge" || record.kind === "inspection" ||
+        record.kind === "region" && !["whole-brain", "registered-role"].includes(record.regionKind)))
+      throw new Error("Mini solo catalog does not grant connected or legacy tensor authority.");
     if ((record.kind === "inspection" || record.kind === "owner" || record.kind === "region" || record.kind === "bridge") && record.sourceKind === "basic-unified-mss" &&
         (snapshot.basicSource === undefined || record.sourceGeneration !== snapshot.coreGeneration)) throw new Error("Basic owner/binding differs from selected unified MSS");
     const nativeRecord = record.kind === "inspection" && ["ultra-neural", "ultra-memory"].includes(record.role) || record.kind === "region" && ["ultra-cortical-role", "ultra-connected-region", "ultra-native-region"].includes(record.regionKind) || record.kind === "owner" && record.evidence === "actual-ultra-store2-owner" || record.kind === "bridge" && ["ultra-role-projection", "ultra-region-projection"].includes(record.exchange);

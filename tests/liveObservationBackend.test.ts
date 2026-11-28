@@ -13,7 +13,7 @@ import {
   RuntimeJobManager,
   type BrainService
 } from "../src/main/brainService";
-import type { EngineSupervisor } from "../src/main/engineSupervisor";
+import type { ConnectedMiniLiveVisualOwner, EngineSupervisor } from "../src/main/engineSupervisor";
 import {
   DEFAULT_CONFIG,
   type BrainDocument,
@@ -90,6 +90,59 @@ function startRequest(
 }
 
 describe("live observation backend", () => {
+  it.each(["microphone", "mixed"] as const)("advertises exact Windows Connected Mini neural capture for %s", async source => {
+    const brain = fixtureBrain();
+    brain.config.nativeArchitecture = { formatVersion: 9 } as NonNullable<BrainDocument["config"]["nativeArchitecture"]>;
+    const ownerId = brain.id;
+    const review = vi.fn(async (_brain: BrainDocument, sessionId: string, supportsActiveChat: boolean,
+      neuralChatProfile?: ConnectedMiniLiveVisualOwner["neuralChatProfile"]): Promise<ConnectedMiniLiveVisualOwner> => ({
+      kind: "connected-mini-live-visual", brainId: ownerId, sessionId, workerPid: 4242, architectureSha256: "a".repeat(64),
+      regionCount: 2, activityWidth: 8, supportsActiveChat, neuralChatProfile, requireCurrent() {}, requireRuntime() {},
+      requireForActiveChat() { return undefined; }, ...(neuralChatProfile ? { beginNeuralChatPause() { throw new Error("No turn yet."); } } : {})
+    }));
+    const register = vi.fn(() => () => {});
+    const service = { repository: { get: async () => brain, brainDirectory: () => "/fixture/brain-live" },
+      reviewConnectedMiniLiveVisual: review, registerConnectedMiniActiveCapture: register } as unknown as BrainService;
+    const engine = Object.assign(new EventEmitter(), { pidForBrain: () => 4242,
+      requestLiveObservation: async (_method: string, params: Record<string, unknown>) => ({ id: params.sessionId,
+        brainId: params.brainId, retention: params.retention, modalities: params.modalities, permission: params.permission,
+        lastSequence: -1, packetsAccepted: 0, rawPacketsStored: false, maxPacketBytes: params.maxPacketBytes,
+        capabilities: { audioNeural: true, imageNeural: true } }) }) as unknown as EngineSupervisor;
+    const request = startRequest();
+    const manager = new RuntimeJobManager(service, engine);
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+    try {
+      const session = await manager.startObservation({ ...request, modalities: source === "microphone" ? ["audio"] : ["audio", "image"],
+        permission: { ...request.permission, source }, capture: { mode: "balanced", benchmarkClass: "high", width: 8, height: 8 } });
+      expect(session.capabilities.retainedNeuralPauseCapture).toBe(true);
+      expect(review).toHaveBeenCalledWith(brain, session.id, false, source === "microphone" ? "audio" : "mixed");
+      expect(register).toHaveBeenCalledOnce();
+    } finally { Object.defineProperty(process, "platform", descriptor); }
+  });
+
+  it("preserves Mini's native image diagnostic on a working-only observation", async () => {
+    const { manager } = managerWith(async (method, params) => {
+      if (method === "start_observation") return { capabilities: { imageNeural: true } };
+      if (method === "observe_packet") return { observation: {
+        packetSha256: params.packetSha256, rawPacketStored: false, datasetCoverageCommitted: false,
+        sameBrainSharedIdeaSpace: true, hiddenBehavioralPrompt: false, memoryAdmission: "working-only",
+        perception: { sourceWidth: 32, sourceHeight: 32, globalDecodedWidth: 32, globalDecodedHeight: 32,
+          tilesAvailable: 4, tilesEncoded: 2, tileCoverage: 0.5, tileInputSize: 16, tileGridRows: 2, tileGridColumns: 2,
+          tileSelection: "uniform-resource-scaled", tileBinding: "ternary-position-vsa",
+          spatialTileEncoder: "same-brain-mini-littlebit-image-region", temporalFrames: 1, rawTilesStored: false }
+      } };
+      return {};
+    });
+    const session = await manager.startObservation(startRequest({ retention: "working", modalities: ["image"] }));
+    try {
+      const result = await manager.pushObservation({ sessionId: session.id, modality: "image", sequence: 1,
+        timestampMs: 1, mimeType: "image/png", data: Buffer.from("native worker image fixture"), captureRevision: session.capture.revision });
+      expect(result.observation).toMatchObject({ perception: { spatialTileEncoder: "same-brain-mini-littlebit-image-region",
+        tileBinding: "ternary-position-vsa", tilesEncoded: 2, rawTilesStored: false } });
+    } finally { await manager.stopObservation(session.id); }
+  });
+
   it("keeps observation control routing separate and retires before waiting on a held packet", async () => {
     let finishPacket: (() => void) | undefined;
     const held = new Promise<void>(resolve => { finishPacket = resolve; });

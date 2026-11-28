@@ -1686,9 +1686,8 @@ class NeuralSubstrate:
         self.mark_attention_synapse(synapse_id)
         self._mark_state_changed()
 
-    def _wire_local_structure(
-        self, neuron_ids: Sequence[str], timestamp: float
-    ) -> None:
+    @staticmethod
+    def _local_structure_contacts(neuron_ids: Sequence[str]) -> Iterable[Tuple[str, str, str, float]]:
         # Local sparse wiring scales linearly with experience length.  It
         # preserves order and co-activation without constructing an O(n²)
         # clique for a long document.
@@ -1696,20 +1695,14 @@ class NeuralSubstrate:
             for distance, target in enumerate(
                 neuron_ids[index + 1 : index + 9], start=1
             ):
-                self._strengthen_synapse(
-                    source,
-                    target,
-                    timestamp,
-                    kind="co-activates",
-                    amount=0.09 / float(distance),
-                )
-                self._strengthen_synapse(
-                    target,
-                    source,
-                    timestamp,
-                    kind="associates",
-                    amount=0.045 / float(distance),
-                )
+                yield source, target, "co-activates", 0.09 / float(distance)
+                yield target, source, "associates", 0.045 / float(distance)
+
+    def _wire_local_structure(
+        self, neuron_ids: Sequence[str], timestamp: float
+    ) -> None:
+        for source, target, kind, amount in self._local_structure_contacts(neuron_ids):
+            self._strengthen_synapse(source, target, timestamp, kind=kind, amount=amount)
 
     def _wire_assembly_competition(
         self,

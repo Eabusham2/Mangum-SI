@@ -3,6 +3,8 @@
 The native target still computes each proposed prefix, and the caller alone
 samples and commits. A partial or mismatched prefix is never delivered.
 """
+from contextlib import nullcontext
+import sys
 from traceback import clear_frames
 
 
@@ -49,6 +51,7 @@ def _decoder_modes(decoder, window, *, ultra):
 def _cache_stamp(cache):
     from .standard_regional_tensor_read import _binding
     from .working_attention_paging import PagedTensorSequence, SavedActivityTensor
+    from .connected_regions import _ConnectedInferenceCache
 
     def witness(value):
         if type(value) in (PagedTensorSequence, SavedActivityTensor):
@@ -56,10 +59,50 @@ def _cache_stamp(cache):
                     tuple(value.pages), tuple(getattr(value, "ends", ())))
         return None if value is None else _binding(value)
 
+    if type(cache) is _ConnectedInferenceCache:
+        if any(child is not None for child in cache.nested):
+            raise ValueError("Mini private lookahead cannot borrow a nested regional cache")
+        return (cache.length, cache.signature, tuple(witness(value) for value in cache.hidden_sum),
+            tuple(tuple(witness(value) for value in row) for row in cache.temporal),
+            tuple(tuple(tuple(witness(part) for part in (row.queries, row.mass, row.weighted_values)) for row in group)
+                  for group in cache.workspace),
+            tuple(tuple(None if row is None else (witness(row.key), witness(row.value)) for row in group)
+                  for group in cache.attention), tuple(cache.nested))
     return (cache.length, cache.signature, tuple(witness(part) for part in
         (cache.hidden_sum, cache.memory_hidden, cache.neural_state)),
         tuple(tuple(witness(part) for part in (row.queries, row.mass, row.weighted_values)) for row in cache.workspace),
         tuple((witness(row.key), witness(row.value)) for row in cache.attention))
+
+
+def _connected_mini_source(decoder):
+    module = sys.modules.get(__package__ + ".mini_connected_decoder")
+    if module is None or type(decoder) is not module.MiniConnectedDecoder:
+        return None
+    binding = module._REGIONAL_HOSTS.get(decoder)
+    if binding is None or decoder.mini_descriptor_sha256 != binding[0] or decoder.training:
+        return None
+    descriptor, links, _ = binding
+    hosts = module.require_mini_connected_hosts(decoder, links, {"sha256": descriptor})
+    bank = module._BANKS.get(links)
+    if (bank is None or bank.pager is not decoder.native_core_pager
+            or decoder.workspace_exchange is not links.workspace_exchange or decoder.cortical_exchange is not links.cortical_exchange
+            or decoder.action_argument_head.transition.exchange is not links.argument_exchange
+            or any(region.recall_projection is not recall for region, recall in zip(decoder.regions, links.recall, strict=True))):
+        return None
+    with bank.pager._lock:
+        owners = (*module._require_link_bank_graph(links, bank), *(owner for host in hosts for owner in host.owners()))
+    pagers = (bank.pager, *(host.memory.pager for host in hosts))
+    working = (decoder._working_pager(), *(region.decoder._working_pager() for region in decoder.regions))
+    if (not 0 < len(owners) <= 4096 or len(set(owners)) != len(owners)
+            or any(owner._active_update is not None or owner._publication is None or owner._poisoned for owner in owners)
+            or any(pager._closed or pager.shared_resource_policy is not bank.pager.shared_resource_policy for pager in pagers)
+            or any(pager is None or pager._closed or pager.resource_policy is not bank.pager.shared_resource_policy for pager in working)):
+        return None
+    return (descriptor, id(links), tuple(id(host) for host in hosts),
+        tuple((id(owner), owner._publication) for owner in owners),
+        tuple((id(pager), pager.mutation_revision) for pager in pagers),
+        tuple((id(pager), pager.page_tokens, pager.resident_budget_bytes, pager.scratch_budget_bytes, pager.device_tile_budget_bytes)
+              for pager in working))
 
 
 def byte_proposal(window, boundary, remaining):
@@ -112,21 +155,26 @@ class NativeLookaheadRound:
         import time
         import torch
         from . import exact_prefix_reuse as pure
+        from .acceleration import acceleration_enabled
         from .cached_activity_snapshot import fork_decoder_cache
+        from .cached_operation_snapshot import fork_operation_cache
+        from .connected_regions import _ConnectedInferenceCache
         from .generation_forward import NativeForwardRequest
         from .generation_invocation import GenerationInvocation, GenerationMetadataOwner, current_generation_invocation
         from .model import _AttentionInferenceCache, _DecoderInferenceCache, _WorkspaceInferenceChunk
         from .native_core_paging import suppress_router_transmission_observation
         from .working_attention_paging import PagedTensorSequence, SavedActivityTensor
 
+        connected_source = (_connected_mini_source(decoder) if type(cache) is _ConnectedInferenceCache
+            and not ultra and type(window) is torch.Tensor and window.device.type == "cpu" else None)
         if (type(proposal) is not tuple or len(proposal) not in (1, 2)
                 or any(type(token) is not int or not 3 <= token <= 258 for token in proposal)
-                or type(cache) is not _DecoderInferenceCache or type(window) is not torch.Tensor
+                or (type(cache) is not _DecoderInferenceCache and connected_source is None) or type(window) is not torch.Tensor
                 or window.dtype != torch.long or tuple(window.shape) != (1, cache.length)
                 or cache.length + len(proposal) > decoder.config.max_seq_len or decoder.training
                 or (ultra and window.device.type != "cpu" and not _decoder_modes(decoder, window, ultra=True))):
             raise ValueError("lookahead requires an exact cached literal-byte frontier")
-        self.decoder, self.cue, self.cache = decoder, cue, cache
+        self.decoder, self.cue, self.cache, self.connected_source = decoder, cue, cache, connected_source
         self.signature = decoder._generation_signature(cue)
         if self.signature is None or self.signature != cache.signature:
             raise ValueError("lookahead lost the exact learned owner")
@@ -151,49 +199,72 @@ class NativeLookaheadRound:
                 raise
 
         try:
-            parent = None
-            for token in proposal:
-                if stopped(): raise InterruptedError("lookahead stopped before its private child")
-                row = _PreparedRow()
-                self.rows.append(row)
-                if ultra:
-                    from .ultra_lookahead import UltraLookaheadFrame
-                    row.adapter = UltraLookaheadFrame(decoder, parent=parent)
-                    frame = row.adapter.frame
-                else:
-                    row.frame = frame = GenerationInvocation((name, owner) for name, owner in decoder.named_modules()
-                        if isinstance(owner, GenerationMetadataOwner))
-                row.fork = fork_decoder_cache(cache,
-                    activity=lambda value: value.fork() if type(value) in (PagedTensorSequence, SavedActivityTensor) else None,
-                    tensor=tensor, workspace=_WorkspaceInferenceChunk, attention=_AttentionInferenceCache,
-                    decoder=_DecoderInferenceCache, reserve_metadata=lambda size: reserve(size, "lookahead cache containers"))
-                row.fork.cache.signature = self.signature
-                size = (window.numel() + 1) * window.element_size()
-                row.lease = reserve(size, "lookahead private byte prefix")
-                if window.device.type != "cpu":
-                    pager.resource_policy.require_device(window.device, size + 8, "lookahead prefix device copy")
-                row.window = torch.cat((window, window.new_full((1, 1), token)), dim=1)
-                row.lease.mark_allocated(size)
-                with frame.activate(), suppress_router_transmission_observation():
-                    if row.adapter is not None:
-                        row.adapter.prepare(row.window)
-                        row.fork.cache._ultra_cortical_activity = row.adapter.activity
-                    row.request = NativeForwardRequest(decoder, row.window, cue, row.fork.cache, use_cache=True)
-                    start = time.perf_counter_ns()
-                    row.request.run(stopped)
-                    row.logits, result, row.state = row.request.take()
-                    row.forward_ns = time.perf_counter_ns() - start
-                    if result is not None:
-                        row.fork.cache = result
-                    if (result is None or result.signature != self.signature or result.length != row.window.shape[1]):
-                        raise ValueError("private lookahead did not append exactly one target row")
-                    if row.adapter is not None:
-                        row.adapter.bind(row.window, result, row.state)
-                    row.metadata = {name: frame.state_for(decoder)[name] for name in _FIELDS
-                                    if name in frame.state_for(decoder)}
-                row.request.close()
-                row.request = None
-                cache, window, parent = result, row.window, row.adapter
+            # Mini's optional source reuse owns only the preparation of two
+            # target rows. It does not grant a live offer or outlive this block.
+            mini = sys.modules.get(__package__ + ".mini_lookahead_source")
+            source_scope = (mini.mini_lookahead_projection_sources(decoder, stopped) if mini is not None
+                and not ultra and len(proposal) == 2 and window.device.type == "cpu" and cache.length <= 64 else nullcontext())
+            with source_scope as sources:
+                self._mini_source_reuse = sources is not None
+                parent = None
+                for token in proposal:
+                    if stopped(): raise InterruptedError("lookahead stopped before its private child")
+                    if not self.source_current(): raise ValueError("lookahead lost its retained Mini source")
+                    row = _PreparedRow()
+                    self.rows.append(row)
+                    if ultra:
+                        from .ultra_lookahead import UltraLookaheadFrame
+                        row.adapter = UltraLookaheadFrame(decoder, parent=parent)
+                        frame = row.adapter.frame
+                    else:
+                        row.frame = frame = GenerationInvocation((name, owner) for name, owner in decoder.named_modules()
+                            if isinstance(owner, GenerationMetadataOwner))
+                    clone_options = dict(
+                        activity=lambda value: value.fork() if type(value) in (PagedTensorSequence, SavedActivityTensor) else None,
+                        tensor=tensor, workspace=_WorkspaceInferenceChunk, attention=_AttentionInferenceCache,
+                        reserve_metadata=lambda size: reserve(size, "lookahead cache containers"))
+                    if connected_source is None:
+                        row.fork = fork_decoder_cache(cache, decoder=_DecoderInferenceCache, **clone_options)
+                    elif acceleration_enabled():
+                        from .mini_connected_cache_admission import fork_mini_connected_lookahead_cache
+                        row.fork = fork_mini_connected_lookahead_cache(cache, reserve)
+                    else:
+                        row.fork = fork_operation_cache(cache,
+                            kind=lambda node: "connected" if type(node) is _ConnectedInferenceCache and all(
+                                value is None for value in node.nested) else None,
+                            ordinary=_DecoderInferenceCache, connected=_ConnectedInferenceCache, **clone_options)
+                    row.fork.cache.signature = self.signature
+                    size = (window.numel() + 1) * window.element_size()
+                    row.lease = reserve(size, "lookahead private byte prefix")
+                    if window.device.type != "cpu":
+                        pager.resource_policy.require_device(window.device, size + 8, "lookahead prefix device copy")
+                    row.window = torch.cat((window, window.new_full((1, 1), token)), dim=1)
+                    row.lease.mark_allocated(size)
+                    with frame.activate(), suppress_router_transmission_observation():
+                        if row.adapter is not None:
+                            row.adapter.prepare(row.window)
+                            row.fork.cache._ultra_cortical_activity = row.adapter.activity
+                        row.request = NativeForwardRequest(decoder, row.window, cue, row.fork.cache, use_cache=True)
+                        start = time.perf_counter_ns()
+                        if sources is None:
+                            row.request.run(stopped)
+                        else:
+                            with sources.row(frame):
+                                row.request.run(stopped)
+                        row.logits, result, row.state = row.request.take()
+                        row.forward_ns = time.perf_counter_ns() - start
+                        if result is not None:
+                            row.fork.cache = result
+                        if (result is None or result.signature != self.signature or result.length != row.window.shape[1]):
+                            raise ValueError("private lookahead did not append exactly one target row")
+                        if not self.source_current(): raise ValueError("lookahead lost its retained Mini source")
+                        if row.adapter is not None:
+                            row.adapter.bind(row.window, result, row.state)
+                        row.metadata = {name: frame.state_for(decoder)[name] for name in _FIELDS
+                                        if name in frame.state_for(decoder)}
+                    row.request.close()
+                    row.request = None
+                    cache, window, parent = result, row.window, row.adapter
         except BaseException as error:
             clear_frames(error.__traceback__)
             try: self.close()
@@ -202,13 +273,23 @@ class NativeLookaheadRound:
                 raise error from cleanup
             raise
 
+    def source_current(self):
+        if self.connected_source is None:
+            return True
+        try:
+            return self.connected_source == _connected_mini_source(self.decoder)
+        except ValueError as error:
+            if getattr(error, "retirement_owner", None) is not None:
+                raise
+            return False
+
     def take(self, window, previous_cache):
         import torch
         from . import exact_prefix_reuse as pure
         from .generation_invocation import current_generation_invocation
 
         if (self.next >= len(self.rows) or self.stopped() or previous_cache is not self.cache
-                or current_generation_invocation() is not self.frame or _cache_stamp(previous_cache) != self.stamp
+                or current_generation_invocation() is not self.frame or not self.source_current() or _cache_stamp(previous_cache) != self.stamp
                 or not pure._global_hooks_clear() or not _decoder_modes(self.decoder, window, ultra=self.ultra)
                 or pure._autocast_active()
                 or pure._execution() != self.controls
@@ -220,7 +301,7 @@ class NativeLookaheadRound:
         if window.device != row.window.device or not torch.equal(window, row.window):
             return None
         row.cache = row.fork.take()  # Settle the exact grant before publishing the selected row.
-        if (self.stopped() or self.decoder._generation_signature(self.cue) != self.signature
+        if (self.stopped() or not self.source_current() or self.decoder._generation_signature(self.cue) != self.signature
                 or _cache_stamp(previous_cache) != self.stamp
                 or not _decoder_modes(self.decoder, window, ultra=self.ultra)
                 or self.code is not None and pure._code(self.decoder,
@@ -315,18 +396,27 @@ def maybe_native_lookahead(decoder, window, cue, cache, pick, boundary, remainin
             overhead = time.perf_counter_ns() - proof_started
         finally:
             candidate.close()
-        return (reference_ns if len(proposal) == 1 else time.perf_counter_ns() - start - overhead), proof
+        elapsed = reference_ns if len(proposal) == 1 else time.perf_counter_ns() - start - overhead
+        return elapsed, proof, candidate._mini_source_reuse
 
     try:
+        shared_sources = None
         for _ in range(2):
-            before, first = measure(draft[:1])
-            staged, checked = measure(draft)
-            after, last = measure(draft[:1])
+            before, first, _reference_mode = measure(draft[:1])
+            staged, checked, mode = measure(draft)
+            after, last, _reference_mode = measure(draft[:1])
             if first != checked or first != last or not 0 < 100 * staged < 95 * min(before, after):
                 return None
+            if shared_sources is not None and mode is not shared_sources:
+                return None
+            shared_sources = mode
         if (planner.private_allowed() and controller._authority_revision == review
                 and pure._code(decoder, device_modes=modes) == code):
             prepared = build(draft)
+            if prepared._mini_source_reuse is not shared_sources:
+                # A declined grant must not inherit a different variant's win.
+                prepared.close()
+                return None
             prepared.code = code
             return prepared
         return None

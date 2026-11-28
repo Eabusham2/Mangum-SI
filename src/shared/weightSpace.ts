@@ -39,6 +39,18 @@ export interface WeightPatch {
   }>;
 }
 
+const MINI_FACTORS = ["rowScale", "columnScale", "latentScale", "leftSign", "rightSign", "bias"] as const;
+const MINI_FACTOR_TARGET = /^mini\.(?:region\.(?:0|[1-9][0-9]{0,4})\.)?decoder\.[A-Za-z0-9_][A-Za-z0-9_.]{0,243}$/;
+export interface MiniFactorPatch {
+  format: "omni-mini-factor-patch";
+  version: 1;
+  brainId: string;
+  baseParameterChecksum: string;
+  target: string;
+  edits: Array<{ factorPath: 0 | 1 | null; factor: (typeof MINI_FACTORS)[number]; factorIndex: number; expectedValue: number; value: number }>;
+}
+export type NativeWeightPatch = WeightPatch | MiniFactorPatch;
+
 export interface WeightInspectionRequest {
   target?: string;
   component?: "weight" | "bias";
@@ -49,7 +61,7 @@ export interface WeightInspectionRequest {
 }
 
 /** Exact schemas shared by neural argument learning and host validation. */
-export function weightSpaceActionSchemas(): Record<string, Record<string, unknown>> {
+export function weightSpaceActionSchemas(miniFactors = false): Record<string, Record<string, unknown>> {
   const closed = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", additionalProperties: false, properties, required });
   const text = { type: "string", minLength: 1 };
   const sha = { type: "string", pattern: "^[a-f0-9]{64}$" };
@@ -72,9 +84,19 @@ export function weightSpaceActionSchemas(): Record<string, Record<string, unknow
       }, ["sign"]) }
     }, ["target", "component", "offset", "values"]) }
   }, ["format", "version", "brainId", "baseParameterChecksum", "edits"]);
+  const factorPatch = closed({
+    format: { type: "string", const: "omni-mini-factor-patch" }, version: { type: "integer", const: 1 },
+    brainId: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" }, baseParameterChecksum: sha,
+    target: { type: "string", pattern: MINI_FACTOR_TARGET.source },
+    edits: { type: "array", minItems: 1, maxItems: 64, items: closed({
+      factorPath: { enum: [0, 1, null] }, factor: { type: "string", enum: MINI_FACTORS },
+      factorIndex: { type: "integer", minimum: 0 }, expectedValue: { type: "number", minimum: -65504, maximum: 65504 },
+      value: { type: "number", minimum: -65504, maximum: 65504 }
+    }, ["factorPath", "factor", "factorIndex", "expectedValue", "value"]) }
+  }, ["format", "version", "brainId", "baseParameterChecksum", "target", "edits"]);
   return {
     inspect: closed({ target: text, component, offset: { type: "integer", minimum: 0 }, count: { type: "integer", minimum: 1, maximum: 4096 }, baseParameterChecksum: sha }),
-    propose: closed({ objective: text, weightPatch: patch }, ["objective", "weightPatch"]),
+    propose: closed({ objective: text, weightPatch: miniFactors ? factorPatch : patch }, ["objective", "weightPatch"]),
     assist: closed({ objective: text, channel: { type: "string", enum: ["assistant", "reviewer"] } }, ["objective"]),
     unlearn: closed({ target: text }, ["target"]),
     "unlearn-status": closed({ jobId: text }, ["jobId"]),
@@ -171,6 +193,43 @@ export function validateWeightPatch(value: unknown, brainId?: string): WeightPat
   }
   return { format: "omni-weight-patch", version: 1, brainId: row.brainId,
     baseParameterChecksum, edits, ...(inspectionReceipts ? { inspectionReceipts } : {}) };
+}
+
+/** LittleBit coefficients are not logical ternary contacts or edit receipts. */
+export function validateNativeWeightPatch(value: unknown, brainId?: string): NativeWeightPatch {
+  if (!(value && typeof value === "object" && Object.hasOwn(value, "format") &&
+    (value as { format: unknown }).format === "omni-mini-factor-patch")) return validateWeightPatch(value, brainId);
+  const row = object(value, ["format", "version", "brainId", "baseParameterChecksum", "target", "edits"], "Mini factor patch");
+  const selected = target(row.target), owner = target(row.brainId);
+  if (row.version !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(owner) || brainId !== undefined && owner !== brainId ||
+      !MINI_FACTOR_TARGET.test(selected) || selected.includes("..") || !Array.isArray(row.edits) || row.edits.length < 1 || row.edits.length > 64)
+    throw new Error("Select one Mini cortical projection and 1–64 factor edits for the original brain.");
+  const seen = new Set<string>();
+  const edits: MiniFactorPatch["edits"] = row.edits.map(raw => {
+    const edit = object(raw, ["factorPath", "factor", "factorIndex", "expectedValue", "value"], "Mini factor edit");
+    const { factorPath, factor } = edit;
+    if (typeof factor !== "string" || !(MINI_FACTORS as readonly string[]).includes(factor) ||
+        (factor === "bias" ? factorPath !== null : factorPath !== 0 && factorPath !== 1))
+      throw new Error("Select an exact Mini factor and its original factor path.");
+    const index = integer(edit.factorIndex, 0, "Mini factor offset"), key = JSON.stringify([factorPath, factor, index]);
+    if (seen.has(key)) throw new Error("A Mini patch cannot edit the same factor coefficient twice.");
+    seen.add(key);
+    const coefficient = (value: unknown): number => {
+      if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > 65504)
+        throw new Error("Mini coefficients must be finite binary16 numbers.");
+      if (factor === "leftSign" || factor === "rightSign") {
+        if (value !== -1 && value !== 1) throw new Error("Mini factor signs are exactly -1 or +1.");
+      } else if (value !== 0 && !Number.isInteger(value / (2 ** Math.max(-24, Math.floor(Math.log2(Math.abs(value))) - 10)))) {
+        throw new Error("Mini scales and biases must be exactly representable in binary16.");
+      }
+      return value;
+    };
+    const expectedValue = coefficient(edit.expectedValue), value = coefficient(edit.value);
+    if (expectedValue === value) throw new Error("Each Mini factor edit must replace the actual observed value.");
+    return { factorPath: factorPath as 0 | 1 | null, factor: factor as MiniFactorPatch["edits"][number]["factor"],
+      factorIndex: index, expectedValue, value };
+  });
+  return { format: "omni-mini-factor-patch", version: 1, brainId: owner, baseParameterChecksum: checksum(row.baseParameterChecksum), target: selected, edits };
 }
 
 export function validateWeightInspection(value: unknown): WeightInspectionRequest {

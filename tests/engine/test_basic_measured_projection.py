@@ -149,6 +149,59 @@ class BasicMeasuredProjectionContracts(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Main grant"):
             self.controller.identity()
 
+    def auto_transport_manager(self, allocations):
+        resources = importlib.import_module(PACKAGE + ".device_resources")
+        for row in self.policy.rows:
+            row.update(nativeComputeSupported=False, tensorStorageSupported=True,
+                availableBytes=512 * 1024 ** 2, allocatedBytes=0, reservedBytes=0)
+        settings = {"version": 1, "allocations": allocations, "allowStorageSpill": False,
+                    "autoIncreaseStorage": False, "storageDirectories": []}
+        self.policy.device_resources = resources.DeviceResourceManager(settings, policy=self.policy,
+            topology_provider=lambda: {"devices": self.policy.rows})
+        return self.policy.device_resources
+
+    def test_live_and_resume_use_default_on_cuda_without_changing_disabled_xpu_setting(self):
+        disabled = {"deviceId": "physical-xpu:0", "enabled": False, "mode": "manual", "percent": 45,
+                    "autoIncrease": False}
+        manager = self.auto_transport_manager([disabled])
+        _binding, candidates = self.controller.identity()
+        self.assertEqual([row["executionDevice"] for row in candidates], ["cuda:0"])
+        grant = self.policy.shared_ledger.device_grant
+        grant.assert_called_once_with("inert-owner", "cuda:0")
+        grant.reset_mock()
+        resume = M.basic_measured_runtime_binding(self.policy)
+        self.assertEqual([row["executionDevice"] for row in resume["candidates"]], ["cuda:0"])
+        grant.assert_not_called()  # Resume records candidate interface, not device grant authority.
+        activity = torch.ones((2, 7))
+        self.assertTrue(torch.equal(self.dispatch(activity, "forward", (("cuda:0", 0, 4),), "rows"),
+                                    self.oracle(activity, self.layout, "forward")))
+        self.assertEqual(manager.settings["allocations"], [disabled])
+        acceleration = importlib.import_module(PACKAGE + ".acceleration")
+        source = types.SimpleNamespace(_identity=Mock(return_value=self.owner))
+        grant.reset_mock()
+        with acceleration.acceleration_scope(False):
+            self.assertFalse(M.maybe_measured_basic_projection(source, activity, torch.empty((2, 4))))
+        source._identity.assert_not_called()
+        grant.assert_not_called()
+
+    def test_default_gpu_without_main_grant_stays_ineligible_until_admitted(self):
+        grant_error = importlib.import_module(PACKAGE + ".shared_resource_ledger").SharedQuotaPause
+        disabled = {"deviceId": "physical-xpu:0", "enabled": False, "mode": "auto", "percent": 90,
+                    "autoIncrease": False}
+        self.auto_transport_manager([disabled])
+        grant = self.policy.shared_ledger.device_grant
+        issue = grant.side_effect
+        refused = grant_error("device admission requires one current main-issued runtime grant",
+            {"owner": "inert-owner", "executionDevice": "cuda:0", "deviceGrantVerified": False})
+        grant.side_effect = refused
+        self.assertEqual(self.controller.identity()[1], [])
+        grant.side_effect = issue
+        self.assertEqual([row["executionDevice"] for row in self.controller.identity()[1]], ["cuda:0"])
+        grant.side_effect = refused
+        with self.assertRaises(grant_error) as blocked:
+            self.controller.identity()
+        self.assertIs(blocked.exception, refused)  # Never reuse a previously admitted/lost identity.
+
     def test_changed_main_binding_is_hard_not_a_silent_cpu_fallback(self):
         binding = self.controller.identity()[0]
         self.policy.shared_ledger.device_grant = Mock(return_value={"device_id": "foreign", "memory_group_id": "foreign"})

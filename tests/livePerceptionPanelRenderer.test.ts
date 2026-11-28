@@ -20,18 +20,22 @@ const captureStyles = readFileSync(resolve(process.cwd(), "src/renderer/src/came
 
 describe("Live Perception renderer surface", () => {
   it("stays reachable without live voice and binds only to typed observation controls", () => {
-    expect(app).toContain('<LivePerceptionPanel brain={brain} runtimeLoaded={runtimeLoaded} />');
+    const mountedPanel = app.match(/<LivePerceptionPanel\b[^>]*\/>/u)?.[0];
+    expect(mountedPanel).toContain("brain={brain}");
+    expect(mountedPanel).toContain("runtimeLoaded={runtimeLoaded}");
+    expect(mountedPanel).toContain("retainConnectedCapture={retainConnectedCapture}");
     expect(app).toContain('hidden={!callOpen}');
     expect(callLayout).toContain('{controls}<div');
     expect(callLayout).not.toContain('open ? controls');
     expect(panel).toContain("controller.requestConfigure");
     expect(panel).toContain("controller.requestSnapshot");
     expect(panel).toContain("controllerRef.current?.cancelSnapshot()");
-    expect(panel).toContain("controller.start(source, plan, \"neural\", delivery)");
+    expect(panel).toContain('controller.start(source, plan, workingOnly ? "working" : "neural", delivery)');
     expect(panel).toContain("livePerceptionErrorMessage(error)");
     expect(panel).toContain('key={brain.id}');
     expect(panel).toContain('controller.subscribePreview(setPreview)');
-    expect(panel).toContain('if (runtimeLoaded) return;');
+    expect(panel).toContain("controller?.setPacketDeliveryPaused(false)");
+    expect(panel).toContain("controller.setPacketDeliveryPaused(true)");
     expect(panel).toContain('void controller?.cancel()');
     expect(panel).not.toContain('<strong>Live Perception</strong>');
     expect(panel).not.toContain("fetch(");

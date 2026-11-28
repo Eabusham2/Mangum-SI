@@ -1,3 +1,8 @@
+@media (min-width: 761px) {
+  .brain-architecture-selector .working-memory-planner__choices {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 .brain-architecture-selector .working-memory-planner__choices button[aria-pressed="true"] {
   color: var(--text);
   background: color-mix(in srgb, var(--accent) 13%, var(--panel-raised));
@@ -7,4 +12,109 @@
 .brain-architecture-selector .working-memory-planner__choices button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+.brain-architecture-selector .working-memory-planner__choices:has(.brain-architecture-selector__bpw-popover) {
+  padding-block-start: 66px;
+}
+.brain-architecture-selector__mini {
+  position: relative;
+  display: grid;
+  min-width: 0;
+}
+.brain-architecture-selector__bpw-value {
+  font-variant-numeric: tabular-nums;
+}
+.brain-architecture-selector__bpw-popover {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: 0;
+  bottom: calc(100% + 10px);
+  box-sizing: border-box;
+  width: min(204px, calc(100vw - 40px));
+  padding: 5px 12px 7px;
+  border: 1px solid var(--border-bright, var(--border));
+  border-radius: 9px;
+  background: var(--panel-raised);
+  color: var(--text-2);
+  animation: mini-bpw-pop-up 160ms ease-out both;
+}
+.brain-architecture-selector__bpw-popover::after {
+  position: absolute;
+  inset-inline-start: 19px;
+  bottom: -5px;
+  width: 8px;
+  height: 8px;
+  transform: rotate(45deg);
+  border-right: 1px solid var(--border-bright, var(--border));
+  border-bottom: 1px solid var(--border-bright, var(--border));
+  background: inherit;
+  content: "";
+}
+.brain-architecture-selector__bpw-track {
+  position: relative;
+}
+.brain-architecture-selector__bpw-stops {
+  position: absolute;
+  inset: 50% 4px auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 2px;
+  transform: translateY(-50%);
+  background: var(--border-bright, var(--border));
+  pointer-events: none;
+}
+.brain-architecture-selector__bpw-stops i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.brain-architecture-selector__bpw-track input[type="range"] {
+  position: relative;
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+}
+.brain-architecture-selector__bpw-track input[type="range"]:active {
+  cursor: grabbing;
+}
+.brain-architecture-selector__bpw-track input[type="range"]:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+.brain-architecture-selector__bpw-track input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.brain-architecture-selector__bpw-track input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--panel-raised);
+  border-radius: 50%;
+  background: var(--accent);
+}
+.brain-architecture-selector__bpw-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+@keyframes mini-bpw-pop-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .brain-architecture-selector__bpw-popover { animation: none; }
 }

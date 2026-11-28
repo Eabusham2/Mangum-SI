@@ -361,6 +361,16 @@ export function toolResultLabel(event: ActionEvent): string | undefined {
 export function toolTextResult(event: ActionEvent): { label: string; content: string; note?: string } | undefined {
   if (event.action.toolId === "brain.weights" && event.action.action === "unlearn" && event.unlearningJob?.brainId === event.brainId) {
     const job = event.unlearningJob;
+    if (job.mode === "source-context-only") return { label: "Source and context cleanup", content: [
+      nativeUnlearningStatusLabel(job),
+      `Chat cleanup: ${job.chatCleanup?.state ?? "not yet answered"}${job.chatCleanup?.receipt ? ` · ${job.chatCleanup.receipt.removedTokens.toLocaleString()} tokens removed` : ""}`,
+      `Active context: ${job.sourceCleanup?.freshAttentionEpoch ? "cleared" : "not confirmed"}`,
+      ...(job.candidateJobId ? [`Weight edit: ${job.promotionState === "awaiting-review" ? "awaiting review in Evolution" :
+        job.promotionState === "promoted" ? "installed" : "not installed"}`] : []),
+      ...(job.contextClearAfter && job.verification ? [`Private recall check: ${job.verification.outcome === "recalled_in_check" ? "still recalled" :
+        job.verification.outcome === "not_recalled_in_check" ? "not recalled" : "inconclusive"}`] : []),
+      `Automatic source reuse: ${job.sourceCleanup?.scope ? job.sourceCleanup.selectedSourceRecords === 0 ? "no stored matches" : "selected sources blocked" : "not confirmed"}${job.sourceCleanup?.scope && job.sourceCleanup.unknownReplayState === "unresolved" ? " · untraceable old replay withheld" : ""}`
+    ].join("\n"), note: "Connected Mini matches exact stored text for source cleanup. A recall check does not prove erasure. Chat cleanup requires Yes; original files, other brains and backups are not deleted." };
     return { label: "Unlearning check", content: [
       nativeUnlearningStatusLabel(job),
       `Weight candidate: ${job.promotionState ?? "not yet completed"}`,

@@ -42,13 +42,26 @@ if __name__ == "__main__" and sys.argv[1:] == ["--managed-memory-inventory"]:
     from managed_memory_inventory import main as managed_inventory_main
     raise SystemExit(managed_inventory_main())
 
-_PERSISTENT_CACHE_BOOTSTRAP = None
 if __name__ == "__main__":
+    # Policy modules that validate the real Worker class must not import a
+    # second copy of the CLI entry module under another Python name.
+    sys.modules.setdefault("worker", sys.modules[__name__])
+
+_MINI_REBIND_STAGE_ROLE = "mini-rebind-stage"
+_MINI_REBIND_STAGE_METHOD = "stage_mini_connected_pair_rebind"
+_MINI_REBIND_STAGE_LAUNCH = os.environ.get("OMNI_WORKER_ROLE") == _MINI_REBIND_STAGE_ROLE
+_PERSISTENT_CACHE_BOOTSTRAP = None
+if __name__ == "__main__" and not _MINI_REBIND_STAGE_LAUNCH:
     from cache_auth_bootstrap import capture_owned_cache_auth_bootstrap
     _PERSISTENT_CACHE_BOOTSTRAP = capture_owned_cache_auth_bootstrap()
 
-from accelerator_bootstrap import configure_accelerator_backend
-_ACCELERATOR_BOOTSTRAP = configure_accelerator_backend()
+if _MINI_REBIND_STAGE_LAUNCH:
+    # This private file/SQLite operation never activates vendor backends,
+    # even when the normal app's neural launch has configured an SDK.
+    os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+else:
+    from accelerator_bootstrap import configure_accelerator_backend
+    _ACCELERATOR_BOOTSTRAP = configure_accelerator_backend()
 
 import torch
 # Install before importing omni_core (whose package initializer imports the
@@ -266,6 +279,10 @@ class DeferredEventLog:
             self._events.clear()
         return events
 
+    def snapshot(self):
+        with self._lock:
+            return tuple(self._events)
+
 
 class IsolatedModalityDecoder(ModalityHub):
     """Private decoder copies for one output and an optional linked medium."""
@@ -317,6 +334,7 @@ class ChatSteeringState:
     stream_id: str
     requested: threading.Event = field(default_factory=threading.Event)
     successor_id: str = ""
+    strict_successor: bool = False
     request_id: str = ""
     claimed: bool = False
     observation_inbox: Optional[Any] = None
@@ -359,6 +377,23 @@ class InlineGeneration:
     snapshot_started: bool = False
     authorized_execution_id: str = ""
     host_waiting: bool = False
+    mini_owner: Optional[Any] = None
+    mini_stage_identity: Optional[Tuple[int, int]] = None
+    mini_promotion: Optional[Any] = None
+    mini_inline_intent: Optional[Dict[str, Any]] = None
+
+    def blocks_writer(self):
+        return not (self.mini_owner is not None and self.cancelled and self.cancellation_notified and self.finished.is_set())
+
+
+@dataclass(frozen=True)
+class MiniInlinePromotion:
+    source: Path
+    destination: Path
+    file_identity: tuple
+    result: Dict[str, Any]
+    events: tuple
+    receipt: Optional[Dict[str, Any]]
 
 
 @dataclass
@@ -387,25 +422,32 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self.worker_role = str(
             os.environ.get("OMNI_WORKER_ROLE", "neural")
         ).strip().lower()
-        if self.worker_role not in {"neural", "inspection"}:
-            raise RuntimeError("OMNI_WORKER_ROLE must be neural or inspection")
-        self._mps_unaccountable_native_submitters = False
+        if self.worker_role not in {"neural", "inspection", _MINI_REBIND_STAGE_ROLE}:
+            raise RuntimeError("OMNI_WORKER_ROLE must be neural, inspection or mini-rebind-stage")
         self.brains: Dict[str, AdaptiveBrain] = {}
-        from omni_core.persistent_cache_auth import register_cache_auth_worker
-        register_cache_auth_worker(self, _PERSISTENT_CACHE_BOOTSTRAP)
-        self._brain_leases: Dict[str, BrainOwnerLease] = {}
-        self._brain_lease_guard = threading.RLock()
-        self._ever_loaded_brains: set[str] = set()
-        self.cancelled_jobs = set()
+        self.running = True
         self._cooperative_cancel = threading.Event()
         self._active_request_lock = threading.Lock()
         self._active_request: Optional[Tuple[str, str]] = None
+        if self.worker_role == _MINI_REBIND_STAGE_ROLE:
+            self._mini_rebind_consumed = False
+            self.methods = {"health": self.health, "shutdown": self.shutdown,
+                _MINI_REBIND_STAGE_METHOD: self.stage_mini_connected_pair_rebind}
+            return
+        self._mps_unaccountable_native_submitters = False
+        from omni_core.persistent_cache_auth import register_cache_auth_worker
+        register_cache_auth_worker(self, _PERSISTENT_CACHE_BOOTSTRAP)
+        self._brain_leases: Dict[str, BrainOwnerLease] = {}
+        self._mini_connected_retirements = {}
+        self._mini_primary_kv_retirements = {}
+        self._brain_lease_guard = threading.RLock()
+        self._ever_loaded_brains: set[str] = set()
+        self.cancelled_jobs = set()
         self._artifact_request_owner: Optional[CodecOwner] = None
         self._codec_gateway = CodecRuntimeGateway(self._notify_codec_runtime)
         self._steering_lock = threading.RLock()
         self._chat_steering: Dict[Tuple[str, str], ChatSteeringState] = {}
         self.initialize_native_mcp_sampling()
-        self.running = True
         self._inline_lock = threading.RLock()
         self._inline_generations: Dict[Tuple[str, str], InlineGeneration] = {}
         self._native_imagination_jobs = {}
@@ -465,6 +507,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "merge_overlay": self.merge_overlay,
             "side_chat_turn": self.side_chat_turn,
             "side_chat_seal": self.side_chat_seal,
+            "apply_connected_mini_side_context": self.apply_connected_mini_side_context,
             "full_merge_assemble": self.full_merge_assemble,
             "full_merge_verify": self.full_merge_verify,
             "full_merge_activate_ingestion": self.full_merge_activate_ingestion,
@@ -533,11 +576,23 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "cancel_observation": self.cancel_observation,
             "resolve_observation_control": self.resolve_observation_control,
             "evolution.propose": self.evolution_propose,
+            "connected_mini_nap": self.connected_mini_nap,
+            "connected_mini_factor": self.connected_mini_factor,
+            "connected_mini_evolution": self.connected_mini_evolution,
             "evolution.evaluate": self.evolution_evaluate,
             "evolution.list": self.evolution_list,
             "evolution.promote": self.evolution_promote,
             "evolution.reject": self.evolution_reject,
             "evolution.rollback": self.evolution_rollback,
+            "prepare_mini_factor_install": self.prepare_mini_factor_install,
+            "install_mini_factor": self.install_mini_factor,
+            "reconcile_mini_factor_install": self.reconcile_mini_factor_install,
+            "prepare_mini_connected_nap_install": self.prepare_mini_connected_nap_install,
+            "install_mini_connected_nap": self.install_mini_connected_nap,
+            "reconcile_mini_connected_nap": self.reconcile_mini_connected_nap,
+            "prepare_mini_connected_factor_install": self.prepare_mini_connected_factor_install,
+            "install_mini_connected_factor": self.install_mini_connected_factor,
+            "reconcile_mini_connected_factor": self.reconcile_mini_connected_factor,
             # Aliases for transports that reserve dotted method names.
             "evolution_propose": self.evolution_propose,
             "evolution_evaluate": self.evolution_evaluate,
@@ -669,8 +724,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         with self._active_request_lock:
             active = self._active_request
         if active is None or active[0] not in {
+            _MINI_REBIND_STAGE_METHOD,
             "load",
             "chat",
+            "chat_receipt",
             "resume_chat",
             "resume_inherited_chat",
             "consolidate_chat_learning",
@@ -679,6 +736,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "learn_tool_route_outcome",
             "learn_capability_pack",
             "teach_fact",
+            "observe_packet",
+            "resolve_observation_control",
+            "fresh_attention", "feedback",
             "weight_inspect",
             "weight_program",
             "weight_clear_context",
@@ -697,8 +757,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "full_merge_verify",
             "full_merge_activate_ingestion",
             "train", "ingest", "checkpoint", "snapshot",
-            "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate",
+            "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate", "connected_mini_nap", "connected_mini_factor",
+            "connected_mini_evolution",
             "evolution.promote", "evolution_promote", "evolution.rollback", "evolution_rollback",
+            "prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install", "suspend_instance",
+            "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+            "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor",
         }:
             return False
         self._cooperative_cancel.set()
@@ -942,15 +1006,22 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 **({"branchIndex": branch} if branch is not None else {})}}
         if request["method"] == "steer_chat":
             successor_id = params.get("successorTurnId")
+            require_open = params.get("requireOpen", False)
             if not isinstance(stream_id, str) or not isinstance(successor_id, str) or \
                     not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", stream_id) or \
-                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", successor_id) or successor_id == stream_id:
+                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", successor_id) or successor_id == stream_id or type(require_open) is not bool:
                 raise RpcFault(-32602, "invalid warm steering ownership")
             with self._steering_lock:
                 session = self._chat_steering.get((brain_id, stream_id))
                 if session is None:
                     raise RpcFault(-32602, "warm steering does not own the requested live chat")
+                if session.strict_successor or (require_open and (not session.claimed or not session.generation_open
+                        or session.requested.is_set() or self._cooperative_cancel.is_set()
+                        or session.self_wait_requested.is_set() or session.suspension_requested.is_set()
+                        or session.suspension_freezing)):
+                    return {"jsonrpc": "2.0", "id": request["id"], "result": {"requested": False, "warm": False}}
                 session.successor_id = successor_id
+                session.strict_successor = require_open
                 session.requested.set()
             return {"jsonrpc": "2.0", "id": request["id"], "result": {
                 "requested": True, "warm": True, "successorTurnId": successor_id}}
@@ -994,34 +1065,68 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "invalid approved imagination ownership")
         with self._steering_lock:
             session = self._chat_steering.get((brain_id, stream_id))
-            if session is None or not session.generation_open or session.requested.is_set() or self._cooperative_cancel.is_set(): return {"accepted": False, "reason": "turn-output-closed"}
-            action = session.imagination_actions.get(action_id)
-            if action is None: raise RpcFault(-32602, "approved imagination was not emitted by this native turn")
-            if session.imagination_grant in {"auto", "full"}: return {"accepted": False, "reason": "already-owned-auto-inline"}
-            if session.imagination_grant != "ask": raise RpcFault(-32602, "this native turn has no Ask imagination capability")
             brain = self.brains.get(brain_id)
+            mini = getattr(brain, "_mini_connected_mount", None)
+            late_mini = None
+            if self._cooperative_cancel.is_set() or session is not None and session.requested.is_set():
+                return {"accepted": False, "reason": "turn-output-closed"}
+            if session is None or not session.generation_open:
+                if mini is not None:
+                    with self._inline_lock:
+                        retained = self._inline_generations.get((brain_id, action_id))
+                        if (retained is not None and retained.mini_owner is mini.request.lease and not retained.cancelled
+                                and retained.stream_id == stream_id and retained.snapshot_started and retained.finished.is_set()):
+                            late_mini = retained   # Only file settlement; a finished Chat cannot authorize a new render.
+                if late_mini is None: return {"accepted": False, "reason": "turn-output-closed"}
+                automatic, signature = True, late_mini.signature
+            else:
+                action = session.imagination_actions.get(action_id)
+                if action is None: raise RpcFault(-32602, "approved imagination was not emitted by this native turn")
+                automatic = session.imagination_grant in {"auto", "full"}
+                if not automatic and session.imagination_grant != "ask": raise RpcFault(-32602, "this native turn has no Ask imagination capability")
+                signature = self._inline_signature(action["arguments"])
+            if automatic and mini is None: return {"accepted": False, "reason": "already-owned-auto-inline"}
             if brain is None: raise RpcFault(-32602, "approved imagination has no warm brain owner")
             digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
             if digest != params.get("argumentSha256"): raise RpcFault(-32602, "approved imagination argument checksum changed")
             args = json.loads(raw)
-            if not isinstance(args, dict) or args.get("neuralActionId") != action_id or args.get("chatTurnId") != stream_id or self._inline_signature(args) != self._inline_signature(action["arguments"]):
+            if not isinstance(args, dict) or args.get("neuralActionId") != action_id or args.get("chatTurnId") != stream_id or not signature or self._inline_signature(args) != signature:
                 raise RpcFault(-32602, "approved imagination changed its exact native operands")
             directory = brain.engine_path / "operational-tool-intents"
             expected = directory / (execution_id + ".json")
             if Path(str(params.get("intentPath", ""))).absolute() != expected.absolute() or brain.engine_path.is_symlink() or directory.is_symlink() or expected.is_symlink() or not expected.is_file():
                 raise RpcFault(-32602, "approved imagination has no exact owned authorization intent")
-            with brain.resource_policy.reserve_ram(expected.stat().st_size * 12, "approved inline authorization receipt"):
-                receipt = read_json(expected)
-            if receipt.get("format") != "omni-authorized-tool-intent" or receipt.get("formatVersion") != 1 or receipt.get("state") != "authorized-before-side-effects" or \
-                    receipt.get("id") != execution_id or receipt.get("brainId") != brain_id or receipt.get("requestId") != params.get("requestId") or \
-                    receipt.get("toolId") != "modality.imagine" or receipt.get("action") != "generate" or \
-                    receipt.get("argumentSha256") != digest or receipt.get("chatTurnId") != stream_id or receipt.get("neuralActionId") != action_id or \
-                    receipt.get("permission") not in {"ask", "auto", "full"}:
-                raise RpcFault(-32602, "approved imagination authorization intent does not match")
+            mini_intent = None
+            if mini is not None:
+                from omni_core.mini_connected_inline_receipt import checked_inline_intent
+                try:
+                    mini.require_owner()
+                    mini_intent = checked_inline_intent(brain.engine_path, brain_id, stream_id, action_id,
+                        execution_id, params.get("requestId"), digest, brain.resource_policy)
+                except NeuralStateResourcePause as error:
+                    raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+                except (ValueError, OSError, RuntimeError) as error:
+                    raise RpcFault(-32602, str(error)) from error
+            else:
+                with brain.resource_policy.reserve_ram(expected.stat().st_size * 12, "approved inline authorization receipt"):
+                    receipt = read_json(expected)
+                if receipt.get("format") != "omni-authorized-tool-intent" or receipt.get("formatVersion") != 1 or receipt.get("state") != "authorized-before-side-effects" or \
+                        receipt.get("id") != execution_id or receipt.get("brainId") != brain_id or receipt.get("requestId") != params.get("requestId") or \
+                        receipt.get("toolId") != "modality.imagine" or receipt.get("action") != "generate" or \
+                        receipt.get("argumentSha256") != digest or receipt.get("chatTurnId") != stream_id or receipt.get("neuralActionId") != action_id or \
+                        receipt.get("permission") not in {"ask", "auto", "full"}:
+                    raise RpcFault(-32602, "approved imagination authorization intent does not match")
             with self._inline_lock:
                 record = self._inline_generations.get((brain_id, action_id))
-                if record is None: raise RpcFault(-32602, "approved imagination reservation is unavailable")
+                if record is None or late_mini is not None and record is not late_mini:
+                    raise RpcFault(-32602, "approved imagination reservation is unavailable")
                 if record.cancelled: raise RpcFault(-32800, "this exact artifact was cancelled")
+                if mini_intent is not None:
+                    if record.mini_inline_intent is not None and record.mini_inline_intent != mini_intent:
+                        raise RpcFault(-32602, "this artifact already has another original Main intent")
+                    record.mini_inline_intent = mini_intent
+                if automatic:
+                    return {"accepted": False, "reason": "already-owned-auto-inline"}
                 if record.authorized_execution_id and record.authorized_execution_id != execution_id:
                     raise RpcFault(-32602, "this artifact already has another execution owner")
                 record.authorized_execution_id = execution_id
@@ -1147,6 +1252,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             record.snapshot_state.close()
             record.snapshot_state = None
         root = record.staging_root
+        if record.mini_owner is not None:
+            try:
+                info = root.lstat()
+            except OSError:
+                return
+            if root.is_symlink() or (info.st_dev, info.st_ino) != record.mini_stage_identity:
+                return  # Never retire a different or uncreated Mini staging directory.
         try:
             if root.is_symlink() or root.is_file():
                 root.unlink(missing_ok=True)
@@ -1168,7 +1280,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     continue
                 # A live selected-region job has no arbitrary wall-time
                 # expiry. Age only retires an unused, settled cache record.
-                if record.authorized_execution_id or record.host_waiting or record.snapshot_started and not record.finished.is_set():
+                if record.blocks_writer() and (record.mini_promotion is not None or record.authorized_execution_id
+                        or record.host_waiting or record.snapshot_started and not record.finished.is_set()):
                     continue
                 record.cancelled = True
                 if record.future is not None:
@@ -1204,6 +1317,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 retired.close(); self._native_imagination_retired.pop(key)
         records: List[InlineGeneration] = []
         with self._inline_lock:
+            if any(record.brain_id == brain_id and record.mini_promotion is not None for record in self._inline_generations.values()):
+                raise NeuralStateResourcePause("Connected Mini inline promotion retains its exact same-owner audit",
+                    {"paused": True, "recoverable": True, "exactInlineArtifactRetained": True})
             for key, record in list(self._inline_generations.items()):
                 if record.brain_id != brain_id:
                     continue
@@ -1247,6 +1363,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         signature = self._inline_signature((authority_action or action).get("arguments"))
         if request is None or not signature:
             return None
+        if getattr(brain, "_mini_connected_mount", None) is not None:
+            if authority_brain is not brain or request["inputPath"]:
+                return None
+            return self._start_connected_mini_inline(brain, action_id, stream_id, request, signature, emit_preview, emit_started)
         key = (authority_brain.brain_id, action_id)
         with self._inline_lock:
             existing = self._inline_generations.get(key)
@@ -1453,6 +1573,139 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             return record
         return record
 
+    def _start_connected_mini_inline(self, brain, action_id, stream_id, request, signature, emit_preview, emit_started):
+        """Render once on the original selected Chat thread, without a borrowed background graph."""
+        from omni_core.mini_connected_inline_receipt import previously_claimed_inline_effect
+
+        mount = brain._mini_connected_mount
+        key, turn = (brain.brain_id, action_id), (brain.brain_id, stream_id)
+        with self._steering_lock, self._inline_lock:
+            session = self._chat_steering.get(turn)
+            existing = self._inline_generations.get(key)
+            if (session is None or not session.claimed or not session.generation_open or session.requested.is_set()
+                    or self._cooperative_cancel.is_set() or self.brains.get(brain.brain_id) is not brain or mount.retiring
+                    or brain.brain_id.startswith("sidechat-")
+                    or mount.request.worker is not self
+                    or getattr(mount.request, "thread", None) != threading.get_ident()):
+                return None
+            with self._active_request_lock:
+                active = self._active_request
+                if active is None or active[0] not in ("chat", "resume_chat") or active[1] != session.request_id:
+                    return None
+            proposed = session.imagination_actions.get(action_id)
+            if (proposed is None or self._inline_signature(proposed["arguments"]) != signature
+                    or session.imagination_grant not in {"auto", "full", "ask"}
+                    or session.imagination_grant == "ask" and (existing is None or not existing.authorized_execution_id)):
+                return None
+            if existing is not None and (existing.snapshot_started or existing.cancelled):
+                return existing
+            if existing is None and previously_claimed_inline_effect(brain.engine_path, brain.brain_id, stream_id, action_id):
+                return None  # Main can finish the original claim, but a new Worker cannot render it again.
+            parent = brain.engine_path / ".inline-imagination"
+            staging = parent / action_id
+            if parent.resolve() != parent.absolute() or staging.resolve() != staging.absolute():
+                return None
+            record = existing or InlineGeneration(brain.brain_id, action_id, stream_id, signature, staging, DeferredEventLog())
+            if record.staging_root != staging or record.signature != signature or record.stream_id != stream_id:
+                return None
+            record.snapshot_started, record.mini_owner = True, mount.request.lease
+            record.execution_device = "cpu"
+            future = record.future = Future()
+            future.set_running_or_notify_cancel()
+            self._inline_generations[key] = record
+
+        def stopped():
+            return record.cancelled or self._cooperative_cancel.is_set() or session.requested.is_set()
+
+        def preview(generation_progress, mime_type, payload, details):
+            if stopped():
+                raise ModalityGenerationCancelled("Connected Mini inline imagination was cancelled")
+            digest, path = _write_content_addressed_preview(staging / "previews", mime_type, payload)
+            value = {**copy.deepcopy(details), "schemaVersion": 1, "producer": "same-brain-decoder", "payloadSha256": digest,
+                "artifactPath": str(path), "progress": .2 + .75 * max(0., min(float(generation_progress), 1.)),
+                "statusLabel": _preview_status(details), "mimeType": str(mime_type), "executionDevice": "cpu",
+                "authoritativeAcceleratorIsolated": False}
+            data_url = inline_media_data_url(mime_type, payload)
+            if data_url is not None:
+                value["dataUrl"] = data_url
+            with record.preview_emit_lock:
+                with self._inline_lock:
+                    if stopped():
+                        return
+                    value["revision"] = record.preview_revision
+                    record.preview_revision += 1
+                    record.latest_preview = copy.deepcopy(value)
+                emit_preview(record, value)
+                record.first_preview.set()
+
+        gateway = self._codec_gateway
+        parent_owner = gateway.current_owner()
+        codec = CodecOwner(parent_owner.request_id, brain.brain_id, "", stream_id, action_id) if parent_owner else None
+        modes = {}
+        stage_owned = False
+        try:
+            mount.require_owner()
+            mount.request.plan.require(brain.storage_path)
+            regions = tuple(brain._mini_connected_cortex._require())
+            modality = request["modality"]
+            if torch.device(brain.device).type != "cpu" or any(
+                    not getattr(region.config, modality + "_enabled", False) for region in regions):
+                raise ValueError("Connected Mini inline needs the original jointly enabled CPU modality")
+            brain.resource_policy.require_disk(65536, "Connected Mini original inline scratch ownership")
+            staging.mkdir(parents=True, exist_ok=False)
+            info = staging.lstat()
+            record.mini_stage_identity = (info.st_dev, info.st_ino)
+            stage_owned = True
+            if emit_started is not None:
+                emit_started(record)
+            with torch.no_grad(), brain.resource_policy.reserve_ram(
+                    65536 + brain.config.vsa_dim * 16, "Connected Mini original inline cue"), (
+                    gateway.scope(codec, stopped) if codec is not None else nullcontext()):
+                if stopped():
+                    raise ModalityGenerationCancelled("Connected Mini inline imagination was cancelled")
+                concept_ids = request["conceptIds"]
+                if request.get("conceptIdView") is not None:
+                    from omni_core.concept_id_views import IdView
+                    concept_ids = IdView(brain.engine_path, request["conceptIdView"], brain_id=brain.brain_id,
+                        turn_id=request["sourceTurnId"])
+                idea = brain._modality_idea(request["prompt"], concept_ids).detach().cpu().clone()
+                evidence = brain._modality_idea_evidence(request["prompt"], concept_ids)
+                # A method view redirects only generated files/events. It does
+                # not copy, repage or lend native parameters to another thread.
+                view = copy.copy(brain)
+                view.engine_path, view.events = staging, record.events
+                view._live_paging_cache_directory = staging / "codec"
+                view._native_operation_auto = None
+                view._modality_idea = lambda *_a, **_kw: idea
+                view._modality_idea_evidence = lambda *_a, **_kw: copy.deepcopy(evidence)
+                hubs = (brain.modalities, *(region.modalities for region in regions))
+                modes = {module: module.training for hub in hubs for module in hub.modules()}
+                for hub in hubs:
+                    hub.eval()
+                result = view.generate_modality(modality=modality, prompt=request["prompt"], concept_ids=None, input_path="",
+                    settings=request["settings"], seed=request["seed"], preview_callback=preview, cancel_check=stopped)
+                if stopped():
+                    raise ModalityGenerationCancelled("Connected Mini inline imagination was cancelled before retention")
+                result["inlineExecutionDevice"] = "cpu"
+                result["authoritativeAcceleratorIsolated"] = False
+        except Exception as error:
+            if stopped():
+                record.cancelled = True
+            if stage_owned:
+                self._remove_inline_root(record)
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+        finally:
+            for module, mode in modes.items():
+                module.training = mode
+            record.finished.set()
+            self._acknowledge_inline_cancellation(record)
+            if codec:
+                self.notify("inline-imagination-finished", brain_id=record.brain_id,
+                    stream_id=stream_id, action_id=action_id, data={"requestId": codec.request_id})
+        return record
+
     def _claim_inline_generation(
         self,
         brain: AdaptiveBrain,
@@ -1492,6 +1745,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "owned Ask artifact has not reached its authorized snapshot boundary")
         if not future.done():
             raise RpcFault(-32020, "owned inline artifact is still an independent job; neural dispatch never waits for its decoder", {"artifactPending": True})
+        if record.mini_owner is not None:
+            return self._claim_connected_mini_inline(brain, params, job_id, key, record, future)
 
         try:
             try:
@@ -1547,6 +1802,113 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             with self._inline_lock:
                 self._inline_generations.pop(key, None)
             self._remove_inline_root(record)
+
+    def _claim_connected_mini_inline(self, brain, params, job_id, key, record, future):
+        from omni_core.media_streaming_codec import IO_BYTES, existing_media_sha256
+        from omni_core.mini_connected_inline_receipt import prepare_inline_receipt, commit_inline_receipt
+        from omni_core.ultra_whole_brain_catalog import _identity
+
+        def stopped():
+            return record.cancelled or self._cooperative_cancel.is_set() or job_id in self.cancelled_jobs
+
+        def finish_record():
+            with self._inline_lock:
+                if self._inline_generations.get(key) is record:
+                    self._inline_generations.pop(key)
+            self._remove_inline_root(record)
+
+        def file_identity(path):
+            value = path.lstat()
+            if path.is_symlink() or not path.is_file() or value.st_nlink != 1:
+                raise ValueError("Connected Mini retained inline file is no longer one owned file")
+            return _identity(value)[:4]  # Rename may legitimately change ctime.
+
+        mount = brain._mini_connected_mount
+        if mount.request.lease is not record.mini_owner or not record.finished.is_set():
+            raise RpcFault(-32602, "Connected Mini inline claim lost its original loaded owner")
+        record.host_waiting = True
+        promotion = record.mini_promotion
+        if promotion is None:
+            try:
+                result = dict(future.result())
+            except BaseException:
+                finish_record()  # The producer never yielded a claimable file.
+                raise
+            try:
+                raw_path = result.get("path")
+                source = Path(raw_path).absolute() if isinstance(raw_path, str) and raw_path else None
+                stage = record.staging_root.lstat()
+                digest = result.get("artifactSha256")
+                if (source is None or source.parent != record.staging_root / "artifacts" or source.resolve() != source
+                        or record.staging_root.is_symlink() or (stage.st_dev, stage.st_ino) != record.mini_stage_identity
+                        or result.get("brainId") != brain.brain_id or result.get("modality") != params.get("modality")
+                        or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                    raise ValueError("Connected Mini inline artifact lost its exact original file owner")
+                identity = file_identity(source)
+                with brain.resource_policy.reserve_ram(2 * IO_BYTES + 65536, "Connected Mini retained inline artifact verification"):
+                    if identity[2] <= 0 or existing_media_sha256(source, cancelled=stopped) != digest or file_identity(source) != identity:
+                        raise ValueError("Connected Mini inline artifact bytes changed; no regeneration is permitted")
+                destination_root = brain.engine_path / "artifacts"
+                if destination_root.resolve() != destination_root.absolute():
+                    raise ValueError("Connected Mini inline artifact destination escaped its original owner")
+                brain.resource_policy.require_disk(65536, "Connected Mini inline artifact publication metadata")
+                destination_root.mkdir(parents=True, exist_ok=True)
+                destination = destination_root / source.name
+                while os.path.lexists(destination):
+                    destination = destination_root / (uuid.uuid4().hex + source.suffix.lower())
+                result.update(path=str(destination), neuralActionId=record.action_id, generatedDuringChat=True)
+                receipt = None
+                if record.mini_inline_intent is not None:
+                    brain.resource_policy.require_disk(131072, "Connected Mini terminal inline artifact receipt")
+                    receipt = prepare_inline_receipt(brain, mount, record.mini_inline_intent, destination, result, identity, job_id)
+                events = []
+                for kind, payload, deferred_job in record.events.snapshot():
+                    saved = dict(payload)
+                    if saved.get("outputPath") == raw_path:
+                        saved["outputPath"] = str(destination)
+                    saved.update(neuralActionId=record.action_id, generatedDuringChat=True)
+                    events.append((kind, saved, job_id or deferred_job))
+                events.append(("job-complete", {"kind": "modality-generation", "result": result}, job_id))
+                with self._inline_lock:
+                    if stopped():
+                        raise ModalityGenerationCancelled("Connected Mini inline claim stopped before publication")
+                    promotion = MiniInlinePromotion(source, destination, identity, result, tuple(events), receipt)
+                    record.mini_promotion, record.publication_started = promotion, True
+            except ModalityGenerationCancelled:
+                record.cancelled = True
+                self._acknowledge_inline_cancellation(record)
+                raise
+            except (ValueError, FileNotFoundError) as error:
+                finish_record()
+                raise RpcFault(-32602, str(error)) from error
+
+        try:
+            if promotion.destination.resolve() != promotion.destination.absolute():
+                raise ValueError("Connected Mini promoted file has another destination")
+            if os.path.lexists(promotion.source):
+                if os.path.lexists(promotion.destination) or file_identity(promotion.source) != promotion.file_identity:
+                    raise ValueError("Connected Mini cannot replace another file or altered staging bytes")
+                os.replace(promotion.source, promotion.destination)
+            if file_identity(promotion.destination) != promotion.file_identity:
+                raise ValueError("Connected Mini promoted bytes have another original file identity")
+            with brain.resource_policy.reserve_ram(2 * IO_BYTES + 65536, "Connected Mini promoted inline artifact verification"):
+                if existing_media_sha256(promotion.destination) != promotion.result["artifactSha256"]:
+                    raise ValueError("Connected Mini promoted bytes changed before their receipt settled")
+            for ordinal, (kind, payload, owner) in enumerate(promotion.events):
+                event_id = hashlib.sha256(f"{brain.brain_id}\0{record.stream_id}\0{record.action_id}\0mini-inline-event-v1\0{ordinal}".encode()).hexdigest()[:32]
+                brain.events.append_once(kind, payload, job_id=owner, event_id=event_id)
+            if promotion.receipt is not None:
+                with brain.resource_policy.reserve_ram(12 * 65536, "Connected Mini terminal inline artifact metadata"):
+                    commit_inline_receipt(brain, mount, record.mini_inline_intent, promotion.receipt, promotion.destination, promotion.file_identity)
+            self.notify("job-progress", brain_id=brain.brain_id, job_id=job_id, progress=1.0, message="modality-generation complete")
+        except (ValueError, OSError, RuntimeError) as error:
+            # An acknowledged rename or audit row is not repeated. Preserve
+            # the exact original plan and settle it when the same claim retries.
+            status = error.status if isinstance(error, NeuralStateResourcePause) else {}
+            raise NeuralStateResourcePause("Connected Mini inline publication awaits its original retained audit",
+                {**status, "paused": True, "recoverable": True, "exactInlineArtifactRetained": True}) from error
+        finish_record()
+        return dict(promotion.result)
 
     @staticmethod
     def _brain_id(params: Dict[str, Any], required: bool = True) -> str:
@@ -1604,6 +1966,38 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                      "sourceUnaffected": True}) from error
             raise
 
+    def stage_mini_connected_pair_rebind(self, params: Dict[str, Any], request_id: str) -> Dict[str, Any]:
+        from omni_core.mini_connected_layout import is_mini_connected_digest
+        from omni_core.mini_connected_pair_rebind import stage_mini_connected_pair_rebind
+        from omni_core.mini_connected_rebind_authority import admit_main_mini_connected_rebind
+        from omni_core.unlearning_fence import SourceCleanupRequired
+
+        try:
+            with admit_main_mini_connected_rebind(self, params, request_id) as stage:
+                result = stage_mini_connected_pair_rebind(stage.current_storage, stage.origin_storage, stage.destination,
+                    expected_current_root_sha256=stage.current_root_sha256, expected_origin_root_sha256=stage.origin_root_sha256,
+                    policy=stage.policy, cancelled=self._request_cancel_check(request_id))
+                if (result.source_brain_id != stage.current_storage.name or result.target_brain_id != stage.destination.name
+                        or not all(is_mini_connected_digest(value) for value in (result.architecture_sha256,
+                            result.current_root_sha256, result.origin_root_sha256))):
+                    raise ValueError("Connected Mini identity staging returned a different native owner or Root selection")
+                receipt = {"format": "omni-mini-connected-pair-rebind", "version": 1, "requestId": request_id,
+                    "sourceBrainId": result.source_brain_id, "brainId": result.target_brain_id,
+                    "sourceCurrentRootSha256": stage.current_root_sha256, "sourceOriginRootSha256": stage.origin_root_sha256,
+                    "architectureSha256": result.architecture_sha256, "currentRootSha256": result.current_root_sha256,
+                    "originRootSha256": result.origin_root_sha256}
+            return receipt
+        except BrainLeaseBusy as error:
+            raise RpcFault(-32009, str(error)) from error
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except SourceCleanupRequired as error:
+            raise RpcFault(-32021, str(error), error.data) from error
+        except NeuralStateResourcePause as error:
+            raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
     def _owner_lease(
         self, brain_id: str, storage: Path
     ) -> Tuple[BrainOwnerLease, bool]:
@@ -1628,6 +2022,22 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             lease = self._brain_leases.pop(brain_id, None)
         if lease is not None:
             lease.release()
+
+    def _require_mini_build_retired(self, brain_id: str) -> None:
+        mini_build = sys.modules.get("omni_core.mini_adaptive_application")
+        if mini_build is None:
+            return
+        with self._brain_lease_guard:
+            lease = self._brain_leases.get(brain_id)
+        if mini_build.mini_application_build_retirement_pending(lease):
+            raise RpcFault(-32021, "The original Mini Build still owns unfinished cleanup; retry that exact Build.",
+                           {"miniBuildRetirementPending": True, "recoverable": True})
+
+    @staticmethod
+    def _require_no_mini_connected_stage(storage: Path) -> None:
+        from omni_core.mini_connected_adoption import MOUNT_ONLY, has_mini_connected_stage
+        if has_mini_connected_stage(storage):
+            raise RpcFault(-32021, MOUNT_ONLY)
 
     def _release_all_owner_leases(self) -> None:
         with self._brain_lease_guard:
@@ -1714,11 +2124,25 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     })
         brain._derived_cache_prune_outcomes = outcomes
 
-    def _get(self, params: Dict[str, Any], *, allow_load: bool = False, runtime_config=None) -> AdaptiveBrain:
+    def _get(self, params: Dict[str, Any], *, allow_load: bool = False, runtime_config=None,
+             allow_mini_connected: bool = False, load_request_id=None) -> AdaptiveBrain:
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
+        if brain_id in getattr(self, "_mini_connected_retirements", ()):
+            raise RpcFault(-32021, "Connected Mini still owns retirement; retry Unload to retire its exact lease.")
+        if brain_id in getattr(self, "_mini_primary_kv_retirements", ()):
+            raise RpcFault(-32021, "Mini primary KV still owns retirement; retry Unload to retire its exact lease.")
         existing = self.brains.get(brain_id)
         if existing is not None:
+            connected_mount = getattr(existing, "_mini_connected_mount", None)
+            if connected_mount is not None:
+                from omni_core.mini_connected_adoption import MOUNT_ONLY
+                if not allow_mini_connected or existing.storage_path != storage or runtime_config is not None:
+                    raise RpcFault(-32021, MOUNT_ONLY)
+                if connected_mount.retiring:
+                    raise RpcFault(-32021, "Connected Mini still owns retirement; retry Unload to retire its exact lease.")
+                connected_mount.require_owner()
+                return existing
             from omni_core.ultra_inherited_imagination_deferred import require_no_unsettled_deferred_operation
             require_no_unsettled_deferred_operation(existing)
             if existing.storage_path != storage:
@@ -1728,6 +2152,11 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 )
             if getattr(existing, "_native_execution_restore_required", False):
                 raise RpcFault(-32020, "Native placement restore requires explicit Unload; the worker was not restarted", {"reloadRequired": True})
+            primary_kv = getattr(existing, "_mini_primary_kv_owner", None)
+            if primary_kv is not None:
+                if load_request_id is not None:
+                    raise RpcFault(-32021, "Mini primary KV Load was already consumed; Unload before a fresh reviewed Load")
+                primary_kv.require_brain(existing)
             if getattr(existing, "_connected_recovery_required", False):
                 # Failed cross-region admissions cannot leave a warm object
                 # available to another action. This path is never entered for
@@ -1759,31 +2188,81 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
         lease, newly_acquired = self._owner_lease(brain_id, storage)
         try:
-            self._clear_inline_staging(storage / "engine")
-            self._clear_preview_cache(storage / "engine")
-            brain = AdaptiveBrain.load(storage, expected_brain_id=brain_id,
-                **({"runtime_config": runtime_config} if runtime_config is not None else {}))
+            from omni_core.mini_connected_adoption import has_mini_connected_stage
+            connected_request = None
+            connected_stage = has_mini_connected_stage(storage)
+            launch = nullcontext()
+            primary_launch = nullcontext()
+            if not connected_stage and load_request_id is not None:
+                from omni_core.mini_primary_kv_load_authority import mini_primary_kv_load_request
+
+                primary_launch = mini_primary_kv_load_request(self, storage, load_request_id, lease, params, runtime_config)
+            if allow_mini_connected:
+                from omni_core.mini_connected_adoption import borrow_mini_connected_load
+                connected_request = borrow_mini_connected_load(self, storage, lease)
+                if (connected_stage and connected_request is None and load_request_id is not None
+                        and os.environ.get("OMNI_MEMORY_OWNER_SCOPE") == "brain-worker-family"):
+                    if runtime_config is not None:
+                        raise ValueError("Connected Mini Load cannot use an RPC-supplied runtime config")
+                    from omni_core.mini_connected_load_authority import admit_main_mini_connected_load
+                    launch = admit_main_mini_connected_load(self, storage, load_request_id, lease)
+            # A private format-9 stage owns its scratch separately. Do not
+            # clean any solo/application caches before exact adoption.
+            if connected_request is None and not connected_stage:
+                self._clear_inline_staging(storage / "engine")
+                self._clear_preview_cache(storage / "engine")
+            with launch as main_plan, primary_launch:
+                if main_plan is not None:
+                    connected_request = borrow_mini_connected_load(self, storage, lease)
+                    if connected_request is None:
+                        raise ValueError("Connected Mini Load did not retain its exact Main handoff")
+                brain = AdaptiveBrain.load(storage, expected_brain_id=brain_id,
+                    **({"runtime_config": runtime_config} if runtime_config is not None else {}),
+                    **({"_mini_connected_request": connected_request} if connected_request is not None else {}))
+                primary_kv = getattr(brain, "_mini_primary_kv_owner", None)
+                if primary_kv is not None:
+                    saved = self._execution_store(params, brain=brain).current()
+                    if saved is not None and saved["status"] == "suspended":
+                        from omni_core.execution_checkpoint import binding_for
+
+                        if saved["bindingId"] != binding_for(brain, saved["frontier"]["turnId"]):
+                            raise RpcFault(-32602, "Reviewed runtime settings changed the paused neural checkpoint; exact continuation refused")
+                    primary_kv.acknowledgement(brain)  # Refuse partial adoption before exposing the warm owner.
             if newly_acquired and brain_id not in self._ever_loaded_brains:
                 self._prune_verified_abandoned_live_caches(
                     brain_id, brain, lease
                 )
             lease.assert_exclusive()
-        except BaseException:
+        except BaseException as error:
+            retirement = getattr(error, "mini_connected_retirement", None)
+            primary_retirement = getattr(error, "retirement_owner", None)
+            if getattr(primary_retirement, "_mini_primary_kv_owner", None) is None:
+                primary_retirement = None
             if "brain" in locals():
                 try:
                     brain.close()
                 except Exception:
-                    pass
-            if newly_acquired:
+                    retirement = getattr(brain, "_mini_connected_mount", retirement)
+                    if getattr(brain, "_mini_primary_kv_owner", None) is not None:
+                        primary_retirement = brain
+            if retirement is not None:
+                self._mini_connected_retirements[brain_id] = retirement
+            elif primary_retirement is not None:
+                self._mini_primary_kv_retirements[brain_id] = primary_retirement
+            elif newly_acquired:
                 self._release_owner_lease(brain_id)
             raise
         self.brains[brain_id] = brain
         self._ever_loaded_brains.add(brain_id)
+        if getattr(brain, "_mini_connected_mount", None) is not None:
+            return brain
         return bind_trusted_backend_brain(self, brain)
 
     def _builder_config(
         self, params: Dict[str, Any], raw_config: Dict[str, Any]
     ) -> Dict[str, Any]:
+        from omni_core.mini_native_architecture import is_mini_descriptor
+
         merged = dict(raw_config)
         if params.get("hardwareTier"):
             merged["hardwareTier"] = str(params["hardwareTier"])
@@ -1797,7 +2276,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             merged["audio_enabled"] = "audio" in selected
             merged["video_enabled"] = "video" in selected
         tier = str(merged.get("hardwareTier", "personal"))
-        if "device" not in merged and tier in {"gpu", "workstation"}:
+        if ("device" not in merged and tier in {"gpu", "workstation"}
+                and not is_mini_descriptor(params.get("nativeArchitecture"))):
             # Hardware discovery is not proof of a direct packed kernel.
             # CUDA/DirectML explicit requests retain the admitted CPU-tile
             # fallback, but Auto must not pay transfers for every projection
@@ -1822,11 +2302,19 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     ) -> List[str]:
         actual_identity = cls._build_config_identity(actual)
         expected_identity = cls._build_config_identity(expected)
-        return [
+        mismatches = [
             field_name
             for field_name in _BUILD_CONFIG_IDENTITY_FIELDS
             if actual_identity[field_name] != expected_identity[field_name]
         ]
+        from omni_core.basic_native_architecture import is_basic_material_birth_descriptor
+        from omni_core.mini_native_architecture import is_mini_descriptor
+        if ((is_mini_descriptor(actual.native_architecture) or is_mini_descriptor(expected.native_architecture)
+                or is_basic_material_birth_descriptor(actual.native_architecture)
+                or is_basic_material_birth_descriptor(expected.native_architecture))
+                and actual.native_architecture != expected.native_architecture):
+            mismatches.append("native_architecture")
+        return mismatches
 
     @classmethod
     def _preflight_existing_build_config(
@@ -1870,7 +2358,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
             if not isinstance(raw_config, dict):
                 return
-            actual = OmniConfig.from_dict(raw_config)
+            from omni_core.mini_native_architecture import is_mini_descriptor
+            if is_mini_descriptor(raw_config.get("native_architecture")):
+                actual = OmniConfig(**raw_config)
+                actual._validate_contents(_selected_mini_build=True)
+            else:
+                actual = OmniConfig.from_dict(raw_config)
         except (
             UnicodeDecodeError,
             json.JSONDecodeError,
@@ -1909,6 +2402,11 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def health(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del params, request_id
+        if self.worker_role == _MINI_REBIND_STAGE_ROLE:
+            return {"ready": True, "worker": "python-mini-rebind-stage", "engineVersion": __version__,
+                "protocolVersion": PROTOCOL_VERSION, "loadedBrains": 0,
+                "detail": "Private connected Mini archive staging Worker is ready.",
+                "capabilities": {"cpu": True, "nativeArchiveStaging": True, "neuralMutation": False}}
         if self.worker_role == "inspection":
             return {
                 "ready": True,
@@ -1934,6 +2432,20 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         except (OSError, RuntimeError, ValueError) as error:
             packed_cpu = False
             kernel_error = str(error)
+        mini_cuda_chat = mini_solo_cuda_chat = False
+        if self.worker_role == "neural" and packed_cpu and cuda:
+            try:
+                from omni_core.mini_connected_cuda_acceleration import mini_connected_cuda_chat_available
+                mini_cuda_chat = mini_connected_cuda_chat_available() is True
+            except ImportError:
+                # An installation without the live consumer cannot request a
+                # transient grant merely because it includes a projection probe.
+                pass
+            try:
+                from omni_core.mini_solo_cuda_acceleration import mini_solo_cuda_chat_available
+                mini_solo_cuda_chat = mini_solo_cuda_chat_available() is True
+            except ImportError:
+                pass  # Connected CUDA capability is not solo CUDA authority.
         return {
             "ready": packed_cpu,
             "worker": "python",
@@ -1945,6 +2457,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "torchVersion": torch.__version__,
             "platform": platform.platform(),
             "operatingSystem": sys.platform,
+            **({"miniConnectedCudaChat": {"format": "omni-mini-connected-cuda-chat-candidate", "version": 1,
+                "artifactPresent": True}} if mini_cuda_chat else {}),
+            **({"miniSoloCudaChat": {"format": "omni-mini-solo-cuda-chat-candidate", "version": 1,
+                "artifactPresent": True}} if mini_solo_cuda_chat else {}),
             "capabilities": {
                 "cpu": True,
                 "nativePackedKernels": {
@@ -2276,6 +2792,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def create(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         brain_id = self._brain_id(params, required=False) or uuid.uuid4().hex
         storage = self._storage(params, brain_id)
+        self._require_no_mini_connected_stage(storage)
         raw_config = params.get("config") or {}
         if not isinstance(raw_config, dict):
             raise RpcFault(-32602, "params.config must be an object")
@@ -2360,10 +2877,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 -32602,
                 "Build does not accept a foundation model",
             )
-        config = OmniConfig.from_external(
-            self._builder_config(params, raw_config),
-            native_architecture=params.get("nativeArchitecture"),
-        )
+        from omni_core.mini_native_architecture import is_mini_descriptor
+        selected_native = params.get("nativeArchitecture")
+        builder_config = self._builder_config(params, raw_config)
+        if is_mini_descriptor(selected_native):
+            try:
+                config = OmniConfig._from_main_selected_mini(builder_config, native_architecture=selected_native)
+            except (TypeError, ValueError, KeyError, OverflowError) as error:
+                raise RpcFault(-32602, str(error)) from error
+        else:
+            config = OmniConfig.from_external(builder_config, native_architecture=selected_native)
         if config.origin_kind != "ground-up":
             raise RpcFault(
                 -32602,
@@ -2373,6 +2896,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         _lease, newly_acquired = self._owner_lease(brain_id, storage)
         stream_id = str(params.get("streamId", "")).strip()
         build_sequence = 0
+        was_retiring = False
 
         def build_progress(
             phase: str,
@@ -2405,18 +2929,30 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
         try:
             self._discard_inline_generations(brain_id)
-            self._clear_inline_staging(storage / "engine")
-            brain = AdaptiveBrain.create(
-                brain_id,
-                storage,
-                config,
-                progress=build_progress if stream_id else None,
-                # Only the public worker Build boundary runs the production local
-                # curriculum. Low-level test/research construction remains fast.
-                initialize_ground_up=True,
-            )
-        except BaseException:
-            if newly_acquired:
+            scope = nullcontext()
+            if is_mini_descriptor(selected_native):
+                from omni_core.mini_adaptive_application import (
+                    mini_application_build_lease, mini_application_build_retirement_pending,
+                )
+                was_retiring = mini_application_build_retirement_pending(_lease)
+                scope = mini_application_build_lease(_lease)
+            else:
+                self._clear_inline_staging(storage / "engine")
+            # Mini Create owns an exact checkpoint or an authenticated
+            # interrupted build. Do not mutate unknown staging before it
+            # has established engine-directory ownership.
+            with scope:
+                brain = AdaptiveBrain.create(
+                    brain_id,
+                    storage,
+                    config,
+                    progress=build_progress if stream_id else None,
+                    # The Worker runs the real production local curriculum.
+                    initialize_ground_up=True,
+                )
+        except BaseException as error:
+            if ((newly_acquired or was_retiring and brain_id not in self.brains)
+                    and getattr(error, "mini_build_retirement_lease", None) is not _lease):
                 self._release_owner_lease(brain_id)
             raise
         mismatches = self._build_config_mismatches(brain.config, config)
@@ -2447,7 +2983,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         )
         return brain.summary()
 
-    def _require_pending_idle_output_settled(self, params: Dict[str, Any]) -> None:
+    def _require_pending_idle_output_settled(self, params: Dict[str, Any], *, read_only=False) -> None:
         """Refuse before source/lease/policy effects, preserving the target."""
         from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
         from omni_core.chat_output_custody import (require_no_pending_chat_output,
@@ -2463,6 +2999,15 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 require_no_pending_idle_output(loaded)
                 require_no_pending_chat_output(loaded)
                 require_no_pending_saved_origin_refusal(loaded)
+                if read_only:
+                    from omni_core.best_work_cleanup import pending_best_work_retirements
+                    from omni_core.idle_steering import COGNITION_SLOT
+                    from omni_core.standard_action_selection import _PENDING as action_selection
+                    from omni_core.standard_action_outcome import _PENDING as action_outcome
+                    if (pending_best_work_retirements(loaded) or loaded.__dict__.get(action_selection)
+                            or loaded.__dict__.get(action_outcome) or loaded.__dict__.get(COGNITION_SLOT) is not None):
+                        raise RpcFault(-32021, "Settle the original pending action cleanup before a private factor evaluation")
+                    return  # An evaluation must never settle another request's writes.
                 from omni_core.standard_action_selection import retry_standard_action_cleanup
                 from omni_core.standard_action_outcome import retry_standard_observed_outcome_cleanup
                 retry_standard_action_cleanup(loaded)
@@ -2475,16 +3020,22 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 raise RpcFault(-32021, str(error), error.data) from error
 
     def load(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
-        del request_id
-        self._require_pending_idle_output_settled(params)
-        from omni_core.basic_failure_recovery import retry_basic_failed_operation
-        previous = self.brains.get(self._brain_id(params))
-        if previous is not None:
-            retry_basic_failed_operation(previous)
-        brain = self._get(params, allow_load=True, runtime_config=params.get("config"))
+        brain_id = self._brain_id(params)
+        self._require_mini_build_retired(brain_id)
+        previous = self.brains.get(brain_id)
+        if getattr(previous, "_mini_connected_mount", None) is None:
+            self._require_pending_idle_output_settled(params)
+            if previous is not None:
+                from omni_core.basic_failure_recovery import retry_basic_failed_operation
+                retry_basic_failed_operation(previous)
+        brain = self._get(params, allow_load=True, runtime_config=params.get("config"), allow_mini_connected=True,
+            load_request_id=request_id)
+        if getattr(brain, "_mini_connected_mount", None) is not None:
+            return brain.summary()
+        primary_kv = getattr(brain, "_mini_primary_kv_owner", None)
         store = self._execution_store(params, brain=brain)
         saved = store.current()
-        if "config" in params:
+        if "config" in params and primary_kv is None:
             try:
                 runtime = self.reviewed_execution_runtime_config(brain, params["config"], store=store)
             except ValueError as error:
@@ -2504,13 +3055,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 "brain load was cancelled after reaching a safe boundary",
                 {"cancelled": True, "safeBoundary": True, "warm": True},
             )
-        return brain.summary()
+        summary = brain.summary()
+        return summary if primary_kv is None else {**summary, "miniPrimaryKv": primary_kv.acknowledgement(brain)}
 
     def reload(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del request_id
-        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
+        self._require_no_mini_connected_stage(storage)
+        self._require_mini_build_retired(brain_id)
+        self._require_pending_idle_output_settled(params)
         from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
         previous = self.brains.get(brain_id)
         try:
@@ -2543,8 +3097,39 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def unload(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         del request_id
-        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
+        self._require_mini_build_retired(brain_id)
+        primary_pending = getattr(self, "_mini_primary_kv_retirements", {}).get(brain_id)
+        if primary_pending is not None:
+            owner = primary_pending._mini_primary_kv_owner
+            if self._storage(params, brain_id) != owner.storage or self._brain_leases.get(brain_id) is not owner.lease:
+                raise RpcFault(-32602, "Mini primary KV Unload needs its original storage and owner lease")
+            owner.lease.assert_exclusive()
+            primary_pending.close()
+            del self._mini_primary_kv_retirements[brain_id]
+            self._release_owner_lease(brain_id)
+            return {"brainId": brain_id, "unloaded": True}
+        previous = self.brains.get(brain_id)
+        partial = getattr(previous, "_mini_connected_mount", None)
+        pending = getattr(self, "_mini_connected_retirements", {}).get(brain_id)
+        if partial is not None or pending is not None:
+            mount = partial if partial is not None else pending
+            if (params.get("storagePath") or params.get("storage_path")) and self._storage(params, brain_id) != mount.request.storage:
+                raise RpcFault(-32602, "Connected Mini Unload needs its original storagePath")
+            if partial is not None:
+                self._require_pending_idle_output_settled(params)
+                self._discard_inline_generations(brain_id)
+                previous.close()
+                if self.brains.get(brain_id) is not previous:
+                    raise RuntimeError("Connected Mini identity changed during unload retirement")
+                del self.brains[brain_id]
+            else:
+                mount.close()
+                del self._mini_connected_retirements[brain_id]
+            temporary_media = self._spontaneous_output_leases.discard_brain(brain_id)
+            self._release_owner_lease(brain_id)
+            return {"brainId": brain_id, "unloaded": True, "temporaryMediaCleanup": temporary_media}
+        self._require_pending_idle_output_settled(params)
         from omni_core.idle_output_custody import require_no_pending_idle_output, IdleOutputDeliveryPending
         previous = self.brains.get(brain_id)
         try:
@@ -2568,12 +3153,14 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def restore_snapshot(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        self._require_pending_idle_output_settled(params)
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
+        self._require_no_mini_connected_stage(storage)
+        self._require_pending_idle_output_settled(params)
         raw_snapshot = params.get("snapshotPath")
         if raw_snapshot:
-            snapshot = Path(str(raw_snapshot)).expanduser().resolve()
+            requested_snapshot = Path(str(raw_snapshot)).expanduser()
+            snapshot = requested_snapshot.resolve()
             snapshot_root = (storage / "engine" / "snapshots").resolve()
             try:
                 snapshot.relative_to(snapshot_root)
@@ -2583,6 +3170,44 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 ) from error
             saved = read_json(snapshot / "brain.json")
             declaration = saved.get("config", {}).get("native_architecture")
+            from omni_core.mini_native_architecture import is_mini_descriptor
+            previous = self.brains.get(brain_id)
+            mini = is_mini_descriptor(declaration)
+            existing_mini = getattr(previous, "_mini_native_host", None) is not None
+            if not mini and previous is None:
+                # Cold restore must not select a legacy family over an
+                # existing Mini. Keep ordinary recovery of missing Roots.
+                try:
+                    current = read_json(storage / "engine" / "brain.json")
+                    existing_mini = is_mini_descriptor(current.get("config", {}).get("native_architecture"))
+                except (OSError, ValueError, AttributeError):
+                    pass
+            if mini or existing_mini:
+                import sqlite3
+                from omni_core.mini_snapshot_transport import stage_mini_snapshot_restore
+
+                self._require_mini_build_retired(brain_id)
+                if not mini or requested_snapshot.is_symlink() or requested_snapshot.parent.is_symlink():
+                    raise RpcFault(-32602, "Mini restore requires an owned Mini recovery point")
+                lease, _ = self._owner_lease(brain_id, storage)
+                try:
+                    with stage_mini_snapshot_restore(lease, snapshot, brain_id,
+                            policy=getattr(previous, "resource_policy", None)) as install:
+                        if previous is not None:
+                            self._discard_inline_generations(brain_id)
+                            previous.close()
+                            if self.brains.get(brain_id) is not previous:
+                                raise RuntimeError("brain identity changed during Mini snapshot retirement")
+                            del self.brains[brain_id]
+                        install()
+                except BaseException as error:
+                    if self.brains.get(brain_id) is None:
+                        self._release_owner_lease(brain_id)
+                    if isinstance(error, (OSError, ValueError, TypeError, KeyError, sqlite3.Error)):
+                        raise RpcFault(-32602, "Mini snapshot state failed validation or installation: %s" % error) from error
+                    raise
+                restored = self.reload(params, request_id)
+                return {**restored, "miniCheckpoint": read_json(storage / "engine" / "brain.json")["mini_application_checkpoint"]}
             basic = isinstance(declaration, dict) and declaration.get("formatVersion") in (6, 7)
             if basic and saved.get("brain_id") != brain_id:
                 raise RpcFault(-32602, "Basic recovery point belongs to another brain")
@@ -2626,6 +3251,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             os.replace(str(temporary), str(engine / "brain.json"))
         restored = self.reload(params, request_id)
         brain = self.brains[brain_id]
+        if getattr(brain, "_mini_native_host", None) is not None:
+            return {**restored, "miniCheckpoint": read_json(brain.engine_path / "brain.json")["mini_application_checkpoint"]}
         from omni_core.basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(brain) is not None:
             from omni_core.basic_native_state import basic_domain_state_record
@@ -2643,15 +3270,25 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if not isinstance(raw, dict):
             raise RpcFault(-32602, "params.config must be an object")
         try:
-            return brain.update_config(self.reviewed_execution_runtime_config(brain, raw))
+            reviewed = self.reviewed_execution_runtime_config(brain, raw)
+            projection_only_fields_removed = (getattr(brain, "_mini_native_host", None) is not None
+                and raw.get("deviceResources") != reviewed.get("deviceResources"))
+            return brain.update_config(reviewed, **({"persist_if_unchanged": False} if projection_only_fields_removed else {}))
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
 
     def side_chat_turn(self, params, request_id):
         from omni_core.side_chat import require_side_owner, infer_side_turn
+        from omni_core.mini_connected_adoption import has_mini_connected_stage
         try:
-            require_side_owner(self._brain_id(params))
-            brain = self._get(params, allow_load=True)
+            identifier = self._brain_id(params)
+            require_side_owner(identifier)
+            if has_mini_connected_stage(self._storage(params, identifier)):
+                # Only Main's explicit Load can mount the private native copy.
+                brain = self._get(params, allow_mini_connected=True)
+                brain._mini_connected_mount.require_owner()
+            else:
+                brain = self._get(params, allow_load=True)
             return infer_side_turn(brain, params.get("retained", []), params.get("turnId"),
                 params.get("text"), self._request_cancel_check(request_id),
                 allowed_reads=params.get("allowedReads", ()), observation=params.get("observation"),
@@ -2671,6 +3308,23 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     self._request_cancel_check(request_id))
         except InterruptedError as error:
             raise RpcFault(-32800, str(error), {"cancelled": True}) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def apply_connected_mini_side_context(self, params, request_id):
+        from omni_core.mini_connected_side_context import apply_connected_mini_side_context
+        brain = self._get(params, allow_mini_connected=True)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if (mount is None or mount.retiring or brain.brain_id.startswith("sidechat-")
+                or "connectedExecution" in mount.checkpoint.selected_root):
+            raise RpcFault(-32021, "Connected Mini context return requires its quiet loaded parent.")
+        mount.require_owner()
+        try:
+            return apply_connected_mini_side_context(self, brain, params, request_id)
+        except InterruptedError as error:
+            if not self._cooperative_cancel.is_set():
+                raise
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -2733,6 +3387,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def full_merge_assemble(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         """Assemble private snapshots; never load or train the live parents."""
         from omni_core.full_merge import assemble_full_merge, require_full_merge_architecture
+        from omni_core.mini_connected_merge import connected_mini_assembly_request
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
         if brain_id in self.brains:
@@ -2742,6 +3397,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32602, "full merge requires reviewed config and parent snapshots")
         if any(name in raw for name in ("foundationModelId", "foundation_model_id")):
             raise RpcFault(-32602, "full merge cannot import a foreign foundation")
+        mini = connected_mini_assembly_request(self, storage, declarations=params["parents"], config=raw)
+        if mini is not None:
+            return self._run_private_mini_connected_merge(mini, request_id, stream_id=str(params.get("streamId", "")))
+        if (raw.get("architectureChoice") == "mini" and request_id is not None
+                and os.environ.get("OMNI_MEMORY_OWNER_SCOPE") == "brain-worker-family"):
+            return self._run_main_mini_connected_merge(brain_id, storage, request_id, operation="assemble",
+                declarations=params["parents"], config=raw, stream_id=str(params.get("streamId", "")))
         try:
             architecture = require_full_merge_architecture(storage, params["parents"], raw,
                 brain_id=brain_id, cancelled=self._request_cancel_check(request_id), metadata_scope=self.reserve_stdio_memory)
@@ -2774,10 +3436,20 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def full_merge_verify(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.full_merge import verify_full_merge, require_saved_full_merge_architecture
+        from omni_core.mini_connected_adoption import has_mini_connected_stage
+        from omni_core.mini_connected_merge import connected_mini_assembly_request
         brain_id = self._brain_id(params)
         storage = self._storage(params, brain_id)
         if brain_id in self.brains:
             raise RpcFault(-32009, "unload the unpublished merge before verifying its restart")
+        mini = connected_mini_assembly_request(self, storage)
+        if mini is not None:
+            return self._run_private_mini_connected_merge(mini, request_id, verify=True)
+        if (has_mini_connected_stage(storage) and request_id is not None
+                and os.environ.get("OMNI_MEMORY_OWNER_SCOPE") == "brain-worker-family"):
+            if "config" in params or "parents" in params:
+                raise ValueError("Connected Mini Merge Verify uses only its selected native sources")
+            return self._run_main_mini_connected_merge(brain_id, storage, request_id, operation="verify")
         try:
             require_saved_full_merge_architecture(storage, brain_id,
                 cancelled=self._request_cancel_check(request_id), metadata_scope=self.reserve_stdio_memory)
@@ -2791,6 +3463,54 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
         finally:
             if newly_acquired:
+                self._release_owner_lease(brain_id)
+
+    def _run_main_mini_connected_merge(self, brain_id, storage, request_id, *, operation, declarations=None, config=None, stream_id=""):
+        from omni_core.mini_connected_merge import connected_mini_assembly_request
+        from omni_core.mini_connected_merge_authority import admit_main_mini_connected_merge
+
+        if (brain_id != storage.name or os.environ.get("OMNI_MEMORY_BRAIN_OWNER_ID") != brain_id
+                or storage.parent.name != "target" or storage.parent.parent.parent.name != ".full-merges"
+                or not storage.is_dir() or (storage / "engine").is_symlink() or not (storage / "engine").is_dir()
+                or brain_id in self._mini_connected_retirements):
+            raise ValueError("Connected Mini Merge needs its exact unpublished owner and finished prior retirement")
+        lease, newly_acquired = self._owner_lease(brain_id, storage)
+        try:
+            with admit_main_mini_connected_merge(self, storage, request_id, lease, operation=operation,
+                    declarations=declarations, config=config):
+                request = connected_mini_assembly_request(self, storage, declarations=declarations, config=config)
+                if request is None:
+                    raise ValueError("Connected Mini Merge lost its exact Main handoff")
+                return self._run_private_mini_connected_merge(request, request_id, stream_id=stream_id,
+                    verify=operation == "verify", held_lease=lease)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        finally:
+            if newly_acquired and brain_id not in self._mini_connected_retirements:
+                self._release_owner_lease(brain_id)
+
+    def _run_private_mini_connected_merge(self, request, request_id, *, stream_id="", verify=False, held_lease=None):
+        from omni_core.mini_connected_merge import assemble_private_mini_connected, verify_private_mini_connected
+
+        storage = request.storage
+        brain_id = storage.name
+        if brain_id in self._mini_connected_retirements:
+            raise RpcFault(-32021, "Connected Mini needs to finish retiring its prior assembly resources")
+        lease, newly_acquired = self._owner_lease(brain_id, storage) if held_lease is None else (held_lease, False)
+        cancelled = self._request_cancel_check(request_id)
+        try:
+            if verify:
+                return verify_private_mini_connected(request, lease, cancelled=cancelled)
+
+            def progress(phase, data):
+                self.notify("full-merge-progress", brain_id=brain_id, stream_id=stream_id,
+                            data={"phase": phase, **data})
+
+            return assemble_private_mini_connected(request, lease, cancelled=cancelled, progress=progress)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        finally:
+            if newly_acquired and brain_id not in self._mini_connected_retirements:
                 self._release_owner_lease(brain_id)
 
     def full_merge_activate_ingestion(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
@@ -3091,6 +3811,42 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         brain_id = self._brain_id(params)
+        if getattr(self.brains.get(brain_id), "_mini_connected_mount", None) is not None or "expectedRootSha256" in params:
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+            from omni_core.mini_connected_fresh_attention import start_mini_connected_fresh_attention
+
+            if set(params) != {"brainId", "storagePath", "operationId", "expectedRootSha256"}:
+                raise RpcFault(-32602, "Connected Mini Fresh Attention needs only its exact loaded Root and operation")
+            brain = self._get(params, allow_mini_connected=True)
+            if getattr(brain, "_mini_connected_mount", None) is None or brain_id.startswith("sidechat-"):
+                raise RpcFault(-32602, "Connected Mini Fresh Attention requires its original loaded mount")
+            with self._steering_lock, self._inline_lock, self._observation_lock:
+                if (any(owner == brain_id for owner, _ in self._chat_steering)
+                        or any(row.brain_id == brain_id for row in self._inline_generations.values())
+                        or any(row.brain_id == brain_id for row in self._observation_sessions.values())):
+                    raise RpcFault(-32021, "Finish the active Connected Mini chat or capture before starting Fresh Attention")
+            try:
+                result = start_mini_connected_fresh_attention(self, brain, params["operationId"], params["expectedRootSha256"],
+                    self._request_cancel_check(request_id))
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except ValueError as error:
+                if brain._mini_connected_mount.retiring:
+                    raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+                raise RpcFault(-32602, str(error)) from error
+            except InterruptedError as error:
+                if self._cooperative_cancel.is_set():
+                    raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True,
+                        "reloadRequired": brain._mini_connected_mount.retiring}) from error
+                raise
+            except Exception as error:
+                if brain._mini_connected_mount.retiring:
+                    raise RpcFault(-32020, "Connected Mini Fresh Attention requires Unload and Load of its selected Root",
+                        {"reloadRequired": True}) from error
+                raise
+            self.notify("brain-mutated", brain_id=brain_id, progress=1.0, message="Fresh attention boundary committed.",
+                data={"operationId": params["operationId"], "attentionEpoch": result["boundary"]["epoch"]})
+            return {**result, "inlineGenerationsCancelled": 0, "observationSessionsCancelled": 0}
         with self._inline_lock:
             inline_count = sum(
                 1
@@ -3144,6 +3900,42 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def feedback(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
+        brain_id = self._brain_id(params)
+        if getattr(self.brains.get(brain_id), "_mini_connected_mount", None) is not None or "expectedRootSha256" in params:
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+            from omni_core.mini_connected_feedback import apply_mini_connected_feedback
+
+            if set(params) != {"brainId", "storagePath", "messageId", "direction", "expectedRootSha256"} or brain_id.startswith("sidechat-"):
+                raise RpcFault(-32602, "Connected Mini feedback needs only its loaded Root and exact selected reply")
+            brain = self._get(params, allow_mini_connected=True)
+            mount = getattr(brain, "_mini_connected_mount", None)
+            if mount is None:
+                raise RpcFault(-32602, "Connected Mini feedback requires its original loaded mount")
+            with self._steering_lock, self._inline_lock, self._observation_lock:
+                if (any(owner == brain_id for owner, _ in self._chat_steering)
+                        or any(row.brain_id == brain_id for row in self._inline_generations.values())
+                        or any(row.brain_id == brain_id for row in self._observation_sessions.values())):
+                    raise RpcFault(-32021, "Finish the active Connected Mini chat or capture before giving feedback")
+            try:
+                receipt = apply_mini_connected_feedback(self, brain, params["messageId"], params["direction"],
+                    params["expectedRootSha256"], self._request_cancel_check(request_id))
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except ValueError as error:
+                if not mount.retiring:
+                    raise RpcFault(-32602, str(error)) from error
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except InterruptedError as error:
+                if self._cooperative_cancel.is_set():
+                    raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "reloadRequired": mount.retiring}) from error
+                raise
+            except Exception as error:
+                if mount.retiring:
+                    raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+                raise
+            self.notify("brain-mutated", brain_id=brain_id, progress=1.0, message="Selected neural feedback committed.",
+                        data={"operationId": receipt["operationId"], "messageId": receipt["messageId"]})
+            return {"feedback": receipt, "selectedRootSha256": mount.root_sha256}
         del request_id
         text = params.get("text")
         direction = params.get("direction")
@@ -3191,6 +3983,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         try:
             loaded = self.brains.get(str(params.get("brainId", "")))
             if loaded is not None: require_no_pending_idle_output(loaded)
+            if getattr(loaded, "_mini_connected_mount", None) is not None:
+                return self._connected_mini_idle_replay(params, request_id)
             schemas = AdaptiveBrain._normalize_tool_schemas(
                 params.get("toolSchemas", [])
             )
@@ -3215,6 +4009,78 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32021, str(error), error.data) from error
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
+
+    def _connected_mini_idle_replay(self, params, request_id):
+        from omni_core.mini_connected_idle_rehearsal import rehearse_connected_mini_idle
+        from omni_core.mini_connected_idle_speech import speak_connected_mini_idle
+        from omni_core.mini_connected_idle_tool import _FORMAT as idle_tool_format, checked_mini_idle_tool_schemas
+        from omni_core.mini_connected_replay_queue import consolidate_mini_connected_replay
+
+        fields = {"brainId", "storagePath", "expectedRootSha256", "minimumIdleSeconds", "onlineLearning"}
+        if set(params) not in (fields, fields | {"toolSchemas", "toolSchemasSha256"}) or \
+                type(params["onlineLearning"]) is not bool:
+            raise ValueError("Connected Mini idle replay needs its exact stable loaded owner and settings")
+        tool_schemas = checked_mini_idle_tool_schemas(params["toolSchemas"], params["toolSchemasSha256"]) if "toolSchemas" in params else ()
+        brain = self._get(params, allow_load=False, allow_mini_connected=True)
+        mount = brain._mini_connected_mount
+        original = mount.root_sha256
+        if params["expectedRootSha256"] != original or brain.brain_id.startswith("sidechat-"):
+            raise ValueError("Connected Mini idle replay cannot borrow another saved owner")
+        minimum = _number(params["minimumIdleSeconds"])
+        if not 0 <= minimum <= 86400:
+            raise ValueError("minimumIdleSeconds must be between 0 and 86400")
+        identity = {"brainId": brain.brain_id, "actions": [], "ran": False}
+        with self._observation_lock:
+            if any(session.brain_id == brain.brain_id for session in self._observation_sessions.values()):
+                return {**identity, "reason": "foreground-work"}
+        since = brain._activity_now() - max(brain.last_activity_decay, brain.last_idle_cycle_at)
+        if since < minimum:
+            return {**identity, "reason": "cooldown", "retryAfterSeconds": minimum - since}
+        deferred = self._background_idle_admission(params)
+        if deferred is not None:
+            return {**identity, "reason": "cooldown", "retryAfterSeconds": deferred["retryAfterSeconds"]}
+        try:
+            if params["onlineLearning"] and brain.pending_chat_slow_learning:
+                with self._outer_learning_scope(brain, params, request_id, "queued-replay"), learning_phase(brain, "queued-replay"):
+                    replay = consolidate_mini_connected_replay(brain, "", brain._learning_cancel_check)
+            else:
+                if params["onlineLearning"]:
+                    with self._outer_learning_scope(brain, params, request_id, "latent-rehearsal"), learning_phase(brain, "latent-rehearsal"):
+                        rehearsal = rehearse_connected_mini_idle(brain, brain._learning_cancel_check)
+                    if rehearsal is not None:
+                        brain.last_idle_cycle_at = brain._activity_now()
+                        return {**identity, "ran": True, "connectedMiniIdleRehearsal": rehearsal}
+                try:
+                    selected = speak_connected_mini_idle(brain, minimum, self._request_cancel_check(request_id), tool_schemas=tool_schemas)
+                except PermissionError:
+                    if mount.retiring:
+                        raise
+                    return {**identity, "reason": "foreground-work"}
+                except NeuralStateResourcePause:
+                    if mount.retiring:
+                        raise
+                    return {**identity, "reason": "cooldown", "retryAfterSeconds": minimum}
+                if selected is not None:
+                    if selected["format"] == idle_tool_format:
+                        return {**identity, "ran": True, "connectedMiniIdleTool": selected}
+                    if selected["format"] != "omni-mini-connected-idle-speech":
+                        raise RuntimeError("Connected Mini idle acknowledgement has no selected native output type")
+                    return {**identity, "ran": True, "connectedMiniIdleSpeech": selected}
+                return {**identity, "reason": "no-idle-memory" if params["onlineLearning"] else "idle-learning-disabled"}
+        except (ChatGenerationCancelled, InterruptedError, RpcFault) as error:
+            if isinstance(error, RpcFault) and error.code != -32800 or getattr(error, "retirement_owner", None) is not None:
+                raise
+            if mount.retiring:
+                raise RpcFault(-32021, "Connected Mini idle learning stopped before a new Root was confirmed; unload the original runtime.",
+                    {"reloadRequired": True}) from error
+            return {**identity, "reason": "foreground-work"}
+        if replay.get("processed") is not True:
+            return {**identity, "reason": "cooldown" if replay["pending"] else "no-pending-replay", "retryAfterSeconds": minimum}
+        brain.last_idle_cycle_at = brain._activity_now()
+        return {**identity, "ran": True, "connectedMiniIdleReplay": {"format": "omni-mini-connected-idle-replay", "version": 1,
+            "beforeRootSha256": original, "afterRootSha256": mount.root_sha256, "jobId": replay["jobId"],
+            "jobComplete": replay["jobComplete"], "pending": replay["pending"],
+            "corticalParametersUpdated": replay["corticalParametersUpdated"]}}
 
     def steer_idle_speech(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.idle_steering import idle_request, validate_idle_steer, IdleSpeechOwnerUnavailable
@@ -3479,8 +4345,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         params: Dict[str, Any],
         request_id: Optional[str],
         kind: str,
+        *,
+        allow_mini_connected: bool = False,
     ):
-        brain = self._get(params)
+        brain = self._get(params, allow_mini_connected=True) if allow_mini_connected else self._get(params)
         job_id = str(params.get("jobId") or "")
         if job_id:
             brain.events.append(
@@ -3555,6 +4423,15 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         """
 
         brain_id = str(brain.brain_id)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if mount is not None:
+            mount.require_owner()
+            mount.retiring = True
+            return False  # Unload/reopen the last exact format-9 Root, never the legacy ledger.
+        if getattr(brain, "_mini_native_host", None) is not None and getattr(brain, "_native_execution_restore_required", False):
+            # Do not replace a warm Mini owner with an unresolved selected
+            # observation; explicit Unload owns its exact file witness.
+            return False
         from omni_core.standard_action_selection import pending_standard_action_selection
         from omni_core.standard_action_outcome import pending_standard_observed_outcome
         from omni_core.best_work_cleanup import pending_best_work_retirements
@@ -3674,6 +4551,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def _chat(self, params: Dict[str, Any], request_id: Optional[str],
               steer_check: Optional[Callable[[], bool]] = None, *, resume_payload=None, resume_manifest=None,
               execution_session=None) -> Dict[str, Any]:
+        if "connectedMiniBestWork" in params and (resume_payload is not None or execution_session is not None):
+            raise RpcFault(-32602, "Resume cannot override the original Connected Mini Best Work settings.")
         if resume_payload is not None:
             from omni_core.chat_finalization import NativeChatFinalizationCursor
             if type(resume_payload.get("cursor")) is NativeChatFinalizationCursor and execution_session is None:
@@ -3683,8 +4562,19 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 return self._chat_restored_finalization(params, request_id, resume_payload, resume_manifest)
         if params.get("nativeAudioInput") is not None and self._brain_id(params) not in self.brains:
             raise RpcFault(-32602, "Native audio chat requires the explicitly loaded brain; no implicit Load was performed")
-        brain = execution_session.brain if execution_session is not None else self._get(params)
+        brain = execution_session.brain if execution_session is not None else self._get(params, allow_mini_connected=True)
         authority_brain = execution_session.root if execution_session is not None else brain
+        from omni_core.mini_connected_best_work import require_mini_connected_best_work, use_mini_connected_best_work
+        mini_settings = None
+        if "connectedMiniBestWork" in params:
+            if getattr(brain, "_mini_connected_mount", None) is None:
+                raise RpcFault(-32602, "Only an original managed Connected Mini chat can select these Best Work settings.")
+            try:
+                mini_settings = require_mini_connected_best_work(params["connectedMiniBestWork"])
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
+        elif resume_manifest is not None and getattr(brain, "_mini_connected_mount", None) is not None:
+            mini_settings = require_mini_connected_best_work(resume_manifest.get("connectedMiniBestWork"))
         # The desktop's small, atomic switch is authoritative even when this
         # warm worker still holds a checkpoint from before Pause was pressed.
         # The next chat save persists this setting alongside the neural turn.
@@ -3713,11 +4603,15 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             deferred_spawn_requested, deferred_start_requested = best_work_deferred_request_flags(params)
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
+        connected_mini_spawn = getattr(brain, "_mini_connected_mount", None) is not None
         deferred_spawn_enabled = deferred_spawn_requested and bool(stream_id)
+        # A saved alternate Spawn source is selected separately by Main.
+        # Start waits on children of this original paused parent.
         deferred_start_enabled = deferred_start_requested and bool(stream_id)
 
         def accepts_deferred_action(action):
-            return best_work_deferred_action_enabled(action, spawn=deferred_spawn_enabled, start=deferred_start_enabled)
+            return best_work_deferred_action_enabled(action, spawn=deferred_spawn_enabled, start=deferred_start_enabled,
+                connected_mini_spawn=connected_mini_spawn)
 
         deferred_effect_id = deferred_visible_effect_id = None
         sequence = int(resume_manifest["worker"]["lastStreamSequence"]) + 1 if resume_manifest is not None else 0
@@ -3839,9 +4733,30 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             if session is not None: session.imagination_grant = imagination_grant
 
         output_scope = None
+        recovery_generation_closed_without_effects = False
+        settled_recovery = None
+        if connected_mini_spawn and resume_manifest is not None and execution_session is None:
+            from omni_core.mini_connected_execution_selection import mini_connected_settled_recovery_source
+            settled_recovery = mini_connected_settled_recovery_source(self, brain)
+        settled_recovery_closed = False
+        new_recovery_effect_publication = False
+
+        def matches_settled_recovery(session, *, closed):
+            if (settled_recovery is None or new_recovery_effect_publication or live_sensory is None or live_sensory.media_handoff_taken
+                    or stream_id != turn_id or session is None or not session.claimed or session.generation_open == closed
+                    or session.request_id != str(request_id or "") or session.requested.is_set() or session.self_wait_requested.is_set()
+                    or session.suspension_requested.is_set() or session.suspension_freezing or self._cooperative_cancel.is_set()
+                    or session.imagination_actions or session.approved_imagination or session.best_work_effect_handoff is not None
+                    or inline_records or deferred_effect_id is not None or observation_inbox.closed != closed):
+                return False
+            try:
+                return settled_recovery.matches_worker(published_actions, session.published_action_ids, observation_inbox, brain.decoder)
+            except (TypeError, ValueError):
+                return False
 
         def stream(kind: str, payload: Dict[str, Any], *, _native_effect_release=None) -> None:
             nonlocal sequence, published_text, native_published_sequence, deferred_effect_id, deferred_visible_effect_id
+            nonlocal recovery_generation_closed_without_effects, settled_recovery_closed, new_recovery_effect_publication
             if self._cooperative_cancel.is_set() and not (kind == "ponder-episode" and payload.get("state") == "finished"):
                 raise ChatGenerationCancelled("chat generation was cancelled")
             if not stream_id:
@@ -3850,6 +4765,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 if _native_effect_release is not None else execution_session.outward_event(kind, payload)) if execution_session is not None else payload
             if visible is None:
                 return
+            if settled_recovery is not None and kind not in {"token", "phase"}:
+                # Restored IDs are pre-seeded; an identical action broadcast
+                # again must still invalidate the proof of a quiet Resume.
+                new_recovery_effect_publication = True
             action: Optional[Dict[str, Any]] = None
             action_id = ""
             with self._steering_lock, sequence_lock:
@@ -3908,10 +4827,22 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                             if session is not None: session.imagination_actions[visible_action_id] = copy.deepcopy(visible_action)
                         with self._inline_lock:
                             key = (authority_brain.brain_id, visible_action_id)
-                            if not native_inherited and imagination_grant == "ask" and key not in self._inline_generations:
-                                self._inline_generations[key] = InlineGeneration(brain_id=authority_brain.brain_id, action_id=visible_action_id,
-                                    stream_id=control_turn_id, signature=self._inline_signature(visible_action["arguments"]),
+                            original_mount = getattr(brain, "_mini_connected_mount", None) if brain is authority_brain else None
+                            raw_arguments = visible_action["arguments"]
+                            mini_auto = (original_mount is not None and imagination_grant in {"auto", "full"}
+                                and isinstance(raw_arguments, dict) and not raw_arguments.get("inputPath")
+                                and self._inline_signature(raw_arguments))
+                            old_mini_claim = False
+                            if original_mount is not None and (imagination_grant == "ask" or mini_auto) and key not in self._inline_generations:
+                                from omni_core.mini_connected_inline_receipt import previously_claimed_inline_effect
+                                old_mini_claim = previously_claimed_inline_effect(brain.engine_path, brain.brain_id, control_turn_id, visible_action_id)
+                            if not native_inherited and not old_mini_claim and (imagination_grant == "ask" or mini_auto) and key not in self._inline_generations:
+                                reservation = InlineGeneration(brain_id=authority_brain.brain_id, action_id=visible_action_id,
+                                    stream_id=control_turn_id, signature=self._inline_signature(raw_arguments),
                                     staging_root=(authority_brain.engine_path / ".inline-imagination" / visible_action_id).resolve(), events=DeferredEventLog())
+                                if original_mount is not None:
+                                    reservation.mini_owner = original_mount.request.lease
+                                self._inline_generations[key] = reservation
                     if action is not None:
                         observation_inbox.register(action_id, action)
                         if (getattr(brain.config, "hardware_tier", None) == "ultra-workstation" and execution_session is not None
@@ -3981,6 +4912,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 elif kind == "phase":
                     with self._steering_lock:
                         session = self._chat_steering.get(control_key)
+                        # Capture before close() retires pending observations.
+                        if connected_mini_spawn and resume_manifest is not None:
+                            with observation_inbox.lock:
+                                recovery_generation_closed_without_effects = (
+                                    stream_id == turn_id and session is not None and session.claimed and session.generation_open
+                                    and not session.self_wait_requested.is_set() and not session.published_action_ids
+                                    and not published_actions and not inline_records and deferred_effect_id is None
+                                    and not observation_inbox.closed and not observation_inbox.awaiting and not observation_inbox.pending
+                                    and not observation_inbox.seen and not observation_inbox.expected and not observation_inbox.receipts)
+                                settled_recovery_closed = matches_settled_recovery(session, closed=False)
                         if session is not None: session.generation_open = False
                     observation_inbox.close()
                     self.close_exact_memory_context(control_key, exact_memory)
@@ -4107,16 +5048,23 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             # A live artifact has its own authorized owner. Never turn Unload
             # into cancellation or drop it merely to report a released model.
             with self._inline_lock:
-                return not any(record.brain_id == authority_brain.brain_id for record in self._inline_generations.values())
+                return not any(record.brain_id == authority_brain.brain_id and record.blocks_writer()
+                    for record in self._inline_generations.values())
 
-        def persist_suspension(context, cursor, continuation):
+        def persist_suspension(context, cursor, continuation, *, inline_mini_capture=False):
             nonlocal sequence
             store = self._execution_store(params, brain=brain) if execution_session is None else None
+            if inline_mini_capture:
+                from omni_core.mini_live_resume_boundary import current_mini_resume_boundary
+                capture = current_mini_resume_boundary(brain)
+                if capture is None or not capture.publishing or store is None or resume_payload is None:
+                    raise RuntimeError("inline Mini capture has no actual retained checkpoint writer")
             with self._steering_lock, sequence_lock:
                 session = self._chat_steering.get(control_key)
                 if session is None:
                     raise RuntimeError("native checkpoint lost its active worker owner")
-                session.suspension_freezing = True
+                if not inline_mini_capture:
+                    session.suspension_freezing = True
                 try:
                     worker_state = {"brainId": brain.brain_id, "turnId": turn_id,
                         "lastStreamSequence": native_published_sequence if native_inherited else max(0, sequence - 1), "publishedText": published_text,
@@ -4145,15 +5093,26 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                             deferred_effect_id, deferred_visible_effect_id)
                     return {**receipt, "inputSha256": input_sha256,
                         **({"bestWorkEffectActionId": deferred_visible_effect_id} if deferred_effect_id is not None else {})}
+                connected_capture_pause = None
                 with native_activity_scope(brain):
-                    checkpoint = store.save(brain, context, cursor, phase=continuation["phase"], worker_state=worker_state,
-                        journal=context["before_parameters"], continuation=continuation)
+                    mount = getattr(brain, "_mini_connected_mount", None)
+                    if mount is not None:
+                        from omni_core.mini_connected_suspended_capture import PAUSE_RECEIPT
+                        checkpoint = mount.commit_suspended_generation(self, brain, store, context, cursor,
+                            phase=continuation["phase"], worker_state=worker_state, journal=context["before_parameters"],
+                            continuation=continuation, session=session, cancelled=observation_cancelled)
+                        connected_capture_pause = vars(cursor).pop(PAUSE_RECEIPT, None)
+                    else:
+                        checkpoint = store.save(brain, context, cursor, phase=continuation["phase"], worker_state=worker_state,
+                            journal=context["before_parameters"], continuation=continuation)
                 if deferred_effect_id is not None:
                     from omni_core.best_work_checkpoint_ram import pin_best_work_checkpoint_ram
                     pin_best_work_checkpoint_ram(output_scope, worker_state, checkpoint["frontier"]["checkpointId"],
                         deferred_effect_id, deferred_visible_effect_id)
                 return {"brainId": brain.brain_id, "turnId": turn_id, "inputSha256": input_sha256,
                     "suspended": True, "turnCommitted": False, "resume": checkpoint["frontier"],
+                    **({"connectedMiniPauseRootSha256": mount.root_sha256} if mount is not None else {}),
+                    **({"connectedMiniCapturePause": connected_capture_pause} if connected_capture_pause is not None else {}),
                     **({"bestWorkEffectActionId": deferred_effect_id} if deferred_effect_id is not None else {})}
             except BaseException:
                 session.suspension_freezing = False
@@ -4204,6 +5163,51 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         observation_inbox.live_sensory_conditioning = lambda current, step, episode: self.drain_live_sensory(
             live_sensory, brain, authority_brain, current, step, episode)
         observation_inbox.live_sensory_pending = live_sensory.has_pending
+        visual = getattr(getattr(brain, "_mini_connected_visual_owner", None), "session", None)
+        if (connected_mini_spawn and stream_id and resume_payload is None and execution_session is None
+                and brain is authority_brain and visual is not None and visual.retention == "working"):
+            observation_inbox.service_connected_mini_working_snapshot = lambda step: self.service_ordinary_working_snapshot(live_sensory, brain, step)
+        if (connected_mini_spawn and stream_id and execution_session is None
+                and brain is authority_brain and visual is not None and visual.retention == "neural"):
+            from omni_core.mini_connected_suspended_capture import resumed_mini_capture_coordinates, take_suspended_visual_frame
+
+            capture_resume = (resumed_mini_capture_coordinates(self, brain, live_sensory, resume_manifest, resume_payload)
+                if resume_payload is not None else None)
+
+            capture_ready = None
+
+            def note_neural_visual_ready(current, profile, recorded):
+                nonlocal capture_ready, sequence
+                with sequence_lock:
+                    if current is not visual or self._cooperative_cancel.is_set():
+                        return False
+                    if capture_ready is None:
+                        capture_ready = (profile, recorded)
+                        self.notify("chat-mini-neural-visual-ready", brain_id=brain.brain_id, stream_id=turn_id, sequence=sequence,
+                            data={"sessionId": visual.session_id, "requestId": live_sensory.owner[2], "profile": profile,
+                                **({"audio": recorded} if recorded is not None else {}),
+                                **({"previousSelection": capture_resume[1]} if capture_resume is not None else {})})
+                        if output_scope is not None:
+                            prior = output_scope.stream_frontier()
+                            output_scope.note_publication(sequence, published_text, prior["outputTokens"])
+                        sequence += 1
+                    return capture_ready == (profile, recorded)
+
+            def take_connected_mini_neural_frame(step):
+                if published_actions or deferred_effect_id is not None or exact_memory.has_pending():
+                    return None
+                if capture_resume is not None:
+                    with observation_inbox.lock:
+                        if (observation_inbox.closed or observation_inbox.expected or observation_inbox.receipts
+                                or observation_inbox.awaiting or observation_inbox.seen or observation_inbox.pending):
+                            return None
+                with self._inline_lock:
+                    if any(record.brain_id == brain.brain_id and record.blocks_writer() for record in self._inline_generations.values()):
+                        return None
+                return take_suspended_visual_frame(self, brain, live_sensory, step, note_neural_visual_ready, resume=capture_resume)
+
+            if resume_payload is None or capture_resume is not None:
+                observation_inbox.take_connected_mini_neural_frame = take_connected_mini_neural_frame
         from omni_core.best_work_controls import bind_best_work_controls, retire_best_work_controls
         with self._steering_lock:
             search_controls = bind_best_work_controls(brain, request_id, control_turn_id,
@@ -4214,16 +5218,44 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         def native_chat_call(*args, **kwargs):
             from omni_core.chat_self_wait import bind_chat_self_wait
             from omni_core.chat_branch_steering import bind_branch_steering
+            from omni_core.mini_connected_execution_selection import observe_mini_connected_recovery_completion
             def owns_branch_steering():
                 return (quiet_session is not None and self._chat_steering.get(control_key) is quiet_session
                     and quiet_session.claimed and quiet_session.request_id == str(request_id or "") and quiet_session.generation_open
                     and not quiet_session.requested.is_set() and not self._cooperative_cancel.is_set())
             owns_deferred_scope = owns_branch_steering() if deferred_spawn_enabled or deferred_start_enabled else False
-            with bind_chat_self_wait(quiet_session, self._steering_lock, cancelled=self._cooperative_cancel.is_set), \
+            def no_recovery_effects():
+                with self._steering_lock, sequence_lock, observation_inbox.lock:
+                    return (recovery_generation_closed_without_effects and quiet_session is not None
+                            and self._chat_steering.get(control_key) is quiet_session and quiet_session.claimed
+                            and not quiet_session.generation_open and not quiet_session.self_wait_requested.is_set()
+                            and not self._cooperative_cancel.is_set() and not quiet_session.published_action_ids
+                            and not published_actions and not inline_records and deferred_effect_id is None
+                            and observation_inbox.closed and not observation_inbox.awaiting and not observation_inbox.pending
+                            and not observation_inbox.seen and not observation_inbox.expected and not observation_inbox.receipts)
+            def settled_tools_closed(expected):
+                with self._steering_lock, sequence_lock, observation_inbox.lock:
+                    return (expected is settled_recovery and settled_recovery_closed and quiet_session is not None
+                            and self._chat_steering.get(control_key) is quiet_session
+                            and matches_settled_recovery(quiet_session, closed=True))
+            with use_mini_connected_best_work(brain, output_scope, mini_settings), \
+                    bind_chat_self_wait(quiet_session, self._steering_lock, cancelled=self._cooperative_cancel.is_set), \
                     bind_branch_steering(quiet_session, self._steering_lock, owner_check=owns_branch_steering), \
+                    observe_mini_connected_recovery_completion(self, brain, no_recovery_effects, settled_tools_closed), \
                     best_work_deferred_handoff_scope(deferred_spawn_enabled and owns_deferred_scope,
-                        start_enabled=deferred_start_enabled and owns_deferred_scope):
+                        start_enabled=deferred_start_enabled and owns_deferred_scope, connected_mini_spawn=connected_mini_spawn):
                 return native_activity_call(*args, **kwargs)
+
+        def settle_unselected_mini_capture(error):
+            if resume_payload is None or execution_session is not None:
+                return
+            from omni_core.mini_live_resume_boundary import current_mini_resume_boundary
+            capture = current_mini_resume_boundary(brain)
+            if capture is not None and capture.pending:
+                # There is no writer yet at this boundary; select() tags
+                # its own actual Root fate before propagating any failure.
+                error.mini_live_packet_root_fate = "not-attempted"
+                capture.abandon(error)
 
         try:
             from omni_core.chat_output_custody import issue_chat_output_request
@@ -4270,6 +5302,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     app_input=params.get("appInput"),
                     native_audio_input=audio_input,
                 )
+                if getattr(brain, "_mini_connected_mount", None) is not None and result.get("idempotentCompletion") is True:
+                    from omni_core.chat_output_custody import retain_connected_mini_selected_output
+                    retain_connected_mini_selected_output(output_scope, result)
                 if native_inherited and result.get("suspended") is True and deferred_effect_id is not None:
                     # Release just the proved fork action at the actual committed
                     # Root/source cursor cut, then leave this worker request.
@@ -4309,6 +5344,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 if execution_session._effect_events:
                     execution_session.release_checkpointed_effects(lambda kind, payload, key: stream(kind, payload, _native_effect_release=key))
         except ChatGenerationCancelled as error:
+            settle_unselected_mini_capture(error)
             # The model raises this only at a pre-commit boundary. Preserve
             # the warm brain for Steer; restarting a large loaded model here
             # would repeat the cold-load memory spike.
@@ -4323,6 +5359,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 {"cancelled": True, "safeBoundary": True},
             ) from error
         except Exception as error:
+            settle_unselected_mini_capture(error)
             from omni_core.chat_output_custody import (ChatOutputMaterializationPending, ChatOutputSourcePending,
                 chat_output_checkpoint_pending, chat_output_retained_finalization_pending)
             from omni_core.root_result_handoff import root_result_handoff_pending
@@ -4487,7 +5524,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def consolidate_chat_learning(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        brain = self._get(params)
+        brain = self._get(params, allow_mini_connected=True)
         if "onlineLearning" in params:
             if not isinstance(params["onlineLearning"], bool):
                 raise RpcFault(-32602, "params.onlineLearning must be a boolean")
@@ -4527,6 +5564,45 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         return result
 
     def learn_action_result(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        brain_id = self._brain_id(params)
+        if getattr(self.brains.get(brain_id), "_mini_connected_mount", None) is not None or "expectedRootSha256" in params:
+            from omni_core.mini_connected_action_result import ConnectedMiniUnpairedActionResult, learn_connected_mini_action_result
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+
+            if (set(params) != {"brainId", "storagePath", "evidenceId", "executionId", "evidencePath", "evidenceSha256", "provenance",
+                                "payloadJson", "expectedRootSha256"} or brain_id.startswith("sidechat-")):
+                raise RpcFault(-32602, "Connected Mini tool learning needs only its original host evidence and loaded Root")
+            brain = self._get(params, allow_mini_connected=True)
+            mount = getattr(brain, "_mini_connected_mount", None)
+            if mount is None:
+                raise RpcFault(-32602, "Connected Mini tool learning requires its original mounted Worker")
+            with self._steering_lock, self._inline_lock, self._observation_lock:
+                if (any(owner == brain_id for owner, _ in self._chat_steering)
+                        or any(row.brain_id == brain_id for row in self._inline_generations.values())
+                        or any(row.brain_id == brain_id for row in self._observation_sessions.values())):
+                    raise RpcFault(-32021, "Connected Mini result learning waits for its quiet original Worker")
+            try:
+                result = learn_connected_mini_action_result(self, brain, evidence_id=params["evidenceId"], execution_id=params["executionId"],
+                    evidence_path=params["evidencePath"], evidence_sha=params["evidenceSha256"], provenance=params["provenance"],
+                    payload_json=params["payloadJson"], expected_root_sha=params["expectedRootSha256"], cancelled=self._request_cancel_check(request_id))
+            except ConnectedMiniUnpairedActionResult as error:
+                raise RpcFault(-32061, str(error), {"connectedMiniUnpairedActionResult": True, "evidenceId": params["evidenceId"]}) from error
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except InterruptedError as error:
+                if self._cooperative_cancel.is_set():
+                    raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "reloadRequired": mount.retiring}) from error
+                raise
+            except Exception as error:
+                if mount.retiring:
+                    raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+                if isinstance(error, ValueError):
+                    raise RpcFault(-32602, str(error)) from error
+                raise
+            if result["processed"]:
+                self.notify("brain-mutated", brain_id=brain_id, job_id=params["evidenceId"], progress=1.0,
+                            message="Exactly paired read-only tool outcome learned in its original Connected Mini regions.", data=result)
+            return result
         brain = self._get(params)
         for key in ("evidenceId", "evidenceSha256"):
             if not isinstance(params.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", params[key]):
@@ -4569,14 +5645,29 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if self.worker_role != "neural" or set(params) - {"brainId", "storagePath", "text", "requestId"}:
             raise RpcFault(-32602, "Teach accepts an explicitly loaded brain, fact text and stable requestId only")
         self._require_pending_idle_output_settled(params)
-        brain = self._get(params)
+        brain = self._get(params, allow_mini_connected=True)
         from omni_core.teach_fact import TeachFactRefused
+        mount = getattr(brain, "_mini_connected_mount", None)
         try:
+            if mount is not None:
+                from omni_core.mini_connected_teach_fact import teach_mini_connected_fact
+                receipt = teach_mini_connected_fact(self, brain, params.get("text"), params.get("requestId"),
+                    cancelled=self._request_cancel_check(request_id))
+                return {"brainId": brain.brain_id, "teachFactReceipt": receipt, "committed": True,
+                        "selectedRootSha256": mount.root_sha256}
             with self._outer_learning_scope(brain, params, request_id, "teach-fact"):
                 receipt = native_activity_call(brain, brain.teach_fact, params.get("text"), params.get("requestId"))
             return {"brainId": brain.brain_id, "teachFactReceipt": receipt, "metrics": brain.metrics(), "committed": True}
         except TeachFactRefused as error:
             raise RpcFault(-32602, str(error), error.data) from error
+        except InterruptedError as error:
+            if mount is None:
+                raise
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "reloadRequired": mount.retiring}) from error
+        except ValueError as error:
+            if mount is None:
+                raise
+            raise RpcFault(-32602, str(error)) from error
 
     def learn_capability_pack(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         brain = self._get(params)  # Explicit Load is required; never _get(...allow_load=True).
@@ -4673,7 +5764,6 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     ) -> Dict[str, Any]:
         """Read one atomically committed turn without loading neural tensors."""
 
-        del request_id
         brain_id = self._brain_id(params)
         turn_id = AdaptiveBrain._validated_chat_turn_id(
             str(params.get("turnId", ""))
@@ -4692,7 +5782,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(
                 -32602, "params.minimumInferenceCount is invalid"
             )
-        metadata_path = self._storage(params, brain_id) / "engine" / "brain.json"
+        from omni_core.mini_connected_adoption import has_mini_connected_stage
+        storage = self._storage(params, brain_id)
+        brain = self.brains.get(brain_id)
+        if getattr(brain, "_mini_connected_mount", None) is not None or has_mini_connected_stage(storage):
+            return self._connected_mini_chat_receipt(
+                storage, brain_id, turn_id, input_sha256, minimum_inference, brain, self._request_cancel_check(request_id))
+        metadata_path = storage / "engine" / "brain.json"
         try:
             if metadata_path.stat().st_size > 32 * 1024 * 1024:
                 raise ValueError("engine metadata exceeds receipt query bound")
@@ -4706,6 +5802,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             or str(metadata.get("brain_id", "")) != brain_id
         ):
             raise RpcFault(-32004, "committed chat state identity is invalid")
+        if metadata.get("format") == "omni-mini-connected-engine":
+            raise RpcFault(-32004, "Connected Mini chat receipt lacks its retained source stage")
         messages = metadata.get("messages", [])
         traces = metadata.get("traces", [])
         counters = metadata.get("counters", {})
@@ -4945,6 +6043,55 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                if receipt is not None and "generationEnd" in receipt else {}),
         }
 
+    def _connected_mini_chat_receipt(self, storage, brain_id, turn_id, input_sha256, minimum_inference, brain, cancelled):
+        import sqlite3
+        from omni_core.chat_steering import validate_no_reply_turn
+        from omni_core.chat_self_wait import validate_self_wait_turn
+        from omni_core.mini_connected_application_state import read_mini_connected_chat_receipt
+        from omni_core.native_audio_chat import observed_input_sha256
+        from omni_core.unlearning_fence import SourceCleanupRequired
+
+        if brain is not None and (getattr(brain, "_mini_connected_mount", None) is None or brain.storage_path != storage):
+            raise RpcFault(-32602, "Connected Mini chat receipt needs its exact mounted storage owner")
+        payer = brain.resource_policy if brain is not None else self._stdio_resource_policy()
+        try:
+            count, result = read_mini_connected_chat_receipt(
+                storage, brain_id, turn_id, input_sha256, minimum_inference, payer, brain=brain, cancelled=cancelled)
+            if result is None:
+                return self._missing_chat_receipt(brain_id, turn_id, input_sha256, count)
+            receipt, human, assistant, trace, proof = result
+            if (any(value.get("turn_id") != turn_id for value in (human, assistant, trace))
+                    or type(human.get("content")) is not str or type(assistant.get("content")) is not str
+                    or observed_input_sha256(human) != input_sha256 or trace.get("input_sha256") != input_sha256
+                    or trace.get("parameter_checksum_after") != receipt["parameterChecksumAfter"]
+                    or human.get("input_provenance") != receipt.get("inputProvenance")
+                    or human.get("native_audio_input") != receipt.get("nativeAudioInput")):
+                raise ValueError("Connected Mini committed chat receipt references invalid selected state")
+            no_reply = validate_no_reply_turn(human, assistant, trace, receipt)
+            validate_self_wait_turn(assistant, trace, receipt)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except (SourceCleanupRequired, NeuralStateResourcePause):
+            raise
+        except (ValueError, OSError, TypeError, KeyError, RuntimeError, sqlite3.Error) as error:
+            raise RpcFault(-32004, str(error)) from error
+
+        def presentation(value, *, reply=False):
+            return {"id": value["id"], "role": value["role"], "content": value["content"],
+                "createdAt": value.get("created_at", value.get("createdAt", "")), "turnId": turn_id,
+                "attentionEpoch": value.get("attention_epoch", 0),
+                **{key: value[key] for key in ("runtime", "generation_end", "self_wait_id", "ponder_self_reports", "native_audio_input", "input_provenance")
+                   if key in value}, **({"traceId": receipt["traceId"]} if reply else {})}
+
+        return {"format": "omni-chat-turn-receipt-query", "formatVersion": 1,
+            "brainId": brain_id, "turnId": turn_id, "inputSha256": input_sha256,
+            "committed": True, "turnCommitted": True, "legacyMatched": False, "idempotentCompletion": True,
+            "inferenceCount": count, "parameterChecksumAfter": receipt["parameterChecksumAfter"],
+            "engineUpdatedAt": receipt["committedAt"], "connectedMini": proof,
+            "humanMessage": presentation(human), "brainMessage": presentation(assistant, reply=True), "trace": trace,
+            "noReply": no_reply, **({"generationEnd": receipt["generationEnd"]} if "generationEnd" in receipt else {}),
+            **({"selfWaitId": receipt["selfWaitId"]} if "selfWaitId" in receipt else {})}
+
     @staticmethod
     def _missing_chat_receipt(
         brain_id: str,
@@ -5052,6 +6199,147 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             and params["transactionKey"] != params["idempotencyKey"]
         ):
             raise RpcFault(-32602, "ingestion idempotency keys disagree")
+        brain_id = self._brain_id(params, required=False)
+        existing = self.brains.get(brain_id)
+        if "preparedMedia" in params or "mediaAssets" in params:
+            if getattr(existing, "_mini_connected_mount", None) is None:
+                raise RpcFault(-32021, "Connected Mini parser media requires its original loaded native owner")
+            from omni_core.mini_connected_parser_media import ingest_mini_connected_parser_media
+            brain = self._get(params, allow_mini_connected=True)
+            job = str(params.get("jobId") or "")
+            request_cancelled = self._request_cancel_check(request_id)
+            try:
+                return ingest_mini_connected_parser_media(
+                    self, brain, params, lambda: request_cancelled() or bool(job and job in self.cancelled_jobs))
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True,
+                               "reloadRequired": brain._mini_connected_mount.retiring}) from error
+            except DatasetResourcePause as error:
+                raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
+        if getattr(existing, "_mini_connected_mount", None) is not None:
+            # Manifest and stock UI config are host bookkeeping only. The
+            # existing mount is the sole authority for native geometry, RCC,
+            # and Root selection; no generic legacy job may load this brain.
+            allowed = {"brainId", "storagePath", "jobId", "path", "name", "kind", "policy", "contentHash", "expectedSha256",
+                       "transactionKey", "idempotencyKey", "manifestId", "manifestHash", "entryIndex", "config",
+                       "epoch", "allowReplay", "committedSqliteSnapshot", "runId", "previousEpochTransactionKey", "preparedPlugin", "parserAlias"}
+            path, name, epoch, kind = params.get("path"), params.get("name", ""), params.get("epoch", 0), params.get("kind")
+            committed_sqlite_snapshot = params.get("committedSqliteSnapshot", False)
+            if (set(params) - allowed or type(path) is not str or not path or "\0" in path or type(name) is not str
+                    or kind not in ("image", "audio", "video", "text", "csv", "json", "parquet", "arrow", "pdf", "sqlite")
+                    or params.get("policy", "encode") != "encode" or type(epoch) is not int or not 0 <= epoch < (1 << 53)
+                    or (epoch > 0) != ("previousEpochTransactionKey" in params)
+                    or params.get("allowReplay", False) is not False or type(committed_sqlite_snapshot) is not bool
+                    or committed_sqlite_snapshot and (kind != "sqlite" or "parserAlias" in params or "preparedPlugin" in params)):
+                raise RpcFault(-32602, "Connected Mini Encode requires an identified supported local media or document file")
+            if ("contentHash" in params and "expectedSha256" in params and params["contentHash"] != params["expectedSha256"]):
+                raise RpcFault(-32602, f"ingestion {kind} source identity keys disagree")
+            if committed_sqlite_snapshot:
+                from omni_core.mini_connected_sqlite_records import require_owned_sqlite_snapshot
+                try:
+                    require_owned_sqlite_snapshot(path, existing.storage_path, params.get("manifestId"), params.get("contentHash"))
+                    if name != Path(path).name:
+                        raise ValueError("Connected Mini SQLite snapshot source name changed")
+                except ValueError as error:
+                    raise RpcFault(-32602, str(error)) from error
+            prepared_plugin = None
+            parser_alias = None
+            if "parserAlias" in params:
+                from omni_core.mini_connected_file_text import checked_mini_connected_parser_alias
+                if ("preparedPlugin" in params or name != Path(path).name
+                        or type(params.get("manifestHash")) is not str or not re.fullmatch(r"[a-f0-9]{64}", params["manifestHash"])):
+                    raise RpcFault(-32602, "Connected Mini alias requires its exact original file and manifest")
+                try:
+                    parser_alias = checked_mini_connected_parser_alias(params["parserAlias"], "jsonl" if kind == "json" else kind)
+                except ValueError as error:
+                    raise RpcFault(-32602, str(error)) from error
+            if "preparedPlugin" in params:
+                from omni_core.mini_connected_file_text import (
+                    checked_mini_connected_prepared_jsonl, require_mini_connected_prepared_jsonl_path,
+                )
+                if kind != "json" or not name or type(params.get("manifestHash")) is not str or not re.fullmatch(r"[a-f0-9]{64}", params["manifestHash"]):
+                    raise RpcFault(-32602, "Connected Mini prepared JSON Lines requires its original name and exact document manifest")
+                try:
+                    prepared_plugin = checked_mini_connected_prepared_jsonl(
+                        params["preparedPlugin"], params.get("contentHash", params.get("expectedSha256")))
+                    require_mini_connected_prepared_jsonl_path(path, params.get("storagePath"), transaction_key, prepared_plugin)
+                except ValueError as error:
+                    raise RpcFault(-32602, str(error)) from error
+            if kind == "audio":
+                from omni_core.mini_connected_file_audio import ingest_mini_connected_audio as encode
+            elif kind == "video":
+                from omni_core.mini_connected_file_video import ingest_mini_connected_video as encode
+            elif kind == "text":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_text as encode
+            elif kind == "csv":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_csv as encode
+            elif kind == "json":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_jsonl as encode
+            elif kind == "parquet":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_parquet as encode
+            elif kind == "arrow":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_arrow as encode
+            elif kind == "pdf":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_pdf as encode
+            elif kind == "sqlite":
+                from omni_core.mini_connected_file_text import ingest_mini_connected_sqlite as encode
+            else:
+                from omni_core.mini_connected_file_media import ingest_mini_connected_image as encode
+            brain = self._get(params, allow_mini_connected=True)
+            if epoch > 0 or "runId" in params or prepared_plugin is not None or parser_alias is not None or committed_sqlite_snapshot:
+                content = params.get("contentHash", params.get("expectedSha256"))
+                manifest, entry_index, run = params.get("manifestId"), params.get("entryIndex"), params.get("runId")
+                identity = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+                if (type(manifest) is not str or not re.fullmatch(identity, manifest) or type(entry_index) is not int
+                        or not 0 <= entry_index < (1 << 53) or "runId" in params and (type(run) is not str or not re.fullmatch(identity, run))
+                        or type(content) is not str or not re.fullmatch(r"[a-f0-9]{64}", content)):
+                    raise RpcFault(-32602, "Connected Mini Encode needs its exact durable dataset pass identity")
+                prefix = ["omni-dataset-entry-v2", run] if run else ["omni-dataset-entry-v1"]
+                def pass_key(number):
+                    return hashlib.sha256("\0".join([*prefix, manifest, str(entry_index), str(number), content, "encode"]).encode()).hexdigest()
+                if transaction_key != pass_key(epoch) or epoch > 0 and params["previousEpochTransactionKey"] != pass_key(epoch - 1):
+                    raise RpcFault(-32602, "Connected Mini cannot substitute a different dataset pass transaction")
+                if epoch > 0:
+                    suffix, payload = {"image": ("still-image-v1", "imageIngestion"), "audio": ("pcm-wav-v1", "audioIngestion"),
+                        "video": ("animated-gif-v1", "videoIngestion"), "text": ("plain-text-v1", "textIngestion"),
+                        "csv": ("csv-rows-v1", "csvIngestion"), "json": ("json-lines-v1", "jsonlIngestion"),
+                        "parquet": ("parquet-rows-v1", "parquetIngestion"), "arrow": ("arrow-ipc-rows-v1", "arrowIngestion"),
+                        "pdf": ("pdf-text-pages-v1", "pdfIngestion"), "sqlite": ("sqlite-inline-rows-v1", "sqliteIngestion")}[kind]
+                    if kind == "audio":
+                        from omni_core.mini_connected_file_audio import mini_connected_audio_profile
+                        suffix = mini_connected_audio_profile(path, name or Path(path).name, parser_alias=parser_alias)
+                    elif kind == "video":
+                        from omni_core.mini_connected_file_video import mini_connected_video_profile
+                        suffix = mini_connected_video_profile(path, name or Path(path).name, parser_alias=parser_alias)
+                    previous = params["previousEpochTransactionKey"]
+                    trace_id = hashlib.sha256("\0".join((brain.brain_id, previous, suffix)).encode()).hexdigest()
+                    trace = brain.conversation.payload_by_id("trace", trace_id)
+                    proof = trace.get(payload) if type(trace) is dict else None
+                    source_name = hashlib.sha256((name or Path(path).name).encode("utf-8")).hexdigest()
+                    if (type(proof) is not dict or (proof.get("transactionKey"), proof.get("contentSha256"), proof.get("sourceNameSha256"))
+                            != (previous, content, source_name) or proof.get("preparedPlugin") != prepared_plugin
+                            or proof.get("parserAlias") != parser_alias):
+                        raise RpcFault(-32021, "Connected Mini later passes need the original previous native Encode receipt")
+            job = str(params.get("jobId") or "")
+            request_cancelled = self._request_cancel_check(request_id)
+            try:
+                return encode(self, brain, path, source_name=name or Path(path).name,
+                    content_sha256=params.get("contentHash", params.get("expectedSha256")), transaction_key=transaction_key,
+                    cancelled=lambda: request_cancelled() or bool(job and job in self.cancelled_jobs),
+                    **({"prepared_plugin": prepared_plugin} if prepared_plugin is not None else {}),
+                    **({"committed_sqlite_snapshot": True} if committed_sqlite_snapshot else {}),
+                    **({"parser_alias": parser_alias} if parser_alias is not None else {}))
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True,
+                               "reloadRequired": brain._mini_connected_mount.retiring}) from error
+            except DatasetResourcePause as error:
+                raise RpcFault(-32020, str(error), {"resourcePause": error.status}) from error
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
+        if "preparedPlugin" in params or "parserAlias" in params:
+            raise RpcFault(-32021, "Connected Mini parser Encode requires its original loaded native owner")
         brain, job_id, progress = self._job(params, request_id, "ingestion")
         try:
             from omni_core.training_whole_operation import training_job
@@ -5214,13 +6502,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def _observation_session_payload(
         session: LiveObservationSessionState,
     ) -> Dict[str, Any]:
+        visual = getattr(session, "_mini_connected_visual", None)
+        snapshot = getattr(visual, "snapshot_limit", 0)
         return {
             "id": session.session_id,
             "brainId": session.brain_id,
             "modalities": list(session.modalities),
             "permission": copy.deepcopy(session.permission),
             "retention": session.retention,
-            "capabilities": dict(session.capabilities),
+            "capabilities": {**session.capabilities, **({"fixedCurrentSnapshotBurst": True} if snapshot else {}),
+                **({"measuredConfigure": True} if getattr(visual, "configure_envelope", None) is not None else {})},
             "packetsAccepted": int(session.packets_accepted),
             "bytesAccepted": int(session.bytes_accepted),
             "lastSequence": int(session.last_sequence),
@@ -5234,7 +6525,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         del request_id
-        brain = self._get(params)
+        brain = self._get(params, allow_mini_connected=True)
+        connected_visual = getattr(brain, "_mini_connected_mount", None) is not None
+        if connected_visual:
+            self._require_pending_idle_output_settled(params)
+            if set(params) - {"brainId", "storagePath", "sessionId", "modalities", "permission", "retention", "maxPacketBytes",
+                              "maxInFlight", "capture", "toolSchemas"} or params.get("toolSchemas", []) != []:
+                raise RpcFault(-32602, "Connected Mini live capture does not accept tool or capture-device actions")
         session_id = str(params.get("sessionId", "")).strip()
         if not session_id or len(session_id) > 128 or any(
             character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
@@ -5317,7 +6614,14 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             )
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
-        readiness = self._trained_modality_capabilities(brain)
+        if connected_visual:
+            from omni_core.mini_connected_live_visual import mini_connected_visual_capabilities
+            try:
+                readiness = mini_connected_visual_capabilities(brain)
+            except ValueError as error:
+                raise RpcFault(-32021, str(error)) from error
+        else:
+            readiness = self._trained_modality_capabilities(brain)
         capabilities = {
             "imageNeural": readiness["imageNeural"],
             "audioNeural": readiness["audioNeural"],
@@ -5361,6 +6665,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         with self._observation_lock:
             if session_id in self._observation_sessions:
                 raise RpcFault(-32602, "observation session already exists")
+            if connected_visual:
+                from omni_core.mini_connected_live_visual import register_mini_connected_visual
+                try:
+                    register_mini_connected_visual(self, brain, session, capture)
+                except ValueError as error:
+                    raise RpcFault(-32602, str(error)) from error
             self._observation_sessions[session_id] = session
         return self._observation_session_payload(session)
 
@@ -5416,16 +6726,41 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def observe_packet(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
-        del request_id
         session_id = str(params.get("sessionId", "")).strip()
         with self._observation_lock:
             session = self._observation_sessions.get(session_id)
         if session is None or session.retired.is_set():
             raise RpcFault(-32004, "live observation session was not found")
+        owner = getattr(session, "_mini_connected_visual", None)
+        if owner is not None:
+            from omni_core.mini_connected_live_visual import observe_mini_connected_visual
+            brain = self._get(params, allow_mini_connected=True)
+            try:
+                observation, selected = observe_mini_connected_visual(self, brain, session, owner, params,
+                    self._decode_observation_packet, cancelled=self._request_cancel_check(request_id))
+            except InterruptedError as error:
+                fate = getattr(error, "connected_mini_visual_fate", "not-selected")
+                raise RpcFault(-32800, str(error), {"safeBoundary": fate != "unknown",
+                    "packetCommitted": {"selected": True, "unknown": None}.get(fate, False),
+                    "reloadRequired": owner.mount.retiring, "workerRestarted": False}) from error
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
+            with self._observation_lock:
+                if self._observation_sessions.get(session_id) is not session or session.retired.is_set():
+                    committed = selected["packetCommitted"]
+                    raise RpcFault(-32800, "capture stopped after the native packet was selected" if committed else "working-only capture stopped",
+                        {"packetCommitted": committed, "packetSha256": observation["packetSha256"], "workerRestarted": False})
+                session.last_sequence, session.last_timestamp_ms = observation["sequence"], observation["timestampMs"]
+                session.episode_assembly_id = observation["assemblyId"] or ""
+                session.packets_accepted += 1
+                session.bytes_accepted += observation["packetBytes"]
+                return {"session": self._observation_session_payload(session), "observation": observation,
+                        "actions": [], "connectedMiniCapture": selected}
         modality, mime_type, payload, settings, sequence, timestamp_ms = self._decode_observation_packet(session, params)
         if params.get("packetSha256") is not None and hashlib.sha256(payload).hexdigest() != params["packetSha256"]:
             raise RpcFault(-32602, "live capture byte checksum changed")
         brain = self._get({"brainId": session.brain_id, "storagePath": params.get("storagePath")})
+        mini_packet_committed = False
         try:
             observation = native_activity_call(brain, brain.observe_live_packet,
                 modality=modality,
@@ -5441,19 +6776,26 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 cancelled=session.retired.is_set,
             )
             if session.retention == "neural":
-                session.episode_assembly_id = str(observation.get("assemblyId") or "")
-                from omni_core.basic_learning import basic_domain_for_brain
-                if basic_domain_for_brain(brain) is None:
-                    native_activity_call(brain, brain.save)
+                if type(brain) is AdaptiveBrain and getattr(brain, "_mini_native_host", None) is not None:
+                    from omni_core.mini_live_packet_learning import consume_mini_live_packet_ack
+                    consume_mini_live_packet_ack(brain, observation)
+                    mini_packet_committed = True
+                    session.episode_assembly_id = str(observation["assemblyId"])
+                else:
+                    session.episode_assembly_id = str(observation.get("assemblyId") or "")
+                    from omni_core.basic_learning import basic_domain_for_brain
+                    if basic_domain_for_brain(brain) is None:
+                        native_activity_call(brain, brain.save)
             organic = {"ran": False, "actions": []}
         except Exception as error:
             if getattr(brain, "_native_execution_restore_required", False):
-                # Exact placement restoration failed, not ordinary Stop or
-                # transient pressure. Preserve the current learned owner and
-                # uncommitted packet; never silently close/reload it here.
+                # Retain the actual native owner and any unknown Root fate;
+                # never silently close/reload it here.
+                mini_fate = getattr(error, "mini_live_packet_root_fate", None)
                 raise RpcFault(-32020, "native observation is paused until explicit Unload after failed owner restoration",
                     {"resourcePause": {"paused": True, "recoverable": True, "reloadRequired": True,
-                        "nativeOwnerRestoreFailed": True, "packetCommitted": False,
+                        "nativeOwnerRestoreFailed": True,
+                        "packetCommitted": {"selected": True, "unknown": None}.get(mini_fate, False),
                         "datasetCoverageCommitted": False, "workerRestarted": False,
                         "failureStage": "live-%s-observation" % modality}}) from error
             if is_allocator_oom_error(error):
@@ -5487,6 +6829,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise
         with self._observation_lock:
             current = self._observation_sessions.get(session_id)
+            if mini_packet_committed and (current is not session or session.retired.is_set()):
+                raise RpcFault(-32004, "live observation session stopped after the Mini sensory checkpoint was selected",
+                    {"packetCommitted": True, "packetSha256": observation["packetSha256"], "datasetCoverageCommitted": False})
             if current is None:
                 raise RpcFault(-32004, "live observation session was stopped")
             current.last_sequence = sequence
@@ -5515,7 +6860,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         brain = self.brains.get(session.brain_id)
         if brain is not None:
             session.retired.set()
-            for slot in ("_ultra_live_video_windows", "_live_video_windows"):
+            for slot in ("_ultra_live_video_windows", "_live_video_windows", "_mini_neural_live_video_windows"):
                 live_video = getattr(brain, slot, None)
                 if live_video is not None: live_video.close_session(session_id)
         return payload
@@ -5524,6 +6869,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         del request_id
+        try:
+            connected = self.retire_mini_connected_visual(params, cancelled=False)
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        if connected is not None:
+            return connected
         if params.get("retireOnly") is True:
             with self._observation_lock:
                 session = self._observation_sessions.get(params.get("sessionId"))
@@ -5537,6 +6888,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         del request_id
+        try:
+            connected = self.retire_mini_connected_visual(params, cancelled=True)
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        if connected is not None:
+            return connected
         if params.get("retireOnly") is True:
             return self.stop_observation(params, None)
         return self._finish_observation(params, cancelled=True)
@@ -5544,12 +6901,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     def resolve_observation_control(
         self, params: Dict[str, Any], request_id: Optional[str], *, persist=True
     ) -> Dict[str, Any]:
-        del request_id
         session_id = str(params.get("sessionId", "")).strip()
         with self._observation_lock:
             session = self._observation_sessions.get(session_id)
         if session is None:
             raise RpcFault(-32004, "live observation session was not found")
+        owner = getattr(session, "_mini_connected_visual", None)
+        if owner is not None:
+            if not persist or session.brain_id != params.get("brainId"):
+                raise RpcFault(-32602, "Connected Mini snapshots need their quiescent original session")
+            self._require_pending_idle_output_settled(params)
+            brain = self._get(params, allow_mini_connected=True)
+            if type(params.get("control")) is dict and params["control"].get("kind") == "configure":
+                from omni_core.mini_connected_capture_configure import settle_mini_connected_configure as settle
+            else:
+                from omni_core.mini_connected_snapshot_capture import settle_mini_connected_snapshot as settle
+            try:
+                return settle(self, brain, session, owner, params,
+                    cancelled=self._request_cancel_check(request_id))
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"safeBoundary": True, "reloadRequired": owner.mount.retiring}) from error
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
         brain = self._get(params)
         if session.brain_id != brain.brain_id:
             raise RpcFault(-32602, "live observation control brain does not match")
@@ -5601,8 +6974,21 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if brain is None:
             raise RpcFault(-32602, "spontaneous output authorization requires an explicitly loaded native owner")
         try:
+            mount = getattr(brain, "_mini_connected_mount", None)
+            lease_owner = None
+            if mount is not None:
+                if (brain_id.startswith("sidechat-") or not isinstance(job_id, str)
+                        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id)
+                        or (params.get("storagePath") or params.get("storage_path")) and self._storage(params, brain_id) != brain.storage_path):
+                    raise ValueError("Connected Mini media authorization needs its exact direct job and loaded owner")
+                self._require_pending_idle_output_settled(params, read_only=True)
+                mount.require_checkpoint_authority(self, brain, job_id)
+                if "connectedExecution" in mount.checkpoint.selected_root:
+                    raise ValueError("Connected Mini cannot authorize media across a Root-selected paused turn")
+                lease_owner = mount.request.lease
             brain.resource_policy.require_disk(65536, "spontaneous output scratch ownership")
-            return self._spontaneous_output_leases.authorize(brain.engine_path, brain_id, job_id, params.get("origin") if isinstance(params.get("origin"), dict) else {})
+            return self._spontaneous_output_leases.authorize(brain.engine_path, brain_id, job_id,
+                params.get("origin") if isinstance(params.get("origin"), dict) else {}, owner=lease_owner)
         except (ValueError, OSError) as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -5673,11 +7059,44 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 or native_imagination_route(self, *native_key) is not None):
             raise RpcFault(-32020, "native inherited imagination requires its original retained file-only owner",
                 {"resourcePause": {"paused": True, "recoverable": True, "nativeImaginationOwnerRequired": True}})
-        brain, job_id, progress = self._job(
-            params, request_id, "modality-generation"
-        )
+        loaded = self.brains.get(native_key[0])
+        mini_mount = getattr(loaded, "_mini_connected_mount", None)
         spontaneous_output = None
-        if params.get("spontaneousOutputLeaseId") is not None:
+        mini_inline = False
+        if mini_mount is not None:
+            if (native_key[0].startswith("sidechat-") or not isinstance(params.get("jobId"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", params["jobId"])
+                    or params.get("modality") not in ("image", "audio", "video") or params.get("inputPath")):
+                raise RpcFault(-32602, "Connected Mini needs an original same-brain media job without an unowned input path")
+            self._get(params, allow_mini_connected=True)
+            mini_mount.require_checkpoint_authority(self, loaded, params["jobId"])
+            mini_inline = bool(params.get("neuralActionId") or params.get("inlineClaimRequired"))
+            if mini_inline:
+                with self._inline_lock:
+                    record = self._inline_generations.get(native_key)
+                    if (params.get("inlineClaimRequired") is not True or record is None
+                            or record.mini_owner is not mini_mount.request.lease or not record.finished.is_set()
+                            or record.signature != self._inline_signature(params)
+                            or params.get("sourceTurnId") and params.get("conceptIdView") is None
+                            or params.get("spontaneousOutputLeaseId") is not None):
+                        raise RpcFault(-32602, "Connected Mini needs its exact retained inline artifact; no generation fallback is permitted")
+            elif any(params.get(field) for field in ("conceptIds", "conceptIdView", "sourceTurnId")):
+                raise RpcFault(-32602, "Connected Mini media references require an original retained Chat action")
+            selected_modality = str(params["modality"])
+            if any(not getattr(region.config, selected_modality + "_enabled", False)
+                   for region in loaded._mini_connected_cortex._require()):
+                raise RpcFault(-32602, "This media modality is not enabled in every original Connected Mini region.")
+            # Reject an omitted, changed or consumed lease before publishing
+            # a job start. Its retry cannot become ordinary permanent media.
+            try:
+                spontaneous_output = self._spontaneous_output_leases.consume(loaded.brain_id, params["jobId"],
+                    params.get("spontaneousOutputLeaseId"), owner=mini_mount.request.lease, optional=True)
+            except (ValueError, OSError) as error:
+                raise RpcFault(-32602, str(error)) from error
+        brain, job_id, progress = self._job(
+            params, request_id, "modality-generation", allow_mini_connected=mini_mount is not None
+        )
+        if mini_mount is None and params.get("spontaneousOutputLeaseId") is not None:
             try:
                 spontaneous_output = self._spontaneous_output_leases.consume(brain.brain_id, job_id, str(params["spontaneousOutputLeaseId"]))
             except ValueError as error:
@@ -5732,6 +7151,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 {"resourcePause": status},
             ) from error
         if inline_result is not None:
+            if mini_inline:
+                return inline_result  # The original Mini promoter settled its exact completion event.
             progress(0.98, "Committing the imagination formed during chat")
             self._job_complete(
                 brain,
@@ -5740,6 +7161,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 inline_result,
             )
             return inline_result
+        if mini_inline:
+            raise RpcFault(-32602, "Connected Mini inline artifact was retired; no generation fallback is permitted")
         progress(0.2, "Activating internal idea vectors")
         preview_revision = 0
 
@@ -5855,6 +7278,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 "modality generation paused after allocator exhaustion",
                 {"resourcePause": status},
             ) from error
+        if mini_mount is not None:
+            mini_mount.require_checkpoint_authority(self, brain, job_id)
+            if spontaneous_output is not None:
+                # The permanent activity book may quote the result, but not
+                # duplicate the leased file as inline bytes.
+                result.pop("dataUrl", None)
         if params.get("speechRequestId"):
             result["speechPairedExamples"] = max(0, int(brain.modality_training.get("audio_speech_pairs", 0)))
         self._job_complete(brain, job_id, "modality-generation", result)
@@ -5862,7 +7291,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def weight_inspect(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.weight_space import inspect_weights
-        brain = self._get(params, allow_load=False)
+        existing = self.brains.get(self._brain_id(params))
+        brain = self._get(params, allow_load=False, allow_mini_connected=getattr(existing, "_mini_connected_mount", None) is not None)
         try:
             return inspect_weights(brain, target=params.get("target"), component=params.get("component", "weight"),
                 offset=params.get("offset", 0), count=params.get("count", 128),
@@ -5873,18 +7303,52 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def weight_program(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.weight_programming import native_weight_program_step
-        brain = self._get(params, allow_load=False)
+        existing = self.brains.get(self._brain_id(params))
+        mounted = getattr(existing, "_mini_connected_mount", None) is not None
+        brain = self._get(params, allow_load=False, allow_mini_connected=mounted)
+        if mounted:
+            self._require_pending_idle_output_settled(params, read_only=True)
         try:
             return native_weight_program_step(brain, {key: value for key, value in params.items() if key != "storagePath"},
                 cancelled=self._request_cancel_check(request_id))
+        except PermissionError as error:
+            if mounted:
+                raise RpcFault(-32021, str(error)) from error
+            raise
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
         except InterruptedError as error:
+            if mounted and getattr(error, "retirement_owner", None) is not None:
+                raise RpcFault(-32020, "Connected Mini private weight workspace retirement remains unresolved") from error
             raise RpcFault(-32800, str(error)) from error
+
+    def _loaded_unlearning_sources(self, params, *, begin=False):
+        brain_id = self._brain_id(params)
+        mounted = getattr(self.brains.get(brain_id), "_mini_connected_mount", None)
+        brain = self._get(params, allow_load=False, allow_mini_connected=mounted is not None)
+        if mounted is None:
+            return brain
+        if brain_id.startswith("sidechat-") or "connectedExecution" in mounted.checkpoint.selected_root:
+            raise RpcFault(-32021, "Connected Mini forgetting needs its original quiet managed owner")
+        self._require_pending_idle_output_settled(params)
+        with self._steering_lock, self._inline_lock, self._observation_lock:
+            if (any(owner == brain_id for owner, _ in self._chat_steering)
+                    or any(record.brain_id == brain_id for record in self._inline_generations.values())
+                    or any(owner == brain_id for owner, _ in self._native_imagination_jobs)
+                    or any(session.brain_id == brain_id for session in self._observation_sessions.values())):
+                raise RpcFault(-32021, "Finish the original live chat, artifact or capture before Connected Mini forgetting")
+        from omni_core.mini_connected_sources import _record
+        with _record(brain.engine_path, "brain.json", brain.resource_policy) as (root, digest):
+            if digest != mounted.root_sha256 or root != mounted.checkpoint.selected_root:
+                raise RpcFault(-32021, "Connected Mini forgetting lost its exact native Root")
+        if not begin:
+            from omni_core.unlearning_fence import require_brain_source_fence
+            require_brain_source_fence(brain)
+        return brain
 
     def weight_unlearning_count_tokens(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.unlearning_sources import count_removed_tokens
-        brain = self._get(params, allow_load=False)
+        brain = self._loaded_unlearning_sources(params)
         try:
             return count_removed_tokens(brain, {key: value for key, value in params.items() if key != "storagePath"},
                 cancelled=self._request_cancel_check(request_id))
@@ -5893,7 +7357,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def weight_unlearning_sources(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.unlearning_sources import native_source_page
-        brain = self._get(params, allow_load=False)
+        brain = self._loaded_unlearning_sources(params)
         try:
             return native_source_page(brain, {key: value for key, value in params.items() if key != "storagePath"},
                 cancelled=self._request_cancel_check(request_id))
@@ -5902,7 +7366,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def weight_unlearning_prepare_sources(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.unlearning_sources import prepare_native_source_cleanup
-        brain = self._get(params, allow_load=False)
+        brain = self._loaded_unlearning_sources(params)
         try:
             return prepare_native_source_cleanup(brain, {key: value for key, value in params.items() if key != "storagePath"},
                 cancelled=self._request_cancel_check(request_id))
@@ -5911,7 +7375,25 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
 
     def weight_unlearning_apply(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.unlearning_sources import apply_native_source_cleanup
-        brain = self._get(params, allow_load=False)
+        brain = self._loaded_unlearning_sources(params)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if mount is not None:
+            from omni_core.mini_connected_unlearning import apply_mini_connected_source_cleanup
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+            try:
+                return apply_mini_connected_source_cleanup(self, brain, {key: value for key, value in params.items() if key != "storagePath"},
+                    cancelled=self._request_cancel_check(request_id))
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"reloadRequired": mount.retiring, "sourceCleanupRequired": True}) from error
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True, "sourceCleanupRequired": True}) from error
+            except (RuntimeError, ValueError) as error:
+                if mount.retiring:
+                    raise RpcFault(-32020, "Connected Mini source cleanup did not settle its exact native owner",
+                        {"reloadRequired": True, "sourceCleanupRequired": True}) from error
+                if isinstance(error, ValueError):
+                    raise RpcFault(-32602, str(error)) from error
+                raise
         try:
             return apply_native_source_cleanup(brain, {key: value for key, value in params.items() if key != "storagePath"},
                 cancelled=self._request_cancel_check(request_id))
@@ -5927,12 +7409,14 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         del request_id
         if set(params) - {"brainId", "storagePath", "requestId", "operationId", "fenceSha256"}:
             raise RpcFault(-32602, "private unlearning begin contains unsupported fields")
-        brain = self._get(params, allow_load=False)
+        brain = self._loaded_unlearning_sources(params, begin=True)
         return begin_private_operation(self, brain, params.get("operationId"), params.get("fenceSha256"))
 
     def weight_clear_context(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         from omni_core.weight_programming import clear_weight_program_context, validate_context_clear_request
-        brain = self._get(params, allow_load=False)
+        existing = self.brains.get(self._brain_id(params))
+        mount = getattr(existing, "_mini_connected_mount", None)
+        brain = self._get(params, allow_load=False, allow_mini_connected=mount is not None)
         brain_id = brain.brain_id
         clean = {key: value for key, value in params.items() if key != "storagePath"}
         try:
@@ -5942,6 +7426,23 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         cancelled = self._request_cancel_check(request_id)
         if cancelled():
             raise RpcFault(-32800, "Private native context clear stopped before its boundary")
+        if mount is not None:
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+            self._require_pending_idle_output_settled(params, read_only=True)
+            try:
+                result = clear_weight_program_context(brain, clean, cancelled=cancelled)
+            except InterruptedError as error:
+                raise RpcFault(-32800, str(error), {"reloadRequired": mount.retiring}) from error
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except PermissionError as error:
+                raise RpcFault(-32021, str(error)) from error
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
+            self.notify("brain-mutated", brain_id=brain_id, progress=1.0,
+                message="Private unlearning attention boundary committed.",
+                data={"operationId": result["requestId"], "attentionEpoch": result["freshAttentionEpoch"]})
+            return result
         # Retained output is user data, not disposable context. Require its
         # existing delivery/discard workflow instead of deleting its files.
         with self._inline_lock:
@@ -5968,6 +7469,151 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self.notify("brain-mutated", brain_id=brain_id, progress=1.0,
             message="Private unlearning attention boundary committed.",
             data={"operationId": result["requestId"], "attentionEpoch": result["freshAttentionEpoch"]})
+        return result
+
+    def connected_mini_nap(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        """Explicit, loaded-only Nap over the original selected Connected Mini; no promotion."""
+        from omni_core.mini_connected_nap_evaluation import register_mini_connected_nap_evidence
+        from omni_core.mini_connected_nap_job import run_mini_connected_nap_job
+
+        fields = {"brainId", "storagePath", "jobId"}
+        registration = {"geometryHoldouts", "napDevelopment"}
+        if set(params) not in (fields, fields | registration) or not isinstance(params.get("jobId"), str) or \
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", params["jobId"]):
+            raise RpcFault(-32602, "Connected Mini Nap needs its exact job and both or neither registered evidence declarations")
+        brain = self._get(params, allow_load=False, allow_mini_connected=True)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if mount is None or brain.brain_id.startswith("sidechat-"):
+            raise RpcFault(-32602, "Connected Mini Nap requires its original ready loaded owner")
+        with self._observation_lock:
+            if any(session.brain_id == brain.brain_id for session in self._observation_sessions.values()):
+                raise RpcFault(-32021, "Stop live capture before Connected Mini Nap")
+        job_id = params["jobId"]
+        mount.require_checkpoint_authority(self, brain, job_id)
+        # This prepares a private candidate against the existing Root. The
+        # generic job helper would append unsealed events to its application
+        # SQLite, making an otherwise unchanged owner dirty for installation.
+        request_cancelled = self._request_cancel_check(request_id)
+        def progress(value, message):
+            if request_cancelled() or job_id in self.cancelled_jobs:
+                raise InterruptedError("Connected Mini Nap stopped")
+            self.notify("job-progress", brain_id=brain.brain_id, job_id=job_id, progress=value, message=message)
+        try:
+            progress(0., "Connected Mini Nap started")
+            with self._outer_learning_scope(brain, params, request_id, "evolution-proposal"), learning_phase(brain, "evolution-proposal"):
+                cancelled = brain._learning_cancel_check
+                if registration <= params.keys():
+                    progress(0.01, "Sealing the selected Nap development and protected evaluation files")
+                    register_mini_connected_nap_evidence(brain, job_id, params["geometryHoldouts"], params["napDevelopment"],
+                        cancelled=cancelled)
+                result = run_mini_connected_nap_job(brain, job_id, cancelled=cancelled, progress=progress)
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "connectedMiniNapCancelled": True}) from error
+        except RpcFault as error:
+            if error.code == -32800:
+                raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "connectedMiniNapCancelled": True}) from error
+            raise
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        self.notify("job-progress", brain_id=brain.brain_id, job_id=job_id, progress=1.,
+            message="Connected Mini Nap complete", data={"status": result["status"], "promoted": False})
+        return result
+
+    def connected_mini_factor(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        """Private direct factor evaluation on the exact warm format-9 owner only."""
+        from omni_core.mini_connected_factor_candidate import evaluate_mini_connected_factor_patch
+        from omni_core.mini_connected_layout import is_mini_connected_id
+
+        fields = {"brainId", "storagePath", "jobId", "weightPatch"}
+        if (set(params) not in (fields, fields | {"unlearningRecall"})
+                or not is_mini_connected_id(params.get("brainId")) or type(params.get("storagePath")) is not str
+                or "\0" in params["storagePath"] or not Path(params["storagePath"]).is_absolute()
+                or type(params.get("jobId")) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", params["jobId"])
+                or type(params.get("weightPatch")) is not dict):
+            raise RpcFault(-32602, "Connected Mini factor evaluation takes only its exact loaded owner, job and inspected weight patch")
+        brain = self._get(params, allow_load=False, allow_mini_connected=True)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if mount is None or brain.brain_id.startswith("sidechat-"):
+            raise RpcFault(-32021, "Connected Mini factor evaluation requires its original ready loaded owner")
+        job_id = params["jobId"]
+        request_cancelled = self._request_cancel_check(request_id)
+
+        def cancelled():
+            return request_cancelled() or job_id in self.cancelled_jobs
+
+        try:
+            if cancelled():
+                raise InterruptedError("Connected Mini factor evaluation stopped")
+            self._require_connected_mini_nap_quiet(brain.brain_id)
+            mount.require_checkpoint_authority(self, brain, job_id)
+            self.notify("job-progress", brain_id=brain.brain_id, job_id=job_id, progress=0.,
+                message="Evaluating the inspected Connected Mini factor in an isolated candidate")
+            # The native evaluator owns and retires its private arms. No
+            # generic job/event writer (or Nap registration) is entered here.
+            result = evaluate_mini_connected_factor_patch(brain, job_id, params["weightPatch"], cancelled=cancelled,
+                **({"unlearning_recall": params["unlearningRecall"]} if "unlearningRecall" in params else {}))
+        except (InterruptedError, CodecRuntimeCancelled, RpcFault) as error:
+            if ((isinstance(error, RpcFault) and error.code != -32800) or not cancelled()
+                    or getattr(error, "retirement_owner", None) is not None):
+                raise
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "connectedMiniFactorCancelled": True}) from error
+        except PermissionError as error:
+            raise RpcFault(-32021, str(error)) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        self.notify("job-progress", brain_id=brain.brain_id, job_id=job_id, progress=1.,
+            message="Connected Mini factor evaluation complete", data={"status": result["evaluation"]["status"], "promoted": False})
+        return result
+
+    def connected_mini_evolution(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.mini_connected_evolution import KINDS, propose_mini_connected_explicit_evolution
+        from omni_core.mini_connected_layout import is_mini_connected_id
+
+        fields = {"brainId", "storagePath", "jobId", "candidateKind", "texts", "epochs"}
+        latent = params.get("latentReplay") is True
+        additions = sum(key in params for key in ("depthLayers", "expertCount", "routerNeurons"))
+        if (not fields <= set(params) <= fields | {"learningRate", "latentReplay", "retainedSources", "depthLayers", "expertCount", "routerNeurons"}
+                or not is_mini_connected_id(params.get("brainId")) or type(params.get("storagePath")) is not str
+                or "\0" in params["storagePath"] or not Path(params["storagePath"]).is_absolute()
+                or type(params.get("jobId")) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", params["jobId"])
+                or params.get("candidateKind") not in KINDS or type(params.get("texts")) is not list or bool(params["texts"]) == latent
+                or "latentReplay" in params and not latent
+                or latent and ("learningRate" in params or "retainedSources" in params)
+                or additions != int(params.get("candidateKind") == "architecture")
+                or any(type(params[key]) is not int or not 0 < params[key] < (1 << 53)
+                    for key in ("depthLayers", "expertCount", "routerNeurons") if key in params)
+                or "retainedSources" in params and (type(params["retainedSources"]) is not list or not params["retainedSources"])
+                or type(params.get("epochs")) is not int or not 0 < params["epochs"] < (1 << 53)):
+            raise RpcFault(-32602, "Connected Mini Evolution takes only its exact loaded owner and explicit text or latent replay source")
+        brain = self._get(params, allow_load=False, allow_mini_connected=True)
+        if getattr(brain, "_mini_connected_mount", None) is None or brain.brain_id.startswith("sidechat-"):
+            raise RpcFault(-32021, "Connected Mini Evolution requires its original ready loaded owner")
+        job = params["jobId"]
+        request_cancelled = self._request_cancel_check(request_id)
+        def cancelled():
+            return request_cancelled() or job in self.cancelled_jobs
+        def progress(value, message):
+            if cancelled():
+                raise InterruptedError("Connected Mini explicit Evolution stopped")
+            self.notify("job-progress", brain_id=brain.brain_id, job_id=job, progress=value, message=message)
+        try:
+            self._require_connected_mini_nap_quiet(brain.brain_id)
+            progress(0., "Preparing the detached Connected Mini Evolution candidate")
+            result = propose_mini_connected_explicit_evolution(brain, job, params["candidateKind"], params["texts"], params["epochs"],
+                learning_rate=params.get("learningRate"), latent_replay=latent, retained_sources=params.get("retainedSources"),
+                depth_layers=params.get("depthLayers"), expert_count=params.get("expertCount"), router_neurons=params.get("routerNeurons"),
+                cancelled=cancelled, progress=progress)
+        except (InterruptedError, CodecRuntimeCancelled, RpcFault) as error:
+            if ((isinstance(error, RpcFault) and error.code != -32800) or not cancelled()
+                    or getattr(error, "retirement_owner", None) is not None):
+                raise
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True, "connectedMiniEvolutionCancelled": True}) from error
+        except PermissionError as error:
+            raise RpcFault(-32021, str(error)) from error
+        except ValueError as error:
+            raise RpcFault(-32602, str(error)) from error
+        self.notify("job-progress", brain_id=brain.brain_id, job_id=job, progress=1.,
+            message="Connected Mini explicit candidate evaluated", data={"status": result["status"], "promoted": False})
         return result
 
     def evolution_propose(
@@ -6145,6 +7791,184 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         result["runtimeCard"] = reloaded.runtime_card()
         return result
 
+    def prepare_mini_factor_install(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        """Saved-state evidence only, usable without a neural Load."""
+        from omni_core.mini_factor_installation import prepare_mini_factor_selection
+        from omni_core.offload import ResourcePolicy
+
+        if set(params) != {"brainId", "storagePath", "candidateId", "operationId", "operation"}:
+            raise RpcFault(-32602, "Mini factor preparation requires only its exact native candidate and operation")
+        brain_id = self._brain_id(params)
+        storage = self._storage(params, brain_id)
+        self._require_no_mini_connected_stage(storage)
+        loaded = self.brains.get(brain_id)
+        if loaded is not None and loaded.storage_path != storage:
+            raise RpcFault(-32602, "Mini factor preparation has another live owner storage")
+        policy = loaded.resource_policy if loaded is not None else ResourcePolicy(storage / "engine")
+        try:
+            return prepare_mini_factor_selection(storage, brain_id, params["candidateId"], params["operationId"], params["operation"],
+                policy=policy, cancelled=self._request_cancel_check(request_id))
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def install_mini_factor(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_factor_installation(params, request_id, reconcile=False)
+
+    def reconcile_mini_factor_install(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_factor_installation(params, request_id, reconcile=True)
+
+    def _run_mini_factor_installation(self, params, request_id, *, reconcile):
+        from omni_core.mini_factor_installation import MiniFactorInstallationUncertain, install_mini_factor_selection, reconcile_mini_factor_selection
+        from omni_core.offload import ResourcePolicy
+
+        if set(params) != {"brainId", "storagePath", "selection", "intentSha256"}:
+            raise RpcFault(-32602, "Mini cold factor installation requires only its exact selection and approval receipt")
+        brain_id = self._brain_id(params)
+        storage = self._storage(params, brain_id)
+        selection = params["selection"]
+        if type(selection) is not dict or selection.get("brainId") != brain_id:
+            raise RpcFault(-32602, "Mini cold factor selection belongs to another owner")
+        self._require_no_mini_connected_stage(storage)
+        self._require_mini_build_retired(brain_id)
+        self._require_pending_idle_output_settled(params)
+        if (brain_id in self.brains or brain_id in self._brain_leases
+                or brain_id in getattr(self, "_mini_primary_kv_retirements", ())
+                or brain_id in getattr(self, "_mini_connected_retirements", ())):
+            raise RpcFault(-32021, "Retire the original loaded Mini runtime before any factor installation")
+        lease, new = self._owner_lease(brain_id, storage)
+        if not new:
+            raise RpcFault(-32021, "Mini cold factor installation cannot borrow a retained runtime lease")
+        try:
+            if brain_id in self.brains:
+                raise RpcFault(-32021, "Mini factor installation cannot mutate its live decoder")
+            operate = reconcile_mini_factor_selection if reconcile else install_mini_factor_selection
+            return operate(lease, storage, selection, params["intentSha256"],
+                policy=ResourcePolicy(storage / "engine"), cancelled=self._request_cancel_check(request_id))
+        except MiniFactorInstallationUncertain as error:
+            raise RpcFault(-32020, str(error), {"miniFactorInstallationUncertain": True, "operationId": selection.get("operationId")}) from error
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except PermissionError as error:
+            raise RpcFault(-32021, str(error)) from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RpcFault(-32602, str(error)) from error
+        finally:
+            self._release_owner_lease(brain_id)
+
+    def _mini_connected_nap_install_storage(self, params, fields):
+        from omni_core.mini_connected_adoption import has_mini_connected_stage
+        from omni_core.mini_connected_layout import is_mini_connected_id
+
+        if (set(params) != fields or not is_mini_connected_id(params.get("brainId"))
+                or params["brainId"].startswith("sidechat-") or type(params.get("storagePath")) is not str
+                or not params["storagePath"] or "\0" in params["storagePath"] or not Path(params["storagePath"]).is_absolute()):
+            raise RpcFault(-32602, "Connected Mini Nap needs its exact managed owner, storage and closed wire")
+        brain_id = params["brainId"]
+        storage = self._storage(params, brain_id)
+        if storage.name != brain_id or not has_mini_connected_stage(storage):
+            raise RpcFault(-32021, "Connected Mini Nap installation needs its original native format-9 storage")
+        self._require_mini_build_retired(brain_id)
+        return brain_id, storage
+
+    def prepare_mini_connected_nap_install(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._prepare_mini_connected_install(params, request_id, factor=False)
+
+    def prepare_mini_connected_factor_install(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._prepare_mini_connected_install(params, request_id, factor=True)
+
+    def _prepare_mini_connected_install(self, params, request_id, *, factor):
+        from omni_core.mini_connected_nap_installation import prepare_mini_connected_nap_selection, prepare_mini_connected_factor_selection
+        from omni_core.offload import ResourcePolicy
+
+        brain_id, storage = self._mini_connected_nap_install_storage(params,
+            {"brainId", "storagePath", "candidateId", "manifestSha256", "operationId", "operation"})
+        loaded = self.brains.get(brain_id)
+        mount = getattr(loaded, "_mini_connected_mount", None)
+        if (brain_id in self._mini_connected_retirements or brain_id in self._mini_primary_kv_retirements
+                or loaded is not None and (mount is None or mount.retiring or loaded.storage_path != storage)):
+            raise RpcFault(-32021, "Connected Mini Nap preparation lost its original saved or warm owner")
+        if mount is not None:
+            mount.require_owner()
+        policy = loaded.resource_policy if loaded is not None else ResourcePolicy(storage / "engine", include_accelerator_memory=False)
+        try:
+            prepare = prepare_mini_connected_factor_selection if factor else prepare_mini_connected_nap_selection
+            selected = prepare(storage, brain_id, params["candidateId"], params["manifestSha256"],
+                params["operationId"], params["operation"], policy=policy, cancelled=self._request_cancel_check(request_id))
+            if mount is not None and selected["before"]["rootSha256"] != mount.root_sha256:
+                raise RpcFault(-32021, "Connected Mini Nap preparation cannot borrow another runtime's selected Root")
+            return selected
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except PermissionError as error:
+            raise RpcFault(-32021, str(error)) from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RpcFault(-32602, str(error)) from error
+
+    def install_mini_connected_nap(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_connected_nap_installation(params, request_id, reconcile=False)
+
+    def reconcile_mini_connected_nap(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_connected_nap_installation(params, request_id, reconcile=True)
+
+    def install_mini_connected_factor(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_connected_nap_installation(params, request_id, reconcile=False, factor=True)
+
+    def reconcile_mini_connected_factor(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        return self._run_mini_connected_nap_installation(params, request_id, reconcile=True, factor=True)
+
+    def _run_mini_connected_nap_installation(self, params, request_id, *, reconcile, factor=False):
+        from omni_core.mini_connected_nap_installation import (MiniConnectedNapInstallationUncertain,
+            install_mini_connected_nap_selection, reconcile_mini_connected_nap_selection,
+            install_mini_connected_factor_selection, reconcile_mini_connected_factor_selection)
+        from omni_core.offload import ResourcePolicy
+
+        brain_id, storage = self._mini_connected_nap_install_storage(params, {"brainId", "storagePath", "selection", "intentSha256"})
+        selection = params["selection"]
+        if type(selection) is not dict or selection.get("brainId") != brain_id:
+            raise RpcFault(-32602, "Connected Mini Nap selection belongs to another owner")
+
+        def require_cold(expected):
+            with self._brain_lease_guard:
+                if (brain_id in self.brains or brain_id in self._mini_connected_retirements
+                        or brain_id in self._mini_primary_kv_retirements or self._brain_leases.get(brain_id) is not expected):
+                    raise PermissionError("Retire the original Connected Mini runtime before installing or reconciling Nap")
+            self._require_connected_mini_nap_quiet(brain_id)
+
+        try:
+            require_cold(None)
+            lease, new = self._owner_lease(brain_id, storage)
+            if not new:
+                raise PermissionError("Connected Mini Nap cannot borrow another retained owner lease")
+            try:
+                if factor:
+                    operate = reconcile_mini_connected_factor_selection if reconcile else install_mini_connected_factor_selection
+                else:
+                    operate = reconcile_mini_connected_nap_selection if reconcile else install_mini_connected_nap_selection
+                return operate(lease, storage, selection, params["intentSha256"],
+                    policy=ResourcePolicy(storage / "engine", include_accelerator_memory=False),
+                    require_cold=lambda: require_cold(lease), cancelled=self._request_cancel_check(request_id))
+            finally:
+                try:
+                    with self._brain_lease_guard:
+                        if self._brain_leases.get(brain_id) is not lease:
+                            raise RuntimeError("Connected Mini Nap lost its original cold installation lease")
+                        self._release_owner_lease(brain_id)
+                    if lease.held:
+                        raise RuntimeError("Connected Mini Nap retained its original cold installation lease")
+                except (OSError, RuntimeError) as error:
+                    raise MiniConnectedNapInstallationUncertain("Connected Mini Nap cannot settle its original cold installation lease") from error
+        except MiniConnectedNapInstallationUncertain as error:
+            raise RpcFault(-32020, str(error), {("miniConnectedFactorInstallationUncertain" if factor else "miniConnectedNapInstallationUncertain"): True,
+                "operationId": selection.get("operationId")}) from error
+        except InterruptedError as error:
+            raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except PermissionError as error:
+            raise RpcFault(-32021, str(error)) from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RpcFault(-32602, str(error)) from error
+
     def export_ternary(
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
@@ -6165,6 +7989,24 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         operation_id = str(params.get("operationId", "")).strip()
         if not operation_id:
             raise RpcFault(-32602, "params.operationId is required")
+        brain_id = self._brain_id(params)
+        existing = self.brains.get(brain_id)
+        mount = getattr(existing, "_mini_connected_mount", None)
+        if mount is not None:
+            from omni_core.mini_connected_application import MiniConnectedPublicationUncertain
+
+            if self._storage(params, brain_id) != existing.storage_path:
+                raise RpcFault(-32602, "Connected Mini checkpoint names a different storage path")
+            try:
+                return mount.commit_checkpoint(self, existing, operation_id)
+            except MiniConnectedPublicationUncertain as error:
+                raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
+            except InterruptedError as error:
+                if self._cooperative_cancel.is_set():
+                    raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+                raise
+            except ValueError as error:
+                raise RpcFault(-32602, str(error)) from error
         brain = self._get(params)
         try:
             with self._outer_learning_scope(brain, params, request_id, "checkpoint"):
@@ -6342,6 +8184,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
     ) -> Dict[str, Any]:
         del params, request_id
         self.running = False
+        if self.worker_role == _MINI_REBIND_STAGE_ROLE:
+            return {"stopping": True}
         self._stop_device_reporting()
         self.shutdown_native_mcp_sampling()
         self._shutdown_inline_generations()
@@ -6349,14 +8193,46 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             self._observation_sessions.clear()
         for brain in list(self.brains.values()):
             brain.close()
+        for mount in getattr(self, "_mini_connected_retirements", {}).values():
+            mount.close()
+        getattr(self, "_mini_connected_retirements", {}).clear()
+        for pending in getattr(self, "_mini_primary_kv_retirements", {}).values():
+            pending.close()
+        getattr(self, "_mini_primary_kv_retirements", {}).clear()
         self.brains.clear()
         self._release_all_owner_leases()
         return {"stopping": True}
 
+    def _dispatch_mini_rebind_stage(self, method, params, request_id):
+        handler = self.methods.get(method)
+        if handler is None:
+            raise RpcFault(-32601, "method not found: %s" % method)
+        if method == _MINI_REBIND_STAGE_METHOD:
+            if type(request_id) is not str:
+                raise RpcFault(-32602, "Connected Mini identity staging needs its exact Main request ID")
+            with self._active_request_lock:
+                if self._active_request is not None:
+                    raise RpcFault(-32009, "This private staging Worker already has an active request")
+                self._cooperative_cancel.clear()
+                self._active_request = (method, request_id)
+            try:
+                with acceleration_scope(False):
+                    result = handler(params, request_id)
+            finally:
+                with self._active_request_lock:
+                    self._active_request = None
+                    self._cooperative_cancel.clear()
+        else:
+            if params:
+                raise RpcFault(-32602, "This private staging control accepts no arguments")
+            result = handler(params, request_id)
+        return {"jsonrpc": "2.0", "id": request_id, "result": result} if request_id is not None else None
+
     def dispatch(self, request: Any) -> Optional[Dict[str, Any]]:
+        stage_only = self.worker_role == _MINI_REBIND_STAGE_ROLE
         checkpoint_ram = isinstance(request, dict) and request.get("method") in (
             "best_work_checkpoint_ram_source", "best_work_checkpoint_review_ram")
-        if not checkpoint_ram:
+        if not checkpoint_ram and not stage_only:
             self._cleanup_expired_inline_generations()
         if not isinstance(request, dict):
             raise RpcFault(-32600, "request must be a JSON object")
@@ -6374,6 +8250,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         acceleration = request.get("accelerationEnabled", True)
         if type(acceleration) is not bool:
             raise RpcFault(-32600, "accelerationEnabled must be a boolean")
+        if stage_only:
+            if set(request) - {"jsonrpc", "id", "method", "params", "accelerationEnabled"}:
+                raise RpcFault(-32600, "Private staging does not accept native or control extensions")
+            return self._dispatch_mini_rebind_stage(method, params, request_id)
         if not acceleration and method in {
             "decoder_execution_capture_next", "decoder_execution_calibrate", "decoder_execution_apply",
             "cached_decoder_execution_arm", "native_operation_auto_arm",
@@ -6381,6 +8261,50 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32021, "Acceleration is off in Appearance → Performance.")
         params = dict(params)
         private_unlearning_token = params.pop("__unlearningOperationToken", None)
+        selected_id = self._brain_id(params, required=False)
+        mini_mount = getattr(self.brains.get(selected_id), "_mini_connected_mount", None)
+        mounted = mini_mount is not None
+        retiring = selected_id in getattr(self, "_mini_connected_retirements", ())
+        retained_mini = (mounted and mini_mount.checkpoint is not None
+            and "connectedExecution" in mini_mount.checkpoint.selected_root)
+        visual_stop = False
+        if (mounted or retiring) and method in {"stop_observation", "cancel_observation"}:
+            with self._observation_lock:
+                visual = self._observation_sessions.get(params.get("sessionId"))
+                stopped = self._mini_visual_stop_receipts.get(selected_id)
+                visual_stop = (visual is not None and visual.brain_id == selected_id
+                               and getattr(visual, "_mini_connected_visual", None) is not None
+                               or stopped is not None and stopped[1]["id"] == params.get("sessionId"))
+        if retained_mini and method not in {"load", "unload", "list", "health", "shutdown", "instance_status",
+                "suspend_instance", "stop_suspended_chat", "resume_chat", "best_work_checkpoint_ram_source",
+                "best_work_checkpoint_review_ram", "discard_spontaneous_output"} and not visual_stop:
+            raise RpcFault(-32021, "This Connected Mini has a Root-selected paused turn; no unrelated work may replace it.")
+        if mounted and method in {"weight_program", "weight_clear_context"} and private_unlearning_token is None:
+            raise RpcFault(-32021, "Connected Mini private weights require the original Main-issued unlearning request")
+        if mounted and method == "connected_mini_factor" and (("unlearningRecall" in params) != (private_unlearning_token is not None)):
+            raise RpcFault(-32021, "Connected Mini paired recall needs its exact Main-issued source grant and private operand together")
+        if self.worker_role == "neural" and method in {"connected_mini_factor", "connected_mini_evolution"} and not mounted:
+            raise RpcFault(-32021, "Connected Mini private candidate cannot Load or borrow another native owner")
+        if ((mounted or retiring) and method not in {"load", "unload", "list", "health", "shutdown", "instance_status", "suspend_instance", "discard_spontaneous_output"}
+                and not visual_stop
+                and not (mounted and not retiring and method == "checkpoint")
+                and not (retained_mini and not retiring and not mini_mount.retiring and method == "stop_suspended_chat")
+                and not (retained_mini and not retiring and not mini_mount.retiring and method in {
+                    "best_work_checkpoint_ram_source", "best_work_checkpoint_review_ram"})
+                and not (retained_mini and not retiring and not mini_mount.retiring and method == "resume_chat"
+                         and mini_mount.checkpoint.suspended_clock is not None)
+                and not (mounted and not retiring and not mini_mount.retiring and method == "side_chat_turn"
+                         and selected_id.startswith("sidechat-"))
+                and not (mounted and not retiring and not mini_mount.retiring and method in {
+                    "chat", "chat_receipt", "chat_result_delivery", "chat_result_delivery_receipt", "consolidate_chat_learning", "ingest",
+                    "app_observation_frontier", "admit_app_observation",
+                    "teach_fact", "apply_connected_mini_side_context", "start_observation", "observe_packet", "resolve_observation_control", "fresh_attention", "feedback",
+                    "generate_modality", "generate_neural_speech", "authorize_spontaneous_output", "learn_action_result", "weight_inspect", "connected_mini_nap", "idle_cycle",
+                    "prepare_mini_connected_nap_install", "prepare_mini_connected_factor_install", "connected_mini_factor", "connected_mini_evolution",
+                    "weight_unlearning_begin", "weight_unlearning_sources", "weight_unlearning_count_tokens",
+                    "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_program", "weight_clear_context"})):
+            from omni_core.mini_connected_adoption import MOUNT_ONLY
+            raise RpcFault(-32021, MOUNT_ONLY)
         handler = self.methods.get(method)
         if handler is None:
             raise RpcFault(-32601, "method not found: %s" % method)
@@ -6398,6 +8322,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "hardware_projection_profile",
             "load",
             "chat",
+            "chat_receipt",
             "resume_chat",
             "resume_inherited_chat",
             "consolidate_chat_learning",
@@ -6422,11 +8347,19 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             "discard_inherited_imagination_data",
             "idle_cycle",
             "steer_idle_speech",
-            "side_chat_turn", "side_chat_seal",
+            "side_chat_turn", "side_chat_seal", "apply_connected_mini_side_context",
             "train", "ingest", "checkpoint", "snapshot",
-            "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate",
+            "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate", "connected_mini_nap", "connected_mini_factor",
+            "connected_mini_evolution",
             "evolution.promote", "evolution_promote", "evolution.rollback", "evolution_rollback",
+            "prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install",
+            "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+            "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor",
         }
+        if mounted and method in {"observe_packet", "resolve_observation_control", "fresh_attention", "feedback"}:
+            cooperatively_cancellable = True
+        if method == "suspend_instance" and {"miniFactorInstallSelection", "miniConnectedNapInstallSelection", "miniConnectedFactorInstallSelection"} & params.keys():
+            cooperatively_cancellable = True
         if cooperatively_cancellable:
             self._cooperative_cancel.clear()
             with self._active_request_lock:
@@ -6440,18 +8373,27 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             }:
                 # Retained cursors are not quiescent placement migrations,
                 # but they still honor the SAME selected-allocation lock.
-                allocation = getattr(self._get(params), "_check_developmental_allocation", None)
+                retained_connected_resume = retained_mini and method == "resume_chat"
+                allocation = getattr(self._get(params, allow_mini_connected=retained_connected_resume),
+                    "_check_developmental_allocation", None)
                 if callable(allocation):
                     allocation(operation=method)
-            if self.worker_role == "neural" and method in {
+            if self.worker_role == "neural" and (mounted and method == "fresh_attention" or method in {
                 "chat", "consolidate_chat_learning", "learn_tool_route_outcome", "learn_capability_pack", "rebind_learning_source", "learn_action_result", "teach_fact",
                 "train", "ingest", "generate_modality", "generate_neural_speech", "idle_cycle", "feedback",
-                "observe_packet", "fresh_attention", "full_merge_activate_ingestion",
-                "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate",
+                "observe_packet", "full_merge_activate_ingestion",
+                "evolution.propose", "evolution_propose", "evolution.evaluate", "evolution_evaluate", "connected_mini_nap", "connected_mini_factor",
+                "connected_mini_evolution",
                 "evolution.promote", "evolution_promote", "evolution.rollback", "evolution_rollback",
-            }:
-                self._require_pending_idle_output_settled(params)
-                brain = self._get(params)
+            }):
+                if method in {"connected_mini_factor", "connected_mini_evolution"}:
+                    self._require_pending_idle_output_settled(params, read_only=True)
+                else:
+                    self._require_pending_idle_output_settled(params)
+                connected_mini_work = mounted and method in ("chat", "consolidate_chat_learning", "ingest", "teach_fact", "observe_packet", "fresh_attention", "feedback",
+                    "generate_modality", "generate_neural_speech", "learn_action_result", "connected_mini_nap", "connected_mini_factor",
+                    "connected_mini_evolution", "idle_cycle")
+                brain = self._get(params, allow_mini_connected=connected_mini_work)
                 if method != "idle_cycle":
                     from omni_core.idle_speech import require_idle_mutation_allowed, IdleSpeechConflictError
                     from omni_core.idle_output_custody import IdleOutputDeliveryPending
@@ -6461,19 +8403,50 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                         raise RpcFault(-32021, str(error), error.data) from error
                 from omni_core.connected_execution import require_joint_mutation_allowed
                 require_joint_mutation_allowed(brain, operation=method)
-                prepare = getattr(brain, "prepare_native_execution", None)
-                if callable(prepare):
-                    prepare(operation=method, quiescent=True)
+                if connected_mini_work:
+                    # The loaded format-9 native mount already has its exact
+                    # immutable CPU placement and two original shared pagers.
+                    mini_mount.require_owner()
+                    mini_mount.request.plan.require(brain.storage_path)
+                else:
+                    prepare = getattr(brain, "prepare_native_execution", None)
+                    if callable(prepare):
+                        prepare(operation=method, quiescent=True)
             gateway = getattr(self, "_codec_gateway", None)
             loaded = getattr(self, "brains", {}).get(str(params.get("brainId", "")))
             policy = getattr(loaded, "resource_policy", None)
             # Both selected-Start RPCs are metadata-only. A new watchdog
             # would itself sample/reconcile the original RAM lease cohort.
             active = None if checkpoint_ram else getattr(policy, "active_operation", None)
+            capture_stop = None
+            if mounted and method == "observe_packet" and params.get("modality") == "audio" and type(params.get("sessionId")) is str:
+                with self._observation_lock:
+                    capture = self._observation_sessions.get(params["sessionId"])
+                    if capture is not None and capture.brain_id == selected_id and getattr(capture, "_mini_connected_visual", None) is not None:
+                        capture_stop = capture.retired.is_set
+            def codec_cancelled():
+                return (self._cooperative_cancel.is_set() or bool(owner.job_id and owner.job_id in self.cancelled_jobs)
+                        or capture_stop is not None and capture_stop())
             with (active(method) if callable(active) else nullcontext()), owned_request_path(loaded, method, correlated_id), \
-                    (gateway.scope(owner, lambda: self._cooperative_cancel.is_set() or bool(owner.job_id and owner.job_id in self.cancelled_jobs)) if gateway else nullcontext()):
+                    (gateway.scope(owner, codec_cancelled) if gateway else nullcontext()):
                 # Fetch after extension activation, so a scoped patch to the
                 # actual method table controls this request too.
+                solo_mini = not mounted and getattr(loaded, "_mini_native_host", None) is not None
+                if self.worker_role == "neural" and (mounted or solo_mini) and method == "chat" and acceleration_enabled():
+                    cancelled = self._request_cancel_check(correlated_id)
+                    try:
+                        if mounted:
+                            from omni_core.mini_connected_cpu_acceleration import mini_connected_cpu_execution
+                            execution = mini_connected_cpu_execution(loaded.decoder, cancelled=cancelled)
+                        else:
+                            from omni_core.mini_solo_metal_acceleration import mini_solo_projection_execution
+                            execution = mini_solo_projection_execution(loaded, cancelled=cancelled)
+                        with execution:
+                            return self.methods[method](params, correlated_id or None)
+                    except InterruptedError as error:
+                        if cancelled():
+                            raise ChatGenerationCancelled("Mini chat stopped at its owned execution boundary") from error
+                        raise
                 return self.methods[method](params, correlated_id or None)
         from omni_core.ultra_complete_abort import CompleteEnclosingAbortAcknowledged
         from omni_core.unlearning_fence import SourceCleanupRequired
@@ -6481,7 +8454,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             from omni_core.unlearning_private import private_operation_request
             with acceleration_scope(acceleration), private_operation_request(self, private_unlearning_token, method, params):
                 loaded = self.brains.get(str(params.get("brainId", "")))
-                if loaded is not None and method not in {"health", "shutdown", "cancel", "weight_program", "weight_inspect",
+                if mounted and method not in {"load", "unload", "suspend_instance", "instance_status", "health", "list", "shutdown",
+                        "stop_suspended_chat", "stop_observation", "cancel_observation", "weight_unlearning_begin", "weight_unlearning_sources",
+                        "weight_unlearning_count_tokens", "weight_unlearning_prepare_sources", "weight_unlearning_apply"}:
+                    from omni_core.unlearning_fence import reject_source
+                    reject_source(loaded, turn_ids=tuple(value for value in (params.get("turnId"), params.get("streamId")) if isinstance(value, str) and value))
+                if loaded is not None and not mounted and method not in {"health", "shutdown", "cancel", "weight_program", "weight_inspect",
                         "weight_clear_context", "weight_unlearning_begin", "weight_unlearning_sources", "weight_unlearning_count_tokens",
                         "weight_unlearning_prepare_sources", "weight_unlearning_apply", "evolution.list", "evolution_list"}:
                     from omni_core.unlearning_fence import require_brain_source_fence
@@ -6501,6 +8479,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32800, str(error), {"codecRuntimeCancelled": True, "safeBoundary": True}) from error
         except ChatGenerationCancelled as error:
             raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+        except InterruptedError as error:
+            if method == "suspend_instance" and {"miniConnectedNapInstallSelection", "miniConnectedFactorInstallSelection"} & params.keys():
+                raise RpcFault(-32800, str(error), {"cancelled": True, "safeBoundary": True}) from error
+            raise
         except NeuralStateResourcePause as error:
             # Includes admission before the method body. Preserve the exact
             # recoverable status for Main/UI; never downgrade this to a generic
@@ -6581,7 +8563,8 @@ def _available_memory_bytes() -> Optional[int]:
 
 def main() -> int:
     from omni_core.jsonl_span_runtime import initialize_at_worker_startup
-    if initialize_at_worker_startup() and getattr(sys, "frozen", False) is True and sys.version_info[:3] == (3, 11, 9):
+    if (not _MINI_REBIND_STAGE_LAUNCH and initialize_at_worker_startup()
+            and getattr(sys, "frozen", False) is True and sys.version_info[:3] == (3, 11, 9)):
         # Capture the optional receipt definitions on the stock worker, not
         # on the first image request after user code has had a chance to run.
         from omni_core import standard_image_source_read as _image_source_read  # noqa: F401
@@ -6605,14 +8588,15 @@ def main() -> int:
         serve_worker_stdio(worker, ProtocolLineReader(sys.stdin.buffer.fileno()), Worker._send,
                            _available_memory_bytes, RpcFault)
     finally:
-        worker._stop_device_reporting()
-        for brain in worker.brains.values():
-            try:
-                brain.close()
-            except Exception:
-                pass
-        worker._shutdown_inline_generations()
-        worker._release_all_owner_leases()
+        if worker.worker_role != _MINI_REBIND_STAGE_ROLE:
+            worker._stop_device_reporting()
+            for brain in worker.brains.values():
+                try:
+                    brain.close()
+                except Exception:
+                    pass
+            worker._shutdown_inline_generations()
+            worker._release_all_owner_leases()
     return 0
 
 

@@ -63,7 +63,7 @@ describe("native companion Back source boundaries", () => {
   });
 
   it("retains native popup/picker ownership and unregisters only its Activity callback on destruction", () => {
-    expect(activity).toContain("startActivityForResult(intent, EXPERIENCE_REQUEST)");
+    expect(body(activity, "private fun chooseExperience")).toContain("startActivityForResult(intent, if (taskOnly) ATTACHMENT_REQUEST else EXPERIENCE_REQUEST)");
     expect(activity).not.toMatch(/override fun dispatchKeyEvent|override fun onKeyDown/);
     expect(body(activity, "override fun onDestroy")).toContain("Api33Back.unregister(this, it)");
     expect(body(activity, "private fun handleCompanionBack")).not.toContain("onDestroy");

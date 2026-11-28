@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, opendir, realpath, rename, rm } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstat, mkdir, open, opendir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { PortableFile } from "../shared/portableWorkspace";
 import type { DiskSpaceTelemetry } from "../shared/types";
 
@@ -12,23 +12,29 @@ export function portableRelative(value: string): string {
   if (!value || isAbsolute(value) || value.includes("\\") || value.includes("\0") || value.split("/").some(part => !part || part === "." || part === ".." || part.includes(":"))) throw new Error("Unsafe portable relative path."); return value;
 }
 export async function portableExists(path: string): Promise<boolean> { try { await lstat(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; } }
-function signature(info: BigIntStats): string { return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":"); }
-async function inside(root: string, path: string): Promise<void> {
-  const rel = relative(await realpath(root), await realpath(path)); if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new Error("Portable file escaped its selected root.");
+function signature(info: BigIntStats): string { return [info.dev, info.ino, info.size, info.mode, info.mtimeNs, info.ctimeNs].join(":"); }
+export function portableContains(root: string, path: string): boolean {
+  const rel = relative(root, path); return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
-export async function* portableFiles(root: string, prefix = ""): AsyncGenerator<string> {
+async function inside(root: string, path: string): Promise<string> {
+  const base = await realpath(root), actual = await realpath(path);
+  if (actual === base || !portableContains(base, actual)) throw new Error("Portable file escaped its selected root.");
+  return relative(base, actual).split(sep).join("/");
+}
+export async function* portableFiles(root: string, prefix = "", allowRuntimeLink?: (name: string) => boolean): AsyncGenerator<string> {
   const directory = join(root, ...prefix.split("/").filter(Boolean)), info = await lstat(directory);
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Portable source directory must not be a link.");
   for await (const item of await opendir(directory)) {
     const name = prefix ? `${prefix}/${item.name}` : item.name; portableRelative(name);
-    if (item.isSymbolicLink() || !item.isFile() && !item.isDirectory()) throw new Error(`Unsupported portable source ${name}.`);
-    if (item.isDirectory()) yield* portableFiles(root, name); else yield name;
+    if (item.isSymbolicLink() ? !allowRuntimeLink?.(name) : !item.isFile() && !item.isDirectory()) throw new Error(`Unsupported portable source ${name}.`);
+    if (item.isDirectory()) yield* portableFiles(root, name, allowRuntimeLink); else yield name;
   }
 }
 /** Exact-FD streaming custody; neither a symlink nor an after-await replacement is copied as trusted data. */
-export async function portableFile(root: string, name: string, hooks: PortableIoHooks, destination?: string): Promise<PortableFile> {
+export async function portableFile(root: string, name: string, hooks: PortableIoHooks, destination?: string, preserveMode = false): Promise<PortableFile> {
   portableRelative(name); const path = join(root, ...name.split("/")); await inside(root, path);
   const before = await lstat(path, { bigint: true }); if (!before.isFile() || before.isSymbolicLink() || before.size < 0n || before.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Portable payload is not a regular representable file.");
+  if (preserveMode && before.mode & 0o7000n) throw new Error("Portable runtime files cannot carry privileged mode bits.");
   const sourceBytes = Number(before.size);
   hooks.signal?.throwIfAborted(); hooks.admit(PAGE * 2); const source = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   let output: Awaited<ReturnType<typeof open>> | undefined;
@@ -50,8 +56,29 @@ export async function portableFile(root: string, name: string, hooks: PortableIo
     }
     await inside(root, path);
     if (offset !== sourceBytes || signature(await source.stat({ bigint: true })) !== signature(before) || signature(await lstat(path, { bigint: true })) !== signature(before)) throw new Error("Portable source identity changed while transferring.");
-    await output?.sync(); return { path: name, bytes: offset, sha256: digest.digest("hex") };
+    const mode = Number(before.mode & 0o777n);
+    if (preserveMode) await output?.chmod(mode);
+    await output?.sync(); return { path: name, bytes: offset, sha256: digest.digest("hex"), ...(preserveMode ? { mode } : {}) };
   } finally { await output?.close(); await source.close(); }
+}
+/** Copy declared native links as links, never as bytes from their targets. */
+export async function portableRuntimeFile(root: string, name: string, hooks: PortableIoHooks, destination?: string, allowLinkTarget?: (path: string) => boolean): Promise<PortableFile> {
+  const path = join(root, ...portableRelative(name).split("/"));
+  const before = await lstat(path, { bigint: true });
+  if (!before.isSymbolicLink()) return portableFile(root, name, hooks, destination, true);
+  const target = await readlink(path);
+  if (isAbsolute(target) || target.includes("\\") || !portableContains(root, resolve(dirname(path), target))) throw new Error(`Portable runtime link escapes its selected application: ${name}.`);
+  // Be explicit about both the lexical target and resolution through any other
+  // contained links (Electron Framework Versions/Current, PyInstaller aliases).
+  const relativeTarget = await inside(root, path);
+  if (allowLinkTarget && !allowLinkTarget(relativeTarget)) throw new Error(`Portable link target is outside the copied runtime inventory: ${name}.`);
+  const bytes = Buffer.from(target); hooks.admit(bytes.length + PAGE); hooks.signal?.throwIfAborted();
+  if (signature(await lstat(path, { bigint: true })) !== signature(before) || await readlink(path) !== target) throw new Error("Portable runtime link identity changed during transfer.");
+  if (destination) {
+    await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+    await symlink(target, destination);
+  }
+  return { path: name, bytes: bytes.length, sha256: portableSha256(bytes), kind: "symlink" };
 }
 export async function portableReadJson<T>(root: string, name: string, hooks: PortableIoHooks, expected?: PortableFile): Promise<T> {
   const verified = await portableFile(root, name, hooks); if (expected && (verified.sha256 !== expected.sha256 || verified.bytes !== expected.bytes || verified.path !== expected.path)) throw new Error("Portable JSON checksum differs from its manifest.");
@@ -84,7 +111,8 @@ export async function portableOwnsDirectory(path: string, identity: PortableDire
 }
 /** mkdir is the no-overwrite CAS. The runnable/visible commit file moves last. */
 export async function publishPortableDirectory(stage: string, destination: string, commitFile: string, hooks: PortableIoHooks,
-  persistOwner: (identity: PortableDirectoryIdentity) => Promise<void>, retained?: PortableDirectoryIdentity, expectedTreeSha256?: string): Promise<PortableDirectoryIdentity> {
+  persistOwner: (identity: PortableDirectoryIdentity) => Promise<void>, retained?: PortableDirectoryIdentity, expectedTreeSha256?: string,
+  runtimeEntry?: (name: string) => boolean): Promise<PortableDirectoryIdentity> {
   portableRelative(commitFile); if (commitFile.includes("/")) throw new Error("Portable commit must be a top-level file.");
   let owner = retained;
   if (!owner) { await mkdir(destination, { recursive: false, mode: 0o700 }); owner = await portableDirectoryIdentity(destination); await persistOwner(owner); }
@@ -92,9 +120,9 @@ export async function publishPortableDirectory(stage: string, destination: strin
   if (retained) {
     if (!expectedTreeSha256) throw new Error("Interrupted portable publication has no prepared content hash.");
     const combined = new Map<string, PortableFile>();
-    for (const root of [stage, destination]) if (await portableExists(root)) for await (const name of portableFiles(root)) {
+    for (const root of [stage, destination]) if (await portableExists(root)) for await (const name of portableFiles(root, "", runtimeEntry)) {
       if (combined.has(name)) throw new Error("Interrupted portable publication has ambiguous duplicate files.");
-      hooks.admit((combined.size + 1) * 256); combined.set(name, await portableFile(root, name, hooks));
+      hooks.admit((combined.size + 1) * 256); combined.set(name, await (runtimeEntry?.(name) ? portableRuntimeFile : portableFile)(root, name, hooks));
     }
     if (portableSha256(JSON.stringify([...combined.values()].sort((a, b) => a.path.localeCompare(b.path)))) !== expectedTreeSha256) throw new Error("Interrupted portable publication differs from its exact prepared content.");
   }

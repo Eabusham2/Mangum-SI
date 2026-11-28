@@ -106,6 +106,12 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** Reproduce only the stock successful-observation DATA bytes from a sealed
+ * host result; this is not an inbox offer or proof of native consumption. */
+export function completedChatToolObservationPayload(output: unknown): string {
+  return canonicalJson({ outputPresent: true, output });
+}
+
 /** Actual host receipt/output only. No answer snippets, prompts or new rows. */
 export function createChatToolObservation(
   brainId: string, turnId: string, event: ActionEvent, output: unknown,

@@ -34,7 +34,7 @@ def native_update_receipt(record, targets):
 
 class NapObservationClock:
     def __init__(self, brain, targets, groups, *, clock_id, role, learning_rate, cancelled=None):
-        require_nap_core_targets(brain, targets)
+        self._require_targets(brain, targets)
         if (role not in {"candidate", "teacher", "trial"} or type(clock_id) is not str or not clock_id
                 or type(learning_rate) not in (int, float) or not math.isfinite(learning_rate) or learning_rate <= 0):
             raise ValueError("Nap needs an explicit owned operation clock and positive native rate")
@@ -67,12 +67,26 @@ class NapObservationClock:
     def _retain(self, size, purpose):
         self._leases.append(self.brain.resource_policy.reserve_ram(size, purpose))
 
+    def _require_targets(self, brain, targets):
+        require_nap_core_targets(brain, targets)
+
+    def _source_guard(self):
+        require_brain_source_fence(self.brain)
+
+    def _window(self, targets):
+        return _make_window(self.brain, tuple(projection for _path, projection in targets),
+            self.learning_rate, self.cancelled)
+
+    def _capture(self, loss_fn):
+        return nap_gradient_step(self.brain, tuple(projection for _path, projection in self.allowed_targets),
+            loss_fn, apply=False, learning_rate=self.learning_rate, cancelled=self.cancelled)
+
     def _guard(self):
         if self._closed or self._finished or self._failed:
             raise RuntimeError("Nap operation clock is no longer writable")
         if self.cancelled is not None and self.cancelled(): raise InterruptedError("Nap clock stopped before its next effect")
-        require_brain_source_fence(self.brain)
-        require_nap_core_targets(self.brain, self.targets)
+        self._source_guard()
+        self._require_targets(self.brain, self.targets)
 
     def _group_targets(self, group):
         return tuple(self.targets[index] for index in group["targetIndices"])
@@ -93,11 +107,9 @@ class NapObservationClock:
             for group in self.groups:
                 key = group["groupId"]
                 if key not in self._windows:
-                    self._windows[key] = _make_window(self.brain,
-                        tuple(projection for _path, projection in self._group_targets(group)), self.learning_rate, self.cancelled)
+                    self._windows[key] = self._window(self._group_targets(group))
                     self._pending[key] = []
-            with nap_gradient_step(self.brain, tuple(projection for _path, projection in self.allowed_targets),
-                    loss_fn, apply=False, learning_rate=self.learning_rate, cancelled=self.cancelled) as capture:
+            with self._capture(loss_fn) as capture:
                 if expected_policy_source_sha256 is not None and capture.source_sha256 != expected_policy_source_sha256:
                     raise RuntimeError("Nap sampled policy changed before its actual native derivative capture")
                 contributions, identity = [], None

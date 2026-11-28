@@ -17,9 +17,20 @@ export interface NativeToolIntentClaim {
   executionId: string;
   intentSha256: string;
 }
+export interface UnresolvedNativeToolIntent {
+  readonly binding: NativeToolIntentBinding;
+  readonly executionId: string;
+  readonly intentSha256: string;
+  readonly startedAt: string;
+}
 const safeId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 const sha = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 const originalIntentReceipts = new WeakMap<ToolInvocation, Map<string, Readonly<{ path: string; sha256: string }>>>();
+const unresolvedIntentReads = new WeakSet<UnresolvedNativeToolIntent>();
+
+export function requireReadUnresolvedNativeToolIntent(intent: UnresolvedNativeToolIntent): void {
+  if (!unresolvedIntentReads.has(intent)) throw new Error("Native recovery needs the actual previously authorized Main intent.");
+}
 
 /** Original immutable bytes only, not effect permission. A JSON-equivalent
  * invocation/id/path cannot recreate the actual writer's weak identity. */
@@ -94,9 +105,9 @@ async function readOwnedIntent(path: string, admit: (bytes: number) => Promise<v
   } finally { await file.close(); }
 }
 
-/** No terminal outcome is not proof that a previously authorized effect never ran. */
-export async function requireNoUnresolvedNativeToolIntent(brainDirectory: string, invocation: ToolInvocation,
-  owner: NativeToolEffectOwner, admit: (bytes: number) => Promise<void>): Promise<void> {
+/** Read the real original intent, not effect permission or proof of execution. */
+export async function readUnresolvedNativeToolIntent(brainDirectory: string, invocation: ToolInvocation,
+  owner: NativeToolEffectOwner, admit: (bytes: number) => Promise<void>): Promise<UnresolvedNativeToolIntent | undefined> {
   if (owner.brainId !== invocation.brainId) throw new Error("Native intent lookup belongs to another brain.");
   const id = nativeToolExecutionIdentity(owner), root = await realpath(brainDirectory);
   if (basename(root) !== owner.brainId || (await lstat(brainDirectory)).isSymbolicLink()) throw new Error("Native intent brain owner is unsafe.");
@@ -123,11 +134,24 @@ export async function requireNoUnresolvedNativeToolIntent(brainDirectory: string
   const actualBinding = checkedNativeToolIntentBinding(actual.nativeEffect);
   if (actual.id !== claim.executionId || actual.nativeClaim !== undefined || actual.brainId !== owner.brainId ||
       actual.format !== receipt.format || actual.formatVersion !== receipt.formatVersion || actual.state !== receipt.state ||
+      actual.toolId !== invocation.toolId || actual.action !== invocation.action || typeof actual.startedAt !== "string" ||
       Object.entries(binding).some(([key, value]) => (actualBinding as unknown as Record<string, unknown>)[key] !== value)) {
     throw new Error("Native intent claim differs from its actual execution; the effect will not be repeated.");
   }
   if (binding.invocationSha256 !== nativeToolInvocationSha256(invocation)) throw new Error("An unresolved native effect changed its operands; it will not be repeated.");
-  throw new Error("This native effect has a durable authorized intent but no confirmed terminal outcome. Its execution is uncertain and will not be dispatched again.");
+  const intent = Object.freeze({ binding, executionId: claim.executionId, intentSha256: claim.intentSha256, startedAt: actual.startedAt });
+  unresolvedIntentReads.add(intent);
+  return intent;
+}
+
+export function unresolvedNativeToolIntentError(): Error {
+  return new Error("This native effect has a durable authorized intent but no confirmed terminal outcome. Its execution is uncertain and will not be dispatched again.");
+}
+
+/** No terminal outcome is not proof that a previously authorized effect never ran. */
+export async function requireNoUnresolvedNativeToolIntent(brainDirectory: string, invocation: ToolInvocation,
+  owner: NativeToolEffectOwner, admit: (bytes: number) => Promise<void>): Promise<void> {
+  if (await readUnresolvedNativeToolIntent(brainDirectory, invocation, owner, admit)) throw unresolvedNativeToolIntentError();
 }
 
 /** Immutable operational intent, independent of the live neural checkpoint. */

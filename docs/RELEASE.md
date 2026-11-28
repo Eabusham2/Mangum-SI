@@ -62,12 +62,40 @@ The six desktop labels are listed in GitHub's current
 [hosted-runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 Each job records its actual platform and architecture in its package evidence.
 Windows ARM64 uses a native Electron shell and the explicitly labeled x64
-PyTorch worker through Windows 11 emulation. PyTorch and PyInstaller now provide
-Windows ARM64 builds, but the complete reviewed worker dependency set does not: required
-binary wheels including `pyarrow` and `imageio-ffmpeg` remain unavailable.
-The worker can move to native ARM64 only after the full binary-only dependency
-probe and packaged-runtime smoke pass, not merely when the core tensor wheel
-exists.
+worker through Windows 11 emulation. The pinned CPython 3.11.9, PyTorch, and
+PyInstaller all have official ARM64 builds; the **exact current lock** does not
+have a self-contained ARM64 equivalent. The November 27, 2026 index check found
+no compatible wheel for `pyarrow==22.0.0`, `numpy==2.2.6`,
+`ijson==3.4.0.post0`, or `imageio-ffmpeg==0.6.0`. The universal
+`soundfile==0.13.1` wheel does not bundle the required ARM64 libsndfile DLL.
+
+Newer official builds list ARM64 wheels for [NumPy 2.4.6](https://pypi.org/project/numpy/2.4.6/#files),
+[ijson 3.6.0](https://pypi.org/project/ijson/3.6.0/#files),
+[imageio-ffmpeg 0.8.2](https://pypi.org/project/imageio-ffmpeg/0.8.2/#files),
+and [SoundFile 0.14.0](https://pypi.org/project/soundfile/0.14.0/#files).
+These are candidates, not reviewed Omni pins. [PyArrow 26.0.1](https://pypi.org/project/pyarrow/26.0.1/#files)
+does not list a Windows ARM64 wheel either; the [upstream support issue](https://github.com/apache/arrow/issues/47195)
+tracks the gap. Wheel availability does not change the policy of excluding the
+FFmpeg executable shipped in the imageio-ffmpeg wheel.
+
+To repeat the metadata check, run this with Python and the existing `packaging`
+library (it can run from any OS):
+
+```sh
+python -B scripts/qualify-windows-worker-dependencies.py
+```
+
+It reads the default Windows lock and queries official PyPI/PyTorch metadata
+for that exact CPython version. It does not download or install wheels, change
+the lock, inspect binaries, or qualify a worker. Zero exit means the metadata
+queries succeeded, not that ARM64 is supported. To change the release target,
+review the full hash-locked ARM64 dependency closure, then build and smoke-test
+the installed native worker, including Arrow/Parquet and audio/video paths.
+The x64 Windows-on-Arm CUDA sidecar cannot be carried into an ARM64 worker;
+the native rollout would also have to qualify an equivalent acceleration route.
+
+For the separate source-to-wheel lane that can produce and exercise a candidate
+ARM64 dependency runtime, see [Windows ARM64 native qualification](v2/windows-arm64-native-qualification.md).
 
 The Intel macOS runtime remains on PyTorch 2.2.2, the last native Intel wheel.
 Transformers, Accelerate, Tokenizers, and the retired external-foundation loader
@@ -92,7 +120,7 @@ versions or installed distributions that differ from it.
 
 macOS Intel additionally pins NumPy 1.26.4 and PyArrow 17.0.0 because newer
 reviewed releases no longer publish the required Intel CPython 3.11 wheel.
-Linux and Windows locks select the `2.10.0+cpu` Torch wheels from PyTorch's CPU
+The default Linux and Windows locks select `2.10.0+cpu` from PyTorch's CPU
 index; macOS locks select their native Torch wheels from PyPI. Hash checking
 applies to both indexes.
 
@@ -103,6 +131,107 @@ process loads the built library, verifies its ABI and required exports, and exit
 before the library is adopted. The worker health check also verifies its packed
 library. These checks do not create a brain or run neural training.
 
+### Windows encoded microphone checks
+
+Windows CI and stable-release jobs require
+`python -I scripts/run-windows-live-audio-tests.py` after installing the CPU
+worker lock. The synthetic WebM/Opus clip goes through a real fixture FFmpeg
+and Win32 subprocess pipes; the test checks the full decoded PCM and tail,
+exact codec reuse, deadline retirement, and refusal of incomplete input. A
+skipped case fails the gate. The ARM64 job uses its x64 Python worker under
+Windows emulation. This check uses no brain, renderer, or microphone and does
+not validate the packaged app or the provisioned production FFmpeg download.
+
+Optional physical acceptance, on a Windows machine with an existing
+audio-capable, disposable Connected Mini test instance and a consenting
+operator. Neural capture updates the test instance.
+
+1. In **Camera & screen**, choose **Microphone → Neural → Stream**, then press
+   **Start** and grant access. Use a short, non-sensitive sound. If prompted,
+   approve the app-managed verified codec; a PATH FFmpeg alone does not
+   qualify this session. Wait for **Accepted** under **Quality, snapshots &
+   activity** to increase while Chat is idle.
+2. Without restarting capture, send an ordinary chat message and check that
+   a complete clip pauses the active reply. Select **Resume** and verify that
+   the same reply continues. A reply that finishes before a clip arrives is
+   inconclusive.
+3. Press **Stop** and confirm that the capture status turns off and Windows's
+   microphone-use indicator clears. Record the app version, OS and worker
+   architecture, and outcomes; do not retain or share audio.
+
+### Mini CUDA in standard Windows and Linux desktop packages
+
+The normal Windows x64 and Linux x64/ARM64 CI and stable-release jobs build a
+small direct Mini CUDA library from the checked-in kernel using the [pinned
+NVIDIA CUDA 12.8 Update 1 compiler and runtime archives](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json).
+On Linux ARM64, the native Ubuntu runner uses NVIDIA's `linux-sbsa` archives.
+For Windows ARM64, a Windows x64 build job compiles the RTX Spark sidecar
+with NVIDIA CUDA 13.4.3. The ARM64 shell uses the existing emulated x64 worker,
+so the sidecar is also x64. RTX Spark needs a compatible NVIDIA Windows driver.
+The CUDA Runtime is linked into that library. The installer keeps the original
+CPU Torch worker; it does not bundle CUDA Torch, the toolkit, or a GPU driver.
+The package carries the same sealed library and manifest in the frozen and
+source worker trees, plus the supplied NVIDIA license. The Windows ZIP and
+NSIS install, and the Linux AppImage, DEB, and tarball, must all verify these
+bytes before an official release can publish. macOS is unchanged.
+
+End users do not build the kernel or install the CUDA Toolkit. This path is
+only for Mini Chat projections: it runs beside CPU Torch, identifies the
+NVIDIA device by CUDA UUID, and uses NVIDIA's driver-supplied NVML to measure
+dedicated capacity. On Linux, explicitly driver-identified integrated devices
+such as [DGX Spark](https://docs.nvidia.com/dgx/dgx-spark/hardware.html) use
+measured host availability and a lease in the existing system RAM pool. On
+[RTX Spark](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html),
+Mini also checks the live WDDM local budget of the exact CUDA adapter and
+charges it to the same host RAM pool. GPU execution needs a compatible driver,
+admitted memory, and successful exactness and timing checks; otherwise Mini
+keeps CPU execution. The CUDA 12.8 builds cover Pascal through Blackwell and
+include a PTX fallback. The separate RTX Spark sidecar targets SM 12.1.
+These are build targets, not physically validated devices:
+artifact checks and worker-health smoke do not establish GPU correctness or speed.
+
+### Mini Vulkan in standard Windows and Linux packages
+
+Packaging installs build-time shader inputs and compiles the Mini Vulkan
+bridge for the actual worker architecture. Smoke checks verify the exact
+compiled bridge and shader in both the packaged source and frozen worker.
+The Vulkan loader and GPU driver come from the host, not the installer.
+Windows ARM64 uses its x64 worker and requires a driver that can load Vulkan
+for that worker. A Vulkan implementation without a compatible compute queue
+and measurable physical memory remains CPU-only for Mini.
+
+### Optional developer CUDA-Torch worker
+
+The standalone worker builders still default to CPU Torch. For a source build on
+native Linux x86_64 or Windows x64, set `OMNI_ENGINE_BUILD_PROFILE=cuda128`
+before invoking the existing worker builder. Use the same platform-specific
+CPython patch as above, a separate Python environment, a CUDA 12.8 Toolkit
+with `nvcc` and its host compiler, and the toolkit's normal build-time library
+search path. The worker builders replace their repository-local `engine-dist`
+and `.engine-build` directories as usual.
+
+```sh
+OMNI_ENGINE_BUILD_PROFILE=cuda128 OMNI_BUILD_PYTHON=python3.11 bash scripts/build-engine-posix.sh linux
+```
+
+```powershell
+$env:OMNI_ENGINE_BUILD_PROFILE = "cuda128"
+.\scripts\build-engine.ps1 -Python python
+```
+
+This selects the [official PyTorch CUDA 12.8 wheels](https://download.pytorch.org/whl/cu128/torch/)
+for `torch==2.10.0+cu128`, with a separate hashed Windows lock and a hashed Linux
+lock that also pins the NVIDIA/CUDA and Triton dependencies. A CUDA build needs
+the real Mini kernel compiler output, the unchanged frozen artifact receipt,
+and the CUDA Torch libraries; it cannot quietly produce a CPU worker. The same
+profile must be used for any preprovisioned environment in dependency-skip mode
+(`scripts/install-engine-lock.py --profile cuda128`). This multi-gigabyte profile
+is distinct from the small direct sidecar staged into official desktop packages.
+
+A built CUDA worker still needs a compatible NVIDIA driver/device and the
+engine's normal live allocation, exactness, and timing checks. The developer
+profile is not a redistribution review or hardware-validation result.
+
 ## Publication gate
 
 Run `npm run verify:release` before creating a new tag, then
@@ -111,7 +240,8 @@ that tag starts `.github/workflows/release.yml`; it rebuilds every required
 artifact rather than reusing an unverified local package. Publication stops if
 one expected artifact is missing, duplicated, empty, has a hash that disagrees
 with its smoke record, lacks passing smoke evidence, or if any unexpected file
-is present. Publication waits for all six desktop architecture jobs plus the
+is present. Each individual GitHub release asset must be under 2 GiB.
+Publication waits for all six desktop architecture jobs plus the
 Android and iOS emulator/package gates. Official GitHub actions are pinned to
 reviewed commit SHAs and only the final publish job receives `contents: write`.
 

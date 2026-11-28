@@ -5,6 +5,7 @@ import copy
 import hashlib
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import load_file
 
+from omni_core.acceleration import acceleration_scope
 from omni_core.bounded_tensor_io import (
     BoundedTensorFile,
     LazyTensorMapping,
@@ -191,6 +193,257 @@ class NativeCorePagingStorageTests(unittest.TestCase):
         if expected_allocated:
             self.assertEqual(pager.status()["cpuMappedAllocatedBytes"], expected_allocated)
             self.assertEqual(pager.status()["cpuMappedAllocationBasis"], "posix-st_blocks-times-512")
+
+    def test_fitting_owner_cooling_no_longer_recounts_the_whole_heap_for_each_owner(self):
+        from omni_core.native_core_paging import _quiet_native_census
+        if not _quiet_native_census():
+            self.skipTest("timing the quiet, uninstrumented cooling path")
+        pager = NativeCorePager(self.root / "many-fitting", cpu_hot_bytes=32 * 1024)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 32)) for _ in range(256)]
+
+        def measure(enabled):
+            with acceleration_scope(enabled):
+                runs = []
+                for _ in range(3):
+                    started = time.process_time_ns()
+                    pager.cool_to_budget()
+                    runs.append(time.process_time_ns() - started)
+                return min(runs)
+
+        ordinary = measure(False)
+        accelerated = measure(True)
+        self.assertEqual(pager.status()["cpuHeapBytes"], 9472)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 0)
+        self.assertTrue(all(bool(owner._packed_forward_weight.eq(0x55).all()) for owner in owners))
+        self.assertLess(accelerated * 3, ordinary, (accelerated, ordinary))
+
+    def test_allocation_snapshot_counts_live_logical_views_not_backing_storage(self):
+        pager = NativeCorePager(self.root / "logical-allocation", cpu_hot_bytes=32 * 1024)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 16)) for _ in range(72)]
+        target = torch.nn.Module()
+        target.register_buffer("shared", torch.tensor([3], dtype=torch.int64).expand(5))
+        pager.attach(target, loaded=True)
+        with pager._lock:
+            self.assertEqual(pager._allocation_heap_snapshot(), 1552)
+            owners[0]._packed_forward_weight.resize_(1, 28).fill_(0x55)
+            self.assertEqual(pager._allocation_heap_snapshot(), 1564)
+        pager.cpu_hot_bytes = 1572
+        created = pager.allocate(target, "new", (8,), fill=0x52)
+        self.assertTrue(bool(created.eq(0x52).all()))
+        self.assertEqual(pager.status()["cpuHeapBytes"], 1572)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 0)
+
+    def test_allocation_admission_callback_changes_the_next_buffers_actual_residency(self):
+        pager = NativeCorePager(self.root / "live-census-rcc", cpu_hot_bytes=65536)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            peers = [StorageOwner((1, 16)) for _ in range(72)]
+        source = peers[0]._packed_forward_weight
+        pager.cpu_hot_bytes = 1548
+        admissions = []
+
+        class Policy:
+            def reserve_ram(self, byte_count, purpose):
+                from contextlib import nullcontext
+                admissions.append((byte_count, purpose))
+                source.resize_(1, 80).fill_(0x25)
+                return nullcontext()
+
+        pager.shared_resource_policy = Policy()
+        target = torch.nn.Module()
+        first = pager.allocate(target, "packed", (32,), fill=0x19)
+        second = pager.allocate(target, "master", (32,), fill=0x23)
+        self.assertEqual(admissions, [(32, "native packed hot owner")])
+        self.assertTrue(bool(first.eq(0x19).all()) and bool(second.eq(0x23).all()))
+        self.assertEqual(pager.status()["cpuHeapBytes"], 1608)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 32)
+
+    def test_sparse_heap_geometry_uses_original_logical_size_for_allocation(self):
+        pager = NativeCorePager(self.root / "sparse-logical-heap", cpu_hot_bytes=65536)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            peers = [StorageOwner((1, 16)) for _ in range(72)]
+        target = torch.nn.Module()
+        sparse = torch.eye(5, dtype=torch.float32).to_sparse()
+        target.register_buffer("source", sparse)
+        pager.attach(target, loaded=True)
+        pager.cpu_hot_bytes = 1619
+        created = pager.allocate(target, "new", (8,), fill=0x3A)
+        self.assertTrue(bool(created.eq(0x3A).all()))
+        self.assertEqual(pager.status()["cpuHeapBytes"], 1612)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 8)
+
+    def test_allocation_still_observes_stock_tensor_size_calls_in_a_torch_mode(self):
+        pager = NativeCorePager(self.root / "allocation-mode", cpu_hot_bytes=65536)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 16)) for _ in range(72)]
+
+        class ObserveSize(torch.overrides.TorchFunctionMode):
+            def __init__(self): self.calls = []
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.numel or func is torch.Tensor.element_size:
+                    self.calls.append(func)
+                return func(*args, **(kwargs or {}))
+
+        target = torch.nn.Module()
+        with ObserveSize() as mode:
+            created = pager.allocate(target, "new", (8,), fill=0x3A)
+        self.assertEqual(mode.calls, [torch.Tensor.numel, torch.Tensor.element_size] * 216)
+        self.assertTrue(bool(created.eq(0x3A).all()))
+        self.assertEqual(pager.status()["registeredPackedOwners"], len(owners) + 1)
+
+    def test_allocation_does_not_add_audited_introspection_of_stock_heap_method(self):
+        pager = NativeCorePager(self.root / "allocation-audit", cpu_hot_bytes=65536)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 16)) for _ in range(72)]
+        pager.cpu_hot_bytes = 1520
+        target = torch.nn.Module()
+        pending = {"target": owners[0]._packed_forward_weight}
+        stock = NativeCorePager._heap_bytes
+
+        def audit(event, args):
+            if event == "object.__getattr__" and args[0] is stock and args[1] == "__code__":
+                peer = pending.pop("target", None)
+                if peer is not None:
+                    peer.resize_(1, 80).fill_(0x44)
+
+        sys.addaudithook(audit)
+        try:
+            created = pager.allocate(target, "new", (8,), fill=0x3A)
+            self.assertIn("target", pending)
+        finally:
+            pending.clear()
+        self.assertTrue(bool(created.eq(0x3A).all()))
+        self.assertEqual(pager.status()["cpuHeapBytes"], 1520)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 0)
+
+    def test_allocation_invokes_an_in_place_heap_method_override(self):
+        pager = NativeCorePager(self.root / "allocation-code-override", cpu_hot_bytes=32768)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 16)) for _ in range(72)]
+        target = torch.nn.Module()
+        stock = NativeCorePager._heap_bytes
+        original = stock.__code__
+
+        def over_budget(_pager):
+            return 32768
+
+        try:
+            stock.__code__ = over_budget.__code__
+            created = pager.allocate(target, "new", (8,), fill=0x42)
+        finally:
+            stock.__code__ = original
+        self.assertTrue(bool(created.eq(0x42).all()))
+        self.assertEqual(pager.status()["cpuHeapBytes"], 1512)
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 8)
+        self.assertEqual(pager.status()["registeredPackedOwners"], len(owners) + 1)
+
+    def test_cooling_keeps_pins_and_loading_and_spills_the_entire_eligible_owner(self):
+        pager = NativeCorePager(self.root / "mixed-pressure", cpu_hot_bytes=32 * 1024, chunk_bytes=126)
+        self.addCleanup(pager.close)
+        pinned = self._owner(pager)
+        loading = self._owner(pager, loading=True)
+        eligible = self._owner(pager)
+        next_hot = self._owner(pager)
+        with pager.construction():
+            tiny = [StorageOwner((1, 8)) for _ in range(5)]
+        pinned_buffer = pinned._packed_forward_weight
+        loading_buffer = loading._packed_forward_weight
+        eligible_buffer = eligible._packed_forward_weight
+        next_buffer = next_hot._packed_forward_weight
+        eligible_buffer[0, 0] = 0x45
+        with pager.use(pinned, torch.device("cpu")):
+            pager.cool_to_budget(12385)
+            self.assertIs(pinned._packed_forward_weight, pinned_buffer)
+            self.assertIs(loading._packed_forward_weight, loading_buffer)
+            self.assertIsNot(eligible._packed_forward_weight, eligible_buffer)
+            self.assertTrue(torch.equal(eligible._packed_forward_weight, eligible_buffer))
+            self.assertIs(next_hot._packed_forward_weight, next_buffer)
+            self.assertTrue(all(bool(owner._packed_forward_weight.eq(0x55).all()) for owner in tiny))
+            status = pager.status()
+            self.assertEqual(status["cpuHeapBytes"], 12385)
+            self.assertEqual(status["cpuMappedLogicalBytes"], 4096)
+            self.assertEqual(status["peakTransferScratchBytes"], 126)
+
+    def test_release_callback_can_resize_later_heap_owner_before_cooling_decision(self):
+        pager = NativeCorePager(self.root / "callback-pressure", cpu_hot_bytes=0)
+        self.addCleanup(pager.close)
+        early = self._owner(pager)
+        pager.cpu_hot_bytes = 8192
+        later = self._owner(pager)
+        with pager.construction():
+            tiny = [StorageOwner((1, 8)) for _ in range(6)]
+        hot = later._packed_forward_weight
+        original_release = pager._release_page
+        first = pager._owners[early].maps["_packed_forward_weight"]
+
+        def release(page):
+            if page is first:
+                hot.resize_(10, 1024).fill_(0x36)
+            original_release(page)
+
+        with patch.object(pager, "_release_page", release):
+            pager.cool_to_budget()
+        self.assertIsNot(later._packed_forward_weight, hot)
+        self.assertTrue(torch.equal(later._packed_forward_weight, hot))
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 14340)
+        self.assertEqual(pager.status()["registeredPackedOwners"], 2 + len(tiny))
+
+    def test_file_open_audit_hook_can_grow_later_heap_owner_mid_spill(self):
+        pager = NativeCorePager(self.root / "audit-pressure", cpu_hot_bytes=32 * 1024)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            first, later = StorageOwner(), StorageOwner()
+            tiny = [StorageOwner((1, 8)) for _ in range(6)]
+        later_source = later._packed_forward_weight
+        pending = {"target": later_source}
+
+        def audit(event, args):
+            if event == "open" and type(args[0]) is str and args[0].endswith(".packed-page"):
+                target = pending.pop("target", None)
+                if target is not None:
+                    target.resize_(10, 1024).fill_(0x37)
+
+        sys.addaudithook(audit)
+        try:
+            pager.cool_to_budget(4190)
+            self.assertEqual(pending, {})
+        finally:
+            pending.clear()  # Audit hooks cannot be removed; retain no tensor/pager after this test.
+        self.assertIsNot(later._packed_forward_weight, later_source)
+        self.assertTrue(torch.equal(later._packed_forward_weight, later_source))
+        self.assertTrue(bool(first._packed_forward_weight.eq(0x55).all()))
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 14336)
+        self.assertEqual(pager.status()["registeredPackedOwners"], 2 + len(tiny))
+
+    def test_torch_function_mode_still_observes_every_stock_census(self):
+        pager = NativeCorePager(self.root / "census-mode", cpu_hot_bytes=8192)
+        self.addCleanup(pager.close)
+        with pager.construction():
+            owners = [StorageOwner((1, 32)) for _ in range(8)]
+
+        class CountSizes(torch.overrides.TorchFunctionMode):
+            def __init__(self): self.calls = 0
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.numel: self.calls += 1
+                return func(*args, **(kwargs or {}))
+
+        counts = []
+        for enabled in (False, True):
+            with acceleration_scope(enabled), CountSizes() as mode:
+                pager.cool_to_budget()
+                counts.append(mode.calls)
+        self.assertEqual(counts, [192, 192])
+        self.assertEqual(pager.status()["registeredPackedOwners"], len(owners))
 
     def test_shared_residual_budget_no_fixed_ceiling_and_negative_headroom(self):
         gib = 1024 ** 3

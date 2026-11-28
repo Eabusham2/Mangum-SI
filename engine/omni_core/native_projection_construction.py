@@ -63,9 +63,15 @@ def construct_native_column_table(native_type, arguments, keywords):
     if construct is None: return NotImplemented
     result = construct(native_type, arguments, keywords)
     from .basic_tables import BasicColumnCodebook, require_basic_table
-    if type(result) is not BasicColumnCodebook: raise TypeError("native column-table backend returned another representation")
-    require_basic_table(result, kind="column-codebook")
-    return result
+    if type(result) is BasicColumnCodebook:
+        require_basic_table(result, kind="column-codebook")
+        return result
+    from .mini_native_modalities import _MiniModalityFactory
+    from .mini_native_tables import MiniNativeColumnCodebook
+    if type(factory) is _MiniModalityFactory and type(result) is MiniNativeColumnCodebook:
+        factory.require_column(result)
+        return result
+    raise TypeError("native column-table backend returned another representation")
 
 
 def construct_native_temporal_view(native_type, arguments, keywords):
@@ -152,6 +158,11 @@ def construct_native_cortical_region(width, *, best_pick_enabled=True):
     if not callable(construct):
         raise TypeError("explicit native backend lacks an owned cortical adapter")
     result = construct(width, best_pick_enabled=best_pick_enabled)
+    if result is None:
+        from .mini_native_decoder import _MiniDecoderFactory
+        if type(factory) is _MiniDecoderFactory:
+            factory.require_plain_end(width)
+            return None
     from .ultra_torch_cortex import UltraTorchCorticalRegion
     if type(result) is not UltraTorchCorticalRegion:
         raise TypeError("native cortical factory returned an invalid learned region")

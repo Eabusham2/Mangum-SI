@@ -33,6 +33,18 @@ real device capacity, synchronization and packed-operation qualification. This
 NPU/TPU installer does not assign an LPU vendor or replace that runtime. Online
 assistant providers are separate from local device execution.
 
+For a compatible vendor environment you already installed, launch Studio with
+`OMNI_PYTHON` pointing to that environment's Python executable and
+`OMNI_TORCH_ACCELERATOR_BACKEND` set to `rocm`, `xpu`, `lpu`, or `graphnpu`.
+For example, use AMD's ROCm Torch on a supported Radeon/Instinct machine, Intel's
+XPU Torch for a compatible Intel GPU, or a supported OpenVINO/Vitis AI/QNN
+environment for a graph NPU. The environment needs Omni's engine dependencies
+with the vendor build of Torch in place of CPU Torch. Newly started workers
+prefer that environment; an existing running worker is not replaced. The
+standard packaged worker remains the fallback if startup fails, and only rows
+with a measured compatible native route can accelerate Mini. No SDK or driver
+is assumed to work on a platform the vendor does not support.
+
 The public dependencies install only into Omni's own cache. No existing Python,
 site-packages, model files or saved brains are modified. If a suitable Python is
 unavailable, Omni downloads a size- and SHA-256-pinned

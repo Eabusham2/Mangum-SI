@@ -335,7 +335,8 @@ describe("weight candidates use their own default-on capability and protected ex
     vi.mocked(f.authority.assertCurrent).mockImplementationOnce(() => gate);
     const mutable = structuredClone(weightRequest);
     const work = f.controller.startAuthorized(mutable, { authority: f.authority });
-    mutable.weightPatch!.edits[0]!.values[0]!.sign = -1;
+    if (mutable.weightPatch?.format !== "omni-weight-patch") throw new Error("Expected the logical-contact fixture.");
+    mutable.weightPatch.edits[0]!.values[0]!.sign = -1;
     proceed(); await work;
     expect(f.requestNative.mock.calls[0]![1].weightPatch).toEqual(weightRequest.weightPatch);
   });

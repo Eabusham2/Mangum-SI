@@ -279,14 +279,14 @@ describe("HostDeviceInputBackend", () => {
     const backend = new HostDeviceInputBackend({
       platform: "linux",
       runner: fake.runner,
-      environment: { XDG_SESSION_TYPE: "wayland", DISPLAY: ":0" }
+      environment: { XDG_SESSION_TYPE: "x11" }
     });
 
     const capabilities = await backend.detectCapabilities();
     const result = await backend.execute({ action: "click" }, { authorization });
 
     expect(capabilities.available).toBe(false);
-    expect(capabilities.actions.click.reason).toMatch(/X11-only|Wayland/);
+    expect(capabilities.actions.click.reason).toMatch(/No X11 display/);
     expect(result).toMatchObject({ state: "unavailable", errorCode: "capability-unavailable" });
     expect(fake.calls).toHaveLength(0);
   });

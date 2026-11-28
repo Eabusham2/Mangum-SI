@@ -5,7 +5,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { BrainDocument, ConversationLedgerSummary, ActionEvent, ChatMessage, ThoughtTrace, JournalEntry, TrainingSource } from "../shared/types";
 import type { FullMergeHistoryPage, FullMergeParentSeal, FullMergeStartRequest } from "../shared/fullMerge";
-import type { FullMergeAssemblyInput } from "./fullBrainMerge";
+import { checkMiniMergeCatalogIndex, miniMergeCatalogIndexSha256, miniMergeSealedSqlitePath, withMiniMergeSqliteReadImage, type FullMergeAssemblyInput } from "./fullBrainMerge";
 import { ConversationLedger } from "./conversationLedger";
 import { BrainActivityLedger } from "./brainActivityLedger";
 import { ArtifactIndexStore, parseArtifactIndex, type PersistedGeneratedArtifact } from "./artifactIndexStore";
@@ -16,12 +16,14 @@ import { sqliteBackupFilename, sqliteFilename } from "./sqliteFilename";
 import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
 import { verifyUltraConnectedOrigin } from "./ultraConnectedOrigin";
 import { readWholeBrainCatalogMetadata, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
-import { brainArchitectureChoice } from "../shared/brainArchitecture";
+import { brainArchitectureChoice, requireNoMiniRuntimeEvidence } from "../shared/brainArchitecture";
 import { basicCheckpointSource, checkedBasicCheckpointBinding } from "./basicCheckpoint";
 import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
 import { canonicalBasicData } from "./basicNativeArchitecture";
 import { basicCatalogDataDigest } from "./wholeBrainCatalogPortability";
 import { basicIdentityLinks } from "./basicIdentityTransport";
+import { requireSoloMiniMergeParentConfig } from "./fullMergeArchitecture";
+import { readSavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
 
 export function mergeCanonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(mergeCanonical).join(",")}]`;
@@ -137,6 +139,7 @@ export async function verifyConnectedNativeOrigin(engine: string, brainId: strin
   options: WholeBrainCatalogReadOptions & { allowAncestralIdentity?: boolean } = {}): Promise<Record<string, unknown>> {
   const loaded = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options), metadata = record(loaded.value);
   const config = metadata.config && typeof metadata.config === "object" && !Array.isArray(metadata.config) ? metadata.config as Record<string, unknown> : undefined;
+  requireNoMiniRuntimeEvidence(config);
   if (config?.native_architecture && typeof config.native_architecture === "object" && !Array.isArray(config.native_architecture)
     && (config.native_architecture as Record<string, unknown>).formatVersion === 7)
     return verifyBasicConnectedOrigin(engine, brainId, metadata, hash(loaded.raw), options);
@@ -193,6 +196,10 @@ export function validateFullMergeReview(request: FullMergeStartRequest): void {
       typeof request.config !== "object" || Array.isArray(request.config)) throw new Error("Review the complete destination settings.");
   const policy = request?.accessPolicy;
   if (!["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(request?.hardwareTier)) throw new Error("Review the destination hardware tier and RAM policy.");
+  if (request.config.architectureChoice !== "mini") requireNoMiniRuntimeEvidence(request.config);
+  else if (Object.hasOwn(request.config, "native_architecture") || Object.hasOwn(request.config, "architecture_choice") || request.spillPoolSelectionId) {
+    throw new Error("Review the Mini destination without alternate native descriptors or external spill.");
+  }
   const architecture = brainArchitectureChoice({ ...request.config, hardwareTier: request.hardwareTier });
   if ((architecture === "ultra") !== (request.hardwareTier === "ultra-workstation")) {
     throw new Error("The reviewed hardware dispatch must match the preserved brain architecture.");
@@ -220,7 +227,23 @@ export function validateFullMergeReview(request: FullMergeStartRequest): void {
 export async function sealFullMergeParent(root: string, brain: BrainDocument, signal?: AbortSignal,
   reserve?: (bytes: number) => Promise<void>, admit?: (bytes: number, purpose: string) => Promise<void> | void): Promise<FullMergeParentSeal> {
   const native = record((await readWholeBrainCatalogMetadata(join(root, "engine", "brain.json"), { signal, admit })).value);
-  if (brainArchitectureChoice(native.config) !== brainArchitectureChoice(brain.config)) {
+  const miniVersion = brain.config.architectureChoice === "mini" ? brain.config.nativeArchitecture?.formatVersion : undefined;
+  const mini = miniVersion === 8 || miniVersion === 9;
+  if (miniVersion === 9) {
+    const source = await readSavedMiniConnectedSource(root, brain.id, { signal, admit });
+    if (source.descriptor.sha256 !== brain.config.nativeArchitecture?.sha256 || native.brain_id !== brain.id ||
+        native.architectureSha256 !== source.descriptor.sha256 || native.format !== "omni-mini-connected-engine")
+      throw new Error("The connected Mini parent host/native identity or original selected graph changed.");
+  } else if (miniVersion === 8) {
+    const descriptor = requireSoloMiniMergeParentConfig(native.config);
+    if (descriptor.sha256 !== brain.config.nativeArchitecture?.sha256 || native.brain_id !== brain.id) {
+      throw new Error("The Mini parent host/native identity or original descriptor changed.");
+    }
+  } else {
+    requireNoMiniRuntimeEvidence(native.config);
+    requireNoMiniRuntimeEvidence(brain.config);
+  }
+  if (miniVersion !== 9 && brainArchitectureChoice(native.config) !== brainArchitectureChoice(brain.config)) {
     throw new Error("The parent host and native architecture metadata disagree; merging cannot reinterpret it.");
   }
   const digest = createHash("sha256");
@@ -253,18 +276,28 @@ export async function sealFullMergeParent(root: string, brain: BrainDocument, si
           "teacher parent seal SQLite/hash windows");
         signal?.throwIfAborted();
       }
-      if (/\.sqlite3?$/.test(entry.name) && !sealedLearning) {
+      const indexSha = mini ? miniMergeCatalogIndexSha256(logical) : undefined;
+      if (indexSha !== undefined) {
+        const index = await checkMiniMergeCatalogIndex(path, indexSha, signal, admit);
+        bytes = index.bytes; sha = index.sha256;
+      } else if (/\.sqlite3?$/.test(entry.name) && !sealedLearning && !(mini && miniMergeSealedSqlitePath(logical))) {
         const wal = await lstat(`${path}-wal`).catch(() => undefined);
         await reserve?.(bytes + (wal?.size ?? 0));
         const temporary = await mkdtemp(join(dirname(root), ".full-merge-seal-"));
-        const database = new DatabaseSync(sqliteFilename(path), { readOnly: true });
         try {
-          database.exec("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;");
           const snapshot = join(temporary, "snapshot.sqlite3");
-          await backup(database, sqliteBackupFilename(snapshot), { rate: 128, progress: () => signal?.throwIfAborted() });
+          const capture = async (input: string) => {
+            const database = new DatabaseSync(sqliteFilename(input), { readOnly: true });
+            try {
+              database.exec("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;");
+              await backup(database, sqliteBackupFilename(snapshot), { rate: 128, progress: () => signal?.throwIfAborted() });
+            } finally { database.close(); }
+          };
+          if (mini) await withMiniMergeSqliteReadImage(path, temporary, signal, async bytes => { await reserve?.(bytes); }, admit, capture);
+          else await capture(path);
           bytes = (await lstat(snapshot)).size;
           sha = await fullMergeFileHash(snapshot, signal);
-        } finally { database.close(); await rm(temporary, { recursive: true, force: true }); }
+        } finally { await rm(temporary, { recursive: true, force: true }); }
       } else {
         sha = await fullMergeFileHash(path, signal);
         if (sealedLearning && sha !== entry.name.split(".")[0]) throw new Error("An immutable learning archive changed before merge.");

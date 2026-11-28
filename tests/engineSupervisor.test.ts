@@ -9,6 +9,7 @@ import {
   ENGINE_REQUEST_NO_DEADLINE,
   EngineRequestError,
   EngineSupervisor,
+  type ConnectedMiniLiveVisualOwner,
   type EngineActivityTransition,
   packagedEnginePath
 } from "../src/main/engineSupervisor";
@@ -106,6 +107,151 @@ describe("installation Acceleration policy", () => {
     enabled = true;
     expect(await send("resume_inherited_chat", 3)).not.toHaveProperty("accelerationEnabled");
     expect(readAccelerationEnabled).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("private connected Mini Load transport", () => {
+  it("binds the one-shot publication to the actual child and raw ID and retires its exact row after dispatch", async () => {
+    const worker = new FakeWorker();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family",
+      memoryOwnerBrainId: "joined-mini", memoryOwnerSession: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const retire = vi.fn();
+    const storagePath = `${process.cwd()}/joined-mini`;
+    const prepare = vi.fn(async (wire: import("../src/main/engineSupervisor").ConnectedMiniLoadWire) => {
+      expect(worker.stdin.write).not.toHaveBeenCalled();
+      expect(wire.supervisor).toBe(supervisor);
+      expect(wire.workerPid).toBe(worker.pid);
+      expect(wire.request).toEqual({ brainId: "joined-mini", storageDirectory: storagePath, requestId: "exact-load" });
+      wire.requireCurrentBoundWire(worker.pid, wire.request);
+      expect(() => wire.requireCurrentBoundWire(worker.pid + 1, wire.request)).toThrow(/exact.*[Ww]orker/);
+      return retire;
+    });
+    const load = supervisor.request("load", { brainId: "joined-mini", storagePath }, 3000, undefined, "foreground", {
+      requestId: "exact-load", brainId: "joined-mini", owner: "system", label: "Load owned connected Mini", beforeMiniConnectedLoad: prepare
+    });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    expect(prepare).toHaveBeenCalledOnce();
+    const wire = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0]));
+    expect(wire).toMatchObject({ id: "exact-load", method: "load" });
+    expect(wire.params).toEqual({ brainId: "joined-mini", storagePath });
+    expect(retire).not.toHaveBeenCalled();
+    transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: wire.id, result: true }));
+    await expect(load).resolves.toBe(true);
+    expect(retire).toHaveBeenCalledOnce();
+    await supervisor.stop();
+  });
+
+  it("retires a publication without writing if the original child is replaced during preparation", async () => {
+    const worker = new FakeWorker(), replacement = new FakeWorker();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family",
+      memoryOwnerBrainId: "joined-mini", memoryOwnerSession: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const retire = vi.fn();
+    const load = supervisor.request("load", { brainId: "joined-mini", storagePath: `${process.cwd()}/joined-mini` },
+      3000, undefined, "foreground", { requestId: "exact-load", brainId: "joined-mini", owner: "system",
+        label: "Load owned connected Mini", beforeMiniConnectedLoad: async wire => {
+          wire.requireCurrentBoundWire(wire.workerPid, wire.request);
+          transport.child = replacement as unknown as ChildProcessWithoutNullStreams;
+          return retire;
+        } });
+    await expect(load).rejects.toThrow(/exact Worker and bound wire/);
+    expect(retire).toHaveBeenCalledOnce();
+    expect(worker.stdin.write).not.toHaveBeenCalled();
+    expect(replacement.stdin.write).not.toHaveBeenCalled();
+    await supervisor.stop();
+  });
+});
+
+describe("private Mini primary KV Load transport", () => {
+  const owner = "solo-mini", config = { architectureChoice: "mini", nativeArchitecture: { formatVersion: 8 },
+    workingMemoryMode: "extended", extendedWorkingMemory: true, contextWindowTokens: 4096,
+    contextOffloadBudgetBytes: 65536, memoryOffloadBytes: 49152 };
+
+  it("binds publication to the actual child and exact Load, without sending a disk authority object", async () => {
+    const worker = new FakeWorker();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family",
+      memoryOwnerBrainId: owner, memoryOwnerSession: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const retire = vi.fn(), storagePath = `${process.cwd()}/${owner}`;
+    const publish = vi.fn(async (wire: import("../src/main/engineSupervisor").ConnectedMiniLoadWire) => {
+      expect(worker.stdin.write).not.toHaveBeenCalled();
+      expect(wire.request).toEqual({ brainId: owner, storageDirectory: storagePath, requestId: "primary-kv-load" });
+      wire.requireCurrentBoundWire(worker.pid, wire.request);
+      expect(() => wire.requireCurrentBoundWire(worker.pid + 1, wire.request)).toThrow(/exact.*[Ww]orker/);
+      return retire;
+    });
+    try {
+      const load = supervisor.request("load", { brainId: owner, storagePath, config }, 3000, undefined, "foreground", {
+        requestId: "primary-kv-load", brainId: owner, owner: "system", label: "Load Mini", beforeMiniPrimaryKvLoad: publish,
+      });
+      await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+      const wire = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0]));
+      transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: wire.id, result: true }));
+      await expect(load).resolves.toBe(true);
+      expect(wire).toMatchObject({ id: "primary-kv-load", method: "load" });
+      expect(wire.params).toEqual({ brainId: owner, storagePath, config });
+      expect(publish).toHaveBeenCalledOnce();
+      expect(retire).toHaveBeenCalledOnce();
+    } finally { await supervisor.stop(); }
+  });
+
+  it("refuses raw positive Mini spill config before the Worker wire", async () => {
+    const worker = new FakeWorker();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family",
+      memoryOwnerBrainId: owner, memoryOwnerSession: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    try {
+      const load = supervisor.request("load", { brainId: owner, storagePath: `${process.cwd()}/${owner}`, config }, 3000);
+      let settled = false;
+      const actual = load.then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
+      // If a regression emits the unchecked RPC, settle the fake pipe
+      // immediately so the assertion sees the unsafe success, not a timeout.
+      await vi.waitFor(() => expect(settled || worker.stdin.write.mock.calls.length > 0).toBe(true));
+      if (worker.stdin.write.mock.calls.length) {
+        const wire = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0]));
+        transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: wire.id, result: true }));
+      }
+      expect(await actual).toMatchObject({ error: { message: expect.stringMatching(/private Mini primary KV.*Load/i) } });
+      expect(worker.stdin.write).not.toHaveBeenCalled();
+    } finally { await supervisor.stop(); }
+  });
+});
+
+describe("private connected Mini Merge transport", () => {
+  it.each(["assemble", "verify"] as const)("publishes only the exact active %s child request before stdin", async operation => {
+    const worker = new FakeWorker();
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family",
+      memoryOwnerBrainId: "joined-mini", memoryOwnerSession: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const method = `full_merge_${operation}`, requestId = `exact-${operation}`, storagePath = `${process.cwd()}/joined-mini`;
+    const retire = vi.fn();
+    const prepare = vi.fn(async (wire: import("../src/main/engineSupervisor").ConnectedMiniMergeWire) => {
+      expect(wire.operation).toBe(operation);
+      expect(wire.request.requestId).toBe(requestId);
+      expect(wire.workerPid).toBe(worker.pid);
+      expect(worker.stdin.write).not.toHaveBeenCalled();
+      wire.requireCurrentBoundWire(worker.pid, wire.request);
+      return retire;
+    });
+    const params = { brainId: "joined-mini", storagePath, ...(operation === "assemble" ? {
+      config: { architectureChoice: "mini" }, parents: ["left", "right"].map(brainId => ({ brainId,
+        enginePath: `merge/parents/${brainId}/engine`, generationSha256: "a".repeat(64) }))
+    } : {}) };
+    const result = supervisor.request(method, params, 3000, undefined, "foreground", {
+      requestId, owner: "system", brainId: "joined-mini", label: "Assemble owned native parents", beforeMiniConnectedMerge: prepare });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0]))).toMatchObject({ id: requestId, method, params });
+    transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: requestId, result: true }));
+    await expect(result).resolves.toBe(true);
+    expect(retire).toHaveBeenCalledOnce();
+    await supervisor.stop();
   });
 });
 
@@ -296,6 +442,52 @@ describe("EngineSupervisor interruption", () => {
     consume({ error: "inert retired packet" }, 1); await packet;
     consume({ committed: true }, 0); await chat;
     expect(worker.kill).not.toHaveBeenCalled();
+  });
+
+  it.each(["chat", "resume_chat"] as const)("routes only admitted encoded Windows Connected Mini microphone packets during %s", async method => {
+    const worker = new FakeWorker(), brainId = "live-brain", turnId = "live-turn", sessionId = "windows-microphone";
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family", memoryOwnerBrainId: brainId });
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const selection = method === "resume_chat" ? { checkpointId: "c".repeat(32), manifestSha256: "a".repeat(64), rootSha256: "b".repeat(64) } : undefined;
+    const owner: ConnectedMiniLiveVisualOwner = { kind: "connected-mini-live-visual", brainId, sessionId, workerPid: worker.pid,
+      architectureSha256: "d".repeat(64), regionCount: 2, activityWidth: 8, supportsActiveChat: true,
+      requireCurrent() { throw new Error("The active route cannot use the idle owner."); }, requireRuntime() {},
+      requireForActiveChat(askedTurn, askedCheckpoint) {
+        if (askedTurn !== turnId || askedCheckpoint !== selection?.checkpointId) throw new Error("Wrong original reply.");
+        return selection;
+      } };
+    const chat = supervisor.request(method, { brainId, streamId: turnId, ...(selection ? { checkpointId: selection.checkpointId } : {}) },
+      ENGINE_REQUEST_NO_DEADLINE, undefined, "foreground", { requestId: "capture-reply", owner: "chat", label: "Live fixture", turnId });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const replyRequestId = JSON.parse(worker.stdin.write.mock.calls[0]![0]).id;
+    const audio = { brainId, sessionId, modality: "audio", settings: { durationMs: 750 }, dataBase64: "YWJj" };
+    const submit = (mimeType: string) => {
+      const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+      try { return supervisor.requestLiveObservation("observe_packet", { ...audio, mimeType }, 3000, owner); }
+      finally { Object.defineProperty(process, "platform", descriptor); }
+    };
+    const consume = (id: string, result: unknown) => transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    try {
+      await expect(submit("audio/pcm-f32le")).rejects.toThrow("Connected Mini active capture");
+      expect(worker.stdin.write).toHaveBeenCalledOnce();
+      const packet = submit("audio/webm");
+      if (!worker.stdin.write.mock.calls[1]) await packet; // Report an admission refusal directly.
+      const request = JSON.parse(worker.stdin.write.mock.calls[1]![0]);
+      expect(request).toMatchObject({ method: "enqueue_live_observation", params: { brainId, streamId: turnId,
+        operation: "observe_packet", payload: { ...audio, mimeType: "audio/webm" } } });
+      const result = { connectedMiniCapture: { ...(selection ? { unchangedRootSha256: selection.rootSha256 } : {}), activeChat: {
+        turnId, requestId: replyRequestId, generationStep: 2, replyConditioned: false, cursorChanged: false, verifiedLocalCodecReused: true,
+        ...(selection ? { checkpointId: selection.checkpointId, manifestSha256: selection.manifestSha256, selectedRootSha256: selection.rootSha256 } : {})
+      } } };
+      consume(request.id, result);
+      await expect(packet).resolves.toEqual(result);
+      expect(worker.kill).not.toHaveBeenCalled();
+    } finally {
+      consume(replyRequestId, {});
+      await chat;
+    }
   });
 
   it("rejects live capture for stale or absent worker custody without starting or killing a worker", async () => {
@@ -1881,5 +2073,48 @@ describe("EngineSupervisor interruption", () => {
     await expect(training).resolves.toEqual({ trained: true });
     expect(replacement.kill).not.toHaveBeenCalled();
     await supervisor.stop();
+  });
+});
+
+describe("Connected Mini rebind stage transport", () => {
+  it("dispatches only its stage command, with a bound one-shot callback and acceleration off", async () => {
+    const worker = new FakeWorker(), readAccelerationEnabled = vi.fn(async () => true);
+    const supervisor = new EngineSupervisor({ appPath: process.cwd(), memoryOwnerMode: "brain-worker-family", memoryOwnerBrainId: "fresh-mini",
+      readAccelerationEnabled }, "mini-rebind-stage");
+    const transport = supervisor as unknown as { child: ChildProcessWithoutNullStreams; consumeLine(line: string): void };
+    transport.child = worker as unknown as ChildProcessWithoutNullStreams;
+    const backend = vi.fn(async () => ({}));
+    supervisor.setTrustedBackendRequestProvider(backend);
+    const params = { brainId: "fresh-mini", storagePath: `${process.cwd()}/.connected-mini-import-fixture/rebound/fresh-mini` };
+    await expect(supervisor.request("load", params)).rejects.toThrow(/stage-only/i);
+    await expect(supervisor.request("stage_mini_connected_pair_rebind", params)).rejects.toThrow(/one-shot|rebind transport/i);
+    const retired = vi.fn(), prepare = vi.fn(async (wire: import("../src/main/engineSupervisor").ConnectedMiniLoadWire) => {
+      expect(worker.stdin.write).not.toHaveBeenCalled();
+      expect(wire.request).toEqual({ brainId: params.brainId, storageDirectory: params.storagePath, requestId: "exact-stage-rebind" });
+      wire.requireCurrentBoundWire(worker.pid, wire.request);
+      return retired;
+    });
+    const request = supervisor.request("stage_mini_connected_pair_rebind", params, 3_000, undefined, "foreground", {
+      brainId: params.brainId, requestId: "exact-stage-rebind", owner: "system", label: "Rebind connected Mini", beforeMiniConnectedRebind: prepare
+    });
+    await vi.waitFor(() => expect(worker.stdin.write).toHaveBeenCalledOnce());
+    const frame = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0]));
+    expect(frame).toMatchObject({ id: "exact-stage-rebind", method: "stage_mini_connected_pair_rebind", accelerationEnabled: false, params });
+    expect(readAccelerationEnabled).not.toHaveBeenCalled();
+    expect(backend).not.toHaveBeenCalled();
+    transport.consumeLine(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: true }));
+    await expect(request).resolves.toBe(true);
+    expect(retired).toHaveBeenCalledOnce();
+    await supervisor.stop();
+  });
+
+  it("refuses rebind from an ordinary neural supervisor without opening a child", async () => {
+    const engine = new EngineSupervisor({ appPath: "/no-worker-here", memoryOwnerMode: "brain-worker-family", memoryOwnerBrainId: "fresh-mini" });
+    const prepare = vi.fn(async () => vi.fn());
+    await expect(engine.request("stage_mini_connected_pair_rebind", { brainId: "fresh-mini", storagePath: "/fixture/fresh-mini" },
+      1000, undefined, "foreground", { brainId: "fresh-mini", requestId: "not-stage", owner: "system", label: "Private rebind",
+        beforeMiniConnectedRebind: prepare })).rejects.toThrow(/stage-only/i);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(engine.pid).toBeUndefined();
   });
 });

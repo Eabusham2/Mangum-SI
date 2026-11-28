@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { StandardHardwareTier } from "../shared/types";
+import { initialLearningDevelopment, type InitialLearningMaterialsSummary } from "./initialLearningDevelopment";
 
 /** Exact Basic learned-payload arithmetic, mirrored from the actual
  * BasicTernarySpec/BasicOwnerLayout. This is not an executable model, accepted
@@ -10,6 +11,8 @@ export const BASIC_TERNARY_VERSION = 1;
 export const BASIC_GROUP_TRITS = 128;
 export const BASIC_FULL_GROUP_BITS = 203;
 export const BASIC_SCALE_BYTES = 2;
+export const BASIC_FRESH_HARDWARE_TIER = "personal" as const;
+export const BASIC_MATERIAL_BIRTH_POLICY = "basic-initial-material-seed-rcc-admission-v1";
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const groupBits: readonly number[] = (() => {
@@ -379,6 +382,26 @@ export function basicNativeArchitectureSha256(value: Omit<BasicNativeArchitectur
   return createHash("sha256").update(canonicalBasicData(payload), "utf8").digest("hex");
 }
 
+/** Old Basic saves have no material provenance and keep their own shape. */
+export function basicMaterialBirthInput(shape: BasicBrainShape, hardwareTier: unknown,
+  sizing: Readonly<Record<string, unknown>>): InitialLearningMaterialsSummary | undefined {
+  if (sizing.policy !== BASIC_MATERIAL_BIRTH_POLICY && sizing.selectionMode !== "initial-learning-developmental-seed" &&
+      sizing.initialLearningSeedPolicy === undefined) return undefined;
+  const { initialLearningBakedBytes: bakedBytes, initialLearningSelectedBytes: selectedBytes,
+    initialLearningInventoryCompleteness: completeness } = sizing;
+  if (sizing.policy !== BASIC_MATERIAL_BIRTH_POLICY || sizing.selectionMode !== "initial-learning-developmental-seed" ||
+      hardwareTier !== BASIC_FRESH_HARDWARE_TIER || typeof bakedBytes !== "number" || !Number.isSafeInteger(bakedBytes) || bakedBytes < 0 ||
+      typeof selectedBytes !== "number" || !Number.isSafeInteger(selectedBytes) || selectedBytes < 0 ||
+      (completeness !== "complete" && completeness !== "estimated"))
+    throw new Error("Basic material birth proof has invalid source or policy.");
+  const input = { bakedBytes, selectedBytes, completeness } satisfies InitialLearningMaterialsSummary;
+  const expected = initialLearningDevelopment(input);
+  if (Object.entries(expected.provenance).some(([key, value]) => sizing[key] !== value) ||
+      Object.entries(expected.shape).some(([key, value]) => shape[key as keyof BasicBrainShape] !== value))
+    throw new Error("Basic material birth proof does not match the selected geometry.");
+  return input;
+}
+
 /** Descriptor identity and exact sizing DATA validation only. This function
  * must not be used to turn on a public runtime or to authorize restoration.
  */
@@ -402,6 +425,7 @@ export function validateBasicNativeArchitectureDescriptor(value: unknown): Basic
   if (!plain(value.sizing) || Object.values(value.sizing).some(item => item !== null && typeof item !== "string"
       && typeof item !== "boolean" && !(typeof item === "number" && Number.isSafeInteger(item))))
     throw new Error("Basic sizing requires flat safe JSON values.");
+  basicMaterialBirthInput(shape, value.hardwareTier, value.sizing);
   if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)
       || basicNativeArchitectureSha256(value as unknown as BasicNativeArchitectureDescriptor) !== value.sha256)
     throw new Error("Basic architecture hash mismatch.");

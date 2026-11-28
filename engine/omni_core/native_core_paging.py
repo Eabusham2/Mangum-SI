@@ -11,10 +11,13 @@ from __future__ import annotations
 import contextvars
 import copy
 import functools
+import gc
+import inspect
 import math
 import mmap
 import os
 import stat
+import sys
 import threading
 import tempfile
 import time
@@ -27,17 +30,62 @@ from typing import Any, Callable, Iterator, Optional
 
 import torch
 
+from .acceleration import acceleration_enabled
 from .bounded_tensor_io import (TRANSFER_BYTES, BoundedTensorFile, atomic_save_tensors_bounded,
     _OwnedTensorPublication, _begin_owned_tensor_publication)
 from .packed_collective_hooks import packed_row_owner
 from .regional_execution import canonical_device, regional_group_admission, transient_regional_limits
 from .native_projection_construction import construct_native_projection
+from .trusted_backend_extensions import ordinary_native_observers_qualified
 
 
 _CONSTRUCTION = contextvars.ContextVar("omni_native_core_construction", default=None)
+_ALLOCATION_CENSUS = contextvars.ContextVar("omni_native_core_allocation_census", default=None)
 _ACTIVITY_OBSERVATION = contextvars.ContextVar("omni_native_activity_observation", default=True)
 _ROUTER_TRANSMISSION_OBSERVATION = contextvars.ContextVar("omni_router_transmission_observation", default=True)
 _MAPPED_PAGERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_TENSOR = torch.Tensor
+_TENSOR_NBYTES = getattr(_TENSOR, "nbytes", None)
+_TENSOR_CENSUS = tuple((name, getattr(_TENSOR, name)) for name in ("numel", "element_size", "_version"))
+_TORCH_MODE_QUERIES = tuple((module, name, getattr(module, name, None)) for module, name in (
+    (torch._C, "_len_torch_dispatch_stack"), (torch._C, "_len_torch_function_stack"),
+    (torch._C, "_are_functorch_transforms_active"), (torch._ops, "_len_torch_dispatch_stack_pre_dispatch"),
+    (torch.autograd, "_profiler_enabled")))
+_PROFILE, _TRACE = sys.getprofile, sys.gettrace
+_MODULE_GETATTR = torch.nn.Module.__getattr__
+_MODULE_GETATTR_CODE = _MODULE_GETATTR.__code__
+_GETSET_DESCRIPTOR = type(torch.nn.Module.__dict__["__dict__"])
+_MMAP, _PATH_TYPE = mmap.mmap, type(Path())
+_OS_STAT, _PATH_STAT = os.stat, _PATH_TYPE.stat
+
+
+def _quiet_native_census():
+    # Preserve observer dispatch and tensor size callbacks, including factory
+    # and pre-dispatch modes. Use the literal path on PEP 669 runtimes until
+    # the complete local monitoring closure of this sweep is qualified.
+    return (sys.getprofile is _PROFILE and sys.gettrace is _TRACE
+        and _PROFILE() is None and _TRACE() is None and getattr(sys, "monitoring", None) is None
+        and not gc.callbacks and ordinary_native_observers_qualified() and torch.Tensor is _TENSOR
+        and all(getattr(_TENSOR, name) is original for name, original in _TENSOR_CENSUS)
+        and all(query is not None and getattr(module, name, None) is query and not query()
+                for module, name, query in _TORCH_MODE_QUERIES))
+
+
+def _stock_pager_methods(pager, definitions):
+    return type(pager) is NativeCorePager and all(name not in pager.__dict__
+        and NativeCorePager.__dict__.get(name) is entry and method.__code__ is code
+        for name, entry, method, code in definitions)
+
+
+def _sparse_promises_unused(pager):
+    # Only the legacy disk-reserve callback reads these advisory stat totals.
+    # Custom placements can fall back and install/read that callback, so
+    # keep the original *pre-placement* sample for any policy.
+    return (pager.reserve_disk is None and pager.shared_resource_policy is None
+        and type(pager.directory) is _PATH_TYPE and type(pager._owners) is weakref.WeakKeyDictionary
+        and os.stat is _OS_STAT and _PATH_TYPE.stat is _PATH_STAT
+        and _stock_pager_methods(pager, _SPARSE_CENSUS_METHODS) and _quiet_native_census()
+        and pager.reserve_disk is None and pager.shared_resource_policy is None)
 
 
 @contextmanager
@@ -628,9 +676,75 @@ class NativeCorePager:
         raise RuntimeError(message)
 
     def _heap_bytes(self) -> int:
+        if _ALLOCATION_CENSUS.get() is self:
+            heap = self._allocation_heap_snapshot()
+            if heap is not None:
+                return heap
         return sum(value.numel() * value.element_size()
                    for owner in self._owners.values()
                    for name, value in owner.cold.items() if name not in owner.maps)
+
+    def _allocation_heap_snapshot(self) -> Optional[int]:
+        """Read live logical heap bytes for an ordinary all-heap inventory."""
+        # The literal path already skips mapped tensors' size reads. Don't
+        # charge them a second examination just to select this hot lane.
+        if type(_TENSOR_NBYTES) is not _GETSET_DESCRIPTOR or _TENSOR.nbytes is not _TENSOR_NBYTES:
+            return None
+        total = 0
+        try:
+            for owner in self._owners.values():
+                if type(owner) is not _Owner:
+                    return None
+                cold, maps = owner.cold, owner.maps
+                if type(cold) is not dict or type(maps) is not dict or maps:
+                    return None
+                for name, value in cold.items():
+                    if type(name) is not str or type(value) is not _TENSOR:
+                        return None  # Preserve foreign key and tensor subclass callbacks.
+                    total += value.nbytes  # Logical view bytes, not backing storage size.
+        except RuntimeError:
+            # E.g. nbytes rejects sparse layouts. The original logical size
+            # computation remains authoritative for anything unsupported.
+            return None
+        return total
+
+    def _cooling_heap_snapshot(self) -> Optional[int]:
+        """One exact census for a locked, ordinary cooling pass; never saved."""
+        if (not _stock_pager_methods(self, _COOLING_CENSUS_METHODS) or _MODULE_GETATTR.__code__ is not _MODULE_GETATTR_CODE
+                or not _quiet_native_census() or type(self._owners) is not weakref.WeakKeyDictionary
+                or type(self._quota_leases) is not dict or type(self.cpu_hot_bytes) is not int
+                or self._learning_revision_active):
+            return None
+        total = 0
+        module_types = set()
+        for module, owner in self._owners.items():
+            cls = type(module)
+            if type(cls) is not type:
+                return None
+            if cls not in module_types:
+                if (inspect.getattr_static(cls, "__getattr__", None) is not _MODULE_GETATTR
+                        or inspect.getattr_static(cls, "__getattribute__") is not object.__getattribute__
+                        or any("_buffers" in vars(base) or ("__dict__" in vars(base)
+                               and type(vars(base)["__dict__"]) is not _GETSET_DESCRIPTOR) for base in cls.__mro__)):
+                    return None
+                module_types.add(cls)
+            buffers = module.__dict__.get("_buffers")
+            if (type(owner) is not _Owner or type(owner.cold) is not dict or type(owner.maps) is not dict
+                    or type(owner.versions) is not dict or type(owner.dirty_names) is not set
+                    or type(owner.pins) is not int or type(owner.loaded) is not bool
+                    or type(owner.scoped_learning_observers) is not int or owner.scoped_learning_observers
+                    or type(buffers) is not dict
+                    or any(type(name) is not str for name in buffers)
+                    or any(type(page) is not _Map or type(page.mapping) is not _MMAP
+                           or type(page.path) is not _PATH_TYPE or type(page.dirty) is not bool
+                           for page in owner.maps.values())):
+                return None
+            for name, source in owner.cold.items():
+                if type(name) is not str or type(source) is not _TENSOR or type(buffers.get(name)) is not _TENSOR:
+                    return None
+                if name not in owner.maps:
+                    total += source.numel() * source.element_size()
+        return total
 
     def _accelerator_bytes(self, device=None) -> int:
         return sum(self._owner_bytes(owner) for owner in self._owners.values()
@@ -675,8 +789,10 @@ class NativeCorePager:
         receipt = _NativeFileReceipt(self.directory.absolute())
         # Account for sparse-file promises, not just currently allocated
         # blocks. This is conservative while a load is still filling maps.
-        promised = sum(max(0, page.byte_count - self._page_allocated_bytes(page)[0])
-                       for entry in self._owners.values() for page in entry.maps.values())
+        promised = 0
+        if not acceleration_enabled() or not _sparse_promises_unused(self):
+            promised = sum(max(0, page.byte_count - self._page_allocated_bytes(page)[0])
+                           for entry in self._owners.values() for page in entry.maps.values())
         place = getattr(self.shared_resource_policy, "allocate_spill_file", None)
         quota = place(byte_count, "native packed model spill", ".packed-page") if callable(place) else None
         if quota is not None:
@@ -777,7 +893,22 @@ class NativeCorePager:
                 raise RuntimeError("native packed model pager is closed")
             owner = self._owners.setdefault(module, _Owner())
             byte_count = math.prod(shape)
-            if self._heap_bytes() + byte_count <= self.cpu_hot_bytes:
+            if (acceleration_enabled() and type(self) is NativeCorePager
+                    and type(self._owners) is weakref.WeakKeyDictionary and len(self._owners) >= 64
+                    and type(self._owned_files) is set and not self._owned_files
+                    and "_heap_bytes" not in self.__dict__
+                    and NativeCorePager.__dict__.get("_heap_bytes") is _STOCK_HEAP_BYTES
+                    and _quiet_native_census()):
+                # Still invoke the real method, without an audited __code__
+                # read. The hint ends before either admission callback.
+                token = _ALLOCATION_CENSUS.set(self)
+                try:
+                    heap = self._heap_bytes()
+                finally:
+                    _ALLOCATION_CENSUS.reset(token)
+            else:
+                heap = self._heap_bytes()
+            if heap + byte_count <= self.cpu_hot_bytes:
                 reserve_ram = getattr(self.shared_resource_policy, "reserve_ram", None)
                 lease = reserve_ram(byte_count, "native packed hot owner") if callable(reserve_ram) else nullcontext()
                 with lease as held:
@@ -1218,14 +1349,22 @@ class NativeCorePager:
         with self._lock:
             if cpu_hot_bytes is not None:
                 self.cpu_hot_bytes = max(0, int(cpu_hot_bytes))
-            for module, owner in sorted(list(self._owners.items()), key=lambda pair: pair[1].heat):
+            owners = sorted(list(self._owners.items()), key=lambda pair: pair[1].heat)
+            census_pending = (cancelled is None and acceleration_enabled() and type(self) is NativeCorePager
+                              and len(owners) >= 8)
+            heap = None
+            for module, owner in owners:
                 if cancelled is not None:
                     cancelled()
                 if owner.pins or not owner.loaded:
                     continue
                 self._observe_mutations(module, owner)
-                if self._heap_bytes() > self.cpu_hot_bytes:
+                if census_pending:
+                    heap = self._cooling_heap_snapshot()
+                    census_pending = False
+                if (self._heap_bytes() if heap is None else heap) > self.cpu_hot_bytes:
                     if owner.device is not None:
+                        heap = None  # Reentrant writeback/admission need not preserve this census.
                         if cancelled is None:
                             self.evict(module)
                         else:
@@ -1237,6 +1376,9 @@ class NativeCorePager:
                         # stay explicit in heap accounting above the target.
                         if source.numel() * source.element_size() < 1024:
                             continue
+                        # Even a local open/mmap can invoke ad hoc Python audit
+                        # hooks; their effects cannot be reduced to this size.
+                        heap = None
                         target = self._map_tensor(owner, name, tuple(source.shape), source.dtype)
                         try:
                             if cancelled is None:
@@ -1266,6 +1408,8 @@ class NativeCorePager:
                             self._invalidate_validation(module)
                         self._event("cpu-cold-spill", owner, target.numel() * target.element_size())
                 for page in owner.maps.values():
+                    if heap is not None and page.dirty and page.path in self._quota_leases:
+                        heap = None  # A dirty-page quota refresh can call back into residency.
                     self._release_page(page)
 
     def refresh_budget(self, *, force: bool = False) -> None:
@@ -1612,6 +1756,16 @@ class NativeCorePager:
 
 _DEFAULT_OUTPUT_OBSERVER = NativeCorePager.observe_output
 _DEFAULT_OUTPUT_OBSERVER_CODE = _DEFAULT_OUTPUT_OBSERVER.__code__
+_STOCK_HEAP_BYTES = NativeCorePager._heap_bytes
+
+
+def _pager_method_definitions(*names):
+    return tuple((name, NativeCorePager.__dict__[name], getattr(NativeCorePager, name),
+                  getattr(NativeCorePager, name).__code__) for name in names)
+
+
+_COOLING_CENSUS_METHODS = _pager_method_definitions("_heap_bytes", "_observe_mutations", "_release_page")
+_SPARSE_CENSUS_METHODS = _pager_method_definitions("_page_allocated_bytes")
 
 
 class _RollbackFileRetirement:

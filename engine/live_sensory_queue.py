@@ -42,6 +42,7 @@ class SensoryRequest:
     allocation: object
     retained_bytes: int
     terminal: bool = False
+    ordinary_snapshot: bool = False
 
     def payload(self):
         return json.loads(self.payload_json)
@@ -63,10 +64,11 @@ class LiveSensoryInbox:
         self.retired_sessions = set()
         self.binding_allocations = []
         self.closed = False
+        self.media_handoff_taken = False  # Includes ephemeral Working-only capture, which has no reply trace.
 
     def has_pending(self):
         with self.lock:
-            return not self.closed and bool(self.pending) and self.current()
+            return not self.closed and bool(self.pending) and not self.pending[0].ordinary_snapshot and self.current()
 
     def retain_binding(self, allocation):
         """Charge accumulated provenance while search/Ponder has no tokens."""
@@ -76,7 +78,7 @@ class LiveSensoryInbox:
                 raise ValueError("live capture turn retired before retaining its binding")
             self.binding_allocations.append(allocation)
 
-    def offer(self, request, allocation, session=None):
+    def offer(self, request, allocation, session=None, *, ordinary_snapshot=False):
         """Take the retained lease only on success. This sends no RPC ACK."""
         if allocation is None:
             raise ValueError("capture control requires its ordinary admitted RAM allocation")
@@ -117,15 +119,26 @@ class LiveSensoryInbox:
                 maximum = ((((session["maxPacketBytes"] + 2) // 3) * 4) * 4 + 65536) * session["maxInFlight"]
                 if current_bytes + retained > maximum:
                     raise ValueError("live capture awaits its current transport RAM budget")
-            item = SensoryRequest(request.get("id"), operation, session_id, immutable, allocation, retained)
+            item = SensoryRequest(request.get("id"), operation, session_id, immutable, allocation, retained,
+                ordinary_snapshot=ordinary_snapshot)
             self.pending.append(item)
             self.session_bytes[session_id] = self.session_bytes.get(session_id, 0) + retained
         return item
 
     def take(self):
         with self.lock:
-            if self.closed or not self.current() or not self.pending:
+            if self.closed or not self.current() or not self.pending or self.pending[0].ordinary_snapshot:
                 return None
+            item = self.pending.popleft()
+            if item.operation != "weight_inspect": self.media_handoff_taken = True
+            return item
+
+    def take_ordinary_snapshot(self):
+        """Only the selected ordinary text writer can take the next reserved item."""
+        with self.lock:
+            if self.closed or not self.current() or not self.pending or not self.pending[0].ordinary_snapshot:
+                return None
+            self.media_handoff_taken = True
             return self.pending.popleft()
 
     def take_operation(self, operation):
@@ -133,8 +146,9 @@ class LiveSensoryInbox:
         with self.lock:
             if self.closed or not self.current(): return None
             for index, item in enumerate(self.pending):
-                if item.operation == operation:
+                if item.operation == operation and not item.ordinary_snapshot:
                     del self.pending[index]
+                    if item.operation != "weight_inspect": self.media_handoff_taken = True
                     return item
             return None
 

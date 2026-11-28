@@ -80,6 +80,19 @@ class CodecRuntimeGateway:
         scope = _SCOPE.get()
         return scope[1] if scope is not None and scope[0] is self else None
 
+    def used_verified_capture_configuration(self, *, brain_id, executable):
+        """Witness only the verified local codec already leased by this writer."""
+        owner = self.current_owner()
+        with self.condition:
+            configuration = self.selected_configuration
+            if (owner is None or owner.brain_id != brain_id or not self.leases.get(executable)
+                    or self.selected_path != executable or type(configuration) is not dict
+                    or set(configuration) != {"executablePath", "artifactSha256", "binarySha256", "binarySizeBytes", "target"}
+                    or configuration["executablePath"] != executable
+                    or self.selected_identity != (executable, configuration["binarySha256"])):
+                return None
+            return copy.deepcopy(configuration)
+
     @contextmanager
     def pinned_scope(self, owner, cancelled, configuration):
         """An internal private replay may reverify, never install or prompt.

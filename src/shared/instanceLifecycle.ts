@@ -58,6 +58,8 @@ export interface InstanceLifecycleState {
   /** Latest Main-owned native observation. Missing is unknown, never zero. */
   minimumContextTokens?: number;
   resume?: InstanceResumeFrontier;
+  /** A selected neural visual frame cannot release its saved reply via Auto-load. */
+  explicitResumeRequired?: true;
   resumeCompatibility?: { compatible: boolean; reason?: string };
   inheritedExecutions?: InstanceInheritedExecutions;
   pausedJobIds: string[];
@@ -67,6 +69,6 @@ export interface InstanceLifecycleState {
   error?: { code: string; message: string; recoverable: boolean };
 }
 
-export interface InstanceLoadRequest { brainId: string; expectedCheckpointId?: string; }
+export interface InstanceLoadRequest { brainId: string; expectedCheckpointId?: string; automatic?: true; }
 export interface InstanceUnloadRequest { brainId: string; }
 export interface InstanceAutoLoadRequest { brainId: string; enabled: boolean; }

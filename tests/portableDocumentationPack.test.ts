@@ -10,15 +10,20 @@ const normalized = (text: string): string => `${text.replace(/\r\n?/g, "\n").tri
 const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
   ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => [key, canonical(child)])) : value;
 
-it("binds exact pack28 public portable instructions and all twenty-four ordinary manuals without private authority or executed outcomes", () => {
+it("binds the current public portable instructions and exact ordinary manuals without private authority or executed outcomes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 28, id: "omni-v2-user-documentation-28",
+  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 47, id: "omni-v2-user-documentation-35",
     ordinaryNeuralLearning: true, hiddenPrompt: false, behavioralPersona: false, preferenceLabels: false, rewardModel: false,
     executedHostActions: false, sourceKind: "project-authored-user-documentation" });
   expect(pack.records.map(row => row.path)).toEqual([
-    "docs/v2/USER_GUIDE.md", "docs/v2/INTEGRATIONS.md", "docs/v2/plugins.md", "docs/v2/html-artifacts.md",
+    "docs/v2/USER_GUIDE.md", "docs/v2/INTEGRATIONS.md", "docs/v2/plugins.md", "docs/v2/app-settings.md", "docs/v2/html-artifacts.md",
     "docs/v2/executable-training-parsers.md", "docs/v2/managed-environments.md", "docs/v2/clipboard.md",
-    "docs/v2/api-teacher-model-discovery.md", "docs/v2/adobe-connected-apps.md", "docs/v2/administrator-access.md", "docs/v2/model-catalog.md", "docs/v2/brain-abilities.md", "docs/TRAINING.md", "docs/v2/learning.md", "docs/v2/navigation.md", "docs/v2/skill-learning.md", "docs/v2/USER_PROFILE.md", "docs/v2/agent-forks.md", "docs/v2/remote-hosting.md", "docs/v2/calendars.md", "docs/v2/everyday-utilities.md", "docs/v2/mobile-companions.md", "docs/v2/trusted-backend-addons.md", "docs/v2/mcp.md"
+    "docs/v2/api-teacher-model-discovery.md", "docs/v2/adobe-connected-apps.md", "docs/v2/administrator-access.md", "docs/v2/model-catalog.md",
+    "docs/v2/brain-abilities.md", "docs/TRAINING.md", "docs/v2/learning.md", "docs/v2/navigation.md", "docs/v2/skill-learning.md",
+    "docs/v2/USER_PROFILE.md", "docs/v2/agent-forks.md", "docs/v2/agents-and-model-connections.md", "docs/v2/remote-hosting.md",
+    "docs/v2/google-cloud-tpu.md", "docs/v2/integrated-accelerators.md", "docs/v2/calendars.md", "docs/v2/everyday-utilities.md",
+    "docs/v2/mobile-companions.md", "docs/v2/trusted-backend-addons.md", "docs/v2/full-app-plugins.md",
+    "docs/v2/cooperative-projection.md", "docs/v2/mcp.md", "docs/v2/event-triggers.md"
   ]);
   for (const row of pack.records) {
     const source = normalized(readFileSync(resolve(row.path), "utf8"));

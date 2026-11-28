@@ -105,6 +105,76 @@ class NativeTaskMediaCases(unittest.TestCase):
         retained, = inbox.drain(); self.addCleanup(retained.release)
         return retained
 
+    def mini_regions(self, brain, *, enabled=True):
+        """Original-region boundaries only: real codec/registry, synthetic heads."""
+        brain._mini_connected_mount = SimpleNamespace(retiring=False, require_owner=lambda: None)
+        calls = []
+        regions, memories = [], []
+        for index in range(2):
+            name = f"mini-region-{index}"
+            def lift(part, index=index):
+                calls.append((index, tuple(part.shape)))
+                return part.repeat(1, 2)
+            bridge = nn.Identity()
+            bridge.transpose_projection = lift
+            regions.append(SimpleNamespace(identity=SimpleNamespace(region_id=name), memory_bridge=bridge,
+                config=SimpleNamespace(vision_enabled=False, image_enabled=enabled or index == 0, audio_enabled=True, video_enabled=True),
+                modalities=Hub()))
+            memories.append((name, SimpleNamespace(space=SimpleNamespace(dimensions=4, symbol=lambda _key: torch.ones(4),
+                bind=lambda a, b: a * b, permute=lambda a, b: a.roll(b)))))
+        brain._mini_connected_cortex = SimpleNamespace(widths=(2, 2), _require=lambda: tuple(regions))
+        brain.memory.iter_memories = lambda: iter(memories)
+        brain._sensory_substrate_vector = lambda *_args: self.fail("joined Mini media must use each of its original regional bridges")
+        return calls
+
+    def test_connected_mini_attachment_uses_original_regions_and_exact_liquid_columns(self):
+        from omni_core.brain import AdaptiveBrain
+        brain, selected, path = self.fixture("audio", "audio/wav", wave_bytes(137))
+        calls = self.mini_regions(brain)
+        brain.config.liquid_dynamics = True
+        brain.liquid_state = torch.zeros(1, 4)
+        brain._controller_liquid_activity = lambda _: torch.full((1, 4), .5)
+        brain._idea_model_vector = lambda cue: cue.reshape(1, -1)[:, :4]
+        brain.idea_adapter = lambda value: value
+        brain.memory.vector_for_text = lambda *_args: self.fail("media cannot substitute an encoded descriptor")
+        def liquid(cue, *, state, elapsed):
+            self.assertTrue(torch.equal(state, torch.full((1, 4), .5)))
+            self.assertEqual(elapsed, 1.)
+            return torch.ones_like(cue), {"retention": torch.tensor([[.25, .75]])}
+        brain.liquid = liquid
+        retained = self.observation(selected)
+        callback = AdaptiveBrain._generation_observation_callback(brain, lambda: [retained])
+        result = callback(torch.zeros(1, 4), 2)
+        self.assertTrue(torch.equal(result["memoryBias"], torch.tensor([[.25, .25, .75, .75]])))
+        binding, = result["observationBindings"]
+        receipt = binding["taskMediaPerception"]
+        self.assertEqual(receipt["modelSamples"], 137)
+        self.assertFalse(receipt["parametersChanged"] or receipt["rawSourceTextInjected"])
+        self.assertEqual(calls, [(0, (1, 2)), (1, (1, 2))] * 3)
+        self.assertEqual(path.read_bytes(), wave_bytes(137))
+
+    def test_connected_mini_task_image_requires_all_original_perception_regions(self):
+        brain, selected, _path = self.fixture()
+        calls = self.mini_regions(brain, enabled=False)
+        with self.assertRaisesRegex(ValueError, "original.*regions"):
+            with encode_task_media(brain, selected): pass
+        self.assertEqual(calls, [])
+        self.assertEqual(brain.modalities.calls, [])
+
+    def test_connected_mini_task_video_retains_real_frames_and_embedded_audio_without_learning(self):
+        brain, selected, path = self.video_fixture(audio=True)
+        calls = self.mini_regions(brain)
+        original = path.read_bytes()
+        with encode_task_media(brain, selected) as (_cue, receipt):
+            self.assertEqual(receipt["sourceFrames"], 5)
+            self.assertEqual(receipt["decodedWindows"], 2)
+            self.assertTrue(receipt["embeddedAudio"]["perceived"])
+            self.assertEqual(receipt["temporalPadding"], "none")
+            self.assertFalse(receipt["parametersChanged"])
+        self.assertEqual(calls[:4], [(0, (1, 2)), (1, (1, 2))] * 2)
+        self.assertTrue(all(kind == "audio" for kind, _tensor, _opt in brain.modalities.calls[2:]))
+        self.assertEqual(path.read_bytes(), original)
+
     def test_registered_inspect_only_preserves_current_action_and_original_file_turn(self):
         _brain, selected, _path = self.fixture(original_turn="prior-warm-file-turn")
         retained = self.observation(selected)

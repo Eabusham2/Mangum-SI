@@ -12,6 +12,7 @@ import torch
 class ActionResultReceipt(unittest.TestCase):
     def state(self, folder):
         state = SimpleNamespace(engine_path=Path(folder), brain_id="fixture", metrics=lambda: {},
+            config=SimpleNamespace(hardware_tier="workstation"),
             _sha256_identifier=AdaptiveBrain._sha256_identifier)
         calls, committed = [], {}
         def ingest(**request):

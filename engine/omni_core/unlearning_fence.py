@@ -152,6 +152,14 @@ def marker_for(fence):
     return {"revision": fence["revision"], "selectionSha256": fence["selectionSha256"]}
 
 
+def validate_source_fence_marker(value):
+    if type(value) is not dict or set(value) != {"revision", "selectionSha256"}:
+        raise ValueError("saved unlearning exclusion marker is not exact")
+    _integer(value["revision"], 1)
+    _sha(value["selectionSha256"])
+    return dict(value)
+
+
 def require_brain_source_fence(brain):
     marker = getattr(brain, "unlearningSourceFence", None)
     if marker is None and not os.environ.get("OMNI_UNLEARNING_SOURCE_FENCE_ROOT"): return None
@@ -168,16 +176,22 @@ def require_brain_source_fence(brain):
     return fence
 
 
-def require_snapshot_source_fence(brain_id, metadata, engine_path=None):
+def require_snapshot_source_fence(brain_id, metadata, engine_path=None, *, policy=None):
     marker = metadata.get("unlearningSourceFence")
-    fence = read_source_fence(brain_id, marker=marker)
+    fence = read_source_fence(brain_id, marker=marker, policy=policy)
     if fence is None: return
     if (fence["state"] != "complete" or not fence["hostClean"] or not fence["nativeClean"] or marker != marker_for(fence)):
         raise SourceCleanupRequired("saved state predates committed unlearning source exclusions; explicit source cleanup is required")
     if engine_path is not None:
         from .unlearning_ledger import assert_persisted_native_selections_applied
-        try: assert_persisted_native_selections_applied(Path(engine_path) / "conversation.sqlite3", fence["selected"])
+        try:
+            if metadata.get("format") == "omni-mini-connected-engine":
+                from .mini_connected_application_state import verify_mini_connected_source_exclusions
+                verify_mini_connected_source_exclusions(Path(engine_path), metadata, fence["selected"], policy=policy)
+            else:
+                assert_persisted_native_selections_applied(Path(engine_path) / "conversation.sqlite3", fence["selected"])
         except RuntimeError as error: raise SourceCleanupRequired(str(error)) from error
+    return fence
 
 
 def source_blocked(brain, *, logical_ids=(), hashes=(), turn_ids=()):

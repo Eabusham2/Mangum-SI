@@ -175,11 +175,11 @@ class OmniConfig:
             require_ultra_workstation_ready()
         self._validate_contents()
 
-    def _validate_contents(self) -> None:
+    def _validate_contents(self, *, _selected_mini_build: bool = False) -> None:
         """Shared value/descriptor validation, not public availability.
 
-        Public entry points always call validate(). Only the private native
-        source proof calls this body while constructing unpublished owners.
+        Public entry points call validate(). Private selected native sources
+        also use this body to validate data before unpublished construction.
         """
         if self.hardware_tier == "ultra-workstation":
             if self.native_architecture is None:
@@ -288,7 +288,14 @@ class OmniConfig:
             from .device_resources import validate_device_resource_settings
             self.device_resource_settings = validate_device_resource_settings(self.device_resource_settings)
         if self.native_architecture is not None:
-            if self.hardware_tier == "ultra-workstation":
+            from .mini_native_architecture import is_mini_descriptor, require_mini_runtime
+            if is_mini_descriptor(self.native_architecture):
+                from .mini_adaptive_application import mini_application_config_admitted
+                from .mini_native_architecture import validate_mini_native_architecture
+                if not _selected_mini_build and not mini_application_config_admitted(self):
+                    require_mini_runtime()
+                descriptor = validate_mini_native_architecture(self.native_architecture)
+            elif self.hardware_tier == "ultra-workstation":
                 if isinstance(self.native_architecture, Mapping) and self.native_architecture.get("formatVersion") == 4:
                     from .ultra_connected_architecture import validate_connected_native_architecture
                     descriptor = validate_connected_native_architecture(self.native_architecture)
@@ -332,6 +339,12 @@ class OmniConfig:
                 mismatch = mismatch or type(self.n_layers) is not int or self.n_layers < shape["layers"]
                 mismatch = mismatch or shape["liquidSteps"] != max(1, int(self.liquid_steps))
                 mismatch = mismatch or descriptor["constructorPlan"]["nonModuleLearnedMemory"]["seed"] != self.seed
+            elif descriptor["formatVersion"] == 8:
+                # The format-8 hash records birth. Only the private saved
+                # checkpoint/runtime paths may select a different active context.
+                mismatch = (dict(shape) != dict(declared, maxSequenceLength=shape["maxSequenceLength"], liquidSteps=self.liquid_steps)
+                            or type(self.max_seq_len) is not int or not 8 <= self.max_seq_len <= (1 << 53) - 1
+                            or descriptor["constructorPlan"]["nonModuleLearnedMemory"]["seed"] != self.seed)
             else:
                 mismatch = dict(shape) != declared
             if mismatch or descriptor["hardwareTier"] != self.hardware_tier:
@@ -364,6 +377,8 @@ class OmniConfig:
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "OmniConfig":
+        from .mini_native_architecture import reject_unavailable_mini_config
+        reject_unavailable_mini_config(raw)
         allowed = {field.name for field in fields(cls)}
         values = {key: value for key, value in raw.items() if key in allowed}
         if values.get("memory_recipe") in {"human", "human-consolidation"}:
@@ -393,6 +408,10 @@ class OmniConfig:
         an undisclosed architecture.  The public boundary therefore never
         switches parsers based on caller-controlled keys.
         """
+        from .mini_native_architecture import is_mini_descriptor, reject_unavailable_mini_config, require_mini_runtime
+        reject_unavailable_mini_config(raw)
+        if is_mini_descriptor(native_architecture):
+            require_mini_runtime()
         tier = str(raw.get("hardwareTier", "personal"))
         if tier == "ultra-workstation":
             from .ultra_readiness import require_ultra_workstation_ready
@@ -417,6 +436,35 @@ class OmniConfig:
         if descriptor is not None and descriptor["hardwareTier"] != tier:
             raise ValueError("native descriptor and public hardware tier disagree")
         return cls._from_external_selected_profile(raw, tier=tier, descriptor=descriptor)
+
+    @classmethod
+    def _from_main_selected_mini(cls, raw, *, native_architecture):
+        """Translate the exact format-8 selection from the worker command."""
+        from .mini_native_architecture import require_mini_working_memory_selection, validate_mini_native_architecture
+        from .mini_projection_preferences import mini_cpu_runtime_config
+
+        if (any(key in raw for key in ("nativeArchitecture", "native_architecture",
+                                      "nativeArchitectureSha256", "architecture_choice"))
+                or raw.get("architectureChoice", "mini") != "mini"):
+            raise ValueError("Mini Build requires its matching top-level native architecture")
+        descriptor = validate_mini_native_architecture(native_architecture)
+        tier = str(raw.get("hardwareTier", "personal"))
+        if descriptor["hardwareTier"] != tier:
+            raise ValueError("Mini descriptor and public hardware tier disagree")
+        if ("contextWindowTokens" in raw
+                and (type(raw["contextWindowTokens"]) is not int
+                     or raw["contextWindowTokens"] != descriptor["shape"]["maxSequenceLength"])):
+            raise ValueError("Mini descriptor and planned context selection disagree")
+        raw = mini_cpu_runtime_config(raw)
+        mode, extended = raw.get("workingMemoryMode", "auto"), raw.get("extendedWorkingMemory", False)
+        require_mini_working_memory_selection(mode, extended, memory_offload_bytes=raw.get("memoryOffloadBytes", 0),
+            context_offload_bytes=raw.get("contextOffloadBudgetBytes"), device_resources=raw.get("deviceResources"))
+        if extended and raw.get("contextOffloadBudgetBytes") is None:
+            raw = {**raw, "contextOffloadBudgetBytes": 0}
+        config = cls._from_external_selected_profile(raw, tier=tier, descriptor=descriptor)
+        if config.device.lower() not in {"auto", "cpu", "cpu:0"}:
+            raise ValueError("Mini Build currently requires its owned CPU path")
+        return config
 
     @classmethod
     def _from_external_selected_profile(cls, raw, *, tier, descriptor):
@@ -665,13 +713,16 @@ class OmniConfig:
                 "video_frames": int(resolved["videoFrames"]), "modality_channels": int(resolved["modalityChannels"]),
                 "vocab_size": int(resolved["vocabSize"]), "liquid_mode": str(resolved["liquidMode"]),
             })
-            if descriptor["formatVersion"] == 6:
+            if descriptor["formatVersion"] in (6, 8):
                 values.update(max_seq_len=int(resolved["maxSequenceLength"]), liquid_steps=int(resolved["liquidSteps"]),
                     seed=int(descriptor["constructorPlan"]["nonModuleLearnedMemory"]["seed"]))
             if not values["storage_pool_bytes"]:
                 values["storage_pool_bytes"] = max(0, int(descriptor["sizing"].get("selectedStoragePoolBytes", 0)))
         config = cls(**values)
-        config.validate()
+        if descriptor is not None and descriptor["formatVersion"] == 8:
+            config._validate_contents(_selected_mini_build=True)
+        else:
+            config.validate()
         return config
 
     @classmethod

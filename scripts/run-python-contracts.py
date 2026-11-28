@@ -19,6 +19,7 @@ FILES = (
     "tests/engine/test_mixed_region_schedule.py",
     "tests/engine/test_outer_learning_pipeline.py",
     "tests/engine/test_native_kernel_packaging_integrity.py",
+    "tests/engine/test_engine_schema_lock_contract.py",
     "tests/engine/test_retained_context_capacity.py",
     "tests/engine/test_ponder_episode_provenance.py",
     "tests/engine/test_stdio_shutdown_reserve.py",

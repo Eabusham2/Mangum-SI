@@ -217,6 +217,9 @@ def native_architecture_sha256(descriptor: Mapping[str, Any]) -> str:
 
 
 def validate_native_architecture(descriptor: Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] == 8:
+        from .mini_native_architecture import validate_mini_native_architecture
+        return validate_mini_native_architecture(descriptor)
     if isinstance(descriptor, Mapping) and type(descriptor.get("formatVersion")) is int and descriptor["formatVersion"] == 7:
         from .basic_connected_layout import validate_basic_connected_architecture
         return validate_basic_connected_architecture(descriptor)

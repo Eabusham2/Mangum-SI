@@ -94,10 +94,16 @@ def build_nap_parameter_groups(brain, intervals=(1, 4, 20)):
     remain fast. A shallow region's sole complete FFN is slow. Tied owners
     join one component and use its slowest requested band, never two clocks.
     """
-    from .model import SwiGLU
     intervals = validate_nap_update_intervals(intervals)
     targets = select_nap_core_targets(brain)
-    identities = tuple(id(_owner(projection)) for _path, projection in targets)
+    return _build_nap_groups(brain.decoder, targets, intervals, _owner)
+
+
+def _build_nap_groups(decoder, targets, intervals, owner_of):
+    """Partition the caller's already-authenticated native owner targets."""
+    from .model import SwiGLU
+
+    identities = tuple(id(owner_of(projection)) for _path, projection in targets)
     parent = {identity: identity for identity in identities}
     requested = {identity: 0 for identity in identities}
     def find(identity):
@@ -105,13 +111,13 @@ def build_nap_parameter_groups(brain, intervals=(1, 4, 20)):
             parent[identity] = parent[parent[identity]]; identity = parent[identity]
         return identity
     def pair(ffn, band):
-        owners = tuple(id(_owner(projection)) for projection in (ffn.up, ffn.down))
+        owners = tuple(id(owner_of(projection)) for projection in (ffn.up, ffn.down))
         if any(identity not in parent for identity in owners):
             raise ValueError("Nap cadence cannot invent an unselected FFN projection")
         first, second = map(find, owners)
         if first != second: parent[second] = first
         for identity in owners: requested[identity] = max(requested[identity], band)
-    for path, node in brain.decoder.named_modules():
+    for path, node in decoder.named_modules():
         if ".nap_levels." not in "." + path and type(node) is SwiGLU: pair(node, 0)
     def regional(decoder, ancestry):
         if id(decoder) in ancestry:
@@ -127,7 +133,7 @@ def build_nap_parameter_groups(brain, intervals=(1, 4, 20)):
                 raise ValueError("Nap cadence needs the actual existing regional FFN pairs")
             band = 2 if len(blocks) == 1 else index + 1 if len(blocks) == 2 else min(2, index * 3 // len(blocks))
             pair(ffn, band)
-    regional(brain.decoder, set())
+    regional(decoder, set())
     component_band = {}
     for identity in identities:
         representative = find(identity)

@@ -1,13 +1,18 @@
 import { checkedPortablePresentation, type PortableWorkspaceCreateResult } from "../shared/portableWorkspace";
-import type { BrainStorageOperationSession } from "./brainStorageOperations";
-import type { PortableWorkspaceService } from "./portableWorkspaceService";
+import type { BrainStorageOperationHooks, BrainStorageOperationSession } from "./brainStorageOperations";
+import type { PortableWorkspaceService, VerifiedPortableRuntime } from "./portableWorkspaceService";
+
+export type WithVerifiedPortableRuntime = (version: string, operation: BrainStorageOperationHooks,
+  use: (selection: { runtimeDirectory: string; verifiedRuntime: VerifiedPortableRuntime }) => Promise<PortableWorkspaceCreateResult>
+) => Promise<PortableWorkspaceCreateResult>;
 
 interface PortableCreateHost {
   portable: Pick<PortableWorkspaceService, "create">;
   brain(brainId: string): Promise<{ id: string; name: string }>;
-  confirm(name: string): Promise<boolean>;
+  confirm(name: string, updateVersion?: string): Promise<boolean>;
   chooseRuntime(): Promise<string | null>;
-  chooseDestination(name: string): Promise<string | null>;
+  withVerifiedRuntime?: WithVerifiedPortableRuntime;
+  chooseDestination(name: string, updateVersion?: string): Promise<string | null>;
   session(requestId: string, brainId: string): Pick<BrainStorageOperationSession, "hooks" | "complete" | "fail">;
   finish(requestId: string): void;
 }
@@ -18,18 +23,26 @@ function identity(value: unknown): string {
 
 /** Renderer supplies only typed intent. Native dialogs own both filesystem paths. */
 export async function createPortableWorkspaceFromIntent(host: PortableCreateHost, input: unknown): Promise<PortableWorkspaceCreateResult | null> {
-  if (!input || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).sort().join(",") !== "brainId,presentation,requestId") throw new Error("Portable creation accepts only a selected instance, request ID and ordinary presentation settings.");
+  const keys = input && typeof input === "object" && !Array.isArray(input) ? Object.keys(input).sort().join(",") : "";
+  const withUpdate = keys === "brainId,presentation,requestId,updateVersion";
+  if (!withUpdate && keys !== "brainId,presentation,requestId") throw new Error("Portable creation accepts only a selected instance, request ID, ordinary presentation settings and an optional verified update version.");
   const row = input as Record<string, unknown>, brainId = identity(row.brainId), requestId = identity(row.requestId);
   const presentation = checkedPortablePresentation(row.presentation);
+  const updateVersion = withUpdate ? row.updateVersion : undefined;
+  if (withUpdate && (typeof updateVersion !== "string" || /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.exec(updateVersion)?.[0] !== updateVersion ||
+      !host.withVerifiedRuntime)) throw new Error("Select an exact verified update from this desktop.");
+  const version = updateVersion as string | undefined;
   const brain = await host.brain(brainId);
   if (brain.id !== brainId) throw new Error("Portable source belongs to another instance.");
-  if (!await host.confirm(brain.name)) return null;
-  const runtimeDirectory = await host.chooseRuntime(); if (!runtimeDirectory) return null;
-  const destination = await host.chooseDestination(brain.name); if (!destination) return null;
+  if (!await host.confirm(brain.name, version)) return null;
+  const runtimeDirectory = version ? undefined : await host.chooseRuntime();
+  if (!version && !runtimeDirectory) return null;
+  const destination = await host.chooseDestination(brain.name, version); if (!destination) return null;
   const session = host.session(requestId, brainId);
   try {
-    const result = await host.portable.create({ brainId, requestId, presentation, runtimeDirectory, destination }, session.hooks);
+    const create = (runtime: { runtimeDirectory: string; verifiedRuntime?: VerifiedPortableRuntime }) =>
+      host.portable.create({ brainId, requestId, presentation, ...runtime, destination }, session.hooks);
+    const result = version ? await host.withVerifiedRuntime!(version, session.hooks, create) : await create({ runtimeDirectory: runtimeDirectory! });
     session.complete(); return result;
   } catch (error) { session.fail(error); throw error; }
   finally { host.finish(requestId); }

@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { ActionEvent, ToolExecutionResult, ToolInvocation } from "../shared/types";
 import { sqliteFilename } from "./sqliteFilename";
 import { checkedUltraToolTiming } from "../shared/ultraToolTiming";
-import { requireNoUnresolvedNativeToolIntent } from "./toolIntentJournal";
+import { readUnresolvedNativeToolIntent, unresolvedNativeToolIntentError, type UnresolvedNativeToolIntent } from "./toolIntentJournal";
 import { checkedInheritedImaginationDelivery, sameNativeImaginationDelivery,
   type InheritedImaginationDelivery } from "./ultraInheritedImagination";
 import { admitNativeImaginationPublicationRead, receivedNativeImagination } from "./nativeImaginationReceive";
@@ -30,6 +30,13 @@ export interface CompletedActionEvidenceReceipt {
   committed: true; processed: boolean; duplicate: boolean;
   sourceIdentity?: string; commitSequence?: number;
   webImage?: import("../shared/webImages").WebImageLearningReceipt;
+  connectedMini?: {
+    format: "omni-mini-connected-action-result-learning"; version: 1;
+    traceId: string; turnId: string; neuralActionId: string; actionEventId: string; nativeTraceId: string;
+    observationId: string; payloadSha256: string; payloadBytes: number; parameterChecksumBefore: string;
+    parameterChecksumAfter: string; trainingWindows: number; regions: string[];
+  };
+  connectedMiniSelectedRootSha256?: string;
 }
 export interface CompletedActionEvidenceJob {
   format: "omni-action-result-learning-job-v1";
@@ -41,6 +48,9 @@ export interface CompletedActionEvidenceJob {
     /** Stamped only from the actual Main action context, never tool arguments. */
     chatTurnId?: string };
   routeComplete: boolean;
+  /** Separate capability training was not performed; only a checked v9
+   * consequence receipt authorizes this explicit terminal disposition. */
+  routeDisposition?: "unsupported-connected-mini";
   receipt?: CompletedActionEvidenceReceipt;
   error?: string;
   /** Learning-only continuation of a retained native cursor, never an effect/grant. */
@@ -232,7 +242,9 @@ export function validateActionEvidenceJob(value: unknown, brainId?: string): Com
   }
   if (job.provenance.ultraTiming !== undefined) checkedUltraToolTiming(job.provenance.ultraTiming,
     { brainId: String(job.provenance.originBrainId), executionId: job.executionId });
-  if (job.state === "complete" && (!job.receipt || !job.routeComplete)) throw new Error("Completed evidence job lacks exact neural/route receipts.");
+  if (job.routeDisposition !== undefined && (job.routeDisposition !== "unsupported-connected-mini" || job.routeComplete || !job.route ||
+      !job.receipt?.connectedMini)) throw new Error("Completed evidence has no exact Connected Mini route disposition.");
+  if (job.state === "complete" && (!job.receipt || !job.routeComplete && !job.routeDisposition)) throw new Error("Completed evidence job lacks exact neural/route receipts.");
   return job;
 }
 
@@ -262,6 +274,21 @@ export function validateActionEvidenceReceipt(value: unknown, expected: Pick<Com
     const image = result.webImage;
     if (image.format !== "omni-web-image-learning" || image.version !== 1 || ![image.selectionSha256, image.referenceId, image.sourceSha256, image.sourceIdentity, image.transactionId].every(value => hex.test(value)) ||
       !Number.isSafeInteger(image.sourceBytes) || image.sourceBytes < 1 || image.committed !== true || image.duplicate !== result.duplicate || image.sourceIdentity !== result.sourceIdentity) throw new Error("Selected image has no exact committed native media receipt.");
+  }
+  if (result.connectedMini !== undefined || result.connectedMiniSelectedRootSha256 !== undefined) {
+    const mini = result.connectedMini, values = mini && [mini.traceId, mini.observationId, mini.payloadSha256,
+      mini.parameterChecksumBefore, mini.parameterChecksumAfter, result.sourceIdentity, result.connectedMiniSelectedRootSha256];
+    if (!mini || Object.keys(mini).length !== 14 || mini.format !== "omni-mini-connected-action-result-learning" || mini.version !== 1 ||
+        !values?.every(value => typeof value === "string" && hex.test(value)) || mini.traceId !== result.sourceIdentity ||
+        mini.parameterChecksumBefore === mini.parameterChecksumAfter || result.processed === result.duplicate || result.webImage !== undefined ||
+        typeof mini.nativeTraceId !== "string" || !/^[a-f0-9]{32}$/.test(mini.nativeTraceId) ||
+        typeof mini.neuralActionId !== "string" || !/^[a-f0-9]{32}$/.test(mini.neuralActionId) ||
+        ![mini.turnId, mini.actionEventId].every(id => typeof id === "string" && safeId.test(id)) ||
+        !Number.isSafeInteger(mini.payloadBytes) || mini.payloadBytes < 1 || mini.payloadBytes > 32 * 1024 ||
+        !Number.isSafeInteger(mini.trainingWindows) || mini.trainingWindows < 1 || mini.trainingWindows > mini.payloadBytes + 1 ||
+        typeof result.commitSequence !== "number" || !Number.isSafeInteger(result.commitSequence) || result.commitSequence < 1 ||
+        !Array.isArray(mini.regions) || mini.regions.length < 2 || mini.regions.some((id, index) => id !== `mini-region-${index}`))
+      throw new Error("Completed read-only outcome has no exact selected Connected Mini learning receipt.");
   }
   return result;
 }
@@ -459,13 +486,30 @@ export class CompletedActionEvidenceStore {
     await this.admit(bytes, this.directory, false);
   }
   /** Exact operational replay prevention, not neural memory or text retrieval. */
-  recoverNativeEffect(invocation: ToolInvocation, owner: { turnId: string; neuralActionId: string }): Promise<ToolExecutionResult | undefined> {
+  recoverNativeEffect(invocation: ToolInvocation, owner: { turnId: string; neuralActionId: string },
+    restoreInlineFile?: (original: UnresolvedNativeToolIntent, retained?: ToolExecutionResult) => Promise<ToolExecutionResult | undefined>): Promise<ToolExecutionResult | undefined> {
     const operation = this.recoveryIndexTail.then(async () => {
       const result = await this.recoverNativeEffectOwned(invocation, owner);
-      if (!result) await requireNoUnresolvedNativeToolIntent(dirname(this.enginePath), invocation,
+      const refreshInline = Boolean(restoreInlineFile && result && (
+        result.state === "complete" && result.output && typeof result.output === "object" &&
+          (result.output as Record<string, unknown>).generatedDuringChat === true ||
+        // A terminal wait failure without a result is not proof that native
+        // file publication failed. The immutable failure remains historical.
+        result.state === "failed" && result.dispatchStarted === true && result.output === undefined));
+      if (result && !refreshInline) return result;
+      const original = await readUnresolvedNativeToolIntent(dirname(this.enginePath), invocation,
         { brainId: this.brainId, chatTurnId: owner.turnId, nativeActionId: owner.neuralActionId },
         bytes => this.admit(bytes, this.directory, false));
-      return result;
+      if (!original) return result;
+      const recovered = await restoreInlineFile?.(original, result);
+      if (!recovered) {
+        if (result) return result;
+        throw unresolvedNativeToolIntentError();
+      }
+      if (recovered.id !== original.executionId || recovered.startedAt !== original.startedAt || recovered.toolId !== invocation.toolId ||
+          recovered.action !== invocation.action || recovered.state !== "complete" || result && recovered.id !== result.id)
+        throw new Error("The recovered terminal effect changed its actual Main execution.");
+      return recovered;
     });
     this.recoveryIndexTail = operation.catch(() => undefined); return operation;
   }
@@ -800,6 +844,8 @@ export class CompletedActionEvidenceStore {
     const output = execution.output;
     if (execution.state !== "complete") route = undefined; // a failed observation is not positive route supervision
     const evidenceId = digest(`${this.brainId}\0${execution.id}\0completed-action-result-v1`);
+    if (execution.recoveredEffectReceipt?.evidenceId === evidenceId && execution.recoveredEffectReceipt.originalBrainId === this.brainId)
+      actionEventId = execution.recoveredEffectReceipt.originalActionEventId;
     const current = this.staged.get(evidenceId);
     if (current) return current.then(job => route && !job.route
       ? this.stageReceipt(execution, args, actionEventId, neuralActionId, route, chatTurnId) : job);

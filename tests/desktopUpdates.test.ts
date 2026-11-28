@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DesktopUpdateService, desktopUpdateAssetName } from "../src/main/desktopUpdates";
+import { DesktopUpdateService, desktopUpdateAssetName, type DesktopUpdateMode } from "../src/main/desktopUpdates";
 import { assertDesktopUpdateKeepsSavedData, desktopUpdateMode, prepareDesktopUpdateInstall, registerDesktopUpdatesIpc } from "../src/main/desktopUpdateIntegration";
 import { IPC } from "../src/shared/ipc";
 
@@ -16,11 +16,16 @@ const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
 async function fixture(options: { payload?: string; manifestHash?: string; redirect?: string; tag?: string;
-  prerelease?: boolean; managed?: boolean; tagCommit?: string; annotated?: boolean } = {}) {
+  prerelease?: boolean; managed?: boolean; tagCommit?: string; annotated?: boolean; mode?: DesktopUpdateMode;
+  portablePackage?: boolean; macSigning?: string; inPlaceSupported?: boolean; targetRecovery?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "omni-update-test-")); roots.push(root);
-  const name = options.managed ? "Omni.AGI.Studio-2.1.0-Linux-arm64.deb" : archiveName;
+  const mode = options.mode ?? (options.managed ? "linux-managed" : "windows-portable");
+  const name = mode === "mac-portable-workspace" ? "Omni.AGI.Studio-2.1.0-macOS-arm64.zip" :
+    mode === "linux-portable-workspace" ? "Omni.AGI.Studio-2.1.0-Linux-arm64.tar.gz" :
+    options.managed ? "Omni.AGI.Studio-2.1.0-Linux-arm64.deb" : archiveName;
   const manifest = JSON.stringify({ schemaVersion: 1, product: "Omni AGI Studio", version: "2.1.0", tag: "v2.1.0",
     sourceCommit: "a".repeat(40), artifactCount: 1,
+    ...(options.macSigning ? { platformStatus: { macOS: { arm64: { signing: options.macSigning } } } } : {}),
     artifacts: [{ name, bytes: archive.length, sha256: options.manifestHash ?? hash(archive) }] });
   const asset = (name: string, data: string) => ({ state: "uploaded", name, size: data.length,
     digest: sha(data), browser_download_url: repository + name });
@@ -45,11 +50,24 @@ async function fixture(options: { payload?: string; manifestHash?: string; redir
   const requestQuit = vi.fn();
   const openPackage = vi.fn(async () => "");
   const storePath = join(root, "preferences.json");
-  const service = new DesktopUpdateService({ currentVersion: "2.0.0", mode: options.managed ? "linux-managed" : "windows-portable", arch: "arm64",
+  const workspace = join(root, "workspace"), output = join(root, "packages");
+  const chooseDirectory = vi.fn(async (): Promise<string | undefined> => output);
+  const inspectRecovery = vi.fn(async () => options.targetRecovery === true);
+  const portablePackage = { chooseDirectory, protectedRoots: [workspace], ...(options.inPlaceSupported ? { inspectRecovery } : {}) };
+  if (options.portablePackage) {
+    await mkdir(join(workspace, "data", "brains"), { recursive: true });
+    await mkdir(output);
+    await writeFile(join(workspace, "data", "brains", "saved"), "newer saved brain");
+    await writeFile(join(workspace, "omni-portable.json"), "original marker");
+    await writeFile(join(workspace, "portable-workspace.json"), "original sealed manifest");
+    await writeFile(join(workspace, "runtime"), "original runtime");
+  }
+  const service = new DesktopUpdateService({ currentVersion: "2.0.0", mode, arch: "arm64",
     stagingRoot: join(root, "cache"), preferencesPath: storePath, fetch: fetchUpdate, requestQuit,
+    ...(options.portablePackage ? { portablePackage } : {}),
     prepareInstall: options.managed ? (candidate, path) => prepareDesktopUpdateInstall(candidate, path,
       { executable: "/opt/Omni AGI Studio/omni-agi-studio", resources: root, parentPid: 12345, openPackage }) : prepare });
-  return { service, fetchUpdate, prepare, launch, discard, requestQuit, root, storePath, openPackage };
+  return { service, fetchUpdate, prepare, launch, discard, requestQuit, root, storePath, openPackage, workspace, output, chooseDirectory, name, inspectRecovery };
 }
 
 describe("desktop stable release updates", () => {
@@ -172,6 +190,142 @@ describe("desktop stable release updates", () => {
     expect(desktopUpdateMode({ ...input, executable: "/usr/bin/omni-agi-studio" })).toBeUndefined();
   });
 
+  it.each([["linux", "linux-portable-workspace"], ["darwin", "mac-portable-workspace"]] as const)("offers only a separately saved package for a marked %s workspace", (platform, mode) => {
+    const executable = platform === "darwin" ? "/tmp/work/Omni AGI Studio.app/Contents/MacOS/Omni AGI Studio" : "/tmp/work/omni-agi-studio";
+    expect(desktopUpdateMode({ platform, packaged: true, executable, portableWorkspace: true })).toBe(mode);
+  });
+
+  it("refuses a native installer even if a sealed workspace is mistakenly routed as an ordinary app", async () => {
+    const f = await fixture({ mode: "mac-portable-workspace", portablePackage: true });
+    await expect(prepareDesktopUpdateInstall({ mode: "mac", arch: "arm64", name: f.name, version: "2.1.0",
+      sourceCommit: "a".repeat(40), size: archive.length, sha256: hash(archive), url: repository + f.name }, join(f.output, f.name),
+    { sealedPortableWorkspace: true, executable: join(f.workspace, "Omni AGI Studio.app/Contents/MacOS/Omni AGI Studio"),
+      resources: f.workspace, parentPid: process.pid, openPackage: f.openPackage })).rejects.toThrow(/sealed portable workspace/i);
+    expect(f.openPackage).not.toHaveBeenCalled();
+  });
+
+  it.each([["linux-portable-workspace", "Omni.AGI.Studio-2.1.0-Linux-arm64.tar.gz"],
+    ["mac-portable-workspace", "Omni.AGI.Studio-2.1.0-macOS-arm64.zip"]] as const)("saves a verified %s package without changing or quitting the workspace", async (mode, name) => {
+    const f = await fixture({ mode, portablePackage: true });
+    expect(await f.service.check()).toMatchObject({ phase: "available", portablePackage: true });
+    expect(await f.service.download()).toMatchObject({ phase: "ready", portablePackage: true });
+    expect(await f.service.install()).toMatchObject({ phase: "ready" });
+    expect(await readdir(f.output)).toEqual([]);
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/saved/i) });
+    expect(await readdir(f.output)).toEqual([name]);
+    expect(await readFile(join(f.output, name), "utf8")).toBe(archive);
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+    expect(await readFile(join(f.workspace, "omni-portable.json"), "utf8")).toBe("original marker");
+    expect(await readFile(join(f.workspace, "portable-workspace.json"), "utf8")).toBe("original sealed manifest");
+    expect(await readFile(join(f.workspace, "runtime"), "utf8")).toBe("original runtime");
+    expect(await readFile(join(f.workspace, "data", "brains", "saved"), "utf8")).toBe("newer saved brain");
+  });
+
+  it("refuses to save a changed download even after verification at download time", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check();
+    expect(await f.service.download()).toMatchObject({ phase: "ready" });
+    const [staged] = await readdir(join(f.root, "cache"));
+    await writeFile(join(f.root, "cache", staged!, f.name), "x".repeat(archive.length));
+    expect(await f.service.savePackage()).toMatchObject({ phase: "error" });
+    expect(await readdir(f.output)).toEqual([]);
+    expect(f.requestQuit).not.toHaveBeenCalled();
+  });
+
+  it("leases the exact verified portable download for extraction and never hands off an in-place installer", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check();
+    expect(await f.service.download()).toMatchObject({ phase: "ready", portableCopy: true });
+    await expect(f.service.withVerifiedPortableDownload("2.3.0", async () => null)).rejects.toThrow(/verified.*download/i);
+    const consume = vi.fn(async (candidate: { sourceCommit: string }, file: string) => {
+      expect(candidate.sourceCommit).toBe("a".repeat(40));
+      expect(await readFile(file, "utf8")).toBe(archive);
+      expect(await f.service.performAfterShutdown()).toBe(false);
+      return readFile(file, "utf8");
+    });
+    await expect(f.service.withVerifiedPortableDownload("2.1.0", consume)).resolves.toBe(archive);
+    expect(f.requestQuit).not.toHaveBeenCalled();
+    expect(f.prepare).not.toHaveBeenCalled();
+  });
+
+  it("reserves in-app macOS portable copying for releases with signed-and-notarized evidence", async () => {
+    for (const signing of ["unsigned-signed-ready", "signed-and-notarized"]) {
+      const f = await fixture({ mode: "mac-portable-workspace", portablePackage: true, macSigning: signing });
+      await f.service.check();
+      const state = await f.service.download();
+      expect(state.phase).toBe("ready");
+      expect(state.portableCopy ?? false).toBe(signing === "signed-and-notarized");
+    }
+  });
+
+  it.each([false, true])("offers in-place replacement only once the verified target declares recovery: %s", async targetRecovery => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true, inPlaceSupported: true, targetRecovery });
+    const available = await f.service.check();
+    expect(available).toMatchObject({ phase: "available", portableCopy: true });
+    expect(available.portableInPlace).toBeUndefined();
+    expect(f.inspectRecovery).not.toHaveBeenCalled();
+    const ready = await f.service.download();
+    expect(ready).toMatchObject({ phase: "ready", portableCopy: true });
+    expect(ready.portableInPlace).toBe(targetRecovery ? true : undefined);
+    if (!targetRecovery) {
+      expect(await f.service.install()).toMatchObject({ phase: "ready" });
+      expect(f.prepare).not.toHaveBeenCalled();
+      expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/saved/i) });
+      expect(await readFile(join(f.output, f.name), "utf8")).toBe(archive);
+    }
+  });
+
+  it("keeps the verified archive savable after preparation fails before quit", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true, inPlaceSupported: true, targetRecovery: true });
+    await f.service.check();
+    expect(await f.service.download()).toMatchObject({ phase: "ready", portableInPlace: true });
+    f.prepare.mockRejectedValueOnce(new Error("Simulated unsupported filesystem for the in-place swap."));
+    const fallback = await f.service.install();
+    expect(fallback).toMatchObject({ phase: "ready", portableCopy: true, message: expect.stringMatching(/save.*verified package/i) });
+    expect(fallback.portableInPlace).toBeUndefined();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/saved/i) });
+    expect(await readFile(join(f.output, f.name), "utf8")).toBe(archive);
+  });
+
+  it("does not return to verified ready if preparation finds a substituted archive", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true, inPlaceSupported: true, targetRecovery: true });
+    await f.service.check();
+    expect(await f.service.download()).toMatchObject({ phase: "ready", portableInPlace: true });
+    f.prepare.mockImplementationOnce(async (_candidate, path) => {
+      await writeFile(path, "x".repeat(archive.length));
+      throw new Error("Simulated package substitution during preparation.");
+    });
+    expect(await f.service.install()).toMatchObject({ phase: "error" });
+    expect(f.service.get().portableInPlace).toBeUndefined();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+    expect(await f.service.savePackage()).toMatchObject({ phase: "error" });
+    expect(await readdir(f.output)).toEqual([]);
+  });
+
+  it("leaves the verified download ready after cancellation or a destination collision", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    f.chooseDirectory.mockResolvedValueOnce(undefined);
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready" });
+    expect(await readdir(f.output)).toEqual([]);
+    await writeFile(join(f.output, f.name), "existing local file");
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/already exists/i) });
+    expect(await readFile(join(f.output, f.name), "utf8")).toBe("existing local file");
+    expect(await readdir(f.output)).toEqual([f.name]);
+  });
+
+  it("refuses to export into the sealed workspace, including by way of a folder alias", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    const alias = join(f.root, "workspace-alias");
+    await symlink(f.workspace, alias, process.platform === "win32" ? "junction" : "dir");
+    f.chooseDirectory.mockResolvedValueOnce(alias);
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/outside/i) });
+    expect((await readdir(f.workspace)).sort()).toEqual(["data", "omni-portable.json", "portable-workspace.json", "runtime"]);
+  });
+
   it("preserves a portable data folder and refuses custom saved roots inside the payload being swapped", async () => {
     const { root } = await fixture(), install = join(root, "omni");
     await mkdir(join(install, "resources"), { recursive: true });
@@ -197,6 +351,9 @@ describe("desktop stable release updates", () => {
     expect(() => install({}, "/tmp/input.exe")).toThrow("not the Studio frame");
     expect(() => install(trusted, "/tmp/input.exe")).toThrow("Unexpected desktop update request arguments");
     expect(confirmInstall).not.toHaveBeenCalled();
+    const savePackage = handlers.get(IPC.desktopUpdates.savePackage)!;
+    expect(() => savePackage({}, "/tmp/input.tar.gz")).toThrow("not the Studio frame");
+    expect(() => savePackage(trusted, "/tmp/input.tar.gz")).toThrow("Unexpected desktop update request arguments");
     await f.service.check(); await f.service.download();
     await expect(install(trusted)).resolves.toMatchObject({ phase: "ready" });
     expect(confirmInstall).toHaveBeenCalledOnce();

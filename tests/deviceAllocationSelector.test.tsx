@@ -37,6 +37,19 @@ describe("per-device allocation review", () => {
       enabled: false, mode: "manual", percent: 37, autoIncrease: false }] }, "auto", 65).enabled).toBe(false);
     expect(deviceAvailability({ ...device, tensorStorageSupported: false })).toBeDefined();
   });
+  it("only offers a standalone CUDA card for Mini", () => {
+    const topology = deviceTopologyFixture();
+    const id = "cuda:GPU-00000000-0000-0000-0000-00000000000a";
+    topology.devices = [{ ...topology.devices[1]!, id, memoryGroupId: id, label: "Direct Mini CUDA", backend: "cuda", executionDevice: "cuda:0",
+      miniCudaDirect: true, nativeComputeSupported: false, tensorStorageSupported: false, unifiedMemory: false,
+      allocatedBytes: null, reservedBytes: null }];
+    const render = (mini: boolean) => renderToStaticMarkup(<DeviceAllocationCards topology={topology}
+      mini={mini} ramMode="auto" ramPercent={65} onChange={() => undefined} />);
+    expect(render(false)).toMatch(/aria-label="Enable Direct Mini CUDA"[^>]*disabled/);
+    const mini = render(true);
+    expect(mini).toMatch(/aria-label="Enable Direct Mini CUDA"[^>]*checked/);
+    expect(mini).not.toMatch(/aria-label="Enable Direct Mini CUDA"[^>]*disabled/);
+  });
   it("labels actual shared pools, missing measurements, per-device controls and transfer links", () => {
     const markup = renderToStaticMarkup(<DeviceAllocationCards topology={deviceTopologyFixture()} ramMode="auto" ramPercent={65} onChange={() => undefined} />);
     expect(markup).toContain("Same physical pool as Unified GPU"); expect(markup).toContain("These bytes are not added together");

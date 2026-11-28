@@ -97,7 +97,10 @@ describe("native agent coordination (no engine)", () => {
     f.readiness.parent = true; f.readiness.child = "running"; await f.coordinator.tick("parent"); expect(f.inspect).not.toHaveBeenCalled();
     f.readiness.child = "idle"; await f.coordinator.tick("parent");
     expect(await f.coordinator.wait("parent", job.id)).toMatchObject({ state: "applied", sourceRetained: true, result: { brainId: "parent" } });
-    expect(f.inspect).toHaveBeenCalledOnce(); expect(f.merge).toHaveBeenCalledExactlyOnceWith("child", "parent", hash, expect.any(Function));
+    expect(f.inspect).toHaveBeenCalledOnce();
+    const previewSignal = required(f.inspect.mock.calls)[3];
+    expect(previewSignal).toBeInstanceOf(AbortSignal);
+    expect(f.merge).toHaveBeenCalledExactlyOnceWith("child", "parent", hash, expect.any(Function), previewSignal);
     expect(f.records.has("child")).toBe(true);
   });
 
@@ -234,8 +237,29 @@ describe("native agent coordination (no engine)", () => {
 });
 
 describe("existing merge API Main authority checks (constructor-free)", () => {
+  it("rechecks after legacy merge plan inspection before any evidence mutation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-native-merge-revoked-")); roots.push(root);
+    const repository = { brainDirectory: (id: string) => join(root, id) } as BrainRepository;
+    const validated = deferred(), held = deferred();
+    const apply = vi.fn(async () => { throw new Error("Evidence mutation dispatched after refusal"); });
+    const service = Object.assign(Object.create(BrainService.prototype), {
+      repository, engine: {}, requireInstanceLoaded: vi.fn(),
+      loadStoredMergePlan: async () => ({ preview: preview() }),
+      validateMergeFiles: async () => { validated.resolve(); await held.promise; }, applyMergeEvidence: apply
+    }) as BrainService;
+    let grant = true;
+    const settling = service.merge("child", "parent", hash, async () => { if (!grant) throw new Error("Companion revoked"); });
+    void settling.catch(() => undefined);
+    await validated.promise; grant = false; held.resolve();
+    await expect(settling).rejects.toThrow("Companion revoked");
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("checks after foreground awaits and again after the actual writer wait", async () => {
-    const repository = {} as BrainRepository, holding = deferred(), entered = deferred();
+    const root = await mkdtemp(join(tmpdir(), "omni-native-merge-owner-test-")); roots.push(root);
+    for (const id of ["parent", "child"]) await mkdir(join(root, id));
+    const repository = { brainDirectory: (id: string) => join(root, id) } as BrainRepository;
+    const holding = deferred(), entered = deferred();
     const writer = withBrainWrite(repository, ["parent", "child"], async () => { entered.resolve(); await holding.promise; });
     await entered.promise;
     const build = vi.fn(async () => ({ preview: preview() })), apply = vi.fn(async () => ({ id: "parent", updatedAt: now }));
@@ -244,11 +268,15 @@ describe("existing merge API Main authority checks (constructor-free)", () => {
     let allowed = true; const guard = vi.fn(async () => { if (!allowed) throw new Error("grant revoked"); });
     const operation = service.merge("child", "parent", hash, guard);
     void operation.catch(() => undefined);
-    await vi.waitFor(() => expect(guard).toHaveBeenCalledOnce()); allowed = false; holding.resolve(); await writer;
+    await vi.waitFor(() => expect(foreground).toHaveBeenCalledWith("parent"));
+    expect(guard).toHaveBeenCalledOnce();
+    allowed = false; holding.resolve(); await writer;
     await expect(operation).rejects.toThrow("grant revoked"); expect(apply).not.toHaveBeenCalled();
     expect(guard).toHaveBeenCalledTimes(2);
-    const blockedForeground = deferred(); foreground.mockImplementation(async () => { await blockedForeground.promise; });
+    const blockedForeground = deferred(), foregroundEntered = deferred();
+    foreground.mockImplementation(async () => { foregroundEntered.resolve(); await blockedForeground.promise; });
     allowed = true; const inspecting = service.previewMerge("child", "parent", guard); void inspecting.catch(() => undefined);
+    await foregroundEntered.promise;
     allowed = false; blockedForeground.resolve(); await expect(inspecting).rejects.toThrow("grant revoked"); expect(build).not.toHaveBeenCalled();
   });
 });

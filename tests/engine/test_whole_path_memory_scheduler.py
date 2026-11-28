@@ -314,10 +314,11 @@ class MemorySchedulerCases(unittest.TestCase):
     def test_actual_resource_sampler_covers_distinct_home_target_and_one_shared_RAM_group(self):
         tree = ast.parse((ROOT / "omni_core/decoder_execution_native.py").read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NativeDecoderExecutionOps")
-        method = copy.deepcopy(next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "observation_resources"))
+        methods = [node for node in cls.body if isinstance(node, ast.FunctionDef)
+            and node.name in {"observation_resources", "_observed_device_budget"}]
         namespace = {"contextmanager": contextmanager, "threading": threading, "digest": WHOLE.digest,
             "canonical_device": lambda value: "mps" if str(value) == "mps:0" else str(value)}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), "real_resource_sampler", "exec"), namespace)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])), "real_resource_sampler", "exec"), namespace)
         budgets = [{"deviceId": "ram", "memoryGroupId": "ram:system", "enabled": True, "ceilingBytes": 1024},
             {"deviceId": "home", "memoryGroupId": "gpu:0", "enabled": True, "ceilingBytes": 100},
             {"deviceId": "target", "memoryGroupId": "gpu:1", "enabled": True, "ceilingBytes": 100},
@@ -331,6 +332,7 @@ class MemorySchedulerCases(unittest.TestCase):
         policy = types.SimpleNamespace(status=lambda **_kwargs: {"ramAdmissionVerified": True, "memoryPressure": False,
             "admissionResidentMemoryBytes": 40, "systemRamBudgetBytes": 1024}, device_budget=device)
         owner = types.SimpleNamespace(brain=types.SimpleNamespace(device="cuda:0", resource_policy=policy), _budgets=lambda: copy.deepcopy(budgets))
+        owner._observed_device_budget = types.MethodType(namespace["_observed_device_budget"], owner)
         candidate = {"executionDevice": "cuda:1", "deviceId": "target", "asyncDevices": ["cuda:0", "cuda:1"]}
         with namespace["observation_resources"](owner, candidate, WHOLE.digest(budgets)) as read:
             before = read(); allocated["cuda:0"] = 35; after = read()

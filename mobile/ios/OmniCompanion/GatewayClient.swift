@@ -1,10 +1,8 @@
 import Foundation
-import CryptoKit
-import Security
 
-final class GatewayClient: CompanionGateway, @unchecked Sendable {
+final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, MobileAccessGateway, @unchecked Sendable {
     let endpoint: URL
-    private let pairingEndpoint: URL
+    let pairingEndpoint: URL
     private let token: String?
     private let session: URLSession
     private let pinningDelegate: CertificatePinningDelegate?
@@ -27,64 +25,9 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         try endpointIdentity(value).pairingEndpoint
     }
 
-    private struct EndpointIdentity {
-        let endpoint: URL
-        let pairingEndpoint: URL
-        let certificateSha256: String?
-    }
-
-    private static func endpointIdentity(_ value: String) throws -> EndpointIdentity {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var parts = URLComponents(string: trimmed),
-              let scheme = parts.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              parts.user == nil,
-              parts.password == nil,
-              let host = parts.host,
-              !host.isEmpty,
-              parts.query == nil,
-              parts.path.isEmpty || parts.path == "/" else {
-            throw GatewayError(status: nil, message: "Enter only the full companion address shown by Studio.")
-        }
-        let fingerprint: String? = {
-            guard let fragment = parts.fragment,
-                  let match = fragment.range(of: #"^sha256=[a-fA-F0-9]{64}$"#, options: .regularExpression) else {
-                return nil
-            }
-            return String(fragment[match]).dropFirst("sha256=".count).lowercased()
-        }()
-        if scheme == "http" && (parts.fragment != nil || !isLoopback(host)) {
-            throw GatewayError(status: nil, message: "HTTP companion access is limited to loopback. Use Studio's pinned HTTPS address for LAN.")
-        }
-        if scheme == "https" && fingerprint == nil {
-            throw GatewayError(status: nil, message: "The HTTPS companion address must include Studio's SHA-256 certificate pin.")
-        }
-        parts.path = ""
-        parts.fragment = nil
-        guard let endpoint = parts.url else {
-            throw GatewayError(status: nil, message: "The companion address is invalid.")
-        }
-        var pairingParts = parts
-        pairingParts.path = fingerprint == nil ? "" : "/"
-        pairingParts.fragment = fingerprint.map { "sha256=\($0)" }
-        guard let pairingEndpoint = pairingParts.url else {
-            throw GatewayError(status: nil, message: "The companion pairing identity is invalid.")
-        }
-        return EndpointIdentity(
-            endpoint: endpoint,
-            pairingEndpoint: pairingEndpoint,
-            certificateSha256: fingerprint
-        )
-    }
-
-    private static func isLoopback(_ host: String) -> Bool {
-        let value = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if value == "localhost" || value == "::1" { return true }
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { "0"..."9" ~= $0 } }) else { return false }
-        let octets = parts.compactMap { Int($0) }
-        guard octets.count == 4, octets.allSatisfy({ 0...255 ~= $0 }) else { return false }
-        return octets[0] == 127
+    private static func endpointIdentity(_ value: String) throws -> CompanionEndpointIdentity {
+        do { return try CompanionEndpointIdentity(value) }
+        catch { throw GatewayError(status: nil, message: error.localizedDescription) }
     }
 
     func pair(code: String, deviceName: String) async throws -> PairedSession {
@@ -115,6 +58,17 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         guard let raw = value["brains"] else { return [] }
         let data = try JSONSerialization.data(withJSONObject: raw)
         return try JSONDecoder().decode([BrainSummary].self, from: data)
+    }
+
+    func checkVoicePairing() async throws {
+        var request = try makeRequest(path: "/v1/session", method: "GET", authorized: true)
+        request.timeoutInterval = 5
+        let (data, response) = try await session.data(for: request)
+        try Self.ensureSuccess(response: response, data: data)
+        let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard Self.safeInteger(value?["schemaVersion"]) == 1 else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the paired voice session.")
+        }
     }
 
     func listMessages(brainID: String) async throws -> [GatewayMessage] {
@@ -152,29 +106,81 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         brainID: String,
         input: String,
         turnID: String,
+        attachmentIDs: [String],
+        replacesTurnID: String?,
+        onFrame: @escaping @Sendable (ChatFrame) async -> Void
+    ) async throws {
+        var body: [String: Any] = ["input": input, "turnId": turnID]
+        if !attachmentIDs.isEmpty { body["attachmentIds"] = attachmentIDs }
+        if let replacesTurnID { body["replacesTurnId"] = replacesTurnID }
+        try await streamTurn(brainID: brainID, turnID: turnID, route: "chat",
+            body: body, attachmentIDs: attachmentIDs, onFrame: onFrame)
+    }
+
+    func savedTurn(brainID: String) async throws -> SavedTurnResume? {
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume",
+            method: "GET", body: nil, authorized: true)
+        guard let saved = value["resume"] as? [String: String],
+              let turnId = saved["turnId"], let checkpointId = saved["checkpointId"] else { return nil }
+        return SavedTurnResume(turnId: turnId, checkpointId: checkpointId, executionId: saved["executionId"])
+    }
+
+    func resumeTurn(brainID: String, saved: SavedTurnResume,
+        onFrame: @escaping @Sendable (ChatFrame) async -> Void
+    ) async throws {
+        var body = ["turnId": saved.turnId, "checkpointId": saved.checkpointId]
+        if let executionId = saved.executionId { body["executionId"] = executionId }
+        try await streamTurn(brainID: brainID, turnID: saved.turnId, route: "resume", body: body, onFrame: onFrame)
+    }
+
+    private func streamTurn(brainID: String, turnID: String, route: String, body: [String: Any], attachmentIDs: [String] = [],
         onFrame: @escaping @Sendable (ChatFrame) async -> Void
     ) async throws {
         var request = try makeRequest(
-            path: "/v1/brains/\(Self.path(brainID))/chat",
+            path: "/v1/brains/\(Self.path(brainID))/\(route)",
             method: "POST",
             authorized: true
         )
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "content-type")
         request.setValue("application/x-ndjson", forHTTPHeaderField: "accept")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["input": input, "turnId": turnID])
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (bytes, response) = try await session.bytes(for: request)
         try Self.ensureSuccess(response: response, data: nil)
         var receivedTerminal = false
+        var receivedPrefix = false
+        var receivedAttachmentBinding = false
         var lastSequence: Int?
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard !line.isEmpty, let data = line.data(using: .utf8) else { continue }
             guard let frame = try Self.correlatedChatFrame(data, brainID: brainID,
-                turnID: turnID, lastSequence: &lastSequence) else { continue }
+                turnID: turnID, lastSequence: &lastSequence, allowResumePrefix: route == "resume",
+                attachmentIDs: attachmentIDs) else { continue }
+            if case .attachmentsBound = frame {
+                guard !receivedTerminal, !receivedAttachmentBinding else {
+                    throw GatewayError(status: nil, message: "Studio repeated the task file binding.")
+                }
+                receivedAttachmentBinding = true
+            }
+            if case .result = frame, !attachmentIDs.isEmpty, !receivedAttachmentBinding {
+                throw GatewayError(status: nil, message: "Studio did not confirm the task file binding.")
+            }
+            if case .resumedPrefix(_, let reset) = frame {
+                guard !receivedTerminal, reset != receivedPrefix else {
+                    throw GatewayError(status: nil, message: "Studio returned the retained reply in the wrong order.")
+                }
+                receivedPrefix = true
+            }
             await onFrame(frame)
             if frame.isTerminal { receivedTerminal = true }
         }
         try Self.requireTerminalFrame(receivedTerminal)
+    }
+
+    func pause(brainID: String, turnID: String) async throws -> Bool {
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/chat/\(Self.path(turnID))/pause",
+            method: "POST", authorized: true)
+        return reply["requested"] as? Bool == true
     }
 
     func cancel(brainID: String, turnID: String) async throws -> Int {
@@ -187,6 +193,434 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         return value["cancelled"] as? Int ?? 0
     }
 
+    func steerBestWork(brainID: String, turnID: String, episodeID: String, branchIndex: Int?, text: String) async throws {
+        var body: [String: Any] = ["episodeId": episodeID, "text": text]
+        if let branchIndex { body["branchIndex"] = branchIndex }
+        let value = try await requestJSON(
+            path: "/v1/brains/\(Self.path(brainID))/chat/\(Self.path(turnID))/steer-best-work",
+            method: "POST", body: body, authorized: true)
+        guard value["accepted"] as? Bool == true else {
+            throw GatewayError(status: nil, message: "Studio did not accept this direction.")
+        }
+    }
+
+    private func toolReviewPath(brainID: String, turnID: String, actionID: String) -> String {
+        "/v1/brains/\(Self.path(brainID))/chat/\(Self.path(turnID))/tool-review/\(Self.path(actionID))"
+    }
+
+    func toolReview(brainID: String, turnID: String, actionID: String) async throws -> MobileToolReview {
+        let reply = try await requestJSON(path: toolReviewPath(brainID: brainID, turnID: turnID, actionID: actionID),
+            method: "GET", authorized: true)
+        let review = try JSONDecoder().decode(MobileToolReview.self, from: JSONSerialization.data(withJSONObject: reply))
+        guard review.actionEventId == actionID else { throw GatewayError(status: nil, message: "Studio returned another tool review.") }
+        return review
+    }
+
+    func outstandingToolReviews(brainID: String) async throws -> [MobileToolReviewReference] {
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/tool-reviews", method: "GET", authorized: true)
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, let values = reply["reviews"] else {
+            throw GatewayError(status: nil, message: "Studio returned an invalid tool review list.")
+        }
+        return try JSONDecoder().decode([MobileToolReviewReference].self, from: JSONSerialization.data(withJSONObject: values))
+    }
+
+    func resolveToolReview(brainID: String, turnID: String, review: MobileToolReview, approve: Bool) async throws -> String {
+        let reply = try await requestJSON(path: toolReviewPath(brainID: brainID, turnID: turnID, actionID: review.actionEventId),
+            method: "POST", body: ["reviewId": review.reviewId, "choice": approve ? "approve" : "decline"], authorized: true)
+        guard let state = reply["state"] as? String else { throw GatewayError(status: nil, message: "Studio did not confirm this decision.") }
+        return state
+    }
+
+    func recoveryPoints(brainID: String) async throws -> MobileRecoveryPoints {
+        let route = "/v1/brains/\(Self.path(brainID))/recovery-points"
+        let reply = try await requestJSON(path: route, method: "GET", authorized: true)
+        let points = try JSONDecoder().decode(MobileRecoveryPoints.self, from: JSONSerialization.data(withJSONObject: reply))
+        guard points.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Incompatible Recovery Point list.") }
+        return points
+    }
+
+    func createRecoveryPoint(brainID: String, label: String) async throws {
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/recovery-points", method: "POST",
+            body: ["label": label], authorized: true)
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, reply["point"] is [String: Any] else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the new Recovery Point.")
+        }
+    }
+
+    func restoreRecoveryPoint(brainID: String, point: MobileRecoveryPoint, revision: Int) async throws {
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/recovery-points/\(Self.path(point.id))/restore",
+            method: "POST", body: ["checksum": point.checksum, "revision": revision], authorized: true)
+        guard reply["restored"] as? String == point.id else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the Recovery Point restore.")
+        }
+    }
+
+    func evolutionRuns(brainID: String) async throws -> [MobileEvolutionRun] {
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/evolution", method: "GET", authorized: true)
+        guard Self.safeInteger(value["schemaVersion"]) == 1, value["brainId"] as? String == brainID,
+              let runs = value["runs"] as? [[String: Any]], runs.count <= 100 else {
+            throw GatewayError(status: nil, message: "Studio returned a different or invalid Evolution list.")
+        }
+        return try JSONDecoder().decode([MobileEvolutionRun].self, from: JSONSerialization.data(withJSONObject: runs))
+    }
+
+    func evolveOnHost(brainID: String, intent: MobileEvolutionIntent) async throws -> String {
+        var body: [String: Any] = ["confirmed": true]
+        switch intent {
+        case let .start(mode, objective, text):
+            body["command"] = mode.rawValue
+            if mode != .nap { body["objective"] = objective }
+            if mode == .train { body["text"] = text }
+        case let .control(action, run):
+            body["command"] = action.rawValue
+            body["candidateId"] = run.candidateId
+            body["revision"] = run.revision
+        }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/evolution", method: "POST", body: body, authorized: true)
+        let mismatch = GatewayError(status: nil, message: "Studio did not confirm the exact Evolution operation.")
+        guard Self.safeInteger(value["schemaVersion"]) == 1, value["brainId"] as? String == brainID,
+              let runID = value["runId"] as? String, !runID.isEmpty else { throw mismatch }
+        switch intent {
+        case .start: return "Run saved on Studio. Refresh to follow its outcome."
+        case let .control(_, run):
+            guard runID == run.runId, value["candidateId"] as? String == run.candidateId,
+                  let state = value["state"] as? String else { throw mismatch }
+            return "\(MobileEvolutionRun.label(for: state)) on Studio."
+        }
+    }
+
+    private static func agentID(_ value: String) -> Bool {
+        value.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z"#, options: .regularExpression) != nil
+    }
+
+    static func validatedAgentStatus(_ value: [String: Any], brainID: String) throws -> MobileAgentStatus {
+        let decoded = try JSONDecoder().decode(MobileAgentStatus.self, from: JSONSerialization.data(withJSONObject: value))
+        let children = Set(decoded.native.map(\.id))
+        guard decoded.schemaVersion == 1, decoded.brainId == brainID,
+              children.count == decoded.native.count, !children.contains(brainID), children.allSatisfy(agentID),
+              decoded.jobs.count <= 100, decoded.helpers.count <= 100,
+              Set(decoded.jobs.map(\.id)).count == decoded.jobs.count, Set(decoded.helpers.map(\.id)).count == decoded.helpers.count,
+              decoded.jobs.allSatisfy({ agentID($0.id) && children.contains($0.childId) &&
+                  ($0.kind == "message" || $0.kind == "merge" && (!$0.canStop || ["queued", "previewing"].contains($0.state))) }),
+              decoded.helpers.allSatisfy({ agentID($0.id) && ["assistant", "reviewer"].contains($0.channel) }),
+              decoded.forkReview.map({ decoded.canMessage && agentID($0.id) && !$0.expiresAt.isEmpty }) ?? true else {
+            throw GatewayError(status: nil, message: "Studio returned a different or invalid agent list.")
+        }
+        return decoded
+    }
+
+    static func confirmedAgentRequest(_ intent: MobileAgentIntent) throws -> [String: Any] {
+        let invalid = GatewayError(status: nil, message: "Choose the exact agent and enter a nonempty message of up to 4096 UTF-8 bytes when needed.")
+        switch intent {
+        case let .createFork(reviewID, name):
+            let reviewed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard agentID(reviewID), !reviewed.isEmpty, name.utf16.count <= 120,
+                  !name.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+                throw GatewayError(status: nil, message: "Refresh agent status and enter a fork name of up to 120 characters.")
+            }
+            return ["command": "create-native-fork", "confirmed": true, "reviewId": reviewID, "name": reviewed]
+        case let .message(childID, requestID, text):
+            let reviewed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard agentID(childID), agentID(requestID), !reviewed.isEmpty, !reviewed.contains("\0"), reviewed.utf8.count <= 4096 else {
+                throw invalid
+            }
+            return ["command": "message-native", "confirmed": true, "childId": childID, "requestId": requestID, "text": reviewed]
+        case let .stopMessage(jobID):
+            guard agentID(jobID) else { throw invalid }
+            return ["command": "stop-native-message", "confirmed": true, "jobId": jobID]
+        case let .confirmMerge(reviewID, childID):
+            guard agentID(reviewID), agentID(childID) else { throw invalid }
+            return ["command": "confirm-native-merge", "confirmed": true, "reviewId": reviewID, "childId": childID]
+        case let .stopMerge(jobID):
+            guard agentID(jobID) else { throw invalid }
+            return ["command": "stop-native-merge", "confirmed": true, "jobId": jobID]
+        case let .stopHelper(helperID):
+            guard agentID(helperID) else { throw invalid }
+            return ["command": "stop-helper", "confirmed": true, "helperId": helperID]
+        }
+    }
+
+    func agentStatus(brainID: String) async throws -> MobileAgentStatus {
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/agents", method: "GET", authorized: true)
+        return try Self.validatedAgentStatus(value, brainID: brainID)
+    }
+
+    func reviewAgentMerge(brainID: String, childID: String) async throws -> MobileNativeMergeReview {
+        let mismatch = GatewayError(status: nil, message: "Studio did not confirm an exact merge review for this fork.")
+        guard Self.agentID(childID), childID != brainID else { throw mismatch }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/agents", method: "POST",
+            body: ["command": "review-native-merge", "confirmed": true, "childId": childID], authorized: true)
+        guard Self.safeInteger(value["schemaVersion"]) == 1, value["brainId"] as? String == brainID,
+              let review = value["review"] as? [String: Any] else { throw mismatch }
+        let decoded = try JSONDecoder().decode(MobileNativeMergeReview.self, from: JSONSerialization.data(withJSONObject: review))
+        guard Self.agentID(decoded.id), decoded.parentId == brainID, decoded.childId == childID, decoded.sourceRetained,
+              !decoded.weightsAveraged, decoded.canApply == (decoded.conflicts == 0 && decoded.learnedMiniRoles != 0),
+              [decoded.newConcepts, decoded.newIdeas, decoded.newSynapses, decoded.newEvidence, decoded.newFiles,
+               decoded.fileBytes, decoded.retainedContextAdded, decoded.conflicts, decoded.learnedMiniRoles ?? 0].allSatisfy({ $0 >= 0 }) else { throw mismatch }
+        return decoded
+    }
+
+    func controlAgent(brainID: String, intent: MobileAgentIntent) async throws -> String {
+        let request = try Self.confirmedAgentRequest(intent)
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/agents", method: "POST",
+            body: request, authorized: true)
+        let mismatch = GatewayError(status: nil, message: "Studio did not confirm the selected agent operation.")
+        guard Self.safeInteger(value["schemaVersion"]) == 1, value["brainId"] as? String == brainID else { throw mismatch }
+        switch intent {
+        case .createFork:
+            guard let fork = value["fork"] as? [String: Any], let id = fork["id"] as? String, id != brainID,
+                  Self.agentID(id), fork["parentId"] as? String == brainID,
+                  let name = fork["name"] as? String, name == request["name"] as? String else { throw mismatch }
+            return "Saved “\(name)” on Studio without loading it."
+        case let .message(childID, _, _):
+            guard let job = value["job"] as? [String: Any], job["kind"] as? String == "message",
+                  job["childId"] as? String == childID, let state = job["state"] as? String else { throw mismatch }
+            return "Fork task: \(state.capitalized) on Studio."
+        case let .stopMessage(jobID):
+            guard let job = value["job"] as? [String: Any], job["kind"] as? String == "message",
+                  job["id"] as? String == jobID, let state = job["state"] as? String else { throw mismatch }
+            return state == "sending" ? "Stop requested. Refresh for the final task status." : "Fork task: \(state.capitalized) on Studio."
+        case let .confirmMerge(_, childID):
+            guard let job = value["job"] as? [String: Any], job["kind"] as? String == "merge",
+                  job["childId"] as? String == childID, let state = job["state"] as? String else { throw mismatch }
+            return "Learned-state merge: \(state.capitalized) on Studio."
+        case let .stopMerge(jobID):
+            guard let job = value["job"] as? [String: Any], job["kind"] as? String == "merge",
+                  job["id"] as? String == jobID, let state = job["state"] as? String else { throw mismatch }
+            return state == "previewing" ? "Stop requested. Refresh for the final merge status." : "Learned-state merge: \(state.capitalized) on Studio."
+        case let .stopHelper(helperID):
+            guard let helper = value["helper"] as? [String: Any], helper["id"] as? String == helperID,
+                  let state = helper["state"] as? String else { throw mismatch }
+            return "Helper: \(state.capitalized) on Studio."
+        }
+    }
+
+    func brainMap(brainID: String, regionID: String?, cursor: String?) async throws -> MobileBrainMapPage {
+        var path = URLComponents()
+        path.percentEncodedPath = "/v1/brains/\(Self.path(brainID))/map"
+        let items = [regionID.map { URLQueryItem(name: "regionId", value: $0) }, cursor.map { URLQueryItem(name: "cursor", value: $0) }]
+            .compactMap { $0 }
+        if !items.isEmpty { path.queryItems = items }
+        guard let route = path.string else { throw GatewayError(status: nil, message: "Invalid Brain Map request.") }
+        let reply = try await requestJSON(path: route, method: "GET", authorized: true)
+        let page = try JSONDecoder().decode(MobileBrainMapPage.self, from: JSONSerialization.data(withJSONObject: reply))
+        guard page.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Studio returned an incompatible Brain Map.") }
+        return page
+    }
+
+    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?) async throws -> MobileResourceSettings {
+        var body: [String: Any]?
+        if let reviewed, let mode, let percent, let context {
+            body = ["configSha256": reviewed.configSha256, "mode": mode, "percent": percent, "contextTokens": context]
+        }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resources",
+            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+        let result = try JSONDecoder().decode(MobileResourceSettings.self, from: JSONSerialization.data(withJSONObject: value))
+        guard result.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Incompatible resource settings.") }
+        return result
+    }
+
+    static func validatedAcceleratorSettings(_ value: [String: Any]) throws -> MobileAcceleratorSettings {
+        let result = try JSONDecoder().decode(MobileAcceleratorSettings.self, from: JSONSerialization.data(withJSONObject: value))
+        guard result.schemaVersion == 1, result.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              Set(result.devices.map(\.id)).count == result.devices.count,
+              result.devices.allSatisfy({ device in
+                  !device.id.isEmpty && device.id == device.allocation.deviceId && ["gpu", "npu", "tpu", "lpu"].contains(device.kind)
+                      && ["auto", "manual"].contains(device.allocation.mode) && (1...100).contains(device.allocation.percent)
+              }) else { throw GatewayError(status: nil, message: "Studio returned invalid accelerator settings.") }
+        return result
+    }
+
+    static func confirmedAcceleratorUpdate(_ reviewed: MobileAcceleratorSettings,
+                                           allocation: MobileAcceleratorAllocation) throws -> [String: Any] {
+        guard reviewed.devices.contains(where: { $0.id == allocation.deviceId }),
+              ["auto", "manual"].contains(allocation.mode), (1...100).contains(allocation.percent),
+              let percent = Int(exactly: allocation.percent) else {
+            throw GatewayError(status: nil, message: "Choose a reviewed accelerator and a whole-number share from 1 to 100%.")
+        }
+        guard !allocation.autoIncrease || reviewed.allowAutomaticIncrease == true else {
+            throw GatewayError(status: nil, message: "This brain uses a fixed accelerator memory ceiling.")
+        }
+        let row: [String: Any] = ["deviceId": allocation.deviceId, "enabled": allocation.enabled, "mode": allocation.mode,
+                                  "percent": percent, "autoIncrease": allocation.autoIncrease]
+        return ["configSha256": reviewed.configSha256, "confirmed": true, "allocation": row]
+    }
+
+    func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?,
+                             allocation: MobileAcceleratorAllocation?) async throws -> MobileAcceleratorSettings {
+        var body: [String: Any]?
+        if let allocation {
+            guard let reviewed else { throw GatewayError(status: nil, message: "Review the current accelerator settings first.") }
+            body = try Self.confirmedAcceleratorUpdate(reviewed, allocation: allocation)
+        }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/accelerators",
+            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+        let result = try Self.validatedAcceleratorSettings(value)
+        if let allocation, !result.devices.contains(where: { $0.allocation == allocation }) {
+            throw GatewayError(status: nil, message: "Studio did not confirm the exact allocation. Refresh to review the saved settings.")
+        }
+        return result
+    }
+
+    private func accessRoute(_ brainID: String) -> String { "/v1/brains/\(Self.path(brainID))/access" }
+
+    func inspectAccess(brainID: String) async throws -> MobileAccessSnapshot {
+        let body = try await requestJSON(path: accessRoute(brainID), method: "GET", authorized: true)
+        let value = try JSONDecoder().decode(MobileAccessSnapshot.self, from: JSONSerialization.data(withJSONObject: body))
+        guard value.schemaVersion == 1, value.brainId == brainID, value.policyRevision > 0,
+              value.plugins.allSatisfy(\.valid) else { throw MobileAccessSnapshot.invalid }
+        return value
+    }
+
+    func inspectPluginAccess(brainID: String, pluginID: String) async throws -> MobilePluginAccess {
+        let body = try await requestJSON(path: accessRoute(brainID) + "/plugins/" + Self.path(pluginID), method: "GET", authorized: true)
+        let value = try JSONDecoder().decode(MobilePluginAccess.self, from: JSONSerialization.data(withJSONObject: body))
+        guard value.schemaVersion == 1, value.brainId == brainID, value.plugin.pluginId == pluginID, value.plugin.valid,
+              value.policyRevision > 0, (value.instanceRevision ?? 1) > 0,
+              value.versions.allSatisfy({ MobileAccessPlugin.validHash($0.contentSha256) }),
+              Set(value.capabilities.map(\.toolId)).count == value.capabilities.count,
+              Set(value.tools.map(\.toolId)).count == value.tools.count else { throw MobileAccessSnapshot.invalid }
+        return value
+    }
+
+    func requestAccessChange(brainID: String, change: MobileAccessChange) async throws -> Bool {
+        let value = try await requestJSON(path: accessRoute(brainID), method: "POST", body: change.body, authorized: true)
+        guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
+              let state = value["state"] as? String, ["applied", "declined"].contains(state) else { throw MobileAccessSnapshot.invalid }
+        return state == "applied"
+    }
+
+    static func validatedBrainSettings(_ value: [String: Any], brainID: String) throws -> MobileBrainSettings {
+        let result = try JSONDecoder().decode(MobileBrainSettings.self, from: JSONSerialization.data(withJSONObject: value))
+        guard result.schemaVersion == 1, result.brainId == brainID,
+              result.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              (1...16).contains(result.bestWorkExplorationBranches), (0...9_007_199_254_740_991).contains(result.autoLoadRevision) else {
+            throw GatewayError(status: nil, message: "Studio returned incompatible brain settings.")
+        }
+        return result
+    }
+
+    static func confirmedBrainSettingChange(brainID: String, reviewed: MobileBrainSettings,
+                                            change: MobileBrainSettingChange) throws -> [String: Any] {
+        guard reviewed.brainId == brainID,
+              reviewed.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw GatewayError(status: nil, message: "Review this brain first.")
+        }
+        var body: [String: Any] = ["brainId": brainID, "configSha256": reviewed.configSha256, "confirmed": true]
+        switch change {
+        case .toggle(let option, let enabled):
+            if option == .autoLoad { body["autoLoadRevision"] = reviewed.autoLoadRevision }
+            body["setting"] = option.rawValue
+            body["value"] = enabled
+        case .candidates(let count):
+            guard (1...16).contains(count) else { throw GatewayError(status: nil, message: "Choose 1–16 extra Best Work candidates.") }
+            body["setting"] = "bestWorkExplorationBranches"
+            body["value"] = count
+        }
+        return body
+    }
+
+    func brainSettings(brainID: String, reviewed: MobileBrainSettings?, change: MobileBrainSettingChange?) async throws -> MobileBrainSettings {
+        var body: [String: Any]?
+        if let change {
+            guard let reviewed else { throw GatewayError(status: nil, message: "Review this brain first.") }
+            body = try Self.confirmedBrainSettingChange(brainID: brainID, reviewed: reviewed, change: change)
+        }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/settings",
+            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+        let result = try Self.validatedBrainSettings(value, brainID: brainID)
+        let confirmed: Bool
+        switch change {
+        case .none: confirmed = true
+        case .some(.toggle(let option, let enabled)):
+            confirmed = option.read(result) == enabled && (option != .autoLoad || result.autoLoadRevision - 1 == reviewed?.autoLoadRevision)
+        case .some(.candidates(let count)): confirmed = result.bestWorkExplorationBranches == count
+        }
+        guard confirmed else { throw GatewayError(status: nil, message: "Studio did not confirm the exact setting. Review it again.") }
+        return result
+    }
+
+    static func validatedGeneratedMedia(_ value: [String: Any], brainID: String, cursor: String?) throws -> MobileGeneratedMediaPage {
+        let page = try JSONDecoder().decode(MobileGeneratedMediaPage.self, from: JSONSerialization.data(withJSONObject: value))
+        func id(_ value: String) -> Bool { value.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#, options: .regularExpression) != nil }
+        guard page.schemaVersion == 1, page.brainId == brainID, page.artifacts.count <= 20,
+              Set(page.artifacts.map(\.id)).count == page.artifacts.count,
+              page.nextCursor.map({ $0 != cursor && !$0.isEmpty && $0.utf16.count <= 16_384 && !$0.contains("\n") && !$0.contains("\r") && !$0.contains("\0") }) ?? true,
+              page.artifacts.allSatisfy({ row in
+                  id(row.id) && (1...9_007_199_254_740_991).contains(row.bytes) && !row.createdAt.isEmpty && row.createdAt.utf16.count <= 64 &&
+                  ["image", "audio", "video"].contains(row.modality) && row.mimeType.hasPrefix(row.modality + "/") &&
+                  MobileGeneratedArtifact.suffixes[row.mimeType] != nil &&
+                  (row.available ? row.playbackId.map(id) == true : row.playbackId == nil)
+              }) else { throw GatewayError(status: nil, message: "Studio returned an invalid saved media page.") }
+        return page
+    }
+
+    func generatedMedia(brainID: String, cursor: String?) async throws -> MobileGeneratedMediaPage {
+        var route = URLComponents()
+        route.percentEncodedPath = "/v1/brains/\(Self.path(brainID))/generated-media"
+        if let cursor {
+            // Honor literal plus signs in this opaque cursor; the gateway uses URLSearchParams.
+            let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+            guard let encoded = cursor.addingPercentEncoding(withAllowedCharacters: allowed) else {
+                throw GatewayError(status: nil, message: "Invalid saved media cursor.")
+            }
+            route.percentEncodedQuery = "cursor=\(encoded)"
+        }
+        guard let path = route.string else { throw GatewayError(status: nil, message: "Invalid saved media request.") }
+        let value = try await requestJSON(path: path, method: "GET", authorized: true)
+        return try Self.validatedGeneratedMedia(value, brainID: brainID, cursor: cursor)
+    }
+
+    func downloadGeneratedMedia(brainID: String, artifact: MobileGeneratedArtifact) async throws -> MobileGeneratedMediaFile {
+        guard artifact.canDownload, let id = artifact.playbackId else {
+            throw GatewayError(status: nil, message: "This file cannot be downloaded to this companion.")
+        }
+        var request = try makeRequest(path: "/v1/brains/\(Self.path(brainID))/generated-media/\(Self.path(id))", method: "GET", authorized: true)
+        request.setValue(artifact.mimeType, forHTTPHeaderField: "accept")
+        let (download, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: download) }
+        try Self.ensureSuccess(response: response, data: nil)
+        try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: download.path)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType == artifact.mimeType,
+              response.expectedContentLength == artifact.bytes, (attributes[.size] as? NSNumber)?.int64Value == artifact.bytes else {
+            throw GatewayError(status: nil, message: "Studio did not send the full reviewed file type and length.")
+        }
+        let input = try FileHandle(forReadingFrom: download)
+        defer { try? input.close() }
+        guard let header = try input.read(upToCount: 256), MobileGeneratedArtifact.matchesType(header, mimeType: artifact.mimeType) else {
+            throw GatewayError(status: nil, message: "The downloaded file did not match its reviewed media type.")
+        }
+        return try MobileGeneratedMediaFile(download: download, brainID: brainID, artifact: artifact)
+    }
+
+    func instanceState(brainID: String, operation: String?, revision: Int?) async throws -> MobileInstanceState {
+        let body: [String: Any]? = if let operation, let revision { ["operation": operation, "revision": revision] } else { nil }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/lifecycle",
+            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+        let state = try JSONDecoder().decode(MobileInstanceState.self, from: JSONSerialization.data(withJSONObject: value))
+        guard state.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Studio returned an incompatible brain state.") }
+        return state
+    }
+
+    func listQuestions(brainID: String) async throws -> [MobileQuestion] {
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/questions", method: "GET", authorized: true)
+        guard Self.safeInteger(value["schemaVersion"]) == 1, let questions = value["questions"] else {
+            throw GatewayError(status: nil, message: "Studio returned an invalid question list.")
+        }
+        return try JSONDecoder().decode([MobileQuestion].self, from: JSONSerialization.data(withJSONObject: questions))
+    }
+
+    func answerQuestion(brainID: String, question: MobileQuestion, optionIDs: [String], text: String?) async throws {
+        var response: [String: Any] = ["optionIds": optionIDs]
+        if let text { response = ["text": text] }
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/questions/\(Self.path(question.id))/respond",
+            method: "POST", body: ["requestSha256": question.requestSha256, "response": response], authorized: true)
+        guard reply["questionId"] as? String == question.id, reply["status"] as? String == "answered" else {
+            throw GatewayError(status: nil, message: "Studio did not confirm this answer.")
+        }
+    }
+
     func uploadExperience(
         brainID: String,
         fileURL: URL,
@@ -194,13 +628,189 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         mimeType: String,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> UploadReceipt {
+        try Self.validatedUploadReceipt(await uploadFile(brainID: brainID, fileURL: fileURL, fileName: fileName, mimeType: mimeType,
+            route: "experience", onProgress: onProgress))
+    }
+
+    func uploadTaskFile(brainID: String, fileURL: URL, fileName: String, mimeType: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> MobileTaskFile {
+        let reply = try await uploadFile(brainID: brainID, fileURL: fileURL, fileName: fileName, mimeType: mimeType,
+            route: "attachments", onProgress: onProgress)
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, let file = reply["attachment"] else {
+            throw GatewayError(status: nil, message: "Studio did not return a staged file.")
+        }
+        return try JSONDecoder().decode(MobileTaskFile.self, from: JSONSerialization.data(withJSONObject: file))
+    }
+
+    func removeTaskFile(brainID: String, fileID: String) async throws {
+        let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/attachments/\(Self.path(fileID))",
+            method: "DELETE", authorized: true)
+        guard reply["removed"] as? Bool == true else { throw GatewayError(status: nil, message: "Studio did not remove the staged file.") }
+    }
+
+    func openLiveObservation(brainID: String, source: MobileLiveSource) async throws -> MobileLiveLease {
+        let data = try await liveRequest(brainID: brainID, suffix: source == .deviceScreen ? "/broadcast" : "",
+            method: "POST", contentType: "application/json",
+            body: JSONSerialization.data(withJSONObject: source.requestBody))
+        return try MobileLiveLease.decode(data, brainID: brainID, source: source)
+    }
+
+    func pushLiveObservation(_ lease: MobileLiveLease, packet: Data) async throws -> Bool {
+        guard !packet.isEmpty, packet.count <= lease.maxPacketBytes,
+              lease.source != .microphone || (packet.count % 4 == 0 && packet.count <= MobileLiveSource.sampleRate * 2) else {
+            throw MobileLiveObservationError(message: "The live frame exceeded Studio's capture limits.")
+        }
+        let data = try await liveRequest(brainID: lease.brainId, suffix: "/\(Self.path(lease.sessionId))/frames",
+            method: "POST", contentType: lease.source.mimeType, body: packet)
+        struct Receipt: Decodable { let schemaVersion: Int; let accepted: Bool }
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard receipt.schemaVersion == 1 else {
+            throw MobileLiveObservationError(message: "Studio returned an incompatible live-frame receipt.")
+        }
+        return receipt.accepted
+    }
+
+    func closeLiveObservation(_ lease: MobileLiveLease) async throws {
+        do {
+            let data = try await liveRequest(brainID: lease.brainId, suffix: "/\(Self.path(lease.sessionId))", method: "DELETE")
+            struct Receipt: Decodable { let schemaVersion: Int; let state: String }
+            let reply = try JSONDecoder().decode(Receipt.self, from: data)
+            guard reply.schemaVersion == 1, ["stopped", "cancelled"].contains(reply.state) else {
+                throw MobileLiveObservationError(message: "Studio did not confirm that observation ended.")
+            }
+        } catch let error as GatewayError where error.status == 404 {
+            // An expired/server-ended lease can no longer receive packets.
+        }
+    }
+
+    private func liveRequest(brainID: String, suffix: String = "", method: String,
+                             contentType: String? = nil, body: Data? = nil) async throws -> Data {
+        var request = try makeRequest(path: "/v1/brains/\(Self.path(brainID))/live-observation\(suffix)",
+            method: method, authorized: true)
+        request.timeoutInterval = suffix.isEmpty || suffix == "/broadcast" ? 24 : 12
+        request.setValue("application/json", forHTTPHeaderField: "accept")
+        if let contentType, let body {
+            request.setValue(contentType, forHTTPHeaderField: "content-type")
+            request.setValue(String(body.count), forHTTPHeaderField: "content-length")
+            request.httpBody = body
+        }
+        let (data, response) = try await session.data(for: request)
+        try Self.ensureSuccess(response: response, data: data)
+        return data
+    }
+
+    func exportBackup(brainID: String, mode: MobileBackupMode) async throws -> MobileBackupArtifact {
+        var request = try makeRequest(path: "/v1/brains/\(Self.path(brainID))/export", method: "POST", authorized: true)
+        request.timeoutInterval = TimeInterval(Int32.max)
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["mode": mode.rawValue, "confirmed": true])
+        let (download, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: download) }
+        try Self.ensureSuccess(response: response, data: nil)
+        try Task.checkCancellation()
+        let attributes = try FileManager.default.attributesOfItem(atPath: download.path)
+        let bytes = (attributes[.size] as? NSNumber)?.int64Value
+        guard let bytes, bytes > 0, bytes == response.expectedContentLength else {
+            throw GatewayError(status: nil, message: "Studio did not send the full backup.")
+        }
+        return try MobileBackupArtifact(download: download, suggestedFilename: response.suggestedFilename,
+            brainID: brainID, mode: mode)
+    }
+
+    func importBackup(fileURL: URL) async throws -> String {
+        let value = try await uploadFile(brainID: nil, fileURL: fileURL, fileName: fileURL.lastPathComponent,
+            mimeType: "application/octet-stream", route: "brain-import", onProgress: { _, _ in })
+        guard Self.safeInteger(value["schemaVersion"]) == 1, let name = value["name"] as? String,
+              value["brainId"] is String else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the backup import.")
+        }
+        return name
+    }
+
+    func buildOnHost(name: String, architecture: String, miniBpw: String?, personalized: Bool, selectionIDs: [String]) async throws -> String {
+        var body: [String: Any] = ["name": name, "architecture": architecture, "personalized": personalized, "confirmed": true]
+        if let miniBpw { body["miniBpw"] = miniBpw }
+        if !selectionIDs.isEmpty { body["selectionIds"] = selectionIDs }
+        var request = try makeRequest(path: "/v1/build", method: "POST", authorized: true)
+        request.timeoutInterval = TimeInterval(Int32.max)
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await session.data(for: request)
+        try Self.ensureSuccess(response: response, data: data)
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Self.safeInteger(value["schemaVersion"]) == 1, value["brainId"] is String,
+              let name = value["name"] as? String else {
+            throw GatewayError(status: nil, message: "Studio did not confirm Build readiness.")
+        }
+        return name
+    }
+
+    func stageBuildMaterial(fileURL: URL) async throws -> MobileBuildMaterial {
+        let reply = try await uploadFile(brainID: nil, fileURL: fileURL, fileName: fileURL.lastPathComponent,
+            mimeType: "application/octet-stream", route: "build-material", onProgress: { _, _ in })
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, let selected = reply["selection"] else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the selected Build file.")
+        }
+        return try JSONDecoder().decode(MobileBuildMaterial.self, from: JSONSerialization.data(withJSONObject: selected))
+    }
+
+    func listBuildMaterials() async throws -> [MobileBuildMaterial] {
+        let reply = try await requestJSON(path: "/v1/build-material", method: "GET", authorized: true)
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, let selected = reply["selections"] as? [[String: Any]] else {
+            throw GatewayError(status: nil, message: "Studio did not provide the current Build files.")
+        }
+        return try JSONDecoder().decode([MobileBuildMaterial].self, from: JSONSerialization.data(withJSONObject: selected))
+    }
+
+    func removeBuildMaterial(id: String) async throws {
+        let reply = try await requestJSON(path: "/v1/build-material/\(Self.path(id))", method: "DELETE", authorized: true)
+        guard reply["removed"] as? Bool == true else { throw GatewayError(status: nil, message: "Studio did not remove the selected file.") }
+    }
+
+    func mergeOnHost(name: String, parentIDs: [String]) async throws -> MobileMergeResult {
+        var request = try makeRequest(path: "/v1/merge", method: "POST", authorized: true)
+        request.timeoutInterval = TimeInterval(Int32.max)
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "parentIds": parentIDs, "confirmed": true])
+        let (data, response) = try await session.data(for: request)
+        try Self.ensureSuccess(response: response, data: data)
+        let result = try JSONDecoder().decode(MobileMergeResult.self, from: data)
+        guard result.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Incompatible Merge receipt.") }
+        return result
+    }
+
+    func mergeOperations() async throws -> [MobileMergeOperation] {
+        let reply = try await requestJSON(path: "/v1/merge-operations", method: "GET", authorized: true)
+        guard Self.safeInteger(reply["schemaVersion"]) == 1, let operations = reply["operations"] else {
+            throw GatewayError(status: nil, message: "Studio returned an invalid Merge list.")
+        }
+        return try JSONDecoder().decode([MobileMergeOperation].self, from: JSONSerialization.data(withJSONObject: operations))
+    }
+
+    func controlMerge(id: String, command: String) async throws -> MobileMergeOperation {
+        var request = try makeRequest(path: "/v1/merge-operations/\(Self.path(id))", method: "POST", authorized: true)
+        request.timeoutInterval = TimeInterval(Int32.max)
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["command": command, "confirmed": true])
+        let (data, response) = try await session.data(for: request)
+        try Self.ensureSuccess(response: response, data: data)
+        let result = try JSONDecoder().decode(MobileMergeOperation.self, from: data)
+        guard result.operationId == id else { throw GatewayError(status: nil, message: "Studio returned a different Merge operation.") }
+        return result
+    }
+
+    private func uploadFile(brainID: String?, fileURL: URL, fileName: String, mimeType: String,
+        route: String, onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async throws -> [String: Any] {
         var request = try makeRequest(
-            path: "/v1/brains/\(Self.path(brainID))/experience",
+            path: brainID.map { "/v1/brains/\(Self.path($0))/\(route)" } ?? "/v1/\(route)",
             method: "POST",
             authorized: true
         )
         request.setValue(Self.experienceMimeType(fileName: fileName, suggested: mimeType), forHTTPHeaderField: "content-type")
         request.setValue(Self.encodedFileName(fileName), forHTTPHeaderField: "x-omni-filename")
+        if brainID == nil && route == "brain-import" { request.setValue("yes", forHTTPHeaderField: "x-omni-confirm-import") }
         request.setValue("application/json", forHTTPHeaderField: "accept")
         let bridge = UploadBridge(
             certificateSha256: certificateSha256,
@@ -211,7 +821,7 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw GatewayError(status: nil, message: "Studio returned an invalid learning receipt.")
         }
-        return try Self.validatedUploadReceipt(value)
+        return value
     }
 
     private func requestJSON(
@@ -267,10 +877,19 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
               let eventType = event["type"] as? String else { return nil }
         switch eventType {
         case "chat-token": return .token(event["delta"] as? String ?? "")
+        case "chat-input-accepted": return .inputAccepted
         case "chat-state": return .state(event["state"] as? String ?? "working", event["error"] as? String)
         case "chat-action":
             let actionEvent = event["actionEvent"] as? [String: Any]
             let action = actionEvent?["action"] as? [String: Any]
+            if let id = actionEvent?["id"] as? String, action?["kind"] as? String == "tool",
+               let state = actionEvent?["state"] as? String {
+                if state == "approval-required", event["mobileReviewAvailable"] as? Bool == false {
+                    return .toolReview(id, pending: false, label: "Approval needed in Studio")
+                }
+                return .toolReview(id, pending: state == "approval-required",
+                    label: actionEvent?["statusLabel"] as? String ?? "Tool · \(state)")
+            }
             if actionEvent?["state"] as? String == "approval-required" {
                 return .activity("Approval needed in Studio")
             }
@@ -289,9 +908,20 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
                   ["reply-complete-learning", "action-result-learning"].contains(phase) else { return nil }
             return .phase(phase)
         case "chat-cognition":
-            guard let progress = event["progress"] as? [String: Any], progress["active"] as? Bool != false,
+            guard let progress = event["progress"] as? [String: Any], let active = progress["active"] as? Bool,
                   let phase = progress["phase"] as? String, ["ponder", "best-work"].contains(phase) else { return nil }
-            return .activity(phase == "ponder" ? "Pondering…" : "Comparing approaches…")
+            if phase == "ponder" { return active ? .activity("Pondering…") : nil }
+            guard let episode = progress["episodeId"] as? String else {
+                return active ? .activity("Comparing approaches…") : nil
+            }
+            let branches = (progress["branches"] as? [[String: Any]])?.compactMap { row -> BestWorkBranch? in
+                guard let index = safeInteger(row["index"]), (0...16).contains(index),
+                    let state = row["state"] as? String else { return nil }
+                return BestWorkBranch(index: index, state: state, text: row["text"] as? String)
+            }
+            return .bestWork(BestWorkProgress(episodeId: episode, active: active,
+                completed: safeInteger(progress["completedBranches"]) ?? 0,
+                total: safeInteger(progress["admittedBranches"]) ?? 0, branches: branches))
         case "modality-preview":
             let preview = event["preview"] as? [String: Any]
             let progress = (preview?["progress"] as? NSNumber)?.doubleValue
@@ -302,7 +932,7 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
     }
 
     static func correlatedChatFrame(_ data: Data, brainID: String, turnID: String,
-        lastSequence: inout Int?) throws -> ChatFrame? {
+        lastSequence: inout Int?, allowResumePrefix: Bool = false, attachmentIDs: [String] = []) throws -> ChatFrame? {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = value["type"] as? String else {
             throw GatewayError(status: nil, message: "Studio returned an invalid chat frame.")
@@ -314,6 +944,18 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
                 throw GatewayError(status: nil, message: "Studio returned a chat frame for another turn or out of order.")
             }
             lastSequence = sequence
+        } else if type == "attachments-bound" {
+            guard !attachmentIDs.isEmpty, lastSequence == nil, value["turnId"] as? String == turnID,
+                  value["attachmentIds"] as? [String] == attachmentIDs else {
+                throw GatewayError(status: nil, message: "Studio reported a different task file binding.")
+            }
+            return .attachmentsBound(attachmentIDs)
+        } else if type == "resumed-prefix" {
+            guard allowResumePrefix, lastSequence == nil, value["turnId"] as? String == turnID,
+                  let text = value["text"] as? String, let reset = value["reset"] as? Bool else {
+                throw GatewayError(status: nil, message: "Studio returned an invalid retained reply prefix.")
+            }
+            return .resumedPrefix(text, reset: reset)
         } else if type == "result" || type == "error" {
             guard value["turnId"] as? String == turnID else {
                 throw GatewayError(status: nil, message: "Studio returned a completion for another turn.")
@@ -402,57 +1044,6 @@ final class GatewayClient: CompanionGateway, @unchecked Sendable {
 
     private static func path(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? value
-    }
-}
-
-private func certificateSha256(_ trust: SecTrust) -> String? {
-    guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-          let certificate = chain.first else { return nil }
-    let digest = SHA256.hash(data: SecCertificateCopyData(certificate) as Data)
-    return digest.map { String(format: "%02x", $0) }.joined()
-}
-
-private func answerPinnedChallenge(
-    _ challenge: URLAuthenticationChallenge,
-    fingerprint: String?,
-    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-) {
-    guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-          let fingerprint,
-          let trust = challenge.protectionSpace.serverTrust else {
-        completionHandler(.performDefaultHandling, nil)
-        return
-    }
-    guard certificateSha256(trust) == fingerprint else {
-        completionHandler(.cancelAuthenticationChallenge, nil)
-        return
-    }
-    completionHandler(.useCredential, URLCredential(trust: trust))
-}
-
-private final class CertificatePinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let fingerprint: String?
-
-    init(fingerprint: String?) {
-        self.fingerprint = fingerprint
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        answerPinnedChallenge(
-            challenge,
-            fingerprint: fingerprint,
-            completionHandler: completionHandler
-        )
     }
 }
 

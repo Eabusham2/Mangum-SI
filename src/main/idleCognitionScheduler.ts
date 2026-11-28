@@ -369,6 +369,9 @@ class OwnedIdleCognitionScheduler {
           result.reason === "foreground-work"
             ? "Foreground work preempted optional cognition."
             : result.reason === "instance-unloaded" ? "Instance is unloaded; Active Mode waits for explicit Load."
+            : result.reason === "no-pending-replay" ? "Connected Mini has no queued learning to replay."
+            : result.reason === "no-idle-memory" ? "Connected Mini has no eligible idle memory to rehearse."
+            : result.reason === "idle-learning-disabled" ? "Connected Mini idle replay waits for Online Learning."
             : "Waiting for the next idle cycle.",
           undefined,
           false,

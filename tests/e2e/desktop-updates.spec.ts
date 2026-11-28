@@ -34,27 +34,29 @@ interface UpdateFixture {
   releaseInitialRead(): void;
   completeDownload(): void;
   installCalls(): number;
+  savePackageCalls(): number;
 }
 declare global { interface Window { __omniUpdateFixture: UpdateFixture } }
-function callFixture(page: Page, command: "completeDownload" | "installCalls") {
+function callFixture(page: Page, command: "completeDownload" | "installCalls" | "savePackageCalls") {
   return page.evaluate(command => {
     const fixture = window.__omniUpdateFixture;
     return fixture[command]();
   }, command);
 }
-async function open(page: Page, mode: "normal" | "absent" | "delayed-get") {
+async function open(page: Page, mode: "normal" | "absent" | "delayed-get" | "install-rejected") {
   await page.addInitScript(mode => {
     localStorage.setItem("omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" }));
     if (mode === "absent") return;
     const listeners = new Set<(value: DesktopUpdateState) => void>();
     let state: DesktopUpdateState = { currentVersion: "2.0.0", automatic: true, phase: "idle" };
-    let releaseInitialRead = () => {}, completeDownload = () => {}, installs = 0, checks = 0;
+    let releaseInitialRead = () => {}, completeDownload = () => {}, installs = 0, saves = 0, checks = 0;
     const publish = (patch: Partial<DesktopUpdateState>) => {
       state = { ...state, ...patch };
       for (const listen of listeners) listen(state);
     };
     Object.assign(window, {
-      __omniUpdateFixture: { publish, releaseInitialRead: () => releaseInitialRead(), completeDownload: () => completeDownload(), installCalls: () => installs },
+      __omniUpdateFixture: { publish, releaseInitialRead: () => releaseInitialRead(), completeDownload: () => completeDownload(),
+        installCalls: () => installs, savePackageCalls: () => saves },
       __omniUpdateFixtureApi: {
         async get() {
           const snapshot = state;
@@ -73,7 +75,12 @@ async function open(page: Page, mode: "normal" | "absent" | "delayed-get") {
           publish({ phase: "ready", progress: 100 });
           return state;
         },
-        async install() { ++installs; publish({ phase: "installing" }); return state; },
+        async install() {
+          ++installs;
+          if (mode === "install-rejected") throw new Error("Synthetic install IPC rejection");
+          publish({ phase: "installing" }); return state;
+        },
+        async savePackage() { ++saves; publish({ message: "Verified package saved." }); return state; },
         async setAutomatic(automatic: boolean) { publish({ automatic }); return state; },
         onChanged(listener: (value: DesktopUpdateState) => void) { listeners.add(listener); return () => { listeners.delete(listener); }; }
       }
@@ -140,6 +147,50 @@ test("does not let an older initial snapshot overwrite a newer update event", as
 test("has no update controls when the desktop bridge omits them", async ({ page }) => {
   await open(page, "absent");
   await expect(page.getByRole("button", { name: "Desktop updates", exact: true })).toHaveCount(0);
+});
+
+test("shows a package export instead of Install for a sealed portable workspace", async ({ page }) => {
+  await open(page, "normal");
+  await page.evaluate(() => window.__omniUpdateFixture.publish({ phase: "ready", portablePackage: true, availableVersion: "2.1.0" }));
+  await page.getByRole("button", { name: "Desktop updates", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Desktop updates", exact: true });
+  await expect(dialog.getByRole("button", { name: "Install update", exact: true })).toHaveCount(0);
+  await expect(dialog.getByText(/create a new portable workspace/i)).toBeVisible();
+  await dialog.getByRole("button", { name: /save verified package/i }).click();
+  await expect(dialog.getByRole("status")).toContainText(/verified package saved/i);
+  expect(await callFixture(page, "savePackageCalls")).toBe(1);
+  expect(await callFixture(page, "installCalls")).toBe(0);
+});
+
+test("keeps verified save available alongside in-place installation", async ({ page }) => {
+  await open(page, "normal");
+  await page.evaluate(() => window.__omniUpdateFixture.publish({ phase: "ready", portablePackage: true,
+    portableInPlace: true, availableVersion: "2.1.0" }));
+  await page.getByRole("button", { name: "Desktop updates", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Desktop updates", exact: true });
+  const save = dialog.getByRole("button", { name: /save verified package/i });
+  await expect(save).toBeEnabled({ timeout: 3000 });
+  await save.click();
+  await expect(dialog.getByRole("status")).toContainText("Verified package saved.");
+  expect(await callFixture(page, "installCalls")).toBe(0);
+  await dialog.getByRole("button", { name: "Install in place", exact: true }).click();
+  expect(await callFixture(page, "installCalls")).toBe(1);
+  expect(await callFixture(page, "savePackageCalls")).toBe(1);
+});
+
+test("keeps the verified save fallback after an install request is rejected", async ({ page }) => {
+  await open(page, "install-rejected");
+  await page.evaluate(() => window.__omniUpdateFixture.publish({ phase: "ready", portablePackage: true,
+    portableInPlace: true, availableVersion: "2.1.0" }));
+  await page.getByRole("button", { name: "Desktop updates", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Desktop updates", exact: true });
+  await dialog.getByRole("button", { name: "Install in place", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(/could not start the updater/i);
+  const save = dialog.getByRole("button", { name: /save verified package/i });
+  await expect(save).toBeEnabled({ timeout: 3000 });
+  await save.click();
+  await expect(dialog.getByRole("status")).toContainText("Verified package saved.");
+  expect(await callFixture(page, "savePackageCalls")).toBe(1);
 });
 
 test("keeps the update badge and appearance controls outside the compact Windows caption area", async ({ page }) => {

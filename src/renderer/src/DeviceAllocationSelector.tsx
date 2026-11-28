@@ -9,28 +9,28 @@ type Catalog = Pick<OmniApi["catalog"], "deviceTopology" | "selectSpillPools"> &
 export type DeviceAllocationChange = (settings: DeviceResourceSettings, selectionId?: string) => void;
 const currentHostingApi = (): Pick<RemoteHostingApi, "context"> | undefined => typeof window === "undefined" ? undefined : window.omni?.remoteHosting;
 
-/** Legacy and per-device RAM controls describe one ceiling, never two budgets. */
-export function synchronizeDeviceRam(settings: DeviceResourceSettings | undefined, mode: SystemRamMode, percent: number): DeviceResourceSettings | undefined {
-  if (!settings) return undefined;
-  return { ...settings, allocations: settings.allocations.map((entry) => entry.deviceId === "ram:system"
-    ? { ...entry, mode, percent: mode === "manual" ? Math.max(30, Math.min(100, percent)) : entry.percent } : entry) };
-}
+export { synchronizeDeviceRam } from "../../shared/deviceResources";
 
 export function deviceAllocationChoice(device: ResourceDevice, settings: DeviceResourceSettings | undefined,
-  ramMode: SystemRamMode, ramPercent: number): DeviceResourceAllocation {
+  ramMode: SystemRamMode, ramPercent: number, mini = false): DeviceResourceAllocation {
   const stored = settings?.allocations.find((entry) => entry.deviceId === device.id);
   if (stored) return { ...stored };
-  return { deviceId: device.id, enabled: defaultDeviceAllocationEnabled(device),
+  const autoMini = mini && (device.miniCudaDirect || device.nativeMiniMetal || device.miniVulkanDirect) &&
+    !settings?.allocations.some(entry => entry.enabled && entry.deviceId !== "ram:system" && !entry.deviceId.startsWith("storage:"));
+  return { deviceId: device.id, enabled: Boolean(autoMini) || defaultDeviceAllocationEnabled(device),
     mode: device.kind === "ram" ? ramMode : "auto", percent: device.kind === "ram" ? Math.max(30, ramPercent) : 90, autoIncrease: false };
 }
 
-export function deviceAvailability(device: ResourceDevice): string | undefined {
-  if (device.kind !== "storage" && !device.nativeComputeSupported && !retainedDeviceStorageSupported(device) && !deviceTensorTransportSupported(device)) return device.storageUnavailableReason || device.unavailableReason || "Native computation and verified tensor storage are unavailable on this device.";
+export function deviceAvailability(device: ResourceDevice, mini = false): string | undefined {
+  const miniProjection = mini && (device.nativeMiniMetal || device.miniCudaDirect || device.miniVulkanDirect || device.projectionOnly &&
+    typeof device.executionDevice === "string" && device.executionDevice.startsWith("graphnpu:"));
+  if (!miniProjection && device.kind !== "storage" && !device.nativeComputeSupported && !retainedDeviceStorageSupported(device) && !deviceTensorTransportSupported(device)) return device.storageUnavailableReason || device.unavailableReason || "Native computation and verified tensor storage are unavailable on this device.";
   if (device.kind === "storage") {
     if (device.readOnly) return "This filesystem is read-only.";
     if (!device.poolDirectory || !device.filesystemDeviceId || device.memoryGroupId === "darwin:storage-unverified") return "Physical storage identity is not verified.";
   }
-  if (device.totalBytes === null && device.kind !== "storage" && device.recommendedLimitBytes == null) return "Memory capacity has not been reported.";
+  if (device.totalBytes === null && device.kind !== "storage" && device.recommendedLimitBytes == null &&
+      !(mini && device.nativeMiniMetal?.recommendedLimitBytes)) return "Memory capacity has not been reported.";
   if (device.kind === "storage" && device.availableBytes === null) return "Available drive capacity has not been reported.";
   return undefined;
 }
@@ -41,20 +41,20 @@ const capacity = (value: number | null | undefined): string => value == null ? "
 const rate = (value: number | undefined): string => value === undefined ? "Not measured" : `${capacity(value)}/s`;
 const baseSettings = (value?: DeviceResourceSettings): DeviceResourceSettings => value ?? { ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allocations: [], storageDirectories: [] };
 
-export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent, disabled, plan, onChange }: {
+export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent, disabled, plan, onChange, mini = false }: {
   topology: DeviceResourceTopology; settings?: DeviceResourceSettings; ramMode: SystemRamMode; ramPercent: number;
-  disabled?: boolean; plan?: DeviceResourcePlan; onChange: DeviceAllocationChange;
+  disabled?: boolean; plan?: DeviceResourcePlan; onChange: DeviceAllocationChange; mini?: boolean;
 }) {
   const update = (device: ResourceDevice, patch: Partial<DeviceResourceAllocation>) => {
-    const next = { ...deviceAllocationChoice(device, settings, ramMode, ramPercent), ...patch };
+    const next = { ...deviceAllocationChoice(device, settings, ramMode, ramPercent, mini), ...patch };
     onChange({ ...baseSettings(settings), allocations: [...(settings?.allocations ?? []).filter((entry) => entry.deviceId !== device.id), next] });
   };
   const missing = (settings?.allocations ?? []).filter((entry) => !topology.devices.some((device) => device.id === entry.deviceId));
   return <>
     <div className="device-allocation-grid">{topology.devices.map((device) => {
-      const choice = deviceAllocationChoice(device, settings, ramMode, ramPercent);
-      const unavailable = deviceAvailability(device);
-      const reviewedCpuFallback = device.backend === "cuda" && settings?.regionalExecution?.enabled === true
+      const choice = deviceAllocationChoice(device, settings, ramMode, ramPercent, mini);
+      const unavailable = deviceAvailability(device, mini);
+      const reviewedCpuFallback = device.backend === "cuda" && !device.miniCudaDirect && settings?.regionalExecution?.enabled === true
         && settings.regionalExecution.routes.some(route => route.deviceId === device.id
           && route.executionMode === "packed-cpu-tile-fallback" && route.acknowledgePackedCpuFallback === true);
       const shared = topology.devices.filter((entry) => entry.id !== device.id && entry.memoryGroupId === device.memoryGroupId);
@@ -69,6 +69,7 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
           disabled={disabled || Boolean(unavailable && !choice.enabled && !reviewedCpuFallback)} onChange={(event) => update(device, { enabled: event.target.checked })} /> Enabled for this instance</label>
           : <p className="device-allocation-note">Default checkpoint/spill volume; select this folder to customize its spill budget.</p>}
         {unavailable ? <p className="device-allocation-warning">{unavailable}</p> : null}
+        {mini && device.miniVulkanDirect ? <p className="device-allocation-note">Mini keeps its learned state in RAM. Vulkan is used only if the exact projection passes a speed test on this GPU.</p> : null}
         {!device.nativeComputeSupported && retainedDeviceStorageSupported(device) ? <p className="device-allocation-note">Retained working-memory storage is supported. {device.unavailableReason || "Native packed computation is unavailable."} Enabling storage does not authorize a compute fallback route.</p> : null}
         {reviewedCpuFallback ? <p className="device-allocation-note">A selected manual route explicitly permits packed CPU-tile fallback. This does not provide a native CUDA kernel or a measured speedup.</p> : null}
         {device.kind === "storage" && settings?.allowStorageSpill === false ? <p className="device-allocation-note">Storage overflow is off; this drive preference is inactive.</p> : null}
@@ -91,7 +92,7 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
               onChange={(event) => update(device, { percent: Number(event.target.value) })} /></label>}
         </div>
         <label className="device-allocation-check"><input type="checkbox" aria-label={`Allow automatic increases for ${device.label}`} checked={choice.autoIncrease}
-          disabled={controlsDisabled} onChange={(event) => update(device, { autoIncrease: event.target.checked })} /> Allow automatic budget increases</label>
+          disabled={controlsDisabled || mini && device.kind !== "ram" && device.kind !== "storage"} onChange={(event) => update(device, { autoIncrease: event.target.checked })} /> Allow automatic budget increases</label>
         </> : null}
         {configurable && device.kind === "storage" && choice.autoIncrease && !settings?.autoIncreaseStorage ? <p className="device-allocation-note">Inactive until storage budget increases are allowed below.</p> : null}
         <details><summary>Identity and measured speed</summary><dl className="device-allocation-readings">
@@ -124,9 +125,9 @@ export function DeviceAllocationCards({ topology, settings, ramMode, ramPercent,
 }
 
 export function DeviceAllocationSelector({ settings, ramMode, ramPercent, onChange, onTopology, catalog, brainId, disabled, plan, planPending,
-  hostingContext, hostingApi = currentHostingApi() }: {
+  hostingContext, hostingApi = currentHostingApi(), mini = false }: {
   settings?: DeviceResourceSettings; ramMode: SystemRamMode; ramPercent: number; onChange: DeviceAllocationChange;
-  catalog?: Catalog; brainId?: string; disabled?: boolean; plan?: DeviceResourcePlan; planPending?: boolean;
+  catalog?: Catalog; brainId?: string; disabled?: boolean; plan?: DeviceResourcePlan; planPending?: boolean; mini?: boolean;
   /** Observed labels only; the consumer must keep plan budgets authoritative. */
   onTopology?: (topology: DeviceResourceTopology) => void;
   hostingContext?: RemoteHostingContext; hostingApi?: Pick<RemoteHostingApi, "context">;
@@ -218,7 +219,7 @@ export function DeviceAllocationSelector({ settings, ramMode, ramPercent, onChan
     {mode === "remote" && !catalog?.configureSpillPools ? <p className="device-allocation-warning">Server spill-folder configuration is unavailable in this runtime. No local folders will be selected instead.</p> : null}
     {error ? <p className="device-allocation-warning" role="alert">{error}</p> : null}
     {topology ? <><DeviceAllocationCards topology={topology} settings={settings} ramMode={ramMode} ramPercent={ramPercent}
-      disabled={disabled || busy} plan={planPending ? undefined : plan} onChange={onChange} />
+      disabled={disabled || busy} plan={planPending ? undefined : plan} onChange={onChange} mini={mini} />
       <p className="device-allocation-note">Observed {new Date(topology.measuredAt).toLocaleString()} · {topology.platform} / {topology.architecture}. Unknown measurements are not speed estimates. System/driver reserves remain excluded.</p>
       {topology.warnings.length ? <ul className="device-allocation-warning">{topology.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul> : null}</> : busy ? <p role="status">Reading the actual device topology; no neural model is constructed.</p> : null}
     <fieldset disabled={disabled || busy || !catalog?.deviceTopology || !canSelectFolders}><legend>Temporary storage policy</legend>

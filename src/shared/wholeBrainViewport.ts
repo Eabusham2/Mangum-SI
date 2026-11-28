@@ -38,6 +38,11 @@ export const initialWholeBrainQueries: readonly WholeBrainInspectionQuery[] = [
   { entity: "substrate", pageSize: 64, substrate: { entity: "overview", zoom: 0 } },
   { entity: "substrate", pageSize: 8, substrate: { entity: "assemblies", zoom: 1 } }
 ];
+export function rootWholeBrainWindow(overview: WholeBrainInspectionPage, windows: WholeBrainViewport) {
+  return overview.snapshot.miniSource
+    ? { active: overview, query: initialWholeBrainQueries[0]! }
+    : { active: windows.aggregates!, query: initialWholeBrainQueries[2]! };
+}
 /** One sender's worker requests are intentionally sequential: parallel reads
  * cancel each other. Publish nothing until the entire new viewport is fenced. */
 export async function hydrateWholeBrainViewport(api: WholeBrainInspectionApi, brainId: string, isCurrent: () => boolean) {
@@ -50,6 +55,10 @@ export async function hydrateWholeBrainViewport(api: WholeBrainInspectionApi, br
     if (page.brainId !== brainId || page.entity !== query.entity || pages[0] && !sameWholeBrainSnapshot(pages[0], page))
       throw new Error("The brain changed while refreshing. The previous consistent map was kept.");
     pages.push(page); windows = retainWholeBrainWindow(windows, page);
+    // Mini publishes its real native owners, not a legacy matrix/sparse
+    // facet. A qualified catalog alone is a complete supported viewport.
+    if (pages[0]!.snapshot.miniSource) break;
   }
-  return { overview: pages[0]!, windows, active: pages[2]!, query: initialWholeBrainQueries[2]! };
+  const overview = pages[0]!;
+  return { overview, windows, ...rootWholeBrainWindow(overview, windows) };
 }

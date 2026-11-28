@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { runNativeWeightProgramming, validateNativeWeightProgrammingStepReceipt,
   type NativeWeightProgrammingInput, type NativeWeightProgrammingStepReceipt } from "../src/main/weightProgrammingHelper";
-import type { WeightInspectionRequest, WeightInspectionReceipt, WeightPatch } from "../src/shared/weightSpace";
+import type { MiniFactorPatch, WeightInspectionRequest, WeightInspectionReceipt, WeightPatch } from "../src/shared/weightSpace";
 
 const checksum = "a".repeat(64);
 const connection = { sign: 1 as const, strength: 5, resistance: 2 };
@@ -50,6 +50,26 @@ function fixture(commands: unknown[]) {
 }
 
 describe("private same-brain weight programming adapter", () => {
+  it.each([1, -1])("joins only the actually inspected Connected Mini coefficient (expected %i)", async expectedValue => {
+    const target = "mini.region.0.decoder.projection";
+    const factor: MiniFactorPatch = { format: "omni-mini-factor-patch", version: 1, brainId: "brain-one",
+      baseParameterChecksum: checksum, target, edits: [{ factorPath: 0, factor: "leftSign", factorIndex: 0, expectedValue, value: -expectedValue }] };
+    const f = fixture([{ action: "inspect", arguments: { target, count: 1 } }, { action: "propose", summary: "A private candidate", weightPatch: factor }]);
+    f.inspect.mockImplementation(async args => ({ format: "omni-weight-inspection", version: 1, brainId: "brain-one",
+      scope: "native-littlebit-factors", editable: false, baseParameterChecksum: checksum, offset: 0,
+      ...(args.target ? { target, family: "mini-littlebit", component: "weight",
+        values: [{ factorPath: 0, factor: "leftSign", factorIndex: 0, factorShape: [1, 1], value: 1 }] } : { targets: [{ target }] }) }));
+    const propose = vi.fn(async () => f.candidate);
+    if (expectedValue === 1) {
+      await expect(runNativeWeightProgramming(f.input, f.session, propose)).resolves.toMatchObject({ candidate: f.candidate });
+      expect(propose).toHaveBeenCalledWith(expect.objectContaining({ weightPatch: factor }));
+    } else {
+      await expect(runNativeWeightProgramming(f.input, f.session, propose)).rejects.toThrow("every exact original inspected factor");
+      expect(propose).not.toHaveBeenCalled();
+    }
+    expect(f.propose).not.toHaveBeenCalled();
+  });
+
   it("uses the strict native tools and real page evidence without inventing an external advice request", async () => {
     const f = fixture([inspectCommand, proposalCommand]);
     const result = await runNativeWeightProgramming(f.input, f.session);

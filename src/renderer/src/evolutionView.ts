@@ -67,6 +67,22 @@ export function buildEvolutionStartRequest(
   return request;
 }
 
+export function buildConnectedMiniEvolutionStartRequest(brainId: string, objective: string, sourceText: string,
+  depthLayers = 0, expertCount = 0, routerNeurons = 0): EvolutionStartRequest {
+  if (![depthLayers, expertCount, routerNeurons].every(value => Number.isSafeInteger(value) && value >= 0))
+    throw new Error("Decoder layers, experts, and router neurons must be nonnegative whole numbers.");
+  if (Number(depthLayers > 0) + Number(expertCount > 0) + Number(routerNeurons > 0) > 1)
+    throw new Error("Choose one native growth option per proposal.");
+  const text = sourceText.trim();
+  if (depthLayers || expertCount || routerNeurons) return { brainId, objective: objective.trim(), recursive: false, candidateKind: "architecture",
+    architectureChange: depthLayers ? { mutation: "grow-depth", addLayers: depthLayers }
+      : expertCount ? { mutation: "grow-experts", addExperts: expertCount } : { mutation: "grow-router", addNeurons: routerNeurons },
+    ...(text ? { texts: [text] } : { latentReplay: true }) };
+  return text
+    ? { brainId, objective: objective.trim(), recursive: false, candidateKind: "data", texts: [text] }
+    : { brainId, objective: objective.trim(), recursive: false, candidateKind: "substrate", latentReplay: true };
+}
+
 export function groupEvolutionRuns(
   candidates: EvolutionCandidate[],
   knownRuns: EvolutionRun[] = []

@@ -265,6 +265,7 @@ class BestWorkWaveExecutor:
         from .offload import NeuralStateResourcePause
         from .execution_compatibility import capture_execution_compatibility
         from .regional_execution import topology_identity
+        mini = vars(brain.decoder).get("mini_memory") is not None
         if self.lease is None:
             try:
                 self.lease = brain.resource_policy.reserve_ram(262144, "Best Work exact wave proof and schedule metadata")
@@ -273,10 +274,15 @@ class BestWorkWaveExecutor:
         if self.proof is None:
             # These constructors only hold weak owner references/counters.
             # Do not create/arm/bind a global Auto controller or any model.
-            from .decoder_execution_native import NativeDecoderExecutionOps
-            from .cached_whole_operation_native import NativeCachedWholeOperationOps
-            host = NativeDecoderExecutionOps(brain)
-            ops = NativeCachedWholeOperationOps(brain, host)
+            if mini:
+                from .mini_best_work_wave import MiniBestWorkHost, MiniBestWorkOps
+                host = MiniBestWorkHost(brain)
+                ops = MiniBestWorkOps(brain, host)
+            else:
+                from .decoder_execution_native import NativeDecoderExecutionOps
+                from .cached_whole_operation_native import NativeCachedWholeOperationOps
+                host = NativeDecoderExecutionOps(brain)
+                ops = NativeCachedWholeOperationOps(brain, host)
             self.proof = host, ops, WholePathRecorder(), flags.request_id + ":" + flags.turn_id
         proof = self.proof
         host, ops, recorder, owner_session = proof
@@ -289,17 +295,21 @@ class BestWorkWaveExecutor:
         # unsupported recall identity retain the ordinary path before dispatch.
         try:
             closure = ops._closure()
+            if mini and not ops.ready(closure, requests):
+                if pause_requested(): return deferred
+                return _serial(requests, self.cancelled, "mini-unprepared-frontier")
             live_transmissions = self._live_transmissions(closure)
         except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause):
             self.reusable = None
             return _serial(requests, self.cancelled, "unqualified-frontier")
         if live_transmissions: return observed_serial()
+        topology_now = host.topology_sha if mini else lambda: digest(topology_identity(brain._regional_topology()))
         try:
             scope = ops._scope(closure)
             source = ops._state(closure, scope, owner_session)
             code = capture_execution_compatibility(brain.device)["sha256"]
             budget = digest(host._budgets())
-            topology = digest(topology_identity(brain._regional_topology()))
+            topology = topology_now()
             policy = brain._regional_policy_sha()
             geometry = []
             for request in requests:
@@ -318,7 +328,7 @@ class BestWorkWaveExecutor:
                     or self.proof is not proof or flags.brain is not brain or brain.resource_policy is not resource_owner
                     or state_now() != source or digest(host._budgets()) != budget
                     or brain._regional_policy_sha() != policy
-                    or digest(topology_identity(brain._regional_topology())) != topology
+                    or topology_now() != topology
                     or capture_execution_compatibility(brain.device)["sha256"] != code):
                 raise RuntimeError("Best Work complete wave source/policy/runtime changed")
             for request in requests:

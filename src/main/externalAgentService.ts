@@ -460,23 +460,41 @@ export class ExternalAgentService {
     });
   }
 
-  async cancel(brainId: string, id: string): Promise<ExternalAgentSummary> {
+  async cancel(brainId: string, id: string, assertOrigin?: () => Promise<void>): Promise<ExternalAgentSummary> {
     brainId = identifier(brainId, "parent id"); id = identifier(id, "session id");
+    if (assertOrigin) await assertOrigin();
     const run = this.active.get(this.key(brainId, id));
     if (run) {
-      run.controller.abort(abortError()); run.approval?.reject(run.controller.signal.reason); await run.done;
-      if (run.settled && this.active.get(this.key(brainId, id)) === run && await this.cleanup(run)) {
-        await this.queue(brainId, () => this.persist(run)); this.active.delete(this.key(brainId, id));
-      }
-      return this.summary(run.record);
+      this.requestCancellation(run);
+      return this.settleCancellation(run);
     }
-    return this.queue(brainId, async () => {
+    const result = await this.queue(brainId, async () => {
+      if (assertOrigin) await assertOrigin();
+      // A launch may have held this queue before Stop found the active map
+      // empty. Do not rewrite its durable row while leaving the live run open.
+      const active = this.active.get(this.key(brainId, id));
+      if (active) { this.requestCancellation(active); return { kind: "active", active } as const; }
       await this.recover(brainId); const record = await this.read(brainId, id);
+      if (assertOrigin) await assertOrigin();
       if (["queued", "running", "waiting", "waiting-tool", "waiting-approval"].includes(record.state)) {
         record.state = "cancelled"; record.updatedAt = this.timestamp(); record.revision++; delete record.pendingApproval; await this.write(record); this.publish(record);
       }
-      return this.summary(record);
+      return { kind: "summary", summary: this.summary(record) } as const;
     });
+    // Active settlement writes through the same queue; never join it inside.
+    return result.kind === "active" ? this.settleCancellation(result.active) : result.summary;
+  }
+  private requestCancellation(run: ActiveRun): void {
+    run.controller.abort(abortError());
+    run.approval?.reject(run.controller.signal.reason);
+  }
+  private async settleCancellation(run: ActiveRun): Promise<ExternalAgentSummary> {
+    const { brainId, id } = run.record;
+    await run.done;
+    if (run.settled && this.active.get(this.key(brainId, id)) === run && await this.cleanup(run)) {
+      await this.queue(brainId, () => this.persist(run)); this.active.delete(this.key(brainId, id));
+    }
+    return this.summary(run.record);
   }
 
   async list(brainId: string): Promise<ExternalAgentSummary[]> {

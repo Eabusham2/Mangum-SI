@@ -729,10 +729,10 @@ def resolve_root_metadata_publications(root):
 
 
 @contextmanager
-def ordinary_root_metadata_publication(root, metadata, *, committed=None):
+def ordinary_root_metadata_publication(root, metadata, *, committed=None, require_witness=False):
     # Existing ordinary saves without a live observer keep their original
-    # writer path. An unsupported proof cannot regress unrelated saves.
-    if not any(observer._root is root for observer in _OBSERVERS.get()):
+    # writer path unless their native format explicitly requires a witness.
+    if not require_witness and not any(observer._root is root for observer in _OBSERVERS.get()):
         yield None
         return
     pending = root.__dict__.setdefault(_PENDING, [])

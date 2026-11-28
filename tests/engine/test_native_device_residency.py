@@ -29,6 +29,7 @@ C = importlib.import_module(PACKAGE + ".cooperative_projection")
 D = importlib.import_module(PACKAGE + ".process_device_usage")
 H = importlib.import_module(PACKAGE + ".hip_process_usage")
 K = importlib.import_module(PACKAGE + ".cuda_packed_integer")
+M = importlib.import_module(PACKAGE + ".mini_cuda_packed_runtime")
 MB = 1024 * 1024
 GPU = "cuda:GPU-12345678-1234-1234-1234-123456789abc"
 
@@ -97,6 +98,78 @@ class NativeModuleCustodyCases(unittest.TestCase):
     def observer(self):
         self.runner.native_module_observer = R.NativeModuleResidency(self.runner)
         return self.runner.native_module_observer
+
+    def test_mini_cuda_qualification_checks_the_real_pending_device_row_and_its_charged_bytes(self):
+        observer = self.observer()
+        amount = 3 * MB
+        window = self.runner._window(amount)
+        window.touched = self.runner.touched = True
+        scope = observer.scope(window)
+        try:
+            with self.assertRaisesRegex(R.NativeModuleResidencyUnavailable, "measured qualification"):
+                M._require_current_window(scope, amount)
+            self.runner._native_qualifying = True
+            self.assertEqual(M._require_current_window(scope, amount), "cuda:0")
+            with self.assertRaisesRegex(R.NativeModuleResidencyUnavailable, "not covered"):
+                M._require_current_window(scope, amount + 1)
+            # A Python scope may still exist after the original pending row
+            # has transitioned; it cannot launch another Mini qualification.
+            with self.ledger._transaction() as db:
+                db.execute("UPDATE ultra_device_leases SET state='bound' WHERE token=?", (scope.lease.token,))
+            with self.assertRaisesRegex(R.NativeModuleResidencyUnavailable, "not covered"):
+                M._require_current_window(scope, amount)
+            with self.ledger._transaction() as db:
+                db.execute("UPDATE ultra_device_leases SET state='pending' WHERE token=?", (scope.lease.token,))
+        finally:
+            self.runner._retire()
+        with self.assertRaises(R.NativeModuleResidencyUnavailable):
+            M._require_current_window(scope, amount)
+
+    def test_mini_cuda_qualification_runs_and_retires_one_real_ledger_window(self):
+        from _native_module_process_custody.acceleration import acceleration_scope
+        from _native_module_process_custody.mini_littlebit import MiniLayout, MiniPath, pack_payload
+
+        layout = MiniLayout(3, 7, (1,))
+        path = MiniPath((1.,) * 3, (1.,) * 7, (1.,), (1,) * 3, (1,) * 7)
+        source = M.PackedMiniProjection(layout, pack_payload(layout, (path,)))
+        x = C.torch.ones((2, 7), dtype=C.torch.float64)
+        calls = []
+
+        def opaque_device_math(_source, _activity, *, module_owner, cancelled):
+            # The real SQLite grant, admission, flags and teardown are under
+            # test. No fabricated CUDA result or driver timing is asserted.
+            request = M.mini_cuda_allocation(source, 2)
+            self.assertIs(module_owner, R.require_native_module_scope(module_owner))
+            self.assertEqual(M._require_current_window(module_owner, request.device_window_bytes), "cuda:0")
+            self.assertIsNotNone(module_owner.window.module_ram)
+            self.assertTrue(module_owner.window.native_module_initialization)
+            self.assertEqual(self.runner._execution_mode, "torch")
+            calls.append(module_owner)
+            return "opaque-device-fixture"
+
+        with patch.object(M, "mini_cuda_artifact_present", return_value=True, create=True), \
+                patch.object(M, "_cuda_backend_available", return_value=True, create=True), \
+                patch.object(M, "qualify_mini_cuda_window", side_effect=opaque_device_math):
+            with acceleration_scope(False):
+                self.assertIsNone(M.qualify_mini_cuda_projection(self.runner, source, x))
+            with acceleration_scope(True):
+                self.assertEqual(M.qualify_mini_cuda_projection(self.runner, source, x), "opaque-device-fixture")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].window.closed)
+        self.assertTrue(calls[0].lease.released)
+        self.assertFalse(self.runner.pending)
+        self.assertFalse(self.runner._native_qualifying)
+        self.assertFalse(self.runner._native_module_initialization)
+        self.assertFalse(self.runner._native_kernel_qualified)
+
+    def test_mini_cuda_missing_artifact_does_not_borrow_the_standard_candidate(self):
+        from _native_module_process_custody.acceleration import acceleration_scope
+        with acceleration_scope(True), patch.object(M, "mini_cuda_artifact_present", return_value=False), \
+                patch.object(M, "_cuda_backend_available", return_value=True), \
+                patch.object(K, "artifact_present", side_effect=AssertionError("foreign operator")):
+            self.assertIsNone(M.qualify_mini_cuda_projection(self.runner, None, None))
+        self.assertFalse(self.runner.pending)
+        self.assertIsNone(self.runner.native_module_observer)
 
     def test_only_real_current_main_custody_can_create_a_native_module_observer(self):
         observer = self.observer()

@@ -484,14 +484,14 @@ class _Window:
         stage = self.pinned_upload
         # On a failed/unknown DMA fence retain both endpoints and their
         # existing grants. _retire() retries this very same window.
-        if not self.upload_fenced and stage is not None and stage.submitted: _sync(self.owner.device)
+        if not self.upload_fenced and stage is not None and stage.submitted: self.owner._sync_device()
         self.values.clear()
         if stage is not None:
             stage.close()
             self.pinned_upload = None
         if self.vulkan_session is not None:
             self.vulkan_session.retire()  # Torch's MPS queue is not Vulkan's queue.
-        if not self.upload_fenced and (stage is None or not stage.submitted): _sync(self.owner.device)
+        if not self.upload_fenced and (stage is None or not stage.submitted): self.owner._sync_device()
         if self.native_module_scope is not None:
             self.native_module_scope.prepare_retirement()
         actual = self.owner.sample()
@@ -529,8 +529,9 @@ class _Window:
 
 
 class _GpuRunner:
-    def __init__(self, policy, row):
+    def __init__(self, policy, row, *, direct_mini_metal=None):
         self.policy, self.row, self.device = policy, dict(row), row["executionDevice"]
+        self.direct_mini_metal = direct_mini_metal
         self.lock, self.pending, self.cache_ram = threading.RLock(), [], []
         self.receipt, self.closed = None, False
         self.touched = False
@@ -543,6 +544,12 @@ class _GpuRunner:
         self._execution_mode = "torch"
         self._native_implementation = "vulkan" if self.device == "mps" else "native-packed"
         self._vulkan_session = None
+
+    def _sync_device(self):
+        # The direct Mini bridge submits synchronously and never returns (even
+        # on driver error) until its own actual Metal fence has completed.
+        if self.direct_mini_metal is None:
+            _sync(self.device)
 
     def sample(self, host=None):
         manager = self.policy.device_resources
@@ -634,7 +641,8 @@ class _GpuRunner:
             denominator = actual.get("recommendedLimitBytes") if self.device == "mps" or shared and actual.get("recommendedLimitBytes") is not None else actual.get("totalBytes")
             if type(denominator) is not int or not 0 < maximum <= min(current["ceiling"], denominator):
                 raise RuntimeError("cooperative GPU allocator lost its current Main ceiling")
-            if self.device == "mps": torch.mps.set_per_process_memory_fraction(maximum / denominator)
+            if self.direct_mini_metal is not None: self.direct_mini_metal.set_command_cap(maximum)
+            elif self.device == "mps": torch.mps.set_per_process_memory_fraction(maximum / denominator)
             elif self.device.split(":", 1)[0] in _OPTIONAL:
                 # SDKs without a fraction setter retain the same actual
                 # cooperative measured admission; never invent a hard cap.
@@ -851,35 +859,62 @@ class _GpuRunner:
             return self.run_owned(amount + extra,
                 lambda window: self._compute(window, function, activity, signs, states, width, rows, cancelled))
 
-    def measured_linux_implementation(self, function, activity, signs, states, width, rows, cancelled, current):
-        """Price the alternate implementation of this SAME physical device."""
+    def standard_native_variant(self):
+        from .acceleration import acceleration_enabled
+        if (acceleration_enabled() and self.device.startswith("cuda:") and self._native_kernel_qualified
+                and not self._native_kernel_rejected and self._native_implementation in {"native-packed", "vulkan-linux"}):
+            return self._native_implementation
+        return None
+
+    def execute_standard_native_variant(self, function, activity, signs, states, width, rows, cancelled, *, implementation):
+        """Accept only a real, retired launch, not the ordinary Torch fallback."""
         from .measured_cooperative_search import CandidateUnavailable, candidate_capacity_denied
-        if (self._native_implementation != "vulkan-linux" or not self._native_kernel_qualified
-                or activity.is_inference()):
+        with self.lock:
+            _check(cancelled)
+            if implementation is None or self.standard_native_variant() != implementation:
+                raise CandidateUnavailable("Standard native implementation lost its current qualification")
+            try:
+                result = self.execute(function, activity, signs, states, width, rows, cancelled,
+                    implementation=implementation)
+            except (RuntimeError, MemoryError) as error:
+                if candidate_capacity_denied(error):
+                    raise CandidateUnavailable("Standard native projection does not fit its current window") from error
+                raise
+            if (not self._last_native_executed or result.device.type != "cpu" or result.dtype != torch.int64
+                    or tuple(result.shape) != (activity.shape[0], rows)):
+                raise CandidateUnavailable("Standard native projection did not confirm its CPU I64 launch")
+            _check(cancelled)
+            return result
+
+    def measure_standard_native_variant(self, function, activity, signs, states, width, rows, cancelled, current, *, implementation):
+        """Price a qualified native implementation against Torch on the same physical grant."""
+        from .measured_cooperative_search import CandidateUnavailable, candidate_capacity_denied
+        if implementation is None or self.standard_native_variant() != implementation or activity.is_inference():
             return "torch"
         activity_version = activity._version
         def check():
             _check(cancelled)
             if not current() or activity._version != activity_version:
-                raise RuntimeError("Linux Vulkan comparison lost its actual Standard source")
+                raise RuntimeError("GPU native comparison lost its actual Standard source")
         try:
             with self.policy.reserve_ram(65536 + activity.shape[0] * rows * 16,
-                    "Linux Vulkan same-window CPU/device comparison", _optional_coalesced=True):
+                    "Standard same-window CPU/device comparison", _optional_coalesced=True):
                 check()
                 start = time.perf_counter_ns()
                 reference = function(activity, signs, states, width, rows, validate_reserved=False)
                 cpu = time.perf_counter_ns() - start
                 samples = []
-                for mode in ("torch", "vulkan-linux", "torch"):
+                for mode in ("torch", implementation, "torch"):
                     check()
                     start = time.perf_counter_ns()
-                    result = self.execute(function, activity, signs, states, width, rows, cancelled, implementation=mode)
+                    run = self.execute if mode == "torch" else self.execute_standard_native_variant
+                    result = run(function, activity, signs, states, width, rows, cancelled, implementation=mode)
                     samples.append(time.perf_counter_ns() - start)
                     check()
-                    if not torch.equal(result, reference): return "torch"
+                    if result.dtype != reference.dtype or not torch.equal(result, reference): return "torch"
                     del result
             check()
-            return "vulkan-linux" if 0 < samples[1] < min(cpu, samples[0], samples[2]) * .97 else "torch"
+            return implementation if 0 < samples[1] < min(cpu, samples[0], samples[2]) * .97 else "torch"
         except InterruptedError: raise
         except (RuntimeError, MemoryError) as error:
             if isinstance(error, CandidateUnavailable) or candidate_capacity_denied(error): return "torch"
@@ -939,11 +974,12 @@ class _GpuRunner:
             if not self.touched and not self.cache_ram:
                 self.closed = True
                 return  # Missing/unqualified SDKs never acquired device work.
-            _sync(self.device)
+            self._sync_device()
             if self._vulkan_session is not None:
                 self._vulkan_session.close()
                 self._vulkan_session = None
-            if self.device == "mps": torch.mps.empty_cache()
+            if self.direct_mini_metal is not None: pass  # No Torch allocator cache exists.
+            elif self.device == "mps": torch.mps.empty_cache()
             elif self.device.split(":", 1)[0] in _OPTIONAL:
                 empty = getattr(getattr(torch, self.device.split(":", 1)[0], None), "empty_cache", None)
                 if callable(empty): empty()

@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
+import {
+  isWaylandInputSession,
+  waylandInputCapabilityProbe,
+  waylandInputInvocation,
+  waylandInputResult
+} from "./waylandInputPortal";
 
 export const DEVICE_INPUT_LIMITS = Object.freeze({
   coordinate: 100_000,
@@ -22,6 +28,7 @@ export type DeviceInputBackend =
   | "windows-user32"
   | "macos-accessibility"
   | "linux-xdotool"
+  | "linux-wayland-portal"
   | "unavailable";
 
 export type DeviceInputPermission =
@@ -78,6 +85,8 @@ export interface DeviceInputAuthorization {
   granted: true;
   policy: "ask" | "auto" | "full-authority";
   decisionId: string;
+  /** The host consumed an affirmative, one-use approval for this exact request. */
+  humanApproved?: true;
 }
 
 export interface DeviceInputExecutionContext {
@@ -146,6 +155,7 @@ export interface DeviceInputAuditRecord {
   durationMs: number;
   policyDecisionId?: string;
   policy?: DeviceInputAuthorization["policy"];
+  humanApproved?: true;
   request: Record<string, string | number | string[]>;
   process?: {
     executable: string;
@@ -731,6 +741,16 @@ function processInvocation(
   };
 }
 
+function auditProcess(invocation: DeviceProcessInvocation, outcome: DeviceProcessOutcome) {
+  return {
+    executable: invocation.executable,
+    exitCode: outcome.exitCode,
+    cancelled: Boolean(outcome.cancelled),
+    timedOut: Boolean(outcome.timedOut),
+    outputTruncated: Boolean(outcome.outputTruncated)
+  };
+}
+
 function windowsKeyCode(key: string): number {
   if (/^[a-z]$/.test(key)) return key.toUpperCase().charCodeAt(0);
   if (/^[0-9]$/.test(key)) return key.charCodeAt(0);
@@ -890,6 +910,10 @@ export class HostDeviceInputBackend {
     this.createId = options.createId ?? randomUUID;
   }
 
+  requiresExplicitActionApproval(): boolean {
+    return this.platform === "linux" && isWaylandInputSession(this.environment);
+  }
+
   async detectCapabilities(signal?: AbortSignal): Promise<DeviceInputCapabilities> {
     const detectedAt = new Date(this.now()).toISOString();
     if (signal?.aborted) {
@@ -1020,17 +1044,25 @@ export class HostDeviceInputBackend {
       };
     }
     if (this.platform === "linux") {
+      if (this.requiresExplicitActionApproval()) {
+        const outcome = await this.runner(waylandInputInvocation({ action: "probe" }, signal, this.environment));
+        const probe = waylandInputCapabilityProbe(outcome);
+        return {
+          platform: this.platform,
+          backend: probe.hasPortal ? "linux-wayland-portal" : "unavailable",
+          available: false,
+          actions: probe.actions,
+          detectedAt,
+          notes: ["Wayland input requires explicit Studio approval and a scoped OS portal session. No XWayland fallback."]
+        };
+      }
       const display = this.environment.DISPLAY?.trim();
-      const sessionType = this.environment.XDG_SESSION_TYPE?.trim().toLocaleLowerCase();
-      if (!display || sessionType === "wayland") {
-        const reason = !display
-          ? "No X11 display is available."
-          : "xdotool is X11-only; host-wide input is not exposed for a Wayland session.";
+      if (!display) {
         return {
           platform: this.platform,
           backend: "unavailable",
           available: false,
-          actions: allCapabilities(true, false, "not-required", reason),
+          actions: allCapabilities(true, false, "not-required", "No X11 display is available."),
           detectedAt,
           notes: ["Install and run xdotool inside an X11 session to enable host input."]
         };
@@ -1058,7 +1090,7 @@ export class HostDeviceInputBackend {
         available,
         actions: allCapabilities(true, available, "not-required", reason),
         detectedAt,
-        notes: ["Linux host input is intentionally limited to xdotool on X11."]
+        notes: ["This Linux X11 session uses xdotool."]
       };
     }
     return {
@@ -1127,6 +1159,36 @@ export class HostDeviceInputBackend {
         error: "Device input was cancelled before execution."
       });
     }
+    if (this.requiresExplicitActionApproval()) {
+      if (authorization.humanApproved !== true) {
+        return this.result({
+          id,
+          action: normalized.action,
+          state: "denied",
+          started,
+          startedAt,
+          backend: "linux-wayland-portal",
+          request: normalized.auditRequest,
+          authorization,
+          errorCode: "authorization-required",
+          error: "Wayland input requires an explicit Studio approval for this exact action."
+        });
+      }
+      const { auditRequest, ...command } = normalized;
+      const invocation = waylandInputInvocation(command, context.signal, this.environment);
+      const outcome = await this.runner(invocation);
+      return this.result({
+        id,
+        action: normalized.action,
+        started,
+        startedAt,
+        backend: "linux-wayland-portal",
+        request: auditRequest,
+        authorization,
+        process: auditProcess(invocation, outcome),
+        ...waylandInputResult(outcome, context.signal)
+      });
+    }
     const capabilities = await this.detectCapabilities(context.signal);
     const capability = capabilities.actions[normalized.action];
     if (!capability.available) {
@@ -1167,13 +1229,7 @@ export class HostDeviceInputBackend {
       });
     }
     const outcome = await this.runner(invocation);
-    const processAudit = {
-      executable: invocation.executable,
-      exitCode: outcome.exitCode,
-      cancelled: Boolean(outcome.cancelled),
-      timedOut: Boolean(outcome.timedOut),
-      outputTruncated: Boolean(outcome.outputTruncated)
-    };
+    const processAudit = auditProcess(invocation, outcome);
     if (outcome.cancelled || context.signal?.aborted) {
       return this.result({
         id,
@@ -1312,6 +1368,7 @@ export class HostDeviceInputBackend {
       durationMs: Math.max(0, completed - input.started),
       policyDecisionId: input.authorization?.decisionId,
       policy: input.authorization?.policy,
+      ...(input.authorization?.humanApproved === true ? { humanApproved: true as const } : {}),
       request: input.request,
       process: input.process
     };

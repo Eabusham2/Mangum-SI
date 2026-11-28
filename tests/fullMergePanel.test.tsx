@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import { FullMergePanel, FullMergeReceipt, fullMergeReviewKey, mergeBestWorkDefault, reviewedMergeConfig } from "../src/renderer/src/FullMergePanel";
 import { DEFAULT_CONFIG, type BrainSummary, type OmniApi } from "../src/shared/types";
 import type { FullMergeProgress } from "../src/shared/fullMerge";
+import { miniMergeReview } from "../src/renderer/src/miniMergeReview";
+import type { BrainDocument } from "../src/shared/types";
 
 const operation: FullMergeProgress = { operationId: "operation", targetBrainId: "new", name: "Connected",
   state: "paused", filesDiscovered: 8, filesCopied: 3, copiedBytes: 3072, logicalBytes: 8192, uniqueBlobBytes: 2048,
@@ -12,6 +14,42 @@ const operation: FullMergeProgress = { operationId: "operation", targetBrainId: 
   reviewedSettings: { ...DEFAULT_CONFIG, idleCognition: false }, reviewedAccess: { credentials: "none", mcp: "disabled", toolPermissions: [] } };
 
 describe("full merge settings and receipts", () => {
+  it("waits for both saved Mini parents and preserves the exact merge geometry", () => {
+    const parent = (id: string, tier: string, slots: number, context: number, pool: number, version = 8) => ({
+      id, readiness: { state: "ready" }, config: { ...DEFAULT_CONFIG, architectureChoice: "mini", contextWindowTokens: context,
+        storagePoolBytes: pool, nativeArchitecture: { architectureChoice: "mini", formatVersion: version, hardwareTier: tier,
+          shape: { workingMemoryItems: slots } } }
+    } as unknown as BrainDocument);
+    const first = parent("one", "gpu", 143, 2048, 2 ** 29), second = parent("two", "personal", 201, 4096, 2 ** 30);
+    expect(miniMergeReview([first, second])).toEqual({ hardwareTier: "gpu", workingMemorySlots: 344,
+      contextWindowTokens: 2048, suggestedStoragePoolBytes: 3 * 2 ** 29 });
+    expect(() => miniMergeReview([first, parent("two", "personal", 201, 4096, 1, 9)])).toThrow(/original Mini/);
+    expect(() => miniMergeReview([first, first])).toThrow(/distinct/);
+
+    const summaries = [first, second].map(({ id }) => ({ id, name: id, runtime: "adaptive-core", architectureChoice: "mini" } as BrainSummary));
+    const api = { brain: { get: () => { throw new Error("SSR must not read a brain"); }, startFullMerge: () => undefined } } as unknown as OmniApi;
+    const markup = renderToStaticMarkup(<FullMergePanel summaries={summaries} selectedParentIds={["one", "two"]} open api={api} />);
+    expect(markup).toContain("Reading the selected Mini checkpoints");
+    expect(markup).not.toContain("Hardware policy");
+    expect(markup).not.toContain("Choose destination spill drives");
+    expect(markup).not.toContain("Use first selected parent");
+    expect(markup).toMatch(/<button type="submit"[^>]*disabled=""[^>]*>Create merged brain/);
+  });
+
+  it("reviews an original Mini and a disjoint already-merged Mini together", () => {
+    const original = { id: "solo", readiness: { state: "ready" }, config: { ...DEFAULT_CONFIG,
+      architectureChoice: "mini", contextWindowTokens: 4096, storagePoolBytes: 8192,
+      nativeArchitecture: { formatVersion: 8, architectureChoice: "mini", hardwareTier: "workstation",
+        shape: { workingMemoryItems: 128 } } } } as unknown as BrainDocument;
+    const connected = { id: "connected", readiness: { state: "ready" }, config: { ...original.config,
+      contextWindowTokens: 2048, workingMemorySlots: 320, storagePoolBytes: 16384,
+      nativeArchitecture: { formatVersion: 9, architectureChoice: "mini", hardwareTier: "workstation",
+        regions: [{ sourceId: "older-one" }, { sourceId: "older-two" }] } } } as unknown as BrainDocument;
+    expect(miniMergeReview([connected, original])).toEqual({ hardwareTier: "workstation", workingMemorySlots: 448,
+      contextWindowTokens: 2048, suggestedStoragePoolBytes: 24576, connectedParents: true, mixedParents: true });
+    expect(() => miniMergeReview([connected, { ...original, id: "older-one" }])).toThrow(/share a retained region/i);
+  });
+
   it("enables Best Pick only for pristine Ultra merge drafts and preserves explicit settings", () => {
     const api = { brain: { startFullMerge: () => { throw new Error("SSR must not create a model"); } } } as unknown as OmniApi;
     for (const architectureChoice of ["basic", "standard", "ultra"] as const) {

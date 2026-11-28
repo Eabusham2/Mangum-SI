@@ -1,21 +1,30 @@
 import type { ArchitectureChoice, HardwareTier, WorkingMemoryPlanRequest, WorkingMemoryResourcePlan } from "../../shared/types";
+import { DEFAULT_DEVICE_RESOURCE_SETTINGS, type DeviceResourceSettings } from "../../shared/deviceResources";
+import type { MiniBpwPreset } from "../../shared/miniBpw";
 
 export type BuilderHardwareChoice = "auto" | Exclude<HardwareTier, "ultra-workstation">;
+const miniStorageReviewDefault = Object.freeze({ ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allowStorageSpill: false });
+
+/** Match the reviewed Mini policy in the existing checkbox, without silently
+ * sending a new preference or changing other architectures' defaults. */
+export function displayedBuilderDeviceSettings(choice: ArchitectureChoice, settings: DeviceResourceSettings | undefined) {
+  return settings ?? (choice === "mini" ? miniStorageReviewDefault : undefined);
+}
 
 /** Auto sizes the chosen architecture; it never selects another architecture. */
 export function builderArchitectureRequest(architectureChoice: ArchitectureChoice,
-  hardware: BuilderHardwareChoice, detectedTier?: HardwareTier): {
-    architectureChoice: ArchitectureChoice; hardwareTier?: HardwareTier;
+  hardware: BuilderHardwareChoice, detectedTier?: HardwareTier, miniBpw?: MiniBpwPreset): {
+    architectureChoice: ArchitectureChoice; hardwareTier?: HardwareTier; miniBpw?: MiniBpwPreset;
   } {
   if (architectureChoice === "ultra") return { architectureChoice, hardwareTier: "ultra-workstation" };
   const hardwareTier = hardware === "auto" ? detectedTier : hardware;
   if (hardwareTier === "ultra-workstation") throw new Error("Device Auto cannot switch the selected brain to Ultra.");
-  return { architectureChoice, hardwareTier };
+  return { architectureChoice, hardwareTier, ...(architectureChoice === "mini" && miniBpw ? { miniBpw } : {}) };
 }
 
 /** A fresh build must not reuse a stale plan or a saved connected descriptor. */
 export function builderPlanMatchesArchitecture(choice: ArchitectureChoice, formatVersion?: number): boolean {
-  return formatVersion === ({ basic: 6, standard: 5, ultra: 3 } as const)[choice];
+  return formatVersion !== undefined && formatVersion === ({ mini: 8, basic: 6, standard: 5, ultra: 3 } as const)[choice];
 }
 
 export interface BuilderResourcePlanResult {

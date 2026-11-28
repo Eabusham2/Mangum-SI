@@ -1,6 +1,7 @@
 "use strict";
 
 const { execFile, spawn } = require("node:child_process");
+const { createHash, randomUUID } = require("node:crypto");
 const { constants, createReadStream } = require("node:fs");
 const fs = require("node:fs/promises");
 const { homedir, userInfo } = require("node:os");
@@ -15,6 +16,12 @@ const STABLE = /^[1-9]\d{0,8}\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/u;
 const PRODUCT = "Omni AGI Studio";
 const LINUX_EXE = "omni-agi-studio";
 const APP_ID = "ai.omniagi.studio";
+const PORTABLE_CONTROL = ".omni-portable-runtime";
+const PORTABLE_TX = "transaction-";
+const PORTABLE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const SHA256 = /^[a-f0-9]{64}$/u;
+const PORTABLE_RECEIPT_BYTES = 4096;
+const PORTABLE_EXCLUDED = new Set(["data", "portable", "omni-portable.json", "portable-workspace.json", PORTABLE_CONTROL]);
 const MAX_BYTES = 8n * 1024n ** 3n;
 const LINUX_TOP = new Set([LINUX_EXE, "LICENSE", "LICENSE.electron.txt", "LICENSES.chromium.html", "chrome-sandbox", "chrome_crashpad_handler",
   "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat", "libEGL.so", "libGLESv2.so", "libffmpeg.so", "libvk_swiftshader.so",
@@ -102,13 +109,13 @@ function cleanEnvironment() {
   return env;
 }
 
-async function runNative(executable, args, { scratch } = {}) {
+async function runNative(executable, args, { scratch, signal, maxBuffer = 1024 * 1024 } = {}) {
   const env = cleanEnvironment();
   // Avoid ambient command configuration and unbounded native process output.
-  delete env.TAR_OPTIONS; delete env.ZIPINFO; delete env.UNZIP;
+  delete env.TAR_OPTIONS; delete env.ZIPINFO; delete env.UNZIP; delete env.ZIPINFOOPT; delete env.UNZIPOPT;
   env.LC_ALL = "C";
   if (scratch) env.TMPDIR = scratch;
-  return exec(executable, args, { env, cwd: scratch || "/", maxBuffer: 1024 * 1024, timeout: 180_000 });
+  return exec(executable, args, { env, cwd: scratch || "/", maxBuffer, timeout: 180_000, signal });
 }
 
 async function stageAppImage(input, host, archive, stage, target) {
@@ -187,7 +194,7 @@ async function stageMac(input, host, archive, stage, target) {
   const run = host.run ?? runNative;
   await macBundleIdentity(target, run);
   const team = await macSigningTeam(target, run, true);
-  const { stdout } = await run("/usr/bin/zipinfo", ["-t", archive]);
+  const { stdout } = await run("/usr/bin/zipinfo", ["-t", archive], { signal: input.signal });
   const expanded = /\b([0-9]+) bytes uncompressed\b/u.exec(stdout)?.[1];
   if (!expanded) fail("The macOS archive does not report a bounded extracted size.");
   await checkSpace(stage, BigInt(expanded));
@@ -196,7 +203,7 @@ async function stageMac(input, host, archive, stage, target) {
   // ditto preserves the signed Apple bundle structure. Constrain all extractor
   // writes to the disposable stage, even for malformed archive paths/links.
   const profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "OMNI_UPDATE_ROOT")))';
-  await run("/usr/bin/sandbox-exec", ["-D", `OMNI_UPDATE_ROOT=${stage}`, "-p", profile, "/usr/bin/ditto", "-x", "-k", archive, extracted], { scratch: stage });
+  await run("/usr/bin/sandbox-exec", ["-D", `OMNI_UPDATE_ROOT=${stage}`, "-p", profile, "/usr/bin/ditto", "-x", "-k", archive, extracted], { scratch: stage, signal: input.signal });
   const entries = await fs.readdir(extracted);
   const bundle = join(extracted, `${PRODUCT}.app`);
   if (!entries.includes(`${PRODUCT}.app`) || entries.some(name => ![`${PRODUCT}.app`, "__MACOSX"].includes(name))) fail("The macOS archive must contain just one Omni AGI Studio application bundle.");
@@ -226,11 +233,13 @@ async function asarIdentity(path) {
   } finally { await file.close(); }
 }
 
-async function checkLinuxProduct(target, arch, version) {
+async function checkLinuxProduct(target, arch, version, forPortableCopy = false) {
   const resources = join(target, "resources"), executable = join(target, LINUX_EXE);
   await checkPath(resources, "dir", { owned: true });
-  if ((await fs.readdir(target)).some(name => !LINUX_TOP.has(name)) ||
-      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name))) fail("The Linux application folder contains unexpected files; only a dedicated release folder can be replaced.");
+  if ((await fs.readdir(target)).some(name => !LINUX_TOP.has(name) && !(forPortableCopy && name === "version")) ||
+      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name) && !(forPortableCopy && ["apparmor-profile", "package-type"].includes(name)))) {
+    fail("The Linux application folder contains unexpected files; only a dedicated release folder can be used.");
+  }
   await checkPath(executable, "file", { executable: true });
   await checkElf(executable, arch);
   const identity = await asarIdentity(join(resources, "app.asar"));
@@ -275,18 +284,23 @@ function tarArchivePath(path, expectedRoot) {
   return parts.join("/");
 }
 
-async function unpackLinuxArchive(archive, candidate, expectedRoot) {
-  await fs.mkdir(candidate, { mode: 0o755 });
-  const { bsize, bavail } = await fs.statfs(candidate, { bigint: true });
-  const budget = bsize * bavail < MAX_BYTES ? bsize * bavail : MAX_BYTES;
-  const source = createReadStream(archive, { flags: constants.O_RDONLY | constants.O_NOFOLLOW });
+async function unpackLinuxArchive(archive, candidate, expectedRoot, signal, metadata) {
+  let budget = MAX_BYTES;
+  if (!metadata) {
+    await fs.mkdir(candidate, { mode: 0o755 });
+    const { bsize, bavail } = await fs.statfs(candidate, { bigint: true });
+    if (bsize * bavail < budget) budget = bsize * bavail;
+  }
+  const source = metadata ? metadata.file.createReadStream({ autoClose: false, signal })
+    : createReadStream(archive, { flags: constants.O_RDONLY | constants.O_NOFOLLOW, signal });
   const inflated = createGunzip();
   source.on("error", error => inflated.destroy(error));
   source.pipe(inflated);
   const chunks = inflated[Symbol.asyncIterator]();
   let buffer = Buffer.alloc(0), expanded = 0n;
-  async function take(bytes) {
-    const result = Buffer.allocUnsafe(bytes);
+  async function take(bytes, retain = true) {
+    signal?.throwIfAborted();
+    const result = retain ? Buffer.allocUnsafe(bytes) : undefined;
     for (let done = 0; done < bytes;) {
       if (!buffer.length) {
         const next = await chunks.next();
@@ -294,14 +308,14 @@ async function unpackLinuxArchive(archive, candidate, expectedRoot) {
         buffer = next.value;
       }
       const count = Math.min(bytes - done, buffer.length);
-      buffer.copy(result, done, 0, count);
+      if (result) buffer.copy(result, done, 0, count);
       buffer = buffer.subarray(count);
       done += count;
     }
     return result;
   }
   const entries = new Set(), links = [];
-  let extended = null, count = 0;
+  let extended = null, count = 0, receipt;
   try {
     for (;;) {
       const header = await take(512);
@@ -310,6 +324,7 @@ async function unpackLinuxArchive(archive, candidate, expectedRoot) {
         let trailing = buffer.length;
         if (buffer.some(byte => byte !== 0)) fail("The Linux tar.gz has data after its ending.");
         for (let entry = await chunks.next(); !entry.done; entry = await chunks.next()) {
+          signal?.throwIfAborted();
           trailing += entry.value.length;
           if (trailing > 1024 * 1024 || entry.value.some(byte => byte !== 0)) fail("The Linux tar.gz has unexpected trailing data.");
         }
@@ -341,50 +356,66 @@ async function unpackLinuxArchive(archive, candidate, expectedRoot) {
       extended = null;
       if (entries.has(name) || !name && type !== "5" || (type !== "0" && size !== 0) || (permission & 0o6000)) fail("The Linux tar.gz contains duplicate, special or elevated entries.");
       entries.add(name);
-      if (type === "5") await fs.mkdir(destination, { recursive: true, mode: 0o755 });
+      if (metadata && (name === metadata.name ? type !== "0" || size > PORTABLE_RECEIPT_BYTES
+        : metadata.name.startsWith(`${name}/`) && type !== "5")) return;
+      if (type === "5") {
+        if (!metadata) await fs.mkdir(destination, { recursive: true, mode: 0o755 });
+      }
       else if (type === "0") {
-        await fs.mkdir(dirname(destination), { recursive: true, mode: 0o755 });
-        const file = await fs.open(destination, "wx", 0o600 | (permission & 0o155));
-        try {
-          for (let remaining = size; remaining > 0;) {
-            const bytes = await take(Math.min(remaining, 1024 * 1024));
-            for (let offset = 0; offset < bytes.length;) {
-              const { bytesWritten } = await file.write(bytes, offset, bytes.length - offset);
-              if (bytesWritten <= 0) fail("A staged Linux file could not be written completely.");
-              offset += bytesWritten;
+        if (metadata) {
+          const contents = await take(size, name === metadata.name);
+          if (contents) receipt = contents;
+        } else {
+          await fs.mkdir(dirname(destination), { recursive: true, mode: 0o755 });
+          const file = await fs.open(destination, "wx", 0o600 | (permission & 0o155));
+          try {
+            for (let remaining = size; remaining > 0;) {
+              const bytes = await take(Math.min(remaining, 1024 * 1024));
+              for (let offset = 0; offset < bytes.length;) {
+                const { bytesWritten } = await file.write(bytes, offset, bytes.length - offset);
+                if (bytesWritten <= 0) fail("A staged Linux file could not be written completely.");
+                offset += bytesWritten;
+              }
+              remaining -= bytes.length;
             }
-            remaining -= bytes.length;
-          }
-        } finally { await file.close(); }
-        await take((512 - size % 512) % 512);
+          } finally { await file.close(); }
+        }
+        await take((512 - size % 512) % 512, false);
       } else if (type === "2" || type === "1") {
         if (!link || isAbsolute(link) || /[\\\x00-\x1f\x7f]/u.test(link) ||
             (type === "2" && !inside(candidate, resolve(dirname(destination), link)))) fail("The Linux archive contains an escaping package link.");
         links.push({ destination, target: type === "1" ? join(candidate, tarArchivePath(link, expectedRoot)) : link, hard: type === "1" });
       } else fail("The Linux tar.gz contains an unsupported special entry.");
     }
+    if (metadata) return receipt;
     // No archive-created symlink exists during any file write. Hardlinks can
     // only refer to the already-extracted regular files in this private tree.
     for (const link of links.filter(entry => entry.hard)) {
+      signal?.throwIfAborted();
       await checkPath(link.target, "file");
       await fs.mkdir(dirname(link.destination), { recursive: true, mode: 0o755 });
       await fs.link(link.target, link.destination);
     }
     for (const link of links.filter(entry => !entry.hard)) {
+      signal?.throwIfAborted();
       await fs.mkdir(dirname(link.destination), { recursive: true, mode: 0o755 });
       await fs.symlink(link.target, link.destination);
     }
   } finally { source.destroy(); inflated.destroy(); }
 }
 
+async function stageLinuxPayload(input, archive, stage, forPortableCopy = false) {
+  const folder = `${PRODUCT}-${input.version}-Linux-${input.arch}`;
+  const candidate = join(stage, "candidate");
+  await unpackLinuxArchive(archive, candidate, folder, input.signal);
+  await checkTree(candidate);
+  await checkLinuxProduct(candidate, input.arch, input.version, forPortableCopy);
+}
+
 async function stageLinux(input, host, archive, stage, target) {
   await checkLinuxProduct(target, input.arch);
   await checkTree(target);
-  const folder = `${PRODUCT}-${input.version}-Linux-${input.arch}`;
-  const candidate = join(stage, "candidate");
-  await unpackLinuxArchive(archive, candidate, folder);
-  await checkTree(candidate);
-  await checkLinuxProduct(candidate, input.arch, input.version);
+  await stageLinuxPayload(input, archive, stage);
 }
 
 async function checkLinuxManagedPath(target, host) {
@@ -451,6 +482,89 @@ async function checkSpace(path, bytes) {
   if (bavail * bsize < bytes) fail("There is not enough free space beside the running application to stage this update.");
 }
 
+async function verifiedPortableArchive(input, host) {
+  if (input.mode !== "mac" && input.mode !== "linux-portable") fail("This is not a portable desktop update package.");
+  checkMode(input.mode, host.platform ?? process.platform);
+  checkVersionArch(input.version, input.arch);
+  input.signal?.throwIfAborted();
+  const archive = await canonical(input.archive), parent = dirname(archive);
+  const archiveStat = await checkPath(archive, "file", { owned: true, singleLink: true });
+  const parentStat = await checkPath(parent, "dir", { owned: true });
+  if (id(archiveStat) !== input.archiveIdentity || (parentStat.mode & 0o777n) !== 0o700n) {
+    fail("The package is not the verified download in private staging.");
+  }
+  return { archive, parent, archiveStat, parentStat };
+}
+
+async function readMacRecoveryReceipt(archive, signal) {
+  const name = `${PRODUCT}.app/Contents/Resources/portable-runtime.json`;
+  const options = { signal, maxBuffer: PORTABLE_RECEIPT_BYTES * 2 };
+  // Ask for the fixed path, not an archive-controlled glob. Require one
+  // regular entry with a bounded size; stdout extraction writes no files.
+  const listing = (await runNative("/usr/bin/zipinfo", ["-l", archive, name], options)).stdout.trimEnd();
+  const size = Number(/^-[rwxstST?-]{9}\s+\S+\s+\S+\s+(\d{1,5})\s/u.exec(listing)?.[1]);
+  if (listing.includes("\n") || !listing.endsWith(` ${name}`) || !(size > 0 && size <= PORTABLE_RECEIPT_BYTES)) return;
+  const { stdout } = await runNative("/usr/bin/unzip", ["-p", archive, name], options);
+  if (Buffer.byteLength(stdout) === size) return stdout;
+}
+
+async function inspectPortableRuntimeRecovery(input, host = {}) {
+  const { archive, parent, archiveStat, parentStat } = await verifiedPortableArchive(input, host);
+  const file = await fs.open(archive, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const mac = input.mode === "mac", resources = mac ? "Contents/Resources" : "resources";
+  try {
+    if (id(await file.stat({ bigint: true })) !== input.archiveIdentity) fail("The package is not the verified download in private staging.");
+    try {
+      const receipt = mac ? await readMacRecoveryReceipt(archive, input.signal)
+        : await unpackLinuxArchive(archive, join(parent, "candidate"), `${PRODUCT}-${input.version}-Linux-${input.arch}`, input.signal,
+          { file, name: "resources/tools/portable-runtime.json" });
+      input.signal?.throwIfAborted();
+      const row = JSON.parse(typeof receipt === "string" ? receipt : decoder.decode(receipt));
+      return row?.format === "omni-portable-runtime" && row.version === 1 && row.portableProtocol === 1 &&
+        row.runtimeLayout === "portable-posix-native-v1" && row.runtimeTransitionProtocol === 1 && row.platform === (mac ? "darwin" : "linux") &&
+        row.appVersion === input.version && typeof input.sourceCommit === "string" && /^[a-f0-9]{40}$/u.exec(input.sourceCommit)?.[0] === input.sourceCommit &&
+        row.sourceCommit === input.sourceCommit && row.architecture === input.arch && row.workerArchitecture === input.arch &&
+        row.executable === (mac ? `Contents/MacOS/${PRODUCT}` : LINUX_EXE) && row.appAsar?.path === `${resources}/app.asar` &&
+        Number.isSafeInteger(row.appAsar.bytes) && row.appAsar.bytes > 0 &&
+        typeof row.appAsar.sha256 === "string" && SHA256.exec(row.appAsar.sha256)?.[0] === row.appAsar.sha256;
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      return false;
+    }
+  } finally {
+    try {
+      if (id(await lstat(archive)) !== id(archiveStat) || directoryId(await lstat(parent)) !== directoryId(parentStat)) {
+        fail("The download changed while its portable recovery capability was inspected.");
+      }
+    } finally { await file.close(); }
+  }
+}
+
+// Extraction only. A marked workspace owns its seal and saved files; the
+// updater never renames that workspace or arms the detached swap helper.
+async function stagePortableWorkspaceRuntime(input, host = {}) {
+  const { archive, parent, archiveStat, parentStat } = await verifiedPortableArchive(input, host);
+  await checkSpace(parent, archiveStat.size);
+  const stage = await fs.mkdtemp(join(parent, STAGE));
+  const stageId = directoryId(await lstat(stage));
+  try {
+    if (directoryId(await checkPath(parent, "dir", { owned: true })) !== directoryId(parentStat)) fail("The update download folder changed.");
+    if (input.mode === "mac") {
+      const executable = await canonical(input.executable), installed = dirname(dirname(dirname(executable)));
+      if (executable !== join(installed, "Contents", "MacOS", PRODUCT)) fail("The running macOS bundle could not be identified.");
+      await stageMac(input, host, archive, stage, installed);
+    } else await stageLinuxPayload(input, archive, stage, true);
+    input.signal?.throwIfAborted();
+    if (id(await lstat(archive)) !== id(archiveStat)) fail("The download changed while the portable runtime was extracted.");
+    const directory = candidatePath(stage, input.mode);
+    await checkPath(directory, "dir", { owned: true });
+    return { directory, discard: () => removeStage(stage, stageId) };
+  } catch (error) {
+    await removeStage(stage, stageId).catch(() => {});
+    throw error;
+  }
+}
+
 async function preparePosixUpdate(input, host = {}) {
   checkMode(input.mode, host.platform ?? process.platform);
   checkVersionArch(input.version, input.arch);
@@ -509,11 +623,11 @@ async function removeStage(path, expected) {
   await fs.rm(path, { recursive: true, force: true });
 }
 
-function armHelper(executable, stage) {
+function armHelper(executable, stage, kind) {
   return new Promise((accept, reject) => {
     const env = { ...cleanEnvironment(), ELECTRON_RUN_AS_NODE: "1" };
     if (process.platform === "linux") env.LD_LIBRARY_PATH = dirname(executable);
-    const child = spawn(executable, [join(stage, "helper.cjs"), stage], { cwd: stage, detached: true,
+    const child = spawn(executable, [join(stage, "helper.cjs"), stage, ...(kind ? [kind] : [])], { cwd: stage, detached: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"], env });
     const timer = setTimeout(() => failure(new Error("The detached desktop update helper did not start.")), 8000);
     function failure(error) { clearTimeout(timer); child.kill(); reject(error); }
@@ -540,14 +654,15 @@ async function waitForExit(pid) {
   fail("Update cancelled: the original desktop process did not exit normally.");
 }
 
-async function relaunch(path, mode) {
+async function relaunch(path, mode, portableUpdateRestored = false) {
+  const notice = portableUpdateRestored === true ? ["--omni-portable-update-restored"] : [];
   if (mode === "mac") {
-    await runNative("/usr/bin/open", ["-n", "-a", path]);
+    await runNative("/usr/bin/open", ["-n", "-a", path, ...(notice.length ? ["--args", ...notice] : [])]);
     return;
   }
   const original = mode === "linux-appimage" ? path : join(path, LINUX_EXE);
   await new Promise((accept, reject) => {
-    const child = spawn(original, [], { cwd: dirname(path), env: cleanEnvironment(), detached: true, stdio: "ignore" });
+    const child = spawn(original, notice, { cwd: dirname(path), env: cleanEnvironment(), detached: true, stdio: "ignore" });
     child.once("error", reject);
     // Once the new process starts it may have written user data. No silent
     // downgrade is safe, even if that process subsequently fails to start UI.
@@ -574,6 +689,295 @@ async function readPlan(stage, host) {
 
 async function report(stage, state, error) {
   await fs.writeFile(join(stage, "result.json"), `${JSON.stringify({ state, ...(error ? { error: String(error.message ?? error) } : {}) })}\n`, { mode: 0o600, flag: "wx" }).catch(() => {});
+}
+
+async function syncPath(path) {
+  const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function durablePortableWrite(path, bytes) {
+  const file = await fs.open(path, "wx", 0o600);
+  try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+}
+
+async function digestFile(path, sync = false) {
+  const before = await checkPath(path, "file"), file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    if (id(await file.stat({ bigint: true })) !== id(before)) fail("A sealed portable file changed before opening.");
+    const hash = createHash("sha256");
+    for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
+    if (id(await file.stat({ bigint: true })) !== id(before) || id(await lstat(path)) !== id(before)) fail("A sealed portable file changed during verification.");
+    if (sync) await file.sync();
+    return { sha256: hash.digest("hex"), bytes: Number(before.size), mode: Number(before.mode & 0o777n) };
+  } finally { await file.close(); }
+}
+
+async function verifyPortableSeal(directory, seal, platform, sync = false, legacy = false) {
+  const files = seal?.runtime?.files, prefix = platform === "darwin" ? `${PRODUCT}.app/` : "";
+  if (!Array.isArray(files) || !files.length || files.length > 100_000 || seal.runtime.platform !== platform ||
+      !SHA256.test(seal.receiptSha256)) fail("Invalid portable file receipt.");
+  const expected = new Map();
+  for (const file of files) {
+    const name = typeof file.path === "string" && file.path.startsWith(prefix) ? file.path.slice(prefix.length) : "";
+    if (!name || name.startsWith("/") || name.includes("\\") || name.split("/").some(part => !part || part === "." || part === "..") ||
+        expected.has(name) || legacy && PORTABLE_EXCLUDED.has(name.split("/")[0]) ||
+        !Number.isSafeInteger(file.bytes) || file.bytes < 0 || !SHA256.test(file.sha256)) fail("Invalid portable file descriptor.");
+    expected.set(name, file);
+  }
+  const runtimeReceipt = platform === "darwin" ? "Contents/Resources/portable-runtime.json" : "resources/tools/portable-runtime.json";
+  if (expected.get(runtimeReceipt)?.sha256 !== seal.receiptSha256) fail("The release receipt is absent from the sealed inventory.");
+  const visit = async (path, base) => {
+    await checkPath(path, "dir", { owned: true });
+    for (const leaf of await fs.readdir(path)) {
+      if (!base && legacy && PORTABLE_EXCLUDED.has(leaf)) continue;
+      const relativePath = base ? `${base}/${leaf}` : leaf, child = join(path, leaf);
+      const info = await lstat(child);
+      if (info.isDirectory()) { await visit(child, relativePath); continue; }
+      const wanted = expected.get(relativePath);
+      if (!wanted) fail("The portable runtime contains an unsealed file.");
+      if (info.isSymbolicLink()) {
+        const link = await fs.readlink(child);
+        if (wanted.kind !== "symlink" || isAbsolute(link) || !inside(directory, await fs.realpath(child)) ||
+            Buffer.byteLength(link) !== wanted.bytes || createHash("sha256").update(link).digest("hex") !== wanted.sha256) fail("A portable runtime link changed before publication.");
+      } else {
+        const got = await digestFile(child, sync);
+        if (wanted.kind !== undefined || got.sha256 !== wanted.sha256 || got.bytes !== wanted.bytes || got.mode !== wanted.mode) fail("A portable runtime file changed before publication.");
+      }
+      expected.delete(relativePath);
+    }
+    if (sync) await syncPath(path);
+  };
+  await visit(directory, "");
+  if (expected.size) fail("A portable runtime file is missing before publication.");
+}
+
+function portableRuntimeLocations(root, platform, seal, incoming) {
+  if (platform === "darwin") return join(root, incoming ?? `${PRODUCT}.app`);
+  if (seal.slot === null) return root;
+  if (typeof seal.slot !== "string" || !seal.slot.startsWith("slot-") || !PORTABLE_UUID.test(seal.slot.slice(5))) fail("Invalid portable runtime slot.");
+  return join(root, PORTABLE_CONTROL, seal.slot);
+}
+
+function linuxLauncherForSlot(slot) {
+  if (typeof slot !== "string" || !slot.startsWith("slot-") || !PORTABLE_UUID.test(slot.slice(5))) fail("Invalid portable launcher slot.");
+  return '#!/bin/sh\nset -eu\nlauncher=$(/usr/bin/readlink -f -- "$0")\n' +
+    'exec "${launcher%/*}/' + PORTABLE_CONTROL + '/' + slot + '/' + LINUX_EXE + '" "$@"\n';
+}
+
+async function portableWriter(control, workspaceId) {
+  const path = join(control, "writer.json");
+  const before = await lstat(path).catch(error => error.code === "ENOENT" ? null : Promise.reject(error));
+  if (before) {
+    if (!before.isFile() || before.size > 4096n || before.uid !== BigInt(uid()) || (before.mode & 0o077n) !== 0n) fail("Unsafe portable update lock.");
+    const lock = JSON.parse(await fs.readFile(path, "utf8"));
+    if (lock.workspaceId !== workspaceId || !Number.isSafeInteger(lock.pid) || lock.pid <= 1) fail("Invalid portable update lock.");
+    try { process.kill(lock.pid, 0); fail("An existing portable update is already running."); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+    if (id(await lstat(path)) !== id(before)) fail("The portable update lock changed.");
+    await fs.unlink(path);
+  }
+  const pending = join(control, `.writer-${randomUUID()}.next`);
+  await durablePortableWrite(pending, JSON.stringify({ pid: process.pid, workspaceId }));
+  // Exclusive publish without making incomplete JSON visible at the boot lock
+  // path. If we crash just after link, both names own the same complete inode.
+  try { await fs.link(pending, path); } finally { await fs.unlink(pending).catch(() => {}); }
+  const identity = id(await lstat(path));
+  await syncPath(control);
+  return async () => {
+    if (id(await lstat(path)) !== identity) fail("The portable update no longer owns its writer lock.");
+    await fs.unlink(path);
+    await syncPath(control);
+  };
+}
+
+async function preparePortableRuntimeExchange(input, host = {}) {
+  const { transition } = input, root = await canonical(input.root), platform = transition.platform;
+  checkMode(platform === "darwin" ? "mac" : "linux-portable", host.platform ?? process.platform);
+  const control = join(root, PORTABLE_CONTROL), rootStat = await checkPath(root, "dir", { owned: true });
+  const controlStat = await checkPath(control, "dir", { owned: true });
+  if (controlStat.dev !== rootStat.dev || (controlStat.mode & 0o777n) !== 0o700n ||
+      !PORTABLE_UUID.test(transition.workspaceId) || !SHA256.test(transition.manifestSha256) ||
+      !Number.isSafeInteger(input.parentPid) || input.parentPid <= 1 ||
+      platform === "darwin" && !/^\.omni-next-[a-f0-9-]+\.app$/u.test(input.incoming)) fail("The portable update does not own this workspace.");
+  const candidate = portableRuntimeLocations(root, platform, transition.replacement, input.incoming);
+  const candidateStat = await checkPath(candidate, "dir", { owned: true });
+  const active = platform === "darwin" ? join(root, `${PRODUCT}.app`) : join(root, LINUX_EXE);
+  const activeStat = await checkPath(active, platform === "darwin" ? "dir" : "file", { owned: true });
+  if (candidateStat.dev !== rootStat.dev || activeStat.dev !== rootStat.dev) fail("Portable in-place updates require one filesystem.");
+  const stage = await fs.mkdtemp(join(control, PORTABLE_TX)), owner = directoryId(await lstat(stage));
+  const remove = async () => { if (directoryId(await checkPath(stage, "dir", { owned: true })) === owner) await fs.rm(stage, { recursive: true, force: true }); };
+  try {
+    if (platform === "darwin") {
+      await checkPath(input.nativeExchange, "file", { executable: true });
+      await fs.copyFile(input.nativeExchange, join(stage, "exchange"), constants.COPYFILE_EXCL);
+      await fs.chmod(join(stage, "exchange"), 0o700);
+    } else {
+      await checkPath("/usr/bin/readlink", "file", { executable: true });
+      if (input.launcher !== linuxLauncherForSlot(transition.replacement.slot)) fail("The portable launcher is not bound to the verified slot.");
+      await durablePortableWrite(join(stage, "launcher.next"), input.launcher);
+      await fs.chmod(join(stage, "launcher.next"), 0o755);
+      await syncPath(join(stage, "launcher.next"));
+      await fs.copyFile(active, join(stage, "launcher.previous"), constants.COPYFILE_EXCL);
+      await syncPath(join(stage, "launcher.previous"));
+    }
+    const deviceRoot = await canonical(input.deviceDataRoot), device = await checkPath(deviceRoot, "dir", { owned: true });
+    if (deviceRoot === root || inside(root, deviceRoot) || inside(deviceRoot, root) || !SHA256.test(input.locationSha256) ||
+        basename(deviceRoot) !== input.locationSha256 || basename(dirname(deviceRoot)) !== transition.workspaceId ||
+        basename(dirname(dirname(deviceRoot))) !== "portable-devices") fail("The portable update authority does not belong to this device location.");
+    const plan = { platform, root, rootId: directoryId(rootStat), stageId: owner, activeId: directoryId(activeStat),
+      candidateId: directoryId(candidateStat), incoming: input.incoming ?? null, parentPid: input.parentPid, transition,
+      deviceRoot, deviceId: directoryId(device), locationSha256: input.locationSha256, previousJournalSha256: input.previousJournalSha256 ?? null,
+      nextLauncherId: platform === "linux" ? directoryId(await lstat(join(stage, "launcher.next"))) : null,
+      previousLauncher: platform === "linux" ? await digestFile(join(stage, "launcher.previous")) : null };
+    await durablePortableWrite(join(stage, "plan.json"), JSON.stringify(plan));
+    await fs.copyFile(input.helperPath, join(stage, "helper.cjs"), constants.COPYFILE_EXCL);
+  } catch (error) { await remove().catch(() => {}); throw error; }
+  let launched = false;
+  return {
+    async launch() { await armHelper(input.executable, stage, "portable"); launched = true; },
+    async discard() { if (!launched) await remove(); }
+  };
+}
+
+async function authorizePortableTransition(control, plan, text) {
+  const { deviceRoot, transition, locationSha256, previousJournalSha256 } = plan;
+  if (deviceRoot === plan.root || inside(plan.root, deviceRoot) || inside(deviceRoot, plan.root) ||
+      basename(deviceRoot) !== locationSha256 || basename(dirname(deviceRoot)) !== transition.workspaceId ||
+      basename(dirname(dirname(deviceRoot))) !== "portable-devices" ||
+      directoryId(await checkPath(deviceRoot, "dir", { owned: true })) !== plan.deviceId) fail("The portable update device authority changed.");
+  const path = join(deviceRoot, "portable-runtime-authority.json");
+  if (previousJournalSha256 !== null) {
+    const previous = await digestFile(join(control, "transition.json"));
+    const oldInfo = await checkPath(path, "file", { owned: true, singleLink: true });
+    if (oldInfo.size > 4096n || previous.sha256 !== previousJournalSha256) fail("The previous portable runtime authority changed.");
+    const old = JSON.parse(await fs.readFile(path, "utf8"));
+    if (old.format !== "omni-portable-runtime-authority" || old.workspaceId !== transition.workspaceId ||
+        old.manifestSha256 !== transition.manifestSha256 || old.locationSha256 !== locationSha256 ||
+        !Array.isArray(old.transitionSha256s) || !old.transitionSha256s.includes(previousJournalSha256)) fail("The previous portable runtime is no longer authorized.");
+  }
+  const authority = { format: "omni-portable-runtime-authority", version: 1, workspaceId: transition.workspaceId,
+    manifestSha256: transition.manifestSha256, locationSha256, transitionSha256s: [
+      ...(previousJournalSha256 ? [previousJournalSha256] : []), createHash("sha256").update(text).digest("hex")
+    ] };
+  const next = join(deviceRoot, `.runtime-authority-${randomUUID()}.next`);
+  await durablePortableWrite(next, JSON.stringify(authority));
+  await fs.rename(next, path);
+  await syncPath(deviceRoot);
+}
+
+async function runPortableRuntimeExchange(path, host = {}) {
+  const stage = await canonical(path), control = dirname(stage), root = dirname(control);
+  const stageStat = await checkPath(stage, "dir", { owned: true });
+  const info = await checkPath(join(stage, "plan.json"), "file", { owned: true, singleLink: true });
+  if (!basename(stage).startsWith(PORTABLE_TX) || basename(control) !== PORTABLE_CONTROL || info.size > 32n * 1024n * 1024n) fail("Invalid private portable update staging.");
+  const plan = JSON.parse(await fs.readFile(join(stage, "plan.json"), "utf8")), transition = plan.transition, platform = transition.platform;
+  checkMode(platform === "darwin" ? "mac" : "linux-portable", host.platform ?? process.platform);
+  if (root !== plan.root || plan.stageId !== directoryId(stageStat) || !PORTABLE_UUID.test(transition.workspaceId) ||
+      !SHA256.test(transition.manifestSha256) || platform === "darwin" && !/^\.omni-next-[a-f0-9-]+\.app$/u.test(plan.incoming)) fail("Invalid portable update handoff identity.");
+  const releaseWriter = await portableWriter(control, transition.workspaceId);
+  const active = platform === "darwin" ? join(root, `${PRODUCT}.app`) : join(root, LINUX_EXE);
+  const oldRuntime = portableRuntimeLocations(root, platform, transition.previous);
+  const incoming = portableRuntimeLocations(root, platform, transition.replacement, plan.incoming);
+  const start = host.relaunch ?? relaunch, mode = platform === "darwin" ? "mac" : "linux-portable";
+  const exchange = (oldInode, newInode) => (host.run ?? runNative)(join(stage, "exchange"),
+    [root, basename(active), basename(incoming), ...plan.rootId.split(":"), oldInode, newInode]);
+  const activeId = () => lstat(active).then(directoryId);
+  const replacementId = platform === "darwin" ? plan.candidateId : plan.nextLauncherId;
+  const verifyOriginal = async expectedActiveId => {
+    if (directoryId(await checkPath(root, "dir", { owned: true })) !== plan.rootId ||
+        await activeId() !== expectedActiveId) fail("The exact original portable launch target could not be proved.");
+    const markerPath = join(root, "omni-portable.json");
+    const markerInfo = await checkPath(markerPath, "file", { owned: true, singleLink: true });
+    if (markerInfo.size > 4096n) fail("The portable cargo marker changed.");
+    const marker = JSON.parse(await fs.readFile(markerPath, "utf8"));
+    if (marker.id !== transition.workspaceId || marker.manifestSha256 !== transition.manifestSha256 ||
+        (await digestFile(join(root, "portable-workspace.json"))).sha256 !== transition.manifestSha256) fail("The portable cargo seal changed before launch.");
+    await verifyPortableSeal(oldRuntime, transition.previous, platform, false, platform === "linux" && transition.previous.slot === null);
+    if (platform === "linux" && JSON.stringify(await digestFile(active)) !== JSON.stringify(plan.previousLauncher)) {
+      fail("The original portable launcher bytes changed.");
+    }
+  };
+  const verifyOriginalAuthority = async () => {
+    if (!transition.previous.release) return; // The original cargo manifest is this generation's authority.
+    const journal = (await digestFile(join(control, "transition.json"))).sha256;
+    if (journal !== plan.previousJournalSha256 && journal !== createHash("sha256").update(JSON.stringify(transition)).digest("hex")) {
+      fail("The recovered portable runtime no longer has its exact transition journal.");
+    }
+    const authorityPath = join(plan.deviceRoot, "portable-runtime-authority.json");
+    const authorityInfo = await checkPath(authorityPath, "file", { owned: true, singleLink: true });
+    if (directoryId(await checkPath(plan.deviceRoot, "dir", { owned: true })) !== plan.deviceId ||
+        authorityInfo.size > 4096n || (authorityInfo.mode & 0o077n) !== 0n) fail("The portable runtime authority changed during recovery.");
+    const authority = JSON.parse(await fs.readFile(authorityPath, "utf8"));
+    if (authority.format !== "omni-portable-runtime-authority" || authority.version !== 1 || authority.workspaceId !== transition.workspaceId ||
+        authority.manifestSha256 !== transition.manifestSha256 || authority.locationSha256 !== plan.locationSha256 ||
+        !Array.isArray(authority.transitionSha256s) || !authority.transitionSha256s.includes(journal)) fail("The original portable runtime is not authorized for relaunch.");
+  };
+  let publication = false, parentExited = false, failed = false, failure, reopenOriginal = false;
+  try {
+    await host.ready?.();
+    await (host.waitForExit ?? waitForExit)(plan.parentPid);
+    parentExited = true;
+    if (directoryId(await lstat(incoming)) !== plan.candidateId) fail("The portable workspace changed after staging.");
+    await verifyOriginal(plan.activeId);
+    await verifyPortableSeal(incoming, transition.replacement, platform, true);
+    if (platform === "linux") {
+      const candidateLauncher = await digestFile(join(stage, "launcher.next"), true);
+      if (candidateLauncher.sha256 !== createHash("sha256").update(linuxLauncherForSlot(transition.replacement.slot)).digest("hex") ||
+          candidateLauncher.mode !== 0o755 || directoryId(await lstat(join(stage, "launcher.next"))) !== plan.nextLauncherId) {
+        fail("The portable launcher changed before publication.");
+      }
+    }
+    const journal = join(stage, "transition.next"), text = JSON.stringify(transition);
+    await durablePortableWrite(journal, text);
+    // Admit both journal hashes before the workspace journal can change,
+    // so a crash between volumes still has an independently authorized boot.
+    await authorizePortableTransition(control, plan, text);
+    await fs.rename(journal, join(control, "transition.json"));
+    await syncPath(control);
+    await syncPath(root);
+    publication = true;
+    if (platform === "darwin") await exchange(plan.activeId.split(":")[1], plan.candidateId.split(":")[1]);
+    else await (host.rename ?? fs.rename)(join(stage, "launcher.next"), active);
+    if (await activeId() !== replacementId) fail("The portable launch target did not switch.");
+    await syncPath(root);
+  } catch (error) {
+    failed = true; failure = error;
+    if (parentExited) {
+      try {
+        let originalId = plan.activeId;
+        // A failed caller may already have switched the target. Restore only
+        // the recognized replacement, while new boots are still fenced.
+        if (publication && await activeId() === replacementId) {
+          if (platform === "darwin" && directoryId(await lstat(incoming)) === plan.activeId) {
+            await exchange(plan.candidateId.split(":")[1], plan.activeId.split(":")[1]);
+          } else if (platform === "linux" && JSON.stringify(await digestFile(join(stage, "launcher.previous"))) === JSON.stringify(plan.previousLauncher)) {
+            originalId = directoryId(await lstat(join(stage, "launcher.previous")));
+            await fs.rename(join(stage, "launcher.previous"), active);
+          } else fail("The exact previous launch target could not be proved.");
+          await syncPath(root);
+        }
+        await verifyOriginal(originalId);
+        await verifyOriginalAuthority();
+        reopenOriginal = true;
+      } catch (rollbackError) { await report(stage, "sealed-recovery-required", rollbackError); }
+    }
+  } finally {
+    try { await releaseWriter(); }
+    catch (error) { await report(stage, "writer-release-failed", error); throw error; }
+  }
+  // No rollback after releasing the writer: the new runtime may write data.
+  if (failed) {
+    if (reopenOriginal) {
+      try {
+        await start(platform === "darwin" ? active : root, mode, true);
+        await report(stage, "original-relaunch-requested", failure);
+      } catch (error) { await report(stage, "original-relaunch-failed", error); }
+    } else await report(stage, "not-installed", failure);
+    throw failure;
+  }
+  await start(platform === "darwin" ? active : root, mode);
+  await report(stage, "relaunch-requested");
 }
 
 async function runPosixUpdate(path, host = {}) {
@@ -632,12 +1036,13 @@ async function runPosixUpdate(path, host = {}) {
   }
 }
 
-module.exports = { preparePosixUpdate, runPosixUpdate, relaunchPosix: relaunch };
+module.exports = { preparePosixUpdate, inspectPortableRuntimeRecovery, stagePortableWorkspaceRuntime, preparePortableRuntimeExchange, runPortableRuntimeExchange, runPosixUpdate, relaunchPosix: relaunch };
 
 if (require.main === module) {
   const path = process.argv[2];
-  if (!process.send || !path || process.argv.length !== 3) process.exitCode = 2;
-  else runPosixUpdate(path, { ready: () => new Promise((accept, reject) => {
+  const portable = process.argv[3] === "portable";
+  if (!process.send || !path || process.argv.length !== (portable ? 4 : 3)) process.exitCode = 2;
+  else (portable ? runPortableRuntimeExchange : runPosixUpdate)(path, { ready: () => new Promise((accept, reject) => {
     process.send("omni-posix-update-ready", error => error ? reject(error) : accept());
   }) }).catch(() => { process.exitCode = 1; });
 }

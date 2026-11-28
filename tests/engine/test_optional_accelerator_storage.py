@@ -4,7 +4,7 @@ import io
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from contextlib import redirect_stdout, redirect_stderr
@@ -20,7 +20,10 @@ def source(name, path):
     return module
 
 
-H = source("optional_accelerator_metadata", ROOT / "engine/omni_core/accelerator_storage.py")
+package = ModuleType("omni_optional_storage_fixture")
+package.__path__ = [str(ROOT / "engine/omni_core")]
+sys.modules[package.__name__] = package
+H = importlib.import_module(package.__name__ + ".accelerator_storage")
 B = source("optional_accelerator_bootstrap", ROOT / "engine/accelerator_bootstrap.py")
 
 
@@ -129,6 +132,13 @@ class OptionalStorageContracts(unittest.TestCase):
         importer.assert_not_called()
         self.assertIn("selected vendor", result["warnings"][0])
         self.assertNotIn("Groq", result["warnings"][0])
+
+    def test_rocm_bootstrap_does_not_mistake_cpu_torch_for_an_amd_runtime(self):
+        settings = {"OMNI_TORCH_ACCELERATOR_BACKEND": "rocm"}
+        cpu = SimpleNamespace(version=SimpleNamespace(hip=None))
+        self.assertFalse(B.configure_accelerator_backend(environment=settings, importer=lambda _: cpu)["activated"])
+        hip = SimpleNamespace(version=SimpleNamespace(hip="7.2"))
+        self.assertTrue(B.configure_accelerator_backend(environment=settings, importer=lambda _: hip)["activated"])
 
     def test_explicit_known_sdk_activation_imports_only_that_sdk_and_missing_sdk_is_nonfatal(self):
         for backend, package in (("npu", "torch_npu"), ("tpu", "torch_tpu"), ("xpu", "torch")):

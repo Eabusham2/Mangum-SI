@@ -61,6 +61,17 @@ describe("two-card builder resource summary", () => {
     expect(html).not.toContain("0 GB");
   });
 
+  it("shows Mini reference, encoded and training-master bytes separately", () => {
+    const plan = { ...metadata(), nativeArchitecture: { formatVersion: 8, sizing: {
+      referenceBudgetBytes: 3, artifactPayloadBytes: 5, logicalWeightCount: 80, trainingMasterBytes: 32
+    } } } as unknown as WorkingMemoryResourcePlan;
+    const html = renderToStaticMarkup(<BuilderResourceSummary {...base} plan={plan} formatBytes={value => `${value} bytes`} />);
+    expect(html).toContain("0.30 BPW reference budget · 3 bytes");
+    expect(html).toContain("Encoded weight payload · 5 bytes (0.50 BPW)");
+    expect(html).toContain("FP32 training masters · 32 bytes");
+    expect(html).toContain("exceeds the reference budget");
+  });
+
   it("uses equal expanding cards, responsive device rows and readable text instead of clipping lists", () => {
     const css = readFileSync(resolve("src/renderer/src/styles.css"), "utf8");
     expect(css).toMatch(/\.memory-storage-inputs\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)[^}]*width: 100%/);

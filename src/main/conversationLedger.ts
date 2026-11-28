@@ -435,6 +435,28 @@ export class ConversationLedger {
     return this.summary();
   }
 
+  /** Exact indexed receipt keys only. An already-cleaned turn is never backfilled. */
+  hasProjectedNativeTurn(turnId: string, rows: { humanMessageId: string; brainMessageId: string; traceId: string }): boolean {
+    if (this.database.prepare("SELECT 1 FROM cleanup_turns WHERE turn_id=?").get(turnId)) return true;
+    return this.database.prepare(`SELECT count(*) AS count FROM entries WHERE entry_key IN (?,?,?)`).get(
+      `message:${rows.humanMessageId}`, `message:${rows.brainMessageId}`, `trace:${rows.traceId}`)?.count === 3;
+  }
+
+  /** A native committed idle utterance has no human turn. A projection or
+   * a later cleanup is terminal for its exact original message identity. */
+  hasProjectedNativeIdleSpeech(message: ChatMessage): boolean {
+    if (message.role !== "brain" || message.turnId !== undefined || !SAFE_ID.test(message.id))
+      throw new Error("Native idle speech requires its exact unpaired brain message.");
+    const key = `message:${message.id}`;
+    if (this.database.prepare("SELECT 1 FROM cleanup_redactions WHERE logical_id=?").get(key)) return true;
+    const prior = this.database.prepare("SELECT kind,payload_json,payload_sha256 FROM entries WHERE entry_key=?").get(key);
+    if (!prior) return false;
+    const expected = JSON.stringify(cleanOperationalPayload(message));
+    if (prior.kind !== "message" || prior.payload_json !== expected || prior.payload_sha256 !== sha256(expected))
+      throw new Error("Native idle speech recovery differs from its existing host projection.");
+    return true;
+  }
+
   /** Same durable append, for callers that verify/report the completed ledger separately. */
   appendRows(entries: Appendable[]): void {
     if (!entries.length) return;

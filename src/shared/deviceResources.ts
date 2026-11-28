@@ -18,7 +18,7 @@ export interface ResourceDevice {
   id: string;
   label: string;
   kind: ResourceDeviceKind;
-  backend: "cpu" | "cuda" | "mps" | "xpu" | "npu" | "tpu" | "lpu" | "directml" | "filesystem";
+  backend: "cpu" | "cuda" | "mps" | "xpu" | "npu" | "tpu" | "lpu" | "vulkan" | "directml" | "filesystem";
   /** Runtime index/name may change; preferences bind to id and current topology. */
   executionDevice?: string;
   /** Devices in one group share the same physical bytes. Never sum them. */
@@ -43,6 +43,16 @@ export interface ResourceDevice {
   /** Runtime-observed tensor interface, separate from a native packed math kernel. */
   tensorStorageSupported?: boolean;
   allocatorLimitSupported?: boolean;
+  /** Standalone Mini kernel and NVML memory observation; not Torch tensor transport. */
+  miniCudaDirect?: true;
+  /** Matched Windows-on-Arm CUDA adapter with a live WDDM local-memory budget. */
+  miniCudaWindowsUma?: true;
+  /** Standalone Vulkan projection for Mini; not placement or a speed receipt. */
+  miniVulkanDirect?: true;
+  /** Torch reports HIP and a verified physical identity for this GPU. */
+  miniRocmProjection?: true;
+  /** Intel-only direct Metal driver binding for Mini; never generic Torch storage. */
+  nativeMiniMetal?: { id: string; recommendedLimitBytes: number; allocatedBytes: number; unifiedMemory: boolean };
   storageUnavailableReason?: string;
   unavailableReason?: string;
   /** Present only for an explicitly supplied storage-pool directory. */
@@ -52,9 +62,13 @@ export interface ResourceDevice {
   readOnly?: boolean;
 }
 
+export function isMiniVulkanPhysicalId(value: unknown): value is string {
+  return typeof value === "string" && /^vulkan:(?!0{32}$)[a-f0-9]{32}$/.test(value);
+}
+
 /** A Standard receipt cannot enable Ultra, nor a vendor label enable either. */
 export function nativeDeviceComputeSupported(device: ResourceDevice, architecture: NativeComputeArchitecture = "standard16"): boolean {
-  if (device.projectionOnly) return false;
+  if (device.projectionOnly || device.backend === "vulkan") return false;
   if (!device.nativeComputeSupported) return false;
   if (device.nativeComputeArchitectures !== undefined) return device.nativeComputeArchitectures.includes(architecture);
   if (["xpu", "npu", "tpu", "lpu"].includes(device.backend)) return false;
@@ -74,7 +88,7 @@ export function deviceProjectionSupported(device: ResourceDevice): boolean {
 
 /** Verified tensor storage is distinct from a native packed math kernel. */
 export function retainedDeviceStorageSupported(device: ResourceDevice): boolean {
-  return isAcceleratorKind(device.kind) && device.unifiedMemory === false && device.memoryGroupId !== "ram:system"
+  return !device.miniCudaDirect && isAcceleratorKind(device.kind) && device.unifiedMemory === false && device.memoryGroupId !== "ram:system"
     && typeof device.executionDevice === "string"
     && (device.kind === "gpu" && (device.backend === "cuda" && /^cuda:[0-9]+$/.test(device.executionDevice)
       || device.backend === "mps" && device.executionDevice === "mps"
@@ -311,4 +325,10 @@ export interface AuthorizedSpillStorageSnapshot {
   sharedPendingBytes: number;
   ownerBytes: number;
   authorized: true;
+}
+/** Legacy and per-device RAM controls describe one ceiling, never two budgets. */
+export function synchronizeDeviceRam(settings: DeviceResourceSettings | undefined, mode: "auto" | "manual", percent: number): DeviceResourceSettings | undefined {
+  if (!settings) return undefined;
+  return { ...settings, allocations: settings.allocations.map((entry) => entry.deviceId === "ram:system"
+    ? { ...entry, mode, percent: mode === "manual" ? Math.max(30, Math.min(100, percent)) : entry.percent } : entry) };
 }

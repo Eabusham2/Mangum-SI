@@ -16,6 +16,7 @@ import { Icon } from "./icons";
 import { napOptionsFromJson, type NapControls } from "./napControls";
 import {
   buildEvolutionStartRequest,
+  buildConnectedMiniEvolutionStartRequest,
   canApproveEvolution,
   canRollbackEvolution,
   canStopEvolution,
@@ -93,18 +94,24 @@ function policyCopy(permission: ToolPermissionLevel): string {
 
 function EvolutionCandidateCard({
   candidate,
+  connectedMini,
   permission,
   busyAction,
   onApprove,
   onRollback
 }: {
   candidate: EvolutionCandidate;
+  connectedMini: boolean;
   permission: ToolPermissionLevel;
   busyAction: string;
   onApprove: (candidate: EvolutionCandidate) => void;
   onRollback: (candidate: EvolutionCandidate) => void;
 }) {
   const latestEvaluation = candidate.evaluations.at(-1);
+  const miniFactors = candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch";
+  const miniInstall = miniFactors || (candidate.continuationRequest?.nap === true && candidate.promotionAvailable === true) ||
+    connectedMini && candidateKind(candidate) !== "source" && candidate.promotionAvailable === true;
+  const evaluatesInNap = candidate.continuationRequest?.nap === true && candidate.promotionAvailable === false;
   const checksPassed =
     latestEvaluation?.checks.filter((check) => check.passed).length ?? 0;
   const parent = candidate.parentCandidateId
@@ -173,7 +180,13 @@ function EvolutionCandidateCard({
         </p>
       ) : null}
       <div className="evolution-candidate__actions">
-        {canApproveEvolution(candidate.state) ? (
+        {candidate.installationReceiptPending ? (
+          <small>Installation receipt pending. Keep the brain unloaded and refresh to recover it.</small>
+        ) : candidate.state === "awaiting-review" && candidate.promotionAvailable === false && latestEvaluation?.passed ? (
+          <small>Evaluation passed. Installing this candidate is not available yet.</small>
+        ) : null}
+        {!candidate.installationReceiptPending && !evaluatesInNap && canApproveEvolution(candidate.state) &&
+            !(candidate.promotionAvailable === false && latestEvaluation?.passed) ? (
           <button
             className="button button--primary"
             disabled={Boolean(busyAction)}
@@ -182,14 +195,16 @@ function EvolutionCandidateCard({
             <Icon name={busy ? "activity" : "check"} size={15} />
             <span>
               {busy
-                ? "Evaluating…"
-                : permission === "ask"
-                  ? "Review, evaluate & promote"
-                  : "Evaluate candidate"}
+                ? miniInstall && latestEvaluation?.passed ? "Installing…" : "Evaluating…"
+                : miniInstall && latestEvaluation?.passed
+                  ? "Install evaluated candidate"
+                  : permission === "ask" && candidate.promotionAvailable !== false && !miniFactors
+                    ? "Review, evaluate & promote"
+                    : "Evaluate candidate"}
             </span>
           </button>
         ) : null}
-        {canRollbackEvolution(candidate.state) ? (
+        {!candidate.installationReceiptPending && canRollbackEvolution(candidate.state) ? (
           <button
             className="button button--danger"
             disabled={Boolean(busyAction)}
@@ -222,6 +237,12 @@ export function EvolutionWorkspace({
   const [loadError, setLoadError] = useState("");
   const [napDevelopmentJson, setNapDevelopmentJson] = useState("");
   const [napInputError, setNapInputError] = useState("");
+  const [miniSource, setMiniSource] = useState({ brainId: brain.id, text: "", layers: "", experts: "", router: "" });
+  const connectedMini = brain.config.nativeArchitecture?.formatVersion === 9;
+  const miniSourceText = miniSource.brainId === brain.id ? miniSource.text : "";
+  const miniSourceDepth = miniSource.brainId === brain.id ? miniSource.layers : "";
+  const miniSourceExperts = miniSource.brainId === brain.id ? miniSource.experts : "";
+  const miniSourceRouter = miniSource.brainId === brain.id ? miniSource.router : "";
   const permission =
     brain.toolPermissions?.find(
       (entry) => entry.toolId === "source.self-modify"
@@ -283,7 +304,8 @@ export function EvolutionWorkspace({
     setStarting(true);
     try {
       const run = await window.omni.evolution.start(
-        buildEvolutionStartRequest({
+        connectedMini ? buildConnectedMiniEvolutionStartRequest(brain.id, objective, miniSourceText, Number(miniSourceDepth),
+          Number(miniSourceExperts), Number(miniSourceRouter)) : buildEvolutionStartRequest({
           brainId: brain.id,
           objective,
           recursive: true,
@@ -410,9 +432,31 @@ export function EvolutionWorkspace({
                 onChange={event => { setNapDevelopmentJson(event.target.value); setNapInputError(""); }}
                 placeholder={'[{"path":"/absolute/nap-practice.jsonl","records":20}]'} />
             </label> : null}
-            <small>Leave blank to reuse protected evaluation data. Missing evidence cannot authorize promotion.</small>
+            <small>{connectedMini ? "These declarations register protected data through Nap. The separate improvement action uses the last registered evaluation."
+              : "Leave blank to reuse protected evaluation data. Missing evidence cannot authorize promotion."}</small>
           </fieldset>
           </details>
+          {connectedMini ? <fieldset className="evolution-geometry">
+            <legend>Connected Mini proposal</legend>
+            <label><span>Training text (optional)</span>
+              <textarea rows={4} value={miniSourceText} onChange={event => setMiniSource({
+                brainId: brain.id, text: event.target.value, layers: miniSourceDepth, experts: miniSourceExperts, router: miniSourceRouter
+              })} />
+            </label>
+            <label><span>Append decoder layers (optional)</span>
+              <input type="number" min={0} step={1} value={miniSourceDepth} placeholder="0"
+                onChange={event => setMiniSource({ brainId: brain.id, text: miniSourceText, layers: event.target.value, experts: miniSourceExperts, router: miniSourceRouter })} />
+            </label>
+            <label><span>Append experts (optional)</span>
+              <input type="number" min={0} step={1} value={miniSourceExperts} placeholder="0"
+                onChange={event => setMiniSource({ brainId: brain.id, text: miniSourceText, layers: miniSourceDepth, experts: event.target.value, router: miniSourceRouter })} />
+            </label>
+            <label><span>Append router neurons (optional)</span>
+              <input type="number" min={0} step={1} value={miniSourceRouter} placeholder="0"
+                onChange={event => setMiniSource({ brainId: brain.id, text: miniSourceText, layers: miniSourceDepth, experts: miniSourceExperts, router: event.target.value })} />
+            </label>
+            <small>Blank training text uses actual retained latent replay vectors. If there are none, no candidate is trained. Choose one growth option. New capacity starts with no outward effect; installation still needs your approval.</small>
+          </fieldset> : null}
           <div className={`evolution-permission-note evolution-permission-note--${permission}`}>
             <Icon name={enabled ? "info" : "warning"} size={15} />
             <span>
@@ -420,7 +464,7 @@ export function EvolutionWorkspace({
                 {`${permission.toUpperCase()} program-change policy`}
               </strong>
               <small>
-                {policyCopy(permission)}
+                {connectedMini && enabled ? "Connected Mini proposals stay isolated until you approve installation." : policyCopy(permission)}
               </small>
             </span>
           </div>
@@ -430,7 +474,7 @@ export function EvolutionWorkspace({
             onClick={() => void start()}
           >
             <Icon name={starting ? "activity" : "play"} size={16} />
-            <span>{starting ? "Creating isolated overlay…" : "Start improvement run"}</span>
+            <span>{starting ? "Creating isolated overlay…" : connectedMini ? "Propose an improvement" : "Start improvement run"}</span>
           </button>
           {nap ? <button type="button" className="button button--secondary evolution-start"
             disabled={!enabled || !window.omni || starting || nap.state.pending || nap.state.waiting || Boolean(busyRun) || Boolean(busyCandidate)}
@@ -530,6 +574,7 @@ export function EvolutionWorkspace({
                     <EvolutionTechnicalDetails entries={[["Run ID", run.id]]} />
                     {run.candidates.map((candidate) => (
                       <EvolutionCandidateCard
+                        connectedMini={connectedMini}
                         key={candidate.id}
                         candidate={candidate}
                         permission={permission}

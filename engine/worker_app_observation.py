@@ -8,7 +8,13 @@ class WorkerAppObservation:
         del request_id
         if not isinstance(params, dict) or set(params) != {"brainId", "storagePath"}:
             raise ValueError("App frontier query requires its exact loaded storage owner")
-        return native_app_observation_frontier(self._get(params))
+        brain = self._get(params, allow_mini_connected=True)
+        if getattr(brain, "_mini_connected_mount", None) is not None:
+            from omni_core.mini_connected_app_observation import selected_mini_connected_app_frontier
+            if brain.brain_id.startswith("sidechat-"):
+                raise ValueError("A side chat cannot own a reviewed App observation stream")
+            return selected_mini_connected_app_frontier(brain)
+        return native_app_observation_frontier(brain)
 
     def _release_failed_app_observation_owner(self, brain, *, committed, reason="app-observation-checkpoint-boundary"):
         identifier = brain.brain_id
@@ -43,21 +49,41 @@ class WorkerAppObservation:
         cancelled = lambda: not self.running or request_cancelled()
         # This method is ordinary serialized dispatch only, never reader-side
         # control inference or a reentry behind an inline tool's own writer.
-        brain = self._get(params)
+        brain = self._get(params, allow_mini_connected=True)
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if mount is not None:
+            if brain.brain_id.startswith("sidechat-"):
+                raise ValueError("A side chat cannot own a reviewed App observation stream")
+            self._require_pending_idle_output_settled(params, read_only=True)
         with self._steering_lock:
             if any(owner == brain.brain_id for owner, _ in self._chat_steering):
                 raise RuntimeError("App observation waits for the active native turn to release its writer")
-        current = self._execution_store(params, brain=brain).current()
-        if current is not None and current["status"] == "suspended":
+        current = self._execution_store(params, brain=brain).current() if mount is None else None
+        if (current is not None and current["status"] == "suspended"
+                or mount is not None and "connectedExecution" in mount.checkpoint.selected_root):
             raise RuntimeError("App observation waits for the retained native turn; no decoder frontier was changed")
         with self._inline_lock:
-            if any(record.brain_id == brain.brain_id for record in self._inline_generations.values()):
+            if any(record.brain_id == brain.brain_id and getattr(record, "blocks_writer", lambda: True)()
+                   for record in self._inline_generations.values()):
                 raise RuntimeError("App observation waits for the owned native imagination boundary")
         try:
-            result = admit_native_app_observation(brain, params, cancelled=cancelled)
+            if mount is None:
+                result = admit_native_app_observation(brain, params, cancelled=cancelled)
+            else:
+                from omni_core.mini_connected_app_observation import admit_mini_connected_app_observation
+                result = admit_mini_connected_app_observation(self, brain, params, cancelled=cancelled)
         except AppObservationCommitError as error:
             from worker import RpcFault
-            release = self._release_failed_app_observation_owner(brain, committed=error.committed)
+            if mount is None:
+                release = self._release_failed_app_observation_owner(brain, committed=error.committed)
+            else:
+                try:
+                    self.unload({"brainId": brain.brain_id, "storagePath": str(brain.storage_path)}, None)
+                except Exception:
+                    released = False  # Keep the original retiring owner for explicit Unload.
+                else:
+                    released = brain.brain_id not in self.brains and brain.brain_id not in self._brain_leases
+                release = {"brainId": brain.brain_id, "reloadRequired": True, "nativeOwnerReleased": released}
             raise RpcFault(-32031, str(error), {**release, "nativeAppObservation": True, "learningApplied": error.committed}) from error
         except InterruptedError as error:
             if not cancelled():

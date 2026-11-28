@@ -34,6 +34,20 @@ async function inertOwner() {
 }
 
 describe("main-owned idle-to-human handoff (no model constructors)", () => {
+  it("only gives Connected Mini idle cognition eligible installed utility schemas", () => {
+    const input = { type: "object", properties: {}, additionalProperties: false };
+    const service = Object.assign(Object.create(BrainService.prototype), {
+      neuralToolSchemas: () => [
+        { id: "utility.calculate", grant: "ask", actions: ["evaluate", "unsupported"], inputSchema: input },
+        { id: "utility.convert", grant: "off", actions: ["units"], inputSchema: input },
+        { id: "system.shell", grant: "full", actions: ["run"], inputSchema: input },
+      ]
+    }) as { connectedMiniIdleToolSchemas(brain: unknown): unknown };
+    expect(service.connectedMiniIdleToolSchemas({})).toEqual([
+      { id: "utility.calculate", grant: "ask", actions: ["evaluate"], actionInputSchemas: { evaluate: input } }
+    ]);
+  });
+
   it("yields an idle pass queued behind a writer before it can dispatch cognition", async () => {
     const { owner } = await inertOwner();
     let release!: () => void, entered!: () => void;

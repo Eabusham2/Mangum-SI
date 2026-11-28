@@ -1,5 +1,6 @@
 import type { BrainRepository } from "./brainRepository";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   ChatTaskAttachmentHandle,
   ChatTaskAttachmentReadResult,
@@ -40,6 +41,17 @@ export function createTaskMediaSelection(brainId: string, turnId: string, contex
 export function requireWholeTaskMediaArguments(args: Record<string, unknown>): void {
   if (Object.keys(args).some(key => key !== "attachmentId") || args.attachmentId !== undefined && typeof args.attachmentId !== "string")
     throw new Error("Inspect requires a whole selected media attachmentId, not byte ranges, folder members, or host paths.");
+}
+
+/** A completed inspect can be queued behind a native boundary. Recheck the
+ * exact original Main selection at delivery; never use a path from its body. */
+export async function reaffirmTaskMediaSelection(service: Pick<TaskAttachmentService, "execute">,
+  brainId: string, turnId: string, args: Record<string, unknown>, context: TaskAttachmentActionContext,
+  original: unknown, signal: AbortSignal): Promise<void> {
+  requireWholeTaskMediaArguments(args);
+  const current = await service.execute(brainId, turnId, "inspect", args, signal, context);
+  signal.throwIfAborted();
+  if (!isDeepStrictEqual(current, original)) throw new Error("The original task-media selection changed before native delivery.");
 }
 
 function requireId(value: string, label: string): string {

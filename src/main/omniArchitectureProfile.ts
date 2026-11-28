@@ -11,7 +11,7 @@ import { standardRegionalInventory } from "./standardRegionalInventory";
 import { standardArchitectureLifecycleVerified } from "../shared/standardReadiness";
 import { basicArchitecturePublicReady } from "../shared/basicReadiness";
 import { basicSizingInventory } from "./basicSizingInventory";
-import { makeBasicNativeArchitecture, type BasicNativeArchitectureDescriptor, type BasicBrainShape } from "./basicNativeArchitecture";
+import { BASIC_MATERIAL_BIRTH_POLICY, makeBasicNativeArchitecture, type BasicNativeArchitectureDescriptor, type BasicBrainShape } from "./basicNativeArchitecture";
 import { initialLearningDevelopment, type InitialLearningMaterialsSummary } from "./initialLearningDevelopment";
 
 const MIB = 1024 ** 2;
@@ -384,7 +384,7 @@ export function standardRamFirstNativeArchitectureProfile(input: NativeSizingInp
  */
 export function basicRamFirstNativeArchitectureProfile(input: NativeSizingInput & {
   architectureChoice: "basic"; seed?: number; liquidSteps?: number;
-}): NewBasicArchitectureProfile {
+}, birthMaterials?: InitialLearningMaterialsSummary): NewBasicArchitectureProfile {
   if (input.architectureChoice !== "basic") throw new Error("Basic sizing requires an explicit architecture choice.");
   for (const [name, value] of Object.entries({ ram: input.selectedSystemRamBudgetBytes, baseline: input.runtimeBaselineReserveBytes,
     storage: input.selectedStoragePoolBytes, source: input.estimatedTrainingSourceBytes })) {
@@ -395,7 +395,7 @@ export function basicRamFirstNativeArchitectureProfile(input: NativeSizingInput 
   const liquidSteps = positiveSafeInteger(input.liquidSteps ?? 3, "Basic solver steps");
   const seed = input.seed ?? 7;
   if (!Number.isSafeInteger(seed) || seed < 0) throw new Error("Basic initialization seed must be an exact safe nonnegative integer.");
-  return deriveNativeArchitectureProfile(input, undefined, { baselineContextTokens }, undefined, { seed, liquidSteps });
+  return deriveNativeArchitectureProfile(input, undefined, { baselineContextTokens }, undefined, { seed, liquidSteps, birthMaterials });
 }
 
 export function capacityDerivedNativeArchitectureProfile(input: NativeSizingInput): GroundUpArchitectureProfile {
@@ -439,22 +439,24 @@ type NativeComputeSizing = {
   primitiveWorkBudgetMicroseconds: number;
   maximumTraversalMacsProxy: number;
 };
+type BasicBirthRecipe = { seed: number; liquidSteps: number; birthMaterials?: InitialLearningMaterialsSummary };
 function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: NativeComputeSizing,
   ramFirst?: { baselineContextTokens: number }): GroundUpArchitectureProfile;
 function deriveNativeArchitectureProfile(input: NativeSizingInput, compute: NativeComputeSizing | undefined,
   ramFirst: { baselineContextTokens: number }, standard: { regions: number; revisits: number }): NewStandardArchitectureProfile;
 function deriveNativeArchitectureProfile(input: NativeSizingInput, compute: undefined,
-  ramFirst: { baselineContextTokens: number }, standard: undefined, basic: { seed: number; liquidSteps: number }): NewBasicArchitectureProfile;
+  ramFirst: { baselineContextTokens: number }, standard: undefined, basic: BasicBirthRecipe): NewBasicArchitectureProfile;
 function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: NativeComputeSizing,
   ramFirst?: { baselineContextTokens: number }, standard?: { regions: number; revisits: number },
-  basic?: { seed: number; liquidSteps: number }): GroundUpArchitectureProfile | NewStandardArchitectureProfile | NewBasicArchitectureProfile {
+  basic?: BasicBirthRecipe): GroundUpArchitectureProfile | NewStandardArchitectureProfile | NewBasicArchitectureProfile {
   if (basic && (standard || compute)) throw new Error("Basic cannot inherit another architecture's inventory or measured primitive proof.");
   const tier = input.hardwareTier;
   const base = architecture.profiles[tier];
   const requestedItems = positiveSafeInteger(Math.floor(input.workingMemoryItems), "working memory");
-  const development = standard ? initialLearningDevelopment(input.initialLearningMaterials ?? {
+  const materials = basic?.birthMaterials ?? (standard ? input.initialLearningMaterials ?? {
     bakedBytes: 0, selectedBytes: input.estimatedTrainingSourceBytes, completeness: "estimated"
-  }) : undefined;
+  } : undefined);
+  const development = materials ? initialLearningDevelopment(materials) : undefined;
   const items = development?.shape.workingMemoryItems ?? requestedItems;
   const residual = Math.max(0, Math.floor(input.selectedSystemRamBudgetBytes) - Math.floor(input.runtimeBaselineReserveBytes));
   const corePartition = Math.floor(residual * 0.55);
@@ -582,7 +584,7 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: Nat
   }
   const minimumWidth = development?.shape.dModel ?? (ramFirst ? 32 : base.dModel);
   const minimum = shapeForWidth(minimumWidth);
-  if (basic && !fitsPhysical(minimum)) {
+  if (basic && !development && !fitsPhysical(minimum)) {
     throw new Error("The explicitly selected Basic architecture's 2048-context minimum and real control reservations exceed this RAM envelope; no other architecture was selected.");
   }
   let shape = minimum;
@@ -609,7 +611,8 @@ function deriveNativeArchitectureProfile(input: NativeSizingInput, compute?: Nat
       connectionStateBytesExact: inventory.connectionStateBytes!,
       repeatedContactsInitiallyAllocated: 0,
       unitStrengthNativeMigration: basic ? "not-applicable-no-contact-strength-or-posthoc-conversion" : "zero-state-bytes-preserve-prior-signed-values",
-      policy: development ? "standard-initial-material-seed-rcc-admission-v1" : ramFirst ? "total-envelope-ram-first-resident-baseline-headroom-v1" : compute ? "shared-envelope-measured-primitive-work-proxy-candidate-v1" : "shared-envelope-physical-capacity-admission-v2",
+      policy: development ? basic ? BASIC_MATERIAL_BIRTH_POLICY : "standard-initial-material-seed-rcc-admission-v1"
+        : ramFirst ? "total-envelope-ram-first-resident-baseline-headroom-v1" : compute ? "shared-envelope-measured-primitive-work-proxy-candidate-v1" : "shared-envelope-physical-capacity-admission-v2",
       selectedSystemRamBudgetBytes: Math.floor(input.selectedSystemRamBudgetBytes),
       runtimeBaselineReserveBytes: Math.floor(input.runtimeBaselineReserveBytes),
       baselineEvidence: "prebuild-runtime-reserve-not-worker-rss-measurement",

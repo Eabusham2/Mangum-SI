@@ -1,10 +1,45 @@
 package ai.omniagi.companion
 
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OmniGatewayClientTest {
+    @get:Rule
+    val backupCache = TemporaryFolder()
+
+    @Test
+    fun incompleteBackupDoesNotWriteToTheUserDocument() {
+        var documentOpened = false
+        assertThrows(IOException::class.java) {
+            saveVerifiedMobileBackup(backupCache.root, { staging ->
+                staging.write(byteArrayOf(1, 2, 3))
+                throw IOException("Interrupted download")
+            }, {
+                documentOpened = true
+                ByteArrayOutputStream()
+            })
+        }
+        assertFalse(documentOpened)
+        assertTrue(backupCache.root.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun verifiedBackupCopiesExactBytesAndRetiresPrivateStaging() {
+        val bytes = byteArrayOf(0, 1, -1, 4)
+        val document = ByteArrayOutputStream()
+        saveVerifiedMobileBackup(backupCache.root, { staging -> staging.write(bytes) }, { document })
+        assertArrayEquals(bytes, document.toByteArray())
+        assertTrue(backupCache.root.listFiles()!!.isEmpty())
+    }
+
     @Test
     fun allowsHttpOnlyForLoopbackOrEmulatorAndRequiresHttpsPin() {
         val pin = "AB".repeat(32)

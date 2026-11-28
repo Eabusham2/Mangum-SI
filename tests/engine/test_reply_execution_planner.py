@@ -452,8 +452,10 @@ class ReplyPlannerCases(unittest.TestCase):
         owned_chat = next(node for node in ast.walk(worker) if isinstance(node, ast.FunctionDef) and node.name == "_chat")
         native_call, = [node for node in owned_chat.body if isinstance(node, ast.FunctionDef) and node.name == "native_chat_call"]
         quiet_scope, = [node for node in native_call.body if isinstance(node, ast.With)]
-        self.assertEqual(ast.unparse(quiet_scope.items[0].context_expr),
-            "bind_chat_self_wait(quiet_session, self._steering_lock, cancelled=self._cooperative_cancel.is_set)")
+        waits = [ast.unparse(item.context_expr) for item in quiet_scope.items
+            if isinstance(item.context_expr, ast.Call) and ast.unparse(item.context_expr.func) == "bind_chat_self_wait"]
+        self.assertEqual(waits,
+            ["bind_chat_self_wait(quiet_session, self._steering_lock, cancelled=self._cooperative_cancel.is_set)"])
         self.assertEqual(ast.unparse(quiet_scope.body[0]), "return native_activity_call(*args, **kwargs)")
         def calls(nodes, name):
             return [node for item in nodes for node in ast.walk(item) if isinstance(node, ast.Call) and (

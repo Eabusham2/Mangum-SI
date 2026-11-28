@@ -9,10 +9,11 @@ export interface PortablePresentationSettings {
   theme: { schemaVersion: 1; pluginId: string; contentSha256: string; themeId: string } | null;
 }
 export interface PortableWorkspaceSettings { version: 1; tools: ToolRuntimePreferences; presentation: PortablePresentationSettings }
-export interface PortableFile { path: string; bytes: number; sha256: string }
+export type PortableRuntimePlatform = "win32" | "linux" | "darwin";
+export interface PortableFile { path: string; bytes: number; sha256: string; mode?: number; kind?: "symlink" }
 export interface PortableWorkspaceManifest {
   format: "omni-portable-workspace"; version: 1; id: string; createdAt: string;
-  runtime: { platform: "win32"; architecture: "x64" | "arm64"; workerArchitecture: "x64" | "arm64"; executable: "Omni AGI Studio.exe"; files: PortableFile[] };
+  runtime: { platform: PortableRuntimePlatform; architecture: "x64" | "arm64"; workerArchitecture: "x64" | "arm64"; executable: string; files: PortableFile[] };
   selected: { brainId: string; name: string; originChecksum: string; bundle: PortableFile };
   settings: PortableFile;
   themePackage?: PortableFile;
@@ -20,7 +21,7 @@ export interface PortableWorkspaceManifest {
   reservation: { policy: "destination-local-planner"; requestedPoolBytes: number; mode: "auto" | "manual"; shippedPaddingBytes: 0 };
   savedContent: "unsanitized-private-archive";
 }
-export interface PortableWorkspaceCreateRequest { brainId: string; requestId: string; presentation: PortablePresentationSettings }
+export interface PortableWorkspaceCreateRequest { brainId: string; requestId: string; presentation: PortablePresentationSettings; updateVersion?: string }
 export interface PortableWorkspaceCreateResult { destination: string; workspaceId: string; brainId: string; files: number; bytes: number; destinationReviewRequired: true }
 export interface PortableWorkspaceStatus {
   portable: boolean;

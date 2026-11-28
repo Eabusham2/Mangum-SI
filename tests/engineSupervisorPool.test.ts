@@ -29,16 +29,38 @@ class InertSupervisor extends EngineSupervisor {
   override async stop() { this.stopped++; }
 }
 function fixture() {
-  const children = new Map<string, InertSupervisor>(), modes: unknown[] = [];
-  const pool = new EngineSupervisorPool({ appPath: "/inert-ui-test" }, { createSupervisor: (id, options) => {
-    modes.push(options.memoryOwnerMode); const child = new InertSupervisor(10000 + children.size); children.set(id, child); return child;
+  const children = new Map<string, InertSupervisor>(), modes: unknown[] = [], roles: unknown[] = [];
+  const pool = new EngineSupervisorPool({ appPath: "/inert-ui-test" }, { createSupervisor: (id, options, role) => {
+    roles.push(role); modes.push(options.memoryOwnerMode); const child = new InertSupervisor(10000 + children.size); children.set(id, child); return child;
   } });
-  return { pool, children, modes };
+  return { pool, children, modes, roles };
 }
 const context = (brainId: string, requestId: string): EngineRequestContext => ({ brainId, requestId, owner: "chat", label: "Inert test request" });
 afterEach(() => vi.restoreAllMocks());
 
 describe("independent brain supervisor ownership", () => {
+  it("keeps connected Mini rebind owners stage-only until positively retired", async () => {
+    const { pool, children, roles, modes } = fixture(), brainId = "fresh-mini";
+    const params = { brainId, storagePath: "/fixture/rebound/fresh-mini" }, method = "stage_mini_connected_pair_rebind";
+    await expect(pool.request(method, params)).rejects.toThrow(/stage-only/i);
+    expect(children.size).toBe(0);
+    pool.prepareMiniConnectedRebindOwner(brainId);
+    expect(roles).toEqual(["mini-rebind-stage"]);
+    expect(modes).toEqual(["brain-worker-family"]);
+    expect(() => pool.prepareBrainOwner(brainId)).toThrow(/stage-only/i);
+    await expect(pool.request("load", params)).rejects.toThrow(/stage-only/i);
+    const scope = { ...context(brainId, "stage-owned"), beforeMiniConnectedRebind: async () => () => undefined };
+    const work = pool.request(method, params, 1_000, undefined, "foreground", scope);
+    const stage = children.get(brainId)!;
+    expect(stage.calls[0]?.method).toBe(method);
+    stage.calls[0]!.resolve("staged");
+    await expect(work).resolves.toBe("staged");
+    await pool.stopBrain(brainId);
+    expect(stage.stopped).toBe(1);
+    pool.prepareBrainOwner(brainId);
+    expect(roles).toEqual(["mini-rebind-stage", "neural"]);
+    await pool.stop();
+  });
   it("shares one owner-isolated pool across desktop and concurrent server clients", async () => {
     const { pool, children } = fixture();
     const root = await mkdtemp(join(tmpdir(), "omni-lane-fixture-"));
@@ -151,6 +173,38 @@ describe("independent brain supervisor ownership", () => {
       await expect(pool.request(method, { metadataOnly: true })).resolves.toEqual({ inert: true });
     expect(metadata).toHaveBeenCalledTimes(3); expect(children.size).toBe(0);
     await expect(pool.request("merge_overlay", { targetBrainId: "target", sourceBrainId: "source" })).rejects.toThrow(/exact brain owner/);
+  });
+  it("quotes cold committed chat receipts without allocating a neural owner, and keeps warm reads with their owner", async () => {
+    const { pool, children } = fixture();
+    const metadata = vi.spyOn(EngineSupervisor.prototype, "request").mockResolvedValue({ path: "cold" });
+    const receipt = { brainId: "saved-brain", storagePath: "/inert/saved-brain", turnId: "turn",
+      inputSha256: "a".repeat(64), minimumInferenceCount: 1 };
+    try {
+      const operation = pool.request("chat_receipt", receipt);
+      children.get(receipt.brainId)?.calls[0]?.resolve({ path: "unexpected-owner" });
+      await expect(operation).resolves.toEqual({ path: "cold" });
+      expect(children.size).toBe(0);
+      expect(metadata).toHaveBeenCalledExactlyOnceWith("chat_receipt", receipt, 120_000, undefined, "foreground", undefined);
+      pool.prepareBrainOwner(receipt.brainId);
+      const child = children.get(receipt.brainId)!;
+      const warm = pool.request("chat_receipt", receipt);
+      child.calls[0]!.resolve({ path: "warm" });
+      await expect(warm).resolves.toEqual({ path: "warm" });
+      expect(metadata).toHaveBeenCalledTimes(1);
+      await expect(pool.request("chat_receipt", { ...receipt, brainId: undefined })).rejects.toThrow(/exact brain owner/);
+    } finally { await pool.stop(); metadata.mockRestore(); }
+  });
+  it("routes an exact already-cold Mini suspension witness through the app reader", async () => {
+    const { pool, children } = fixture();
+    const reader = vi.spyOn(EngineSupervisor.prototype, "request").mockResolvedValue({ path: "metadata" });
+    const params = { brainId: "cold-mini", storagePath: "/inert/cold-mini", expectedMiniSelectedRootSha256: "4".repeat(64) };
+    try {
+      const receipt = pool.request("suspend_instance", params);
+      children.get(params.brainId)?.calls[0]?.resolve({ path: "unexpected owner" });
+      await expect(receipt).resolves.toEqual({ path: "metadata" });
+      expect(children).toHaveProperty("size", 0);
+      expect(reader).toHaveBeenCalledTimes(1);
+    } finally { await pool.stop(); reader.mockRestore(); }
   });
   it("does not forward a retired owner's late events into a replacement session", async () => {
     const { pool, children } = fixture(), received: unknown[] = [];

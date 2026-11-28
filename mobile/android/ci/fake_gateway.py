@@ -8,10 +8,14 @@ import json
 import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
 TOKEN = "A" * 43
+LIVE_PATH = "/v1/brains/brain-1/live-observation"
+LIVE_SESSIONS: dict[str, str] = {}
+LIVE_LOCK = Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -126,6 +130,47 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             self.json_response(401, {"error": "Pair this device first."})
             return
+        if route == LIVE_PATH:
+            body = self.read_json()
+            visual_source = body.get("source") if isinstance(body, dict) else None
+            if body == {"source": "microphone", "confirmed": True, "sampleRate": 16_000}:
+                source, geometry = "microphone", {"sampleRate": 16_000}
+            elif visual_source in ("camera", "screen") and body == {
+                "source": visual_source, "confirmed": True, "width": 320, "height": 180, "fps": 1,
+            }:
+                # Lower than the offer, to check use of the actual lease's dimensions.
+                source, geometry = visual_source, {"width": 1, "height": 1, "fps": 1}
+            else:
+                self.json_response(400, {"error": "Expected an explicit live-source confirmation."})
+                return
+            session = str(uuid.uuid4())
+            with LIVE_LOCK:
+                LIVE_SESSIONS[session] = source
+            self.json_response(201, {"schemaVersion": 1, "brainId": "brain-1", "sessionId": session,
+                                   "source": source, "retention": "working", "maxPacketBytes": 32_000, **geometry})
+            return
+        if route.startswith(f"{LIVE_PATH}/") and route.endswith("/frames"):
+            length = self.headers.get("content-length", "")
+            if not length.isdigit() or not 1 <= int(length) <= 32_000 or self.headers.get("transfer-encoding"):
+                self.close_connection = True
+                self.json_response(400, {"error": "Expected bounded, fixed-length live frame bytes."})
+                return
+            frame = self.rfile.read(int(length))
+            session = route[len(LIVE_PATH) + 1:-len("/frames")]
+            with LIVE_LOCK:
+                source = LIVE_SESSIONS.get(session)
+            if source is None:
+                self.json_response(404, {"error": "Live observation ended."})
+                return
+            mime = self.headers.get("content-type")
+            pcm = source == "microphone" and mime == "audio/pcm-f32le" and frame == bytes.fromhex("0000003f")
+            png = source in ("camera", "screen") and mime == "image/png" and frame.startswith(
+                bytes.fromhex("89504e470d0a1a0a0000000d494844520000000100000001"))
+            if not (pcm or png):
+                self.json_response(400, {"error": "Live bytes did not match the selected fixture source."})
+                return
+            self.json_response(200, {"schemaVersion": 1, "accepted": True, "packetsAccepted": 1, "sequence": 0})
+            return
         if route == "/v1/brains/brain-1/chat":
             body = self.read_json()
             turn_id = str(body.get("turnId", "turn-1"))
@@ -198,6 +243,19 @@ class Handler(BaseHTTPRequestHandler):
             self.read_json()
             self.json_response(200, {"schemaVersion": 1, "cancelled": 1})
             return
+        self.json_response(404, {"error": "Not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self.authorized():
+            self.json_response(401, {"error": "Pair this device first."})
+            return
+        route = urlsplit(self.path).path
+        if route.startswith(f"{LIVE_PATH}/"):
+            session = route[len(LIVE_PATH) + 1:]
+            with LIVE_LOCK:
+                if LIVE_SESSIONS.pop(session, None) is not None:
+                    self.json_response(200, {"schemaVersion": 1, "state": "stopped"})
+                    return
         self.json_response(404, {"error": "Not found"})
 
 

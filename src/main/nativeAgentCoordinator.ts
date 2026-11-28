@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { brainArchitectureChoice, requireSameMergeArchitecture } from "../shared/brainArchitecture";
+import { brainArchitectureChoice, isArchitectureChoice, requireSameMergeArchitecture } from "../shared/brainArchitecture";
 import { NativeAgentAdmissionPending } from "./nativeAgentMessageRunner";
 import type { AgentMergePreview, ArchitectureChoice, BrainDocument, BrainSummary } from "../shared/types";
 import type { AgentParentMessage, NativeAgentCoordinatorEvent, NativeAgentJob, NativeAgentMergeJob, NativeAgentMessageJob, NativeAgentMessageReceipt, NativeAgentSummary } from "../shared/nativeAgents";
@@ -23,8 +23,8 @@ export interface NativeAgentCoordinatorOptions {
   authority(parentId: string): Promise<NativeAgentCoordinatorAuthority>;
   sendChild(parentId: string, childId: string, text: string, signal: AbortSignal, turnId: string,
     assertCurrent: () => Promise<void>): Promise<NativeAgentMessageReceipt>;
-  previewMerge(childId: string, parentId: string, assertCurrent?: () => Promise<void>): Promise<AgentMergePreview>;
-  merge(childId: string, parentId: string, reviewToken: string, assertCurrent?: () => Promise<void>): Promise<Pick<BrainDocument, "id" | "updatedAt">>;
+  previewMerge(childId: string, parentId: string, assertCurrent?: () => Promise<void>, signal?: AbortSignal): Promise<AgentMergePreview>;
+  merge(childId: string, parentId: string, reviewToken: string, assertCurrent?: () => Promise<void>, signal?: AbortSignal): Promise<Pick<BrainDocument, "id" | "updatedAt">>;
   brainRoot(parentId: string): string | Promise<string>;
   admitWrite(parentId: string, bytes: number): Promise<void>;
   admitRead?(parentId: string, bytes: number): Promise<void>;
@@ -32,7 +32,20 @@ export interface NativeAgentCoordinatorOptions {
   uuid?: () => string;
 }
 interface Seal { rootId: string; architecture: ArchitectureChoice }
-interface StoredJob { job: NativeAgentJob; authority: NativeAgentCoordinatorAuthority; seal: Seal }
+/** The live pairing is Main-owned and never serialized. The marker prevents a
+ * recovered queued job from being promoted to an unrestricted Studio job. */
+interface CompanionOrigin { signal: AbortSignal; assertCurrent(): Promise<void> }
+interface ReviewedRevisions { parentUpdatedAt: string; childUpdatedAt: string }
+export interface CompanionNativeMergePreview {
+  parentId: string; childId: string; sourceName: string; targetName: string; preview: AgentMergePreview;
+}
+interface CompanionReviewSeal extends ReviewedRevisions {
+  epoch: number; authority: NativeAgentCoordinatorAuthority; preview: AgentMergePreview;
+}
+interface StoredJob {
+  job: NativeAgentJob; authority: NativeAgentCoordinatorAuthority; seal: Seal;
+  origin?: "companion"; reviewedRevisions?: ReviewedRevisions;
+}
 interface Document { format: "omni-native-agent-coordination"; version: 1; parentId: string; jobs: StoredJob[]; incoming?: AgentParentMessage[] }
 interface Active { controller: AbortController; done: Promise<void>; stored: StoredJob }
 const FILE = "native-agent-coordination.json";
@@ -64,6 +77,8 @@ export class NativeAgentCoordinator {
   private readonly listeners = new Set<(event: NativeAgentCoordinatorEvent) => void>();
   private readonly lastErrors = new Map<string, string>();
   private readonly replyAcks = new WeakSet<NativeAgentMessageJob>();
+  private readonly companionOrigins = new Map<string, CompanionOrigin>();
+  private readonly companionMergeReviews = new WeakMap<CompanionNativeMergePreview, CompanionReviewSeal>();
   private closed = false;
   constructor(private readonly options: NativeAgentCoordinatorOptions) {}
   private now(): string { return (this.options.now?.() ?? new Date()).toISOString(); }
@@ -113,11 +128,19 @@ export class NativeAgentCoordinator {
     for (const stored of doc.jobs) {
       const job = stored.job; id(job.id); id(job.childId); id(job.requestId);
       if (job.parentId !== parent || job.childId === parent || ids.has(job.id) || requests.has(job.requestId) || !["message", "merge"].includes(job.kind) ||
-          !["queued", "sending", "previewing", "applying", "complete", "applied", "failed", "interrupted", "cancelled"].includes(job.state)) throw new Error("Native-agent coordination contains an invalid job.");
+          !["queued", "sending", "previewing", "applying", "complete", "applied", "failed", "interrupted", "cancelled"].includes(job.state) ||
+          stored.origin !== undefined && stored.origin !== "companion" ||
+          (stored.origin === "companion" && job.kind === "merge") !== Boolean(stored.reviewedRevisions))
+        throw new Error("Native-agent coordination contains an invalid job.");
       ids.add(job.id); requests.add(job.requestId); this.authority(stored.authority); id(stored.seal.rootId);
-      if (!["basic", "standard", "ultra"].includes(stored.seal.architecture)) throw new Error("Native-agent architecture seal is invalid.");
+      if (!isArchitectureChoice(stored.seal.architecture)) throw new Error("Native-agent architecture seal is invalid.");
       if (job.kind === "message") words(job.text);
       else if (job.sourceRetained !== true || job.mergePolicy !== "existing-reviewed-native-overlay") throw new Error("Native-agent merge policy changed.");
+      else if (stored.reviewedRevisions) {
+        if (typeof stored.reviewedRevisions.parentUpdatedAt !== "string" || typeof stored.reviewedRevisions.childUpdatedAt !== "string" || !job.preview)
+          throw new Error("The companion merge lost its exact saved review.");
+        this.checkPreview(parent, job.childId, job.preview);
+      }
     }
   }
   private async load(parent: string): Promise<Document> {
@@ -142,9 +165,14 @@ export class NativeAgentCoordinator {
     } finally { await handle.close(); }
     let changed = false;
     for (const row of doc.incoming ?? []) if (row.state === "dispatching") { row.state = "interrupted"; changed = true; }
-    for (const stored of doc.jobs) if (unsettled.has(stored.job.state)) {
-      stored.job.state = "interrupted"; stored.job.updatedAt = this.now();
-      stored.job.error = "The host stopped before a confirmed outcome. This operation will not be replayed."; changed = true;
+    for (const { job, origin } of doc.jobs) {
+      if (unsettled.has(job.state)) {
+        job.state = "interrupted"; job.updatedAt = this.now();
+        job.error = "The host stopped before a confirmed outcome. This operation will not be replayed."; changed = true;
+      } else if (origin === "companion" && job.state === "queued") {
+        job.state = "cancelled"; job.updatedAt = this.now();
+        job.error = "The original companion pairing cannot be restored for dispatch."; changed = true;
+      }
     }
     if (changed) await this.write(doc);
     for (const stored of doc.jobs) if (stored.job.kind === "message" && stored.job.state === "complete" && stored.job.reply) this.replyAcks.add(stored.job);
@@ -164,11 +192,27 @@ export class NativeAgentCoordinator {
     if (expected && canonical(expected) !== canonical(seal)) throw new Error("Native-agent family or architecture changed after the request.");
     return { parent: target, child: source, seal };
   }
+  private async requireListedCompanionFork(parent: string, child: string): Promise<void> {
+    // Imported or duplicated instances can retain lineage metadata. The
+    // companion only controls the saved native forks it is allowed to list.
+    if (!(await this.options.repository.list()).some(row => row.id === child && row.parentId === parent && row.instanceKind === "fork"))
+      throw new Error("This brain is not a listed native fork of the selected parent.");
+  }
   private async current(parent: string, child: string, stored: StoredJob, epoch: number, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted(); this.requireOpen(parent, epoch);
     const fresh = this.authority(await this.options.authority(parent));
     if (!fresh.enabled || canonical(fresh) !== canonical(stored.authority)) throw new Error("Native-agent permissions changed after this queued request.");
-    await this.family(parent, child, stored.seal); signal.throwIfAborted(); this.requireOpen(parent, epoch);
+    await this.family(parent, child, stored.seal);
+    if (stored.origin === "companion") await this.requireCompanionOrigin(stored);
+    signal.throwIfAborted(); this.requireOpen(parent, epoch);
+  }
+  private companionOrigin(stored: StoredJob): CompanionOrigin | undefined {
+    return stored.origin === "companion" ? this.companionOrigins.get(this.key(stored.job.parentId, stored.job.id)) : undefined;
+  }
+  private async requireCompanionOrigin(stored: StoredJob): Promise<void> {
+    const origin = this.companionOrigin(stored);
+    if (!origin) throw new Error("The original companion pairing is unavailable.");
+    origin.signal.throwIfAborted(); await origin.assertCurrent(); origin.signal.throwIfAborted();
   }
   private emit(parentId: string, job?: NativeAgentJob, error?: string): void {
     const event: NativeAgentCoordinatorEvent = { parentId, ...(job ? { job: clone(job) } : {}), ...(error ? { error } : {}) };
@@ -187,6 +231,60 @@ export class NativeAgentCoordinator {
   }
   message(parentId: string, childId: string, input: { requestId: string; text: string }, current?: () => Promise<void>): Promise<NativeAgentMessageJob> {
     return this.enqueue(id(parentId), id(childId), id(input.requestId), words(input.text), current) as Promise<NativeAgentMessageJob>;
+  }
+  async canMessage(parentId: string): Promise<boolean> { return this.authority(await this.options.authority(id(parentId))).enabled; }
+  messageCompanion(parentId: string, childId: string, input: { requestId: string; text: string },
+    origin: CompanionOrigin): Promise<NativeAgentMessageJob> {
+    const current = async () => { origin.signal.throwIfAborted(); await origin.assertCurrent(); origin.signal.throwIfAborted(); };
+    return this.enqueue(id(parentId), id(childId), id(input.requestId), words(input.text), current, origin) as Promise<NativeAgentMessageJob>;
+  }
+  private checkPreview(parent: string, child: string, preview: AgentMergePreview): void {
+    if (preview.sourceBrainId !== child || preview.targetBrainId !== parent || !/^[a-f0-9]{64}$/.test(preview.reviewToken))
+      throw new Error("Native merge preview belongs to another source or parent.");
+  }
+  private requireReviewedRevisions(family: { parent: Metadata; child: Metadata }, review: ReviewedRevisions): void {
+    if (family.parent.updatedAt !== review.parentUpdatedAt || family.child.updatedAt !== review.childUpdatedAt)
+      throw new Error("The exact fork or parent changed. Review the merge again.");
+  }
+  async previewCompanionMerge(parentId: string, childId: string, origin: CompanionOrigin): Promise<CompanionNativeMergePreview> {
+    const parent = id(parentId), child = id(childId), epoch = this.epoch(parent);
+    const checkOrigin = async () => {
+      origin.signal.throwIfAborted(); this.requireOpen(parent, epoch);
+      await origin.assertCurrent(); origin.signal.throwIfAborted(); this.requireOpen(parent, epoch);
+    };
+    await checkOrigin();
+    await this.requireListedCompanionFork(parent, child);
+    const selected = await this.family(parent, child), authority = this.authority(await this.options.authority(parent));
+    if (!authority.enabled || !await this.options.parentReady(parent) || await this.options.childStatus(child) !== "idle" ||
+        this.options.canDispatchMessage && !await this.options.canDispatchMessage(parent))
+      throw new Error("Merge review requires the exact idle fork, idle loaded parent, and an available agent slot.");
+    const revisions = { parentUpdatedAt: selected.parent.updatedAt, childUpdatedAt: selected.child.updatedAt };
+    const current = async () => {
+      await checkOrigin();
+      if (canonical(this.authority(await this.options.authority(parent))) !== canonical(authority))
+        throw new Error("Native-agent permissions changed during this merge review.");
+      this.requireReviewedRevisions(await this.family(parent, child, selected.seal), revisions);
+      await checkOrigin();
+    };
+    await current();
+    const preview = await this.options.previewMerge(child, parent, current, origin.signal);
+    this.checkPreview(parent, child, preview);
+    if (preview.substrate.weightsAveraged !== false || !await this.options.parentReady(parent) || await this.options.childStatus(child) !== "idle")
+      throw new Error("The native merge preview lost its quiet exact owner.");
+    await current();
+    const review = { parentId: parent, childId: child, sourceName: selected.child.name, targetName: selected.parent.name, preview };
+    this.companionMergeReviews.set(review, { ...revisions, epoch, authority, preview: clone(preview) });
+    return review;
+  }
+  queueCompanionMerge(parentId: string, childId: string, requestId: string, review: CompanionNativeMergePreview,
+    origin: CompanionOrigin): Promise<NativeAgentMergeJob> {
+    const parent = id(parentId), child = id(childId), reviewed = this.companionMergeReviews.get(review);
+    if (!reviewed || review.parentId !== parent || review.childId !== child || reviewed.preview.conflicts.length ||
+        reviewed.preview.learnedMiniRoles === 0)
+      throw new Error("This exact companion merge does not have an applicable Main review.");
+    this.companionMergeReviews.delete(review);
+    const current = async () => { origin.signal.throwIfAborted(); await origin.assertCurrent(); origin.signal.throwIfAborted(); };
+    return this.enqueue(parent, child, id(requestId), undefined, current, origin, reviewed) as Promise<NativeAgentMergeJob>;
   }
   /** Main-authenticated agent delivery within the existing saved owner. */
   async receiveParentMessage(input: Omit<AgentParentMessage, "state">, current: () => Promise<void>): Promise<AgentParentMessage> {
@@ -227,25 +325,35 @@ export class NativeAgentCoordinator {
   queueMerge(parentId: string, childId: string, input: { requestId: string }, current?: () => Promise<void>): Promise<NativeAgentMergeJob> {
     return this.enqueue(id(parentId), id(childId), id(input.requestId), undefined, current) as Promise<NativeAgentMergeJob>;
   }
-  private enqueue(parent: string, child: string, requestId: string, content?: string, current?: () => Promise<void>): Promise<NativeAgentJob> {
+  private enqueue(parent: string, child: string, requestId: string, content?: string, current?: () => Promise<void>,
+    companion?: CompanionOrigin, reviewed?: CompanionReviewSeal): Promise<NativeAgentJob> {
     const epoch = this.epoch(parent);
     return this.queue(parent, async () => {
       this.requireOpen(parent, epoch); await current?.();
       const doc = await this.load(parent), prior = doc.jobs.find(item => item.job.requestId === requestId);
       const kind = content === undefined ? "merge" : "message";
+      if (companion) await this.requireListedCompanionFork(parent, child);
       if (prior) {
-        if (prior.job.childId !== child || prior.job.kind !== kind || prior.job.kind === "message" && prior.job.text !== content) throw new Error("Native-agent request id was reused for different work.");
+        if (prior.job.childId !== child || prior.job.kind !== kind || Boolean(prior.origin) !== Boolean(companion) ||
+            prior.job.kind === "message" && prior.job.text !== content) throw new Error("Native-agent request id was reused for different work.");
+        if (companion) { await this.family(parent, child, prior.seal); await current?.(); }
         return clone(prior.job);
       }
       if (kind === "merge" && doc.jobs.some(item => item.job.kind === "merge" && item.job.childId === child && ["queued", "previewing", "applying", "interrupted"].includes(item.job.state)))
         throw new Error("This fork already has a pending or unconfirmed merge. Inspect that job; do not repeat its effects.");
       const family = await this.family(parent, child), authority = this.authority(await this.options.authority(parent));
       if (!authority.enabled) throw new Error("Agents are disabled for this parent.");
+      if (reviewed) {
+        if (reviewed.epoch !== epoch || canonical(reviewed.authority) !== canonical(authority)) throw new Error("The companion merge review is no longer current.");
+        this.requireReviewedRevisions(family, reviewed);
+      }
       await current?.(); this.requireOpen(parent, epoch);
       const now = this.now(), common = { id: this.uuid(), requestId, parentId: parent, childId: child, createdAt: now, updatedAt: now };
-      const job: NativeAgentJob = content === undefined ? { ...common, kind: "merge", state: "queued", sourceRetained: true, mergePolicy: "existing-reviewed-native-overlay" }
+      const job: NativeAgentJob = content === undefined ? { ...common, kind: "merge", state: "queued", sourceRetained: true,
+        mergePolicy: "existing-reviewed-native-overlay", ...(reviewed ? { preview: reviewed.preview } : {}) }
         : { ...common, kind: "message", text: content, state: "queued" };
-      doc.jobs.push({ job, authority, seal: family.seal });
+      doc.jobs.push({ job, authority, seal: family.seal, ...(companion ? { origin: "companion" } : {}),
+        ...(reviewed ? { reviewedRevisions: { parentUpdatedAt: reviewed.parentUpdatedAt, childUpdatedAt: reviewed.childUpdatedAt } } : {}) });
       try { await this.write(doc); }
       catch (error) { doc.jobs.splice(doc.jobs.findIndex(item => item.job === job), 1); throw error; }
       try { await current?.(); this.requireOpen(parent, epoch); }
@@ -253,6 +361,7 @@ export class NativeAgentCoordinator {
         job.state = "cancelled"; job.error = "The request was superseded before dispatch: " + message(error); job.updatedAt = this.now();
         await this.write(doc); this.emit(parent, job); throw error;
       }
+      if (companion) this.companionOrigins.set(this.key(parent, job.id), companion);
       this.emit(parent, job); return clone(job);
     });
   }
@@ -296,15 +405,35 @@ export class NativeAgentCoordinator {
       this.emit(parent, job); return clone(job);
     });
   }
-  async cancel(parentId: string, jobId: string): Promise<NativeAgentJob> {
+  cancel(parentId: string, jobId: string): Promise<NativeAgentJob> { return this.cancelJob(parentId, jobId); }
+  stopCompanionMessage(parentId: string, jobId: string, requireCurrent: () => Promise<void>): Promise<NativeAgentJob> {
+    return this.cancelJob(parentId, jobId, { kind: "message", requireCurrent });
+  }
+  ownsCompanionMerge(parentId: string, jobId: string, signal?: AbortSignal): boolean {
+    return Boolean(signal && !signal.aborted && this.companionOrigins.get(this.key(parentId, jobId))?.signal === signal);
+  }
+  stopCompanionMerge(parentId: string, jobId: string, origin: CompanionOrigin): Promise<NativeAgentJob> {
+    return this.cancelJob(parentId, jobId, { kind: "merge", requireCurrent: origin.assertCurrent, signal: origin.signal });
+  }
+  private async cancelJob(parentId: string, jobId: string,
+    companion?: { kind: NativeAgentJob["kind"]; requireCurrent: () => Promise<void>; signal?: AbortSignal }): Promise<NativeAgentJob> {
     const parent = id(parentId), selected = id(jobId);
     return this.queue(parent, async () => {
       const doc = await this.load(parent), stored = doc.jobs.find(item => item.job.id === selected); if (!stored) throw new Error("Native-agent job was not found for this parent.");
       const job = stored.job;
+      if (companion) {
+        if (job.kind !== companion.kind || job.kind === "merge" &&
+            !this.ownsCompanionMerge(parent, selected, companion.signal))
+          throw new Error("This is not a matching native job that this companion can stop.");
+        await this.requireListedCompanionFork(parent, job.childId);
+        await this.family(parent, job.childId, stored.seal);
+        await companion.requireCurrent(); this.requireOpen(parent); companion.signal?.throwIfAborted();
+        if (!["queued", job.kind === "merge" ? "previewing" : "sending"].includes(job.state) || job.cancellationRequested) return clone(job);
+      }
       if (job.state === "applying") { job.detail = "The existing merge is applying. Its actual outcome will be retained; it cannot be claimed cancelled."; }
       else if (["queued", "previewing", "sending"].includes(job.state)) {
         job.cancellationRequested = true; this.active.get(this.key(parent, selected))?.controller.abort(new Error("Native-agent operation cancelled."));
-        if (job.state === "queued") job.state = "cancelled";
+        if (job.state === "queued") { job.state = "cancelled"; this.companionOrigins.delete(this.key(parent, selected)); }
       }
       job.updatedAt = this.now(); await this.write(doc); this.emit(parent, job); return clone(job);
     });
@@ -328,12 +457,15 @@ export class NativeAgentCoordinator {
             if (stored.job.kind === "merge" && activeCount > 0) break;
             if (activeChildren.has(stored.job.childId)) continue;
             try {
+              if (stored.origin === "companion") await this.requireCompanionOrigin(stored);
               const child = await this.options.childStatus(stored.job.childId);
               if (child !== "idle" || stored.job.kind === "merge" && !await this.options.parentReady(parent)) {
                 if (stored.job.kind === "merge") break;
                 continue;
               }
-              if (stored.job.kind === "message" && this.options.canDispatchMessage && !await this.options.canDispatchMessage(parent)) continue;
+              if ((stored.job.kind === "message" || stored.reviewedRevisions) &&
+                  this.options.canDispatchMessage && !await this.options.canDispatchMessage(parent)) continue;
+              if (stored.origin === "companion") await this.requireListedCompanionFork(parent, stored.job.childId);
               const epoch = this.epoch(parent), controller = new AbortController();
               await this.current(parent, stored.job.childId, stored, epoch, controller.signal);
               stored.job.state = stored.job.kind === "merge" ? "previewing" : "sending"; stored.job.updatedAt = this.now();
@@ -346,7 +478,10 @@ export class NativeAgentCoordinator {
               activeChildren.add(stored.job.childId); activeCount++;
               if (stored.job.kind === "merge") break;
             } catch (error) {
-              stored.job.state = "failed"; stored.job.error = message(error); stored.job.updatedAt = this.now();
+              const origin = this.companionOrigin(stored);
+              stored.job.state = stored.origin === "companion" && (!origin || origin.signal.aborted) ? "cancelled" : "failed";
+              this.companionOrigins.delete(this.key(parent, stored.job.id));
+              stored.job.error = message(error); stored.job.updatedAt = this.now();
               await this.write(doc); this.emit(parent, stored.job);
             }
           }
@@ -359,7 +494,8 @@ export class NativeAgentCoordinator {
     }
   }
   private async dispatch(doc: Document, stored: StoredJob, active: Active, epoch: number): Promise<void> {
-    const job = stored.job, signal = active.controller.signal;
+    const job = stored.job, origin = this.companionOrigin(stored);
+    const signal = origin ? AbortSignal.any([active.controller.signal, origin.signal]) : active.controller.signal;
     let effectStarted = false;
     try {
       await this.current(job.parentId, job.childId, stored, epoch, signal);
@@ -372,21 +508,31 @@ export class NativeAgentCoordinator {
       } else {
         if (!await this.options.parentReady(job.parentId) || await this.options.childStatus(job.childId) !== "idle") { job.state = "queued"; return; }
         const before = await this.family(job.parentId, job.childId, stored.seal);
-        const preview = await this.options.previewMerge(job.childId, job.parentId, () => this.current(job.parentId, job.childId, stored, epoch, signal));
+        const reviewed = stored.reviewedRevisions;
+        if (reviewed) this.requireReviewedRevisions(before, reviewed);
+        const preview = await this.options.previewMerge(job.childId, job.parentId, () => this.current(job.parentId, job.childId, stored, epoch, signal), signal);
         await this.current(job.parentId, job.childId, stored, epoch, signal);
-        if (preview.sourceBrainId !== job.childId || preview.targetBrainId !== job.parentId || !/^[a-f0-9]{64}$/.test(preview.reviewToken)) throw new Error("Native merge preview belongs to another source or parent.");
+        this.checkPreview(job.parentId, job.childId, preview);
+        if (reviewed && (preview.reviewToken !== job.preview?.reviewToken || preview.conflicts.length || preview.substrate.weightsAveraged !== false))
+          throw new Error("The reviewed native merge plan changed. Review it again before applying.");
         const after = await this.family(job.parentId, job.childId, stored.seal);
+        if (reviewed) this.requireReviewedRevisions(after, reviewed);
         if (!await this.options.parentReady(job.parentId) || await this.options.childStatus(job.childId) !== "idle" || before.parent.updatedAt !== after.parent.updatedAt || before.child.updatedAt !== after.child.updatedAt) {
-          job.state = "queued"; job.detail = "Waiting for both current brain revisions to be idle before a fresh merge preview."; delete job.preview; return;
+          job.state = "queued";
+          job.detail = "Waiting for both current brain revisions to be idle before a fresh merge preview.";
+          if (!reviewed) delete job.preview;
+          return;
         }
         job.preview = clone(preview); job.state = "applying"; job.updatedAt = this.now();
         await this.queue(job.parentId, () => this.write(doc)); this.emit(job.parentId, job);
         await this.current(job.parentId, job.childId, stored, epoch, signal);
-        if (!await this.options.parentReady(job.parentId) || await this.options.childStatus(job.childId) !== "idle") { job.state = "queued"; delete job.preview; return; }
+        if (!await this.options.parentReady(job.parentId) || await this.options.childStatus(job.childId) !== "idle") {
+          job.state = "queued"; if (!reviewed) delete job.preview; return;
+        }
         effectStarted = true;
         // Existing service takes its normal two-brain writer and validates
         // the reviewed worker state/revisions. No conversion or raw edit.
-        const merged = await this.options.merge(job.childId, job.parentId, preview.reviewToken, () => this.current(job.parentId, job.childId, stored, epoch, signal));
+        const merged = await this.options.merge(job.childId, job.parentId, preview.reviewToken, () => this.current(job.parentId, job.childId, stored, epoch, signal), signal);
         if (merged.id !== job.parentId || typeof merged.updatedAt !== "string") throw new Error("Native merge returned another target.");
         await this.family(job.parentId, job.childId, stored.seal);
         job.result = { brainId: merged.id, updatedAt: merged.updatedAt }; job.state = "applied";
@@ -412,7 +558,11 @@ export class NativeAgentCoordinator {
         if (job.kind === "message" && job.state === "complete" && job.reply) this.replyAcks.add(job);
         this.emit(job.parentId, job);
       }
-      finally { if (this.active.get(this.key(job.parentId, job.id)) === active) this.active.delete(this.key(job.parentId, job.id)); }
+      finally {
+        const key = this.key(job.parentId, job.id);
+        if (this.active.get(key) === active) this.active.delete(key);
+        if (job.state !== "queued") this.companionOrigins.delete(key);
+      }
     }
   }
   async wait(parentId: string, jobId: string): Promise<NativeAgentJob> {
@@ -427,7 +577,10 @@ export class NativeAgentCoordinator {
       await Promise.all(active.map(value => value.done));
       await this.queue(parent, async () => {
         const doc = await this.load(parent); let changed = false;
-        for (const value of doc.jobs) if (value.job.state === "queued") { value.job.state = "cancelled"; value.job.updatedAt = this.now(); changed = true; }
+        for (const value of doc.jobs) if (value.job.state === "queued") {
+          value.job.state = "cancelled"; value.job.updatedAt = this.now(); changed = true;
+          this.companionOrigins.delete(this.key(parent, value.job.id));
+        }
         if (changed) await this.write(doc);
       });
     } finally { this.closing.delete(parent); }
@@ -436,6 +589,7 @@ export class NativeAgentCoordinator {
     this.closed = true;
     const active = [...this.active.values()];
     for (const value of active) if (value.stored.job.state !== "applying") value.controller.abort(new Error("Native-agent coordinator closed."));
-    await Promise.all(active.map(value => value.done)); this.listeners.clear();
+    try { await Promise.all(active.map(value => value.done)); }
+    finally { this.companionOrigins.clear(); this.listeners.clear(); }
   }
 }

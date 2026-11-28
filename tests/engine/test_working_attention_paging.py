@@ -293,6 +293,18 @@ class WorkingAttentionPagingFixtures(unittest.TestCase):
             gc.collect()
             self.assertEqual(pager.status()["livePages"], 0)
 
+    def test_zero_scratch_budget_restores_cpu_activity_in_ram(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pager = self.pager(Path(directory), resident=16384, scratch=0, tile=4096)
+            source = torch.arange(64, dtype=torch.float32, requires_grad=True).reshape(8, 8)
+            with pager.activate(), pager.saved_activation_hooks():
+                output = source.T.square().sum()
+            actual, = torch.autograd.grad(output, (source,))
+            self.assertTrue(torch.equal(actual, 2 * source.detach()))
+            self.assertEqual(pager.status().get("cpuSavedActivationMappingCount", 0), 0)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            pager.close()
+
     def test_spill_exhaustion_rejects_without_discarding_requested_tokens(self):
         with tempfile.TemporaryDirectory() as directory:
             pager = self.pager(Path(directory), resident=0, scratch=8)

@@ -1052,7 +1052,8 @@ export class ToolExecutor {
     private readonly service: BrainService,
     private readonly jobs: RuntimeJobManager,
     private readonly sourceRuntime?: SourceRuntimeLifecycle,
-    private readonly deviceInput: Pick<HostDeviceInputBackend, "execute"> =
+    private readonly deviceInput: Pick<HostDeviceInputBackend, "execute"> &
+      Partial<Pick<HostDeviceInputBackend, "requiresExplicitActionApproval">> =
       new HostDeviceInputBackend(),
     private readonly externalTools?: ExternalToolBridge,
     private readonly preferencesStore?: ToolPreferencesStore,
@@ -1323,12 +1324,16 @@ export class ToolExecutor {
         !resolvedPlugin &&
         (invocation.toolId === "source.self-modify" && ["propose", "diff", "test"].includes(invocation.action) ||
           invocation.toolId === "brain.weights" && invocation.action === "propose");
+      // Some desktops can grant a portal session under previously configured
+      // OS permissions. Require Studio's one-use human approval independently.
+      const waylandInputReview = effectiveInvocation.toolId === "device.input" &&
+        this.deviceInput.requiresExplicitActionApproval?.() === true;
       // Resolving an automation attempt whose effect is unknown is an
       // explicit human acknowledgement, not ordinary model/tool authority.
       // Require the exact one-use ToolExecutor approval even when the current
       // outer (or plugin-nested) policy is Auto or Full.
       const requiresExplicitHumanReview =
-        preparedSettingsReview?.requiresHumanReview === true ||
+        waylandInputReview || preparedSettingsReview?.requiresHumanReview === true ||
         (effectiveInvocation.toolId === "studio.tools" && ["create", "activate"].includes(effectiveInvocation.action)) ||
         (effectiveInvocation.toolId === "studio.automation" &&
           ["review", "approve"].includes(effectiveInvocation.action)) ||
@@ -1538,7 +1543,8 @@ export class ToolExecutor {
           selfWaitEpoch,
           selectedHandoff,
           context?.awaitNativeCandidateReplyCommit,
-          context?.helperAgentId
+          context?.helperAgentId,
+          waylandInputReview && approved ? true : undefined
         );
       } catch (error) {
         if (error instanceof AgentParentOutputPending) throw error;
@@ -1562,6 +1568,18 @@ export class ToolExecutor {
       return result;
     } catch (error) {
       if (error instanceof AgentParentOutputPending) throw error;
+      if (dispatchStarted && invocation.toolId === "modality.imagine" && invocation.action === "generate" &&
+          context?.chatTurnId && context.nativeActionId) {
+        // A lost Worker reply is not evidence that the file was not already
+        // promoted. Only the original committed file may settle this wait;
+        // missing/uncertain custody still returns the actual wait failure.
+        const terminal = await this.service.recoverCompletedNativeEffect?.(invocation,
+          { turnId: context.chatTurnId, neuralActionId: context.nativeActionId }).catch(() => undefined);
+        if (terminal?.id === id && terminal.state === "complete" && terminal.recoveredEffectReceipt?.originalBrainId === invocation.brainId &&
+            terminal.recoveredEffectReceipt.originalActionEventId === context.actionEventId) {
+          await retainAndAuditTerminal(terminal); return terminal;
+        }
+      }
       const taskReceipt = mcpTaskReceiptFromFailure(error, invocation.brainId, invocation.toolId);
       const result: ToolExecutionResult = {
         ...base,
@@ -1781,7 +1799,8 @@ export class ToolExecutor {
     selfWaitEpoch?: number,
     bestWorkDeferredEffect?: BestWorkDeferredEffect,
     awaitNativeCandidateReplyCommit?: AwaitNativeCandidateReplyCommit,
-    helperAgentId?: string
+    helperAgentId?: string,
+    humanApprovedDeviceInput?: true
   ): Promise<unknown> {
     switch (invocation.toolId) {
       case SIDE_CHAT_TOOL: {
@@ -2057,7 +2076,8 @@ export class ToolExecutor {
           invocation.arguments,
           signal,
           permission ?? "off",
-          policyDecisionId ?? randomUUID()
+          policyDecisionId ?? randomUUID(),
+          humanApprovedDeviceInput
         );
       case "studio.settings":
         return this.studioSettings(invocation.brainId, invocation.action);
@@ -2169,7 +2189,8 @@ export class ToolExecutor {
     args: Record<string, unknown>,
     signal: AbortSignal,
     permission: ToolPermissionLevel,
-    policyDecisionId: string
+    policyDecisionId: string,
+    humanApproved?: true
   ): Promise<DeviceInputResult> {
     if (permission === "off") {
       throw new Error("This tool is disabled for the current brain.");
@@ -2179,7 +2200,8 @@ export class ToolExecutor {
       authorization: {
         granted: true,
         policy: permission === "full" ? "full-authority" : permission,
-        decisionId: policyDecisionId
+        decisionId: policyDecisionId,
+        ...(humanApproved ? { humanApproved } : {})
       },
       signal
     });
@@ -2949,6 +2971,10 @@ export class ToolExecutor {
     if (args.bestWorkEnabled !== undefined && typeof args.bestWorkEnabled !== "boolean") throw new Error("Agent Best Work override must be a boolean.");
     const parent = await this.service.repository.get(brainId, false);
     assertToolActive(signal);
+    const selectedEffect = this.agentParentContext(execution).bestWorkDeferredEffect;
+    const connectedStart = selectedEffect ? await this.service.prepareBestWorkAgentStart(selectedEffect, args, signal) : undefined;
+    if (parent.config.nativeArchitecture?.formatVersion === 9 && !connectedStart)
+      throw new Error("Connected Mini batch Start requires the exact original Root-selected native action.");
     const inheritedBestWork = parent.config.bestWorkEnabled ?? false;
     const exploration = parent.config.bestWorkExplorationBranches ?? 16;
     if (typeof inheritedBestWork !== "boolean" || !Number.isSafeInteger(exploration) || exploration < 1 || exploration > 16)
@@ -2963,7 +2989,8 @@ export class ToolExecutor {
       argumentKeys: Object.freeze(Object.keys(args)), originalArguments: args,
       workersArgument: args.workers as number | undefined, bestWorkOverride: args.bestWorkEnabled as boolean | undefined });
     if (!requireCurrent) throw new Error("Agent operation has no actual current dispatch authority.");
-    original.dispatchCurrent = requireCurrent;
+    const checkpointCurrent = async () => { await requireCurrent(); connectedStart?.requireCurrent(); };
+    original.dispatchCurrent = checkpointCurrent;
     let outputScope: AgentParentOutputScope;
     try { outputScope = await AgentParentOutputScope.prepare(execution, signal); }
     catch (error) {
@@ -2992,7 +3019,7 @@ export class ToolExecutor {
     const storage: BrainStorageOperationHooks = { signal: taskSignal,
       checkpoint: async () => {
         assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
-        if (selectedParent) { requireBestWorkDeferredEffect(selectedParent); await requireCurrent(); }
+        if (selectedParent) { requireBestWorkDeferredEffect(selectedParent); await checkpointCurrent(); }
       },
       checkDisk: async (directory, bytes) => { assertToolActive(taskSignal); const report = await requireDiskWrite(directory, { operationWriteBytes: bytes }); assertToolActive(taskSignal); return report; } };
     type Lease = Awaited<ReturnType<AgentForkService["acquire"]>>;
@@ -3015,7 +3042,7 @@ export class ToolExecutor {
       leases.splice(0, leases.length, ...assigned.map(item => item.lease));
       while (leases.length < workers - next + assigned.length && !taskSignal.aborted) {
         try {
-          await requireCurrent?.(); assertToolActive(taskSignal);
+          await checkpointCurrent(); assertToolActive(taskSignal);
           const lease = await coordinator.acquire(brainId, { signal: taskSignal, branchOverrideRequested });
           this.agentParentForkLeases.set(lease, execution);
           agentParentExecutions.get(execution)!.leases.add(lease);
@@ -3057,9 +3084,10 @@ export class ToolExecutor {
         const row: Record<string, unknown> = { ordinal, turnId, leaseId: lease.id, state: "starting" };
         results.push(row); childRows.set(childOutput, row);
         try {
-          await requireCurrent?.();
+          await checkpointCurrent();
           assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
-          await this.service.preflightStart(brainId, { selectActiveRuntime: false });
+          if (connectedStart) await connectedStart.preflight();
+          else await this.service.preflightStart(brainId, { selectActiveRuntime: false });
           assertToolActive(taskSignal); this.runtimeAdmissionGuard?.(brainId);
           const suffix = workers > 1 ? ` ${ordinal + 1}` : "";
           const name = `${basename(objective).slice(0, 52) || "Subagent"}${suffix} branch`;
@@ -3110,7 +3138,7 @@ export class ToolExecutor {
         }
         lease = undefined;
         if (taskSignal.aborted || paused || next >= workers) break;
-        try { lease = await coordinator.acquire(brainId, { signal: taskSignal, branchOverrideRequested }); this.agentParentForkLeases.set(lease, execution);
+        try { await checkpointCurrent(); lease = await coordinator.acquire(brainId, { signal: taskSignal, branchOverrideRequested }); this.agentParentForkLeases.set(lease, execution);
           agentParentExecutions.get(execution)!.leases.add(lease); }
         catch (error) {
           admissionError = error instanceof Error ? error.message : String(error);

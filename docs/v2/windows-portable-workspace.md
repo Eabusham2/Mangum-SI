@@ -1,5 +1,7 @@
 # Windows portable selected-instance workspace
 
+For macOS and Linux launch layouts, see [portable workspaces](portable-workspaces.md).
+
 Status: source implemented; focused host/file fixtures passed. This is R037's
 portable-folder implementation, not a Windows runtime, neural continuity,
 packaging, signing, release or hardware acceptance claim.

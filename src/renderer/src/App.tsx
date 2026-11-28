@@ -15,8 +15,9 @@ import {
   type ReactNode
 } from "react";
 import { architectureChoiceLabel, brainArchitectureChoice } from "@shared/brainArchitecture";
+import { DEFAULT_MINI_BPW, miniArchitectureLabel, miniBpwForArchitecture, type MiniBpwPreset } from "@shared/miniBpw";
 import { BrainArchitectureSelector } from "./BrainArchitectureSelector";
-import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan,
+import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan, displayedBuilderDeviceSettings,
   type BuilderHardwareChoice, type BuilderResourcePlanResult } from "./builderArchitecture";
 import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "./builderStatsDisplay";
 import { useDesktopChatCopyAdoption } from "./useDesktopChatCopyAdoption";
@@ -178,6 +179,8 @@ import { BuildProgressStatus, StorageOperationTiming } from "./BuildProgressStat
 import { TrainingEventLog } from "./TrainingEventLog";
 import { PluginThemeHost, loadPluginThemeSelection } from "./PluginThemes";
 import { applyPortablePresentationOnceAsync } from "./portablePresentation";
+import { PortableWorkspaceControls } from "./PortableWorkspaceControls";
+import type { PortablePresentationSettings, PortableWorkspaceStatus } from "../../shared/portableWorkspace";
 import { PluginRuntimeContributionsProvider, PluginRuntimeSlot } from "./PluginRuntimeContributions";
 import { PluginRuntimeApprovalQueue } from "./PluginRuntimeApprovals";
 import { SparseSubstrateJobsProvider, SparseSubstrateJobsPanel, SparseSubstrateJobCard, useSparseSubstrateActionJob } from "./SparseSubstrateJobs";
@@ -433,6 +436,7 @@ type ModalityId = "vision" | "image" | "audio" | "video";
 interface BuilderExtras {
   spillPoolSelectionId?: string;
   architectureChoice: ArchitectureChoice;
+  miniBpw: MiniBpwPreset;
   hardware: BuilderHardwareChoice;
   initialTraining: boolean;
   personalized: boolean;
@@ -1264,6 +1268,7 @@ function LibraryPage({
   pendingImportId,
   onExport,
   onMerged,
+  portable,
   demo
 }: {
   summaries: BrainSummary[];
@@ -1277,6 +1282,7 @@ function LibraryPage({
   pendingImportId?: string;
   onExport: (summaries: BrainSummary[], mode?: BrainExportMode) => Promise<void>;
   onMerged: () => void;
+  portable: Omit<Parameters<typeof PortableWorkspaceControls>[0], "api" | "desktopUpdates" | "summaries">;
   demo: boolean;
 }) {
   const [query, setQuery] = useState("");
@@ -1358,6 +1364,7 @@ function LibraryPage({
       </section>
 
       <section className="library-content">
+        <PortableWorkspaceControls api={window.omni?.portable} desktopUpdates={window.omni?.desktopUpdates} summaries={summaries} {...portable} />
         <details className="brain-settings-disclosure"><summary>Server-hosted brains</summary><RemoteHostingControls page="library" disabled={busy} /></details>
         <div className="section-heading">
           <div>
@@ -1412,6 +1419,8 @@ function LibraryPage({
           <div className="brain-grid">
             {visible.map((brain) => {
               const meta = recipeMeta.find((recipe) => recipe.id === brain.preset) ?? recipeMeta[0]!;
+              const architectureLabel = brain.architectureChoice === "mini"
+                ? miniArchitectureLabel(brain.miniBpw) : architectureChoiceLabel(brain.architectureChoice ?? "standard");
               const provenance = brainProvenancePresentation({
                 provenance: brain.provenance,
                 adaptation: brain.adaptation
@@ -1427,7 +1436,7 @@ function LibraryPage({
                   key={brain.id}
                   tabIndex={busy ? -1 : 0}
                   role={selecting ? "checkbox" : "button"}
-                  aria-label={`${selecting ? "Select" : "Open"} ${architectureChoiceLabel(brain.architectureChoice ?? "standard")} brain ${brain.name}`}
+                  aria-label={`${selecting ? "Select" : "Open"} ${architectureLabel} brain ${brain.name}`}
                   aria-checked={selecting ? selectedIds.has(brain.id) : undefined}
                   aria-disabled={busy}
                   onClick={() => { if (!busy) { if (selecting) toggleBrain(brain.id); else onOpen(brain); } }}
@@ -1447,7 +1456,7 @@ function LibraryPage({
                   </div>
                   <div className="brain-card__identity">
                     <h3>{brain.name}</h3>
-                    <span>{architectureChoiceLabel(brain.architectureChoice ?? "standard")} · {instanceKindLabel(brain)}{brain.activeMode ? " · Active Mode" : ""}</span>
+                    <span>{architectureLabel} · {instanceKindLabel(brain)}{brain.activeMode ? " · Active Mode" : ""}</span>
                   </div>
                   <p className="brain-card__thought">
                     {instanceOriginDescription(brain)}
@@ -1795,6 +1804,7 @@ function SimpleBuildWizard({
   const [config] = useState<BrainConfig>(() => createPresetConfig("whole-brain", "Nova"));
   const [extras, setExtras] = useState<BuilderExtras>({
     architectureChoice: "ultra",
+    miniBpw: DEFAULT_MINI_BPW,
     hardware: "auto",
     initialTraining: false,
     personalized: true,
@@ -1816,7 +1826,7 @@ function SimpleBuildWizard({
     try {
       const request: WorkingMemoryPlanRequest = {
         personalized: extras.personalized,
-        ...builderArchitectureRequest(extras.architectureChoice, extras.hardware, detectedHardware.recommendedTier),
+        ...builderArchitectureRequest(extras.architectureChoice, extras.hardware, detectedHardware.recommendedTier, extras.miniBpw),
         mode: workingMemoryMode,
         ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
         ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
@@ -1835,7 +1845,7 @@ function SimpleBuildWizard({
         error: conciseUiMessage(error instanceof Error ? error.message : "The selected architecture could not be sized.") };
     }
   }, [detectedHardware, manualContextTokens, selectedTrainingBytes, manualStoragePoolGB, storagePoolMode,
-    systemRamMode, systemRamSharePercent, workingMemoryMode, extras.architectureChoice, extras.hardware,
+    systemRamMode, systemRamSharePercent, workingMemoryMode, extras.architectureChoice, extras.hardware, extras.miniBpw,
     extras.spillPoolSelectionId, extras.personalized, effectiveDeviceResources]);
   const currentResourcePlan = currentBuilderResourcePlan(extras.architectureChoice, memoryRequest.key, resourcePlanResult);
   const memoryPlan = currentResourcePlan.plan;
@@ -1850,6 +1860,7 @@ function SimpleBuildWizard({
   const statsPlan = displayedStats.plan;
   const statsArchitecture = statsPlan?.architecture?.format === "omni-ground-up-architecture-profile" ? statsPlan.architecture : undefined;
   const statsForest = statsPlan?.architecture?.format === "omni-ultra-connected-resource-profile" ? statsPlan.architecture : undefined;
+  const statsMini = statsPlan?.nativeArchitecture?.formatVersion === 8 ? statsPlan.nativeArchitecture : undefined;
   const contextBudgetScope = JSON.stringify({ ...memoryRequest.request, mode: undefined,
     requestedContextTokens: undefined, requestedItems: undefined });
   const storageBudgetScope = JSON.stringify({ ...memoryRequest.request, mode: undefined,
@@ -2014,6 +2025,7 @@ function SimpleBuildWizard({
     const extendedConfig = {
       ...config,
       architectureChoice: extras.architectureChoice,
+      ...(extras.architectureChoice === "mini" ? { miniBpw: extras.miniBpw } : {}),
       ...(extras.architectureChoice === "ultra" ? { bestWorkEnabled: true } : {}),
       ...(effectiveDeviceResources ? { deviceResources: effectiveDeviceResources } : {}),
       name: name.trim(),
@@ -2071,7 +2083,7 @@ function SimpleBuildWizard({
     setStoragePoolMode(mode);
   };
   const memoryPlanBlocksProgress = storageBudgetEditing || memoryPlanPending || Boolean(memoryPlanError) || (
-    memoryPlan ? !memoryPlan.allowed : Boolean(window.omni)
+    memoryPlan ? !memoryPlan.allowed : Boolean(window.omni) || extras.architectureChoice === "mini"
   );
 
   const identityStage = (
@@ -2122,7 +2134,12 @@ function SimpleBuildWizard({
           </p>
         </div>
       </div>
-      <BrainArchitectureSelector value={extras.architectureChoice} disabled={building}
+      <BrainArchitectureSelector value={extras.architectureChoice} disabled={building} miniBpw={extras.miniBpw}
+        onMiniBpwChange={miniBpw => {
+          if (miniBpw === extras.miniBpw) return;
+          setResourcePlanResult(null);
+          setExtras(current => ({ ...current, miniBpw }));
+        }}
         onChange={architectureChoice => {
           if (architectureChoice === extras.architectureChoice) return;
           setResourcePlanResult(null);
@@ -2191,7 +2208,7 @@ function SimpleBuildWizard({
                     <small>
                       {statsPlan.offload.modelSpillBytes > 0
                         ? `${formatBytes(statsPlan.offload.modelSpillBytes)} cold neural state · active layers remain in RAM`
-                        : `${statsArchitecture?.exactLogicalParameterCount.toLocaleString() ?? (statsForest ? "Preserved regional" : "Measured")} logical neural parameters · ${
+                        : `${(statsMini?.sizing.logicalWeightCount ?? statsArchitecture?.exactLogicalParameterCount)?.toLocaleString() ?? (statsForest ? "Preserved regional" : "Measured")} logical neural parameters · ${
                             statsPlan.context.evidence.acceleratorAvailable
                               ? "RAM / accelerator"
                               : "RAM"
@@ -2284,7 +2301,9 @@ function SimpleBuildWizard({
                   <small>
                     {memoryPlan.allowed
                       ? memoryPlan.offload.required
-                        ? `${formatBytes(memoryPlan.resources.configuredMemorySpillBytes)} on-demand spill · about ${memoryPlan.offload.estimatedSlowdownPercent}% slower for memory-heavy work`
+                        ? extras.architectureChoice === "mini"
+                          ? `${formatBytes(memoryPlan.context.evidence.contextOffloadBudgetBytes ?? 0)} on primary storage for chat context after Build`
+                          : `${formatBytes(memoryPlan.resources.configuredMemorySpillBytes)} on-demand spill · about ${memoryPlan.offload.estimatedSlowdownPercent}% slower for memory-heavy work`
                         : `Keeps ${formatBytes(memoryPlan.resources.mandatoryFreeDiskBytes)} free plus ${formatBytes(memoryPlan.resources.checkpointHeadroomBytes)} checkpoint headroom`
                       : memoryPlan.blockers.join(" ")}
                   </small>
@@ -2293,7 +2312,9 @@ function SimpleBuildWizard({
             ) : null}
             <details className="brain-settings-disclosure">
               <summary>GPU/TPU/LPU/NPU memory &amp; drives</summary>
-            <DeviceAllocationSelector catalog={window.omni?.catalog} settings={effectiveDeviceResources}
+            <DeviceAllocationSelector catalog={window.omni?.catalog}
+              mini={extras.architectureChoice === "mini"}
+              settings={displayedBuilderDeviceSettings(extras.architectureChoice, effectiveDeviceResources)}
               onTopology={setBuilderTopology}
               ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={building}
               plan={memoryPlan?.deviceResources} planPending={memoryPlanPending}
@@ -2607,7 +2628,8 @@ function SimpleBuildWizard({
           <span><small>READY TO CREATE</small><strong>{name || "Unnamed mind"}</strong></span>
         </div>
         <dl>
-          <div><dt>Architecture</dt><dd>{architectureChoiceLabel(extras.architectureChoice)}</dd></div>
+          <div><dt>Architecture</dt><dd>{extras.architectureChoice === "mini"
+            ? miniArchitectureLabel(extras.miniBpw) : architectureChoiceLabel(extras.architectureChoice)}</dd></div>
           <div><dt>Working memory</dt><dd>{memoryPlan ? `${memoryPlan.context.selectedTokens.toLocaleString()} tokens` : "Hardware-sized automatically"}</dd></div>
           <div><dt>RAM budget</dt><dd>{memoryPlan ? `${formatBytes(memoryPlan.resources.systemRamBudgetBytes)} · ${memoryPlan.resources.systemRamEffectivePercent ?? memoryPlan.resources.systemRamSharePercent}% after system reserve${memoryPlan.resources.systemRamEffectivePercent === undefined ? "" : ` (auto-increased; ${memoryPlan.resources.systemRamSharePercent}% starting selection)`}` : "Measuring device"}</dd></div>
           <div><dt>Brain storage budget</dt><dd>{memoryPlan ? `${formatStorageGb(memoryPlan.resources.sharedStoragePoolBytes)} · ${storagePoolMode === "auto" ? "Auto" : "Custom"}` : "Measuring device"}</dd></div>
@@ -2920,6 +2942,10 @@ function WorkspaceShell({
         <ChatWorkspace
           brain={brain}
           runtimeLoaded={Boolean(runtimeLoaded)}
+          retainConnectedCapture={brain.config.nativeArchitecture?.formatVersion === 9 && instanceState?.brainId === brain.id &&
+            instanceState.learnedRuntimeResident && ["suspended", "checking", "resuming"].includes(instanceState.phase) &&
+            instanceState.resume?.phase === "native-text-token-boundary" && instanceState.resume.exactSupportedResume === true &&
+            instanceState.resumeCompatibility?.compatible !== false && !inheritedResume}
           resumeCheckpointId={instanceState?.resume?.checkpointId}
           inheritedExecutionId={inheritedResume?.id}
           pausedReply={!runtimeLoaded && instanceState?.brainId === brain.id &&
@@ -3358,6 +3384,7 @@ const focusedTouchBarPublisher = new FocusedWorkspaceOwner();
 function ChatWorkspace({
   brain,
   runtimeLoaded = true,
+  retainConnectedCapture = false,
   resumeCheckpointId,
   inheritedExecutionId,
   pausedReply = false,
@@ -3375,6 +3402,7 @@ function ChatWorkspace({
 }: {
   brain: BrainDocument;
   runtimeLoaded?: boolean;
+  retainConnectedCapture?: boolean;
   resumeCheckpointId?: string;
   inheritedExecutionId?: string;
   pausedReply?: boolean;
@@ -6407,7 +6435,7 @@ function ChatWorkspace({
           {!instanceVoice.error || instanceVoice.snapshot ? <VoiceRoutingControls key={brain.id} snapshot={instanceVoice.snapshot}
             capabilities={liveVoiceState?.capabilities} callActive={Boolean(liveVoiceState?.enabled) || preparingVoiceCall}
             utteranceActive={Boolean(liveVoiceState?.activeUtterance)} onSave={instanceVoice.save} /> : null}
-          <LivePerceptionPanel brain={brain} runtimeLoaded={runtimeLoaded} />
+          <LivePerceptionPanel brain={brain} runtimeLoaded={runtimeLoaded} retainConnectedCapture={retainConnectedCapture} />
         </section>}>
         <div className="conversation__date">
           <span />
@@ -7375,6 +7403,8 @@ export function RuntimeCard({
   });
   const rows = [
     ...runtimeInvariantWarningRows(workspace),
+    ...(brainArchitectureChoice(brain.config) === "mini"
+      ? [["Architecture", miniArchitectureLabel(miniBpwForArchitecture(brain.config))]] : []),
     [
       "Temporary context",
       telemetry?.contextText ?? "Measuring committed neural state…"
@@ -8086,6 +8116,7 @@ function DeviceRuntimeWorkspace({
           <details className="brain-settings-disclosure">
             <summary>GPU/TPU/LPU/NPU memory &amp; drives</summary>
           <DeviceAllocationSelector catalog={window.omni?.catalog} brainId={brain.id} settings={effectiveDeviceResources}
+            mini={brain.config.architectureChoice === "mini"}
             ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={saving || ramReviewActive}
             plan={resourcePlan?.deviceResources} planPending={resourcePlanIsPending}
             onChange={(settings) => {
@@ -8398,6 +8429,12 @@ function DeviceRuntimeWorkspace({
                 ) : (
                   <small>HTTP is restricted to loopback/emulator transport.</small>
                 )}
+                {mobilePairing.port ? <button
+                  type="button"
+                  onClick={() => void window.omni?.window.openExternal(`${mobilePairing.allowLan ? "https" : "http"}://127.0.0.1:${mobilePairing.port}/companion/`).catch(() => onToast("Could not open the browser companion."))
+                  }
+                >Open browser companion</button> : null}
+                {mobilePairing.allowLan ? <small>Browser access requires a certificate trusted by that browser.</small> : null}
               </div>
             </div>
           ) : null}
@@ -9417,7 +9454,7 @@ export function ToolsWorkspace({
 }
 
 
-function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summaries, setSummaries, showToast, onOpenBrain, readBrain, onDeleted, onHome, storageOperation, viewRequest, setupRequest, onPageChange, navigationRequest, onNavigationChange, visible, focused }: {
+function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summaries, setSummaries, showToast, onOpenBrain, readBrain, onDeleted, onHome, storageOperation, viewRequest, setupRequest, onPageChange, navigationRequest, onNavigationChange, portablePresentation, onPortableStatus, visible, focused }: {
   session: WorkspaceSession;
   activeBrain: BrainDocument | null;
   setActiveBrain: Dispatch<SetStateAction<BrainDocument | null>>;
@@ -9434,6 +9471,8 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
   onPageChange(sessionId: string, page: AppPage): void;
   navigationRequest?: WorkspaceNavigationRequest;
   onNavigationChange(location: WorkspaceNavigationLocation): void;
+  portablePresentation(): PortablePresentationSettings;
+  onPortableStatus(status: PortableWorkspaceStatus): void;
 } & WorkspaceVisibility) {
   const demo = !window.omni;
   const [page, setPage] = useState<AppPage>(session.kind === "brain" ? "workspace" : "library");
@@ -9656,6 +9695,9 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
     let stopBuildJobEvents: (() => void) | undefined;
     try {
     if (config.architectureChoice !== extras.architectureChoice) throw new Error("Build architecture changed; review the selected architecture again.");
+    if (extras.architectureChoice === "mini" && config.miniBpw !== extras.miniBpw) {
+      throw new Error("Mini bits per weight changed; review the selected architecture again.");
+    }
     if (extras.hardware === "auto" && window.omni) {
       const profile = await window.omni.catalog.hardwareProfile();
       hardwareTier = builderArchitectureRequest(extras.architectureChoice, extras.hardware, profile.recommendedTier).hardwareTier;
@@ -9690,6 +9732,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           workingMemory: {
             personalized: extras.personalized,
             architectureChoice: extras.architectureChoice,
+            ...(extras.architectureChoice === "mini" ? { miniBpw: extras.miniBpw } : {}),
             mode: config.workingMemoryMode,
             ...(config.deviceResources ? { deviceResources: config.deviceResources } : {}),
             ...(extras.spillPoolSelectionId ? { spillPoolSelectionId: extras.spillPoolSelectionId } : {}),
@@ -9724,6 +9767,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
         : makeDemoBrain(`demo-${Date.now()}`, config.name, config);
       if (createIntent.current !== intent) return;
       onOpenBrain(document, session.id, "chat", true);
+      const miniBpw = miniBpwForArchitecture(document.config);
       setSummaries((current) => [
       {
         id: document.id,
@@ -9731,6 +9775,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
         preset: document.config.preset,
         runtime: document.config.runtime,
         architectureChoice: brainArchitectureChoice(document.config),
+        ...(miniBpw ? { miniBpw } : {}),
         updatedAt: document.updatedAt,
         concepts: Object.keys(document.concepts).length,
         synapses: Object.keys(document.synapses).length,
@@ -10058,6 +10103,12 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
     showToast(`${completed} brain${completed === 1 ? "" : "s"} exported.`);
   };
 
+  const portableControls = {
+    presentation: portablePresentation,
+    onCreated: (result: { destination: string }) => showToast(`Portable workspace created: ${result.destination}`),
+    onEditSettings: (id: string) => void openBrain(id, "settings"),
+    onStatus: onPortableStatus
+  };
   return (
     <div className="workspace-owner">
       {buildVisited || page === "build" ? (
@@ -10079,6 +10130,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onImport={importBrain}
           importProgress={importProgress}
           pendingImportId={importBusy ? importOperationId : undefined}
+          portable={portableControls}
           onMerged={() => { if (window.omni) void window.omni.brain.list().then(setSummaries).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Library refresh failed.")); }}
           demo={demo}
         />
@@ -10226,6 +10278,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onImport={importBrain}
           importProgress={importProgress}
           pendingImportId={importBusy ? importOperationId : undefined}
+          portable={portableControls}
           demo={demo}
           onMerged={() => { if (window.omni) void window.omni.brain.list().then(setSummaries).catch((error: unknown) => showToast(error instanceof Error ? error.message : "Library refresh failed.")); }}
         />
@@ -10588,16 +10641,28 @@ export function App() {
     applyWorkspaceArrangement(document.documentElement, appearanceWorkspace.arrangement);
     try { saveAppearanceWorkspace(window.localStorage, appearanceWorkspace); } catch { /* Session arrangement remains active. */ }
   }, [appearanceWorkspace]);
+  const [portableStatus, setPortableStatus] = useState<PortableWorkspaceStatus>();
+  const portablePresented = useRef<typeof restorePresentation>(restorePresentation);
+  portablePresented.current = restorePresentation;
+  const portableStatusChanged = useCallback((status: PortableWorkspaceStatus) => {
+    setPortableStatus(status);
+    if (status.portable && (status.state === "review-required" || status.state === "ready"))
+      void window.omni?.brain.list().then(setSummaries).catch(() => undefined);
+  }, [setSummaries]);
   useEffect(() => {
-    const api = window.omni?.portable; if (!api) return;
+    const status = portableStatus;
+    if (!status || !accelerationAvailable || (status.state !== "review-required" && status.state !== "ready")) return;
     let current = true;
-    void api.status().then(status => {
-      if (!current) return;
-      return applyPortablePresentationOnceAsync(status, window.localStorage, async value =>
-        current && await restorePresentation({ appearance: value.appearance, workspace: value.workspace, pluginTheme: value.theme ?? null }) && current);
-    }).catch(error => { if (current) showToast(error instanceof Error ? error.message : "Portable appearance could not be restored."); });
+    void applyPortablePresentationOnceAsync(status, window.localStorage, async value =>
+      current && await portablePresented.current({ appearance: value.appearance, workspace: value.workspace, pluginTheme: value.theme ?? null }) && current)
+      .catch(error => { if (current) showToast(error instanceof Error ? error.message : "Portable appearance could not be restored."); });
     return () => { current = false; };
-  }, []);
+  }, [portableStatus, accelerationAvailable, showToast]);
+  const portablePresentation = (): PortablePresentationSettings => ({
+    appearance, theme: loadPluginThemeSelection(window.localStorage) ?? null,
+    workspace: { schemaVersion: 1, arrangement: appearanceWorkspace.arrangement,
+      notificationsEnabled: appearanceWorkspace.notificationsEnabled, profiles: appearanceWorkspace.profiles }
+  });
   useEffect(() => {
     const api = window.omni?.brain; if (!api) return;
     const imported = api.onImported(document => {
@@ -10726,6 +10791,7 @@ export function App() {
         setActiveBrain={update => { if (session.kind === "brain") setSessionBrain(session.brainId, update); }}
         summaries={summaries} setSummaries={setSummaries} showToast={showToast} readBrain={readBrain} onOpenBrain={openBrain}
         onDeleted={forgetBrain} onHome={home} onPageChange={pageChanged} storageOperation={visibility.focused ? storageOperation : null}
+        portablePresentation={portablePresentation} onPortableStatus={portableStatusChanged}
         setupRequest={guidedSetup?.sessionId === session.id ? guidedSetup.sequence : undefined}
         navigationRequest={navigationRequests[session.id]} onNavigationChange={navigationChanged}
         viewRequest={session.kind === "brain" ? viewRequests[session.brainId] : undefined} {...visibility} />

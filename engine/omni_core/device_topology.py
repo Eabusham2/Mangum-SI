@@ -51,6 +51,11 @@ def _device(identifier, label, kind, backend, group, total, available, allocated
             **({"unavailableReason": reason} if reason else {})}
 
 
+def _mini_projection_only(entry):
+    return (entry.get("miniCudaDirect") is True or entry.get("miniVulkanDirect") is True
+        or (bool(entry.get("nativeMiniMetal")) and entry.get("tensorStorageSupported") is False))
+
+
 def collect_device_topology(*, policy=None, storage_paths=(), measure=False, probe_budget_bytes=PROBE_MAX_BYTES * 4,
                             cancelled=lambda: False, torch_module=None, host_reading=None,
                             native_support=None, clock_ns=time.perf_counter_ns, probe_device_ids=None):
@@ -74,13 +79,22 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
     from accelerator_bootstrap import accelerator_bootstrap_warnings
     warnings = accelerator_bootstrap_warnings()
     cuda = getattr(torch_module, "cuda", None)
+    if not getattr(getattr(torch_module, "version", None), "cuda", None) and not getattr(getattr(torch_module, "version", None), "hip", None):
+        from .mini_cuda_direct import direct_cuda_topology
+
+        devices.extend(direct_cuda_topology(cancelled, host_total=total, host_available=available))
     if cuda is not None and _truth(cuda.is_available):
         for index in range(_count(cuda.device_count) or 0):
             if cancelled():
                 raise InterruptedError("device enumeration cancelled")
             try:
                 properties = cuda.get_device_properties(index)
+                from .integrated_gpu import hip_device_pci_identity, integrated_gpu_identity
+                from .mini_projection_preferences import _ROCM_PROJECTION
+                integrated = integrated_gpu_identity(torch_module, index, properties)
                 native_id = str(getattr(properties, "uuid", "") or getattr(properties, "pci_bus_id", "") or index)
+                if integrated["rocm"] and not _ROCM_PROJECTION.fullmatch("cuda:" + native_id):
+                    native_id = hip_device_pci_identity(torch_module, index) or native_id
                 if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,240}", native_id) is None:
                     native_id = hashlib.sha256(native_id.encode()).hexdigest()
                 identifier = "cuda:" + native_id
@@ -89,8 +103,6 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
                 except (AttributeError, RuntimeError, ValueError):
                     free, capacity = None, _count(lambda: properties.total_memory)
                 supported = bool(native_support.get("cuda", False))
-                from .integrated_gpu import integrated_gpu_identity
-                integrated = integrated_gpu_identity(torch_module, index, properties)
                 shared = integrated["integrated"] is True
                 unknown_rocm = integrated["rocm"] and integrated["integrated"] is None
                 label = str(getattr(properties, "name", "CUDA %d" % index))
@@ -120,6 +132,8 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
                             for key in ("allocatedBytes", "reservedBytes"))
                     and callable(getattr(cuda, "synchronize", None)))
                 entry["allocatorLimitSupported"] = callable(getattr(cuda, "set_per_process_memory_fraction", None))
+                if integrated["rocm"] and entry["tensorStorageSupported"] and _ROCM_PROJECTION.fullmatch(identifier):
+                    entry["miniRocmProjection"] = True
                 if shared and not entry["tensorStorageSupported"]:
                     entry["storageUnavailableReason"] = "Shared CUDA tensor transport awaits measured capacity, allocator counters and synchronization."
                 devices.append(entry)
@@ -127,6 +141,7 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
                 warnings.append("CUDA device %d could not be inspected: %s" % (index, error))
     mps = getattr(torch_module, "mps", None)
     mps_backend = getattr(getattr(torch_module, "backends", None), "mps", None)
+    mps_entry = None
     if mps is not None and mps_backend is not None and _truth(mps_backend.is_available):
         unified = platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}
         recommended = _count(lambda: mps.recommended_max_memory())
@@ -146,9 +161,38 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
             and callable(getattr(mps, "synchronize", None)))
         entry["allocatorLimitSupported"] = callable(getattr(mps, "set_per_process_memory_fraction", None))
         devices.append(entry)
+        mps_entry = entry
+    if platform.system() == "Darwin" and platform.machine().lower() in {"x86_64", "amd64"}:
+        from .mini_metal_direct import native_intel_metal_observation
+        native_metal = native_intel_metal_observation()
+        if native_metal is not None:
+            if mps_entry is None:
+                # Keep the portable allocation preference visible, but do
+                # not let generic tensor placement mistake this for Torch.
+                unified = native_metal["unifiedMemory"]
+                mps_entry = _device("mps:0", "Metal · Mini projections", "gpu", "mps",
+                    "ram:system" if unified else "mps:0", total if unified else None,
+                    None, None, None, unified, native=False,
+                    reason="Only Mini's direct Metal projection transport is available.")
+                mps_entry.update(tensorStorageSupported=False, allocatorLimitSupported=False)
+                devices.append(mps_entry)
+            mps_entry["nativeMiniMetal"] = native_metal
     from .optional_native_execution import attach_native_compute_capability
     devices.extend(attach_native_compute_capability(entry, torch_module=torch_module)
         for entry in registered_accelerator_devices(torch_module, cancelled=cancelled))
+    if platform.system() in {"Linux", "Windows"}:
+        from .mini_vulkan_direct import direct_vulkan_topology
+
+        # UUIDs from another runtime are not necessarily presented in Vulkan
+        # syntax. If we cannot de-alias the physical pool, keep its incumbent
+        # usable transport and don't publish a second capacity.
+        aliases = set()
+        for entry in devices:
+            if entry.get("backend") == "xpu":
+                aliases.add(0x8086)
+            elif entry.get("backend") == "cuda":
+                aliases.add(0x1002 if getattr(getattr(torch_module, "version", None), "hip", None) else 0x10de)
+        devices.extend(direct_vulkan_topology(cancelled, excluded_vendors=aliases, host_total=total, host_available=available))
     from .graph_npu import discover_graph_npus
     for entry in discover_graph_npus(measure=measure, policy=policy, cancelled=cancelled):
         # Graph-only CPU NPUs borrow the existing RAM pool. They never expose
@@ -173,7 +217,7 @@ def collect_device_topology(*, policy=None, storage_paths=(), measure=False, pro
         entry.update(poolDirectory=str(path), filesystemDeviceId=str(stat.st_dev), readOnly=not os.access(path, os.W_OK))
         devices.append(entry)
     links = []
-    memory_devices = [item for item in devices if "executionDevice" in item and not item.get("projectionOnly")]
+    memory_devices = [item for item in devices if "executionDevice" in item and not item.get("projectionOnly") and not _mini_projection_only(item)]
     for source in memory_devices:
         for destination in memory_devices:
             if source is destination:
@@ -289,8 +333,10 @@ def _measure(topology, torch, policy, budget, cancelled, clock_ns):
                 del left, right
     for entry in topology["devices"]:
         boundary()
+        if _mini_projection_only(entry):
+            continue  # No Torch storage or advertised transfer rate for the stand-alone projection ABI.
         try:
-            if entry["backend"] in {"cpu", "cuda", "mps"} or entry.get("tensorStorageSupported") is True:
+            if "executionDevice" in entry and (entry["backend"] in {"cpu", "cuda", "mps"} or entry.get("tensorStorageSupported") is True):
                 entry["measurement"] = copy_probe(entry, entry, "memory-copy")
             elif entry["kind"] == "storage" and not entry["readOnly"]:
                 if entry["availableBytes"] is None or entry["availableBytes"] < count * 4:

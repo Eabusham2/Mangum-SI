@@ -100,7 +100,8 @@ def family_rows(root_pid: int, *, max_process_rows: int) -> dict[int, tuple[int,
     """Return PID -> (actual PPID, RSS) after two fresh family observations.
 
     Neither pass is an atomic OS snapshot. A second parent/start-time/child
-    check rejects observed exit, PID reuse, reparenting, and topology changes.
+    check rejects PID reuse and reparenting. If the child set changes once,
+    discard both observations and try one fresh pair within the same deadline.
     The entire observation must finish within one second; this is a validity
     deadline checked around each synchronous OS call, not kernel-call
     cancellation or an OS-enforced allocation limit. The caller timestamps
@@ -119,44 +120,55 @@ def family_rows(root_pid: int, *, max_process_rows: int) -> dict[int, tuple[int,
     # One extra slot makes a full/truncated buffer fail closed. Reuse this
     # sample-local numeric buffer for every parent; never retain an inventory.
     buffer = (ctypes.c_int * (max_process_rows + 1))()
-    records: dict[int, _ProcessInfo] = {}
-    children: dict[int, frozenset[int]] = {}
-    discovered = {root_pid}
-    pending: list[tuple[int, int | None]] = [(root_pid, None)]
-    while pending:
-        pid, expected_parent = pending.pop()
-        within_window()
-        info = _process_info(library, pid)
-        within_window()
-        # PROC_PPID_ONLY also matches the original parent of a traced child.
-        # Validate the current PPID explicitly rather than assuming ownership.
-        if expected_parent is not None and info.parent_pid != expected_parent:
-            raise ValueError("Darwin managed process parent changed")
-        records[pid] = info
-        children[pid] = _child_pids(library, pid, buffer)
-        within_window()
-        for child in children[pid]:
-            if child in discovered:
-                raise ValueError("Darwin managed process descendant cycle or duplicate")
-            discovered.add(child)
-            if len(discovered) > max_process_rows:
-                raise ValueError("Darwin managed process inventory exceeds its bound")
-            pending.append((child, pid))
+    prior_records: dict[int, _ProcessInfo] = {}
+    for _attempt in range(2):
+        records: dict[int, _ProcessInfo] = {}
+        children: dict[int, frozenset[int]] = {}
+        discovered = {root_pid}
+        pending: list[tuple[int, int | None]] = [(root_pid, None)]
+        while pending:
+            pid, expected_parent = pending.pop()
+            within_window()
+            info = _process_info(library, pid)
+            within_window()
+            # A fresh pair cannot repin a previously observed PID to a
+            # different process, even if the new topology is now stable.
+            prior = prior_records.get(pid)
+            if prior is not None and (info.parent_pid, info.started) != (prior.parent_pid, prior.started):
+                raise ValueError("Darwin managed process identity changed during observation")
+            # PROC_PPID_ONLY also matches the original parent of a traced child.
+            # Validate the current PPID explicitly rather than assuming ownership.
+            if expected_parent is not None and info.parent_pid != expected_parent:
+                raise ValueError("Darwin managed process parent changed")
+            records[pid] = info
+            children[pid] = _child_pids(library, pid, buffer)
+            within_window()
+            for child in children[pid]:
+                if child in discovered:
+                    raise ValueError("Darwin managed process descendant cycle or duplicate")
+                discovered.add(child)
+                if len(discovered) > max_process_rows:
+                    raise ValueError("Darwin managed process inventory exceeds its bound")
+                pending.append((child, pid))
 
-    result = {}
-    for pid, previous in records.items():
-        within_window()
-        current = _process_info(library, pid)
-        within_window()
-        if (current.parent_pid, current.started) != (previous.parent_pid, previous.started):
-            raise ValueError("Darwin managed process identity changed during observation")
-        if _child_pids(library, pid, buffer) != children[pid]:
-            raise ValueError("Darwin managed process family changed during observation")
-        within_window()
-        # Conservative within the observed interval; shared pages retain the
-        # existing deliberate double counting across managed processes.
-        result[pid] = (current.parent_pid, max(previous.rss_bytes, current.rss_bytes))
-    return result
+        result = {}
+        for pid, previous in records.items():
+            within_window()
+            current = _process_info(library, pid)
+            within_window()
+            if (current.parent_pid, current.started) != (previous.parent_pid, previous.started):
+                raise ValueError("Darwin managed process identity changed during observation")
+            current_children = _child_pids(library, pid, buffer)
+            within_window()
+            if current_children != children[pid]:
+                prior_records = records
+                break
+            # Conservative within the observed interval; shared pages retain the
+            # existing deliberate double counting across managed processes.
+            result[pid] = (current.parent_pid, max(previous.rss_bytes, current.rss_bytes))
+        else:
+            return result
+    raise ValueError("Darwin managed process family changed during observation")
 
 from .exact_prefix_reuse import register_native_pure_helpers as _register_direct_native_helpers
 _register_direct_native_helpers(globals())

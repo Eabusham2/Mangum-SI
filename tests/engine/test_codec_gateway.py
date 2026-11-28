@@ -139,11 +139,18 @@ class CodecGatewayTests(unittest.TestCase):
         gateway, events = self.gateway()
         worker = Worker.__new__(Worker)
         worker.worker_role, worker.running = "neural", True
+        worker.brains = {}
         worker._codec_gateway = gateway
+        worker._active_request_lock = threading.Lock()
+        worker._active_request = None
         worker._cooperative_cancel = threading.Event()
         worker.cancelled_jobs = set()
+        # The pipe remains bound by the fixture's available memory; it does
+        # not sample/modify the host's brain directories for this tiny frame.
+        worker.reserve_stdio_memory = worker.stdio_memory_headroom = None
         worker._cleanup_expired_inline_generations = lambda: None
-        worker._get = lambda _params: SimpleNamespace()
+        inert = SimpleNamespace(config=SimpleNamespace(hardware_tier="personal"))
+        worker._get = lambda _params, *, allow_mini_connected=False: inert
         unwound = threading.Event()
         def ingest(_params, _request_id):
             try:
@@ -152,33 +159,44 @@ class CodecGatewayTests(unittest.TestCase):
             finally:
                 unwound.set() # stands in for actual handler transaction cleanup
         worker.methods = {"ingest": ingest}
-        stream = SimpleNamespace(readline=lambda *_args: lines.get(timeout=2))
-        transport = threading.Thread(target=serve_worker_stdio, args=(worker, stream, messages.put, lambda: 1024**3, RpcFault))
+        stream = SimpleNamespace(readline=lambda *_args: lines.get())
+        transport = threading.Thread(target=serve_worker_stdio, args=(worker, stream, messages.put, lambda: 1024**3, RpcFault),
+            daemon=True)
         transport.start()
-        lines.put(json.dumps({"jsonrpc": "2.0", "id": "rpc", "method": "ingest", "params": {"brainId": "brain", "jobId": "job"}}).encode() + b"\n")
-        _kind, _owner, data = events.get(timeout=1)
-        reply = {key: value for key, value in data.items() if key != "purpose"}
-        lines.put(json.dumps({"jsonrpc": "2.0", "id": "control", "method": "resolve_codec_runtime", "params": {
-            **reply, "outcome": "cancelled", "reason": "owned Stop"}}).encode() + b"\n")
-        answers = [messages.get(timeout=1), messages.get(timeout=1)]
-        self.assertTrue(unwound.is_set())
-        self.assertEqual(next(value for value in answers if value["id"] == "rpc")["error"]["data"], {"codecRuntimeCancelled": True, "safeBoundary": True})
-        self.assertTrue(next(value for value in answers if value["id"] == "control")["result"]["acknowledged"])
-        lines.put(b"")
-        transport.join(1)
+        try:
+            lines.put(json.dumps({"jsonrpc": "2.0", "id": "rpc", "method": "ingest", "params": {"brainId": "brain", "jobId": "job"}}).encode() + b"\n")
+            _kind, _owner, data = events.get(timeout=1)
+            reply = {key: value for key, value in data.items() if key != "purpose"}
+            lines.put(json.dumps({"jsonrpc": "2.0", "id": "control", "method": "resolve_codec_runtime", "params": {
+                **reply, "outcome": "cancelled", "reason": "owned Stop"}}).encode() + b"\n")
+            answers = [messages.get(timeout=1), messages.get(timeout=1)]
+            self.assertTrue(unwound.is_set())
+            self.assertEqual(next(value for value in answers if value["id"] == "rpc")["error"]["data"], {"codecRuntimeCancelled": True, "safeBoundary": True})
+            self.assertTrue(next(value for value in answers if value["id"] == "control")["result"]["acknowledged"])
+        finally:
+            worker._cooperative_cancel.set()
+            lines.put(b"")
+            transport.join(1)
         self.assertFalse(transport.is_alive())
 
     def test_direct_modality_cooperative_control_never_selects_unrelated_ingestion(self):
         worker = Worker.__new__(Worker)
+        worker.worker_role = "neural"
         worker._active_request_lock = threading.Lock()
         worker._cooperative_cancel = threading.Event()
+        owner = worker._artifact_request_owner = CodecOwner("owned", "brain", "job")
+        cancel = {"jsonrpc": "2.0", "id": "control", "method": "cancel_artifact_request", "params": owner.fields()}
+        # Artifact Stop uses the typed control. The generic process signal
+        # is also available to ingestion and is not an artifact identity check.
+        for active in (("ingest", "owned"), ("generate_modality", "unrelated")):
+            with self.subTest(active=active):
+                worker._active_request = active
+                with self.assertRaises(RpcFault):
+                    worker.dispatch_control(cancel)
+                self.assertFalse(worker._cooperative_cancel.is_set())
         worker._active_request = ("generate_modality", "owned")
-        self.assertTrue(worker.request_cooperative_cancel())
+        self.assertEqual(worker.dispatch_control(cancel)["result"], {"requested": True, "requestId": "owned"})
         self.assertTrue(worker._cooperative_cancel.is_set())
-        worker._active_request = ("ingest", "unrelated")
-        worker._cooperative_cancel.clear()
-        self.assertFalse(worker.request_cooperative_cancel())
-        self.assertFalse(worker._cooperative_cancel.is_set())
 
     def test_artifact_control_is_strictly_bound_without_signalling_another_request(self):
         worker = Worker.__new__(Worker)

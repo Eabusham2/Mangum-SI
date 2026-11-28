@@ -13,6 +13,7 @@ import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.platform.app.InstrumentationRegistry
 import org.hamcrest.Matchers.containsString
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -85,6 +86,38 @@ class CompanionSmokeTest {
         assertEquals("my skill.skill", receipt.getString("fileName"))
         // This fake receipt is not proof of real archive parsing or weight updates.
         assertTrue(OmniGatewayClient.experienceReceipt(receipt, "my skill.skill").summary.contains("Review coverage"))
+    }
+
+    @Test
+    fun sendsBoundedLiveFramesAndClosesTheExactWorkingObservation() {
+        val paired = OmniGatewayClient(endpoint).pair("123456", "live protocol instrumentation")
+        val client = OmniGatewayClient(paired.endpoint, paired.token)
+        val mic = client.openLiveObservation("brain-1", LiveObservationSource.MICROPHONE)
+        val pcm = byteArrayOf(0, 0, 0, 63)
+        assertTrue(client.pushLiveObservation(mic, pcm, LiveFrameGate()))
+        client.closeLiveObservation(mic)
+        val ended = runCatching { client.pushLiveObservation(mic, pcm, LiveFrameGate()) }.exceptionOrNull()
+        assertEquals(404, (ended as? GatewayException)?.status)
+        val camera = client.openLiveObservation("brain-1", LiveObservationSource.CAMERA)
+        val png = android.util.Base64.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5bQAAAAASUVORK5CYII=",
+            android.util.Base64.DEFAULT,
+        )
+        assertEquals(1, camera.width)
+        assertEquals(1, camera.height)
+        assertTrue(client.pushLiveObservation(camera, png, LiveFrameGate()))
+        client.closeLiveObservation(camera)
+
+        // Wire-only fixture: actual OS picker and MediaProjection require a device test.
+        val screen = client.openLiveObservation("brain-1", LiveObservationSource.SCREEN)
+        assertEquals(LiveObservationSource.SCREEN, screen.source)
+        assertEquals(1, screen.width)
+        assertEquals(1, screen.height)
+        assertTrue(client.pushLiveObservation(screen, png, LiveFrameGate()))
+        assertFalse(client.pushLiveObservation(screen, png, LiveFrameGate().apply { close() }))
+        client.closeLiveObservation(screen)
+        val screenEnded = runCatching { client.pushLiveObservation(screen, png, LiveFrameGate()) }.exceptionOrNull()
+        assertEquals(404, (screenEnded as? GatewayException)?.status)
     }
 
     private fun waitFor(timeoutMs: Long, assertion: () -> Unit) {

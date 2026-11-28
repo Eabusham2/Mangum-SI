@@ -505,7 +505,8 @@ export class MediaArtifactRegistry {
   async completeJob(
     brainId: string,
     jobId: string,
-    outputValue: unknown
+    outputValue: unknown,
+    recoveredMiniInline?: { readonly finishedAt: string }
   ): Promise<unknown> {
     const output = record(outputValue);
     if (!output) {
@@ -528,7 +529,7 @@ export class MediaArtifactRegistry {
         ? output.artifactPath
         : undefined;
     let mediaUrl: string | undefined;
-    const streamKey = `job:${brainId}:${jobId}`, origin = this.captureOrigin(streamKey), spontaneous = origin.kind === "spontaneous";
+    const streamKey = `job:${brainId}:${jobId}`, origin = this.captureOrigin(streamKey), spontaneous = !recoveredMiniInline && origin.kind === "spontaneous";
     if (mimeType && sha256 && rawPath) {
       if (spontaneous) {
         const expected = this.spontaneousLeases.get(streamKey), parent = dirname(rawPath), marker = join(parent, "owner.json"), info = await lstat(marker);
@@ -553,7 +554,7 @@ export class MediaArtifactRegistry {
       if (!["image", "audio", "video"].includes(String(modality))) {
         throw new Error("Generated artifact modality is invalid.");
       }
-      this.offerCapture(lease, origin, "final-artifact", modality as DeliveredImaginationFragment["modality"], {
+      if (!recoveredMiniInline) this.offerCapture(lease, origin, "final-artifact", modality as DeliveredImaginationFragment["modality"], {
         streamId: streamKey,
         ...(nativeMediaTimeline(output.mediaTimeline) ? { mediaTimeline: nativeMediaTimeline(output.mediaTimeline) } : {})
       });
@@ -564,7 +565,7 @@ export class MediaArtifactRegistry {
         sha256,
         bytes: lease.size,
         relativePath: `artifacts/${basename(lease.path)}`,
-        createdAt: new Date(this.now()).toISOString(),
+        createdAt: recoveredMiniInline?.finishedAt ?? new Date(this.now()).toISOString(),
         ...(typeof output.seed === "number" && Number.isSafeInteger(output.seed)
           ? { seed: output.seed }
           : {}),
@@ -574,8 +575,8 @@ export class MediaArtifactRegistry {
         ...(typeof output.qualityNote === "string"
           ? { qualityNote: output.qualityNote.slice(0, 1_000) }
           : {})
-      }, nativeDelivery !== undefined);
-    } else if (nativeDelivery) {
+      }, nativeDelivery !== undefined || recoveredMiniInline !== undefined);
+    } else if (nativeDelivery || recoveredMiniInline) {
       throw new Error("Native media publication requires its real artifact file, MIME type and hash.");
     }
     this.revokeStream(`job:${brainId}:${jobId}`);

@@ -16,7 +16,7 @@ export interface NewBrainBuildHeadroomReport {
   blockers: string[];
 }
 
-type HeadroomPlan = Pick<WorkingMemoryResourcePlan, "resources" | "context" | "offload" | "diskSpace">;
+type HeadroomPlan = Pick<WorkingMemoryResourcePlan, "resources" | "context" | "offload" | "diskSpace" | "nativeArchitecture">;
 type MutableHeadroomPlan = HeadroomPlan & Pick<WorkingMemoryResourcePlan, "allowed" | "blockers" | "deviceResources"> & {
   buildHeadroom?: NewBrainBuildHeadroomReport;
 };
@@ -45,8 +45,9 @@ export function evaluateNewBrainBuildHeadroom(plan: HeadroomPlan,
   options: { allowAutoStorageIncrease?: boolean } = {}): NewBrainBuildHeadroomReport {
   const resources = plan.resources, evidence = plan.context.evidence;
   const selectedMemoryActivityBytes = exact(count(plan.offload.residentMemoryItems) * count(evidence.estimatedResidentMemoryItemBytes));
+  const miniTrainingMasterBytes = plan.nativeArchitecture?.formatVersion === 8 ? plan.nativeArchitecture.sizing.trainingMasterBytes : 0;
   const ramEstimate = sum(resources.residentFoundationBytes, evidence.selectedContextResidentBytes,
-    selectedMemoryActivityBytes, evidence.reservedTrainingTransferBytes);
+    selectedMemoryActivityBytes, evidence.reservedTrainingTransferBytes, miniTrainingMasterBytes);
   const storageEstimate = exact(count(resources.requiredStoragePoolBytes));
   const primaryEstimate = sum(plan.diskSpace.modelBytes, plan.diskSpace.checkpointBytes,
     plan.diskSpace.maximumWorkingMemorySpillBytes, plan.diskSpace.futureGrowthBytes, plan.diskSpace.operationWriteBytes);

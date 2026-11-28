@@ -493,6 +493,9 @@ class NativeDecoderExecutionOps:
             "attentionWriteBytes": self.brain.working_attention_pager._metrics["bytesWritten"],
             "activationTransferBytes": self._activation_transfer_bytes}
 
+    def _observed_device_budget(self, name, _reading):
+        return self.brain.resource_policy.device_budget(name, fresh=True)
+
     @contextmanager
     def observation_resources(self, candidate, budget_sha):
         lock, stop = threading.RLock(), threading.Event()
@@ -506,7 +509,7 @@ class NativeDecoderExecutionOps:
                 budgets = self._budgets()
                 participating = {}
                 for name in participants:
-                    observed = self.brain.resource_policy.device_budget(name, fresh=True)
+                    observed = self._observed_device_budget(name, reading)
                     if not observed: raise RuntimeError("whole-path participant budget is unavailable")
                     participating[observed["deviceId"]] = observed
                 with lock:

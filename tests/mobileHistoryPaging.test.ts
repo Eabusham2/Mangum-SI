@@ -21,7 +21,7 @@ async function fixture(ledger = true) {
   }));
   const gateway = new MobileGateway({ root, list: async () => [], get: async () => ({ messages: [message("legacy")] }) as BrainDocument,
     ...(ledger ? { conversationPage } : {}) }, { ingestPaths: async () => { throw new Error("No ingestion permitted in history fixture"); } },
-    Object.assign(new EventEmitter(), { send: async () => { throw new Error("No chat permitted in history fixture"); }, cancel: () => { throw new Error("No cancellation permitted in history fixture"); } }));
+    Object.assign(new EventEmitter(), { sendMobileTurn: async () => { throw new Error("No chat permitted in history fixture"); }, cancel: () => { throw new Error("No cancellation permitted in history fixture"); } }));
   const pairing = await gateway.startPairing({ allowLan: false });
   const base = `http://127.0.0.1:${pairing.port}`;
   const response = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", connection: "close" },

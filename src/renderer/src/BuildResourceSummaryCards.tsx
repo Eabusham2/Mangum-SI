@@ -23,6 +23,7 @@ export function BuilderResourceSummary({ plan, topology, sourceCount, localBytes
   const dense = rows.memory.length + rows.storage.length > 4;
   const personalBytes = plan?.personalization?.enabled ? plan.personalization.sourceBytes : 0;
   const selectedSourceCount = sourceCount + (personalBytes > 0 ? 1 : 0);
+  const mini = plan?.nativeArchitecture?.formatVersion === 8 ? plan.nativeArchitecture.sizing : undefined;
   return <div className="memory-storage-inputs" aria-label="Memory and storage calculation"
     aria-busy={pending || undefined} data-estimates={previousMessage ? "previous" : "current"}>
     <div className="builder-experiences-card">
@@ -43,6 +44,13 @@ export function BuilderResourceSummary({ plan, topology, sourceCount, localBytes
         <span className="builder-rcc-remaining">{formatStorageGb(plan.diskSpace.projectedRemainingBytes)} storage left after plan
           {plan.diskSpace.mandatoryReserveBytes > 0 ? ` · ${formatStorageGb(plan.diskSpace.projectedAboveReserveBytes)} above the selected reserve` : ""}</span>
         {plan.buildHeadroom ? <span>Build headroom · at least 10% above the estimate{plan.buildHeadroom.allowed ? "" : " · increase allocation"}</span> : null}
+        {mini ? <>
+          <span>0.30 BPW reference budget · {formatBytes(mini.referenceBudgetBytes)}</span>
+          <span>Encoded weight payload · {formatBytes(mini.artifactPayloadBytes)} ({(8 * mini.artifactPayloadBytes / mini.logicalWeightCount).toFixed(2)} BPW)</span>
+          <span>FP32 training masters · {formatBytes(mini.trainingMasterBytes)} additional</span>
+          <span>{mini.artifactPayloadBytes > mini.referenceBudgetBytes ? "The encoded payload exceeds the reference budget. " : ""}
+            Weight estimates exclude checkpoint overhead, activations and training scratch.</span>
+        </> : null}
       </> : <strong>{placeholder}</strong>}
     </div>
   </div>;

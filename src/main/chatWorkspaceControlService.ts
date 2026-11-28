@@ -298,6 +298,13 @@ export class ChatWorkspaceControlService {
       error: "The app restarted before a final receipt. Inspect current settings; this action is not replayed automatically." };
     return structuredClone(receipt);
   }
+  /** Main-only: clients holding their original request authority can wait for
+   * this exact writer and its final receipt instead of reporting queued as saved. */
+  async settleSettingsOperation(brainId: string, operationId: string): Promise<ChatResourceOperation> {
+    const existing = await this.resourceStatus(brainId, operationId);
+    await this.resourceRuns.get(existing.id)?.promise;
+    return this.resourceStatus(brainId, existing.id);
+  }
   async mergeReview(brainId: string, reviewId: string): Promise<ChatMergeReview> {
     this.prune(); const draft = this.merges.get(id(reviewId, "merge review"));
     if (!draft || draft.review.brainId !== brainId || draft.requestKey) throw new Error("This merge review is unavailable or already submitted; inspect its status or prepare a new review.");

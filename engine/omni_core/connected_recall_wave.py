@@ -58,6 +58,12 @@ class PreparedConnectedRecallWave:
             raise RuntimeError("concurrent recall cannot borrow a live learning transaction")
         self.rows, self.policy, self.cancelled, self.closed = [], policy, cancelled, False
         self.decoder = decoder
+        self._mini = None
+        if vars(decoder).get("mini_memory") is not None:
+            from .mini_connected_recall_wave import PreparedMiniRecallWave
+
+            self._mini = PreparedMiniRecallWave(decoder, policy, cancelled=cancelled)
+            return
         self.regions = tuple(region for region in decoder.modules() if isinstance(region, NativeRegion))
         for region in self.regions:
             binding = region._recall
@@ -84,6 +90,8 @@ class PreparedConnectedRecallWave:
         from .connected_regions import NativeRegion
         from .connected_recall_binding import recall_source_snapshot
         self.check()
+        if self._mini is not None:
+            return self._mini.validate()
         if tuple(region for region in self.decoder.modules() if isinstance(region, NativeRegion)) != self.regions:
             raise RuntimeError("connected recall topology changed before delivery")
         for region, binding, graph, snapshot in self.rows:
@@ -107,6 +115,11 @@ class PreparedConnectedRecallWave:
         read_token = _READ.set(None)
         token, owners, bindings = None, [], {}
         try:
+            if self._mini is not None:
+                with self._mini.worker(stopped) as mini_bindings:
+                    token = _BINDINGS.set(mini_bindings)
+                    yield
+                return
             for region, binding, graph, _snapshot in self.rows:
                 if stopped(): raise InterruptedError("connected worker stopped before recall ownership")
                 if binding is None:
@@ -137,6 +150,9 @@ class PreparedConnectedRecallWave:
     def close(self):
         # The dispatcher's held wave reservation owns this bounded metadata;
         # the source graph itself remains owned by its native memory object.
+        if self._mini is not None:
+            self._mini.close()
+            self._mini = None
         self.closed = True
         self.rows.clear()
         self.regions = ()

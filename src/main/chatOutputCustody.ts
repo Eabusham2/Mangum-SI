@@ -3,8 +3,10 @@ import { constants as bufferConstants } from "node:buffer";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { constants, fstatSync, lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate as yieldMain } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { checkedChatOutputDelivery, sameChatOutputDelivery, type ChatOutputDelivery } from "../shared/chatOutputDelivery";
 import { checkedChatOutputResume, sameChatOutputResume, type ChatOutputResume } from "../shared/chatOutputResume";
 import { canonicalArrayValueRanges, canonicalObjectFieldRange } from "./canonicalJsonRanges";
@@ -13,11 +15,11 @@ import { HostReceiveRamLease, HostResultStorageLease, SharedResourceRegistry, ty
 import { chatOutputRamCanonical, checkedChatOutputRamAuthority, checkedChatOutputRamQuery,
   type ChatOutputRamQuery, type ChatOutputRamAuthorityData, type ChatOutputRamReviewBody } from "../shared/chatOutputRam";
 import { sqliteFilename } from "./sqliteFilename";
-import type { BrainDocument, ChatResult } from "../shared/types";
+import type { BrainDocument, ChatGenerationEnd, ChatMessage, ChatResult } from "../shared/types";
 import { ChatOutputReceiveSource, hasAdmittedChatParse, type ChatOutputIntegrityWindow } from "./chatOutputReceive";
 import { admittedChatRootSpans } from "./chatAdmittedRangeGuard";
 import { EngineSupervisor, requireChatOutputSavedOriginDispatch, requireChatOutputSavedOriginRejection,
-  requireChatOutputSavedOriginNotWritten } from "./engineSupervisor";
+  requireChatOutputSavedOriginNotWritten, type RetainedMiniLiveObservationOwner } from "./engineSupervisor";
 import { issueChatOutputSavedOrigin, type ChatOutputSavedOrigin, type ChatOutputSavedOriginOwnerContext } from "./chatOutputSavedOrigin";
 import { checkedChatOutputSavedOriginRefusal, type ChatOutputSavedOriginAttempt, type ChatOutputSavedOriginRefusal } from "../shared/chatOutputSavedOrigin";
 import { ChatOutputDesktopPublication, ChatOutputDesktopSink } from "./chatOutputDesktopSink";
@@ -25,6 +27,33 @@ import { NonDesktopChatOutputParticipant } from "./chatOutputNonDesktop";
 import { requireIssuedGlobalResidency } from "./runtimeResidencyCollector";
 import { captureBoundedChatOutputProjection } from "./chatOutputProjectionGuard";
 import { requireAgentParentOutputScope, type AgentParentOutputScope } from "./agentOutputTransfer";
+import { canonicalBasicData } from "./basicNativeArchitecture";
+import type { TeachFactReceipt, TeachFactRequest } from "../shared/teaching";
+import { checkedTeachFactReceipt } from "./teachFactContract";
+import { readSavedMiniConnectedExecutionManifest, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
+import type { InstanceResumeFrontier } from "../shared/instanceLifecycle";
+import type { MiniConnectedVisualPauseFlight } from "./miniConnectedVisualPause";
+import { MINI_CONNECTED_EXPERT_GROWTH_FIELD, checkedMiniConnectedExpertGrowth } from "./miniConnectedExpertGrowthState";
+import { MINI_CONNECTED_ATTENTION_FIELD, checkedMiniConnectedFreshAttention } from "./miniConnectedFreshAttention";
+import { MINI_CONNECTED_SOURCE_FENCE, checkedMiniConnectedSourceFence } from "./miniConnectedUnlearningFence";
+import { MINI_CONNECTED_NAP_EVALUATION, checkedMiniConnectedNapEvaluation } from "./miniConnectedNapEvaluation";
+import { observedChatInputHash, verifiedNativeAudioInput, verifiedNativeAudioReceipt } from "./nativeAudioIdentity";
+import { receivedChatInputFromLedger, type ChatInputReceiptExpectation } from "./chatInputReceipt";
+import { checkedChatInputProvenance } from "../shared/chatInputProvenance";
+import { admitWholeBrainCatalogMemory, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
+import { checkedConnectedMiniGifCoverage, checkedConnectedMiniPcmWavCoverage, checkedConnectedMiniStockMediaCoverage,
+  connectedMiniFileProfile, connectedMiniStockMediaProfile, isConnectedMiniMediaName, connectedMiniGifMaximumFrames,
+  connectedMiniPcmWavSamples, checkedConnectedMiniTextCoverage, checkedConnectedMiniCsvCoverage, checkedConnectedMiniJsonlCoverage,
+  checkedConnectedMiniArrowCoverage, checkedConnectedMiniParquetCoverage, checkedConnectedMiniPdfCoverage, checkedConnectedMiniSqliteCoverage,
+  isConnectedMiniDocumentKind, isConnectedMiniArrowName, isConnectedMiniPdfName, isConnectedMiniSqliteName,
+  isConnectedMiniTextName, isConnectedMiniJsonlName, isConnectedMiniParquetName, type ConnectedMiniDocumentKind,
+  checkedConnectedMiniPreparedJsonl, type ConnectedMiniPreparedJsonl,
+  checkedConnectedMiniParserAlias, type ConnectedMiniParserAlias,
+  type ConnectedMiniFileKind, type ConnectedMiniGifReceipt, type ConnectedMiniPcmWavReceipt, type ConnectedMiniTextReceipt,
+  type ConnectedMiniCsvReceipt, type ConnectedMiniJsonlReceipt } from "./miniConnectedFileEncode";
+import { checkedConnectedMiniPreparedMedia, connectedMiniParserMediaTraceId,
+  type ConnectedMiniPreparedMedia, type ConnectedMiniParserMediaReceipt } from "./miniConnectedParserMedia";
+import { requireReadUnresolvedNativeToolIntent, type UnresolvedNativeToolIntent } from "./toolIntentJournal";
 
 const issuance = {}, expectations = new WeakSet<ChatOutputReceiveExpectation>(), proofs = new WeakSet<ChatOutputReceiveProof>();
 const configurationPermits = new WeakSet<ChatOutputConfigurationApplyPermit>();
@@ -70,6 +99,9 @@ interface ExpectationInput {
 }
 interface HeldFile { readonly handle: FileHandle; readonly path: string; readonly stat: BigIntStats; readonly directory: boolean; closed: boolean }
 interface LedgerBinding { readonly field: "humanMessage" | "message" | "trace"; readonly identifier: string; readonly sha256: string; readonly sequence: number }
+const connectedMiniRootFormat = "omni-mini-connected-engine";
+const sqliteHeader = Buffer.from("SQLite format 3\0");
+type ConnectedMiniChatFact = Readonly<{ architectureSha256: string }>;
 
 /** A secret source handshake issued only by the actual correlated Worker. */
 export class ChatOutputRamAuthority {
@@ -116,6 +148,7 @@ export class ChatOutputConfigurationApplyPermit {
 /** Retained before the first open/stat/admission, including uncertain cleanup. */
 class ProofResources {
   readonly files: HeldFile[] = [];
+  readonly absentPaths: string[] = [];
   lease?: HostReceiveRamLease;
   buffer?: Buffer;
   scratch?: Buffer;
@@ -140,6 +173,8 @@ class ProofResources {
       if (named.isSymbolicLink() || !sameFile(held.stat, named, held.directory) || !sameFile(held.stat, actual, held.directory))
         throw new Error("Committed chat output lost its exact selected file/path identity.");
     }
+    for (const path of this.absentPaths) if (lstatSync(path, { throwIfNoEntry: false }))
+      throw new Error("Connected Mini selected conversation SQLite must be standalone, without sidecars.");
   }
   async close(): Promise<void> {
     if (this.closed) return;
@@ -154,15 +189,1442 @@ class ProofResources {
   }
 }
 
+function exactFields(value: RecordValue, required: readonly string[], optional: readonly string[] = []): boolean {
+  return required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+}
+
+type MiniConversationTarget = Readonly<Pick<ChatOutputDelivery, "brainId" | "executionId">>;
+type MiniCommittedTurnTarget = Readonly<Pick<ChatOutputDelivery, "brainId" | "turnId" | "inputSha256">>;
+type MiniPausedConversation = Readonly<{ checkpointId: string; turnId: string; manifestSha256: string; sourceSha256: string; manifestBytes: number }>;
+
+function selectedMiniConversation(metadata: RecordValue, raw: string, target: MiniConversationTarget) {
+  if (metadata.format !== connectedMiniRootFormat || metadata.formatVersion !== 1 || metadata.brain_id !== target.brainId ||
+      target.executionId !== null || !exactFields(metadata, ["format", "formatVersion", "brain_id", "architectureSha256", "selectedLinkBank", "applicationState"],
+        ["selectedRegions", MINI_CONNECTED_EXPERT_GROWTH_FIELD, MINI_CONNECTED_ATTENTION_FIELD, MINI_CONNECTED_NAP_EVALUATION, MINI_CONNECTED_SOURCE_FENCE]) ||
+      Object.hasOwn(metadata, "selectedRegions") && !Array.isArray(metadata.selectedRegions) ||
+      typeof metadata.architectureSha256 !== "string" || !digest.test(metadata.architectureSha256) || canonicalBasicData(metadata) !== raw) {
+    throw new Error("Connected Mini chat output requires its exact selected format-9 Root.");
+  }
+  if (Object.hasOwn(metadata, MINI_CONNECTED_EXPERT_GROWTH_FIELD)) {
+    if (!Array.isArray(metadata.selectedRegions) || metadata.selectedRegions.length < 2)
+      throw new Error("Connected Mini chat Root growth needs its selected regional ancestors.");
+    const parentRoots = metadata.selectedRegions.map((value, index) => {
+      const region = record(value);
+      if (region.index !== index || typeof region.parentRootSha256 !== "string" || !digest.test(region.parentRootSha256))
+        throw new Error("Connected Mini chat Root growth has another regional ancestor.");
+      return region.parentRootSha256;
+    });
+    checkedMiniConnectedExpertGrowth(metadata[MINI_CONNECTED_EXPERT_GROWTH_FIELD], parentRoots);
+  }
+  if (Object.hasOwn(metadata, MINI_CONNECTED_ATTENTION_FIELD)) {
+    checkedMiniConnectedFreshAttention(metadata[MINI_CONNECTED_ATTENTION_FIELD]);
+    if (!Array.isArray(metadata.selectedRegions) || metadata.selectedRegions.length < 2)
+      throw new Error("Connected Mini Fresh Attention needs the actual selected regional state.");
+  }
+  if (Object.hasOwn(metadata, MINI_CONNECTED_SOURCE_FENCE)) {
+    checkedMiniConnectedSourceFence(metadata[MINI_CONNECTED_SOURCE_FENCE]);
+    if (!Object.hasOwn(metadata, MINI_CONNECTED_ATTENTION_FIELD)) throw new Error("Connected Mini source exclusions need their selected attention boundary.");
+  }
+  if (Object.hasOwn(metadata, MINI_CONNECTED_NAP_EVALUATION))
+    checkedMiniConnectedNapEvaluation(metadata[MINI_CONNECTED_NAP_EVALUATION], target.brainId, metadata.architectureSha256);
+  const bank = record(metadata.selectedLinkBank), selection = record(metadata.applicationState);
+  if (!exactFields(bank, ["format", "descriptorSha256", "path", "sha256", "bytes"]) || bank.format !== "omni-mini-connected-link-bank-1" ||
+      bank.descriptorSha256 !== metadata.architectureSha256 || typeof bank.path !== "string" || !/^mini-connected-banks\/[a-f0-9]{32}\.safetensors$/.test(bank.path) ||
+      typeof bank.sha256 !== "string" || !digest.test(bank.sha256) || !Number.isSafeInteger(bank.bytes) || Number(bank.bytes) < 1 ||
+      !exactFields(selection, ["conversation", "replay", "working"])) throw new Error("Connected Mini chat Root has a foreign selected application state.");
+  let cohort: string | undefined, conversation: { sha256: string; bytes: number } | undefined;
+  for (const role of ["conversation", "replay", "working"] as const) {
+    const image = record(selection[role]);
+    const matched = typeof image.path === "string" && /^mini-connected-state\/([a-f0-9]{32})\/(conversation|replay|working)\.sqlite3$/.exec(image.path);
+    if (!exactFields(image, ["path", "bytes", "sha256"]) || !matched || matched[2] !== role || (cohort && matched[1] !== cohort) ||
+        !Number.isSafeInteger(image.bytes) || Number(image.bytes) < 100 || typeof image.sha256 !== "string" || !digest.test(image.sha256))
+      throw new Error("Connected Mini chat Root has a foreign selected SQLite role.");
+    cohort = matched[1];
+    if (role === "conversation") conversation = { sha256: image.sha256, bytes: Number(image.bytes) };
+  }
+  return { connected: { architectureSha256: metadata.architectureSha256 }, cohort: cohort!, image: conversation! };
+}
+
+/** The selected Root seals the entire standalone SQLite image. No mutable
+ * table, receipt from the incoming body, or legacy sidecar is evidence. */
+async function openSelectedMiniConversation(engine: string, raw: string, metadata: RecordValue, target: MiniConversationTarget,
+  resources: ProofResources, current: () => void) {
+  const { connected, cohort, image } = selectedMiniConversation(metadata, raw, target);
+  const state = join(engine, "mini-connected-state"), selected = join(state, cohort), path = join(selected, "conversation.sqlite3");
+  await resources.file(state, true); current(); await resources.file(selected, true); current();
+  resources.absentPaths.push(...["-wal", "-shm", "-journal"].map(suffix => path + suffix)); current();
+  const file = await resources.file(path); current();
+  if (file.stat.size !== BigInt(image.bytes)) throw new Error("Connected Mini selected conversation SQLite has another exact extent.");
+  const checksum = createHash("sha256"), chunk = resources.scratch = Buffer.allocUnsafeSlow(chunkBytes);
+  for (let offset = 0; offset < image.bytes;) {
+    current(); const part = await file.handle.read(chunk, 0, Math.min(chunk.length, image.bytes - offset), offset);
+    current();
+    if (!part.bytesRead) throw new Error("Connected Mini selected conversation SQLite ended before its exact extent.");
+    if (offset === 0 && (part.bytesRead < 100 || !chunk.subarray(0, sqliteHeader.length).equals(sqliteHeader) || chunk[18] !== 1 || chunk[19] !== 1))
+      throw new Error("Connected Mini selected conversation SQLite is not a standalone rollback image.");
+    checksum.update(chunk.subarray(0, part.bytesRead)); offset += part.bytesRead;
+  }
+  if (checksum.digest("hex") !== image.sha256) throw new Error("Connected Mini selected conversation SQLite checksum differs.");
+  current(); const database = resources.database = new DatabaseSync(sqliteFilename(path), { readOnly: true });
+  database.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256; BEGIN;"); current();
+  const owner = database.prepare("SELECT 1 FROM meta WHERE key=? AND value=? LIMIT 2");
+  if (owner.all("brain_id", target.brainId).length !== 1 || owner.all("format", "omni-neural-conversation-ledger").length !== 1)
+    throw new Error("Connected Mini selected conversation SQLite belongs to another native owner.");
+  return { connected, database, imageBytes: image.bytes, conversationSha256: image.sha256 };
+}
+
+function miniCompletionMarkerId(brainId: string, turnId: string): string {
+  return hash(Buffer.from(`${brainId}\0${turnId}\0completed-turn-v1`, "utf8"));
+}
+
+function eligibleMiniLedgerRows(database: DatabaseSync, imageBytes: number, current: () => void) {
+  // The previously authenticated complete file image anchors the numbered
+  // rows, not a mutable SQL aggregate. Keep the native row's canonical hash
+  // and unlearning fences; no row may resolve to a redacted/excluded source.
+  const bounds = database.prepare(`SELECT sequence,attention_epoch,octet_length(created_at) AS time_bytes,
+    octet_length(payload_sha256) AS payload_bytes,octet_length(previous_sha256) AS previous_bytes,octet_length(row_sha256) AS row_bytes,
+    octet_length(payload_json) AS json_bytes FROM entries e WHERE entry_key=? AND kind=? AND typeof(payload_json)='text'
+    AND NOT EXISTS(SELECT 1 FROM unlearning_redactions WHERE entry_key=e.entry_key)
+    AND NOT EXISTS(SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=e.entry_key) LIMIT 2`);
+  const headers = database.prepare("SELECT created_at,payload_sha256,previous_sha256,row_sha256 FROM entries WHERE sequence=? AND entry_key=? AND kind=?");
+  return (kind: "message" | "trace", rowId: string) => {
+    current(); const entryKey = `${kind}:${rowId}`, rows = bounds.all(entryKey, kind), extent = rows[0];
+    if (rows.length !== 1 || !extent || !Number.isSafeInteger(extent.sequence) || Number(extent.sequence) < 1 ||
+        !Number.isSafeInteger(extent.attention_epoch) || Number(extent.attention_epoch) < 0 || !Number.isSafeInteger(extent.time_bytes) ||
+        Number(extent.time_bytes) < 1 || Number(extent.time_bytes) > 128 || extent.payload_bytes !== 64 || extent.previous_bytes !== 64 ||
+        extent.row_bytes !== 64 || !Number.isSafeInteger(extent.json_bytes) || Number(extent.json_bytes) < 2 || Number(extent.json_bytes) > imageBytes)
+      throw new Error("Connected Mini completion references no exact, eligible numbered native ledger row.");
+    const sequence = Number(extent.sequence), attentionEpoch = Number(extent.attention_epoch), header = headers.get(sequence, entryKey, kind);
+    if (!header || typeof header.created_at !== "string" || typeof header.payload_sha256 !== "string" || !digest.test(header.payload_sha256) ||
+        typeof header.previous_sha256 !== "string" || !digest.test(header.previous_sha256) || typeof header.row_sha256 !== "string" ||
+        hash(Buffer.from(JSON.stringify({ attentionEpoch, createdAt: header.created_at, entryKey, kind, payloadSha256: header.payload_sha256,
+          previousSha256: header.previous_sha256, sequence }))) !== header.row_sha256)
+      throw new Error("Connected Mini selected native ledger row checksum differs.");
+    return { sequence, attentionEpoch, bytes: Number(extent.json_bytes), createdAt: header.created_at, sha256: header.payload_sha256 };
+  };
+}
+
+function selectedMiniTurnBindings(database: DatabaseSync, imageBytes: number, target: MiniCommittedTurnTarget, current: () => void) {
+  const numbered = eligibleMiniLedgerRows(database, imageBytes, current);
+  const markerId = miniCompletionMarkerId(target.brainId, target.turnId), marker = numbered("trace", markerId);
+  // Only this small marker is materialized before the real body grant. No
+  // message or normal trace payload enters V8 before its ordinary receive.
+  if (marker.bytes > chunkBytes) throw new Error("Connected Mini completed turn receipt exceeds its bounded native marker.");
+  const value = database.prepare("SELECT CAST(payload_json AS BLOB) AS json FROM entries WHERE sequence=?").get(marker.sequence)?.json;
+  if (!(value instanceof Uint8Array) || value.byteLength !== marker.bytes) throw new Error("Connected Mini completion lost its exact receipt marker.");
+  const markerRaw = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (hash(markerRaw) !== marker.sha256) throw new Error("Connected Mini completed turn receipt marker checksum differs.");
+  const completion = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(markerRaw)));
+  const markerFields = ["id", "kind", "turn_id", "created_at", "attention_epoch", "turnCompleted"];
+  if (!exactFields(completion, markerFields) || completion.id !== markerId || completion.kind !== "chat-turn-completed" ||
+      completion.turn_id !== target.turnId || completion.created_at !== marker.createdAt || completion.attention_epoch !== marker.attentionEpoch ||
+      markerFields.some(key => !canonicalObjectFieldRange(markerRaw, key))) throw new Error("Connected Mini has no actual selected completion trace.");
+  const receiptSpan = canonicalObjectFieldRange(markerRaw, "turnCompleted")!, receipt = record(completion.turnCompleted);
+  if (!exactFields(receipt, ["format", "formatVersion", "turnId", "inputSha256", "humanMessageId", "brainMessageId", "traceId",
+      "inferenceCount", "parameterChecksumAfter", "committedAt"], ["generationEnd", "inputProvenance", "nativeAudioInput", "selfWaitId"]) ||
+      receipt.format !== "omni-completed-chat-turn" || receipt.formatVersion !== 1 || receipt.turnId !== target.turnId || receipt.inputSha256 !== target.inputSha256 ||
+      receipt.committedAt !== marker.createdAt || !Number.isSafeInteger(receipt.inferenceCount) || Number(receipt.inferenceCount) < 1 ||
+      typeof receipt.parameterChecksumAfter !== "string" || !digest.test(receipt.parameterChecksumAfter) ||
+      Object.keys(receipt).some(key => !canonicalObjectFieldRange(markerRaw, key, receiptSpan)))
+    throw new Error("Connected Mini chat output changed its exact selected turn receipt.");
+  const bindings: Array<LedgerBinding & { bytes: number }> = [], sequences = new Set([marker.sequence]);
+  for (const [field, kind, receiptField] of [["humanMessage", "message", "humanMessageId"], ["message", "message", "brainMessageId"], ["trace", "trace", "traceId"]] as const) {
+    const rowId = identifier(receipt[receiptField]), row = numbered(kind, rowId);
+    if (sequences.has(row.sequence) || row.attentionEpoch !== marker.attentionEpoch) throw new Error("Connected Mini completion lost its original numbered turn rows.");
+    sequences.add(row.sequence); bindings.push({ field, identifier: rowId, sha256: row.sha256, sequence: row.sequence, bytes: row.bytes });
+  }
+  current(); return { receipt, bindings, attentionEpoch: marker.attentionEpoch, numbered,
+    turnReceiptSha256: hash(markerRaw.subarray(receiptSpan.start, receiptSpan.end)) };
+}
+
+function selectedMiniChatBindings(database: DatabaseSync, imageBytes: number, target: Readonly<ChatOutputDelivery>, current: () => void) {
+  const selection = selectedMiniTurnBindings(database, imageBytes, target, current);
+  if (selection.turnReceiptSha256 !== target.turnReceiptSha256) throw new Error("Connected Mini chat output changed its exact selected turn receipt.");
+  return selection;
+}
+
+export interface ConnectedMiniCommittedChatExpectation {
+  readonly turnId: string;
+  readonly input: string;
+  readonly inputSha256: string;
+  readonly minimumInferenceCount: number;
+}
+
+export interface ConnectedMiniCommittedChatCandidate extends ConnectedMiniCommittedChatExpectation {
+  readonly humanMessageId: string;
+  readonly brainMessageId: string;
+  readonly traceId: string;
+}
+
+export interface ConnectedMiniCommittedChatReceipt {
+  readonly format: "omni-chat-turn-receipt-query";
+  readonly formatVersion: 1;
+  readonly brainId: string;
+  readonly turnId: string;
+  readonly inputSha256: string;
+  readonly committed: true;
+  readonly turnCommitted: true;
+  readonly idempotentCompletion: true;
+  readonly legacyMatched: false;
+  readonly inferenceCount: number;
+  readonly parameterChecksumAfter: string;
+  readonly engineUpdatedAt: string;
+  readonly connectedMini: Readonly<{ formatVersion: 9; architectureSha256: string; selectedRootSha256: string; conversationSha256: string }>;
+  readonly humanMessage: Readonly<RecordValue>;
+  readonly brainMessage: Readonly<RecordValue>;
+  readonly trace: Readonly<RecordValue>;
+  readonly noReply: boolean;
+  readonly generationEnd?: ChatGenerationEnd;
+  readonly selfWaitId?: string;
+}
+
+function freezeReceiptData<T>(value: T): Readonly<T> {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const item of Object.values(value)) freezeReceiptData(item);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Read/host-image proof only, never a live reply, delivery or configuration capability. */
+export class ConnectedMiniCommittedChatReceiptProof {
+  readonly #current: () => void;
+  constructor(key: object, readonly brainDirectory: string, readonly savedSource: SavedMiniConnectedSource,
+    readonly receipt: ConnectedMiniCommittedChatReceipt, current: () => void) {
+    if (key !== issuance) throw new Error("Connected Mini chat receipt proof needs its actual Main issuer.");
+    this.#current = current;
+    Object.freeze(this);
+  }
+  get brainId(): string { return this.receipt.brainId; }
+  get architectureSha256(): string { return this.receipt.connectedMini.architectureSha256; }
+  get selectedRootSha256(): string { return this.receipt.connectedMini.selectedRootSha256; }
+  get inferenceCount(): number { return this.receipt.inferenceCount; }
+  require(): void { this.#current(); }
+  requireProjection(result: ChatResult): void {
+    this.require();
+    const { humanMessage: human, brainMessage: reply, trace, turnId } = this.receipt;
+    const sameMessage = (actual: ChatResult["humanMessage"], saved: Readonly<RecordValue>) =>
+      actual.id === saved.id && actual.role === saved.role && actual.content === saved.content && actual.turnId === turnId &&
+      (actual.attentionEpoch ?? 0) === saved.attentionEpoch && Date.parse(actual.createdAt) === Date.parse(String(saved.createdAt));
+    if (result.brain.id !== this.brainId || !sameMessage(result.humanMessage, human) || !sameMessage(result.brainMessage, reply) ||
+        result.brainMessage.traceId !== trace.id || result.trace.id !== trace.id || result.trace.input !== human.content ||
+        Date.parse(result.trace.createdAt) !== Date.parse(String(trace.created_at ?? trace.createdAt))) {
+      throw new Error("Connected Mini recovery changed its exact saved host turn projection.");
+    }
+  }
+}
+
+function selectedMiniInferenceCount(database: DatabaseSync | undefined, brainId: string): number {
+  if (!database) return 0;
+  const schema = database.prepare("SELECT type FROM sqlite_schema WHERE lower(name)='mini_connected_controller_state' LIMIT 2").all();
+  if (!schema.length) return 0;
+  if (schema.length !== 1 || schema[0]?.type !== "table") throw new Error("Connected Mini recovery has no selected controller table.");
+  const rows = database.prepare("SELECT slot,schema_version,brain_id=? AS own,max_seq_len,inference_count FROM mini_connected_controller_state LIMIT 2").all(brainId);
+  const selected = rows[0];
+  if (rows.length !== 1 || selected?.slot !== 1 || selected.schema_version !== 1 || selected.own !== 1 ||
+      !Number.isSafeInteger(selected.max_seq_len) || Number(selected.max_seq_len) < 8 ||
+      !Number.isSafeInteger(selected.inference_count) || Number(selected.inference_count) < 0)
+    throw new Error("Connected Mini recovery has another selected controller owner or count.");
+  return Number(selected.inference_count);
+}
+
+async function withSelectedMiniRecovery<T>(brainDirectory: string, source: SavedMiniConnectedSource, options: WholeBrainCatalogReadOptions,
+  use: (selection: Awaited<ReturnType<typeof openSelectedMiniConversation>> | undefined, current: () => void, budget: number) => Promise<T>,
+  paused?: MiniPausedConversation): Promise<T> {
+  const owner = identifier(source.brainId), engine = join(brainDirectory, "engine");
+  if (basename(brainDirectory) !== owner || realpathSync(brainDirectory) !== brainDirectory || source.descriptor.formatVersion !== 9 ||
+      source.descriptor.graphId !== owner || !digest.test(source.selectedRootSha256)) throw new Error("Connected Mini receipt needs its verified saved owner.");
+  const resources = new ProofResources();
+  const current = () => { options.signal?.throwIfAborted(); resources.requireFiles(); };
+  try {
+    await resources.file(brainDirectory, true); current();
+    await resources.file(engine, true); current();
+    const parent = await resources.file(join(engine, "brain.json")); current();
+    const stage = join(engine, "mini-connected-sources");
+    await resources.file(stage, true); current();
+    const manifest = await resources.file(join(stage, "mini-connected-sources.json")); current();
+    const parentBytes = Number(parent.stat.size), manifestBytes = Number(manifest.stat.size), budget = 48 * (parentBytes + manifestBytes) + 2 * 1024 * 1024;
+    if ([parentBytes, manifestBytes].some(bytes => !Number.isSafeInteger(bytes) || bytes < 2 ||
+        bytes > bufferConstants.MAX_LENGTH || bytes > bufferConstants.MAX_STRING_LENGTH))
+      throw new Error("Connected Mini committed Root exceeds the available exact read extent.");
+    await admitWholeBrainCatalogMemory(options, budget, "Connected Mini committed Root, retained descriptor and SQLite window"); current();
+    const readHeld = async (file: HeldFile, bytes: number) => {
+      const buffer = Buffer.allocUnsafeSlow(bytes);
+      for (let offset = 0; offset < bytes;) {
+        const part = await file.handle.read(buffer, offset, Math.min(chunkBytes, bytes - offset), offset);
+        current(); if (!part.bytesRead) throw new Error("Connected Mini committed metadata ended before its selected extent.");
+        offset += part.bytesRead;
+      }
+      return buffer;
+    };
+    const buffer = resources.buffer = await readHeld(parent, parentBytes);
+    if (hash(buffer) !== source.selectedRootSha256) throw new Error("Connected Mini recovery no longer selects its verified saved Root.");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    if (decoder.decode(await readHeld(manifest, manifestBytes)) !== canonicalBasicData(source.descriptor))
+      throw new Error("Connected Mini recovery no longer holds its verified retained source descriptor.");
+    const raw = decoder.decode(buffer), metadata = record(JSON.parse(raw));
+    if (metadata.format !== connectedMiniRootFormat || metadata.formatVersion !== 1 || metadata.brain_id !== owner ||
+        metadata.architectureSha256 !== source.descriptor.sha256) throw new Error("Connected Mini recovery Root has another saved graph.");
+    let conversationRoot = metadata, conversationRaw = raw;
+    if (paused) {
+      const { connectedExecution, ...base } = metadata, selector = record(connectedExecution), baseRaw = canonicalBasicData(base);
+      if (source.suspendedCheckpointId !== paused.checkpointId || canonicalBasicData(metadata) !== raw ||
+          !isDeepStrictEqual(selector, { format: "omni-mini-connected-execution-selection", version: 1,
+            checkpointId: paused.checkpointId, turnId: paused.turnId, manifestSha256: paused.manifestSha256,
+            bytes: paused.manifestBytes, sourceRootSha256: paused.sourceSha256 }) || hash(Buffer.from(baseRaw)) !== paused.sourceSha256)
+        throw new Error("Connected Mini visual pause lost its exact Root-selected application state.");
+      // Re-hold the same manifest alongside the SQLite image. A concurrent
+      // replacement cannot preserve this ownership proof across the read.
+      const scope = join(engine, ".execution"), capsule = join(scope, paused.checkpointId);
+      await resources.file(scope, true); current(); await resources.file(capsule, true); current();
+      const file = await resources.file(join(capsule, `m-${paused.manifestSha256}.json`)); current();
+      if (file.stat.size !== BigInt(paused.manifestBytes)) throw new Error("Connected Mini visual pause changed its original manifest size.");
+      const checksum = createHash("sha256"), chunk = Buffer.allocUnsafeSlow(chunkBytes);
+      for (let offset = 0; offset < paused.manifestBytes;) {
+        const part = await file.handle.read(chunk, 0, Math.min(chunk.length, paused.manifestBytes - offset), offset);
+        current(); if (!part.bytesRead) throw new Error("Connected Mini visual pause changed its original manifest bytes.");
+        checksum.update(chunk.subarray(0, part.bytesRead)); offset += part.bytesRead;
+      }
+      if (checksum.digest("hex") !== paused.manifestSha256) throw new Error("Connected Mini visual pause manifest checksum differs.");
+      conversationRoot = base; conversationRaw = baseRaw;
+    }
+    const selection = Object.hasOwn(conversationRoot, "applicationState")
+      ? await openSelectedMiniConversation(engine, conversationRaw, conversationRoot, { brainId: owner, executionId: null }, resources, current) : undefined;
+    current(); const result = await use(selection, current, budget); current(); return result;
+  } finally { await resources.close(); }
+}
+
+const miniInlineReceiptDirectory = ".mini-connected-inline-receipts";
+const miniInlineOutputFields = ["shape", "seed", "randomlyInitialized", "initialization", "trainingSteps", "ideaSeed", "qualityNote",
+  "mediaOutputPlan", "mediaOutput", "containerFallback", "synchronizedAudio", "mediaTimeline", "generationPerformance", "inlineExecutionDevice",
+  "authoritativeAcceleratorIsolated"];
+
+/** A local operational terminal receipt, never a new Worker request or grant. */
+export async function readRecoveredMiniInlineArtifact(brainDirectory: string, source: SavedMiniConnectedSource,
+  original: UnresolvedNativeToolIntent, modality: string, options: WholeBrainCatalogReadOptions): Promise<{
+    readonly jobId: string; readonly finishedAt: string; readonly attentionEpoch: number; readonly output: RecordValue;
+  } | undefined> {
+  requireReadUnresolvedNativeToolIntent(original);
+  const owner = identifier(source.brainId), engine = join(brainDirectory, "engine"), directory = join(engine, miniInlineReceiptDirectory);
+  if (basename(brainDirectory) !== owner || realpathSync(brainDirectory) !== brainDirectory || source.descriptor.formatVersion !== 9 ||
+      source.descriptor.graphId !== owner || original.binding.brainId !== owner || !digest.test(source.selectedRootSha256))
+    throw new Error("Connected Mini inline recovery requires its original verified local owner.");
+  const proof = new ProofResources();
+  const current = () => { options.signal?.throwIfAborted(); proof.requireFiles(); };
+  try {
+    await proof.file(brainDirectory, true); await proof.file(engine, true); current();
+    if (!lstatSync(directory, { throwIfNoEntry: false })) return undefined;
+    await proof.file(directory, true); current();
+    const receiptPath = join(directory, `${original.executionId}.json`);
+    if (!lstatSync(receiptPath, { throwIfNoEntry: false })) return undefined;
+    const receiptFile = await proof.file(receiptPath), parent = await proof.file(join(engine, "brain.json")); current();
+    const receiptBytes = Number(receiptFile.stat.size), parentBytes = Number(parent.stat.size);
+    if (!Number.isSafeInteger(receiptBytes) || receiptBytes < 2 || receiptBytes > 65536 || receiptFile.stat.nlink !== 1n ||
+        !Number.isSafeInteger(parentBytes) || parentBytes < 2 || parentBytes > bufferConstants.MAX_STRING_LENGTH)
+      throw new Error("Connected Mini inline recovery lost its bounded receipt or saved Root.");
+    await admitWholeBrainCatalogMemory(options, 24 * (receiptBytes + parentBytes) + 2 * chunkBytes, "Connected Mini inline terminal file receipt"); current();
+    const readHeld = async (source: HeldFile, bytes: number) => {
+      const buffer = Buffer.allocUnsafeSlow(bytes);
+      for (let offset = 0; offset < bytes;) {
+        const part = await source.handle.read(buffer, offset, Math.min(chunkBytes, bytes - offset), offset);
+        current(); if (!part.bytesRead) throw new Error("Connected Mini inline receipt changed while reading.");
+        offset += part.bytesRead;
+      }
+      return buffer;
+    };
+    const decode = new TextDecoder("utf-8", { fatal: true }), rawParent = await readHeld(parent, parentBytes);
+    if (hash(rawParent) !== source.selectedRootSha256) throw new Error("Connected Mini inline recovery lost its selected saved Root.");
+    const metadata = record(JSON.parse(decode.decode(rawParent)));
+    const receipt = record(JSON.parse(decode.decode(await readHeld(receiptFile, receiptBytes))));
+    const attentionEpoch = Object.hasOwn(metadata, MINI_CONNECTED_ATTENTION_FIELD)
+      ? checkedMiniConnectedFreshAttention(metadata[MINI_CONNECTED_ATTENTION_FIELD]).epoch : 0;
+    if (metadata.format !== connectedMiniRootFormat || metadata.formatVersion !== 1 || metadata.brain_id !== owner ||
+        metadata.architectureSha256 !== source.descriptor.sha256 || !exactFields(receipt,
+          ["format", "version", "binding", "executionId", "intentSha256", "architectureSha256", "attentionEpoch", "jobId", "artifactPath", "artifactBytes", "artifactIdentity", "output", "finishedAt"]) ||
+        receipt.format !== "omni-mini-connected-inline-artifact" || receipt.version !== 1 ||
+        !isDeepStrictEqual(receipt.binding, original.binding) || receipt.executionId !== original.executionId || receipt.intentSha256 !== original.intentSha256 ||
+        receipt.architectureSha256 !== source.descriptor.sha256 || receipt.attentionEpoch !== attentionEpoch)
+      throw new Error("Connected Mini inline receipt changed its exact Main intent, graph, or attention epoch.");
+    const jobId = identifier(receipt.jobId), output = record(receipt.output), finishedAt = receipt.finishedAt;
+    const expectedSuffix = modality === "image" && output.mimeType === "image/png" || modality === "video" && output.mimeType === "image/apng" ? "png"
+      : modality === "audio" && output.mimeType === "audio/wav" ? "wav" : modality === "video" && output.mimeType === "video/mp4" ? "mp4" : undefined;
+    if (!exactFields(output, ["brainId", "modality", "mimeType", "artifactSha256", "neuralActionId", "generatedDuringChat"], miniInlineOutputFields) ||
+        output.brainId !== owner || output.modality !== modality || output.neuralActionId !== original.binding.nativeActionId || output.generatedDuringChat !== true ||
+        typeof output.artifactSha256 !== "string" || !digest.test(output.artifactSha256) || !expectedSuffix || typeof receipt.artifactPath !== "string" ||
+        !new RegExp(`^artifacts/(?:[a-f0-9]{32}|[a-f0-9]{64})\\.${expectedSuffix}$`).test(receipt.artifactPath) ||
+        typeof receipt.artifactBytes !== "number" || !Number.isSafeInteger(receipt.artifactBytes) || receipt.artifactBytes < 1 ||
+        typeof finishedAt !== "string" || !Number.isFinite(Date.parse(finishedAt)) || !(Date.parse(finishedAt) >= Date.parse(original.startedAt)))
+      throw new Error("Connected Mini inline receipt is not its original terminal file outcome.");
+    await proof.file(join(engine, "artifacts"), true); current();
+    const file = await proof.file(join(engine, receipt.artifactPath)); current();
+    if (file.stat.size !== BigInt(receipt.artifactBytes) || file.stat.nlink !== 1n)
+      throw new Error("Connected Mini inline receipt changed its original artifact extent.");
+    const buffer = Buffer.allocUnsafeSlow(chunkBytes), checksum = createHash("sha256");
+    for (let offset = 0; offset < receipt.artifactBytes;) {
+      const part = await file.handle.read(buffer, 0, Math.min(buffer.length, receipt.artifactBytes - offset), offset);
+      current(); if (!part.bytesRead) throw new Error("Connected Mini inline artifact ended before its exact extent.");
+      checksum.update(buffer.subarray(0, part.bytesRead)); offset += part.bytesRead;
+    }
+    if (checksum.digest("hex") !== output.artifactSha256) throw new Error("Connected Mini terminal artifact checksum differs.");
+    if (!isDeepStrictEqual(receipt.artifactIdentity, [file.stat.dev, file.stat.ino, file.stat.mtimeNs].map(String)))
+      throw new Error("Connected Mini terminal artifact is not the original published file.");
+    return Object.freeze({ jobId, finishedAt, attentionEpoch, output: Object.freeze({ ...output, path: file.path }) });
+  } finally { await proof.close(); }
+}
+
+/** Selected native count only; host presentation does not rewrite outer Brain JSON. */
+export async function readSelectedMiniInferenceCount(brainDirectory: string, source: SavedMiniConnectedSource,
+  options: WholeBrainCatalogReadOptions = {}): Promise<number> {
+  // Explicit cold reattachment after a visual pause still owes the original
+  // selected inference counter. The paused Root, never old host counters,
+  // authorizes the same database image and the exact current checkpoint.
+  const paused = source.suspendedCheckpointId ? await readSavedMiniConnectedExecutionManifest(brainDirectory, source.descriptor,
+    source.selectedRootSha256, options) : undefined;
+  if (paused && paused.checkpointId !== source.suspendedCheckpointId)
+    throw new Error("Connected Mini Resume lost its selected inference count source.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async selection =>
+    selectedMiniInferenceCount(selection?.database, source.brainId), paused);
+}
+
+export interface ConnectedMiniIdleSpeechProof {
+  readonly message: ChatMessage;
+  readonly jobId: string;
+  readonly traceId: string;
+  readonly outputTokens: number;
+}
+
+function selectedMiniIdleReader(database: DatabaseSync, imageBytes: number, budget: number,
+  options: WholeBrainCatalogReadOptions, current: () => void, ignoreExcluded = false) {
+  return async (entryKey: string, entryKind: "trace" | "message", limit: number) => {
+    const extent = database.prepare(`SELECT sequence, attention_epoch, kind=? AS own,
+      octet_length(created_at) AS time_bytes, octet_length(payload_sha256) AS payload_bytes,
+      octet_length(previous_sha256) AS previous_bytes, octet_length(row_sha256) AS row_bytes,
+      CASE typeof(payload_json) WHEN 'text' THEN octet_length(payload_json) END AS bytes,
+      (EXISTS(SELECT 1 FROM unlearning_redactions WHERE entry_key=e.entry_key)
+        OR EXISTS(SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=e.entry_key)) AS excluded
+      FROM entries e WHERE entry_key=?`).get(entryKind, entryKey);
+    if (extent?.excluded === 1 && ignoreExcluded) return undefined;
+    if (!extent || extent.own !== 1 || extent.excluded !== 0 || typeof extent.sequence !== "number" ||
+        !Number.isSafeInteger(extent.sequence) || extent.sequence < 1 || typeof extent.attention_epoch !== "number" ||
+        !Number.isSafeInteger(extent.attention_epoch) || extent.attention_epoch < 0 ||
+        typeof extent.time_bytes !== "number" || !Number.isSafeInteger(extent.time_bytes) ||
+        extent.time_bytes < 1 || extent.time_bytes > 128 || extent.payload_bytes !== 64 || extent.previous_bytes !== 64 ||
+        extent.row_bytes !== 64 || typeof extent.bytes !== "number" || !Number.isSafeInteger(extent.bytes) || extent.bytes < 2 ||
+        extent.bytes > Math.min(limit, imageBytes, bufferConstants.MAX_STRING_LENGTH))
+      throw new Error("Connected Mini idle output lost its exact eligible selected ledger row.");
+    const { sequence, attention_epoch: attentionEpoch, bytes } = extent;
+    await admitWholeBrainCatalogMemory(options, budget + 16 * bytes, "Connected Mini selected idle ledger row"); current();
+    const row = database.prepare(`SELECT created_at, payload_sha256, previous_sha256, row_sha256, CAST(payload_json AS BLOB) AS payload
+      FROM entries WHERE sequence=? AND entry_key=?`).get(sequence, entryKey);
+    if (!row || typeof row.created_at !== "string" || !Number.isFinite(Date.parse(row.created_at)) ||
+        typeof row.payload_sha256 !== "string" || !digest.test(row.payload_sha256) ||
+        typeof row.previous_sha256 !== "string" || !digest.test(row.previous_sha256) ||
+        !(row.payload instanceof Uint8Array) || row.payload.byteLength !== bytes ||
+        hash(Buffer.from(JSON.stringify({ attentionEpoch, createdAt: row.created_at, entryKey, kind: entryKind,
+          payloadSha256: row.payload_sha256, previousSha256: row.previous_sha256, sequence }))) !== row.row_sha256)
+      throw new Error("Connected Mini idle output ledger row commitment differs.");
+    const raw = Buffer.from(row.payload.buffer, row.payload.byteOffset, bytes);
+    if (hash(raw) !== row.payload_sha256) throw new Error("Connected Mini idle output payload commitment differs.");
+    return { value: record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw))), createdAt: row.created_at, attentionEpoch, sequence };
+  };
+}
+
+type SelectedMiniIdleRow = NonNullable<Awaited<ReturnType<ReturnType<typeof selectedMiniIdleReader>>>>;
+function requireSelectedMiniIdleCue(rehearsal: SelectedMiniIdleRow, output: SelectedMiniIdleRow, receipt: RecordValue) {
+  const origin = record(rehearsal.value.rehearsal);
+  if (rehearsal.sequence >= output.sequence || rehearsal.attentionEpoch !== output.attentionEpoch ||
+      rehearsal.value.id !== receipt.rehearsalId || rehearsal.value.kind !== "connected-mini-idle-rehearsal" ||
+      rehearsal.value.attention_epoch !== output.attentionEpoch || origin.operationId !== receipt.rehearsalId ||
+      origin.attentionEpoch !== output.attentionEpoch || origin.sourceRowSha256 !== receipt.sourceRowSha256 || origin.promptFree !== true ||
+      (rehearsal.value.cueSha256 !== undefined && rehearsal.value.cueSha256 !== receipt.cueSha256))
+    throw new Error("Connected Mini idle output lost its original selected latent cue.");
+}
+
+/** Idle output contains only a brain message. Read the canonical bytes from
+ * the actual selected application ledger, including after a lost Worker ACK. */
+export async function withSelectedMiniIdleSpeech<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  expected: RecordValue | undefined, options: WholeBrainCatalogReadOptions,
+  use: (proof: ConnectedMiniIdleSpeechProof | undefined, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  const kind = "connected-mini-idle-speech";
+  if (source.suspendedCheckpointId || expected && (typeof expected.traceId !== "string" || !digest.test(expected.traceId)))
+    throw new Error("Connected Mini idle speech requires its original quiescent selected source.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selected, current, budget) => {
+    if (!selected) return use(undefined, current);
+    const { database, imageBytes } = selected;
+    const latest = expected ? `trace:${expected.traceId}` : database.prepare(`SELECT entry_key FROM entries
+      WHERE kind='trace' AND CASE WHEN octet_length(payload_json) BETWEEN 2 AND 4096 AND json_valid(payload_json)
+      THEN json_extract(payload_json,'$.kind')=? ELSE 0 END ORDER BY sequence DESC LIMIT 1`).get(kind)?.entry_key;
+    if (latest === undefined) return use(undefined, current);
+    if (typeof latest !== "string" || !/^trace:[a-f0-9]{64}$/.test(latest))
+      throw new Error("Connected Mini idle speech lost its exact native trace identity.");
+    const read = selectedMiniIdleReader(database, imageBytes, budget, options, current, !expected);
+    const trace = await read(latest, "trace", 4096);
+    if (!trace) return use(undefined, current);
+    const text = trace.value, receipt = record(text.idleSpeech);
+    const checksumFields = ["jobId", "messageId", "traceId", "beforeRootSha256", "rehearsalId", "sourceRowSha256",
+      "cueSha256", "textSha256", "parameterChecksum"];
+    if (!exactFields(text, ["id", "kind", "created_at", "attention_epoch", "idleSpeech"]) || text.kind !== kind ||
+        text.created_at !== trace.createdAt || text.attention_epoch !== trace.attentionEpoch ||
+        !exactFields(receipt, ["format", "version", "brainId", "attentionEpoch", "outputTokens", "talkConfidence", "computeDemand", "promptFree", ...checksumFields]) ||
+        receipt.format !== "omni-mini-connected-idle-speech" || receipt.version !== 1 || receipt.brainId !== source.brainId ||
+        receipt.attentionEpoch !== trace.attentionEpoch || receipt.promptFree !== true ||
+        checksumFields.some(key => typeof receipt[key] !== "string" || !digest.test(receipt[key])) ||
+        !Number.isSafeInteger(receipt.outputTokens) || Number(receipt.outputTokens) < 1 ||
+        ![receipt.talkConfidence, receipt.computeDemand].every(value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1))
+      throw new Error("Connected Mini idle speech receipt differs from its actual source scope.");
+    const jobId = hash(Buffer.from(`${source.brainId}\0${trace.attentionEpoch}\0${receipt.rehearsalId}\0mini-idle-speech-v1`));
+    const traceId = hash(Buffer.from(`${source.brainId}\0${jobId}\0mini-idle-speech-trace-v1`));
+    const outputTokens = Number(receipt.outputTokens);
+    if (text.id !== traceId || latest !== `trace:${traceId}` || receipt.jobId !== jobId || receipt.messageId !== jobId ||
+        receipt.traceId !== traceId || receipt.beforeRootSha256 === source.selectedRootSha256 ||
+        expected && !isDeepStrictEqual(expected, { ...receipt, afterRootSha256: source.selectedRootSha256 }))
+      throw new Error("Connected Mini idle speech changed its original message or selected Root.");
+    const rehearsal = await read(`trace:${receipt.rehearsalId}`, "trace", 4096);
+    if (!rehearsal) return use(undefined, current);
+    requireSelectedMiniIdleCue(rehearsal, trace, receipt);
+    const saved = await read(`message:${jobId}`, "message", imageBytes);
+    if (!saved) return use(undefined, current);
+    const row = saved.value, content = row.content;
+    if (!exactFields(row, ["id", "role", "content", "created_at", "attention_epoch"]) || row.id !== jobId || row.role !== "brain" ||
+        row.created_at !== trace.createdAt || row.attention_epoch !== trace.attentionEpoch || saved.createdAt !== trace.createdAt ||
+        saved.attentionEpoch !== trace.attentionEpoch || saved.sequence >= trace.sequence || typeof content !== "string" || !content.trim() ||
+        content.includes("\0") || Buffer.byteLength(content, "utf8") !== outputTokens || hash(Buffer.from(content, "utf8")) !== receipt.textSha256)
+      throw new Error("Connected Mini idle speech differs from its selected native brain message.");
+    current();
+    return use(Object.freeze({ jobId, traceId, outputTokens, message: Object.freeze({ id: jobId, role: "brain", content,
+      createdAt: trace.createdAt, attentionEpoch: trace.attentionEpoch, runtime: "adaptive-core", status: "complete" } satisfies ChatMessage) }), current);
+  });
+}
+
+/** Never used on recovery: a persisted plan is evidence, not a second tool grant. */
+export async function withSelectedMiniIdleTool<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  expected: RecordValue, options: WholeBrainCatalogReadOptions,
+  use: (action: RecordValue, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  const { traceId } = expected;
+  if (source.suspendedCheckpointId || typeof traceId !== "string" || !digest.test(traceId))
+    throw new Error("Connected Mini idle tool needs its original quiescent selected source.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selected, current, budget) => {
+    if (!selected) throw new Error("Connected Mini idle tool has no actual selected native ledger.");
+    const read = selectedMiniIdleReader(selected.database, selected.imageBytes, budget, options, current);
+    const trace = await read(`trace:${traceId}`, "trace", selected.imageBytes);
+    if (!trace) throw new Error("Connected Mini idle tool has no selected native trace.");
+    const text = trace.value, receipt = record(text.idleTool);
+    const checksums = ["jobId", "traceId", "beforeRootSha256", "rehearsalId", "sourceRowSha256", "cueSha256", "parameterChecksum"];
+    if (!exactFields(text, ["id", "kind", "created_at", "attention_epoch", "idleTool"]) || text.id !== traceId ||
+        text.kind !== "connected-mini-idle-tool" || text.created_at !== trace.createdAt || text.attention_epoch !== trace.attentionEpoch ||
+        !exactFields(receipt, ["format", "version", "brainId", "attentionEpoch", "promptFree", "action", ...checksums]) ||
+        receipt.format !== "omni-mini-connected-idle-tool" || receipt.version !== 1 || receipt.brainId !== source.brainId ||
+        receipt.attentionEpoch !== trace.attentionEpoch || receipt.promptFree !== true || receipt.traceId !== traceId ||
+        checksums.some(key => typeof receipt[key] !== "string" || !digest.test(receipt[key])) ||
+        receipt.beforeRootSha256 === source.selectedRootSha256 ||
+        !isDeepStrictEqual(expected, { ...receipt, afterRootSha256: source.selectedRootSha256 }))
+      throw new Error("Connected Mini idle tool differs from its exact selected native proposal.");
+    const jobId = hash(Buffer.from(`${source.brainId}\0${trace.attentionEpoch}\0${receipt.rehearsalId}\0mini-idle-speech-v1`));
+    if (receipt.jobId !== jobId || traceId !== hash(Buffer.from(`${source.brainId}\0${jobId}\0mini-idle-tool-trace-v1`)))
+      throw new Error("Connected Mini idle tool lost its original same-cue identity.");
+    const rehearsal = await read(`trace:${receipt.rehearsalId}`, "trace", 4096);
+    if (!rehearsal) throw new Error("Connected Mini idle tool cannot use an excluded rehearsal cue.");
+    requireSelectedMiniIdleCue(rehearsal, trace, receipt);
+    current();
+    return use(record(receipt.action), current);
+  });
+}
+
+type MiniEffectFreeRecoveryTarget = Readonly<{
+  turnId: string; inputSha256: string; checkpointId: string; pausedRootSha256: string; manifestSha256: string;
+  settledReadOnlyTools?: true;
+  /** Exact original Worker marker carried as passive evidence by a verified re-key. */
+  historicalOwner?: string;
+}>;
+
+/** A new, actual Worker boundary proof; absence of actions in a final trace alone is not evidence. */
+export async function selectedMiniEffectFreeRecovery(brainDirectory: string, source: SavedMiniConnectedSource,
+  expected: MiniEffectFreeRecoveryTarget, options: WholeBrainCatalogReadOptions = {}): Promise<boolean> {
+  if (source.suspendedCheckpointId !== undefined || !id.test(expected.turnId) || !/^[a-f0-9]{32}$/.test(expected.checkpointId) ||
+      (expected.historicalOwner !== undefined && (!id.test(expected.historicalOwner) || expected.historicalOwner === source.brainId)) ||
+      ![expected.inputSha256, expected.pausedRootSha256, expected.manifestSha256].every(value => digest.test(value))) return false;
+  const markerOwner = expected.historicalOwner ?? source.brainId;
+  const markerId = hash(Buffer.from(`${markerOwner}\0${expected.turnId}\0mini-pause-resume-recovery-v1`, "utf8"));
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    if (!selection) return false;
+    const { database, imageBytes } = selection;
+    if (!database.prepare("SELECT 1 FROM entries WHERE entry_key=? AND kind='trace'").get(`trace:${markerId}`)) return false;
+    const { receipt, attentionEpoch, numbered } = selectedMiniTurnBindings(database, imageBytes,
+      { brainId: source.brainId, turnId: expected.turnId, inputSha256: expected.inputSha256 }, current);
+    if (receipt.inferenceCount !== selectedMiniInferenceCount(database, source.brainId) || receipt.selfWaitId !== undefined ||
+        receipt.generationEnd === "no-reply") return false;
+    const binding = numbered("trace", markerId);
+    if (binding.attentionEpoch !== attentionEpoch || binding.bytes > 2048 || binding.createdAt !== receipt.committedAt) return false;
+    if (expected.settledReadOnlyTools &&
+        database.prepare("SELECT sequence FROM entries ORDER BY sequence DESC LIMIT 1").get()?.sequence !== binding.sequence) return false;
+    await admitWholeBrainCatalogMemory(options, budget + 16 * binding.bytes, "Connected Mini effect-free completion proof"); current();
+    const marker = selectedMiniRecoveryPayload(database, { ...binding, field: "trace", identifier: markerId }, expected.turnId, attentionEpoch);
+    if (!exactFields(marker, ["id", "kind", "turn_id", "created_at", "attention_epoch", "recovery"]) ||
+        marker.kind !== "mini-connected-effect-free-resume" || marker.created_at !== binding.createdAt) return false;
+    const recovery = record(marker.recovery);
+    return isDeepStrictEqual(recovery, { format: "omni-mini-effect-free-resume", version: 1, brainId: markerOwner,
+      turnId: expected.turnId, inputSha256: expected.inputSha256, checkpointId: expected.checkpointId,
+      pausedRootSha256: expected.pausedRootSha256, manifestSha256: expected.manifestSha256,
+      ...(expected.settledReadOnlyTools ? { settledReadOnlyTools: true } : {}),
+      inferenceCount: receipt.inferenceCount, completionTraceId: receipt.traceId });
+  });
+}
+
+export interface ConnectedMiniTeachFactProof {
+  readonly createdAt: string;
+  readonly receipt: TeachFactReceipt;
+}
+
+/** Read exactly one eligible Teach marker from the held immutable selected application image. */
+export async function withSelectedMiniTeachFactReceipt<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  request: TeachFactRequest, options: WholeBrainCatalogReadOptions,
+  use: (proof: ConnectedMiniTeachFactProof | undefined, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  if (request.brainId !== source.brainId || !id.test(request.requestId) || source.suspendedCheckpointId !== undefined)
+    throw new Error("Connected Mini Teach needs its exact quiescent saved owner.");
+  const traceId = hash(Buffer.from(`${request.brainId}\0${request.requestId}\0teach-fact-v1`, "utf8")), entryKey = `trace:${traceId}`;
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selected, current, budget) => {
+    if (!selected) return use(undefined, current);
+    const { database, imageBytes } = selected, regions = source.descriptor.regions;
+    const row = database.prepare(`SELECT sequence, attention_epoch, kind='trace' AS own_kind,
+      octet_length(created_at) AS time_bytes, octet_length(payload_sha256) AS payload_bytes,
+      octet_length(previous_sha256) AS previous_bytes, octet_length(row_sha256) AS row_bytes,
+      CASE typeof(payload_json) WHEN 'text' THEN octet_length(payload_json) END AS json_bytes,
+      (EXISTS(SELECT 1 FROM unlearning_redactions WHERE entry_key=e.entry_key)
+        OR EXISTS(SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=e.entry_key)) AS excluded
+      FROM entries e WHERE entry_key=?`).get(entryKey);
+    if (!row) return use(undefined, current);
+    const { sequence, attention_epoch: attentionEpoch, json_bytes: bytes } = row;
+    if (row.own_kind !== 1 || row.excluded !== 0 || typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1 ||
+        typeof attentionEpoch !== "number" || !Number.isSafeInteger(attentionEpoch) || attentionEpoch < 0 ||
+        typeof row.time_bytes !== "number" || row.time_bytes < 1 || row.time_bytes > 128 || row.payload_bytes !== 64 ||
+        row.previous_bytes !== 64 || row.row_bytes !== 64 || typeof bytes !== "number" || !Number.isSafeInteger(bytes) ||
+        bytes < 2 || bytes > Math.min(imageBytes, 4096 + 512 * regions.length)) {
+      throw new Error("Connected Mini Teach has no exact eligible native receipt row.");
+    }
+    await admitWholeBrainCatalogMemory(options, budget + 16 * bytes, "Connected Mini selected Teach receipt"); current();
+    const header = database.prepare(`SELECT created_at, payload_sha256, previous_sha256, row_sha256, CAST(payload_json AS BLOB) AS payload
+      FROM entries WHERE sequence=? AND entry_key=? AND kind='trace'`).get(sequence, entryKey);
+    if (!header || typeof header.created_at !== "string" || !Number.isFinite(Date.parse(header.created_at)) ||
+        typeof header.payload_sha256 !== "string" || !digest.test(header.payload_sha256) ||
+        typeof header.previous_sha256 !== "string" || !digest.test(header.previous_sha256) ||
+        !(header.payload instanceof Uint8Array) || header.payload.byteLength !== bytes ||
+        hash(Buffer.from(JSON.stringify({ attentionEpoch, createdAt: header.created_at, entryKey, kind: "trace",
+          payloadSha256: header.payload_sha256, previousSha256: header.previous_sha256, sequence }))) !== header.row_sha256) {
+      throw new Error("Connected Mini Teach native receipt row checksum differs.");
+    }
+    const raw = Buffer.from(header.payload.buffer, header.payload.byteOffset, bytes);
+    if (hash(raw) !== header.payload_sha256) throw new Error("Connected Mini Teach native payload checksum differs.");
+    const traceJson = new TextDecoder("utf-8", { fatal: true }).decode(raw), trace = record(JSON.parse(traceJson));
+    if (!exactFields(trace, ["id", "kind", "created_at", "attention_epoch", "teachFactReceipt", "regions"]) || trace.id !== traceId ||
+        trace.kind !== "connected-mini-teach-fact" || trace.created_at !== header.created_at || trace.attention_epoch !== attentionEpoch ||
+        canonicalBasicData(trace) !== traceJson || !Array.isArray(trace.regions) || trace.regions.length !== regions.length || trace.regions.some((value, index) => {
+          const row = record(value), regionId = `mini-region-${index}`;
+          return !exactFields(row, ["regionId", "assemblyId"]) || row.regionId !== regionId || typeof row.assemblyId !== "string" ||
+            !row.assemblyId.startsWith(`${regionId}/`) || !/^[a-f0-9]{24}$/.test(row.assemblyId.slice(regionId.length + 1));
+        })) throw new Error("Connected Mini Teach does not select its exact original regional associations.");
+    const receipt = checkedTeachFactReceipt(trace.teachFactReceipt, request);
+    const sourceBytes = Buffer.byteLength(request.text, "utf8");
+    if (receipt.tokenCount !== sourceBytes + 2 || receipt.context.capacityTokens !== source.contextWindowTokens ||
+        receipt.learning.parameterSteps > sourceBytes + 1)
+      throw new Error("Connected Mini Teach receipt exceeds its bounded native context or training windows.");
+    current(); return use({ createdAt: header.created_at, receipt }, current);
+  });
+}
+
+export interface ConnectedMiniImageIngestTarget {
+  readonly transactionKey: string;
+  readonly contentSha256: string;
+  readonly sourceName: string;
+  /** Required for a fresh RPC acknowledgement; a cold retry may read a later Root. */
+  readonly selectedRootSha256?: string;
+}
+
+interface ConnectedMiniImageIngestRegion {
+  readonly regionId: string;
+  readonly windowAssemblyId: string;
+  readonly wholeRecordAssemblyId: string;
+}
+
+interface ConnectedMiniFileIngestProofBase {
+  readonly id: string;
+  readonly selectedRootSha256: string;
+  readonly createdAt: string;
+  readonly loss: number;
+  readonly preparedPlugin?: ConnectedMiniPreparedJsonl;
+  readonly parserAlias?: ConnectedMiniParserAlias;
+}
+
+export interface ConnectedMiniImageIngestProof extends ConnectedMiniFileIngestProofBase {
+  readonly regions: readonly ConnectedMiniImageIngestRegion[];
+  readonly audio?: never;
+  readonly video?: never;
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+
+interface ConnectedMiniWindowedIngestProof extends ConnectedMiniFileIngestProofBase {
+  readonly regions: readonly Readonly<{ regionId: string; windowAssemblyIds: readonly string[]; wholeRecordAssemblyId: string }>[];
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+export interface ConnectedMiniAudioIngestProof extends ConnectedMiniWindowedIngestProof {
+  readonly audio: ConnectedMiniPcmWavReceipt;
+  readonly video?: never;
+}
+export interface ConnectedMiniVideoIngestProof extends ConnectedMiniWindowedIngestProof {
+  readonly audio?: never;
+  readonly video: ConnectedMiniGifReceipt;
+}
+interface ConnectedMiniDocumentIngestProof extends ConnectedMiniFileIngestProofBase {
+  readonly audio?: never;
+  readonly video?: never;
+  readonly regions: readonly Readonly<{ regionId: string; wholeRecordAssemblyId: string }>[];
+}
+export interface ConnectedMiniTextIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text: ConnectedMiniTextReceipt;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniCsvIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv: ConnectedMiniCsvReceipt;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniJsonlIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl: ConnectedMiniJsonlReceipt;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniParquetIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet: ConnectedMiniJsonlReceipt;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniArrowIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow: ConnectedMiniJsonlReceipt;
+  readonly pdf?: never;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniPdfIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf: ConnectedMiniCsvReceipt;
+  readonly sqlite?: never;
+}
+interface ConnectedMiniSqliteIngestProof extends ConnectedMiniDocumentIngestProof {
+  readonly text?: never;
+  readonly csv?: never;
+  readonly jsonl?: never;
+  readonly parquet?: never;
+  readonly arrow?: never;
+  readonly pdf?: never;
+  readonly sqlite: ConnectedMiniCsvReceipt;
+}
+export type ConnectedMiniFileIngestProof = ConnectedMiniImageIngestProof | ConnectedMiniAudioIngestProof | ConnectedMiniVideoIngestProof |
+  ConnectedMiniTextIngestProof | ConnectedMiniCsvIngestProof | ConnectedMiniJsonlIngestProof | ConnectedMiniParquetIngestProof |
+  ConnectedMiniArrowIngestProof | ConnectedMiniPdfIngestProof | ConnectedMiniSqliteIngestProof;
+export type ConnectedMiniFileIngestTarget = ConnectedMiniImageIngestTarget &
+  Readonly<{ previousEpochTransactionKey?: string; preparedPlugin?: ConnectedMiniPreparedJsonl; parserAlias?: ConnectedMiniParserAlias }> & (Readonly<{ kind?: "image"; sourceBytes?: never }> |
+  Readonly<{ kind: "audio" | "video" | "gif" | ConnectedMiniDocumentKind; sourceBytes: number }>);
+
+export type ConnectedMiniParserMediaTarget = ConnectedMiniImageIngestTarget & Readonly<{
+  originalBytes: number;
+  preparedMedia: ConnectedMiniPreparedMedia;
+  previousEpochTransactionKey?: string;
+}>;
+export type ConnectedMiniParserMediaProof = Readonly<{ id: string; createdAt: string; receipt: ConnectedMiniParserMediaReceipt }>;
+
+export async function withSelectedMiniParserMediaReceipt<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  target: ConnectedMiniParserMediaTarget, options: WholeBrainCatalogReadOptions & { rejectOtherTransaction?: true },
+  use: (proof: ConnectedMiniParserMediaProof | undefined, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  const { transactionKey, contentSha256, sourceName, originalBytes, selectedRootSha256 } = target;
+  const evidence = checkedConnectedMiniPreparedMedia(target.preparedMedia, contentSha256, originalBytes);
+  const id = connectedMiniParserMediaTraceId(source.brainId, transactionKey), key = `trace:${id}`;
+  if (!digest.test(transactionKey) || typeof sourceName !== "string" || !sourceName || sourceName.trim() !== sourceName ||
+      sourceName.includes("\0") || Buffer.byteLength(sourceName) > 1024 || selectedRootSha256 !== undefined && selectedRootSha256 !== source.selectedRootSha256)
+    throw new Error("Connected Mini parser media requires its exact selected transaction and Root.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    if (!selection) return use(undefined, current);
+    const { database, imageBytes } = selection, bound = 8192;
+    current();
+    if (!database.prepare("SELECT 1 FROM entries WHERE entry_key=?").get(key)) {
+      if (options.rejectOtherTransaction) {
+        await admitWholeBrainCatalogMemory(options, budget + 16 * bound, "Connected Mini parser media replay exclusion");
+        current();
+        if (database.prepare(`SELECT 1 FROM entries WHERE kind='trace' AND entry_key<>? AND CASE
+          WHEN typeof(payload_json)='text' AND octet_length(payload_json) BETWEEN 2 AND ? AND json_valid(payload_json)
+          THEN json_extract(payload_json,'$.kind')='connected-mini-parser-media-ingestion'
+            AND json_extract(payload_json,'$.mediaIngestion.contentSha256')=? ELSE 0 END LIMIT 1`).get(key, bound, contentSha256))
+          throw new Error("Connected Mini parser media already selected another native transaction; resume its original dataset.");
+      }
+      current();
+      return use(undefined, current);
+    }
+    const marker = eligibleMiniLedgerRows(database, imageBytes, current)("trace", id);
+    if (marker.bytes > bound) throw new Error("Connected Mini selected parser media receipt exceeds its admitted extent.");
+    await admitWholeBrainCatalogMemory(options, budget + 16 * marker.bytes, "Connected Mini parser media selected receipt");
+    current();
+    const row = database.prepare("SELECT CAST(payload_json AS BLOB) AS json FROM entries WHERE sequence=?").get(marker.sequence)?.json;
+    if (!(row instanceof Uint8Array) || row.byteLength !== marker.bytes)
+      throw new Error("Connected Mini parser media receipt lost its exact numbered native row.");
+    const raw = Buffer.from(row.buffer, row.byteOffset, row.byteLength);
+    const trace = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)));
+    const keys = ["id", "kind", "created_at", "attention_epoch", "mediaIngestion"];
+    if (hash(raw) !== marker.sha256 || !exactFields(trace, keys) || trace.id !== id || trace.kind !== "connected-mini-parser-media-ingestion" ||
+        trace.created_at !== marker.createdAt || !Number.isFinite(Date.parse(marker.createdAt)) || trace.attention_epoch !== marker.attentionEpoch ||
+        raw.toString("utf8") !== canonicalBasicData(trace))
+      throw new Error("Connected Mini parser media has no exact selected native trace.");
+    const receipt = record(trace.mediaIngestion), sealed = checkedConnectedMiniPreparedMedia(receipt.preparedMedia, contentSha256, originalBytes);
+    if (!exactFields(receipt, ["transactionKey", "contentSha256", "sourceNameSha256", "preparedMedia", "records", "parameterSteps", "assetReceiptsSha256"]) ||
+        receipt.transactionKey !== transactionKey || receipt.contentSha256 !== contentSha256 || receipt.sourceNameSha256 !== hash(Buffer.from(sourceName, "utf8")) ||
+        !isDeepStrictEqual(sealed, evidence) || receipt.records !== sealed.parserExecution.outputAssets ||
+        typeof receipt.parameterSteps !== "number" || !Number.isSafeInteger(receipt.parameterSteps) || receipt.parameterSteps < Number(receipt.records) ||
+        typeof receipt.assetReceiptsSha256 !== "string" || !digest.test(receipt.assetReceiptsSha256))
+      throw new Error("Connected Mini parser media receipt changed its exact original archive or native member counters.");
+    current();
+    return use(Object.freeze({ id, createdAt: marker.createdAt, receipt: Object.freeze({ transactionKey, contentSha256,
+      sourceNameSha256: receipt.sourceNameSha256 as string, preparedMedia: sealed, records: Number(receipt.records),
+      parameterSteps: receipt.parameterSteps, assetReceiptsSha256: receipt.assetReceiptsSha256 }) }), current);
+  });
+}
+
+/** Data receipt only. The FileHandle/SQLite selection stays held while Main
+ * projects a matching source and journal; it does not grant Worker execution. */
+export async function withSelectedMiniImageIngestReceipt<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  target: ConnectedMiniImageIngestTarget, options: WholeBrainCatalogReadOptions & { rejectOtherImageTransaction?: true },
+  use: (proof: ConnectedMiniImageIngestProof | undefined, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  return withSelectedMiniFileIngestReceipt(brainDirectory, source, { ...target, kind: "image" },
+    { ...options, ...(options.rejectOtherImageTransaction ? { rejectOtherTransaction: true } : {}) }, async (proof, requireCurrent) => {
+      if (proof?.audio || proof?.video || proof?.text || proof?.csv || proof?.jsonl || proof?.parquet || proof?.arrow || proof?.pdf || proof?.sqlite)
+        throw new Error("Another file proof cannot project a still image.");
+      return use(proof, requireCurrent);
+    });
+}
+
+export async function withSelectedMiniFileIngestReceipt<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  target: ConnectedMiniFileIngestTarget, options: WholeBrainCatalogReadOptions & { rejectOtherTransaction?: true; priorProjectedSourceId?: string },
+  use: (proof: ConnectedMiniFileIngestProof | undefined, requireCurrent: () => void) => Promise<T>): Promise<T> {
+  const { transactionKey, contentSha256, sourceName, selectedRootSha256 } = target;
+  const priorProjectedSourceId = options.priorProjectedSourceId;
+  const requested = target.kind ?? "image";
+  const parserAlias = target.parserAlias === undefined ? undefined : checkedConnectedMiniParserAlias(target.parserAlias,
+    requested === "gif" ? "image" : requested);
+  const stockProfile = connectedMiniStockMediaProfile(requested, sourceName, parserAlias);
+  const initialLabel = requested === "gif" ? "GIF" : requested === "image" ? "image" : connectedMiniFileProfile(requested, sourceName, parserAlias).label;
+  const sourceBytes = target.kind && target.kind !== "image" ? target.sourceBytes : undefined;
+  const preparedPlugin = target.preparedPlugin === undefined ? undefined
+    : checkedConnectedMiniPreparedJsonl(target.preparedPlugin, contentSha256, sourceBytes);
+  const unitsForAudio = requested === "audio" && !stockProfile ? connectedMiniPcmWavSamples(sourceBytes!) : 0;
+  const unitsForVideo = (requested === "video" || requested === "gif") && !stockProfile ? connectedMiniGifMaximumFrames(sourceBytes!) : 0;
+  const nativeWindowFor = (kind: ConnectedMiniFileKind): number => {
+    if (kind !== "audio" && kind !== "video") return 1;
+    const window = kind === "audio" ? source.pcmWavWindowSamples : source.animatedGifWindowFrames;
+    if (typeof window !== "number" || !Number.isSafeInteger(window) || (kind === "audio" ? window < 4 || window % 4 !== 0 : window < 2))
+      throw new Error(`Connected Mini ${connectedMiniFileProfile(kind, sourceName, parserAlias).label} requires its exact retained native window size and original enabled ${kind} codecs.`);
+    return window;
+  };
+  if (requested !== "gif") nativeWindowFor(requested);
+  else if (selectedRootSha256 !== undefined || options.rejectOtherTransaction) throw new Error("The GIF receipt lookup cannot dispatch or accept a fresh acknowledgement.");
+  if (priorProjectedSourceId !== undefined && (!digest.test(priorProjectedSourceId) || requested === "gif" || selectedRootSha256 !== undefined ||
+      options.rejectOtherTransaction || target.previousEpochTransactionKey !== undefined))
+    throw new Error("Connected Mini prior file proof is read-only and cannot borrow a fresh acknowledgement or later-pass selection.");
+  const name = Buffer.from(sourceName, "utf8");
+  if (!digest.test(transactionKey) || !digest.test(contentSha256) || !name.length || name.length > 1024 ||
+      (requested === "audio" || requested === "video") && !isConnectedMiniMediaName(requested, sourceName, parserAlias) ||
+      (requested === "gif" && (parserAlias !== undefined || !/\.gif$/i.test(sourceName))) ||
+      (stockProfile !== undefined && (!Number.isSafeInteger(sourceBytes) || sourceBytes! < 1)) ||
+      (requested === "text" && (!parserAlias && !isConnectedMiniTextName(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 1)) ||
+      (requested === "csv" && (!parserAlias && !/\.csv$/i.test(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 1)) ||
+      (preparedPlugin !== undefined && (requested !== "json" || parserAlias !== undefined)) ||
+      (requested === "json" && ((!parserAlias && !preparedPlugin && !isConnectedMiniJsonlName(sourceName)) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 1)) ||
+      (requested === "parquet" && (!parserAlias && !isConnectedMiniParquetName(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 12)) ||
+      (requested === "arrow" && (!parserAlias && !isConnectedMiniArrowName(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 8)) ||
+      (requested === "pdf" && (!parserAlias && !isConnectedMiniPdfName(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 11)) ||
+      (requested === "sqlite" && (!parserAlias && !isConnectedMiniSqliteName(sourceName) || !Number.isSafeInteger(sourceBytes) || sourceBytes! < 512)) ||
+      sourceName !== name.toString("utf8") || sourceName !== sourceName.trim() || sourceName.includes("\0"))
+    throw new Error(`Connected Mini receipt needs its exact ${initialLabel} source and transaction identity.`);
+  if (selectedRootSha256 !== undefined && selectedRootSha256 !== source.selectedRootSha256)
+    throw new Error(`Connected Mini ${initialLabel} acknowledgement differs from its exact selected Root.`);
+  const traceFor = (kind: ConnectedMiniFileKind, key = transactionKey) => hash(Buffer.from(
+    `${source.brainId}\0${key}\0${connectedMiniFileProfile(kind, sourceName, parserAlias).traceSuffix}`, "utf8"));
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    if (!selection) return use(undefined, current);
+    const { database, imageBytes } = selection;
+    let kind: ConnectedMiniFileKind;
+    if (requested === "gif") {
+      // The stock Dataset manifest already calls .gif "image". A cold retry
+      // identifies the committed route from exactly one sealed key, even if
+      // the original is absent. Never settle either side of a mixed selection.
+      const imageKey = `trace:${traceFor("image")}`, videoKey = `trace:${traceFor("video")}`;
+      const found = database.prepare("SELECT entry_key FROM entries WHERE entry_key IN (?,?) LIMIT 2").all(imageKey, videoKey);
+      if (!found.length) return use(undefined, current);
+      if (found.length !== 1 || (found[0]?.entry_key !== imageKey && found[0]?.entry_key !== videoKey))
+        throw new Error("Connected Mini GIF has ambiguous native file receipt ownership.");
+      kind = found[0].entry_key === imageKey ? "image" : "video";
+    } else kind = requested;
+    const profile = connectedMiniFileProfile(kind, sourceName, parserAlias), label = kind === "image" ? "image" : profile.label;
+    const traceId = priorProjectedSourceId ?? traceFor(kind), entryKey = `trace:${traceId}`, regionCount = source.descriptor.regions.length, nativeWindow = nativeWindowFor(kind);
+    const units = kind === "audio" ? unitsForAudio : kind === "video" ? unitsForVideo : 0;
+    const payloadBound = stockProfile ? BigInt(imageBytes)
+      : 3072n +
+        256n * BigInt(regionCount) + 64n * BigInt(Math.ceil(units / nativeWindow)) * BigInt(regionCount);
+    const assembly = (suffix: string) => hash(Buffer.from(
+      `assembly:${hash(Buffer.from(`sensory:${isConnectedMiniDocumentKind(kind) ? "document" : kind}:${contentSha256}:${suffix}`, "utf8"))}`, "utf8")).slice(0, 24);
+    const maxPayloadBytes = Number(payloadBound < BigInt(imageBytes) ? payloadBound : BigInt(imageBytes));
+    const rows = database.prepare(`SELECT sequence,attention_epoch,kind='trace' AS own_kind,
+      octet_length(created_at) AS time_bytes,octet_length(payload_sha256) AS payload_bytes,
+      octet_length(previous_sha256) AS previous_bytes,octet_length(row_sha256) AS row_bytes,
+      CASE typeof(payload_json) WHEN 'text' THEN octet_length(payload_json) END AS json_bytes,
+      (EXISTS(SELECT 1 FROM unlearning_redactions WHERE entry_key=e.entry_key)
+        OR EXISTS(SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=e.entry_key)) AS excluded
+      FROM entries e WHERE entry_key=? LIMIT 2`).all(entryKey);
+    const extent = rows[0];
+    if (!extent) {
+      if (options.rejectOtherTransaction) {
+        // A committed native update can precede the host pair (or even the
+        // Dataset receipt). Do not let a different manifest retrain that same
+        // content during this gap. SQLite materializes at most one bounded
+        // trace payload at a time and returns only a scalar existence result.
+        const pageSize = 128, page = database.prepare(`SELECT sequence,octet_length(payload_json) AS bytes FROM entries
+          WHERE kind='trace' AND sequence>? AND entry_key<>? ORDER BY sequence LIMIT ?`);
+        const matching = database.prepare(`SELECT 1 FROM entries WHERE kind='trace' AND sequence>? AND sequence<=? AND entry_key<>? AND CASE
+          WHEN typeof(payload_json)='text' AND octet_length(payload_json) BETWEEN 2 AND ? AND json_valid(payload_json)
+          THEN json_extract(payload_json,'$.kind')=? AND json_extract(payload_json,?)=? ELSE 0 END LIMIT 1`);
+        let after = 0;
+        for (;;) {
+          current(); const pageRows = page.all(after, entryKey, pageSize);
+          if (!pageRows.length) break;
+          const through = Number(pageRows.at(-1)?.sequence);
+          if (!Number.isSafeInteger(through) || through <= after) throw new Error(`Connected Mini ${label} replay scan lost its numbered native trace page.`);
+          const candidateBytes = Math.max(0, ...pageRows.map(row => typeof row.bytes === "number" && row.bytes <= maxPayloadBytes ? row.bytes : 0));
+          if (candidateBytes >= 2) {
+            await admitWholeBrainCatalogMemory(options, budget + 16 * candidateBytes, `Connected Mini native ${label} replay exclusion`); current();
+            if (matching.get(after, through, entryKey, candidateBytes, profile.traceKind, `$.${profile.payload}.contentSha256`, contentSha256)) {
+              throw new Error(`Connected Mini ${label} already committed to another native transaction; recover the original manifest without replay.`);
+            }
+          }
+          if (pageRows.length < pageSize) break;
+          after = through; await yieldMain();
+        }
+        current();
+      }
+      return use(undefined, current);
+    }
+    const sequence = Number(extent.sequence), attentionEpoch = Number(extent.attention_epoch), bytes = Number(extent.json_bytes);
+    if (rows.length !== 1 || extent.own_kind !== 1 || extent.excluded !== 0 || typeof extent.sequence !== "number" ||
+        !Number.isSafeInteger(sequence) || sequence < 1 || typeof extent.attention_epoch !== "number" || !Number.isSafeInteger(attentionEpoch) ||
+        attentionEpoch < 0 || !Number.isSafeInteger(extent.time_bytes) || Number(extent.time_bytes) < 1 ||
+        Number(extent.time_bytes) > 128 || extent.payload_bytes !== 64 || extent.previous_bytes !== 64 || extent.row_bytes !== 64 ||
+        !Number.isSafeInteger(bytes) || bytes < 2 || bytes > maxPayloadBytes) {
+      throw new Error(`Connected Mini selected ${label} receipt has no exact eligible native trace row.`);
+    }
+    await admitWholeBrainCatalogMemory(options, budget + 16 * bytes, `Connected Mini sealed ${label} Encode receipt`); current();
+    const header = database.prepare(`SELECT created_at,payload_sha256,previous_sha256,row_sha256,CAST(payload_json AS BLOB) AS payload
+      FROM entries WHERE sequence=? AND entry_key=? AND kind='trace'`).get(sequence, entryKey);
+    if (!header || typeof header.created_at !== "string" || !Number.isFinite(Date.parse(header.created_at)) ||
+        typeof header.payload_sha256 !== "string" || !digest.test(header.payload_sha256) ||
+        typeof header.previous_sha256 !== "string" || !digest.test(header.previous_sha256) || typeof header.row_sha256 !== "string" ||
+        !(header.payload instanceof Uint8Array) || header.payload.byteLength !== bytes ||
+        hash(Buffer.from(JSON.stringify({ attentionEpoch, createdAt: header.created_at, entryKey, kind: "trace",
+          payloadSha256: header.payload_sha256, previousSha256: header.previous_sha256, sequence }))) !== header.row_sha256) {
+      throw new Error(`Connected Mini selected ${label} receipt changed its numbered native trace checksum.`);
+    }
+    const raw = Buffer.from(header.payload.buffer, header.payload.byteOffset, bytes);
+    if (hash(raw) !== header.payload_sha256) throw new Error(`Connected Mini selected ${label} receipt changed its payload checksum.`);
+    const trace = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)));
+    const traceFields = ["id", "kind", "created_at", "attention_epoch", profile.payload];
+    if (!exactFields(trace, traceFields) || trace.id !== traceId || trace.kind !== profile.traceKind ||
+        trace.created_at !== header.created_at || trace.attention_epoch !== attentionEpoch ||
+        traceFields.some(key => !canonicalObjectFieldRange(raw, key))) throw new Error(`Connected Mini has no exact selected ${label} ingestion trace.`);
+    const span = canonicalObjectFieldRange(raw, profile.payload)!, receipt = record(trace[profile.payload]);
+    const fields = ["transactionKey", "contentSha256", "sourceNameSha256", "loss", "regions",
+      ...(preparedPlugin ? ["preparedPlugin"] : []),
+      ...(parserAlias ? ["parserAlias"] : []),
+      ...(stockProfile ? ["profile", "decoderEof", ...(kind === "audio" ? ["sourceBytes"] : [])] : []),
+      ...(kind === "audio" ? ["sampleRate", "windowSize", "windows", "processedSamples", "tailSamples"]
+        : kind === "video" ? ["windowSize", "windows", "processedFrames", "tailFrames", "sourceBytes"]
+          : kind === "text" ? ["sourceBytes", "records", "windows"]
+            : kind === "csv" || kind === "pdf" || kind === "sqlite" ? ["sourceBytes", "normalizedBytes", "records", "windows"]
+              : kind === "json" || kind === "parquet" || kind === "arrow" ? ["sourceBytes", "normalizedBytes", "records", "windows",
+                "dialogueRecords", "dialoguePairs", "targetWindows", "targetTokens"] : [])];
+    const sealedKey = receipt.transactionKey;
+    if (!exactFields(receipt, fields) || fields.some(key => !canonicalObjectFieldRange(raw, key, span)) ||
+        (priorProjectedSourceId === undefined ? sealedKey !== transactionKey : typeof sealedKey !== "string" || !digest.test(sealedKey) ||
+          sealedKey === transactionKey || traceFor(kind, sealedKey) !== priorProjectedSourceId) ||
+        receipt.contentSha256 !== contentSha256 || receipt.sourceNameSha256 !== hash(name) || typeof receipt.loss !== "number" ||
+        !Number.isFinite(receipt.loss) || receipt.loss <= 0 || !Array.isArray(receipt.regions) || receipt.regions.length !== regionCount) {
+      throw new Error(`Connected Mini selected ${label} receipt differs from its exact source or transaction.`);
+    }
+    if (preparedPlugin) {
+      const sealed = checkedConnectedMiniPreparedJsonl(receipt.preparedPlugin, contentSha256, sourceBytes);
+      const preparedSpan = canonicalObjectFieldRange(raw, "preparedPlugin", span)!;
+      const executionSpan = canonicalObjectFieldRange(raw, "parserExecution", preparedSpan)!;
+      if (!isDeepStrictEqual(sealed, preparedPlugin) ||
+          !canonicalObjectFieldRange(raw, "parserBindingSha256", preparedSpan) ||
+          Object.keys(sealed.parserExecution).some(key => !canonicalObjectFieldRange(raw, key, executionSpan))) {
+        throw new Error("Connected Mini selected JSON Lines receipt differs from its exact parser output or provenance.");
+      }
+    }
+    if (parserAlias) {
+      const sealed = checkedConnectedMiniParserAlias(receipt.parserAlias, kind);
+      const aliasSpan = canonicalObjectFieldRange(raw, "parserAlias", span)!;
+      const bindingSpan = canonicalObjectFieldRange(raw, "binding", aliasSpan)!;
+      if (!isDeepStrictEqual(sealed, parserAlias) || !canonicalObjectFieldRange(raw, "parserBindingSha256", aliasSpan) ||
+          Object.keys(sealed.binding).some(key => !canonicalObjectFieldRange(raw, key, bindingSpan))) {
+        throw new Error("Connected Mini selected file receipt changed its reviewed built-in parser alias.");
+      }
+    }
+    const ranges = [...canonicalArrayValueRanges(raw, canonicalObjectFieldRange(raw, "regions", span)!)];
+    const wholeRecord = assembly(kind === "csv" ? "csv-record" : kind === "json" ? "json-lines-record"
+      : kind === "parquet" || kind === "arrow" || kind === "pdf" || kind === "sqlite" ? `${kind}-record` : "record");
+    const proof = { id: traceId, selectedRootSha256: source.selectedRootSha256, createdAt: header.created_at, loss: receipt.loss,
+      ...(preparedPlugin ? { preparedPlugin } : {}), ...(parserAlias ? { parserAlias } : {}) };
+    if (isConnectedMiniDocumentKind(kind)) {
+      const sqlite = kind === "sqlite" ? checkedConnectedMiniSqliteCoverage(receipt, sourceBytes!) : undefined;
+      const pdf = kind === "pdf" ? checkedConnectedMiniPdfCoverage(receipt, sourceBytes!) : undefined;
+      const arrow = kind === "arrow" ? checkedConnectedMiniArrowCoverage(receipt, sourceBytes!) : undefined;
+      const parquet = kind === "parquet" ? checkedConnectedMiniParquetCoverage(receipt, sourceBytes!) : undefined;
+      const jsonl = kind === "json" ? checkedConnectedMiniJsonlCoverage(receipt, preparedPlugin?.parserExecution.outputBytes ?? sourceBytes!) : undefined;
+      if (preparedPlugin && jsonl?.records !== preparedPlugin.parserExecution.outputRecords)
+        throw new Error("Connected Mini selected JSON Lines receipt lost the complete prepared parser row count.");
+      const csv = kind === "csv" ? checkedConnectedMiniCsvCoverage(receipt, sourceBytes!) : undefined;
+      const document = sqlite ?? pdf ?? arrow ?? parquet ?? jsonl ?? csv ?? checkedConnectedMiniTextCoverage(receipt, sourceBytes!);
+      for (const [key, value] of Object.entries(document)) {
+        const range = canonicalObjectFieldRange(raw, key, span)!;
+        if (raw.toString("latin1", range.start, range.end) !== String(value))
+          throw new Error(`Connected Mini ${label} coverage lost its exact native integer encoding.`);
+      }
+      const lossRange = canonicalObjectFieldRange(raw, "loss", span)!;
+      if (!/[.eE]/.test(raw.toString("latin1", lossRange.start, lossRange.end)))
+        throw new Error(`Connected Mini ${label} loss lost its exact native float encoding.`);
+      const keys = ["regionId", "wholeRecordAssemblyId"];
+      const regions = receipt.regions.map((value, index) => {
+        const found = record(value), regionId = `mini-region-${index}`, wholeRecordAssemblyId = `${regionId}/${wholeRecord}`;
+        if (!exactFields(found, keys) || !ranges[index] || keys.some(key => !canonicalObjectFieldRange(raw, key, ranges[index])) ||
+            found.regionId !== regionId || found.wholeRecordAssemblyId !== wholeRecordAssemblyId)
+          throw new Error(`Connected Mini selected ${label} receipt lost its exact ordered document assemblies.`);
+        return Object.freeze({ regionId, wholeRecordAssemblyId });
+      });
+      current();
+      return use(Object.freeze({ ...proof, ...(sqlite ? { sqlite } : pdf ? { pdf } : arrow ? { arrow } : parquet ? { parquet } : jsonl ? { jsonl } : csv ? { csv } : { text: document }),
+        regions: Object.freeze(regions) }), current);
+    }
+    if (kind !== "image") {
+      const stock = stockProfile && (kind === "audio" || kind === "video")
+        ? checkedConnectedMiniStockMediaCoverage(kind, receipt, sourceBytes!, nativeWindow) : undefined;
+      const audio = kind !== "audio" ? undefined : stock ? { sampleRate: 16_000 as const, processedSamples: stock.units,
+        windowSize: stock.windowSize, windows: stock.windows, tailSamples: stock.tail }
+        : checkedConnectedMiniPcmWavCoverage(receipt, sourceBytes!, nativeWindow);
+      const video = kind !== "video" ? undefined : stock ? { processedFrames: stock.units,
+        windowSize: stock.windowSize, windows: stock.windows, tailFrames: stock.tail }
+        : checkedConnectedMiniGifCoverage(receipt, sourceBytes!, nativeWindow);
+      const geometry = (audio ?? video)!;
+      for (const [key, value] of Object.entries(video || stock ? { ...geometry, sourceBytes } : geometry)) {
+        const range = canonicalObjectFieldRange(raw, key, span)!;
+        if (raw.toString("latin1", range.start, range.end) !== String(value))
+          throw new Error(`Connected Mini ${label} coverage lost its exact native integer encoding.`);
+      }
+      const lossRange = canonicalObjectFieldRange(raw, "loss", span)!;
+      if (!/[.eE]/.test(raw.toString("latin1", lossRange.start, lossRange.end)))
+        throw new Error(`Connected Mini ${label} loss lost its exact native float encoding.`);
+      const regionFields = ["regionId", "windowAssemblyIds", "wholeRecordAssemblyId"];
+      // Count the actual bounded JSON arrays before allocating windows. A
+      // malicious scalar count cannot turn a short receipt into a large array.
+      if (receipt.regions.some(value => {
+        const found = record(value);
+        return !Array.isArray(found.windowAssemblyIds) || found.windowAssemblyIds.length !== geometry.windows;
+      })) throw new Error(`Connected Mini selected ${label} receipt lost its exact regional window census.`);
+      const windows = Array.from({ length: geometry.windows }, (_, index) => assembly(`window:${index + 1}`));
+      const regions = receipt.regions.map((value, index) => {
+        const found = record(value), regionId = `mini-region-${index}`, wholeRecordAssemblyId = `${regionId}/${wholeRecord}`;
+        if (!exactFields(found, regionFields) || !ranges[index] || regionFields.some(key => !canonicalObjectFieldRange(raw, key, ranges[index])) ||
+            found.regionId !== regionId || !Array.isArray(found.windowAssemblyIds) || found.windowAssemblyIds.length !== windows.length ||
+            found.windowAssemblyIds.some((value, i) => value !== `${regionId}/${windows[i]}`) || found.wholeRecordAssemblyId !== wholeRecordAssemblyId) {
+          throw new Error(`Connected Mini selected ${label} receipt lost its exact ordered window and whole-record assemblies.`);
+        }
+        return Object.freeze({ regionId, wholeRecordAssemblyId, windowAssemblyIds: Object.freeze(found.windowAssemblyIds as string[]) });
+      });
+      current(); return use(audio ? Object.freeze({ ...proof, audio, regions: Object.freeze(regions) })
+        : Object.freeze({ ...proof, video: video!, regions: Object.freeze(regions) }), current);
+    }
+    const regionFields = ["regionId", "windowAssemblyId", "wholeRecordAssemblyId"], windowAssembly = assembly("window:1");
+    const regions = receipt.regions.map((value, index) => {
+      const found = record(value), regionId = `mini-region-${index}`;
+      const windowAssemblyId = `${regionId}/${windowAssembly}`, wholeRecordAssemblyId = `${regionId}/${wholeRecord}`;
+      if (!exactFields(found, regionFields) || !ranges[index] || regionFields.some(key => !canonicalObjectFieldRange(raw, key, ranges[index])) ||
+          found.regionId !== regionId || found.windowAssemblyId !== windowAssemblyId || found.wholeRecordAssemblyId !== wholeRecordAssemblyId)
+        throw new Error("Connected Mini selected image receipt lost its exact ordered regional assemblies.");
+      return Object.freeze({ regionId, windowAssemblyId, wholeRecordAssemblyId });
+    });
+    current();
+    return use(Object.freeze({ ...proof, regions: Object.freeze(regions) }), current);
+  });
+}
+
+function recoveryMessage(value: RecordValue, turnId: string, traceId?: string): RecordValue {
+  const presentation: RecordValue = { id: value.id, role: value.role, content: value.content,
+    createdAt: value.created_at ?? value.createdAt ?? "", turnId, attentionEpoch: value.attention_epoch ?? 0 };
+  for (const field of ["runtime", "generation_end", "self_wait_id", "ponder_self_reports", "native_audio_input", "input_provenance"] as const) {
+    if (Object.hasOwn(value, field)) presentation[field] = value[field];
+  }
+  if (traceId !== undefined) presentation.traceId = traceId;
+  return presentation;
+}
+
+function selectedMiniRecoveryPayload(database: DatabaseSync, binding: LedgerBinding & { bytes: number },
+  turnId: string, epoch: number): RecordValue {
+  const raw = database.prepare("SELECT CAST(payload_json AS BLOB) AS json FROM entries WHERE sequence=?").get(binding.sequence)?.json;
+  if (!(raw instanceof Uint8Array) || raw.byteLength !== binding.bytes || hash(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)) !== binding.sha256)
+    throw new Error("Connected Mini recovery lost its exact saved payload.");
+  const value = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)));
+  if (value.id !== binding.identifier || (value.turn_id ?? value.turnId) !== turnId || (value.attention_epoch ?? 0) !== epoch)
+    throw new Error("Connected Mini recovery payload differs from its saved turn and attention owner.");
+  return value;
+}
+
+/** An input ACK lost before a reply is still bound to the original App/capture,
+ * numbered native rows and verified saved descriptor. It proves no reply. */
+export async function readSelectedMiniAttributedInput(brainDirectory: string, source: SavedMiniConnectedSource,
+  expected?: ChatInputReceiptExpectation, options: WholeBrainCatalogReadOptions = {}) {
+  const expectedProvenance = expected?.inputProvenance === undefined ? undefined : checkedChatInputProvenance(expected.inputProvenance);
+  const expectedAudio = expected?.nativeAudioInput === undefined ? undefined : verifiedNativeAudioInput(expected.nativeAudioInput);
+  if (expected && (!id.test(expected.turnId) || !!expectedProvenance === !!expectedAudio ||
+      expectedProvenance && (expected.turnId !== `app-${expectedProvenance.observationId}` || expectedProvenance.sourceBrainId !== source.brainId) ||
+      expectedAudio && (expected.input !== "" || expectedAudio.attachment.brainId !== source.brainId || expectedAudio.attachment.turnId !== expected.turnId)))
+    throw new Error("Connected Mini input recovery needs its original reviewed App or raw audio turn.");
+  const regionIds = Object.freeze(source.descriptor.regions.map((_, index) => `mini-region-${index}`));
+  const paused = source.suspendedCheckpointId ? await readSavedMiniConnectedExecutionManifest(brainDirectory,
+    source.descriptor, source.selectedRootSha256, options) : undefined;
+  if (paused && paused.checkpointId !== source.suspendedCheckpointId)
+    throw new Error("Connected Mini input recovery lost its exact selected paused turn.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    if (!selection) return undefined;
+    const { database, imageBytes } = selection;
+    const markerFor = (turn: string) => hash(Buffer.from(`${source.brainId}\0${turn}\0accepted-input-v1`, "utf8"));
+    let turnId = expected?.turnId;
+    if (!turnId) {
+      // A cold presentation may discover a recent attributed input marker,
+      // never reactivate a queue or recover tools by rescanning raw messages.
+      const recent = database.prepare(`SELECT sequence, octet_length(payload_json) AS bytes FROM entries
+        WHERE kind='trace' ORDER BY sequence DESC LIMIT 128`).all();
+      const candidate = database.prepare(`SELECT entry_key,json_extract(payload_json,'$.inputAccepted.turnId') AS turn_id
+        FROM entries AS e WHERE sequence=? AND kind='trace' AND json_extract(payload_json,'$.kind')='chat-input-accepted'
+        AND ((json_extract(payload_json,'$.inputAccepted.inputProvenance.kind')='mcp-app'
+          AND json_extract(payload_json,'$.inputAccepted.inputProvenance.sourceBrainId')=?)
+          OR (json_extract(payload_json,'$.inputAccepted.nativeAudioInput.input.format')='omni-native-audio-input'
+          AND json_extract(payload_json,'$.inputAccepted.nativeAudioInput.input.attachment.brainId')=?))
+        AND NOT EXISTS(SELECT 1 FROM unlearning_redactions WHERE entry_key=e.entry_key)
+        AND NOT EXISTS(SELECT 1 FROM unlearning_learning_exclusions WHERE entry_key=e.entry_key)`);
+      const completed = database.prepare("SELECT 1 FROM entries WHERE kind='trace' AND entry_key=?");
+      for (const row of recent) {
+        current();
+        if (!Number.isSafeInteger(row.sequence) || Number(row.sequence) < 1 || !Number.isSafeInteger(row.bytes) ||
+            Number(row.bytes) < 2 || Number(row.bytes) > Math.min(chunkBytes, imageBytes)) continue;
+        const marker = candidate.get(Number(row.sequence), source.brainId, source.brainId);
+        if (typeof marker?.turn_id === "string" && id.test(marker.turn_id) &&
+            marker.entry_key === `trace:${markerFor(marker.turn_id)}` &&
+            !completed.get(`trace:${miniCompletionMarkerId(source.brainId, marker.turn_id)}`)) {
+          turnId = marker.turn_id; break;
+        }
+      }
+      if (!turnId) return undefined;
+    }
+    const markerId = markerFor(turnId);
+    if (!database.prepare("SELECT 1 FROM entries WHERE entry_key=? AND kind='trace'").get(`trace:${markerId}`)) return undefined;
+    const numbered = eligibleMiniLedgerRows(database, imageBytes, current), marker = numbered("trace", markerId);
+    if (marker.bytes > chunkBytes) throw new Error("Connected Mini input admission exceeds its bounded marker.");
+    await admitWholeBrainCatalogMemory(options, budget + 16 * marker.bytes, "Connected Mini saved attributed input receipt"); current();
+    const raw = database.prepare("SELECT CAST(payload_json AS BLOB) AS json FROM entries WHERE sequence=?").get(marker.sequence)?.json;
+    if (!(raw instanceof Uint8Array) || raw.byteLength !== marker.bytes ||
+        hash(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)) !== marker.sha256)
+      throw new Error("Connected Mini input marker differs from its selected bytes.");
+    const trace = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw))), receipt = record(trace.inputAccepted);
+    const inputProvenance = receipt.inputProvenance === undefined ? undefined : checkedChatInputProvenance(receipt.inputProvenance);
+    const nativeAudioInput = receipt.nativeAudioInput === undefined ? undefined : verifiedNativeAudioReceipt(receipt.nativeAudioInput).input;
+    const inputSha256 = inputProvenance?.inputSha256 ?? nativeAudioInput?.inputSha256;
+    if (!exactFields(trace, ["id", "kind", "created_at", "attention_epoch", "inputAccepted"]) ||
+        trace.id !== markerId || trace.kind !== "chat-input-accepted" || trace.created_at !== marker.createdAt ||
+        trace.attention_epoch !== marker.attentionEpoch || receipt.turnId !== turnId ||
+        !exactFields(receipt, ["committed", "turnId", "inputSha256", "humanMessageId", "afterimageId", "createdAt",
+          "attentionEpoch", "miniRegionalAdmissions", inputProvenance ? "inputProvenance" : "nativeAudioInput"], inputProvenance ? ["slowJobId"] : []) ||
+        !!inputProvenance === !!nativeAudioInput || receipt.inputSha256 !== inputSha256 || receipt.attentionEpoch !== marker.attentionEpoch ||
+        inputProvenance && (inputProvenance.sourceBrainId !== source.brainId || turnId !== `app-${inputProvenance.observationId}`) ||
+        nativeAudioInput && (nativeAudioInput.attachment.brainId !== source.brainId || nativeAudioInput.attachment.turnId !== turnId) ||
+        expected && (!isDeepStrictEqual(inputProvenance, expectedProvenance) || !isDeepStrictEqual(nativeAudioInput, expectedAudio)))
+      throw new Error("Connected Mini input has no exact selected admission.");
+    const humanId = identifier(receipt.humanMessageId), humanRow = numbered("message", humanId);
+    if (humanRow.sequence >= marker.sequence || humanRow.attentionEpoch !== marker.attentionEpoch || humanRow.createdAt !== marker.createdAt)
+      throw new Error("Connected Mini input has no matching original human ledger row.");
+    await admitWholeBrainCatalogMemory(options, budget + 16 * (marker.bytes + humanRow.bytes), "Connected Mini exact saved attributed task"); current();
+    const human = selectedMiniRecoveryPayload(database, { ...humanRow, field: "humanMessage", identifier: humanId }, turnId, marker.attentionEpoch);
+    if (typeof human.content !== "string") throw new Error("Connected Mini input lost its original ledger content.");
+    return { ...receivedChatInputFromLedger(receipt, human, { turnId, input: expected?.input ?? human.content,
+      inputProvenance, nativeAudioInput, miniRegionIds: regionIds }), miniRegionIds: regionIds };
+  }, paused);
+}
+
+function miniExecutionMap(value: unknown): RecordValue {
+  const map = record(value);
+  if (map.kind !== "map" || !exactFields(map, ["kind", "entries"]) || !Array.isArray(map.entries) ||
+      !map.entries.every(item => Array.isArray(item) && item.length === 2 && typeof item[0] === "string") ||
+      new Set(map.entries.map(item => item[0])).size !== map.entries.length)
+    throw new Error("Connected Mini visual pause lost its typed native cursor metadata.");
+  return Object.fromEntries(map.entries);
+}
+
+/** Conservative UI/load gate on an already authenticated native manifest.
+ * This is not a packet receipt or permission to run the saved cue. */
+export function selectedMiniVisualRequiresExplicitResume(manifest: RecordValue): boolean {
+  if (manifest.phase !== "single-pass") return false;
+  const classifier = record(miniExecutionMap(manifest.payload).cursor);
+  if (classifier.kind !== "generation") return false;
+  const cursor = miniExecutionMap(classifier.fields);
+  if (cursor.resumed_conditioning == null) return false;
+  const bindings = record(miniExecutionMap(cursor.resumed_conditioning).observationBindings);
+  return bindings.kind === "list" && Array.isArray(bindings.items) && bindings.items.some(value =>
+    miniExecutionMap(value).observationKind === "live-sensory");
+}
+
+/** Only the exact saved effect-free text boundary can nominate warm capture. */
+export function selectedMiniCaptureResumeIsEffectFree(manifest: RecordValue): boolean {
+  if (manifest.phase !== "single-pass") return false;
+  const worker = record(manifest.worker), inbox = record(worker.inbox);
+  if (!Array.isArray(worker.actions) || worker.actions.length !== 0 || inbox.format !== "omni-chat-observation-frontier" || inbox.version !== 2 ||
+      inbox.brainId !== worker.brainId || inbox.turnId !== worker.turnId ||
+      !["awaiting", "pending", "seen"].every(field => Array.isArray(inbox[field]) && (inbox[field] as unknown[]).length === 0) ||
+      !["expected", "receipts"].every(field => isDeepStrictEqual(inbox[field], {}))) return false;
+  const selected = miniExecutionMap(manifest.payload), continuation = miniExecutionMap(selected.continuation);
+  const ledger = miniExecutionMap(continuation.ledger), activity = miniExecutionMap(continuation.activity);
+  const initial = record(continuation.initialActions);
+  return continuation.phase === "single-pass" && ledger.turnId === worker.turnId && isDeepStrictEqual(miniExecutionMap(ledger.actions), {}) &&
+    exactFields(activity, ["cue", "decisionIndex"]) && initial.kind === "list" && Array.isArray(initial.items) && initial.items.length === 0;
+}
+
+/** Verify the packet against both immutable selections, with no live media or renewed capture permission. */
+export async function verifySelectedMiniNeuralVisualPause(brainDirectory: string, source: SavedMiniConnectedSource,
+  paused: MiniPausedConversation & { manifest: RecordValue }, frontier: InstanceResumeFrontier,
+  offered: MiniConnectedVisualPauseFlight, options: WholeBrainCatalogReadOptions): Promise<void> {
+  const classifier = record(miniExecutionMap(paused.manifest.payload).cursor);
+  const cursor = miniExecutionMap(classifier.fields), carried = miniExecutionMap(cursor.resumed_conditioning);
+  const encodedBindings = record(carried.observationBindings), cue = record(carried.memoryBias);
+  if (classifier.kind !== "generation" || cursor.cache !== null || cursor.pending_activity !== null ||
+      cursor.exact_context_tokens !== null || cursor.exact_context_proof !== null || !exactFields(carried, ["memoryBias", "observationBindings"]) ||
+      encodedBindings.kind !== "list" || !Array.isArray(encodedBindings.items) || encodedBindings.items.length !== 1 ||
+      cue.kind !== "tensor" || typeof cue.file !== "string" || !/^t-[0-9]+\.safetensors$/.test(cue.file) ||
+      paused.manifest.phase !== "single-pass" || paused.turnId !== offered.turnId || paused.checkpointId !== frontier.checkpointId ||
+      source.brainId !== offered.brainId || frontier.inputSha256 !== offered.inputSha256 ||
+      !isDeepStrictEqual(paused.manifest.frontier, frontier) || offered.previousSelection !== undefined &&
+        (!selectedMiniCaptureResumeIsEffectFree(paused.manifest) || paused.checkpointId === offered.previousSelection.checkpointId ||
+          source.selectedRootSha256 === offered.previousSelection.rootSha256 || frontier.sampledTokens <= offered.previousSelection.sampledTokens))
+    throw new Error("Connected Mini visual pause did not retain the original unconditioned token/RNG frontier and its new cue.");
+  const cueFile = record(record(paused.manifest.files)[cue.file]);
+  if (cueFile.device !== "cpu" || cueFile.dtype !== "torch.float32" || typeof cueFile.sha256 !== "string" || !digest.test(cueFile.sha256) ||
+      !(isDeepStrictEqual(cueFile.shape, [1, source.descriptor.shape.dModel]) || isDeepStrictEqual(cueFile.shape, [source.descriptor.shape.dModel])))
+    throw new Error("Connected Mini visual pause has another retained native conditioning extent.");
+  const { packet } = offered, binding = miniExecutionMap(encodedBindings.items[0]);
+  await withSelectedMiniRecovery(brainDirectory, source, options, async (selected, current, budget) => {
+    if (!selected) throw new Error("Connected Mini visual pause is missing its original selected conversation image.");
+    const { database, imageBytes } = selected, regionCount = source.descriptor.regions.length;
+    const header = eligibleMiniLedgerRows(database, imageBytes, current)("trace", offered.receiptId);
+    if (header.bytes > 16_384 + 512 * regionCount || header.attentionEpoch !== record(paused.manifest.binding).attentionEpoch)
+      throw new Error("Connected Mini selected visual trace exceeds its native frontier allowance.");
+    await admitWholeBrainCatalogMemory(options, budget + 16 * header.bytes, "Connected Mini neural visual pause receipt"); current();
+    const trace = selectedMiniRecoveryPayload(database, { ...header, field: "trace", identifier: offered.receiptId }, offered.turnId, header.attentionEpoch);
+    const capture = record(trace.capture), observed = record(capture.observation), sensory = record(observed.perception);
+    const audio = packet.modality === "audio";
+    let exactPerception: boolean;
+    if (packet.modality === "audio") {
+      const { modelSamples: samples, windowSize: window } = sensory;
+      exactPerception = isDeepStrictEqual(capture.pinnedAudio, packet.pinnedAudio) && sensory.sourceBytes === packet.packetBytes &&
+        sensory.sourceSha256 === packet.packetSha256 && sensory.modelSampleRate === 16_000 && sensory.wholeInputTraversed === true &&
+        sensory.nativeSensory === true && sensory.rawSourceRetained === false && sensory.transcriptUsed === false &&
+        sensory.temporalBinding === "same-brain-position-and-duration" &&
+        typeof samples === "number" && Number.isSafeInteger(samples) && samples > 0 && samples <= 32 * packet.pinnedAudio.durationMs &&
+        typeof window === "number" && Number.isSafeInteger(window) && window > 0 && window === source.pcmWavWindowSamples &&
+        sensory.decodedWindows === Math.ceil(samples / window) && sensory.tailSamples === samples % window;
+    } else {
+      exactPerception = sensory.rawTilesStored === false && sensory.sourceWidth === packet.width && sensory.sourceHeight === packet.height;
+    }
+    const expectedBinding = { observationId: offered.observationId, observationKind: "live-sensory", sessionId: offered.sessionId,
+      sequence: packet.sequence, captureRevision: packet.captureRevision, packetSha256: packet.packetSha256,
+      episodeAssemblyId: observed.assemblyId, generationStep: frontier.sampledTokens };
+    if (!exactFields(trace, ["id", "kind", "turn_id", "created_at", "attention_epoch", "capture"]) ||
+        trace.kind !== (audio ? "connected-mini-live-audio" : "connected-mini-live-visual") || trace.created_at !== header.createdAt ||
+        !exactFields(capture, ["format", "formatVersion", "captureRevision", "permissionSha256", "packetSha256", "regionalAssemblies", "observation", "suspendedTurn",
+          ...(audio ? ["pinnedAudio"] : [])]) ||
+        capture.format !== offered.mediaFormat || capture.formatVersion !== 1 || capture.captureRevision !== packet.captureRevision ||
+        capture.permissionSha256 !== packet.permissionSha256 || capture.packetSha256 !== packet.packetSha256 ||
+        !isDeepStrictEqual(capture.suspendedTurn, { ...expectedBinding, turnId: offered.turnId, inputSha256: offered.inputSha256, requestId: offered.requestId,
+          ...(offered.previousSelection === undefined ? {} : { previousSelection: offered.previousSelection }) }) ||
+        !isDeepStrictEqual(binding, expectedBinding) || !Array.isArray(capture.regionalAssemblies) || capture.regionalAssemblies.length !== regionCount ||
+        capture.regionalAssemblies.some((value, index) => {
+          const row = record(value), regionId = `mini-region-${index}`;
+          return !exactFields(row, ["regionId", "assemblyId"]) || row.regionId !== regionId || typeof row.assemblyId !== "string" ||
+            !row.assemblyId.startsWith(`${regionId}/`) || !/^[a-f0-9]{24}$/.test(row.assemblyId.slice(regionId.length + 1));
+        }) || record(capture.regionalAssemblies[0]).assemblyId !== observed.assemblyId ||
+        observed.brainId !== offered.brainId || observed.sessionId !== offered.sessionId || observed.sequence !== packet.sequence ||
+        observed.timestampMs !== packet.timestampMs || observed.packetBytes !== packet.packetBytes || observed.packetSha256 !== packet.packetSha256 ||
+        observed.modality !== packet.modality || observed.retention !== "neural" || observed.rawPacketStored !== false ||
+        observed.memoryAdmission !== (audio ? "regional-audio-episode" : "regional-visual-episode") ||
+        observed.datasetCoverageCommitted !== false || observed.sameBrainSharedIdeaSpace !== true || observed.hiddenBehavioralPrompt !== false ||
+        !exactPerception) {
+      throw new Error("Connected Mini neural packet differs from the exact sensitized cursor or selected native receipt.");
+    }
+  }, paused);
+}
+
+/** Bind a load-free Worker quote to the existing saved-region proof and the
+ * exact selected rows while Main projects it. Never authenticate wire hashes alone. */
+export async function withConnectedMiniCommittedChatReceipt<T>(brainDirectory: string, source: SavedMiniConnectedSource,
+  expected: ConnectedMiniCommittedChatExpectation, workerReply: unknown, use: (proof: ConnectedMiniCommittedChatReceiptProof) => Promise<T>,
+  options: WholeBrainCatalogReadOptions = {}): Promise<T | undefined> {
+  const value = record(workerReply), { turnId, input, inputSha256, minimumInferenceCount } = expected;
+  const identityFields = ["format", "formatVersion", "brainId", "turnId", "inputSha256", "committed", "turnCommitted", "inferenceCount"];
+  if (!id.test(turnId) || !digest.test(inputSha256) || typeof input !== "string" || !Number.isSafeInteger(minimumInferenceCount) ||
+      minimumInferenceCount < 0 || minimumInferenceCount === Number.MAX_SAFE_INTEGER || value.format !== "omni-chat-turn-receipt-query" ||
+      value.formatVersion !== 1 || value.brainId !== source.brainId || value.turnId !== turnId || value.inputSha256 !== inputSha256)
+    throw new Error("Connected Mini committed chat receipt changed its requested identity.");
+
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    const database = selection?.database, inferenceCount = selectedMiniInferenceCount(database, source.brainId);
+    if (value.inferenceCount !== inferenceCount) throw new Error("Connected Mini receipt differs from its selected inference count.");
+    if (value.committed === false) {
+      if (value.turnCommitted !== false || !exactFields(value, identityFields) || inferenceCount === minimumInferenceCount + 1 &&
+          database?.prepare("SELECT 1 FROM entries WHERE entry_key=? AND kind='trace'").get(`trace:${miniCompletionMarkerId(source.brainId, turnId)}`))
+        throw new Error("Connected Mini Worker absence differs from the exact selected receipt.");
+      return undefined;
+    }
+    if (!selection || !database || value.committed !== true || value.turnCommitted !== true || value.legacyMatched !== false ||
+        value.idempotentCompletion !== true || inferenceCount !== minimumInferenceCount + 1 ||
+        !exactFields(value, [...identityFields, "legacyMatched", "idempotentCompletion", "parameterChecksumAfter", "engineUpdatedAt", "connectedMini",
+          "humanMessage", "brainMessage", "trace", "noReply"], ["generationEnd", "selfWaitId"]))
+      throw new Error("Connected Mini recovery requires its exact committed native receipt, without legacy counters or generations.");
+    const connectedMini = { formatVersion: 9 as const, architectureSha256: selection.connected.architectureSha256,
+      selectedRootSha256: source.selectedRootSha256, conversationSha256: selection.conversationSha256 };
+    if (!isDeepStrictEqual(value.connectedMini, connectedMini)) throw new Error("Connected Mini Worker receipt names another selected Root or SQLite image.");
+
+    const { receipt, bindings, attentionEpoch } = selectedMiniTurnBindings(database, selection.imageBytes,
+      { brainId: source.brainId, turnId, inputSha256 }, current);
+    if (receipt.inferenceCount !== inferenceCount || receipt.parameterChecksumAfter !== value.parameterChecksumAfter ||
+        receipt.committedAt !== value.engineUpdatedAt || receipt.generationEnd !== value.generationEnd ||
+        receipt.selfWaitId !== value.selfWaitId || value.noReply !== (receipt.generationEnd === "no-reply"))
+      throw new Error("Connected Mini Worker receipt changed its selected completion marker.");
+    const forecast = budget + bindings.reduce((total, binding) => total + 16 * binding.bytes, 0);
+    await admitWholeBrainCatalogMemory(options, forecast, "Connected Mini saved committed turn rows"); current();
+    const [human, assistant, trace] = bindings.map(binding => selectedMiniRecoveryPayload(database, binding, turnId, attentionEpoch));
+    if (!human || !assistant || !trace) throw new Error("Connected Mini recovery lost its selected turn rows.");
+    const humanMessage = recoveryMessage(human, turnId), brainMessage = recoveryMessage(assistant, turnId, String(receipt.traceId));
+    if (human.role !== "human" || assistant.role !== "brain" || human.content !== input ||
+        observedChatInputHash(input, human.native_audio_input ?? human.nativeAudioInput) !== inputSha256 ||
+        typeof assistant.content !== "string" || trace.input_sha256 !== inputSha256 || trace.parameter_checksum_after !== receipt.parameterChecksumAfter ||
+        !isDeepStrictEqual(human.input_provenance ?? human.inputProvenance, receipt.inputProvenance) ||
+        !isDeepStrictEqual(human.native_audio_input ?? human.nativeAudioInput, receipt.nativeAudioInput) ||
+        !isDeepStrictEqual(value.humanMessage, humanMessage) || !isDeepStrictEqual(value.brainMessage, brainMessage) || !isDeepStrictEqual(value.trace, trace))
+      throw new Error("Connected Mini Worker receipt differs from its exact saved message or trace payload.");
+    if (human.input_accepted_before_reply === true) humanMessage.input_accepted_before_reply = true;
+    if (receipt.inputProvenance !== undefined) humanMessage.input_provenance = receipt.inputProvenance;
+    const verified: ConnectedMiniCommittedChatReceipt = freezeReceiptData({
+      format: "omni-chat-turn-receipt-query", formatVersion: 1, brainId: source.brainId, turnId, inputSha256,
+      committed: true, turnCommitted: true, idempotentCompletion: true, legacyMatched: false, inferenceCount,
+      parameterChecksumAfter: String(receipt.parameterChecksumAfter), engineUpdatedAt: String(receipt.committedAt),
+      humanMessage, brainMessage, trace, connectedMini, noReply: value.noReply as boolean,
+      ...(receipt.generationEnd === undefined ? {} : { generationEnd: receipt.generationEnd as ChatGenerationEnd }),
+      ...(receipt.selfWaitId === undefined ? {} : { selfWaitId: String(receipt.selfWaitId) })
+    });
+    return use(new ConnectedMiniCommittedChatReceiptProof(issuance, brainDirectory, source, verified, current));
+  });
+}
+
+/** Cold discovery of one next, still-unprojected completion. This does not
+ * confer projection custody: Main still needs the exact Worker receipt. */
+export async function latestConnectedMiniCommittedChat(brainDirectory: string, source: SavedMiniConnectedSource,
+  minimumInferenceCount?: number, options: WholeBrainCatalogReadOptions = {}): Promise<ConnectedMiniCommittedChatCandidate | undefined> {
+  if (minimumInferenceCount !== undefined && (!Number.isSafeInteger(minimumInferenceCount) || minimumInferenceCount < 0 ||
+      minimumInferenceCount === Number.MAX_SAFE_INTEGER))
+    throw new Error("Connected Mini committed chat discovery needs its observed host inference count.");
+  return withSelectedMiniRecovery(brainDirectory, source, options, async (selection, current, budget) => {
+    if (!selection) return undefined;
+    const { database, imageBytes } = selection, count = selectedMiniInferenceCount(database, source.brainId);
+    if (!count || minimumInferenceCount !== undefined && count !== minimumInferenceCount + 1) return undefined;
+    // Bound scans, even if some adjacent original trace has a large payload.
+    const recent = database.prepare(`SELECT sequence, octet_length(payload_json) AS bytes FROM entries
+      WHERE kind='trace' ORDER BY sequence DESC LIMIT 128`).all();
+    const markerId = database.prepare(`SELECT entry_key, json_extract(payload_json,'$.turn_id') AS turn_id,
+      json_extract(payload_json,'$.turnCompleted.inputSha256') AS input_sha FROM entries WHERE sequence=? AND kind='trace'
+      AND json_extract(payload_json,'$.kind')='chat-turn-completed' AND json_extract(payload_json,'$.turnCompleted.inferenceCount')=?
+      AND octet_length(CAST(json_extract(payload_json,'$.turn_id') AS BLOB)) BETWEEN 1 AND 128
+      AND octet_length(CAST(json_extract(payload_json,'$.turnCompleted.inputSha256') AS BLOB))=64`);
+    let target: MiniCommittedTurnTarget | undefined;
+    for (const { sequence, bytes } of recent) {
+      current();
+      if (!Number.isSafeInteger(sequence) || Number(sequence) < 1 || !Number.isSafeInteger(bytes) ||
+          Number(bytes) < 2 || Number(bytes) > Math.min(chunkBytes, imageBytes)) continue;
+      const row = markerId.get(Number(sequence), count);
+      if (!row || typeof row.turn_id !== "string" || !id.test(row.turn_id) || typeof row.input_sha !== "string" || !digest.test(row.input_sha) ||
+          row.entry_key !== `trace:${miniCompletionMarkerId(source.brainId, row.turn_id)}`) continue;
+      if (target) throw new Error("Connected Mini has conflicting selected completion markers for the latest turn.");
+      target = { brainId: source.brainId, turnId: row.turn_id, inputSha256: row.input_sha };
+    }
+    if (!target) return undefined;
+    const { receipt, bindings, attentionEpoch } = selectedMiniTurnBindings(database, imageBytes, target, current);
+    const entry = bindings[0]!;
+    if (receipt.inferenceCount !== count || entry.field !== "humanMessage") throw new Error("Connected Mini selected completion changed its native count or input.");
+    await admitWholeBrainCatalogMemory(options, budget + entry.bytes * 16, "Connected Mini saved input discovery"); current();
+    const human = selectedMiniRecoveryPayload(database, entry, target.turnId, attentionEpoch);
+    if (human.role !== "human" || typeof human.content !== "string" ||
+        observedChatInputHash(human.content, human.native_audio_input ?? human.nativeAudioInput) !== target.inputSha256)
+      throw new Error("Connected Mini completion discovery has another saved input.");
+    return Object.freeze({ turnId: target.turnId, input: human.content, inputSha256: target.inputSha256,
+      minimumInferenceCount: count - 1, humanMessageId: entry.identifier,
+      brainMessageId: identifier(receipt.brainMessageId), traceId: identifier(receipt.traceId) });
+  });
+}
+
 export class ChatOutputReceiveProof {
   readonly brainDirectory: string;
+  readonly connectedMini?: ConnectedMiniChatFact;
   #closed = false;
   constructor(key: object, private readonly expectation: ChatOutputReceiveExpectation, private readonly target: Readonly<ChatOutputDelivery>,
     private readonly rawRequestId: string, private readonly resources: ProofResources, private readonly receipt: RecordValue,
-    private readonly ledger: readonly LedgerBinding[]) {
+    private readonly ledger: readonly LedgerBinding[], connected?: ConnectedMiniChatFact, private readonly connectedEpoch?: number) {
     if (key !== issuance || !expectations.has(expectation)) throw new Error("Chat output proof requires its actual Main-issued expectation.");
     this.brainDirectory = expectation.brainDirectory;
     Object.defineProperty(this, "brainDirectory", { writable: false, configurable: false });
+    if (connected) this.connectedMini = Object.freeze({ ...connected });
+    Object.defineProperty(this, "connectedMini", { writable: false, configurable: false });
     proofs.add(this); this.require(target, rawRequestId);
   }
   /** Callback-free selected-parent/FD/actual-map checks across quota awaits. */
@@ -185,7 +1647,8 @@ export class ChatOutputReceiveProof {
       const range = spans?.[binding.field] ?? canonicalObjectFieldRange(body, binding.field), payload = record(value[binding.field]);
       if (!range || hash(body.subarray(range.start, range.end)) !== binding.sha256 ||
           payload.id !== binding.identifier || (binding.field !== "humanMessage" || this.target.executionId === null) &&
-          (payload.turn_id ?? payload.turnId) !== this.target.turnId)
+          (payload.turn_id ?? payload.turnId) !== this.target.turnId ||
+          this.connectedEpoch !== undefined && (payload.attention_epoch ?? 0) !== this.connectedEpoch)
         throw new Error("Chat output body diverged from its committed native ledger payload.");
     }
     const human = record(value.humanMessage), message = record(value.message), trace = record(value.trace);
@@ -236,7 +1699,7 @@ export class ChatOutputReceiveExpectation {
   #receiveEpochCarry?: HostReceiveEpochCarry;
   #acceptedBudgetCarry?: { previousEpoch: number; newEpoch: number; carry: HostReceiveEpochCarry };
   #cancelledBudgetCarry?: { previousEpoch: number; carry?: HostReceiveEpochCarry };
-  #metadataPressure?: { target: Readonly<ChatOutputDelivery>; rawId: string; resources: ProofResources; parent: HeldFile; ledger: HeldFile };
+  #metadataPressure?: { target: Readonly<ChatOutputDelivery>; rawId: string; resources: ProofResources; parent: HeldFile; ledger?: HeldFile };
   #resources = new Set<ProofResources>();
   #failedResources = new Set<ProofResources>();
   constructor(key: object, private readonly input: ExpectationInput) {
@@ -613,13 +2076,19 @@ export class ChatOutputReceiveExpectation {
     const current = () => { this.requireBound(target, rawId); resources.requireFiles(); };
     try {
       if (realpathSync(this.brainDirectory) !== this.brainDirectory) throw new Error("Chat output source directory cannot contain symlinks.");
-      let parent: HeldFile, ledgerFile: HeldFile;
+      const engine = join(this.brainDirectory, "engine");
+      let parent: HeldFile, ledgerFile: HeldFile | undefined;
       if (pressure) { current(); parent = pressure.parent; ledgerFile = pressure.ledger; }
       else {
         await resources.file(this.brainDirectory, true); current();
-        await resources.file(join(this.brainDirectory, "engine"), true); current();
-        parent = await resources.file(join(this.brainDirectory, "engine", "brain.json")); current();
-        ledgerFile = await resources.file(join(this.brainDirectory, "engine", "conversation.sqlite3")); current();
+        await resources.file(engine, true); current();
+        parent = await resources.file(join(engine, "brain.json")); current();
+        // Only determine which file custody to hold before Root decode. A
+        // stage is never substituted for the authenticated Root or receipt.
+        const stage = join(engine, "mini-connected-sources");
+        if (lstatSync(stage, { throwIfNoEntry: false })) await resources.file(stage, true);
+        else ledgerFile = await resources.file(join(engine, "conversation.sqlite3"));
+        current();
       }
       const bytes = Number(parent.stat.size), forecast = bytes * 48 + 2 * 1024 * 1024;
       if (!Number.isSafeInteger(bytes) || bytes < 2 || bytes > bufferConstants.MAX_LENGTH || bytes > bufferConstants.MAX_STRING_LENGTH || !Number.isSafeInteger(forecast))
@@ -641,8 +2110,16 @@ export class ChatOutputReceiveExpectation {
         offset += read.bytesRead;
       }
       if (hash(resources.buffer) !== target.parentSha256) throw new Error("Chat output target does not name the actual selected root parent.");
-      const metadata = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(resources.buffer)));
-      if (metadata.brain_id !== target.brainId || !Array.isArray(metadata.completed_chat_turns)) throw new Error("Chat output selected parent belongs to another root.");
+      const raw = new TextDecoder("utf-8", { fatal: true }).decode(resources.buffer), metadata = record(JSON.parse(raw));
+      if (metadata.format === connectedMiniRootFormat && !ledgerFile) {
+        const { connected, database, imageBytes } = await openSelectedMiniConversation(engine, raw, metadata, target, resources, current);
+        const { receipt, bindings, attentionEpoch } = selectedMiniChatBindings(database, imageBytes, target, current);
+        const proof = new ChatOutputReceiveProof(issuance, this, target, rawId, resources, receipt, bindings, connected, attentionEpoch);
+        this.#target ??= target;
+        return proof;
+      }
+      if (!ledgerFile || metadata.format === connectedMiniRootFormat || metadata.brain_id !== target.brainId || !Array.isArray(metadata.completed_chat_turns))
+        throw new Error("Chat output selected parent belongs to another root.");
       const receiptArray = canonicalObjectFieldRange(resources.buffer, "completed_chat_turns");
       let receipt: RecordValue | undefined;
       if (receiptArray) for (const range of canonicalArrayValueRanges(resources.buffer, receiptArray)) {
@@ -789,6 +2266,8 @@ interface MainCustodyInput {
   readonly storage: HostResultStorageLease; readonly expectation: ChatOutputReceiveExpectation;
   readonly engine: EngineSupervisor; readonly registry: SharedResourceRegistry;
   readonly memoryReading: () => Promise<HostReceiveMemoryReading>;
+  readonly retainedMiniResumeOwner?: RetainedMiniLiveObservationOwner;
+  readonly miniPrimaryKvResumeReceipt?: import("./miniPrimaryKvResumeReceipt").MiniPrimaryKvResumeReceipt;
   readonly finished: (custody: MainChatResultCustody, permit: ChatOutputConfigurationApplyPermit) => Promise<void>;
 }
 
@@ -1390,7 +2869,9 @@ export class MainChatResultCustody {
   async acknowledgeWorker(): Promise<void> {
     this.require(); this.input.storage.requirePublished(this.input.source);
     if (!this.#workerReceipted) {
-      await this.input.engine.acknowledgeChatOutputDelivery(this.input.source.target, this.input.source.brainDirectory, new AbortController().signal);
+      const retained = this.input.retainedMiniResumeOwner, primary = this.input.miniPrimaryKvResumeReceipt;
+      await this.input.engine.acknowledgeChatOutputDelivery(this.input.source.target, this.input.source.brainDirectory, new AbortController().signal,
+        ...(retained ? [{ owner: retained, reply: this.input.source }] as const : primary ? [primary] as const : [] as const));
       this.#workerReceipted = true;
     }
     await this.maybeFinish();

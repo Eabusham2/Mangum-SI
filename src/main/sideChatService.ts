@@ -4,9 +4,10 @@ import { join } from "node:path";
 import type { SideChatDecision, SideChatDock, SideChatRetainedTurn, SideChatSnapshot, SideChatTurn } from "../shared/sideChat";
 import { isSideChatForkId } from "../shared/sideChat";
 
+export interface SideChatTurnResult { text: string; retained: SideChatRetainedTurn[]; }
 export interface SideChatRuntime {
-  forkId: string;
-  send(input: string, retained: SideChatRetainedTurn[], turnId: string): Promise<{ text: string; retained: SideChatRetainedTurn[] }>;
+  readonly forkId?: string;
+  send(input: string, retained: SideChatRetainedTurn[], turnId: string): Promise<SideChatTurnResult>;
   merge(turns: SideChatTurn[], retained: SideChatRetainedTurn[]): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -34,6 +35,15 @@ const text = (value: unknown, allowEmpty: boolean): string => {
     !allowEmpty && !value.trim()) throw new Error("Enter a valid side chat message.");
   return value;
 };
+
+export function requireSideChatTurnResult(value: unknown, retained: SideChatRetainedTurn[], turnId: string): asserts value is SideChatTurnResult {
+  const response = value as Partial<SideChatTurnResult> | null, rows = response?.retained;
+  if (!Array.isArray(rows) || rows.at(-1)?.id !== turnId || typeof response?.text !== "string" || rows.length > retained.length + 1 ||
+      rows.some((row, index) => !row || !Array.isArray(row.tokens) || !row.tokens.length ||
+        row.tokens.some((token: unknown) => typeof token !== "number" || !Number.isSafeInteger(token) || token < 0) ||
+        index < rows.length - 1 && JSON.stringify(row) !== JSON.stringify(retained[retained.length - rows.length + 1 + index])))
+    throw new Error("The native side chat returned a different retained-context owner.");
+}
 
 /** The renderer never receives the temporary brain identity or numeric tokens. */
 export class SideChatService {
@@ -100,13 +110,7 @@ export class SideChatService {
         session.runtime ??= await this.options.start(snapshot.parentId);
         const turnId = randomUUID();
         const response = await session.runtime.send(message, session.retained, turnId);
-        if (!Array.isArray(response.retained) || response.retained.at(-1)?.id !== turnId ||
-          typeof response.text !== "string" || response.retained.length > session.retained.length + 1 ||
-          response.retained.some((row, index) => !Array.isArray(row.tokens) || !row.tokens.length ||
-            row.tokens.some(token => !Number.isSafeInteger(token) || token < 0) ||
-            index < response.retained.length - 1 &&
-            JSON.stringify(row) !== JSON.stringify(session.retained[session.retained.length - response.retained.length + 1 + index])))
-          throw new Error("The native side chat returned a different retained-context owner.");
+        requireSideChatTurnResult(response, session.retained, turnId);
         session.retained = response.retained;
         snapshot.retainedTurnIds = response.retained.map(row => row.id);
         snapshot.turns.push({ id: turnId, input: message, output: response.text, at: new Date().toISOString() });

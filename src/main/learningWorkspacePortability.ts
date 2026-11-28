@@ -66,7 +66,12 @@ async function* filesIn(root: string, prefix = "", opaque = false): AsyncGenerat
     else throw new Error("Learning workspace contains a nonregular payload.");
   }
 }
-export interface LearningWorkspaceHooks { signal?: AbortSignal; checkDisk?(bytes: number): Promise<void>; checkpoint?(label: string): Promise<void>; targetCorePath?: string; targetMetadataPath?: string; admitMetadata?: ApiTeacherMediaIo["admitMetadata"]; retireCopiedTeacherAuthority?: true }
+export interface LearningWorkspaceHooks { signal?: AbortSignal; checkDisk?(bytes: number): Promise<void>; checkpoint?(label: string): Promise<void>; targetCorePath?: string; targetMetadataPath?: string; admitMetadata?: ApiTeacherMediaIo["admitMetadata"]; retireCopiedTeacherAuthority?: true;
+  /** Main's frozen Mini merge provides a verified private copy of the voice DB and its WAL. */
+  withPrivateVoiceSource?<T>(use: (workspace: string) => Promise<T>): Promise<T>;
+  /** Do not repair aliases on the selected source. Adoption creates dormant aliases on its own copy. */
+  readOnlyFileHandoffs?: true;
+}
 export interface LearningWorkspaceArchive { root: string; brainId: string; files: Map<string, string>; nativeCoreSha256?: string; nativeBindingSha256?: string; missingSources: number }
 export class IncompleteLearningWorkspaceError extends Error {
   readonly code = "LEARNING_WORKSPACE_INCOMPLETE";
@@ -114,7 +119,7 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
   index.prepare("INSERT INTO meta VALUES('format','omni-learning-workspace-archive-1')").run();
   index.prepare("INSERT INTO meta VALUES('brainId',?)").run(brainId);
   let missing = 0;
-  const materialize = async (source: string, sqlite = false): Promise<{ sha256: string; bytes: number }> => {
+  const materialize = async (source: string, sqlite = false, exactHandoff = false): Promise<{ sha256: string; bytes: number }> => {
     hooks.signal?.throwIfAborted();
     const info = await stat(source); if (!info.isFile()) throw new Error("Selected source is not a regular file.");
     const wal = sqlite ? await stat(`${source}-wal`).catch(() => undefined) : undefined;
@@ -123,6 +128,8 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
     try {
       if (sqlite) {
         await snapshotMutableSqliteIsolated(source, temporary);
+      } else if (exactHandoff) {
+        await copyMutableFileIsolated(source, temporary, { mode: 0o600 });
       } else await copyFile(source, temporary, constants.COPYFILE_FICLONE);
       const sha256 = await fileHash(temporary), bytes = (await stat(temporary)).size;
       const destination = join(packageRoot, "blobs", `${sha256}.data`);
@@ -136,15 +143,19 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
     // tasks first, then sources/progress, then questions (answers commit first).
     const captureTree = async (name: string, opaque = false, capturedRoot = sourceRoot): Promise<void> => { for await (const file of filesIn(join(capturedRoot, name), name, opaque)) {
       hooks.signal?.throwIfAborted(); await hooks.checkpoint?.(`Saving ${file.name}`);
-      const reader = await open(file.path, "r"); const header = Buffer.alloc(16);
-      try { await reader.read(header, 0, 16, 0); } finally { await reader.close(); }
+      const exactHandoff = file.name.startsWith("attachments/handoffs/"), header = Buffer.alloc(16);
+      // Handoff payloads are immutable original bytes, even when they happen to be SQLite files.
+      if (!opaque && !exactHandoff) {
+        const reader = await open(file.path, "r");
+        try { await reader.read(header, 0, 16, 0); } finally { await reader.close(); }
+      }
       const sealedReplayPlan = /^imagination-assemblies\/plans\/[a-f0-9]{64}\/(?:manifest|source)\.sqlite3$/.test(file.name);
       const sealed = sealedReplayPlan || /^(?:attachments\/blobs\/[a-f0-9]{64}\.data|learning\/(?:archives|source-blobs)\/[a-f0-9]{64}\.(?:sqlite3|data)|(?:directions|imagination|imagination-assemblies|local-teachers|api-teachers|plugin-runtime|plugin-panels|process-memory)\/archives\/[a-f0-9]{64}\.sqlite3)$/.test(file.name);
       if (sealed && !sealedReplayPlan && await fileHash(file.path) !== basename(file.name).split(".")[0]) throw new Error("Sealed learning archive bytes changed.");
       // Bundle/plan and lineage SQLite bytes are hash-sealed payloads, not
       // mutable databases to rewrite through SQLite backup/VACUUM semantics.
       const exactSparseArtifact = safeSparseSubstrateTransferPath(file.name) && file.name !== "substrate-transfers/workspace.sqlite3";
-      const payload = await materialize(file.path, !opaque && !sealed && !exactSparseArtifact && header.toString("binary") === "SQLite format 3\0");
+      const payload = await materialize(file.path, !opaque && !sealed && !exactSparseArtifact && !exactHandoff && header.toString("binary") === "SQLite format 3\0", exactHandoff);
       if (file.name === "learning/tasks.sqlite3") {
         const tasks = new DatabaseSync(sqliteFilename(join(packageRoot, "blobs", `${payload.sha256}.data`)), { readOnly: true });
         try { requirePreparedSelectedSources(tasks); } finally { tasks.close(); }
@@ -157,15 +168,18 @@ export async function snapshotLearningWorkspace(sourceRoot: string, packageRoot:
       index.prepare("INSERT INTO files VALUES(?,?,?)").run(logicalPath(file.name), payload.sha256, payload.bytes);
     } };
     await validateClockWorkspace(sourceRoot, brainId);
-    await validateVoiceWorkspace(sourceRoot, brainId);
+    if (!hooks.withPrivateVoiceSource) await validateVoiceWorkspace(sourceRoot, brainId);
     await validateTaskAttachmentWorkspace(sourceRoot, brainId);
     await validateSteerDirectionWorkspace(sourceRoot, brainId);
     await validateAutomationWorkspace(sourceRoot, brainId);
     await validateHtmlArtifactWorkspace(sourceRoot, brainId);
     for (const name of ["learning", "datasets", "questions", "clock"]) await captureTree(name);
-    await captureTree("voice");
+    if (hooks.withPrivateVoiceSource) await hooks.withPrivateVoiceSource(async privateRoot => {
+      await validateVoiceWorkspace(privateRoot, brainId);
+      await captureTree("voice", false, privateRoot);
+    }); else await captureTree("voice");
     await withFileHandoffSnapshot(sourceRoot, async () => {
-      await prepareFileHandoffCustody(sourceRoot, brainId, { signal: hooks.signal,
+      await prepareFileHandoffCustody(sourceRoot, brainId, { signal: hooks.signal, readOnly: hooks.readOnlyFileHandoffs, admit: hooks.admitMetadata,
         reserve: async (_root, bytes) => { await hooks.checkDisk?.(bytes); } });
       await captureTree("attachments");
     }, hooks.signal);

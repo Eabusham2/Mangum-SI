@@ -334,12 +334,12 @@ class NativeRegion(nn.Module):
         if neural.ndim != 3 or neural.shape[-1] != self.config.d_model:
             raise ValueError("regional activity must be [batch, tokens, width]")
         _admit(neural.numel() * neural.element_size() * 10 +
-               neural.shape[0] * self.router.neurons * 24,
+               neural.shape[0] * self._condition_router_neurons() * 24,
                "connected regional temporal and recall activity", neural.device)
         results = []
         if recurrent_state is None:
             liquid = self.liquid_state.to(neural).expand(neural.shape[0], -1)
-            membrane = self.router.population.membrane.to(neural).unsqueeze(0).expand(neural.shape[0], -1).clone()
+            membrane = self._initial_router_membrane(neural)
             previous = torch.zeros_like(membrane)
         else:
             liquid, membrane, previous = recurrent_state
@@ -362,22 +362,31 @@ class NativeRegion(nn.Module):
                 value = value + self.memory_bridge(self.recall_projection(value))
             value = self.idea_adapter(value)
             liquid, controls = self.liquid(value, liquid)
-            projected = torch.sigmoid(self.router.input_projection(value))
-            recurrent = torch.stack([self.router.synapses.recurrent(row) for row in previous])
-            current = projected + 0.35 * recurrent
-            membrane = membrane * self.router.population.leak + current
-            threshold = torch.clamp(
-                self.router.population.threshold + controls["threshold_offset"], min=0.05
-            ).unsqueeze(-1)
-            hard = (membrane >= threshold).to(value)
-            membrane = membrane - hard * threshold
-            soft = torch.sigmoid((current - threshold) * 8.0)
-            spikes = hard + soft - soft.detach()
-            previous = hard.detach()
-            routed = value + 0.25 * torch.tanh(self.router.output_projection(spikes))
+            routed, membrane, previous = self._condition_router(value, controls, membrane, previous)
             results.append(routed + liquid)
         output = torch.stack(results, dim=1)
         return (output, (liquid, membrane, previous)) if return_state else output
+
+    def _condition_router_neurons(self):
+        return self.router.neurons
+
+    def _initial_router_membrane(self, neural):
+        return self.router.population.membrane.to(neural).unsqueeze(0).expand(neural.shape[0], -1).clone()
+
+    def _condition_router(self, value, controls, membrane, previous):
+        projected = torch.sigmoid(self.router.input_projection(value))
+        recurrent = self._recurrent_rows(previous)
+        current = projected + 0.35 * recurrent
+        membrane = membrane * self.router.population.leak + current
+        threshold = torch.clamp(self.router.population.threshold + controls["threshold_offset"], min=0.05).unsqueeze(-1)
+        hard = (membrane >= threshold).to(value)
+        membrane = membrane - hard * threshold
+        soft = torch.sigmoid((current - threshold) * 8.0)
+        spikes = hard + soft - soft.detach()
+        return value + 0.25 * torch.tanh(self.router.output_projection(spikes)), membrane, hard.detach()
+
+    def _recurrent_rows(self, previous):
+        return torch.stack([self.router.synapses.recurrent(row) for row in previous])
 
 
 class _BorrowedRegionalModule(nn.Module):
@@ -468,9 +477,9 @@ class _JoinedArgumentEmbedding(_BorrowedRegionalModule):
 
 
 class _JoinedArgumentTransition(_BorrowedRegionalModule):
-    def __init__(self, regions, widths):
+    def __init__(self, regions, widths, *, exchange=None):
         super().__init__(regions, widths)
-        self.exchange = RegionExchange(widths)
+        self.exchange = RegionExchange(widths) if exchange is None else exchange
 
     def forward(self, value):
         state, tokens = value.split(sum(self.widths), dim=-1)
@@ -561,13 +570,13 @@ class _JoinedHead(_BorrowedLearningHead, _BorrowedRegionalModule):
 
 
 class ConnectedArgumentHead(_BorrowedLearningHead, ActionArgumentHead):
-    def __init__(self, regions, widths):
+    def __init__(self, regions, widths, *, exchange=None):
         nn.Module.__init__(self)
         object.__setattr__(self, "_borrowed_learning_heads", tuple(r.decoder.action_argument_head for r in regions))
         self.dimensions = sum(widths)
         self.condition = _JoinedArgumentCondition(regions, widths)
         self.token_embedding = _JoinedArgumentEmbedding(regions, widths)
-        self.transition = _JoinedArgumentTransition(regions, widths)
+        self.transition = _JoinedArgumentTransition(regions, widths, exchange=exchange)
         self.output = _JoinedArgumentOutput(regions, widths)
         self.register_buffer("training_steps", torch.tensor(sum(int(r.decoder.action_argument_head.training_steps) for r in regions)))
         self.register_buffer("grounded_steps", torch.tensor(sum(int(r.decoder.action_argument_head.grounded_steps) for r in regions)))
@@ -645,10 +654,15 @@ class ConnectedToolRouteHead(_BorrowedLearningHead, ToolRouteHead):
                 setattr(self, name, torch.empty(spec.shape, dtype=dtype, device=self.null_features.device))
 
 
+def connected_depth_region(depths):
+    """Grow the deepest retained region; keep original order at a tie."""
+    return max(range(len(depths)), key=depths.__getitem__)
+
+
 class ConnectedOmniDecoder(OmniDecoder):
     """One autoregressive decoder with preserved, cross-connected parents."""
 
-    def __init__(self, config: OmniConfig, regions: Sequence[NativeRegion]):
+    def __init__(self, config: OmniConfig, regions: Sequence[NativeRegion], *, _mini_links=None):
         nn.Module.__init__(self)
         if not regions:
             raise ValueError("a connected decoder needs at least one preserved region")
@@ -660,6 +674,10 @@ class ConnectedOmniDecoder(OmniDecoder):
         widths = tuple(r.config.d_model for r in regions)
         if config.d_model != sum(widths) or config.idea_dim != sum(widths):
             raise ValueError("connected root width must equal all preserved regional widths")
+        if _mini_links is not None:
+            from .mini_connected_links import MiniConnectedLinks
+            if type(_mini_links) is not MiniConnectedLinks or _mini_links.widths != widths:
+                raise ValueError("connected Mini decoder needs its exact issued link bank")
         self.config = config
         self.native_core_pager = current_native_core_pager()
         self.regions = nn.ModuleList(regions)
@@ -670,9 +688,10 @@ class ConnectedOmniDecoder(OmniDecoder):
         self.action_policy = _JoinedHead(regions, widths, "action_policy")
         self.internal_action_policy = _JoinedHead(regions, widths, "internal_action_policy")
         self.tool_route_head = ConnectedToolRouteHead(regions, widths)
-        self.action_argument_head = ConnectedArgumentHead(regions, widths)
-        self.workspace_exchange = RegionExchange(widths)
-        self.cortical_exchange = RegionExchange(widths)
+        self.action_argument_head = ConnectedArgumentHead(regions, widths,
+            exchange=None if _mini_links is None else _mini_links.argument_exchange)
+        self.workspace_exchange = RegionExchange(widths) if _mini_links is None else _mini_links.workspace_exchange
+        self.cortical_exchange = RegionExchange(widths) if _mini_links is None else _mini_links.cortical_exchange
         self.global_workspace = _JoinedWorkspace(regions, widths, self.workspace_exchange)
         self.memory_projection = _JoinedMemoryProjection(regions, widths)
         self.workspace_strength = _BorrowedGains(regions, widths, "workspace_strength")
@@ -712,7 +731,7 @@ class ConnectedOmniDecoder(OmniDecoder):
         return self.expert_count - 1
 
     def grow_depth(self, add_layers):
-        index = max(range(len(self.regions)), key=lambda i: len(self.regions[i].decoder.blocks))
+        index = connected_depth_region(tuple(len(region.decoder.blocks) for region in self.regions))
         result = self.regions[index].decoder.grow_depth(add_layers)
         self._refresh_views()
         return result
@@ -1130,12 +1149,29 @@ class _ConnectedMediaModule(nn.Module):
 class ConnectedModalityHub(ModalityHub):
     """Shared imagination/perception across preserved parent sensory regions."""
 
-    def __init__(self, decoder: ConnectedOmniDecoder):
+    def __init__(self, decoder: ConnectedOmniDecoder, *, _mini_links=None):
         nn.Module.__init__(self)
         object.__setattr__(self, "connected_decoder", decoder)
         self.config = decoder.config
         self.widths = decoder.widths
-        self.selector = PackedAdaptiveBitLinear(self.config.idea_dim, len(decoder.regions), bias=True)
+        mini_descriptor = getattr(decoder, "mini_descriptor_sha256", None)
+        if _mini_links is None:
+            if mini_descriptor is not None:
+                raise ValueError("Mini connected modalities require the decoder's issued LittleBit link bank")
+            self.selector = PackedAdaptiveBitLinear(self.config.idea_dim, len(decoder.regions), bias=True)
+        else:
+            from .mini_connected_links import MiniConnectedLinks, _BANKS, _require_link_bank_graph
+            binding = _BANKS.get(_mini_links) if type(_mini_links) is MiniConnectedLinks else None
+            if (binding is None or binding.descriptor_sha256 != mini_descriptor
+                    or binding.pager is not decoder.native_core_pager or binding.widths != self.widths
+                    or decoder.workspace_exchange is not _mini_links.workspace_exchange):
+                raise ValueError("Mini connected modalities cannot borrow a different graph's link bank")
+            with binding.pager._lock:
+                _require_link_bank_graph(_mini_links, binding)
+                selector = _mini_links.modality_route
+                if (selector.in_features, selector.out_features) != (self.config.idea_dim, len(decoder.regions)):
+                    raise ValueError("Mini connected modalities have another joint selector geometry")
+                self.selector = selector
         self.vision = _ConnectedMediaModule(self, "vision")
         self.image = _ConnectedMediaModule(self, "image")
         self.audio = _ConnectedMediaModule(self, "audio")

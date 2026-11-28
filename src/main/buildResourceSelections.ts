@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, relative, sep } from "node:path";
 import type { BuildResourceSelection } from "../shared/types";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
@@ -15,6 +15,8 @@ export interface StoredBuildResourceSelection extends BuildResourceSelection {
   manifestId?: string;
   /** A later Learn task owns the same source custody as an initial Build. */
   learningTaskId?: string;
+  /** Private pairing owner; this is never returned by the Studio picker. */
+  mobileDeviceId?: string;
 }
 
 interface StoredSelectionDocument {
@@ -72,7 +74,10 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
     (selection.manifestId !== undefined &&
       (typeof selection.manifestId !== "string" || !SAFE_ID.test(selection.manifestId))) ||
     (selection.learningTaskId !== undefined &&
-      (typeof selection.learningTaskId !== "string" || !SAFE_ID.test(selection.learningTaskId)))
+      (typeof selection.learningTaskId !== "string" || !SAFE_ID.test(selection.learningTaskId))) ||
+    (selection.mobileDeviceId !== undefined && (typeof selection.mobileDeviceId !== "string" ||
+      !SAFE_ID.test(selection.mobileDeviceId) || selection.kind !== "files" || selection.paths.length !== 1 ||
+      selection.learningTaskId !== undefined))
   ) {
     throw new Error("A pending Build resource is invalid.");
   }
@@ -107,6 +112,7 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
       ? { runtimeJobId }
       : {}),
     ...(manifestId ? { manifestId } : {}),
+    ...(selection.mobileDeviceId ? { mobileDeviceId: selection.mobileDeviceId as string } : {}),
     ...(selection.learningTaskId ? { learningTaskId: selection.learningTaskId as string } : {})
   };
 }
@@ -122,12 +128,33 @@ export class BuildResourceSelectionStore {
   private initialization?: Promise<void>;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(private readonly path: string) {}
+  constructor(private readonly path: string, private readonly mobileRoot?: string) {}
+
+  private hasMobileCustody(selection: StoredBuildResourceSelection): boolean {
+    return selection.mobileDeviceId !== undefined || Boolean(this.mobileRoot && selection.paths.some(path => {
+      const child = relative(this.mobileRoot!, path);
+      return child === "" || (!isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`));
+    }));
+  }
+
+  async isMobileSelection(id: string): Promise<boolean> {
+    await this.initialize();
+    const selection = this.selections.get(id);
+    return !!selection && this.hasMobileCustody(selection);
+  }
+
+  async listMobileSelections(deviceId: string): Promise<{ id: string; name: string; bytes: number }[]> {
+    await this.initialize();
+    return [...this.selections.values()]
+      .filter(item => item.mobileDeviceId === deviceId && item.state === "selected" && item.bytes !== undefined)
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+      .map(item => ({ id: item.id, name: item.label, bytes: item.bytes! }));
+  }
 
   async list(): Promise<BuildResourceSelection[]> {
     await this.initialize();
     return [...this.selections.values()]
-      .filter((selection) => selection.state === "selected")
+      .filter((selection) => selection.state === "selected" && !this.hasMobileCustody(selection))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
       .map(({
         paths: _paths,
@@ -138,6 +165,7 @@ export class BuildResourceSelectionStore {
         runtimeJobId: _runtimeJobId,
         manifestId: _manifestId,
         learningTaskId: _learningTaskId,
+        mobileDeviceId: _mobileDeviceId,
         ...selection
       }) => ({
         ...selection
@@ -173,10 +201,12 @@ export class BuildResourceSelectionStore {
   }
 
   /** Atomically retire only unclaimed selections; initial learning retains its source custody. */
-  async deleteSelected(id: string): Promise<StoredBuildResourceSelection | undefined> {
+  async deleteSelected(id: string, mobileDeviceId?: string): Promise<StoredBuildResourceSelection | undefined> {
     await this.initialize();
     const selection = this.selections.get(id);
     if (!selection) return undefined;
+    if (this.hasMobileCustody(selection) && (!mobileDeviceId || selection.mobileDeviceId !== mobileDeviceId))
+      throw new Error("This private mobile Build selection belongs to another source owner.");
     if (selection.state !== "selected") throw new Error("Initial learning already owns this material; it cannot be detached now.");
     this.selections.delete(id);
     await this.persist();
@@ -205,6 +235,7 @@ export class BuildResourceSelectionStore {
   async claimForLearning(id: string, brainId: string, taskId: string): Promise<StoredBuildResourceSelection> {
     if (!SAFE_ID.test(brainId) || !SAFE_ID.test(taskId)) throw new Error("Invalid learning source owner.");
     return this.update(id, selection => {
+      if (this.hasMobileCustody(selection)) throw new Error("Mobile Build selections belong only to their owned initial Build.");
       if (selection.state !== "selected" && (selection.brainId !== brainId || selection.learningTaskId !== taskId))
         throw new Error("Another Build or Learn task already owns this selected material.");
       return { ...selection, brainId, learningTaskId: taskId,

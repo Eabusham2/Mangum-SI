@@ -143,7 +143,8 @@ describe("private non-desktop output phases", () => {
   it("joins the actual paired Mobile route to early and terminal socket phases without leaving a Core producer open", async () => {
     const x = await fixture();
     class Actions extends EventEmitter {
-      send = vi.fn(async () => {
+      sendMobileTurn = vi.fn(async (_brainId: string, _input: string, _signal: AbortSignal, _turnId: string, admit: () => Promise<void>) => {
+        await admit();
         const cohort = (await DesktopChatReplyCopies.issue(this, x.result))!;
         const event: ChatReplyCommittedStreamEvent = { type: "chat-reply-committed", id: "mobile-event", brainId: "brain", turnId: "logical-turn",
           sequence: 1, createdAt: "2026-10-29T00:00:00Z", humanMessage: x.result.humanMessage, brainMessage: x.result.brainMessage, pendingActions: 1 };
@@ -170,7 +171,7 @@ describe("private non-desktop output phases", () => {
     expect(lines[1].brainMessage.content).toBe(x.result.brainMessage.content);
     expect(lines[1].actionEvents[0].execution.output).toBeUndefined();
     await vi.waitFor(() => expect(x.finished).toHaveBeenCalledOnce());
-    expect(actions.send).toHaveBeenCalledOnce(); expect(x.ack).toHaveBeenCalledOnce();
+    expect(actions.sendMobileTurn).toHaveBeenCalledOnce(); expect(x.ack).toHaveBeenCalledOnce();
     expect(x.f.db.prepare("SELECT COUNT(*) AS n FROM leases WHERE kind='ram'").get()!.n).toBe(0);
   });
 

@@ -56,7 +56,7 @@ describe("NEW Basic Auto sizing DATA only; no neural model or device proof", () 
     expect(sizing.legacyPrimitiveTimingReused).toBe(false);
     expect(sizing.packedForwardIntegerResultDtype).toBe("not-used-native-f32-output");
     expect(sizing.fullIntegrationVerified).toBe(false); expect(sizing.deviceFitVerified).toBe(false);
-    expect(sizing.publicArchitectureAvailable).toBe(false); expect(sizing.workingSetIsOsRssGuarantee).toBe(false);
+    expect(sizing.publicArchitectureAvailable).toBe(true); expect(sizing.workingSetIsOsRssGuarantee).toBe(false);
   });
   it("refuses an impossible Basic baseline and never substitutes another chosen architecture", () => {
     expect(() => basicRamFirstNativeArchitectureProfile({ ...input, selectedSystemRamBudgetBytes: 1024 ** 2,

@@ -1,7 +1,7 @@
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import type { ActionEvent, ChatResult, ChatStreamEvent } from "../shared/types";
-import { actionEventForTurnStream } from "./chatActionController";
+import { mobileActionEventForTurnStream } from "./chatActionController";
 import { chatOutputCustodyFor, MainChatResultCustody, ChatOutputHeaderTransition } from "./chatOutputCustody";
 import { ChatOutputStreamSource, chatOutputStreamSource } from "./chatOutputDesktopSink";
 import { HostReceiveRamLease } from "./sharedResourceRegistry";
@@ -278,8 +278,11 @@ export class NonDesktopChatOutputParticipant {
     }
     this.#guard.require(); this.current();
     if (this.#value === undefined) {
+      const frame = value as { type?: string; event?: ChatStreamEvent };
       const projected = this.mobile && this.terminal ? { ...value as Record<string, unknown>,
-        actionEvents: ((value as Record<string, unknown>).actionEvents as ActionEvent[]).map(actionEventForTurnStream) }
+        actionEvents: ((value as Record<string, unknown>).actionEvents as ActionEvent[]).map(mobileActionEventForTurnStream) }
+        : this.mobile && frame.type === "stream" && frame.event?.type === "chat-action" ? { ...frame,
+          event: { ...frame.event, actionEvent: mobileActionEventForTurnStream(frame.event.actionEvent) } }
         : this.remoteEncoded && this.terminal ? { ...value as Record<string, unknown>,
           value: publicMediaSelectionResult((value as { value: ChatResult }).value) } : value;
       this.#value = snapshot(projected, this.remoteEncoded);

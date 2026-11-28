@@ -5,6 +5,7 @@ import { chatOutputCustodyFor } from "./chatOutputCustody";
 import { AgentParentOutputPending, isRetiredStoppedAgentAction, registerAgentParentActionContext } from "./agentOutputTransfer";
 import type { AgentParentOutputScope } from "./agentOutputTransfer";
 import { DesktopChatReplyCopies } from "./chatOutputDesktopSink";
+import type { MobileToolReview, MobileToolReviewChoice } from "../shared/mobileToolReview";
 import type {
   ActionEvent,
   ApprovedChatActionRequest,
@@ -42,7 +43,7 @@ import { inheritTemporarySteeringContext, type TemporarySteeringContext } from "
 import { isSelectedQueuedEvolution, liveNeuralObservationAction, type ChatToolObservationReceipt } from "./chatToolObservation";
 import { bestWorkDeferredAgentArguments, isBestWorkDeferredAgent, requireBestWorkDeferredDispatch, requireBestWorkDeferredEffect, type BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
 import { actualTerminalToolOutcome, type CompletedActionEvidenceJob } from "./completedActionEvidence";
-import { receivedChatInput } from "./chatInputReceipt";
+import { receivedChatInputFromStream } from "./chatInputReceipt";
 import type { AdmittedExperienceLearningReceipt } from "./admittedExperienceLearning";
 import type { LearningTask } from "../shared/learning";
 import type { LearningExecutionContext, ToolExecutionContext } from "./learningExecutionContext";
@@ -121,6 +122,7 @@ export interface ActionChatService {
   }) => void): () => void;
   onCodecRuntimeSetup?(listener: (event: { brainId: string; turnId: string; actionId: string; message: string }) => void): () => void;
   steerChat?(brainId: string, turnId: string, successorTurnId: string): Promise<void>;
+  steerMobileChat?(brainId: string, turnId: string, successorTurnId: string): Promise<boolean>;
   requestChatSelfWait?(brainId: string, turnId: string, waitId: string): Promise<{ requested: boolean; settling?: true }>;
 }
 
@@ -359,6 +361,7 @@ interface ActiveTurn {
   inlineApprovalExpiriesClosed?: true;
   pendingDrain?: Promise<void>;
   inputAccepted?: import("../shared/types").ChatInputAcceptedReceipt;
+  mobileReviewScope?: { brainId: string; turnId: string; invalidated: boolean };
 }
 
 interface ActionOutcome {
@@ -421,6 +424,13 @@ export function actionEventForTurnStream(event: ActionEvent): ActionEvent {
     ...rest,
     execution: executionWithoutOutput
   };
+}
+
+export function mobileActionEventForTurnStream(event: ActionEvent): ActionEvent {
+  const compact = actionEventForTurnStream(event);
+  if (!compact.execution) return compact;
+  const { approvalToken: _token, actionReview: _privateReview, ...execution } = compact.execution;
+  return { ...compact, execution };
 }
 
 // Only this invocation's newly constructed token can use the scalar path.
@@ -506,6 +516,7 @@ export class ChatActionController extends EventEmitter {
     if (["complete", "failed", "stopped"].includes(task.state)) this.sourceLearningActions.delete(key);
   }
   private readonly activeTurns = new Map<string, ActiveTurn>();
+  private readonly mobileSteerReservations = new WeakSet<ActiveTurn>();
   private nativeUnlearningActions?: Map<string, ActionEvent>;
 
   /** Safe background progress only: never replace the original effect receipt
@@ -529,6 +540,7 @@ export class ChatActionController extends EventEmitter {
     if (event.execution && ["complete", "failed", "cancelled", "uncertain"].includes(job.state)) this.nativeUnlearningActions?.delete(key);
   }
   private readonly pendingApprovedActions = new Map<string, PendingChatApproval>();
+  private readonly mobileReviewSources = new WeakMap<ActionEvent, NonNullable<ActiveTurn["mobileReviewScope"]>>();
   private readonly preCancelledTurns = new Map<
     string,
     { brainId: string; expiresAt: number }
@@ -784,6 +796,7 @@ export class ChatActionController extends EventEmitter {
 
   private publishAction(turn: ActiveTurn | undefined, event: ActionEvent): void {
     if (turn && !turn.earlySteeredYield) {
+      if (turn.mobileReviewScope && event.state === "approval-required") this.mobileReviewSources.set(event, turn.mobileReviewScope);
       this.publishStream(turn, {
         type: "chat-action",
         actionEvent: actionEventForTurnStream(event)
@@ -1355,6 +1368,50 @@ export class ChatActionController extends EventEmitter {
     return execution.output;
   }
 
+  private mobilePendingReview(brainId: string, turnId: string, actionEventId: string):
+    { review: MobileToolReview; token: string } | undefined {
+    const turn = this.activeTurns.get(chatTurnKey(brainId, turnId)), pending = this.pendingApprovedActions.get(actionEventId);
+    const event = pending?.event, execution = event?.execution, action = event?.action;
+    const retained = event && this.mobileReviewSources?.get(event);
+    const owns = turn ? !turn.controller.signal.aborted && !turn.steerSuccessor && turn.actions.get(actionEventId) === event
+      : retained?.brainId === brainId && retained.turnId === turnId && !retained.invalidated;
+    if (!owns || !pending || !event || !execution || event.brainId !== brainId ||
+        (event.chatTurnId !== undefined && event.chatTurnId !== turnId) ||
+        event.state !== "approval-required" || execution.state !== "approval-required" ||
+        !execution.approvalToken || !Number.isFinite(pending.expiresAt) || pending.expiresAt <= Date.now() ||
+        action?.kind !== "tool" || action.toolId !== execution.toolId || action.action !== execution.action) return undefined;
+    // Nested plugin actions, settings/tool authoring, and OS consent use
+    // distinct Studio reviews. Never reduce one to the outer tool arguments.
+    if (execution.output !== undefined) return undefined;
+    const resolved = execution.actionReview?.resolvedInvocation;
+    const detail = resolved
+      ? JSON.stringify({ proposed: action.arguments, reviewed: resolved }, null, 2)
+      : JSON.stringify(action.arguments ?? {}, null, 2);
+    const advisory = execution.actionReview?.summary;
+    // An approval must show the whole invocation. Oversize details remain
+    // reviewable in Studio; no phone review can omit or truncate arguments.
+    if (!detail || Buffer.byteLength(detail) + Buffer.byteLength(advisory ?? "") > 64 * 1024) return undefined;
+    const reviewId = createHash("sha256").update(JSON.stringify([brainId, turnId, actionEventId,
+      execution.approvalToken, execution.toolId, execution.action, detail, advisory, pending.expiresAt])).digest("hex");
+    return { token: execution.approvalToken, review: { actionEventId, reviewId,
+      toolId: execution.toolId, action: execution.action, argumentDetails: detail,
+      ...(advisory ? { advisory } : {}), expiresAt: new Date(pending.expiresAt).toISOString() } };
+  }
+
+  mobileActionReview(brainId: string, turnId: string, actionEventId: string): MobileToolReview | undefined {
+    return this.mobilePendingReview(brainId, turnId, actionEventId)?.review;
+  }
+
+  async resolveMobileActionReview(brainId: string, turnId: string, actionEventId: string, reviewId: string,
+    choice: MobileToolReviewChoice): Promise<ActionEvent["state"]> {
+    const pending = this.mobilePendingReview(brainId, turnId, actionEventId);
+    if (!pending || pending.review.reviewId !== reviewId || (choice !== "approve" && choice !== "decline"))
+      throw new Error("This exact tool review is unavailable, changed, or already answered.");
+    const request = { brainId, actionEventId, approvalToken: pending.token };
+    return choice === "decline" ? (await this.declineAction(request)).state
+      : (await this.approveAction(request)).actionEvent.state;
+  }
+
   /** Explicit user denial consumes only this proposal's live one-use grant. */
   async declineAction(request: ApprovedChatActionRequest): Promise<ActionEvent> {
     this.prunePendingApprovedActions();
@@ -1512,6 +1569,23 @@ export class ChatActionController extends EventEmitter {
     };
   }
 
+  async sendMobileTurn(brainId: string, input: string, signal: AbortSignal, turnId: string, admit: () => Promise<void>,
+    continuation?: import("../shared/instanceLifecycleApi").InstanceResumeAttachment, metadata?: ChatTurnMetadata): Promise<ChatResult> {
+    let previous: ActiveTurn | undefined;
+    if (metadata?.kind === "steer") {
+      previous = this.activeTurns.get(chatTurnKey(brainId, metadata.replacesTurnId));
+      if (!previous?.mobileReviewScope || previous.neuralEnded || previous.outputClosed || previous.steerSuccessor ||
+          previous.controller.signal.aborted || this.mobileSteerReservations.has(previous))
+        throw new Error("The phone's original reply is no longer available to steer.");
+      this.mobileSteerReservations.add(previous);
+    }
+    try {
+      return await this.send(brainId, input, signal, turnId, metadata, continuation, undefined, undefined, undefined, admit);
+    } finally {
+      if (previous) this.mobileSteerReservations.delete(previous);
+    }
+  }
+
   async send(
     brainId: string,
     input: string,
@@ -1521,7 +1595,9 @@ export class ChatActionController extends EventEmitter {
     continuation?: import("../shared/instanceLifecycleApi").InstanceResumeAttachment,
     appInput?: NativeAppChatInput,
     nativeAudioInput?: NativeAudioInput,
-    scheduledWake?: ChatScheduledWake
+    scheduledWake?: ChatScheduledWake,
+    /** Main-owned mobile socket handoff, after this Controller owns the turn. */
+    admitMobileAttachment?: () => Promise<void>
   ): Promise<ChatResult> {
     const turnId = requestedTurnId?.trim() || randomUUID();
     if (scheduledWake && (turnId !== `scheduled-${scheduledWake.occurrenceId}` ||
@@ -1543,6 +1619,9 @@ export class ChatActionController extends EventEmitter {
       : undefined;
     const warmHandoffPredecessor =
       steerPredecessor?.brainId === brainId ? steerPredecessor : undefined;
+    const strictMobileSteer = admitMobileAttachment !== undefined && turnMetadata?.kind === "steer";
+    if (strictMobileSteer && !warmHandoffPredecessor)
+      throw new Error("The phone's original reply is no longer available to steer.");
     this.service.requireInstanceLoaded?.(brainId, continuation?.frontier.turnId ?? warmHandoffPredecessor?.turnId);
     const submittedInput = input;
     let directionTracker: SteerDirectionTracker | undefined;
@@ -1947,7 +2026,7 @@ export class ChatActionController extends EventEmitter {
         return;
       }
       if (neural.type === "chat-input-accepted") {
-        const accepted = receivedChatInput(neural.inputReceipt, { turnId: turn.turnId, input: turn.input,
+        const accepted = receivedChatInputFromStream(neural, { turnId: turn.turnId, input: turn.input,
           ...(appInput ? { inputProvenance: appInput.provenance } : {}), ...(nativeAudioInput ? { nativeAudioInput } : {}) });
         // These IDs were resolved/enriched by the main service, not the renderer
         // or a worker-provided pathname. Preserve inherited original handles.
@@ -2045,9 +2124,14 @@ export class ChatActionController extends EventEmitter {
     };
 
     try {
+      if (admitMobileAttachment) controller.signal.throwIfAborted();
       if (turnMetadata?.attachmentIds?.length) {
         if (!this.service.bindTaskAttachments) throw new Error("Task attachments are unavailable in this runtime.");
         await this.service.bindTaskAttachments(brainId, turnId, turnMetadata.attachmentIds);
+      }
+      if (admitMobileAttachment) {
+        await admitMobileAttachment();
+        turn.mobileReviewScope = { brainId, turnId, invalidated: false };
       }
       controller.signal.throwIfAborted();
       directionTracker = await this.steerDirections?.begin(brainId, turnId, turnMetadata, submittedInput, nativeAudioInput, !!continuation);
@@ -2055,7 +2139,10 @@ export class ChatActionController extends EventEmitter {
       if (this.service.currentChatAttentionEpoch) {
         turn.attentionEpoch = await this.service.currentChatAttentionEpoch(brainId);
       }
+      controller.signal.throwIfAborted();
       if (warmHandoffPredecessor) {
+        if (!strictMobileSteer && this.mobileSteerReservations.has(warmHandoffPredecessor))
+          throw new Error("This reply is already handing off its selected phone direction.");
         // Steer interrupts only the old generation at its next native safe
         // boundary. Its committed partial reply and independent actions remain.
         const queue: ChatQueueState = {
@@ -2077,7 +2164,17 @@ export class ChatActionController extends EventEmitter {
           queue,
           turnMetadata
         });
-        if (!warmHandoffPredecessor.neuralEnded) {
+        if (strictMobileSteer) {
+          if (this.activeTurns.get(chatTurnKey(brainId, warmHandoffPredecessor.turnId)) !== warmHandoffPredecessor ||
+              !warmHandoffPredecessor.neuralCallStarted || warmHandoffPredecessor.neuralEnded || warmHandoffPredecessor.outputClosed ||
+              warmHandoffPredecessor.steerSuccessor || warmHandoffPredecessor.controller.signal.aborted ||
+              turn.attentionEpoch === undefined || warmHandoffPredecessor.attentionEpoch !== turn.attentionEpoch ||
+              !await this.service.steerMobileChat?.(brainId, warmHandoffPredecessor.turnId, turnId))
+            throw new Error("The host did not accept this exact warm direction; no new reply was started.");
+          warmHandoffPredecessor.steerSuccessor = turnId;
+          if (warmHandoffPredecessor.mobileReviewScope) warmHandoffPredecessor.mobileReviewScope.invalidated = true;
+          this.closeInlineApprovalExpiries(warmHandoffPredecessor);
+        } else if (!warmHandoffPredecessor.neuralEnded) {
           warmHandoffPredecessor.steerSuccessor = turnId;
           this.closeInlineApprovalExpiries(warmHandoffPredecessor);
           if (warmHandoffPredecessor.neuralCallStarted) {
@@ -2085,8 +2182,11 @@ export class ChatActionController extends EventEmitter {
           }
         }
         await waitForTurnNeuralBoundary(warmHandoffPredecessor, controller.signal);
-        if (warmHandoffPredecessor.neuralSteered && warmHandoffPredecessor.steerSuccessor === turnId && turn.attentionEpoch !== undefined &&
-            warmHandoffPredecessor.attentionEpoch === turn.attentionEpoch) {
+        const exactYield = warmHandoffPredecessor.neuralSteered && warmHandoffPredecessor.steerSuccessor === turnId &&
+          turn.attentionEpoch !== undefined && warmHandoffPredecessor.attentionEpoch === turn.attentionEpoch;
+        if (strictMobileSteer && !exactYield)
+          throw new Error("The original reply did not yield to this direction; no new reply was started.");
+        if (exactYield && turn.attentionEpoch !== undefined) {
           await this.warmTaskAttachmentTransfer?.({ brainId,
             predecessorTurnId: warmHandoffPredecessor.turnId, successorTurnId: turnId,
             predecessorInputSha256: expectedChatInputHash(warmHandoffPredecessor.nativeAudioInput ? "" : warmHandoffPredecessor.input.replace(/\0/g, "").trim(), warmHandoffPredecessor.nativeAudioInput),
@@ -2439,6 +2539,9 @@ export class ChatActionController extends EventEmitter {
       });
       throw error;
     } finally {
+      if (turn.mobileReviewScope && (turn.controller.signal.aborted || turn.steerSuccessor || turn.earlySteeredYield)) {
+        turn.mobileReviewScope.invalidated = true;
+      }
       directionTracker?.close();
       signal?.removeEventListener("abort", abortFromCaller);
       turn.neuralEnded = true;
@@ -2545,6 +2648,7 @@ export class ChatActionController extends EventEmitter {
     }
     const cycle = await this.service.idleCycle(brainId, minimumIdleSeconds, event => this.emit("stream", event));
     if (!cycle.ran || cycle.actions.length === 0) return cycle;
+    const connectedMiniIdleTool = cycle.metrics?.connectedMiniIdleTool !== undefined;
     const events: ActionEvent[] = [];
     const seen = new Set<string>();
     const cycleRequestId = `active-cycle-${randomUUID()}`;
@@ -2559,13 +2663,16 @@ export class ChatActionController extends EventEmitter {
       const fingerprint = actionFingerprint(action);
       if (seen.has(fingerprint)) continue;
       seen.add(fingerprint);
-      const event = eventFor(brainId, action);
+      const event = eventFor(brainId, action, connectedMiniIdleTool ? action.actionId : undefined);
       events.push(event);
       this.publish(event);
       try {
         const output = await this.executeAction(event, undefined, cycleRequestId, undefined, undefined, signal);
         if (
           event.state === "complete" &&
+          // This native committed proposal has no consuming chat turn. Keep
+          // its real action history, but don't fabricate a replay input.
+          !connectedMiniIdleTool &&
           !["talk", "ponder", "learn", "stop"].includes(event.action.kind)
         ) {
           if (this.service.queueCompletedActionEvidence) {

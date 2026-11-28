@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, open, opendir, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
+import { constants as fsConstants, createReadStream, type BigIntStats } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { IncompleteLearningWorkspaceError, learningWorkspaceArchive, snapshotLearningWorkspace } from "./learningWorkspacePortability";
@@ -12,9 +12,8 @@ import { captureMcpTaskCustody } from "./mcpTaskCustody";
 import { MCP_TASK_DIRECTORY } from "./mcpTaskStore";
 import { mcpTaskEnginePath } from "./mcpTaskArchive";
 import { sqliteBackupFilename, sqliteFilename } from "./sqliteFilename";
-import { requireSameMergeArchitecture } from "../shared/brainArchitecture";
 import { readFullMergeArchitectureConfig, requireFullMergeAssemblyArchitecture,
-  requireLiveFullMergeArchitecture } from "./fullMergeArchitecture";
+  requireFullMergeSnapshotArchitecture, requireLiveFullMergeArchitecture } from "./fullMergeArchitecture";
 
 const FORMAT = "omni-full-brain-merge";
 const VERSION = 1;
@@ -97,11 +96,73 @@ function identifier(value: string): string {
   return value;
 }
 
+/** Mini's native application binds to the target's exact basename even
+ * before publication. Other saved merge operations keep their legacy stage. */
+export function fullMergeTargetDirectory(root: string, request: Pick<FullMergeRequest, "config" | "operationId">,
+  targetBrainId: string): string {
+  const operation = join(resolve(root), ".full-merges", identifier(request.operationId), "target");
+  const id = identifier(targetBrainId);
+  return request.config.architectureChoice === "mini" ? join(operation, id) : operation;
+}
+
 async function exists(path: string): Promise<boolean> {
   try { await lstat(path); return true; } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
+}
+
+/** Only the exact Mini catalog roles are already content-addressed SQLite
+ * artifacts. SQLite backup changes their bytes (including writer metadata). */
+export function miniMergeCatalogIndexSha256(logical: string): string | undefined {
+  return /^engine\/(?:origin\/)?whole-brain-catalog\/index\/([a-f0-9]{64})\.sqlite3$/.exec(logical)?.[1];
+}
+
+/** These SQLite images are already immutable members of exact native Roots/trees.
+ * A logically equivalent SQLite backup is a different selected payload. */
+export function miniMergeSealedSqlitePath(logical: string): boolean {
+  return /^engine\/mini-connected-state\/[a-f0-9]{32}\/(?:conversation|replay|working)\.sqlite3$/.test(logical) ||
+    /^engine\/mini-connected-sources\/regions\/(0|[1-9][0-9]*)\/engine\/.+\.sqlite3?$/.test(logical);
+}
+
+export async function checkMiniMergeCatalogIndex(path: string, sha256: string, signal?: AbortSignal,
+  admit?: FullMergeHooks["admit"]): Promise<{ bytes: number; sha256: string; requireCurrent(): Promise<void> }> {
+  signal?.throwIfAborted();
+  const before = await lstat(path, { bigint: true }), parent = dirname(path), directory = await lstat(parent, { bigint: true });
+  if (!HASH.test(sha256) || !before.isFile() || before.isSymbolicLink() || !directory.isDirectory() || directory.isSymbolicLink() ||
+      before.size < 100n || before.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Mini catalog index needs its exact regular standalone image.");
+  const identity = (info: BigIntStats) => [info.dev, info.ino, info.size, info.mode, info.mtimeNs, info.ctimeNs].join(":");
+  const fileId = identity(before), directoryId = identity(directory), bytes = Number(before.size);
+  const requireCurrent = async () => {
+    signal?.throwIfAborted();
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      if (await exists(path + suffix)) throw new Error("Mini catalog index must not have a SQLite sidecar.");
+    }
+    if (identity(await lstat(path, { bigint: true })) !== fileId || identity(await lstat(parent, { bigint: true })) !== directoryId)
+      throw new Error("Mini catalog index changed during source capture.");
+    signal?.throwIfAborted();
+  };
+  await requireCurrent();
+  const windowBytes = Math.min(bytes, 64 * 1024);
+  await admit?.(windowBytes, "Mini immutable catalog index fingerprint window");
+  signal?.throwIfAborted();
+  const fd = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    if (identity(await fd.stat({ bigint: true })) !== fileId) throw new Error("Mini catalog index changed before opening.");
+    const digest = createHash("sha256"), window = Buffer.allocUnsafe(windowBytes);
+    for (let offset = 0; offset < bytes;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await fd.read(window, 0, Math.min(windowBytes, bytes - offset), offset);
+      if (!bytesRead) throw new Error("Mini catalog index was truncated.");
+      if (!offset && (bytesRead < 100 || window.toString("ascii", 0, 16) !== "SQLite format 3\0" || window[18] !== 1 || window[19] !== 1))
+        throw new Error("Mini catalog index must be a standalone rollback-mode SQLite image.");
+      digest.update(window.subarray(0, bytesRead)); offset += bytesRead;
+    }
+    if (digest.digest("hex") !== sha256) throw new Error("Mini catalog index checksum differs from its content address.");
+    if (identity(await fd.stat({ bigint: true })) !== fileId) throw new Error("Mini catalog index changed while reading.");
+    await requireCurrent();
+  } finally { await fd.close(); }
+  return { bytes, sha256, requireCurrent };
 }
 
 async function hashFile(path: string, signal?: AbortSignal): Promise<string> {
@@ -151,7 +212,82 @@ async function copyBlob(source: string, destination: string, expected: string, s
 }
 export { copyBlob as copyFullMergeBlob };
 
-async function snapshotSqlite(source: string, target: string, signal: AbortSignal): Promise<void> {
+const sqliteCompanions = ["", "-wal", "-shm", "-journal"] as const;
+const miniSourceStamp = (info: BigIntStats) => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+const optionalMiniSource = (path: string) => lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+  if (error.code !== "ENOENT") throw error;
+  return undefined;
+});
+
+/** SQLite's readOnly flag can still create WAL/SHM siblings. Open only a
+ * private duplicate of the coherent DB + WAL/rollback journal, never the
+ * original frozen Mini files. SHM is a rebuildable index, not data custody. */
+export async function withMiniMergeSqliteReadImage<T>(source: string, scratchParent: string,
+  signal: AbortSignal | undefined, reserve: FullMergeHooks["reserve"] | undefined, admit: FullMergeHooks["admit"],
+  use: (privatePath: string) => Promise<T>, voice = false): Promise<T> {
+  signal?.throwIfAborted();
+  const parent = dirname(source), originalDir = await optionalMiniSource(parent);
+  if (originalDir && !originalDir.isDirectory()) throw new Error("Mini merge SQLite source directory is not owned.");
+  const rows = await Promise.all(sqliteCompanions.map(async suffix => ({ suffix, info: await optionalMiniSource(source + suffix) })));
+  if ((!rows[0]?.info && (!voice || rows.some(row => row.info))) || rows.some(({ info }) => info && (!info.isFile() || info.isSymbolicLink())))
+    throw new Error("Mini merge SQLite source must be a regular database with only owned companions.");
+  if (voice && originalDir && (await readdir(parent)).some(name => !sqliteCompanions.some(suffix => name === `workspace.sqlite3${suffix}`)))
+    throw new Error("Mini merge voice directory has an unreviewed file.");
+  const stamp = (info: BigIntStats | undefined) => info ? miniSourceStamp(info) : undefined;
+  const requireCurrent = async () => {
+    signal?.throwIfAborted();
+    for (const { suffix, info } of rows) if (stamp(await optionalMiniSource(source + suffix)) !== stamp(info))
+      throw new Error("A Mini merge original SQLite file or sidecar changed during capture.");
+    if (stamp(await optionalMiniSource(parent)) !== stamp(originalDir))
+      throw new Error("A Mini merge original SQLite directory changed during capture.");
+    signal?.throwIfAborted();
+  };
+  const copies = rows.filter(({ suffix, info }) => info && suffix !== "-shm");
+  const bytes = copies.reduce((total, row) => total + row.info!.size, 0n);
+  // Account for the private input, its possible rebuilt WAL index and the
+  // canonical backup destination while they coexist. No raw payload in RAM.
+  const required = 3n * bytes + 256n * 1024n;
+  if (required > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Mini SQLite capture exceeds exact byte arithmetic.");
+  await reserve?.(Number(required), "isolated original Mini SQLite capture and durable snapshot");
+  await admit?.(2 * 1024 * 1024, "bounded original Mini SQLite source and copy windows");
+  await requireCurrent();
+  const directory = await mkdtemp(join(scratchParent, ".mini-merge-sqlite-input-"));
+  const privatePath = voice ? join(directory, "voice", "workspace.sqlite3") : join(directory, "source.sqlite3");
+  const copySignal = signal ?? new AbortController().signal;
+  const fingerprints = new Map<string, string>();
+  const rawSha = async (suffix: string, info: BigIntStats): Promise<string> => {
+    const fd = await open(source + suffix, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      if (miniSourceStamp(await fd.stat({ bigint: true })) !== miniSourceStamp(info)) throw new Error("Mini SQLite input changed before reading.");
+      const size = Number(info.size), window = Buffer.allocUnsafe(Math.min(size, 64 * 1024)), digest = createHash("sha256");
+      for (let offset = 0; offset < size;) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await fd.read(window, 0, Math.min(window.length, size - offset), offset);
+        if (!bytesRead) throw new Error("Mini SQLite input was truncated.");
+        digest.update(window.subarray(0, bytesRead)); offset += bytesRead;
+      }
+      if (miniSourceStamp(await fd.stat({ bigint: true })) !== miniSourceStamp(info))
+        throw new Error("Mini SQLite input changed while reading.");
+      return digest.digest("hex");
+    } finally { await fd.close(); }
+  };
+  try {
+    if (voice && copies.length) await mkdir(dirname(privatePath), { mode: 0o700 });
+    for (const { suffix, info } of copies) {
+      const hash = await rawSha(suffix, info!);
+      fingerprints.set(suffix, hash);
+      await copyBlob(source + suffix, privatePath + suffix, hash, copySignal);
+    }
+    await requireCurrent();
+    const result = await use(privatePath);
+    for (const { suffix, info } of copies) if (await rawSha(suffix, info!) !== fingerprints.get(suffix))
+      throw new Error("Original Mini SQLite bytes changed during snapshot.");
+    await requireCurrent();
+    return result;
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+async function snapshotSqlite(source: string, target: string, signal: AbortSignal, sealMiniState = false): Promise<void> {
   const database = new DatabaseSync(sqliteFilename(source), { readOnly: true });
   try {
     database.exec("PRAGMA busy_timeout=1000; PRAGMA cache_size=-1024");
@@ -160,6 +296,20 @@ async function snapshotSqlite(source: string, target: string, signal: AbortSigna
     await backup(database, sqliteBackupFilename(target), { rate: 128, progress: () => signal.throwIfAborted() });
     signal.throwIfAborted();
   } finally { database.close(); }
+  if (sealMiniState) {
+    // backup() carries the WAL header. Normalize only this private backup:
+    // the Worker later reads frozen state without generating new sidecars.
+    signal.throwIfAborted();
+    const captured = new DatabaseSync(sqliteFilename(target), { allowExtension: false });
+    try {
+      captured.exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;");
+      if (captured.prepare("PRAGMA journal_mode=DELETE").get()?.journal_mode !== "delete")
+        throw new Error("Mini merge could not seal the private mutable-state SQLite copy.");
+    } finally { captured.close(); }
+    for (const suffix of ["-wal", "-shm", "-journal"]) if (await exists(target + suffix))
+      throw new Error("Mini merge private SQLite copy still has a sidecar.");
+    signal.throwIfAborted();
+  }
   const handle = await open(target, "r+");
   try { await handle.sync(); } finally { await handle.close(); }
 }
@@ -275,11 +425,11 @@ export class FullBrainMergeCoordinator {
         if (typeof sha !== "string" || !HASH.test(sha) || !Number.isSafeInteger(bytes) || bytes < 0) {
           throw new Error("The sealed parent architecture configuration is missing; resume cannot use live replacement state.");
         }
-        const staging = join(this.operation(request.operationId), "target", "merge", "blobs", sha);
+        const staging = join(fullMergeTargetDirectory(this.root, request, job.targetBrainId), "merge", "blobs", sha);
         const published = join(this.root, job.targetBrainId, "merge", "blobs", sha);
         configs.push(await readFullMergeArchitectureConfig(await exists(staging) ? staging : published, options, { sha256: sha, bytes }));
       }
-      requireSameMergeArchitecture(configs, destination);
+      requireFullMergeSnapshotArchitecture(configs, destination);
     } finally { index.close(); }
   }
 
@@ -343,7 +493,7 @@ export class FullBrainMergeCoordinator {
       }
       signal.throwIfAborted();
       delete job.error;
-      const target = join(directory, "target");
+      const target = fullMergeTargetDirectory(this.root, request, job.targetBrainId);
       const blobs = join(target, "merge", "blobs");
       await mkdir(blobs, { recursive: true });
       if (!job.snapshotComplete) {
@@ -360,11 +510,11 @@ export class FullBrainMergeCoordinator {
           job.state = "copying";
           await this.saveJob(directory, job);
           for (const parent of seals) {
-            await this.discover(parent.brainId, db, signal, directory);
+            await this.discover(parent.brainId, db, signal, directory, request.config.architectureChoice === "mini");
           }
           for (const row of db.prepare("SELECT parent_id,path,source_bytes,sha256,bytes FROM files ORDER BY parent_id,path").iterate()) {
             signal.throwIfAborted();
-            await this.copyOne(row, blobs, directory, db, signal);
+            await this.copyOne(row, blobs, directory, db, signal, request.config.architectureChoice === "mini");
             this.hooks.onProgress?.(this.progress(job, db));
           }
           for (const parent of seals) {
@@ -427,7 +577,7 @@ export class FullBrainMergeCoordinator {
     }
   }
 
-  private async discover(parentId: string, db: DatabaseSync, signal: AbortSignal, stagingDirectory: string): Promise<void> {
+  private async discover(parentId: string, db: DatabaseSync, signal: AbortSignal, stagingDirectory: string, mini: boolean): Promise<void> {
     if (db.prepare("SELECT 1 FROM discovered_parents WHERE parent_id=?").get(parentId)) return;
     const source = join(this.root, identifier(parentId));
     const sourceInfo = await lstat(source);
@@ -477,6 +627,9 @@ export class FullBrainMergeCoordinator {
     if (!workspace) {
       try { workspace = await snapshotLearningWorkspace(source, workspacePath, parentId, {
         signal, checkDisk: async bytes => { await this.hooks.reserve(bytes, "complete parent learning source snapshot"); },
+        ...(mini ? { readOnlyFileHandoffs: true as const, withPrivateVoiceSource: <T>(use: (workspace: string) => Promise<T>) => withMiniMergeSqliteReadImage(
+          join(source, "voice", "workspace.sqlite3"), stagingDirectory, signal, (bytes, purpose) => this.hooks.reserve(bytes, purpose),
+          this.hooks.admit, (path) => use(dirname(dirname(path))), true) } : {}),
         admitMetadata: async (bytes, purpose, requestedSignal) => {
           signal.throwIfAborted(); requestedSignal?.throwIfAborted(); await this.hooks.admit?.(bytes, purpose);
           signal.throwIfAborted(); requestedSignal?.throwIfAborted();
@@ -495,18 +648,20 @@ export class FullBrainMergeCoordinator {
     db.prepare("INSERT INTO discovered_parents(parent_id) VALUES (?)").run(parentId);
   }
 
-  private async copyOne(row: Record<string, unknown>, blobs: string, directory: string, db: DatabaseSync, signal: AbortSignal): Promise<void> {
+  private async copyOne(row: Record<string, unknown>, blobs: string, directory: string, db: DatabaseSync, signal: AbortSignal, mini: boolean): Promise<void> {
     const parentId = String(row.parent_id);
     const logical = String(row.path);
     const parts = logical.split("/");
     if (parts.some((p) => !p || p === "." || p === ".." || p.includes("\\"))) throw new Error("Unsafe parent snapshot path.");
+    const indexSha = mini ? miniMergeCatalogIndexSha256(logical) : undefined;
     const source = mcpTaskEnginePath(logical)
       ? join(directory, ".mcp-task-snapshots", identifier(parentId), ...parts)
       : logical.startsWith("portable-learning-workspace/")
       ? join(directory, ".learning-workspaces", identifier(parentId), ...parts.slice(1))
       : join(this.root, identifier(parentId), ...parts);
     if (typeof row.sha256 === "string") {
-      if (!HASH.test(row.sha256) || await hashFile(join(blobs, row.sha256), signal) !== row.sha256) {
+      if (!HASH.test(row.sha256) || indexSha !== undefined && row.sha256 !== indexSha ||
+          await hashFile(join(blobs, row.sha256), signal) !== row.sha256) {
         throw new Error("An existing merge blob failed its checksum.");
       }
       return;
@@ -519,17 +674,23 @@ export class FullBrainMergeCoordinator {
     let captured = source;
     let temporary: string | undefined;
     try {
+      const exactIndex = indexSha === undefined ? undefined : await checkMiniMergeCatalogIndex(source, indexSha, signal, this.hooks.admit);
       const sealedLearning = /(?:^|\/)(?:learning\/(?:archives|source-blobs)\/[a-f0-9]{64}\.(?:sqlite3|data)|api-teachers\/archives\/[a-f0-9]{64}\.sqlite3)$/.test(logical);
       if (sealedLearning && await hashFile(source, signal) !== basename(source).split(".")[0]) throw new Error("An immutable learning archive changed.");
-      if (/\.sqlite3?$/.test(logical) && !logical.startsWith("portable-learning-workspace/") && !sealedLearning) {
+      if (!exactIndex && /\.sqlite3?$/.test(logical) && !logical.startsWith("portable-learning-workspace/") && !sealedLearning &&
+          !(mini && miniMergeSealedSqlitePath(logical))) {
         temporary = join(directory, `${randomUUID()}.sqlite-snapshot`);
         const wal = await lstat(`${source}-wal`).catch(() => undefined);
-        await this.hooks.reserve(info.size + (wal?.size ?? 0), "consistent parent SQLite snapshot");
-        await snapshotSqlite(source, temporary, signal);
+        const sealMiniState = mini && /^engine\/state\/(?:replay|working-memory)\.sqlite3$/.test(logical);
+        await this.hooks.reserve(info.size + (wal?.size ?? 0) + (sealMiniState ? 128 * 1024 : 0), "consistent parent SQLite snapshot");
+        const snapshot = temporary;
+        if (mini) await withMiniMergeSqliteReadImage(source, directory, signal, (size, purpose) => this.hooks.reserve(size, purpose),
+          this.hooks.admit, captured => snapshotSqlite(captured, snapshot, signal, sealMiniState));
+        else await snapshotSqlite(source, snapshot, signal);
         captured = temporary;
       }
-      const hash = await hashFile(captured, signal);
-      const bytes = (await lstat(captured)).size;
+      const hash = exactIndex?.sha256 ?? await hashFile(captured, signal);
+      const bytes = exactIndex?.bytes ?? (await lstat(captured)).size;
       const destination = join(blobs, hash);
       if (!await exists(destination)) {
         await this.hooks.reserve(bytes, "complete parent state blob");
@@ -538,6 +699,7 @@ export class FullBrainMergeCoordinator {
       } else if (await hashFile(destination, signal) !== hash) {
         throw new Error("A deduplicated parent blob failed verification.");
       }
+      await exactIndex?.requireCurrent();
       db.exec("BEGIN IMMEDIATE");
       try {
         db.prepare("INSERT OR IGNORE INTO blobs(sha256,bytes) VALUES (?,?)").run(hash, bytes);

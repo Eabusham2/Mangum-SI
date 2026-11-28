@@ -344,6 +344,32 @@ class NativeCorePageRetirementTests(unittest.TestCase):
         self.ledger.reconcile_owner("page-component")
         self.assertEqual(self.charged(), 0)
 
+    def test_dirty_quota_refresh_can_change_heap_before_later_owner_cools(self):
+        pager = self.pager()
+        early = self.owner(pager)
+        pager.cpu_hot_bytes = 8192
+        later = self.owner(pager)
+        with pager.construction():
+            tiny = [StorageOwner((1, 8)) for _ in range(6)]
+        hot = later._packed_forward_weight
+        original = early._packed_forward_weight
+        lease = pager._quota_leases[self.page_path(pager, early)]
+        refresh = lease.refresh_physical
+        original.fill_(0x5A)
+
+        def grow_later_owner():
+            refresh()
+            hot.resize_(10, 1024).fill_(0x36)
+
+        with patch.object(lease, "refresh_physical", grow_later_owner):
+            pager.cool_to_budget()
+        self.assertIs(early._packed_forward_weight, original)
+        self.assertTrue(bool(original.eq(0x5A).all()))
+        self.assertIsNot(later._packed_forward_weight, hot)
+        self.assertTrue(torch.equal(later._packed_forward_weight, hot))
+        self.assertEqual(pager.status()["cpuMappedLogicalBytes"], 14340)
+        self.assertEqual(pager.status()["registeredPackedOwners"], 2 + len(tiny))
+
     def test_hot_promotion_stop_retains_exact_ram_lease_until_actual_target_storage_retires(self):
         from omni_core.generation_history import retry_generation_history_cleanup
         from omni_core.offload import GIB, ResourcePolicy

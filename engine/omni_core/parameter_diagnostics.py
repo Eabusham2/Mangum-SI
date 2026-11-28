@@ -44,6 +44,14 @@ def active_diagnostic_scopes():
     return tuple(id(journal) for journal in _OBSERVERS.get())
 
 
+def record_mini_group_before(members):
+    """Capture sparse originals at the native group's authenticated boundary."""
+    for journal in _OBSERVERS.get():
+        if type(journal) is ParameterDeltaJournal and getattr(journal, "_mini_native", False):
+            from .mini_parameter_diagnostics import capture_group
+            capture_group(journal, members)
+
+
 def retain_finalization_journal(journal, cursor):
     """Transfer one actual chat baseline out of its returning call lifetime.
 
@@ -180,7 +188,8 @@ class ParameterDeltaJournal:
         "substrateDeltaMeasured": False, "includesVsaVectors": False, "includesSparseEdges": False}
 
     def __init__(self, roots, *, directory, reserve_ram, reserve_disk, include_state=False, resource_policy=None):
-        self.roots = tuple(roots)
+        from .mini_parameter_diagnostics import normalize_roots
+        self.roots = normalize_roots(tuple(roots))
         if any(any(key in root.__dict__ for key in ("_ultra_native_owner_registry",
                 "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry")) for _prefix, root in self.roots):
             from .ultra_parameter_diagnostics import UltraParameterDeltaJournal
@@ -200,6 +209,10 @@ class ParameterDeltaJournal:
         self._disk_quota = None
         self._sidecar_quotas = []
         self.original = self.inventory()
+        self._mini_native = any(item.get("mini_encoding") for item in self.original.values())
+        if self._mini_native:
+            from .mini_parameter_diagnostics import SCOPE
+            self.scope = {**SCOPE, "modules": [name for name, _ in self.roots]}
         if any(item.get("basic_encoding") for item in self.original.values()):
             from .basic_parameter_diagnostics import attach_basic_journal
             self.by_module = {(id(item["module"]), item["name"]): item for item in self.original.values()}
@@ -209,10 +222,10 @@ class ParameterDeltaJournal:
             call = _CALL.get()
             if call is not None: call.append(self)
             return
-        self._parallel_topology = [module.capture_packed_topology_boundary()
+        self._parallel_topology = [] if self._mini_native else [module.capture_packed_topology_boundary()
             for _prefix, root in self.roots for module in root.modules()
             if hasattr(module, "parallel_connections") and callable(getattr(module, "capture_packed_topology_boundary", None))]
-        self._sparse_containers = {id(module): ((prefix + "." + path).rstrip("."), module)
+        self._sparse_containers = {} if self._mini_native else {id(module): ((prefix + "." + path).rstrip("."), module)
             for prefix, root in self.roots for path, module in root.named_modules()
             if getattr(module, "packed_synapse_container", False)}
         self.by_module = {(id(item["module"]), item["name"]): item for item in self.original.values() if item["kind"] == "packed"}
@@ -233,6 +246,9 @@ class ParameterDeltaJournal:
         from .basic_parameter_diagnostics import basic_inventory
         basic = basic_inventory(self.roots)
         if basic is not None: return basic
+        from .mini_parameter_diagnostics import mini_inventory
+        mini = mini_inventory(self.roots, include_state=self.include_state, resource_policy=self.resource_policy)
+        if mini is not None: return mini
         result, seen = {}, set()
         for prefix, root in self.roots:
             for name, parameter in (() if self.include_state else root.named_parameters()):
@@ -339,6 +355,40 @@ class ParameterDeltaJournal:
         self.database.commit()
         if self._disk_quota is not None: self._disk_quota.commit(path=path)
 
+    def _record_first_original(self, item, block, changed):
+        self._open()
+        row = self.database.execute("SELECT positions,codes FROM original WHERE owner=? AND block=?", (item["key"], block)).fetchone()
+        saved = {}
+        if row is not None:
+            indices = array.array("H")
+            indices.frombytes(row[0])
+            saved.update(zip(indices, row[1]))
+        for offset, value in changed:
+            saved.setdefault(offset, value)
+        indices = sorted(saved)
+        positions = array.array("H", indices).tobytes()
+        codes = bytes(saved[index] for index in indices)
+        self.reserve_disk(16384 + (len(positions) + len(codes)) * 3, "first-original changed core bytes")
+        reserve = getattr(self.resource_policy, "reserve_spill", None)
+        growth = reserve(65536 + (len(positions) + len(codes)) * 3, "first-original changed bytes") if callable(reserve) else None
+        sidecar = reserve(65536 + (len(positions) + len(codes)) * 3, "diagnostic SQLite transaction") if callable(reserve) else None
+        path = self.private_directory / "changed.sqlite"
+        if growth is not None: growth.bind_path(path)
+        if sidecar is not None:
+            sidecar.bind_path(self.private_directory / "changed.sqlite-journal")
+        try:
+            self.database.execute("INSERT OR REPLACE INTO original VALUES (?,?,?,?)", (item["key"], block, positions, codes))
+            self.database.commit()
+            if growth is not None:
+                growth.commit(path=path)
+                self._disk_quota = growth
+        finally:
+            if sidecar is not None:
+                sidecar.release()
+                if (self.private_directory / "changed.sqlite-journal").exists():
+                    self._sidecar_quotas.append(sidecar)
+            if growth is not None: growth.release()
+
     def before_write(self, module, target, replacement, start):
         if self.closed:
             raise RuntimeError("core diagnostic journal is closed")
@@ -367,38 +417,7 @@ class ParameterDeltaJournal:
             proposed = after[position:position + count].to(device="cpu")
             changed = torch.nonzero(before.ne(proposed), as_tuple=False).flatten().tolist()
             if changed:
-                self._open()
-                row = self.database.execute("SELECT positions,codes FROM original WHERE owner=? AND block=?", (item["key"], block)).fetchone()
-                saved = {}
-                if row is not None:
-                    indices = array.array("H")
-                    indices.frombytes(row[0])
-                    saved.update(zip(indices, row[1]))
-                for index in changed:
-                    saved.setdefault(offset + index, int(before[index]))
-                indices = sorted(saved)
-                positions = array.array("H", indices).tobytes()
-                codes = bytes(saved[index] for index in indices)
-                self.reserve_disk(16384 + (len(positions) + len(codes)) * 3, "first-original changed core bytes")
-                reserve = getattr(self.resource_policy, "reserve_spill", None)
-                growth = reserve(65536 + (len(positions) + len(codes)) * 3, "first-original changed bytes") if callable(reserve) else None
-                sidecar = reserve(65536 + (len(positions) + len(codes)) * 3, "diagnostic SQLite transaction") if callable(reserve) else None
-                path = self.private_directory / "changed.sqlite"
-                if growth is not None: growth.bind_path(path)
-                if sidecar is not None:
-                    sidecar.bind_path(self.private_directory / "changed.sqlite-journal")
-                try:
-                    self.database.execute("INSERT OR REPLACE INTO original VALUES (?,?,?,?)", (item["key"], block, positions, codes))
-                    self.database.commit()
-                    if growth is not None:
-                        growth.commit(path=path)
-                        self._disk_quota = growth
-                finally:
-                    if sidecar is not None:
-                        sidecar.release()
-                        if (self.private_directory / "changed.sqlite-journal").exists():
-                            self._sidecar_quotas.append(sidecar)
-                    if growth is not None: growth.release()
+                self._record_first_original(item, block, ((offset + index, int(before[index])) for index in changed))
             position += count
             from .native_core_paging import release_native_tensor_chunk
             release_native_tensor_chunk(self.current(item), absolute, count)
@@ -442,6 +461,9 @@ class ParameterDeltaJournal:
         if hasattr(self, "_basic"): return self._basic.delta_norm()
         if self.closed:
             raise RuntimeError("core diagnostic journal already closed")
+        if getattr(self, "_mini_native", False):
+            from .mini_parameter_diagnostics import mini_delta_norm
+            return mini_delta_norm(self)
         current = self.inventory()
         total = 0.0
         for key, item in current.items():
@@ -552,7 +574,8 @@ class ParameterDeltaJournal:
     def from_resume_state(cls, roots, source, *, binding_id, expected_manifest_sha256,
                           directory, reserve_ram, reserve_disk, resource_policy=None, _ultra_inherited_binding=None):
         """Bind a sealed baseline to the loaded checkpoint's named owners."""
-        roots = tuple(roots)
+        from .mini_parameter_diagnostics import normalize_roots
+        roots = normalize_roots(tuple(roots))
         if any(any(key in root.__dict__ for key in ("_ultra_native_owner_registry",
                 "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry")) for _prefix, root in roots):
             from .ultra_parameter_diagnostics import UltraParameterDeltaJournal

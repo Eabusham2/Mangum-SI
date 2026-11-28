@@ -1,4 +1,6 @@
+import AVFoundation
 import SwiftUI
+import QuickLook
 import UniformTypeIdentifiers
 
 struct ContentView: View {
@@ -22,6 +24,11 @@ private enum CompanionDestination: Hashable { case chat }
 private struct PairedNavigationView: View {
     @EnvironmentObject private var model: CompanionViewModel
     @State private var path: [CompanionDestination] = [.chat]
+    @State private var choosingBackup = false
+    @State private var selectedBackup: URL?
+    @State private var confirmImport = false
+    @State private var showingBuild = false
+    @State private var showingMerge = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -39,14 +46,39 @@ private struct PairedNavigationView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("returnToChatButton")
+                    Button("Import backup") { choosingBackup = true }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isCopyingArchive || model.isChatting || model.isLearning || model.isBuildingOnHost)
+                    Button("New brain on Studio") { showingBuild = true }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isCopyingArchive || model.isChatting || model.isLearning || model.isMergingOnHost)
+                    Button("Merge brains on Studio") { showingMerge = true }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isCopyingArchive || model.isChatting || model.isLearning || model.isBuildingOnHost)
                 }
                 .padding(22)
                 .frame(maxWidth: 620, alignment: .leading)
             }
             .background(AdaptiveBackground())
             .navigationTitle("Connection")
+            .sheet(isPresented: $showingBuild) { MobileBuildView() }
+            .sheet(isPresented: $showingMerge) { MobileMergeView() }
+            .fileImporter(isPresented: $choosingBackup, allowedContentTypes: [.item]) { result in
+                guard case .success(let file) = result else { return }
+                selectedBackup = file
+                confirmImport = true
+            }
+            .confirmationDialog("Import this backup on Studio?", isPresented: $confirmImport) {
+                Button("Import") { if let selectedBackup { model.importBackup(selectedBackup) } }
+            } message: { Text("It is saved to the host without automatically loading the brain.") }
             .navigationDestination(for: CompanionDestination.self) { destination in
                 switch destination { case .chat: ChatView() }
+            }
+        }
+        .onChange(of: path) { route in
+            if route.last != .chat {
+                model.liveObservation.stop("Live observation stopped when you left chat.")
+                model.voiceConversation.stop("Voice stopped when you left chat.")
             }
         }
     }
@@ -121,8 +153,27 @@ private struct PairView: View {
 
 private struct ChatView: View {
     @EnvironmentObject private var model: CompanionViewModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showImporter = false
+    @State private var taskOnlyImport = false
     @State private var followedTail: DisplayMessage?
+    @State private var captureRequest: CaptureRequest?
+    @State private var liveRequest: LiveRequest?
+    @State private var confirmingLive = false
+    @State private var voiceRequest: CompanionCaptureTarget?
+    @State private var confirmingVoice = false
+
+    private struct CaptureRequest: Identifiable {
+        let id = UUID()
+        let kind: CapturedTaskMediaKind
+        let target: CompanionCaptureTarget
+    }
+
+    private struct LiveRequest {
+        let source: MobileLiveSource
+        let target: CompanionCaptureTarget
+        let name: String
+    }
 
     var body: some View {
             ScrollViewReader { proxy in
@@ -158,9 +209,84 @@ private struct ChatView: View {
                     followedTail = tail
                     withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(tail.id, anchor: .bottom) }
                 }
-                .safeAreaInset(edge: .bottom) { Composer(showImporter: $showImporter) }
+                .safeAreaInset(edge: .bottom) {
+                    Composer(showImporter: $showImporter, taskOnlyImport: $taskOnlyImport,
+                             live: model.liveObservation, voice: model.voiceConversation) { kind in
+                        guard let target = model.captureTarget else { return }
+                        captureRequest = CaptureRequest(kind: kind, target: target)
+                    } onLive: { source in
+                        guard let target = model.captureTarget else { return }
+                        liveRequest = LiveRequest(source: source, target: target, name: model.selectedBrainName)
+                        confirmingLive = true
+                    } onVoice: {
+                        guard scenePhase == .active, let target = model.voiceTarget else { return }
+                        voiceRequest = target
+                        confirmingVoice = true
+                    }
+                }
             }
             .background(AdaptiveBackground())
+            .sheet(isPresented: $model.showingQuestions) {
+                MobileQuestionsView()
+            }
+            .sheet(isPresented: $model.showingInstanceControls) {
+                MobileInstanceControls()
+            }
+            .sheet(isPresented: $model.showingBrainMap) {
+                MobileBrainMapView()
+            }
+            .sheet(item: $captureRequest) { request in
+                ForegroundMediaCaptureView(kind: request.kind) { file in
+                    model.attachCapturedTaskMedia(file, kind: request.kind, target: request.target)
+                }
+            }
+            .onChange(of: model.captureTarget) { target in
+                if let request = captureRequest, request.target != target { captureRequest = nil }
+            }
+            .confirmationDialog("Start live observation?", isPresented: $confirmingLive, presenting: liveRequest) { request in
+                Button(request.source == .deviceScreen ? "Prepare iOS broadcast" : "Share live \(request.source.title.lowercased())") {
+                    startLive(request)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { request in
+                switch request.source {
+                case .deviceScreen:
+                    Text("Share the whole display with \(request.name) in Studio working memory, including other apps and visible notifications. iOS requires you to start the broadcast in its picker. No audio, recording, or Learn. Stop with the iOS sharing indicator or Stop live.")
+                case .screen:
+                    Text("Share only the Omni companion screen with \(request.name) in Studio working memory. No audio or other apps are shared, and leaving the foreground stops capture.")
+                case .microphone, .camera:
+                    Text("Share the phone’s \(request.source.title.lowercased()) with \(request.name) in Studio working memory while this chat is in the foreground. This does not attach a file, send a message, or start Learn. You can stop at any time.")
+                }
+            }
+            .confirmationDialog("Start voice conversation?", isPresented: $confirmingVoice, presenting: voiceRequest) { target in
+                Button("Start voice") {
+                    guard scenePhase == .active else { return }
+                    model.startVoice(audio: ForegroundVoiceAudio(), target: target)
+                }
+                Button("Start with spoken interruption") {
+                    guard scenePhase == .active else { return }
+                    model.startVoice(audio: ForegroundVoiceAudio(), target: target, allowSpokenInterrupt: true)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("iOS recognizes speech on this device and sends finished transcripts to \(model.selectedBrainName) in Studio. The Interrupt button stops the reply. Spoken interruption also uses the mic during playback on a supported echo-controlled route; it measures sound locally without recognizing or sending it. Wait for Listening before speaking your next message.")
+            }
+            .onChange(of: scenePhase) { phase in
+                model.voiceConversation.foregroundChanged(active: phase == .active, background: phase == .background)
+                // Only the separately consented iOS system broadcast can
+                // survive a switch to another app.
+                if !model.liveObservation.allowsBackground &&
+                    (phase == .background || phase == .inactive && model.liveObservation.state != .connecting(.screen)) {
+                    model.liveObservation.stop("Live observation stopped when chat left the foreground.")
+                }
+            }
+            .onAppear { model.voiceConversation.foregroundChanged(active: scenePhase == .active) }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+                .receive(on: DispatchQueue.main)) { _ in
+                if model.voiceConversation.state == .listening || model.voiceConversation.state == .speaking || model.voiceConversation.state == .interrupting {
+                    model.voiceConversation.stop("Voice stopped because audio was interrupted.")
+                }
+            }
             .navigationTitle(model.selectedBrainName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -168,12 +294,29 @@ private struct ChatView: View {
                     Menu {
                         Picker("Brain", selection: $model.selectedBrainID) {
                             ForEach(model.brains) { brain in
-                                Text(brain.readiness == "ready" ? brain.name : "\(brain.name) · \(brain.readiness)").tag(brain.id)
+                                Text(brain.readiness == "ready" ? brain.displayName : "\(brain.displayName) · \(brain.readiness)").tag(brain.id)
                             }
                         }
-                        .disabled(model.isChatting || model.isLearning || model.queuedCount > 0)
+                        .disabled(model.isChatting || model.isLearning || model.queuedCount > 0 || !model.draftTaskFiles.isEmpty)
                         Button("Refresh brains", systemImage: "arrow.clockwise", action: model.refreshBrains)
                             .disabled(model.isChatting || model.isLearning || model.queuedCount > 0)
+                        Button("Resume saved reply", systemImage: "play.circle", action: model.resumeSavedTurn)
+                            .disabled(model.isChatting || model.isLearning || model.isCheckingResume || model.selectedBrain?.readiness != "ready")
+                        if model.isChatting {
+                            Button("Pause reply", systemImage: "pause.circle", action: model.pauseTurn)
+                                .disabled(model.isPausing || model.isStopping)
+                            Button("Steer reply with draft", systemImage: "arrow.branch", action: model.steerReply)
+                                .disabled(model.isWarmingSteer || model.isPausing || model.isStopping ||
+                                    model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        Button("Questions", systemImage: "questionmark.bubble", action: model.openQuestions)
+                            .disabled(model.isCheckingQuestions || model.selectedBrain?.readiness != "ready")
+                        Button("Pending tool reviews", systemImage: "checkmark.shield", action: model.openOutstandingToolReview)
+                            .disabled(model.isReviewingTool || model.selectedBrain?.readiness != "ready")
+                        Button("Brain controls", systemImage: "slider.horizontal.3", action: model.inspectInstance)
+                            .disabled(model.isCheckingInstance || model.selectedBrain?.readiness != "ready")
+                        Button("Brain Map", systemImage: "point.3.connected.trianglepath.dotted", action: model.openBrainMap)
+                            .disabled(model.isCheckingMap || model.selectedBrain?.readiness != "ready")
                     } label: {
                         Label("Brain", systemImage: "brain")
                     }
@@ -194,10 +337,37 @@ private struct ChatView: View {
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 switch result {
-                case .success(let files): model.learn(files: files)
+                case .success(let files): model.learn(files: files, taskOnly: taskOnlyImport)
                 case .failure(let error): model.reportImportError(error)
                 }
             }
+    }
+}
+
+private extension ChatView {
+    private func startLive(_ request: LiveRequest) {
+        guard scenePhase == .active, model.captureTarget == request.target else { return }
+        if request.source == .deviceScreen {
+            model.startDeviceScreen(target: request.target)
+            return
+        }
+        switch ForegroundLiveSensors.permission(request.source) {
+        case .authorized:
+            model.startLiveObservation(request.source, target: request.target, sensor: ForegroundLiveSensors())
+        case .notDetermined:
+            // An OS prompt can make the app inactive. Never start a sensor from its delayed callback.
+            ForegroundLiveSensors.requestPermission(request.source) { granted in
+                Task { @MainActor in
+                    guard model.captureTarget == request.target else { return }
+                    model.liveObservation.explain(granted
+                        ? "Permission granted. Choose Live observation again to begin."
+                        : "Live \(request.source.title.lowercased()) was not allowed in iOS Settings.")
+                }
+            }
+        default:
+            model.liveObservation.explain(request.source == .screen ? "App screen sharing is unavailable on this device right now."
+                : "Allow \(request.source.title.lowercased()) access in iOS Settings to share it live.")
+        }
     }
 }
 
@@ -236,23 +406,122 @@ private struct MessageBubble: View {
 private struct Composer: View {
     @EnvironmentObject private var model: CompanionViewModel
     @Binding var showImporter: Bool
+    @Binding var taskOnlyImport: Bool
+    @ObservedObject var live: MobileLiveObservationController
+    @ObservedObject var voice: CompanionVoiceConversation
+    let onCapture: (CapturedTaskMediaKind) -> Void
+    let onLive: (MobileLiveSource) -> Void
+    let onVoice: () -> Void
+    @State private var bestWorkExpanded = false
 
     var body: some View {
         VStack(spacing: 8) {
+            if let next = model.pendingToolReviews.first {
+                Button(model.pendingToolReviews.count == 1 ? "Review tool" : "Review tool (\(model.pendingToolReviews.count))") {
+                    model.openToolReview(next)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isReviewingTool || model.isStopping)
+            }
+            if let work = model.bestWork {
+                DisclosureGroup("Best Work \(work.completed)/\(work.total)", isExpanded: $bestWorkExpanded) {
+                    Picker("Branch", selection: $model.bestWorkTarget) {
+                        Text("All branches").tag(-1)
+                        ForEach(work.branches ?? []) { branch in Text("Branch \(branch.index + 1)").tag(branch.index) }
+                    }
+                    if let branch = work.branches?.first(where: { $0.index == model.bestWorkTarget }) {
+                        Text(branch.state.capitalized).font(.caption).foregroundStyle(.secondary)
+                        ScrollView {
+                            Text(branch.text ?? "No draft yet.").frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 120)
+                    }
+                    if work.active && model.isChatting {
+                        Button("Steer with draft") { model.steerBestWork() }
+                            .disabled(model.isStopping || model.isSteering || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .font(.callout)
+            }
             if model.isLearning {
                 HStack {
                     ProgressView(value: model.learningProgress)
-                    Text(model.learningProgress.map { "\(Int($0 * 100))%" } ?? "Learning…").font(.caption.monospacedDigit())
+                    Text(model.learningProgress.map { "\(Int($0 * 100))%" } ?? (model.isAttaching ? "Attaching…" : "Learning…"))
+                        .font(.caption.monospacedDigit())
                 }
             }
+            if !model.draftTaskFiles.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack {
+                        ForEach(model.draftTaskFiles) { file in
+                            HStack {
+                                Label(file.displayName, systemImage: "paperclip")
+                                Button { model.removeTaskFile(file) } label: { Image(systemName: "xmark.circle") }
+                                    .accessibilityLabel("Remove attachment")
+                                    .disabled(model.isChatting || model.isLearning)
+                            }
+                            .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.thinMaterial, in: Capsule())
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                switch live.state {
+                case .idle:
+                    Menu {
+                        ForEach(MobileLiveSource.allCases, id: \.rawValue) { source in
+                            Button(source.title, systemImage: source.icon) { onLive(source) }
+                        }
+                    } label: { Label("Live observation", systemImage: "waveform.circle") }
+                    .disabled(model.captureTarget == nil)
+                    .accessibilityIdentifier("liveObservationButton")
+                    if let notice = live.notice {
+                        Text(notice).foregroundStyle(.secondary)
+                    }
+                case .connecting(let source), .observing(let source):
+                    let active = live.state == .observing(source)
+                    Label(active ? "\(source.title) live · working memory" : "Opening \(source.title.lowercased())…",
+                          systemImage: active ? "record.circle.fill" : "circle.dotted")
+                        .foregroundStyle(active ? Color.red : Color.secondary)
+                    Spacer()
+                    Button("Stop live", role: .destructive) { live.stop() }
+                        .accessibilityIdentifier("stopLiveObservationButton")
+                case .stopping:
+                    Label("Capture stopped · closing Studio session…", systemImage: "stop.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if live.showBroadcastPicker {
+                HStack(spacing: 10) {
+                    SystemScreenBroadcastPicker()
+                        .frame(width: 44, height: 44)
+                        .accessibilityIdentifier("iosScreenBroadcastPicker")
+                    Text("Tap the iOS broadcast button, then Start Broadcast. You can switch apps once iOS starts sharing.")
+                        .font(.caption)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            voiceControls
             HStack(alignment: .bottom, spacing: 8) {
-                Button { showImporter = true } label: {
+                Button { voice.stop(); taskOnlyImport = false; showImporter = true } label: {
                     Text("Learn").font(.callout).frame(minHeight: 32)
                 }
                 .buttonStyle(.bordered)
                 .disabled(model.isLearning || model.selectedBrain?.readiness != "ready")
                 .accessibilityLabel("Learn from files, ZIP or skill archives")
                 .accessibilityIdentifier("learnButton")
+                Menu {
+                    Button("Choose file", systemImage: "doc") { taskOnlyImport = true; showImporter = true }
+                    Button("Take photo", systemImage: "camera") { onCapture(.photo) }
+                    Button("Record microphone", systemImage: "mic") { onCapture(.microphone) }
+                } label: {
+                    Image(systemName: "paperclip").frame(minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.captureTarget == nil)
+                .accessibilityLabel("Attach a file, camera photo, or microphone clip to this task")
                 TextField(model.isChatting ? "Queue another message" : "Message this brain", text: $model.draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.plain)
@@ -271,7 +540,7 @@ private struct Composer: View {
                     Image(systemName: model.isChatting ? "text.badge.plus" : "arrow.up").frame(width: 32, height: 32)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isStopping)
+                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isStopping || model.isAttaching)
                 .accessibilityLabel(model.isChatting ? "Queue message" : "Send message")
                 .accessibilityIdentifier("sendButton")
             }
@@ -297,6 +566,863 @@ private struct Composer: View {
         }
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
         .background(.ultraThinMaterial)
+        .sheet(item: $model.openedToolReview) { review in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(verbatim: "\(review.toolId) · \(review.action)").font(.headline)
+                        if let advisory = review.advisory { Text(verbatim: advisory) }
+                        Text(verbatim: review.argumentDetails).font(.body.monospaced()).textSelection(.enabled)
+                        Button("Approve once") { model.resolveToolReview(review, approve: true) }
+                            .buttonStyle(.borderedProminent)
+                        Button("Decline", role: .destructive) { model.resolveToolReview(review, approve: false) }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(model.isReviewingTool || model.isStopping)
+                }
+                .navigationTitle("Review tool request")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { model.openedToolReview = nil }
+                    }
+                }
+            }
+        }
+    }
+
+    private var voiceControls: some View {
+        HStack(spacing: 8) {
+            switch voice.state {
+            case .idle:
+                Button(action: onVoice) { Label("Voice conversation", systemImage: "waveform") }
+                    .disabled(model.voiceTarget == nil)
+                    .accessibilityIdentifier("voiceConversationButton")
+                if let notice = voice.notice { Text(notice).foregroundStyle(.secondary) }
+            case .permission:
+                Text("Opening voice…").foregroundStyle(.secondary)
+            case .listening:
+                Label("Listening", systemImage: "mic.fill").foregroundStyle(.red)
+                Button("Finish speaking", action: voice.finishListening)
+            case .waiting:
+                Text("Waiting for Studio…").foregroundStyle(.secondary)
+            case .speaking:
+                Label(voice.isPlaybackMonitored ? "Reading · listening for interruption" : "Reading reply",
+                      systemImage: voice.isPlaybackMonitored ? "mic.fill" : "speaker.wave.2")
+                Button("Interrupt", action: voice.interruptPlayback)
+                    .accessibilityIdentifier("interruptVoicePlaybackButton")
+            case .interrupting:
+                Text("Opening microphone…").foregroundStyle(.secondary)
+            }
+            if voice.isBusy {
+                Spacer()
+                Button("Stop voice", role: .destructive, action: model.stopVoice)
+                    .accessibilityIdentifier("stopVoiceConversationButton")
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MobileBrainMapView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let page = model.brainMapPage {
+                    if !page.available { Text(verbatim: page.reason) }
+                    ForEach(page.records) { record in
+                        if record.kind == "region" && record.id != page.regionId {
+                            Button { model.readBrainMap(regionID: record.id) } label: {
+                                Label(record.label, systemImage: "square.stack.3d.up")
+                            }.disabled(model.isCheckingMap)
+                        } else {
+                            VStack(alignment: .leading) {
+                                Text(verbatim: record.label)
+                                Text(verbatim: record.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if let cursor = page.nextCursor {
+                        Button("More regions and connections") {
+                            model.readBrainMap(regionID: page.regionId == "root" ? nil : page.regionId, cursor: cursor)
+                        }.disabled(model.isCheckingMap)
+                    }
+                }
+                if model.isCheckingMap { ProgressView() }
+            }
+            .navigationTitle("Brain Map")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { model.showingBrainMap = false } }
+                ToolbarItem(placement: .primaryAction) { Button("Overview", action: model.openBrainMap).disabled(model.isCheckingMap) }
+            }
+        }
+    }
+}
+
+private struct MobileMergeView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var selected: [String] = []
+    @State private var confirming = false
+    @State private var stopTarget: MobileMergeOperation?
+    @State private var confirmingStop = false
+
+    var body: some View {
+        let options = model.brains.filter { $0.readiness == "ready" && $0.architectureChoice != nil }
+        let family = options.first { $0.id == selected.first }?.architectureChoice
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        NavigationStack {
+            Form {
+                TextField("Merged brain name", text: $name)
+                Section("Parents · same architecture") {
+                    ForEach(options) { brain in
+                        Button {
+                            if selected.contains(brain.id) { selected.removeAll { $0 == brain.id } }
+                            else { selected.append(brain.id) }
+                        } label: {
+                            HStack {
+                                Text(verbatim: brain.displayName).foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: selected.contains(brain.id) ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isMergingOnHost || (family != nil && brain.architectureChoice != family))
+                    }
+                }
+                Button("Review Merge") { confirming = true }
+                    .disabled(model.isMergingOnHost || selected.count < 2 || trimmed.isEmpty || trimmed.utf16.count > 120)
+                if model.isMergingOnHost { ProgressView("Merging on Studio…") }
+                if let status = model.mergeStatus { Text(verbatim: status) }
+                Section("Saved Merge operations") {
+                    ForEach(model.mergeOperations) { operation in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(verbatim: operation.name)
+                            Text("\(operation.state.capitalized) · \(operation.filesCopied)/\(operation.filesDiscovered) files")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let error = operation.error { Text(verbatim: error).font(.caption) }
+                            HStack {
+                                if operation.running {
+                                    Button("Pause") { model.refreshMergeOperations(id: operation.id, command: "pause") }
+                                } else if operation.state == "paused" {
+                                    Button("Resume") { model.refreshMergeOperations(id: operation.id, command: "resume") }
+                                }
+                                if operation.running || operation.state == "paused" {
+                                    Button("Stop", role: .destructive) { stopTarget = operation; confirmingStop = true }
+                                }
+                            }.buttonStyle(.borderless).disabled(model.isCheckingMerges)
+                        }
+                    }
+                    Button("Refresh Merge operations") { model.refreshMergeOperations() }.disabled(model.isCheckingMerges)
+                }
+            }
+            .navigationTitle("Merge brains")
+            .task { model.refreshMergeOperations() }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .confirmationDialog("Merge \(selected.count) selected parents?", isPresented: $confirming, titleVisibility: .visible) {
+                Button("Merge on Studio") { model.mergeOnHost(name: trimmed, parentIDs: selected) }
+            } message: {
+                Text("Studio keeps the originals and reviews the new brain’s resource needs. Credentials and active grants aren’t copied.")
+            }
+            .confirmationDialog("Stop this incomplete merge?", isPresented: $confirmingStop) {
+                Button("Stop merge", role: .destructive) {
+                    if let stopTarget { model.refreshMergeOperations(id: stopTarget.id, command: "cancel") }
+                }
+            } message: { Text("Studio keeps all parent brains.") }
+        }
+    }
+}
+
+private struct MobileBuildView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var architecture = "ultra"
+    @State private var miniBpw = "0.30"
+    @State private var personalized = true
+    @State private var choosingMaterials = false
+
+    var body: some View {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        NavigationStack {
+            Form {
+                TextField("Brain name", text: $name)
+                Picker("Architecture", selection: $architecture) {
+                    Text("Mini · LittleBit").tag("mini")
+                    Text("Basic · plain ternary").tag("basic")
+                    Text("Standard · adaptive connections").tag("standard")
+                    Text("Ultra · expanded neural architecture").tag("ultra")
+                }
+                if architecture == "mini" {
+                    Picker("Bits per weight", selection: $miniBpw) {
+                        ForEach(["0.10", "0.30", "0.55"], id: \.self) { value in Text("\(value) BPW").tag(value) }
+                    }
+                }
+                Toggle("Personalized", isOn: $personalized)
+                Section("Initial learning") {
+                    Button("Add files to this Build") { choosingMaterials = true }
+                        .disabled(model.isBuildingOnHost || model.isPreparingBuildFiles)
+                    ForEach(model.buildMaterials) { material in
+                        HStack {
+                            Text(verbatim: material.name)
+                            Spacer()
+                            Button { model.removeBuildMaterial(material) } label: { Image(systemName: "xmark.circle") }
+                                .buttonStyle(.borderless).accessibilityLabel("Remove Build file")
+                                .disabled(model.isBuildingOnHost || model.isPreparingBuildFiles)
+                        }
+                    }
+                    if model.isPreparingBuildFiles { ProgressView("Preparing Build files…") }
+                }
+                Text("Studio builds and sizes the brain on its host, using its standard starter material and any enabled personalization.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Build on Studio") {
+                    model.buildOnHost(name: trimmed, architecture: architecture, miniBpw: architecture == "mini" ? miniBpw : nil,
+                        personalized: personalized)
+                }.disabled(trimmed.isEmpty || trimmed.utf16.count > 120 || model.isBuildingOnHost || model.isPreparingBuildFiles)
+                if model.isBuildingOnHost { ProgressView("Building on Studio…") }
+                if let error = model.buildError { Text(verbatim: error) }
+            }
+            .navigationTitle("New brain")
+            .onAppear { model.refreshBuildMaterials() }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .fileImporter(isPresented: $choosingMaterials, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .success(let files) = result { model.stageBuildMaterials(files) }
+            }
+        }
+    }
+}
+
+private struct MobileInstanceControls: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @State private var confirmUnload = false
+    @State private var confirmExport = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let state = model.instanceState {
+                    LabeledContent("Host state", value: state.phase.capitalized)
+                    if let minimum = state.minimumContextTokens {
+                        LabeledContent("Minimum context", value: "\(minimum.formatted()) tokens")
+                    }
+                    if let status = state.status { Text(verbatim: status) }
+                    if state.canResume { Text("A saved reply is available to resume.") }
+                    ForEach(state.reconnect.indices, id: \.self) { index in
+                        let item = state.reconnect[index]
+                        VStack(alignment: .leading) { Text(verbatim: item.label); Text(verbatim: item.reason).font(.caption) }
+                    }
+                    if let operation = state.operation {
+                        Button(operation.capitalized) {
+                            if operation == "unload" { confirmUnload = true } else { model.operateInstance(operation) }
+                        }
+                        .disabled(model.isChatting || model.isLearning || model.isCheckingInstance)
+                    }
+                }
+                NavigationLink("RAM & context") { MobileResourceSettingsView() }
+                NavigationLink("Accelerators") { MobileAcceleratorSettingsView(brainID: model.selectedBrainID) }
+                NavigationLink("Brain settings") { MobileBrainSettingsView(brainID: model.selectedBrainID) }
+                NavigationLink("Plugins and tool permissions") { MobileAccessControlsView(brainID: model.selectedBrainID) }
+                NavigationLink("Generated media") { MobileGeneratedGalleryView(brainID: model.selectedBrainID) }
+                NavigationLink("Recovery Points") { MobileRecoveryPointsView() }
+                NavigationLink("Training & Evolution") { MobileEvolutionView(brainID: model.selectedBrainID) }
+                NavigationLink("Agents & native forks") { MobileAgentsView(brainID: model.selectedBrainID) }
+                Button("Export backup…") { confirmExport = true }
+                    .disabled(model.isCopyingArchive || model.isChatting || model.isLearning)
+                if let backup = model.exportedArchive, backup.brainID == model.selectedBrainID {
+                    ShareLink(item: backup.fileURL) { Label("Save or share backup", systemImage: "square.and.arrow.up") }
+                }
+                if model.isCopyingArchive { ProgressView("Working on backup…") }
+                if model.isCheckingInstance { ProgressView() }
+            }
+            .navigationTitle("Brain controls")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { model.showingInstanceControls = false } }
+                ToolbarItem(placement: .primaryAction) { Button("Refresh", action: model.inspectInstance).disabled(model.isCheckingInstance) }
+            }
+            .confirmationDialog("Unload this brain on Studio?", isPresented: $confirmUnload) {
+                Button("Unload", role: .destructive) { model.operateInstance("unload") }
+            } message: {
+                Text("The host waits for a safe boundary and keeps saved work.")
+            }
+            .confirmationDialog("Export private saved content?", isPresented: $confirmExport) {
+                Button("Current backup") { model.exportBackup(mode: .current) }
+                Button("Original backup") { model.exportBackup(mode: .origin) }
+                Button("Private archive with Recovery Points") { model.exportBackup(mode: .privateArchive) }
+            } message: { Text("These backups can contain conversations, learning material, and other private saved data.") }
+        }
+    }
+}
+
+private struct MobileAgentsView: View {
+    private struct Review {
+        let title: String
+        let detail: String
+        let intent: MobileAgentIntent
+        let stopping: Bool
+    }
+
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @State private var childID = ""
+    @State private var message = ""
+    @State private var forkName = ""
+    @State private var consumedForkReviewID: String?
+    @State private var draftRequest: (childID: String, text: String, requestID: String)?
+    @State private var review: Review?
+    @State private var confirming = false
+
+    private var text: String { message.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var busy: Bool { model.isCheckingAgents }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Queue a task on an existing native fork, or review a separate learned-state merge into this brain. Creating a saved fork does not load it or start a task. Helper starts and tool approvals stay in Studio.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Refresh agent status") { model.refreshAgents(brainID: brainID) }.disabled(busy)
+                if busy { ProgressView("Contacting Studio…") }
+                if let status = model.agentStatus { Text(verbatim: status).foregroundStyle(.secondary) }
+            }
+            if let agents = model.agents, agents.brainId == brainID {
+                Section("Native forks") {
+                    if agents.native.isEmpty { Text("No native forks for this brain.").foregroundStyle(.secondary) }
+                    ForEach(agents.native) { fork in
+                        LabeledContent(fork.name, value: fork.state.capitalized)
+                        if agents.canReviewMerge == true && !agents.jobs.contains(where: {
+                            $0.childId == fork.id && $0.kind == "merge" && ["queued", "previewing", "applying", "interrupted"].contains($0.state)
+                        }) {
+                            Button("Review merge for \(fork.name)") {
+                                model.reviewAgentMerge(brainID: brainID, childID: fork.id) { proposal in
+                                    review = Review(title: "Queue learned-state merge",
+                                        detail: "Merge from “\(proposal.sourceName)” into “\(proposal.targetName)” on Studio?\n\n\(proposal.scope)\nThe fork is kept; weights are not averaged. Stop is unavailable once applying starts.",
+                                        intent: .confirmMerge(reviewID: proposal.id, childID: proposal.childId), stopping: false)
+                                    confirming = true
+                                }
+                            }.disabled(busy)
+                        }
+                    }
+                    if let forkReview = agents.forkReview, forkReview.id != consumedForkReviewID {
+                        let name = forkName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        TextField("Native fork name", text: $forkName).disabled(busy)
+                        Button("Review & create fork") {
+                            let source = model.selectedBrain?.name ?? brainID
+                            review = Review(title: "Create saved fork",
+                                detail: "Create “\(name)” from “\(source)” on Studio? The new fork will not load or start a task.",
+                                intent: .createFork(reviewID: forkReview.id, name: name), stopping: false)
+                            confirming = true
+                        }
+                        .disabled(busy || name.isEmpty || name.utf16.count > 120 ||
+                            name.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }))
+                    }
+                    if agents.canMessage && !agents.native.isEmpty {
+                        Picker("Native fork for task", selection: $childID) {
+                            Text("Choose a native fork").tag("")
+                            ForEach(agents.native) { fork in Text(verbatim: fork.name).tag(fork.id) }
+                        }.disabled(busy)
+                        TextField("Fork task instructions", text: $message, axis: .vertical).lineLimit(2...6).disabled(busy)
+                        Button("Review & queue task") {
+                            if let fork = agents.native.first(where: { $0.id == childID }) { reviewMessage(for: fork) }
+                        }
+                        .disabled(busy || !agents.native.contains(where: { $0.id == childID }) ||
+                            text.isEmpty || text.contains("\0") || text.utf8.count > 4096)
+                    } else if !agents.native.isEmpty {
+                        Text("Fork tasks are disabled for this brain on Studio.").foregroundStyle(.secondary)
+                    }
+                }
+                Section("Recent native jobs") {
+                    if agents.jobs.isEmpty { Text("No saved native jobs.").foregroundStyle(.secondary) }
+                    ForEach(agents.jobs) { job in
+                        let name = agents.native.first(where: { $0.id == job.childId })?.name ?? job.childId
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(job.label) · \(name) · \(job.state.capitalized)")
+                            Text("\(job.updatedAt) · \(job.id.prefix(8))").font(.caption).foregroundStyle(.secondary)
+                            if job.canStop {
+                                let merging = job.kind == "merge"
+                                let title = merging ? "Stop merge" : "Stop task"
+                                Button(title, role: .destructive) {
+                                    review = Review(title: title, detail: "\(title) \(job.id.prefix(8)) for “\(name)” on Studio?",
+                                        intent: merging ? .stopMerge(jobID: job.id) : .stopMessage(jobID: job.id), stopping: true)
+                                    confirming = true
+                                }.buttonStyle(.borderless).disabled(busy)
+                            }
+                        }
+                    }
+                }
+                Section("Recent external helpers") {
+                    if agents.helpers.isEmpty { Text("No saved helpers.").foregroundStyle(.secondary) }
+                    ForEach(agents.helpers) { helper in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(helper.label) · \(helper.state.capitalized)")
+                            Text(verbatim: helper.updatedAt).font(.caption).foregroundStyle(.secondary)
+                            if helper.canStop {
+                                Button("Stop helper", role: .destructive) {
+                                    review = Review(title: "Stop helper", detail: "Stop \(helper.label) on Studio?",
+                                        intent: .stopHelper(helperID: helper.id), stopping: true)
+                                    confirming = true
+                                }.buttonStyle(.borderless).disabled(busy)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Agents & native forks")
+        .task { model.refreshAgents(brainID: brainID) }
+        .confirmationDialog("Confirm agent action", isPresented: $confirming, titleVisibility: .visible, presenting: review) { action in
+            Button(action.title, role: action.stopping ? .destructive : nil) {
+                if case let .createFork(reviewID, _) = action.intent { consumedForkReviewID = reviewID }
+                model.refreshAgents(brainID: brainID, intent: action.intent) {
+                    if case let .message(_, requestID, _) = action.intent, draftRequest?.requestID == requestID {
+                        message = ""; draftRequest = nil
+                    }
+                    if case .createFork = action.intent { forkName = "" }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { action in Text(verbatim: action.detail) }
+    }
+
+    private func reviewMessage(for fork: MobileNativeFork) {
+        if draftRequest?.childID != fork.id || draftRequest?.text != text {
+            draftRequest = (fork.id, text, UUID().uuidString)
+        }
+        guard let draftRequest else { return }
+        review = Review(title: "Queue fork task", detail: "Queue a task on “\(fork.name)” on Studio? It can load and run the fork when resources are ready. No merge starts.\n\n\(draftRequest.text)",
+            intent: .message(childID: draftRequest.childID, requestID: draftRequest.requestID, text: draftRequest.text), stopping: false)
+        confirming = true
+    }
+}
+
+private struct MobileEvolutionView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @State private var mode = MobileEvolutionMode.nap
+    @State private var objective = ""
+    @State private var example = ""
+    @State private var pending: MobileEvolutionIntent?
+    @State private var confirming = false
+
+    private var busy: Bool { model.isCheckingEvolution }
+    private var hostWorkActive: Bool { model.isChatting || model.isLearning || model.queuedCount > 0 }
+    private var cleanedObjective: String { objective.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanedExample: String { example.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canStart: Bool {
+        !busy && !hostWorkActive && (mode == .nap || !cleanedObjective.isEmpty && cleanedObjective.utf8.count <= 512 &&
+            (mode != .train || !cleanedExample.isEmpty && cleanedExample.utf8.count <= 16_384))
+    }
+
+    var body: some View {
+        Form {
+            Section("Start an isolated run") {
+                Picker("Method", selection: $mode) {
+                    ForEach(MobileEvolutionMode.allCases) { item in Text(item.label).tag(item) }
+                }
+                if mode != .nap { TextField("Objective", text: $objective) }
+                if mode == .train { TextField("Training text", text: $example, axis: .vertical).lineLimit(3...8) }
+                Button("Review \(mode.label)") {
+                    pending = .start(mode, objective: cleanedObjective, text: cleanedExample)
+                    confirming = true
+                }.disabled(!canStart)
+                Text("Load the brain on Studio first. Runs use its existing permissions and evaluation data; they do not install automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Saved runs") {
+                if model.evolutionRuns.isEmpty && !busy { Text("No saved Training & Evolution runs.").foregroundStyle(.secondary) }
+                ForEach(model.evolutionRuns) { run in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("\(run.title) · \(run.stateLabel)").font(.headline)
+                        Text("\(run.createdAt) · \(run.runId.prefix(8))").font(.caption).foregroundStyle(.secondary)
+                        if let passed = run.evaluationPassed {
+                            Text(passed ? "Protected evaluation passed" : "Protected evaluation did not pass").font(.caption)
+                        }
+                        ForEach(run.actions, id: \.self) { action in
+                            Button(action.label, role: action == .install ? nil : .destructive) {
+                                pending = .control(action, run)
+                                confirming = true
+                            }.buttonStyle(.borderless).disabled(busy || (action != .stop && hostWorkActive))
+                        }
+                    }.padding(.vertical, 3)
+                }
+                Button("Refresh saved runs") { model.refreshEvolution(brainID: brainID) }.disabled(busy)
+                if busy { ProgressView("Contacting Studio…") }
+                if let status = model.evolutionStatus { Text(verbatim: status).foregroundStyle(.secondary) }
+            }
+        }
+        .navigationTitle("Training & Evolution")
+        .task { model.refreshEvolution(brainID: brainID) }
+        .confirmationDialog("Confirm on Studio", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { intent in
+            Button(confirmLabel(intent), role: destructive(intent) ? .destructive : nil) {
+                model.refreshEvolution(brainID: brainID, intent: intent)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { intent in
+            Text(confirmationMessage(intent))
+        }
+    }
+
+    private func confirmLabel(_ intent: MobileEvolutionIntent) -> String {
+        switch intent { case let .start(mode, _, _): "Start \(mode.label) on Studio"; case let .control(action, _): action.label }
+    }
+
+    private func destructive(_ intent: MobileEvolutionIntent) -> Bool {
+        if case let .control(action, _) = intent { return action != .install }
+        return false
+    }
+
+    private func confirmationMessage(_ intent: MobileEvolutionIntent) -> String {
+        switch intent {
+        case .start(.nap, _, _): return "Run Nap using the current brain and previously registered evaluation data. Nothing is installed by this step."
+        case let .start(mode, objective, _):
+            return "\(mode.label) for “\(objective)” in an isolated candidate. Nothing is installed by this step."
+        case let .control(action, run):
+            let target = "\(run.title) run \(run.runId.prefix(8))."
+            switch action {
+            case .stop: return "Stop the exact \(target)"
+            case .install: return "Apply the exact candidate from \(target) Studio requires protected evaluation to pass before installation."
+            case .rollback: return "Restore the verified state before installation of \(target)"
+            }
+        }
+    }
+}
+
+private struct MobileResourceSettingsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @State private var mode = "auto"
+    @State private var percentage = "30"
+    @State private var context = ""
+
+    var body: some View {
+        Form {
+            if let saved = model.resources {
+                Picker("System RAM", selection: $mode) { Text("Auto").tag("auto"); Text("Manual").tag("manual") }
+                if mode == "manual" {
+                    TextField("Share of safe RAM (30–100%)", text: $percentage).keyboardType(.numberPad)
+                }
+                TextField("Active context tokens", text: $context).keyboardType(.numberPad)
+                Text("Current minimum: \(saved.minimumContextTokens.formatted()) tokens").font(.caption)
+                let share = mode == "auto" ? 0 : Int(percentage)
+                let tokens = Int(context)
+                Button("Apply on Studio") {
+                    if let share, let tokens { model.refreshResources(mode: mode, percent: share, context: tokens) }
+                }
+                .disabled(model.isReviewingResources || (mode == "manual" && !(30...100).contains(share ?? 0)) || (tokens ?? 0) < saved.minimumContextTokens)
+            }
+            if model.isReviewingResources { ProgressView() }
+            if let error = model.resourcesError { Text(verbatim: error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("RAM & context")
+        .task { loadDraft(); model.refreshResources() }
+        .onChange(of: model.resources?.configSha256) { _ in loadDraft() }
+        .toolbar { Button("Refresh") { model.refreshResources() }.disabled(model.isReviewingResources) }
+    }
+
+    private func loadDraft() {
+        guard let current = model.resources else { return }
+        mode = current.mode
+        percentage = String(max(30, current.percent))
+        context = String(current.contextTokens)
+    }
+}
+
+private struct MobileBrainSettingsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @State private var extraCandidates = 16
+    @State private var pending: PendingChange?
+    @State private var confirming = false
+
+    private struct PendingChange {
+        let reviewed: MobileBrainSettings
+        let change: MobileBrainSettingChange
+    }
+
+    var body: some View {
+        Form {
+            if let saved = model.brainSettings, saved.brainId == brainID {
+                Section {
+                    ForEach(MobileBrainToggle.allCases, id: \.self) { option in
+                        let enabled = option.read(saved)
+                        Button { review(.toggle(option, !enabled), saved: saved) } label: {
+                            LabeledContent(option.label, value: enabled ? "On" : "Off")
+                        }
+                    }
+                    Stepper("Extra Best Work candidates: \(extraCandidates)", value: $extraCandidates, in: 1...16)
+                    Button("Review extra candidates") { review(.candidates(extraCandidates), saved: saved) }
+                        .disabled(extraCandidates == saved.bestWorkExplorationBranches)
+                } footer: { Text("Auto-load changes the saved preference. It does not load this brain now.") }
+                .disabled(model.isReviewingBrainSettings || model.isChatting || model.isLearning)
+            }
+            if model.isReviewingBrainSettings { ProgressView() }
+            if let error = model.brainSettingsError { Text(verbatim: error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Brain settings")
+        .task { model.reviewBrainSettings(brainID: brainID) }
+        .onChange(of: model.brainSettings) { saved in
+            if let saved, saved.brainId == brainID { extraCandidates = saved.bestWorkExplorationBranches }
+        }
+        .toolbar { Button("Refresh") { model.reviewBrainSettings(brainID: brainID) }.disabled(model.isReviewingBrainSettings) }
+        .confirmationDialog("Apply brain setting on Studio?", isPresented: $confirming, presenting: pending) { selection in
+            Button("Apply change") { model.reviewBrainSettings(brainID: brainID, reviewed: selection.reviewed, change: selection.change) }
+        } message: { selection in
+            Text(verbatim: selection.change.reviewLabel + " for this brain.")
+        }
+    }
+
+    private func review(_ change: MobileBrainSettingChange, saved: MobileBrainSettings) {
+        pending = PendingChange(reviewed: saved, change: change)
+        confirming = true
+    }
+}
+
+private struct MobileGeneratedGalleryView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @State private var preview: URL?
+
+    var body: some View {
+        List {
+            if let page = model.generatedGallery, page.brainId == brainID {
+                if page.artifacts.isEmpty { Text("No saved generated media on this page.") }
+                ForEach(page.artifacts) { artifact in
+                    VStack(alignment: .leading) {
+                        Text(artifact.modality.capitalized)
+                        Text(verbatim: "\(artifact.createdAt) · \(ByteCountFormatter.string(fromByteCount: artifact.bytes, countStyle: .file))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if artifact.canDownload {
+                            Button("Prepare file") { model.reviewGeneratedGallery(brainID: brainID, download: artifact) }
+                                .disabled(model.isLoadingGeneratedGallery)
+                        } else {
+                            Text(artifact.available ? "Use Studio for files over 1 GiB." : "File unavailable on Studio.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let file = model.generatedFile, file.brainID == brainID, file.artifact.id == artifact.id {
+                            Button("Open preview") { preview = file.fileURL }.buttonStyle(.borderless)
+                            ShareLink(item: file.fileURL) { Label("Save or share file", systemImage: "square.and.arrow.up") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if let cursor = page.nextCursor {
+                    Button("Next page") { model.reviewGeneratedGallery(brainID: brainID, cursor: cursor) }.disabled(model.isLoadingGeneratedGallery)
+                }
+            }
+            if model.isLoadingGeneratedGallery { ProgressView() }
+            if let error = model.generatedGalleryError { Text(verbatim: error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Generated media")
+        .task { model.reviewGeneratedGallery(brainID: brainID) }
+        .toolbar { Button("Refresh") { model.reviewGeneratedGallery(brainID: brainID) }.disabled(model.isLoadingGeneratedGallery) }
+        .quickLookPreview($preview)
+    }
+}
+
+private struct MobileAcceleratorSettingsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @State private var deviceID = ""
+
+    var body: some View {
+        Form {
+            if let saved = model.accelerators, brainID == model.selectedBrainID {
+                if saved.devices.isEmpty { Text("Studio did not report any accelerators.") }
+                else {
+                    Picker("Accelerator", selection: $deviceID) {
+                        ForEach(saved.devices) { device in Text(verbatim: device.label).tag(device.id) }
+                    }
+                    if let device = saved.devices.first(where: { $0.id == deviceID }) {
+                        MobileAcceleratorEditor(device: device, brainID: brainID, configSha256: saved.configSha256,
+                            allowAutomaticIncrease: saved.allowAutomaticIncrease == true)
+                            .id("\(saved.configSha256)/\(device.id)/\(saved.allowAutomaticIncrease == true)")
+                    }
+                }
+            }
+            if model.isReviewingAccelerators { ProgressView() }
+            if let error = model.acceleratorError { Text(verbatim: error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Accelerators")
+        .task { chooseDevice(); model.refreshAccelerators(brainID: brainID) }
+        .onChange(of: model.accelerators?.devices.map(\.id)) { _ in chooseDevice() }
+        .toolbar {
+            Button("Refresh") { model.refreshAccelerators(brainID: brainID) }.disabled(model.isReviewingAccelerators)
+        }
+    }
+
+    private func chooseDevice() {
+        let devices = model.accelerators?.devices ?? []
+        if !devices.contains(where: { $0.id == deviceID }) { deviceID = devices.first?.id ?? "" }
+    }
+}
+
+private struct MobileAcceleratorEditor: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let device: MobileAcceleratorDevice
+    let brainID: String
+    let configSha256: String
+    let allowAutomaticIncrease: Bool
+    @State private var draft: MobileAcceleratorAllocation
+    @State private var percent: String
+    @State private var confirming = false
+
+    init(device: MobileAcceleratorDevice, brainID: String, configSha256: String, allowAutomaticIncrease: Bool) {
+        self.device = device
+        self.brainID = brainID
+        self.configSha256 = configSha256
+        self.allowAutomaticIncrease = allowAutomaticIncrease
+        var allocation = device.allocation
+        if !allowAutomaticIncrease { allocation.autoIncrease = false }
+        _draft = State(initialValue: allocation)
+        _percent = State(initialValue: Int(exactly: device.allocation.percent).map(String.init) ?? String(device.allocation.percent))
+    }
+
+    var body: some View {
+        Section("Studio allocation") {
+            Text(verbatim: "\(device.kind.uppercased()) · \(device.backend)\(device.unifiedMemory == true ? " · Unified memory" : "")")
+                .font(.caption).foregroundStyle(.secondary)
+            if let available = device.availableBytes, let total = device.totalBytes {
+                Text("\(ByteCountFormatter.string(fromByteCount: available, countStyle: .memory)) available of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .memory))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let reason = device.unavailableReason { Text(verbatim: reason).font(.caption) }
+            Toggle("Enabled", isOn: $draft.enabled)
+            Picker("Allocation", selection: $draft.mode) { Text("Auto").tag("auto"); Text("Manual").tag("manual") }
+            TextField("Memory share (1–100%)", text: $percent).keyboardType(.numberPad)
+            if allowAutomaticIncrease { Toggle("Allow automatic increases", isOn: $draft.autoIncrease) }
+            Button("Review change") { confirming = true }
+                .disabled(model.isReviewingAccelerators || model.isChatting || model.isLearning || !(1...100).contains(Int(percent) ?? 0))
+        }
+        .confirmationDialog("Apply accelerator allocation on Studio?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Apply on Studio") {
+                guard let share = Int(percent), (1...100).contains(share) else { return }
+                var allocation = draft
+                allocation.percent = Double(share)
+                model.refreshAccelerators(brainID: brainID, reviewedHash: configSha256, allocation: allocation)
+            }
+        } message: {
+            Text(verbatim: "\(device.label) · \(draft.enabled ? "Enabled" : "Disabled") · \(draft.mode.capitalized) \(percent)% · Automatic increases \(draft.autoIncrease ? "on" : "off")")
+        }
+    }
+}
+
+private struct MobileRecoveryPointsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    @State private var label = ""
+    @State private var selected: MobileRecoveryPoint?
+    @State private var confirming = false
+
+    private var operationsDisabled: Bool {
+        model.isOperatingRecovery || model.isChatting || model.isLearning || model.queuedCount > 0 || !model.draftTaskFiles.isEmpty
+    }
+
+    var body: some View {
+        List {
+            Section("Saved points") {
+                if let points = model.recoveryPoints {
+                    if points.points.isEmpty { Text("No Recovery Points yet.") }
+                    ForEach(points.points) { point in
+                        Button { selected = point; confirming = true } label: {
+                            VStack(alignment: .leading) {
+                                Text(verbatim: point.label)
+                                Text(verbatim: point.createdAt).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.disabled(operationsDisabled)
+                    }
+                }
+            }
+            Section("Create") {
+                TextField("Label (optional)", text: $label)
+                Button("Create Recovery Point") { model.refreshRecoveryPoints(label: label) }
+                    .disabled(operationsDisabled || label.count > 120)
+            }
+            if model.isOperatingRecovery { ProgressView() }
+            if let error = model.recoveryError { Text(verbatim: error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Recovery Points")
+        .task { model.refreshRecoveryPoints() }
+        .confirmationDialog("Restore this Recovery Point on Studio?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Restore", role: .destructive) {
+                if let selected { model.refreshRecoveryPoints(restoring: selected) }
+            }
+        } message: {
+            Text("This replaces the current saved state with the selected point. The brain stays unloaded.")
+        }
+    }
+}
+
+private struct MobileQuestionsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.questionList.isEmpty { Text("No unanswered questions.") }
+                ForEach(model.questionList) { question in
+                    NavigationLink { MobileQuestionForm(question: question) } label: { Text(verbatim: question.prompt) }
+                }
+            }
+            .navigationTitle("Questions")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { model.showingQuestions = false }
+                }
+            }
+        }
+    }
+}
+
+private struct MobileQuestionForm: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let question: MobileQuestion
+    @State private var selected: Set<String> = []
+    @State private var answer = ""
+    @State private var other = false
+
+    var body: some View {
+        let writing = question.mode == "text" || other
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valid = writing ? !trimmed.isEmpty : selected.count >= question.minSelections && selected.count <= question.maxSelections
+        Form {
+            Section {
+                Text(verbatim: question.prompt).font(.headline)
+                if let detail = question.detail { Text(verbatim: detail) }
+            }
+            Section {
+                if question.allowOther && question.mode != "text" { Toggle("Write another answer", isOn: $other) }
+                if writing {
+                    TextField("Answer", text: $answer, axis: .vertical)
+                        .lineLimit(3...8)
+                } else {
+                    ForEach(question.options) { option in
+                        Button {
+                            if selected.contains(option.id) { selected.remove(option.id) }
+                            else if question.mode == "single" { selected = [option.id] }
+                            else if selected.count < question.maxSelections { selected.insert(option.id) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: option.label).foregroundStyle(.primary)
+                                    if let description = option.description { Text(verbatim: description).font(.caption).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                                Image(systemName: selected.contains(option.id) ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Button("Send answer") {
+                model.answerQuestion(question, optionIDs: writing ? [] : question.options.map(\.id).filter { selected.contains($0) },
+                    text: writing ? trimmed : nil)
+            }
+            .disabled(!valid || model.isCheckingQuestions)
+        }
+        .navigationTitle("Answer question")
     }
 }
 

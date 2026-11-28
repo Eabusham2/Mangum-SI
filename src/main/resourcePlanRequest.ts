@@ -1,6 +1,8 @@
 import type { WorkingMemoryPlanRequest } from "../shared/types";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
+import { isArchitectureChoice } from "../shared/brainArchitecture";
+import { isMiniBpwPreset } from "../shared/miniBpw";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -16,8 +18,8 @@ export function requireWorkingMemoryPlanRequest(
   if (
     !isRecord(value) ||
     (value.personalized !== undefined && typeof value.personalized !== "boolean") ||
-    (value.architectureChoice !== undefined &&
-      (typeof value.architectureChoice !== "string" || !["basic", "standard", "ultra"].includes(value.architectureChoice))) ||
+    (value.architectureChoice !== undefined && !isArchitectureChoice(value.architectureChoice)) ||
+    (value.miniBpw !== undefined && (value.architectureChoice !== "mini" || !isMiniBpwPreset(value.miniBpw))) ||
     (value.spillPoolSelectionId !== undefined && (typeof value.spillPoolSelectionId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(value.spillPoolSelectionId))) ||
     (value.brainId !== undefined && (typeof value.brainId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value.brainId))) ||
     !["auto", "extended", "manual"].includes(String(value.mode)) ||
@@ -52,6 +54,7 @@ export function requireWorkingMemoryPlanRequest(
   return {
     ...(value.personalized !== undefined ? { personalized: value.personalized as boolean } : {}),
     ...(value.architectureChoice !== undefined ? { architectureChoice: value.architectureChoice as WorkingMemoryPlanRequest["architectureChoice"] } : {}),
+    ...(isMiniBpwPreset(value.miniBpw) ? { miniBpw: value.miniBpw } : {}),
     ...(value.spillPoolSelectionId !== undefined ? { spillPoolSelectionId: value.spillPoolSelectionId as string } : {}),
     ...(value.deviceResources !== undefined ? { deviceResources: validateDeviceResourceSettings(value.deviceResources) } : {}),
     mode: value.mode as WorkingMemoryPlanRequest["mode"],

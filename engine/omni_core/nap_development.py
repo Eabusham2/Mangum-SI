@@ -173,9 +173,12 @@ def _reject(brain, hashes):
 
 
 @contextmanager
-def _protected(engine, policy, cancelled):
+def _protected(engine, policy, cancelled, *, registered_geometry=None):
     from .registered_geometry_holdouts import load_registered_geometry_holdouts, _registered_file
-    protected = load_registered_geometry_holdouts(engine, cancelled=cancelled)
+    protected = (load_registered_geometry_holdouts(engine, cancelled=cancelled)
+        if registered_geometry is None else registered_geometry)
+    if Path(protected["root"]) != Path(engine):
+        raise ValueError("Nap protected data belongs to another evaluation owner")
     categories = protected["categories"]
     count = sum(group["examples"] + len(group["files"]) for group in categories.values())
     with _ram(policy, 65536 + count * 256, "Nap independent promotion-data fingerprint set"):
@@ -285,6 +288,13 @@ def load_nap_development(engine_path, *, policy=None, brain=None, excluded_text_
     reference = _reference(metadata.get("nap_development_registration"))
     from .unlearning_fence import require_snapshot_source_fence
     require_snapshot_source_fence(str(metadata.get("brain_id", "")), metadata, engine)
+    return _load_development_registration(engine, reference, policy=policy, brain=brain,
+        excluded_text_sha256=excluded_text_sha256, cancelled=cancelled)
+
+
+def _load_development_registration(engine, reference, *, policy, brain=None, excluded_text_sha256=(), cancelled=None,
+                                   registered_geometry=None):
+    reference = _reference(reference)
     path = _owned(engine, reference["manifestPath"])
     if _hash_file(path, policy, cancelled) != reference["manifestSha256"]:
         raise ValueError("Nap development manifest hash changed")
@@ -295,7 +305,7 @@ def load_nap_development(engine_path, *, policy=None, brain=None, excluded_text_
         raise ValueError("Nap development manifest schema is invalid")
     excluded = _excluded(excluded_text_sha256)
     seen = set()
-    with _protected(engine, policy, cancelled) as (benchmark, protected):
+    with _protected(engine, policy, cancelled, registered_geometry=registered_geometry) as (benchmark, protected):
         if benchmark != value["holdoutBenchmarkSha256"]:
             raise ValueError("Nap final holdout registration changed; register development targets again")
         for entry in value["files"]:
@@ -332,9 +342,17 @@ def iter_nap_development_texts(manifest, policy, *, excluded_text_sha256=(), bra
 
 def register_nap_development(brain, declarations, *, excluded_text_sha256=(), cancelled=None):
     """Copy explicit real {text} JSONL sources and atomically publish their binding."""
+    return _write_development_registration(brain, declarations, excluded_text_sha256=excluded_text_sha256, cancelled=cancelled)
+
+
+def _write_development_registration(brain, declarations, *, excluded_text_sha256=(), cancelled=None,
+                                    private_engine=None, registered_geometry=None):
     if type(declarations) is not list or not declarations:
         raise ValueError("Nap development needs explicitly selected JSONL sources")
-    engine, policy = Path(brain.engine_path).resolve(strict=True), brain.resource_policy
+    engine, policy = Path(brain.engine_path if private_engine is None else private_engine).resolve(strict=True), brain.resource_policy
+    if private_engine is not None and (engine != Path(private_engine) or registered_geometry is None
+            or os.path.lexists(engine / MANIFEST_PATH) or os.path.lexists(engine / "evaluation" / "nap-data")):
+        raise ValueError("private Nap development registration needs its own fresh selected holdout cohort")
     excluded = _excluded(excluded_text_sha256)
     from .unlearning_fence import require_brain_source_fence
     require_brain_source_fence(brain)
@@ -352,7 +370,7 @@ def register_nap_development(brain, declarations, *, excluded_text_sha256=(), ca
     owned, leases, entries = [], [], []
     installed, reference = False, None
     try:
-        with _protected(engine, policy, cancelled) as (benchmark, protected):
+        with _protected(engine, policy, cancelled, registered_geometry=registered_geometry) as (benchmark, protected):
             for declaration in declarations:
                 _check(cancelled)
                 if (type(declaration) is not dict or set(declaration) != {"path", "records"}
@@ -425,19 +443,24 @@ def register_nap_development(brain, declarations, *, excluded_text_sha256=(), ca
         require_brain_source_fence(brain)
         os.replace(staged, manifest)
         installed = True
-        brain.nap_development_registration = reference
-        brain.save()
-        if _read_json(engine / "brain.json", policy).get("nap_development_registration") != reference:
-            raise ValueError("Nap saved instance did not retain its exact registration")
+        if private_engine is None:
+            brain.nap_development_registration = reference
+            brain.save()
+            if _read_json(engine / "brain.json", policy).get("nap_development_registration") != reference:
+                raise ValueError("Nap saved instance did not retain its exact registration")
         manifest_lease.commit(path=manifest)
+        if private_engine is not None:
+            return reference, _load_development_registration(engine, reference, policy=policy, brain=brain,
+                excluded_text_sha256=excluded_text_sha256, cancelled=cancelled, registered_geometry=registered_geometry)
         return load_nap_development(engine, policy=policy, brain=brain,
             excluded_text_sha256=excluded_text_sha256, cancelled=cancelled)
     except BaseException:
         # An uncertain/read-failed root is not permission to delete published
         # data. A real save followed by an observer failure remains committed.
-        committed = reference is not None and _read_json(engine / "brain.json", policy).get("nap_development_registration") == reference
+        committed = private_engine is None and reference is not None and _read_json(engine / "brain.json", policy).get("nap_development_registration") == reference
         if not committed:
-            brain.nap_development_registration = previous
+            if private_engine is None:
+                brain.nap_development_registration = previous
             if installed:
                 if previous_manifest is None:
                     manifest.unlink(missing_ok=True)

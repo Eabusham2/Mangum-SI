@@ -3,10 +3,16 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { BrainArchitectureSelector } from "../src/renderer/src/BrainArchitectureSelector";
 import { builderArchitectureRequest, builderPlanMatchesArchitecture, builderResourcePlanRequestKey,
-  currentBuilderResourcePlan, type BuilderResourcePlanResult } from "../src/renderer/src/builderArchitecture";
-import type { WorkingMemoryPlanRequest, WorkingMemoryResourcePlan } from "../src/shared/types";
+  currentBuilderResourcePlan, displayedBuilderDeviceSettings, type BuilderResourcePlanResult } from "../src/renderer/src/builderArchitecture";
+import type { ArchitectureChoice, WorkingMemoryPlanRequest, WorkingMemoryResourcePlan } from "../src/shared/types";
 
 describe("existing builder architecture selection", () => {
+  it("does not display unreviewed primary overflow as selected on a new Mini", () => {
+    const chosen = { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } as const;
+    expect(displayedBuilderDeviceSettings("mini", undefined)).toMatchObject({ allowStorageSpill: false });
+    expect(displayedBuilderDeviceSettings("mini", { ...chosen, allocations: [], storageDirectories: [] })).toMatchObject({ allowStorageSpill: true });
+    expect(displayedBuilderDeviceSettings("basic", undefined)).toBeUndefined();
+  });
   it("blocks immediate submission after resource edits before debounce and rejects late old results", () => {
     const request: WorkingMemoryPlanRequest = {
       architectureChoice: "basic", hardwareTier: "personal", mode: "manual", requestedContextTokens: "2048",
@@ -56,7 +62,7 @@ describe("existing builder architecture selection", () => {
   });
 
   it("keeps Auto within the chosen architecture and preserves manual hardware sizing", () => {
-    for (const architectureChoice of ["basic", "standard", "ultra"] as const) {
+    for (const architectureChoice of ["mini", "basic", "standard", "ultra"] as const) {
       for (const tier of ["micro", "personal", "gpu", "workstation"] as const) {
         const expected = { architectureChoice, hardwareTier: architectureChoice === "ultra" ? "ultra-workstation" : tier };
         expect(builderArchitectureRequest(architectureChoice, "auto", tier)).toEqual(expected);
@@ -70,26 +76,59 @@ describe("existing builder architecture selection", () => {
 
   it("rejects stale, legacy and connected plan tags for a fresh selected architecture", () => {
     // Tags only: no complete descriptor, neural state or constructor fixture.
-    for (const choice of ["basic", "standard", "ultra"] as const) {
-      for (const version of [undefined, 1, 2, 3, 4, 5, 6, 7]) {
-        expect(builderPlanMatchesArchitecture(choice, version)).toBe(version === { basic: 6, standard: 5, ultra: 3 }[choice]);
+    for (const choice of ["mini", "basic", "standard", "ultra"] as const) {
+      for (const version of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+        expect(builderPlanMatchesArchitecture(choice, version)).toBe(version === { mini: 8, basic: 6, standard: 5, ultra: 3 }[choice]);
       }
     }
   });
 
-  it("uses the existing button styles with exactly Basic, Standard and Ultra choices", () => {
-    for (const choice of ["basic", "standard", "ultra"] as const) {
+  it("uses the existing button styles with Mini immediately before Basic", () => {
+    for (const choice of ["mini", "basic", "standard", "ultra"] as const) {
       const markup = renderToStaticMarkup(<BrainArchitectureSelector value={choice} onChange={() => {
         throw new Error("Static rendering must not dispatch or create a brain");
       }} />);
       expect(markup).toContain('class="working-memory-planner__choices"');
-      expect(markup.match(/<button /g)).toHaveLength(3);
-      for (const label of ["Basic", "Standard", "Ultra"]) expect(markup).toContain(`<strong>${label}</strong>`);
+      expect(markup.match(/<button /g)).toHaveLength(4);
+      expect([...markup.matchAll(/<strong>([^<]+)<\/strong>/g)].map(match => match[1]))
+        .toEqual(["Mini", "Basic", "Standard", "Ultra"]);
       expect(markup.match(/aria-pressed="true"/g)).toHaveLength(1);
       expect(markup).toContain("Auto configures resources within this choice.");
       expect(markup).not.toContain("Automatic</strong>");
       const busy = renderToStaticMarkup(<BrainArchitectureSelector value={choice} disabled onChange={() => undefined} />);
-      expect(busy.match(/disabled=""/g)).toHaveLength(3);
+      expect(busy.match(/<button[^>]* disabled=""/g)).toHaveLength(4);
     }
+  });
+
+  it("offers exactly three discrete BPW stops for selected Mini", () => {
+    const markup = (value: ArchitectureChoice = "mini", miniBpw?: "0.55", disabled = false) =>
+      renderToStaticMarkup(<BrainArchitectureSelector value={value} miniBpw={miniBpw} disabled={disabled}
+        onChange={() => undefined} onMiniBpwChange={() => undefined} />);
+    const mini = markup();
+    expect(mini.match(/<input\b[^>]*type="range"[^>]*>/)?.[0] ?? "").toMatch(/min="0" max="2" step="1"/);
+    expect(mini.match(/<input\b[^>]*type="range"[^>]*>/)?.[0]).toContain('aria-valuetext="0.30 BPW"');
+    expect(mini).toContain("0.10 BPW");
+    expect(mini).toContain("0.55 BPW");
+    const high = markup("mini", "0.55", true);
+    expect(high.match(/<input\b[^>]*type="range"[^>]*>/)?.[0]).toContain('aria-valuetext="0.55 BPW"');
+    expect(high.match(/<input\b[^>]*type="range"[^>]*>/)?.[0]).toContain('disabled=""');
+    const standard = markup("standard");
+    const miniButtonParent = /<div class="brain-architecture-selector__mini"><button[^>]* aria-label="Mini"/;
+    expect(mini).toMatch(miniButtonParent);
+    expect(standard).toMatch(miniButtonParent);
+    expect(standard).not.toContain('type="range"');
+  });
+
+  it("invalidates a Mini resource plan when BPW changes without affecting Basic requests", () => {
+    const request = { ...builderArchitectureRequest("mini", "personal", undefined, "0.30"), mode: "auto" } as const;
+    const high = { ...builderArchitectureRequest("mini", "personal", undefined, "0.55"), mode: "auto" } as const;
+    const prior = { requestKey: builderResourcePlanRequestKey(request), pending: false, error: "",
+      plan: { nativeArchitecture: { formatVersion: 8 } } as WorkingMemoryResourcePlan };
+    expect(currentBuilderResourcePlan("mini", prior.requestKey, prior).plan).toBe(prior.plan);
+    expect(high).toMatchObject({ miniBpw: "0.55" });
+    expect(currentBuilderResourcePlan("mini", builderResourcePlanRequestKey(high), prior)).toEqual({
+      plan: null, pending: true, error: ""
+    });
+    expect(builderArchitectureRequest("basic", "personal", undefined, "0.55")).not.toHaveProperty("miniBpw");
   });
 });

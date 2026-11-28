@@ -216,9 +216,14 @@ def encode_web_image(brain, selected, *, turn_id=None, cancelled=lambda: False):
     selected = validate_selection(selected, brain_id=brain.brain_id, turn_id=turn_id)
     if not (brain.config.image_enabled or brain.config.vision_enabled):
         raise ValueError("this native brain has no enabled image perception region")
+    bind_window, regional_modules = None, ()
+    if getattr(brain, "_mini_connected_mount", None) is not None:
+        from .mini_connected_sensory_windows import mini_sensory_window_binding
+        bind_window, regional_modules = mini_sensory_window_binding(brain, "image", "web-image-frame:")
+    hubs = (brain.modalities, *regional_modules)
+    dimensions, modes = int(brain.config.vsa_dim), {module: module.training for hub in hubs for module in hub.modules()}
     verify_registry(brain, selected)
     source = OwnedWebImageSource(brain, selected, cancelled)
-    dimensions, modes = int(brain.config.vsa_dim), [(module, module.training) for module in brain.modalities.modules()]
     pager = getattr(brain, "working_attention_pager", None)
     receipt = {"format": "omni-web-image-perception", "version": 1, "selectionSha256": selected["selectionSha256"],
         "referenceId": selected["reference"]["id"], "sourceSha256": source.sha256, "sourceBytes": source.block.decoded_bytes,
@@ -229,7 +234,7 @@ def encode_web_image(brain, selected, *, turn_id=None, cancelled=lambda: False):
         # expansion reservation. Admit that separately; raw data stays on disk.
         with brain.resource_policy.reserve_ram(source.block.decoded_bytes * 3 + dimensions * 48 + 131072, "selected image header and shared sensory activity"):
             total, correction = torch.zeros(dimensions), torch.zeros(dimensions)
-            brain.modalities.eval()
+            for hub in hubs: hub.eval()
             with torch.no_grad(), native_parameter_read_only(), pager.activate(cancelled) if pager is not None else nullcontext():
                 windows = _image_windows(brain, source, receipt, cancelled)
                 try:
@@ -240,9 +245,12 @@ def encode_web_image(brain, selected, *, turn_id=None, cancelled=lambda: False):
                             embedding = perceive_native(brain, "image", tensor)
                             if embedding.shape != (1, brain.config.idea_dim) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("selected image returned invalid same-brain sensory activity")
-                            vector = brain._sensory_substrate_vector(embedding, "image", source.sha256)
-                            position = brain.memory.space.symbol("web-image-frame:%d" % index)
-                            bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
+                            if bind_window is not None:
+                                bound = bind_window(embedding, index)
+                            else:
+                                vector = brain._sensory_substrate_vector(embedding, "image", source.sha256)
+                                position = brain.memory.space.symbol("web-image-frame:%d" % index)
+                                bound = brain.memory.space.permute(brain.memory.space.bind(vector, position), index + 1)
                             increment = bound * max(1e-6, float(elapsed)) - correction
                             updated = total + increment; correction = (updated - total) - increment; total = updated
                 finally:
@@ -252,11 +260,11 @@ def encode_web_image(brain, selected, *, turn_id=None, cancelled=lambda: False):
                     raise ValueError("selected image has no fully traversed same-brain pixel observation")
                 receipt.update(wholeInputTraversed=True, nativeSensory=True)
                 cue = F.normalize(total.reshape(1, -1), dim=-1)[0]
-            for module, mode in modes:
+            for module, mode in modes.items():
                 module.training = mode
             yield cue, receipt
     finally:
-        for module, mode in modes:
+        for module, mode in modes.items():
             module.training = mode
         source.close()
 

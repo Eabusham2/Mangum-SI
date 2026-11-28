@@ -19,6 +19,28 @@ function fixture() {
   return { host, session, result };
 }
 describe("portable creation intent boundary", () => {
+  it("uses only a main-verified update runtime for the exact requested version after the new destination is selected", async () => {
+    const { host, session, result } = fixture();
+    const verifiedRuntime = { platform: "linux" as const, architecture: "arm64" as const, appVersion: "2.1.0",
+      sourceCommit: "a".repeat(40), archiveSha256: "b".repeat(64) };
+    const withVerifiedRuntime = vi.fn(async (_version: string, _hooks: unknown, use: (selection: {
+      runtimeDirectory: string; verifiedRuntime: typeof verifiedRuntime;
+    }) => Promise<typeof result>) => use({ runtimeDirectory: "/main-private/verified", verifiedRuntime }));
+    await expect(createPortableWorkspaceFromIntent({ ...host, withVerifiedRuntime }, { ...request, updateVersion: "2.1.0" })).resolves.toEqual(result);
+    expect(host.chooseRuntime).not.toHaveBeenCalled();
+    expect(withVerifiedRuntime).toHaveBeenCalledWith("2.1.0", session.hooks, expect.any(Function));
+    expect(host.portable.create).toHaveBeenCalledWith({ ...request, runtimeDirectory: "/main-private/verified", verifiedRuntime,
+      destination: "/host-chosen/output" }, session.hooks);
+  });
+
+  it("does not extract an update if the destination picker is cancelled", async () => {
+    const { host } = fixture(), withVerifiedRuntime = vi.fn();
+    host.chooseDestination.mockResolvedValueOnce(null);
+    await expect(createPortableWorkspaceFromIntent({ ...host, withVerifiedRuntime }, { ...request, updateVersion: "2.1.0" })).resolves.toBeNull();
+    expect(withVerifiedRuntime).not.toHaveBeenCalled();
+    expect(host.session).not.toHaveBeenCalled();
+  });
+
   it("takes exact paths only from host choices and completes the tracked storage receipt", async () => {
     const { host, session, result } = fixture();
     await expect(createPortableWorkspaceFromIntent(host, request)).resolves.toEqual(result);

@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile
@@ -17,6 +18,9 @@ import {
   RuntimeJobManager
 } from "../src/main/brainService";
 import { BrainRepository } from "../src/main/brainRepository";
+import { withBrainWrite } from "../src/main/brainWriteCoordinator";
+import { HostDeviceInputBackend } from "../src/main/deviceInput";
+import { FileToolService } from "../src/main/fileToolService";
 import {
   buildInertBrowserDocument,
   parsePublicSearchRss,
@@ -27,6 +31,7 @@ import {
   type BrainDocument,
   type ToolPermissionLevel
 } from "../src/shared/types";
+import type { FileToolSearchPage } from "../src/shared/fileTools";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -38,15 +43,18 @@ describe("ToolExecutor release gates", () => {
   let brain: BrainDocument;
   let service: BrainService;
   let executor: ToolExecutor;
+  let fileTools: FileToolService;
 
   beforeEach(async () => {
-    temporaryRoot = await mkdtemp(join(tmpdir(), "omni-tool-test-"));
+    temporaryRoot = await realpath(await mkdtemp(join(tmpdir(), "omni-tool-test-")));
     repository = new BrainRepository(join(temporaryRoot, "brains"));
     await repository.initialize();
     brain = await repository.create({ ...DEFAULT_CONFIG, name: "Tool test brain" });
     service = {
       repository,
       preflightStart: vi.fn(async () => undefined),
+      authorizeInlineImagination: vi.fn(async () => undefined),
+      queueCompletedToolExecution: vi.fn(async () => undefined),
       listToolPermissions: async (brainId: string) => {
         const current = await repository.get(brainId);
         return [...(current.toolPermissions ?? [])];
@@ -57,11 +65,32 @@ describe("ToolExecutor release gates", () => {
         throw new Error("Unexpected modality job.");
       })
     } as unknown as RuntimeJobManager);
+    const unexpectedTaskAttachment = async () => {
+      throw new Error("Task attachments are not part of this host file fixture.");
+    };
+    fileTools = new FileToolService({
+      root: async (id) => {
+        await repository.get(id, false);
+        return repository.brainDirectory(id);
+      },
+      readTask: unexpectedTaskAttachment,
+      attachmentPermission: unexpectedTaskAttachment,
+      assertTaskSource: unexpectedTaskAttachment,
+      checkResources: async () => undefined,
+      reserveWrite: async () => undefined
+    });
+    executor.setFileToolService(fileTools);
   });
 
   afterEach(async () => {
+    // Terminal audits are queued on the write coordinator after dispatch.
+    await withBrainWrite(repository, brain.id, async () => undefined);
+    await fileTools.close();
     await rm(temporaryRoot, { recursive: true, force: true });
   });
+
+  const readAfterQueuedAudit = () => withBrainWrite(repository, brain.id, () => repository.get(brain.id));
+
   it("delivers an exact stored native effect before new permission or dispatch without running it again", async () => {
     const retained = { id: randomUUID(), toolId: "web.fetch", action: "fetch", state: "complete" as const,
       startedAt: "2026-10-01T00:00:00.000Z", finishedAt: "2026-10-01T00:00:01.000Z", output: { actual: "stored" },
@@ -103,12 +132,15 @@ describe("ToolExecutor release gates", () => {
     const invocation = { brainId: brain.id, toolId: "system.files", action: "read", arguments: { path: "inert" } };
     const completed = vi.fn(async () => undefined);
     const timed = await executor.execute(invocation, undefined, "turn", completed, context);
-    expect(timed.state).toBe("complete");
+    expect(timed.state, timed.error).toBe("complete");
     expect(timed.ultraTiming).toMatchObject({ brainId: brain.id, executionId: timed.id });
     expect(timed.ultraTiming!.elapsedMicros).toBe(timed.ultraTiming!.completedMicros - timed.ultraTiming!.dispatchMicros);
     service.ultraNativeToolTimingEnabled = vi.fn(async () => false);
-    const ordinary = await executor.execute(invocation, undefined, "turn", completed, context);
-    expect(ordinary.state).toBe("complete"); expect(ordinary).not.toHaveProperty("ultraTiming");
+    // Use another native action; an exact repeat must not dispatch twice.
+    const ordinary = await executor.execute(invocation, undefined, "turn", completed, {
+      ...context, actionEventId: "ordinary-event", nativeActionId: "b".repeat(32)
+    });
+    expect(ordinary.state, ordinary.error).toBe("complete"); expect(ordinary).not.toHaveProperty("ultraTiming");
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
 
@@ -128,7 +160,7 @@ describe("ToolExecutor release gates", () => {
     expect(result.error).toMatch(/disabled/i);
     expect(result.output).toBeUndefined();
 
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     const audit = saved.journal?.at(-1);
     expect(audit).toMatchObject({
       kind: "tool",
@@ -251,7 +283,7 @@ describe("ToolExecutor release gates", () => {
       state: "complete",
       toolId: "system.files"
     });
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     expect(saved.journal?.at(-1)?.summary).toBe(
       "system.files.read: complete."
     );
@@ -378,6 +410,37 @@ describe("ToolExecutor release gates", () => {
     );
   });
 
+  it.each(["auto", "full"] as const)(
+    "requires a fresh Studio approval for Wayland input under %s policy",
+    async (level) => {
+      await setPermission("device.input", level);
+      const runner = vi.fn(async () => ({ exitCode: 0, stdout: '{"status":"complete"}', stderr: "" }));
+      const deviceInput = new HostDeviceInputBackend({
+        platform: "linux", environment: { XDG_SESSION_TYPE: "wayland", DISPLAY: ":0" }, runner
+      });
+      executor = new ToolExecutor(service, {} as RuntimeJobManager, undefined, deviceInput);
+      const request = { brainId: brain.id, toolId: "device.input", action: "click", arguments: {} };
+
+      const pending = await executor.execute(request);
+      expect(pending.state).toBe("approval-required");
+      expect(runner).not.toHaveBeenCalled();
+
+      const completed = await executor.execute({ ...request, approvalToken: pending.approvalToken });
+      expect(completed).toMatchObject({
+        state: "complete",
+        output: { audit: { backend: "linux-wayland-portal", humanApproved: true } }
+      });
+      expect(runner).toHaveBeenCalledTimes(1);
+
+      const replay = await executor.execute({ ...request, approvalToken: pending.approvalToken });
+      expect(replay.state).toBe("approval-required");
+      await setPermission("device.input", "off");
+      const denied = await executor.execute({ ...request, approvalToken: replay.approvalToken });
+      expect(denied.state).toBe("failed");
+      expect(runner).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it("keeps redacted native audit evidence when host input is denied by the OS", async () => {
     await setPermission("device.input", "full");
     const deviceInput = {
@@ -425,7 +488,7 @@ describe("ToolExecutor release gates", () => {
       }
     });
     expect(JSON.stringify(result)).not.toContain("private phrase");
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     const detail = JSON.parse(saved.journal?.at(-1)?.detail ?? "{}");
     expect(detail.deviceAudit).toMatchObject({
       id: "device-audit-denied",
@@ -450,7 +513,7 @@ describe("ToolExecutor release gates", () => {
     });
     expect(execution.output).toBeUndefined();
     expect(execution.approvalToken).toBeUndefined();
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     expect(saved.journal?.at(-1)).toMatchObject({
       kind: "tool",
       summary: "studio.ui.open-creativity: failed."
@@ -573,29 +636,38 @@ describe("ToolExecutor release gates", () => {
       action: "list",
       arguments: { path: directory, pageSize: 2 }
     });
-    expect(first.state).toBe("complete");
+    expect(first.state, first.error).toBe("complete");
     expect(first.output).toMatchObject({
-      offset: 0,
+      matching: "metadata",
       returned: 2,
-      total: 3,
+      totalKnown: false,
       hasMore: true,
-      nextCursor: "2"
+      complete: false,
+      nextCursor: expect.any(String)
     });
+    expect(first.output).not.toHaveProperty("total");
+    const firstPage = first.output as FileToolSearchPage & { entries: FileToolSearchPage["matches"] };
+    expect(firstPage.entries).toHaveLength(2);
 
     const second = await executor.execute({
       brainId: brain.id,
       toolId: "system.files",
-      action: "list",
-      arguments: { path: directory, pageSize: 2, cursor: "2" }
+      action: "list-next",
+      arguments: { path: directory, cursor: firstPage.nextCursor }
     });
-    expect(second.state).toBe("complete");
+    expect(second.state, second.error).toBe("complete");
     expect(second.output).toMatchObject({
-      offset: 2,
+      matching: "metadata",
       returned: 1,
       total: 3,
-      hasMore: false
+      totalKnown: true,
+      hasMore: false,
+      complete: true
     });
-    expect((second.output as { entries: Array<{ name: string }> }).entries[0]?.name).toBe("c.txt");
+    expect(second.output).not.toHaveProperty("nextCursor");
+    const secondPage = second.output as typeof firstPage;
+    expect(secondPage.entries).toHaveLength(1);
+    expect([...firstPage.entries, ...secondPage.entries].map(({ name }) => name).sort()).toEqual(["a.txt", "b.txt", "c.txt"]);
   });
 
   it("requires an Ask approval exactly once and scopes it to the invocation", async () => {
@@ -641,7 +713,7 @@ describe("ToolExecutor release gates", () => {
     expect(replay.state).toBe("approval-required");
     expect(replay.approvalToken).not.toBe(challenge.approvalToken);
 
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     expect(
       saved.journal?.filter((entry) => entry.summary === "system.files.read: complete.")
     ).toHaveLength(1);
@@ -782,7 +854,7 @@ describe("ToolExecutor release gates", () => {
     expect(result.approvalToken).toBeUndefined();
     await expect(readFile(target, "utf8")).resolves.toBe(secret);
 
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     const audit = saved.journal?.at(-1);
     const detailText = audit?.detail ?? "";
     const detail = JSON.parse(detailText) as Record<string, unknown>;
@@ -828,7 +900,9 @@ describe("ToolExecutor release gates", () => {
 
   it("cancels modality jobs and ignores a worker result that arrives afterward", async () => {
     let finishWorker: ((value: unknown) => void) | undefined;
+    let workerSignal: AbortSignal | undefined;
     const engine = Object.assign(new EventEmitter(), {
+      awaitInlineArtifact: vi.fn(async () => false),
       request: vi.fn((
         method: string,
         params: Record<string, unknown>,
@@ -842,13 +916,9 @@ describe("ToolExecutor release gates", () => {
             acknowledged: true
           });
         }
-        return new Promise<unknown>((resolve, reject) => {
+        workerSignal = signal;
+        return new Promise<unknown>((resolve) => {
           finishWorker = resolve;
-          signal?.addEventListener(
-            "abort",
-            () => reject(new Error("worker request cancelled")),
-            { once: true }
-          );
         });
       }),
       cancelRequest: vi.fn(async (requestId: string) => ({
@@ -871,28 +941,33 @@ describe("ToolExecutor release gates", () => {
       arguments: { modality: "image", conceptIds: ["concept-1"] }
     });
     await vi.waitFor(() => {
+      expect(finishWorker).toBeTypeOf("function");
       expect(jobs.list(brain.id)).toEqual([
         expect.objectContaining({ kind: "image", state: "running" })
       ]);
     });
+    const jobId = jobs.list(brain.id)[0]!.id;
 
     expect(executor.cancel(brain.id)).toBe(1);
+    await vi.waitFor(() => expect(engine.cancelRequest).toHaveBeenCalledExactlyOnceWith(jobId));
+    expect(workerSignal?.aborted).toBe(true);
+    expect(jobs.list(brain.id)[0]?.state).toBe("cancelling");
+    // Let the fake worker resolve its outstanding request after Main's Stop.
+    finishWorker!({ path: join(temporaryRoot, "late.png"), mimeType: "image/png" });
+
     const execution = await pendingExecution;
     expect(execution.state).toBe("failed");
     expect(execution.error).toMatch(/cancelled/i);
-    expect(engine.cancelRequest).toHaveBeenCalledWith(
-      expect.stringMatching(/^[a-f0-9-]{36}$/i)
-    );
+    expect(execution.output).toBeUndefined();
     expect(engine.interruptAndRestart).not.toHaveBeenCalled();
-
-    finishWorker?.({ artifactPath: join(temporaryRoot, "late.png") });
-    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(jobs.list(brain.id)[0]?.state).toBe("cancelled");
+    expect(jobs.list(brain.id)[0]?.output).toBeUndefined();
   });
 
   it("waits for imagination and returns the completed artifact to chat tools", async () => {
     const artifactPath = join(temporaryRoot, "finished.png");
     const engine = Object.assign(new EventEmitter(), {
+      awaitInlineArtifact: vi.fn(async () => false),
       request: vi.fn(async () => ({
         path: artifactPath,
         mimeType: "image/png",
@@ -913,7 +988,7 @@ describe("ToolExecutor release gates", () => {
       arguments: { modality: "image", conceptIds: ["concept-1"] }
     });
 
-    expect(execution.state).toBe("complete");
+    expect(execution.state, execution.error).toBe("complete");
     expect(execution.output).toMatchObject({
       state: "complete",
       artifactPath,
@@ -927,6 +1002,12 @@ describe("ToolExecutor release gates", () => {
       state: "complete",
       output: { path: artifactPath, mimeType: "image/png", seed: 41 }
     });
+    expect(engine.awaitInlineArtifact).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        brainId: brain.id, storagePath: repository.brainDirectory(brain.id)
+      }),
+      expect.any(AbortSignal)
+    );
     expect(engine.request).toHaveBeenCalledWith(
       "generate_modality",
       expect.objectContaining({ settings: { outputMode: "auto" } }),
@@ -943,6 +1024,7 @@ describe("ToolExecutor release gates", () => {
   it("keeps an unrelated runtime job active when another exact job is cancelled", async () => {
     const signals = new Map<string, AbortSignal>();
     const engine = Object.assign(new EventEmitter(), {
+      awaitInlineArtifact: vi.fn(async () => false),
       request: vi.fn((
         method: string,
         params: Record<string, unknown>,
@@ -1069,7 +1151,7 @@ describe("ToolExecutor release gates", () => {
     expect(result.state).toBe("failed");
     expect(result.error).toMatch(/cancelled/i);
 
-    const saved = await repository.get(brain.id);
+    const saved = await readAfterQueuedAudit();
     expect(saved.journal?.at(-1)?.summary).toBe("code.execute.run: failed.");
     expect(saved.traces.at(-1)).toMatchObject({
       input: "code.execute.run",

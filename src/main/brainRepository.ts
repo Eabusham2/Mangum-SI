@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { isSideChatForkId } from "../shared/sideChat";
 import { safeNapEvaluationPath, savedNapEvaluationFiles } from "./napEvaluationArchive";
 import type { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
@@ -9,14 +10,15 @@ import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BrainCloneCustody, BrainCloneTargetExistsError, requireBrainCloneHandle, type BrainCloneHandle,
   type BrainCloneRemovalIntent, type BrainCloneRemovalProof } from "./brainCloneCustody";
-import { constants as fsConstants, createReadStream } from "node:fs";
+import { constants as fsConstants, createReadStream, lstatSync, realpathSync, renameSync, type BigIntStats } from "node:fs";
 import { savedConceptIdViewFiles, validateConceptIdViewFile } from "./conceptIdViewFiles";
 import { verifyPackedConnectionCompanions } from "./packedConnectionIntegrity";
 import { assertSavedInferenceSidecarReady } from "./inferenceSidecarStatus";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { verifyConnectedNativeOrigin } from "./fullMergeHost";
-import { brainArchitectureChoice } from "../shared/brainArchitecture";
-import { nativeExecutionFiles, safeNativeExecutionPath, snapshotNativeExecution, hasPassiveNativeExecutionHistory } from "./executionCheckpointPortability";
+import { brainArchitectureChoice, MINI_RUNTIME_UNAVAILABLE, requireNoMiniRuntimeEvidence } from "../shared/brainArchitecture";
+import { miniBpwForArchitecture } from "../shared/miniBpw";
+import { nativeExecutionFiles, safeNativeExecutionPath, snapshotNativeExecution, hasPassiveNativeExecutionHistory, type NativeExecutionArchive } from "./executionCheckpointPortability";
 import { omitNativeJsonObjectMember } from "./nativeJsonValues";
 import { connectedExecutionEntries, connectedMetadataWithoutAgentTurn, requireInheritedAgentSpawnFrontier,
   rewriteConnectedAgentChildQueue } from "./connectedExecutionPortability";
@@ -43,7 +45,8 @@ import { mergePluginRuntimeWorkspace } from "./pluginRuntimePortability";
 import { mergeSparseSubstrateTransferWorkspace } from "./sparseSubstrateTransferPortability";
 import { mergePanelReceiptWorkspace } from "./pluginPanelReceiptPortability";
 import { projectMcpAppAction } from "./mcpAppPresentation";
-import type { FullMergeAssemblyInput } from "./fullBrainMerge";
+import { assertFullMergeOriginSeeding, fullMergeTargetDirectory, withMiniMergeSqliteReadImage, type FullMergeAssemblyInput } from "./fullBrainMerge";
+import { requireSoloMiniMergeParentConfig } from "./fullMergeArchitecture";
 import {
   collectConnectedArchive, connectedArchiveSources, materializeConnectedArchive,
   readConnectedArchive, readConnectedArchiveDirectory, saveConnectedArchive,
@@ -58,6 +61,7 @@ import {
   mkdir,
   mkdtemp,
   open,
+  opendir,
   readFile,
   readdir,
   realpath,
@@ -73,6 +77,20 @@ import { basename, dirname, join, resolve } from "node:path";
 import { validateNativeArchitectureDescriptor } from "./nativeCoreInventory";
 import { validateStandardNativeArchitectureDescriptor } from "./standardNativeArchitecture";
 import { validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
+import { validateMiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
+import { miniConnectedImmediateMergeParents, readSavedMiniConnectedBirthCheckpoint, readSavedMiniConnectedExecutionManifest, readSavedMiniConnectedLearnedSelection, readSavedMiniConnectedRootStamp, readSavedMiniConnectedSource, stageSavedMiniConnectedBirthCheckpoint,
+  stageSavedMiniConnectedAgentForkCheckpoint, stageSavedMiniConnectedCheckpoint, stageSavedMiniConnectedPausedRecovery, stageSavedMiniConnectedLearnedReturn, verifySavedMiniConnectedReboundPair, type MiniConnectedNativeArchitectureDescriptor,
+  type MiniConnectedPausedSelection, type SavedMiniConnectedLearnedSelection, type SavedMiniConnectedReboundPair, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
+import { validateMiniConnectedOmniArchive, writeMiniConnectedOmniArchive } from "./miniConnectedOmniArchive";
+import { classifyLocalMiniConnectedPause, requirePortableMiniConnectedPause, requireQuiescentMiniConnectedHistory } from "./miniConnectedHistoricalExecution";
+import { captureMiniConnectedBirthHost, MINI_CONNECTED_BIRTH_HOST_DIRECTORY, readMiniConnectedBirthHost } from "./miniConnectedBirthHost";
+import { stageMiniConnectedHostRekey, type MiniConnectedHostLedgerPaths } from "./miniConnectedHostRekey";
+import { planMiniConnectedForkLearnedDelta, readMiniConnectedForkBaseline, writeMiniConnectedForkBaseline } from "./miniConnectedForkBaseline";
+import { installStagedMiniConnectedLearnedReturn, MiniConnectedLearnedReturnPublicationUncertain } from "./miniConnectedLearnedReturnInstall";
+import { shapeMiniConnectedRekeyDocuments, type MiniConnectedForkControllerLineage } from "./miniConnectedOuterRekey";
+import { readSavedMiniArchiveJournal, rebindMiniCopiedIdentity } from "./miniOmniArchive";
+import { assertMiniArchiveBirth, miniArchiveClaimsBuiltOrigin } from "./miniOmniArchiveBirth";
+import { readSavedMiniRuntimeShapeFromPaths, type SavedMiniRuntimeShape } from "./savedRuntimeShape";
 import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
 import { basicConnectedSavedInventory } from "./basicConnectedSavedInventory";
 import { assertBasicConnectedBirthData, verifyBasicConnectedRoleFile } from "./basicCheckpoint";
@@ -116,6 +134,7 @@ import {
 } from "../shared/types";
 import {
   BrainActivityLedger,
+  connectedMiniWebQuarantineId,
   parseJournalExport,
   parseTrainingSourceExport,
   trainingSourceEvidenceFingerprint
@@ -131,7 +150,7 @@ import {
   type StreamingZipSource
 } from "./streamingZip";
 import { withBrainWrite } from "./brainWriteCoordinator";
-import { assertResourceConfiguration, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
+import { assertResourceConfiguration, requireOutputRamOnlyConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { verifyPortableReplaySqlite } from "./portableReplayIntegrity";
 import { validatePortableWorkingActivity, validatePortableWorkingActivityMetadata } from "./portableWorkingActivity";
 import {
@@ -159,6 +178,19 @@ import {
   type ToolPermissionSnapshot
 } from "./toolPermissionStore";
 import { ChatOutputDocumentRead } from "./chatOutputDocumentRead";
+import type { ChatOutputReceiveSource } from "./chatOutputReceive";
+import { ConnectedMiniCommittedChatReceiptProof, selectedMiniEffectFreeRecovery, selectedMiniVisualRequiresExplicitResume,
+  withSelectedMiniFileIngestReceipt, withSelectedMiniTeachFactReceipt,
+  withSelectedMiniIdleSpeech, type ConnectedMiniFileIngestProof, type ConnectedMiniFileIngestTarget,
+  type ConnectedMiniIdleSpeechProof, withSelectedMiniParserMediaReceipt, type ConnectedMiniParserMediaTarget,
+  type ConnectedMiniParserMediaProof } from "./chatOutputCustody";
+import { connectedMiniFileEncodeProfiles, connectedMiniFileProfile, connectedMiniStockMediaProfile,
+  type ConnectedMiniFileKind, type ConnectedMiniWebSource } from "./miniConnectedFileEncode";
+import { connectedMiniParserMediaTraceId } from "./miniConnectedParserMedia";
+import type { CrawlSourceLease } from "./crawlSourceLease";
+import { requireDiskWrite } from "./diskSpace";
+import type { ChatResult } from "../shared/types";
+import type { TeachFactReceipt, TeachFactRequest, TeachFactResult } from "../shared/teaching";
 import type {
   PluginPortabilityDeclaration,
   PluginPortabilityExport,
@@ -172,11 +204,12 @@ import { mergeReplayWorkspace } from "./imaginationAssemblyWorkspace";
 import { adoptWholeBrainCatalog, collectWholeBrainCatalog, collectWholeBrainCatalogLineage,
   safeWholeBrainCatalogPath, readWholeBrainCatalogMetadata, type WholeBrainCatalogAdoption,
   admitWholeBrainCatalogMemory, type WholeBrainCatalogFile, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
-import { OMNI_BUNDLE_VERSION, OMNI_BUNDLE_REQUIRED_FEATURES, ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE, BASIC_NATIVE_MSS_REQUIRED_FEATURE, PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE, assertOmniBundleFeatures,
+import { OMNI_BUNDLE_VERSION, OMNI_BUNDLE_REQUIRED_FEATURES, ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE, BASIC_NATIVE_MSS_REQUIRED_FEATURE, MINI_NATIVE_MSS_REQUIRED_FEATURE,
+  NATIVE_CONNECTED_MINI_GRAPH_REQUIRED_FEATURE, PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE, assertOmniBundleFeatures,
   collectWholeBrainCatalogArchive, validateWholeBrainCatalogArchive, rewriteNativeCatalogFields } from "./wholeBrainCatalogArchive";
 import { captureMcpTaskCustody, mcpTaskCustodyFiles, mergeMcpTaskCustody, safeMcpTaskCustodyPath,
   type McpTaskCustodyOptions } from "./mcpTaskCustody";
-import { MCP_TASK_DIRECTORY } from "./mcpTaskStore";
+import { MCP_TASK_DIRECTORY, withMcpTaskSnapshot } from "./mcpTaskStore";
 import { captureMcpTaskArchive, validateMcpTaskArchive, hasMcpTaskArchivePayload,
   validateEmbeddedMcpTaskSources, MCP_TASK_CUSTODY_REQUIRED_FEATURE } from "./mcpTaskArchive";
 import { API_TEACHER_MEDIA_REQUIRED_FEATURE, type ApiTeacherMediaIo } from "./apiTeacherMedia";
@@ -191,6 +224,21 @@ import { readUltraPersistedForestCensus, ultraPersistedCensusSource } from "./ul
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const BUNDLE_FORMAT = "omni-brain";
+const localBlobCustody = new Map<string, Promise<void>>();
+
+/** Keep collection out of a reference archive's store/lease commit window. */
+async function withLocalBlobCustody<T>(root: string, work: () => Promise<T>): Promise<T> {
+  const key = await realpath(root), prior = localBlobCustody.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; }), tail = prior.then(() => held);
+  localBlobCustody.set(key, tail);
+  await prior;
+  try { return await work(); }
+  finally {
+    release();
+    if (localBlobCustody.get(key) === tail) localBlobCustody.delete(key);
+  }
+}
 const BUNDLE_VERSION = OMNI_BUNDLE_VERSION;
 /** Must remain identical to engine/omni_core/vsa.py's store format. */
 export const SUBSTRATE_STORE_FORMAT = "omni-substrate-shards";
@@ -199,6 +247,7 @@ const READABLE_SUBSTRATE_STORE_VERSIONS = new Set([1, 2, 3]);
 export const MUTABLE_STATE_STORE_FORMAT = "omni-mutable-state";
 const STABLE_RELEASE_FORMAT = "stable-1.0";
 const BETA_REVIEW_FILE = ".stable-v1-beta-review.json";
+const MINI_OMNI_QUANTIZATION = "native-mini-littlebit-f16";
 
 interface OmniManifest {
   format: typeof BUNDLE_FORMAT;
@@ -217,7 +266,7 @@ interface OmniManifest {
   engineMaterialized: boolean;
   memoryRecipe: string;
   rawEpisodesPresent: boolean;
-  quantization: "ternary-effective" | "native-ultra26" | "native-basic-radix3-g128-f16";
+  quantization: "ternary-effective" | "native-ultra26" | "native-basic-radix3-g128-f16" | typeof MINI_OMNI_QUANTIZATION;
   nativeUltra?: NativeUltraArchiveDeclaration;
   conversationProjection: {
     historyIncluded: boolean;
@@ -266,6 +315,9 @@ interface OmniManifest {
 
 interface SavedSnapshotSummary extends BrainSnapshotSummary {
   savedContinuation?: { version: 1; componentPaths: string[] };
+  connectedMini?: { version: 1; metadataSha256: string; architectureSha256: string };
+  /** Only the untouched, newly copied Root can use this original closed marker. */
+  reboundMiniPause?: { version: 1; owner: string; copiedRootSha256: string; pausedRootSha256: string; manifestSha256: string };
   exportMissingPayloads?: string[];
 }
 
@@ -291,6 +343,11 @@ function isUltraConnectedSavedState(metadata: unknown): boolean {
 function isBasicSavedState(metadata: unknown): boolean {
   return isRecord(metadata) && isRecord(metadata.config) && isRecord(metadata.config.native_architecture) &&
     (metadata.config.native_architecture.formatVersion === 6 || metadata.config.native_architecture.formatVersion === 7);
+}
+
+function isMiniArchiveState(metadata: unknown): boolean {
+  return isRecord(metadata) && (Object.hasOwn(metadata, "mini_application_checkpoint") ||
+    isRecord(metadata.config) && isRecord(metadata.config.native_architecture) && metadata.config.native_architecture.formatVersion === 8);
 }
 
 function isConnectedBasicSavedState(metadata: unknown): boolean {
@@ -409,14 +466,21 @@ async function savedTreeFiles(directory: string): Promise<Map<string, string>> {
 }
 
 async function snapshotComponentHashes(base: string, summary: SavedSnapshotSummary,
-  catalogOptions: WholeBrainCatalogReadOptions = {}): Promise<string[]> {
+  catalogOptions: WholeBrainCatalogReadOptions = {}, expectedMiniArchitecture?: string): Promise<string[]> {
   const engine = join(base, "engine");
   const hashes: string[] = [];
   const metadataPath = join(engine, "brain.json");
   const taskCustody = await mcpTaskCustodyFiles(engine, catalogOptions);
-  if (await pathExists(metadataPath)) {
+  const materialized = await pathExists(metadataPath);
+  if (expectedMiniArchitecture && !materialized) throw new Error("Mini Recovery Point has no actual selected native journal.");
+  if (materialized) {
     const { raw: metadata, value: metadataValue } = await readWholeBrainCatalogMetadata(metadataPath, catalogOptions);
-    savedEngineState(metadata);
+    const mini = isMiniArchiveState(metadataValue) ? await readSavedMiniArchiveJournal({ boundaryDirectory: base, metadataPath,
+      stateDirectory: join(engine, "state") }, summary.brainId, catalogOptions) : undefined;
+    if (expectedMiniArchitecture && (mini?.descriptor.sha256 !== expectedMiniArchitecture || !summary.savedContinuation)) {
+      throw new Error("Mini Recovery Point differs from its owning archive's born native architecture or durable continuation.");
+    }
+    savedEngineState(metadata, mini);
     const state = metadataValue as Record<string, unknown>;
     if (state.brain_id !== summary.brainId) throw new Error("Recovery-point neural identity does not match its owner.");
     const appAudits = await savedAppObservationAuditFiles(state, engine);
@@ -435,11 +499,13 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
     for (const name of ["core.safetensors", "plasticity.safetensors"]) {
       const path = join(engine, name);
       if (await pathExists(path)) {
+        if (mini) throw new Error("Mini recovery point cannot include a legacy tensor mirror.");
         await assertSafeTensorsFile(path, `Recovery point ${name}`);
         hashes.push(await fileSha256(path));
       }
     }
     if (await pathExists(join(engine, "packed-ternary", "manifest.json"))) {
+      if (mini) throw new Error("Mini recovery point cannot include a legacy ternary mirror.");
       hashes.push((await inspectPackedTernaryDirectory(join(engine, "packed-ternary"), "Recovery point")).manifestSha256);
     }
     const native = isUltraSavedState(state);
@@ -531,6 +597,7 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
         throw new Error("Recovery-point operational journal differs from its committed declaration.");
       }
       const execution = await nativeExecutionFiles(engine, summary.brainId);
+      if (mini) assertMiniOmniExecutionArchive(state, execution);
       const declaredExecution = new Set(summary.savedContinuation.componentPaths.filter(path => path.startsWith("engine/.execution/")).map(path => path.slice(7)));
       if (execution.files.size !== declaredExecution.size || [...execution.files.keys()].some(path => !declaredExecution.has(path))) throw new Error("Recovery-point native execution differs from its committed declaration.");
       const workspace = await learningWorkspaceArchive(join(base, "learning-workspace"));
@@ -578,13 +645,17 @@ async function snapshotComponentHashes(base: string, summary: SavedSnapshotSumma
 }
 
 async function validateSavedSnapshot(base: string, id: string, brainId: string,
-  catalogOptions: McpTaskCustodyOptions = {}): Promise<{ summary: SavedSnapshotSummary; missingPayloads: string[]; mcpTasksPresent: boolean; embeddedTeacherMediaPresent: boolean }> {
+  catalogOptions: McpTaskCustodyOptions = {}, expectedMiniArchitecture?: string): Promise<{ summary: SavedSnapshotSummary; missingPayloads: string[]; mcpTasksPresent: boolean; embeddedTeacherMediaPresent: boolean }> {
   const [document, summaryText] = await Promise.all([readFile(`${base}.json`), readFile(`${base}.meta.json`, "utf8")]);
   const summary = JSON.parse(summaryText) as SavedSnapshotSummary;
   const brain = normalizeBrain(JSON.parse(document.toString("utf8")));
   if (summary.id !== id || summary.brainId !== brainId || brain.id !== brainId ||
     summary.checksum !== sha256(document)) throw new Error("Recovery-point document checksum or identity failed.");
-  const hashes = await snapshotComponentHashes(base, summary, catalogOptions);
+  if (expectedMiniArchitecture && (brain.config.nativeArchitecture?.formatVersion !== 8 ||
+      brain.config.nativeArchitecture.sha256 !== expectedMiniArchitecture || brain.config.architectureChoice !== "mini")) {
+    throw new Error("Mini Recovery Point document differs from the owning archive's born architecture.");
+  }
+  const hashes = await snapshotComponentHashes(base, summary, catalogOptions, expectedMiniArchitecture);
   if (summary.engineChecksum && summary.engineChecksum !== sha256(hashes.join(":"))) {
     throw new Error("Recovery-point neural and ledger checksum failed.");
   }
@@ -657,7 +728,7 @@ async function materializeCatalogFilesDirect(engine: string, files: Map<string, 
 }
 
 async function rekeySavedSnapshot(base: string, brainId: string, missingPayloads: string[],
-  catalogOptions: WholeBrainCatalogReadOptions = {}): Promise<void> {
+  catalogOptions: WholeBrainCatalogReadOptions = {}, extractedMiniBase?: string): Promise<void> {
   const summary = JSON.parse(await readFile(`${base}.meta.json`, "utf8")) as SavedSnapshotSummary;
   const document = JSON.parse(await readFile(`${base}.json`, "utf8")) as BrainDocument;
   const priorId = summary.brainId;
@@ -667,7 +738,11 @@ async function rekeySavedSnapshot(base: string, brainId: string, missingPayloads
   const enginePath = join(base, "engine", "brain.json");
   if (await pathExists(enginePath)) {
     const { raw, value: sourceMetadata } = await readWholeBrainCatalogMetadata(enginePath, catalogOptions);
-    const text = raw.toString("utf8"), rewrittenText = isBasicSavedState(sourceMetadata)
+    const miniJournal = extractedMiniBase && isMiniArchiveState(sourceMetadata) ? { boundaryDirectory: extractedMiniBase,
+      metadataPath: join(extractedMiniBase, "engine", "brain.json"), stateDirectory: join(extractedMiniBase, "engine", "state") } : undefined;
+    const text = raw.toString("utf8"), rewrittenText = miniJournal
+      ? await rebindMiniCopiedIdentity(miniJournal, join(base, "engine"), priorId, brainId, undefined, catalogOptions)
+      : isBasicSavedState(sourceMetadata)
       ? await rebindBasicCopiedIdentity(join(base, "engine"), join(base, "engine"), raw, brainId, undefined, catalogOptions)
       : rewriteNativeIdentity(text, brainId);
     const rewrittenMetadata = JSON.parse(rewrittenText) as unknown;
@@ -682,7 +757,7 @@ async function rekeySavedSnapshot(base: string, brainId: string, missingPayloads
       await atomicWrite(enginePath, rewriteNativeCatalogFields(rewrittenText, catalog.metadata));
       if (await pathExists(temporary)) {
         const copied = await snapshotNativeExecution(join(base, "engine"), join(base, "engine"), {
-          sourceBrainId: priorId, targetBrainId: brainId, metadataPath: temporary
+          sourceBrainId: priorId, targetBrainId: brainId, metadataPath: temporary, ...(miniJournal ? { miniJournal } : {})
         });
         if (summary.savedContinuation) summary.savedContinuation.componentPaths = [
           ...summary.savedContinuation.componentPaths.filter(path => !path.startsWith("engine/.execution/")),
@@ -2161,7 +2236,7 @@ async function validateExtractedMutableStateSnapshot(
   return expected;
 }
 
-function savedEngineState(contents: Buffer): Uint8Array {
+function savedEngineState(contents: Buffer, mini?: SavedMiniRuntimeShape): Uint8Array {
   let state: unknown;
   try {
     state = JSON.parse(contents.toString("utf8"));
@@ -2174,7 +2249,8 @@ function savedEngineState(contents: Buffer): Uint8Array {
       "Incompatible OmniCortex beta engine; stable v1 bundles require stable neural state."
     );
   }
-  assertNativeOmniEngineState(state, "Exported neural state");
+  if (mini) assertMiniOmniEngineState(contents, state, "Exported neural state", mini);
+  else assertNativeOmniEngineState(state, "Exported neural state");
   if (
     (state.pending_chat_slow_learning !== undefined &&
       !Array.isArray(state.pending_chat_slow_learning)) ||
@@ -2438,8 +2514,25 @@ function roundedSafeNonnegativeInteger(value: unknown): number {
     : 0;
 }
 
-function normalizeConfig(value: unknown): BrainConfig {
+function connectedMiniConfig(value: unknown): boolean {
+  return isRecord(value) && isRecord(value.nativeArchitecture) && value.nativeArchitecture.formatVersion === 9;
+}
+
+function normalizeConfig(value: unknown, miniSource?: SavedMiniConnectedSource): BrainConfig {
   const config = isRecord(value) ? value : {};
+  if (isRecord(config.native_architecture) && (config.native_architecture.formatVersion === 9 || config.native_architecture.format_version === 9) ||
+      isRecord(config.nativeArchitecture) && config.nativeArchitecture.format_version === 9 ||
+      connectedMiniConfig(config) && miniSource === undefined) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+  if (miniSource) {
+    if (!connectedMiniConfig(config) || config.architectureChoice !== "mini" || Object.hasOwn(config, "native_architecture") ||
+        Object.hasOwn(config, "architecture_choice") ||
+        canonicalJson(config.nativeArchitecture) !== canonicalJson(miniSource.descriptor)) {
+      throw new Error("Connected Mini outer document differs from the actual selected format-9 descriptor.");
+    }
+    if (config.workingMemorySlots !== miniSource.workingMemorySlots || config.contextWindowTokens !== miniSource.contextWindowTokens) {
+      throw new Error("Connected Mini outer document differs from the exact saved workspace and context.");
+    }
+  }
   const merged = { ...DEFAULT_CONFIG } as BrainConfig;
   for (const key of Object.keys(DEFAULT_CONFIG)) {
     if (config[key] !== undefined) {
@@ -2534,7 +2627,9 @@ function normalizeConfig(value: unknown): BrainConfig {
       ? merged.workingMemorySlots
       : DEFAULT_CONFIG.workingMemorySlots;
   if (config.nativeArchitecture !== undefined) {
-    const descriptor = isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 7
+    const descriptor = miniSource ? miniSource.descriptor : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 8
+      ? validateMiniNativeArchitectureDescriptor(config.nativeArchitecture)
+      : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 7
       ? validateBasicConnectedArchitectureDescriptor(config.nativeArchitecture)
       : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 6
       ? validateBasicNativeArchitectureDescriptor(config.nativeArchitecture)
@@ -2545,10 +2640,15 @@ function normalizeConfig(value: unknown): BrainConfig {
         : isRecord(config.nativeArchitecture) && config.nativeArchitecture.formatVersion === 5
           ? validateStandardNativeArchitectureDescriptor(config.nativeArchitecture)
           : validateNativeArchitectureDescriptor(config.nativeArchitecture);
-    if (descriptor.formatVersion !== 6 && descriptor.formatVersion !== 7 && descriptor.shape.workingMemoryItems !== merged.workingMemorySlots) {
+    if (descriptor.formatVersion !== 6 && descriptor.formatVersion !== 7 && descriptor.formatVersion !== 9 &&
+        descriptor.shape.workingMemoryItems !== merged.workingMemorySlots) {
       throw new Error("Saved native architecture does not match its neural workspace shape.");
     }
     merged.nativeArchitecture = descriptor;
+    if (descriptor.formatVersion === 8 || descriptor.formatVersion === 9) {
+      if (config.architectureChoice !== undefined && config.architectureChoice !== "mini") throw new Error("Saved Mini architecture cannot change through configuration choices.");
+      merged.architectureChoice = "mini";
+    }
     if (descriptor.formatVersion === 6 || descriptor.formatVersion === 7) {
       if (config.architectureChoice !== undefined && config.architectureChoice !== "basic") throw new Error("Saved Basic architecture cannot change through configuration choices.");
       merged.architectureChoice = "basic";
@@ -2721,6 +2821,10 @@ async function readEngineBrainProvenance(
     const info = await lstat(metadataPath);
     if (!info.isFile() || info.isSymbolicLink()) return undefined;
     const metadata = JSON.parse(await readFile(metadataPath, "utf8")) as unknown;
+    if (isRecord(metadata) && metadata.format === "omni-mini-connected-engine") {
+      connected = true;
+      throw new Error("Connected Mini needs its actual selected format-9 outer descriptor.");
+    }
     if (!isRecord(metadata) || metadata.brain_id !== expectedBrainId) return undefined;
     if (metadata.connected_regions !== undefined) {
       connected = true;
@@ -2810,12 +2914,15 @@ function normalizedActivitySummary(value: unknown): BrainActivityLedgerSummary |
   };
 }
 
-function normalizeBrain(value: unknown): BrainDocument {
+function normalizeBrain(value: unknown, miniSource?: SavedMiniConnectedSource): BrainDocument {
   if (!isRecord(value)) throw new Error("The bundle does not contain a brain document.");
   if (value.releaseFormat !== STABLE_RELEASE_FORMAT) {
     throw new Error("Incompatible Omni AGI Studio beta brain; create or import a stable v1 brain.");
   }
   const id = requireSafeId(String(value.id ?? ""));
+  if (miniSource && (value.id !== miniSource.brainId || !isRecord(value.readiness) || value.readiness.state !== "ready")) {
+    throw new Error("Connected Mini requires its own existing ready outer document.");
+  }
   const now = new Date().toISOString();
   const lineageValue = isRecord(value.lineage) ? value.lineage : {};
   const countersValue = isRecord(value.counters) ? value.counters : {};
@@ -2872,6 +2979,7 @@ function normalizeBrain(value: unknown): BrainDocument {
   const recoveryFoundation = isRecord(readinessRecoveryValue?.foundation)
     ? readinessRecoveryValue.foundation
     : undefined;
+  const basicBirth = recoveryFoundation?.basicBirthArchitectureSha256;
   const recoveryResources = Array.isArray(readinessRecoveryValue?.resources)
     ? readinessRecoveryValue.resources
     : undefined;
@@ -2886,6 +2994,7 @@ function normalizeBrain(value: unknown): BrainDocument {
     ) &&
     recoveryFoundation.origin === "ground-up" &&
     !Object.hasOwn(recoveryFoundation, "foundationModelId") &&
+    (basicBirth === undefined || (typeof basicBirth === "string" && /^[a-f0-9]{64}$/.test(basicBirth))) &&
     recoveryResources &&
     recoveryResources.every((resource) =>
       isRecord(resource) &&
@@ -2901,7 +3010,8 @@ function normalizeBrain(value: unknown): BrainDocument {
           foundation: {
             hardwareTier: recoveryFoundation.hardwareTier as "micro" | "personal" | "gpu" | "workstation",
             modalities: [...new Set(recoveryFoundation.modalities.map(String))] as Array<"vision" | "image" | "audio" | "video">,
-            origin: "ground-up" as const
+            origin: "ground-up" as const,
+            ...(basicBirth === undefined ? {} : { basicBirthArchitectureSha256: basicBirth })
           },
           resources: recoveryResources.map((resource) =>
             resource.kind === "selection"
@@ -2965,7 +3075,7 @@ function normalizeBrain(value: unknown): BrainDocument {
           : id,
       generation: Math.max(0, Math.round(boundNumber(lineageValue.generation, 0, 0, 1_000_000)))
     },
-    config: normalizeConfig(value.config),
+    config: normalizeConfig(value.config, miniSource),
     concepts: isRecord(value.concepts) ? (value.concepts as BrainDocument["concepts"]) : {},
     synapses: isRecord(value.synapses) ? (value.synapses as BrainDocument["synapses"]) : {},
     ideas: Array.isArray(value.ideas) ? (value.ideas as BrainDocument["ideas"]) : [],
@@ -3063,6 +3173,53 @@ function assertUiNeuralOriginIdentity(originBrain: BrainDocument, originEngine: 
 
 /** Reject imported weights from every non-native origin before installing files. */
 export function assertNativeOmniEngineState(value: unknown, label: string): void {
+  requireNoMiniRuntimeEvidence(value);
+  if (isMiniArchiveState(value)) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+  assertGroundUpOmniEngineState(value, label);
+}
+
+/** Private full merge only; normal import never accepts this as its proof. */
+export function assertSoloMiniFullMergeParent(value: unknown, label: string): void {
+  if (!isRecord(value) || !isMiniArchiveState(value) || value.packed_ternary_manifest != null ||
+      value.connected_regions != null || value.ultra_connected != null || value.basicNativeDomain != null) {
+    throw new Error(`${label} must be an original solo Mini saved state.`);
+  }
+  requireSoloMiniMergeParentConfig(value.config);
+  assertGroundUpOmniEngineState(value, label);
+}
+
+function assertMiniOmniEngineState(contents: Buffer, value: unknown, label: string, proof: SavedMiniRuntimeShape): void {
+  if (!isRecord(value) || !isRecord(value.config) || !isMiniArchiveState(value) || value.brain_id !== proof.brainId ||
+      sha256(contents) !== proof.metadataSha256 || value.packed_ternary_manifest != null ||
+      value.basicNativeDomain != null || value.ultra_connected != null ||
+      isRecord(value.substrate) && value.substrate.persistence != null) {
+    throw new Error(`${label} does not describe its checked native Mini MSS role/owner closure.`);
+  }
+  assertGroundUpOmniEngineState(value, label);
+}
+
+function assertMiniOmniArchitecture(current: SavedMiniRuntimeShape, origin: SavedMiniRuntimeShape,
+  currentBrain: BrainDocument, originBrain: BrainDocument): void {
+  if (current.brainId !== currentBrain.id || origin.brainId !== originBrain.id ||
+      current.descriptor.sha256 !== origin.descriptor.sha256 || origin.currentContextTokens !== origin.descriptor.shape.maxSequenceLength ||
+      [currentBrain, originBrain].some(brain => brain.config.architectureChoice !== "mini" || brain.config.nativeArchitecture?.formatVersion !== 8 ||
+        brain.config.nativeArchitecture.sha256 !== origin.descriptor.sha256)) {
+    throw new Error("Mini archive current and immutable origins do not share their authenticated born architecture.");
+  }
+}
+
+function assertMiniOmniExecutionArchive(state: unknown, execution: NativeExecutionArchive): boolean {
+  const root = isRecord(state) ? state.native_execution : undefined;
+  if (root != null && (!isRecord(root) || !execution.ordinaryRoot || root.brainId !== execution.ordinaryRoot.brainId ||
+      root.checkpointId !== execution.ordinaryRoot.checkpointId)) {
+    throw new Error("The selected Mini Root has no exact native execution capsule closure.");
+  }
+  const active = execution.active;
+  return active !== undefined && execution.manifests.some(item => item.name === `.execution/${active.checkpointId}/m-${active.manifestSha256}.json` &&
+    item.value.status === "suspended");
+}
+
+function assertGroundUpOmniEngineState(value: unknown, label: string): void {
   const state = isRecord(value) ? value : undefined;
   const config = isRecord(state?.config) ? state.config : undefined;
   const runtime = isRecord(state?.runtime_card) ? state.runtime_card : undefined;
@@ -3576,7 +3733,50 @@ export function requireRepositoryAgentDataInstallation(value: unknown): asserts 
     throw new Error("Agent data accounting requires its actual privately issued Repository installation.");
 }
 
+export interface MiniConnectedIdentityStageInput {
+  readonly repositoryRoot: string;
+  readonly currentDirectory: string;
+  readonly originDirectory: string;
+  readonly storageDirectory: string;
+  readonly sourceBrainId: string;
+  readonly brainId: string;
+  readonly sourceCurrentRootSha256: string;
+  readonly sourceOriginRootSha256: string;
+  readonly sourcePause?: MiniConnectedPausedSelection;
+  readonly originalDescriptor: MiniConnectedNativeArchitectureDescriptor;
+  readonly config: BrainConfig;
+  readonly signal?: AbortSignal;
+  readonly admit?: WholeBrainCatalogReadOptions["admit"];
+}
+export type MiniConnectedIdentityStager = (input: MiniConnectedIdentityStageInput) => Promise<SavedMiniConnectedReboundPair>;
+
+interface MiniConnectedIdentitySelection {
+  readonly directory: string;
+  readonly document: BrainDocument;
+  readonly rootSha256: string;
+  readonly ledgers: MiniConnectedHostLedgerPaths;
+  readonly ledgerSha256?: readonly [string, string];
+  readonly assetReceipt?: (path: string) => { bytes: number; sha256: string } | undefined;
+}
+interface MiniConnectedIdentitySeed {
+  readonly current: MiniConnectedIdentitySelection;
+  readonly origin: MiniConnectedIdentitySelection;
+  readonly descriptor: MiniConnectedNativeArchitectureDescriptor;
+  readonly workspace?: Awaited<ReturnType<typeof learningWorkspaceArchive>>;
+  readonly recoveryPoints?: Readonly<{ directory: string; files: Readonly<Record<string, { bytes: number; sha256: string }>> }>;
+  readonly live?: true;
+  readonly forkPolicy?: ReturnType<ToolPermissionStore["captureInstalledForkPolicy"]>;
+  readonly controllingParent?: MiniConnectedForkControllerLineage;
+  readonly agentFork?: Readonly<{ rootSha256: string; checkpointId: string; manifestSha256: string }>;
+  readonly requireCurrent: () => Promise<void>;
+}
+
 export class BrainRepository {
+  private miniConnectedIdentityStager?: MiniConnectedIdentityStager;
+  private readonly connectedMiniReadSources = new WeakMap<BrainDocument, SavedMiniConnectedSource>();
+  private readonly connectedMiniImageOwners = new WeakMap<BrainDocument, Readonly<{ bytes: number; sha256: string; stat: BigIntStats }>>();
+  private readonly issuedConnectedMiniReadSources = new WeakSet<SavedMiniConnectedSource>();
+  private readonly connectedMiniOutputDocuments = new WeakMap<BrainDocument, ChatOutputReceiveSource>();
   private readonly agentDataInstallations = new Map<string, RepositoryAgentDataInstallation>();
   requireAgentDataInstallation(installation: RepositoryAgentDataInstallation): void {
     requireRepositoryAgentDataInstallation(installation);
@@ -3795,6 +3995,13 @@ export class BrainRepository {
     this.ultraPortability = transport;
   }
 
+  /** Only Main attaches its dedicated stage-only actor; saved data cannot. */
+  attachMiniConnectedIdentityStager(stage: MiniConnectedIdentityStager): void {
+    if (typeof stage !== "function" || this.miniConnectedIdentityStager && this.miniConnectedIdentityStager !== stage)
+      throw new Error("Connected Mini identity staging needs its original attached Main actor.");
+    this.miniConnectedIdentityStager = stage;
+  }
+
   /** Trusted Main injection, not a saved setting or imported access token. */
   configurePendingMediaDataAccess(authority: SpillPoolAuthority): void {
     this.pendingMediaData = requireSpillPoolAuthority(authority);
@@ -3903,9 +4110,9 @@ export class BrainRepository {
     // pre-store policy. Once the installation-private store exists, read()
     // ignores this projection, so later neural/snapshot bytes can never regain
     // authority. External imports/full merges establish policy explicitly.
-    const savedProjection = this.hostPolicyOptions.bootstrapToolPermissions === false ? DEFAULT_TOOL_PERMISSIONS : bootstrap ?? normalizeBrain(
-      JSON.parse(await readFile(documentPath, "utf8"))
-    ).toolPermissions ?? DEFAULT_TOOL_PERMISSIONS;
+    const savedProjection = this.hostPolicyOptions.bootstrapToolPermissions === false ? DEFAULT_TOOL_PERMISSIONS
+      : bootstrap ?? (await this.readExistingBrainDocument(id, documentPath, await readFile(documentPath, "utf8"))).toolPermissions
+        ?? DEFAULT_TOOL_PERMISSIONS;
     return this.toolPermissionStore.read(
       id,
       savedProjection
@@ -4365,6 +4572,30 @@ export class BrainRepository {
     );
   }
 
+  private async existingReferencedBundleHashes(destination: string): Promise<string[]> {
+    const path = join(this.root, ".blob-leases", `${sha256(resolve(destination))}.json`);
+    if (!await pathExists(path)) return [];
+    const { value } = await readWholeBrainCatalogMetadata(path, this.catalogReadOptions());
+    if (!isRecord(value) || value.format !== "omni-local-blob-lease" || value.formatVersion !== 1 ||
+        value.bundlePath !== resolve(destination) || !Array.isArray(value.hashes) ||
+        value.hashes.some((hash: unknown) => typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash))) {
+      throw new Error("Cannot replace an archive with an unverified existing local blob lease.");
+    }
+    return value.hashes as string[];
+  }
+
+  private async resolveConnectedMiniReference(receipt: { sha256: string; bytes: number }): Promise<string> {
+    if (!/^[a-f0-9]{64}$/.test(receipt.sha256) || !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
+      throw new Error("Connected Mini local blob receipt is invalid.");
+    const requested = join(this.root, ".blobs"), owner = await lstat(requested);
+    if (!owner.isDirectory()) throw new Error("Connected Mini local blob store is not an owned directory.");
+    const root = await realpath(requested), path = join(root, receipt.sha256);
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    if (!info?.isFile() || info.size !== receipt.bytes || await realpath(path) !== path)
+      throw new Error(`Connected Mini local blob is unavailable or changed: ${receipt.sha256}.`);
+    return path;
+  }
+
   private async activeLeaseHashes(): Promise<Set<string> | undefined> {
     const protectedHashes = new Set<string>();
     const leaseRoot = join(this.root, ".blob-leases");
@@ -4406,6 +4637,10 @@ export class BrainRepository {
     removedSharedBlobs: number;
     reclaimedBytes: number;
   }> {
+    return withLocalBlobCustody(this.root, () => this.collectUnreferencedBlobsUnlocked());
+  }
+
+  private async collectUnreferencedBlobsUnlocked(): Promise<{ removedSharedBlobs: number; reclaimedBytes: number }> {
     const protectedHashes = await this.activeLeaseHashes();
     if (!protectedHashes) return { removedSharedBlobs: 0, reclaimedBytes: 0 };
 
@@ -5025,6 +5260,7 @@ export class BrainRepository {
       await this.cloneUltraEngineState(sourceBrainId, targetBrainId, targetName, sourceMetadata, operation, agentFork);
       return true;
     }
+    const nativeMini = isMiniArchiveState(sourceMetadata);
     const metadata = clone(sourceMetadata);
     metadata.brain_id = targetBrainId;
     metadata.name = targetName;
@@ -5052,6 +5288,15 @@ export class BrainRepository {
       : sourceMetadata;
     if (!isRecord(originMetadata)) {
       throw new Error("The source verified origin metadata is invalid.");
+    }
+    if (nativeMini) {
+      const origin = await readSavedMiniRuntimeShapeFromPaths({ boundaryDirectory: this.brainDirectory(sourceBrainId),
+        metadataPath: join(originSourceEngine, "brain.json"), stateDirectory: join(originSourceEngine, "state") },
+        String(originMetadata.brain_id), this.catalogReadOptions(operation?.signal));
+      const config = isRecord(sourceMetadata.config) ? sourceMetadata.config : {};
+      if (!isRecord(config.native_architecture) || origin.descriptor.sha256 !== config.native_architecture.sha256) {
+        throw new Error("Mini fork needs its matching native ancestral origin.");
+      }
     }
     if (await pathExists(finalTargetEngine)) {
       throw new Error("The target neural engine already exists.");
@@ -5130,7 +5375,7 @@ export class BrainRepository {
       }
     }
 
-    for (const name of ["core.safetensors", "plasticity.safetensors"] as const) {
+    for (const name of nativeMini ? [] : ["core.safetensors", "plasticity.safetensors"] as const) {
       const sourcePath = join(sourceEngine, name);
       if (!(await pathExists(sourcePath))) continue;
       await addPath(
@@ -5161,12 +5406,12 @@ export class BrainRepository {
       }
       return true;
     };
-    const livePacked = await addPacked(
+    const livePacked = !nativeMini && await addPacked(
       join(sourceEngine, "packed-ternary"),
       join(targetEngine, "packed-ternary"),
       "current packed ternary"
     );
-    const originPacked = await addPacked(
+    const originPacked = !nativeMini && await addPacked(
       join(originSourceEngine, "packed-ternary"),
       join(targetOrigin, "packed-ternary"),
       "origin packed ternary"
@@ -5387,10 +5632,9 @@ export class BrainRepository {
         if (material.shareable === false) {
           await operation?.checkDisk(this.root, material.bytes);
           if (material.sourcePath) {
-            await copyMutableFileIsolated(
-              material.sourcePath,
-              material.destination
-            );
+            if (nativeMini && basename(material.destination) === "replay.sqlite3") {
+              await snapshotSavedSqlite(material.sourcePath, material.destination, operation);
+            } else await copyMutableFileIsolated(material.sourcePath, material.destination);
           } else {
             await writeMutableFileIsolated(
               material.destination,
@@ -5440,9 +5684,20 @@ export class BrainRepository {
         const info = await lstat(neuralConversationPath);
         await operation?.checkDisk(this.root, info.size);
         const targetConversation = join(targetEngine, "conversation.sqlite3");
-        await copyFile(neuralConversationPath, targetConversation);
+        if (nativeMini) await snapshotSavedSqlite(neuralConversationPath, targetConversation, operation);
+        else await copyFile(neuralConversationPath, targetConversation);
         rekeyNeuralConversationLedger(targetConversation, targetBrainId);
         validateNeuralConversationLedger(targetConversation, targetBrainId);
+      }
+      if (nativeMini) {
+        for (const [source, target, state] of [[sourceEngine, targetEngine, sourceMetadata],
+          [originSourceEngine, targetOrigin, originMetadata]] as const) {
+          const pages = join(source, "state", "working-memory.sqlite3"), copied = join(target, "state", "working-memory.sqlite3");
+          if (await pathExists(pages)) {
+            await snapshotSavedSqlite(pages, copied, operation);
+            validateSavedWorkingPages(copied, state);
+          } else validateSavedWorkingPages(undefined, state);
+        }
       }
       if (livePacked) {
         await inspectPackedTernaryDirectory(
@@ -5463,6 +5718,14 @@ export class BrainRepository {
       if (isBasicSavedState(sourceMetadata)) {
         const rebound = await rebindBasicCopiedIdentity(sourceEngine, targetEngine, sourceMetadataBytes, targetBrainId, targetName,
           { ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); } });
+        currentMetadataBytes = Buffer.from(rewriteNativeCatalogFields(rebound, metadata));
+        Object.assign(metadata, JSON.parse(currentMetadataBytes.toString("utf8")));
+      } else if (nativeMini) {
+        const rebound = await rebindMiniCopiedIdentity({ boundaryDirectory: this.brainDirectory(sourceBrainId),
+          metadataPath, stateDirectory: join(sourceEngine, "state") }, targetEngine, sourceBrainId, targetBrainId, targetName,
+          { ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => {
+            if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes);
+          } });
         currentMetadataBytes = Buffer.from(rewriteNativeCatalogFields(rebound, metadata));
         Object.assign(metadata, JSON.parse(currentMetadataBytes.toString("utf8")));
       }
@@ -5528,6 +5791,10 @@ export class BrainRepository {
         label: "Promoting complete copy-on-write engine"
       });
       operation?.signal.throwIfAborted();
+      if (nativeMini && !(await readWholeBrainCatalogMetadata(metadataPath,
+        this.catalogReadOptions(operation?.signal))).raw.equals(sourceMetadataBytes)) {
+        throw new Error("Mini fork source changed before publication; retry from the new selected checkpoint.");
+      }
       await rename(targetEngine, finalTargetEngine);
       await rm(connectedStaging, { recursive: true, force: true });
     } catch (error) {
@@ -6011,12 +6278,46 @@ export class BrainRepository {
 
   /** Called only for the coordinator-owned unpublished directory. No create/train receipt is synthesized. */
   async createMergedDocument(input: FullMergeAssemblyInput, admittedConfig?: BrainConfig): Promise<BrainDocument> {
-    const expected = join(this.root, ".full-merges", input.request.operationId, "target");
+    const expected = fullMergeTargetDirectory(this.root, input.request, input.targetBrainId);
     if (resolve(input.targetDirectory) !== expected || !SAFE_ID.test(input.targetBrainId) ||
       !SAFE_ID.test(input.request.operationId) || !input.request.accessPolicy) throw new Error("Invalid staged full merge owner.");
-    const marker = await verifyConnectedNativeOrigin(join(expected, "engine"), input.targetBrainId);
+    const mini = input.request.config.architectureChoice === "mini";
+    if (mini) assertFullMergeOriginSeeding(input);
+    const miniSource = mini ? await readSavedMiniConnectedSource(expected, input.targetBrainId, this.catalogReadOptions(input.signal)) : undefined;
+    if (miniSource && (miniSource.descriptor.hardwareTier !== input.request.hardwareTier ||
+        canonicalJson(miniConnectedImmediateMergeParents(miniSource.descriptor)) !==
+        canonicalJson(input.parents.map(parent => parent.brainId)))) {
+      throw new Error("Merged Mini host document does not match its actual reviewed native sources.");
+    }
+    if (miniSource) {
+      // Only the actual unpublished assembly can seed an origin. Export or
+      // recovery must never describe a later live selection as the birth.
+      const options = this.catalogReadOptions(input.signal), engine = join(expected, "engine");
+      const selection = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options);
+      const value = selection.value;
+      if (sha256(selection.raw) !== miniSource.selectedRootSha256 || !isRecord(value) || !isRecord(value.applicationState) ||
+          value.selectedRegions !== undefined && (!Array.isArray(value.selectedRegions) ||
+            !miniSource.descriptor.inheritedModalitySelectors && value.selectedRegions.length !== 0)) {
+        throw new Error("Connected Mini must retain its actual first assembled native selection.");
+      }
+      const origin = join(engine, "mini-connected-origin.json");
+      if (!await pathExists(origin)) {
+        await input.reserve(selection.raw.length, "connected Mini immutable native birth Root");
+        input.signal?.throwIfAborted();
+        const file = await open(origin, "wx", 0o600).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+        if (file) {
+          try { await file.writeFile(selection.raw); await file.sync(); }
+          finally { await file.close(); }
+        }
+      }
+      await readWholeBrainCatalogMetadata(origin, options, { bytes: selection.raw.length, sha256: miniSource.selectedRootSha256 });
+    }
+    const descriptorSha256 = miniSource?.descriptor.sha256 ??
+      String((await verifyConnectedNativeOrigin(join(expected, "engine"), input.targetBrainId)).descriptorSha256);
     const now = new Date().toISOString();
-    const config = normalizeConfig(admittedConfig ?? input.request.config);
+    const config = miniSource
+      ? normalizeConfig({ ...(admittedConfig ?? input.request.config), nativeArchitecture: miniSource.descriptor }, miniSource)
+      : normalizeConfig(admittedConfig ?? input.request.config);
     if (config.nativeArchitecture?.formatVersion === 4) {
       const native = (await readWholeBrainCatalogMetadata(join(expected, "engine", "brain.json"), this.catalogReadOptions(input.signal))).value;
       const actual = isRecord(native) && isRecord(native.config) ? native.config.native_architecture : undefined;
@@ -6033,7 +6334,7 @@ export class BrainRepository {
         schemaVersion: BRAIN_SCHEMA_VERSION, releaseFormat: STABLE_RELEASE_FORMAT,
         id: input.targetBrainId, name: input.request.name, createdAt: now, updatedAt: now,
         readiness: { state: "ready", startedAt: now, completedAt: now, attempt: 1 },
-        provenance: { originKind: "merged-native", merge: { descriptorSha256: String(marker.descriptorSha256),
+        provenance: { originKind: "merged-native", merge: { descriptorSha256,
           parentIds: input.parents.map((parent) => parent.brainId), initialCurriculumRerun: false } },
         lineage: { rootId: input.targetBrainId, parentIds: input.parents.map((parent) => parent.brainId), generation: 0 },
         config, concepts: {}, synapses: {}, ideas: [], workingMemory: [],
@@ -6045,7 +6346,31 @@ export class BrainRepository {
     } finally { conversation.close(); activity.close(); }
     brain.originChecksum = originChecksumFor(brain);
     await initializeInstanceVoice(expected, brain.id, "merged-auto");
-    await atomicWrite(join(expected, "origin.json"), JSON.stringify(brain, null, 2));
+    const birthDocumentPath = join(expected, "origin.json");
+    if (miniSource) {
+      let born = brain;
+      if (await pathExists(birthDocumentPath)) {
+        const existing = (await readWholeBrainCatalogMetadata(birthDocumentPath, this.catalogReadOptions(input.signal))).value;
+        born = normalizeBrain(existing, miniSource);
+        if (born.id !== brain.id || born.config.nativeArchitecture?.sha256 !== miniSource.descriptor.sha256)
+          throw new Error("Connected Mini restart found another immutable outer birth.");
+        brain.originChecksum = assertOriginChecksum(existing, "The connected Mini origin");
+        brain.createdAt = born.createdAt;
+      } else await atomicWrite(birthDocumentPath, JSON.stringify(brain, null, 2));
+      await captureMiniConnectedBirthHost(expected, born, { signal: input.signal,
+        checkDisk: bytes => input.reserve(bytes, "connected Mini immutable original host ledgers") });
+      const bornEngine = join(expected, MINI_CONNECTED_BIRTH_HOST_DIRECTORY, "engine");
+      if (!await pathExists(bornEngine)) {
+        const temporary = await mkdtemp(join(expected, ".mini-origin-assets-"));
+        try {
+          const liveEngine = join(expected, "engine");
+          await this.copyArtifactSnapshot(liveEngine, temporary, brain.id);
+          await this.copyMcpTaskSnapshot(liveEngine, temporary);
+          input.signal?.throwIfAborted();
+          await rename(temporary, bornEngine);
+        } finally { await removeTreeWithRetry(temporary); }
+      }
+    } else await atomicWrite(birthDocumentPath, JSON.stringify(brain, null, 2));
     await atomicWrite(join(expected, "brain.json"), JSON.stringify(brain, null, 2));
     await this.toolPermissionStore.replaceIdentity(
       brain.id,
@@ -6054,13 +6379,16 @@ export class BrainRepository {
     return brain;
   }
 
-  async completeInitialization(id: string): Promise<BrainDocument> {
+  async completeInitialization(id: string, beforeReady?: (brain: BrainDocument) => Promise<void>): Promise<BrainDocument> {
     return withBrainWrite(this, id, async () => {
       const brain = await this.get(id);
       if (brain.readiness.state === "ready") return brain;
       if (brain.readiness.state === "failed") {
         throw new Error("Initialization failed and must be retried before chat can open.");
       }
+      // The scoped Build owner may need to retire its exact already-committed
+      // resident runtime. Failure must leave the durable readiness untouched.
+      await beforeReady?.(brain);
       const completedAt = new Date().toISOString();
       brain.readiness = {
         ...brain.readiness,
@@ -6146,6 +6474,533 @@ export class BrainRepository {
     });
   }
 
+  private miniConnectedManifestPath(id: string): string {
+    return join(this.brainDirectory(id), "engine", "mini-connected-sources", "mini-connected-sources.json");
+  }
+
+  private async reviewMiniConnectedDocument(id: string, value: unknown, signal?: AbortSignal, inspectSuspended = false) {
+    if (!isRecord(value) || value.id !== id || !connectedMiniConfig(value.config) ||
+        !isRecord(value.readiness) || value.readiness.state !== "ready") {
+      throw new Error("Connected Mini requires its own existing ready format-9 outer document and descriptor.");
+    }
+    const source = await readSavedMiniConnectedSource(this.brainDirectory(id), id, { ...this.catalogReadOptions(signal),
+      ...(inspectSuspended ? { inspectSuspended: true } : {}) })
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") throw new Error("Connected Mini is missing its actual selected Root or retained files.", { cause: error });
+        throw error;
+      });
+    const brain = normalizeBrain(value, source);
+    const parentIds = miniConnectedImmediateMergeParents(source.descriptor);
+    brain.provenance = { originKind: "merged-native", merge: { descriptorSha256: source.descriptor.sha256,
+      parentIds, initialCurriculumRerun: false } };
+    brain.lineage.parentIds = [...parentIds];
+    return { brain, source };
+  }
+
+  /** Metadata-only inspection does not imply that the saved cursor can Load or execute. */
+  async readConnectedMiniLifecycleSource(id: string, signal?: AbortSignal): Promise<SavedMiniConnectedSource | undefined> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (!await pathExists(this.miniConnectedManifestPath(id))) return undefined;
+    if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini copy is still being completed.");
+    const path = this.documentPath(id), options = this.catalogReadOptions(signal);
+    const doc = await readWholeBrainCatalogMetadata(path, options);
+    const { source } = await this.reviewMiniConnectedDocument(id, doc.value, signal, true);
+    await this.assertConnectedMiniSnapshotFences(this.brainDirectory(id), source, signal);
+    await readWholeBrainCatalogMetadata(path, options, { bytes: doc.raw.length, sha256: sha256(doc.raw) });
+    return source;
+  }
+
+  /** Saved evidence for Main only. No ordinary creation, Worker grant or neural reopen. */
+  async readMiniConnectedSource(id: string, signal?: AbortSignal): Promise<SavedMiniConnectedSource> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini copy is still being completed.");
+    const path = this.documentPath(id);
+    const selected = await readWholeBrainCatalogMetadata(path, this.catalogReadOptions(signal));
+    const { source } = await this.reviewMiniConnectedDocument(id, selected.value, signal);
+    await readWholeBrainCatalogMetadata(path, this.catalogReadOptions(signal), { bytes: selected.raw.length, sha256: sha256(selected.raw) });
+    return source;
+  }
+
+  /** Main's exact held-Start RAM review already owns the parent writer.
+   * Change only the outer RAM controls, never the paused engine selection. */
+  async saveConnectedMiniCheckpointRamConfig(id: string, previous: BrainConfig, requested: BrainConfig,
+    expectedRootSha256: string, checkpointId: string, requireCurrent: () => void, signal?: AbortSignal): Promise<BrainDocument> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    const current = () => { signal?.throwIfAborted(); requireCurrent(); };
+    current();
+    if (requested.systemRamMode !== "manual" || !Number.isFinite(requested.systemRamSharePercent) ||
+        requested.systemRamSharePercent < 30 || requested.systemRamSharePercent > 100)
+      throw new Error("Connected Mini checkpoint RAM review needs an explicit valid manual ceiling.");
+    requireOutputRamOnlyConfiguration(previous, requested);
+    if (await this.cloneCustody.pending(id)) throw new Error("An unpublished child cannot select checkpoint RAM.");
+    const path = this.documentPath(id), options = this.catalogReadOptions(signal);
+    const pin = (target: string) => {
+      const identity = (stat: BigIntStats) => [stat.dev, stat.ino, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":"),
+        first = lstatSync(target, { bigint: true });
+      return () => {
+        const observed = lstatSync(target, { bigint: true });
+        if (!observed.isFile() || observed.nlink !== 1n || realpathSync(target) !== target || identity(observed) !== identity(first))
+          throw new Error("Connected Mini checkpoint RAM review lost its exact original document or native Root.");
+      };
+    };
+    const directory = await realpath(this.brainDirectory(id));
+    if (directory !== join(await realpath(this.root), id)) throw new Error("Connected Mini RAM review cannot use another saved owner.");
+    const outer = join(directory, "brain.json"), requireOuter = pin(outer), requireRoot = pin(join(directory, "engine", "brain.json"));
+    const doc = await readWholeBrainCatalogMetadata(outer, options);
+    const { brain, source } = await this.reviewMiniConnectedDocument(id, doc.value, signal, true);
+    if (source.selectedRootSha256 !== expectedRootSha256 || source.suspendedCheckpointId !== checkpointId ||
+        resourceConfigurationHash(brain.config) !== resourceConfigurationHash(previous) || !isRecord(doc.value) || !isRecord(doc.value.config))
+      throw new Error("Connected Mini checkpoint RAM review no longer owns the exact saved parent configuration.");
+    const next = { ...doc.value, config: { ...doc.value.config, systemRamMode: requested.systemRamMode,
+      systemRamSharePercent: requested.systemRamSharePercent,
+      ...(requested.deviceResources === undefined ? {} : { deviceResources: requested.deviceResources }) } };
+    if (resourceConfigurationHash(normalizeBrain(next, source).config) !== resourceConfigurationHash(requested))
+      throw new Error("Connected Mini checkpoint RAM preview differs from its normalized requested controls.");
+    const staging = `${outer}.${randomUUID()}.checkpoint-ram-next`, wire = JSON.stringify(next, null, 2);
+    await ensureDiskReserve(directory, Buffer.byteLength(wire) + 65536);
+    current(); requireRoot(); requireOuter();
+    try {
+      await writeFile(staging, wire, { flag: "wx", mode: 0o600, flush: true });
+      current(); requireRoot(); requireOuter(); renameSync(staging, outer);
+    } finally { await rm(staging, { force: true }); }
+    return this.readExistingBrainDocument(id, path, wire);
+  }
+
+  /** Read the actual format-9 owner without legacy activity migration or tool permission bootstrap. */
+  async readConnectedMiniForImageIngest(id: string, signal?: AbortSignal): Promise<BrainDocument | undefined> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    try { await lstat(this.miniConnectedManifestPath(id)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+    if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini copy is still being completed.");
+    const path = this.documentPath(id), initial = await lstat(path, { bigint: true }), options = this.catalogReadOptions(signal);
+    const owned = await readWholeBrainCatalogMetadata(path, options);
+    const { brain, source } = await this.reviewMiniConnectedDocument(id, owned.value, signal);
+    const receipt = Object.freeze({ bytes: owned.raw.length, sha256: sha256(owned.raw), stat: initial });
+    await readWholeBrainCatalogMetadata(path, options, receipt);
+    this.requireConnectedMiniImageFile(path, initial);
+    this.connectedMiniReadSources.set(brain, source);
+    this.issuedConnectedMiniReadSources.add(source);
+    this.connectedMiniImageOwners.set(brain, receipt);
+    return brain;
+  }
+
+  private requireConnectedMiniImageFile(path: string, before: BigIntStats): void {
+    const now = lstatSync(path, { bigint: true });
+    if (!before.isFile() || !now.isFile() || before.dev !== now.dev || before.ino !== now.ino || before.size !== now.size ||
+        before.mtimeNs !== now.mtimeNs || before.ctimeNs !== now.ctimeNs) throw new Error("Connected Mini image operation lost its exact saved Root or document.");
+  }
+
+  private async openConnectedMiniFileActivity(kind: ConnectedMiniFileKind | "teach", brainDirectory: string, brainId: string) {
+    const path = BrainActivityLedger.databasePath(brainDirectory), owned = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!owned?.isFile() || await realpath(path) !== path)
+      throw new Error(`Connected Mini ${kind === "image" ? "image" : kind === "teach" ? "Teach" : connectedMiniFileEncodeProfiles[kind].label} requires its installed owned host activity ledger.`);
+    return BrainActivityLedger.open(brainDirectory, brainId);
+  }
+
+  /** Reviewed parser reached source EOF with no outputs. No native Root or weights change. */
+  async projectConnectedMiniParserNoAssets(owner: BrainDocument, source: TrainingSource, journal: JournalEntry,
+    assertSource: (() => Promise<void>) | undefined, signal?: AbortSignal, recovery = false): Promise<{ brain: BrainDocument; source: TrainingSource }> {
+    const document = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    if (!document || !original || !recovery && !assertSource)
+      throw new Error("Connected Mini zero-asset parser receipt requires its original selected owner and exact parser source.");
+    const directory = this.brainDirectory(owner.id), outer = this.documentPath(owner.id);
+    const root = join(directory, "engine", "brain.json"), descriptor = this.miniConnectedManifestPath(owner.id);
+    const [rootStat, descriptorStat] = await Promise.all([lstat(root, { bigint: true }), lstat(descriptor, { bigint: true })]);
+    const requireCurrent = () => {
+      signal?.throwIfAborted();
+      this.hostPolicyOptions.beforeSavedDataAccess?.();
+      this.requireConnectedMiniImageFile(outer, document.stat);
+      this.requireConnectedMiniImageFile(root, rootStat);
+      this.requireConnectedMiniImageFile(descriptor, descriptorStat);
+    };
+    await readWholeBrainCatalogMetadata(root, this.catalogReadOptions(signal), { sha256: original.selectedRootSha256, bytes: Number(rootStat.size) });
+    await this.assertConnectedMiniSnapshotFences(directory, original, signal);
+    if ((await this.unlearningJournals(owner.id, [journal])).length !== 1)
+      throw new Error("Connected Mini zero-asset parser history is excluded by current installation policy.");
+    const bytes = Buffer.byteLength(JSON.stringify([source, journal]));
+    await this.admitMetadataTransfer(65536 + 4 * bytes, "Connected Mini parser zero-asset receipt");
+    if (!recovery) await ensureDiskReserve(directory, 65536 + bytes);
+    await assertSource?.();
+    requireCurrent();
+    const ledger = await this.openConnectedMiniFileActivity("text", directory, owner.id);
+    try {
+      const activity = ledger.commitConnectedMiniParserNoAssets(source, journal, requireCurrent, recovery);
+      return { brain: { ...owner, activity, trainingSources: [source], journal: [journal] }, source };
+    } finally { ledger.close(); }
+  }
+
+  async requireConnectedMiniParserMediaDispatch(owner: BrainDocument, target: ConnectedMiniParserMediaTarget,
+    signal?: AbortSignal): Promise<() => void> {
+    const document = this.connectedMiniImageOwners.get(owner), selected = this.connectedMiniChatSource(owner), directory = this.brainDirectory(owner.id);
+    if (!document || !selected || target.selectedRootSha256 !== undefined)
+      throw new Error("Connected Mini media parser dispatch needs the original saved owner.");
+    await this.assertConnectedMiniSnapshotFences(directory, selected, signal);
+    await ensureDiskReserve(directory, 64 * 1024);
+    const options = this.catalogReadOptions(signal), previous = target.previousEpochTransactionKey;
+    if (previous !== undefined) {
+      if (previous === target.transactionKey) throw new Error("Connected Mini media parser cannot reuse the same pass identity.");
+      await withSelectedMiniParserMediaReceipt(directory, selected, { ...target, transactionKey: previous }, options, async prior => {
+        if (!prior) throw new Error("Connected Mini media parser repeat needs the exact selected prior archive pass.");
+      });
+    }
+    return withSelectedMiniParserMediaReceipt(directory, selected, target, { ...options, ...(!previous ? { rejectOtherTransaction: true } : {}) },
+      async (prior, current) => {
+        if (prior) throw new Error("Connected Mini media parser already has a selected native receipt; recover its original dataset.");
+        const path = this.documentPath(owner.id), root = join(directory, "engine", "brain.json"), descriptor = this.miniConnectedManifestPath(owner.id);
+        const rootStamp = lstatSync(root, { bigint: true }), descriptorStamp = lstatSync(descriptor, { bigint: true });
+        const requireAtWire = () => {
+          signal?.throwIfAborted();
+          this.requireConnectedMiniImageFile(path, document.stat);
+          this.requireConnectedMiniImageFile(root, rootStamp);
+          this.requireConnectedMiniImageFile(descriptor, descriptorStamp);
+        };
+        const ledger = await this.openConnectedMiniFileActivity("image", directory, owner.id);
+        try { current(); requireAtWire(); ledger.requireConnectedMiniParserMediaUnprojected(connectedMiniParserMediaTraceId(owner.id, target.transactionKey)); }
+        finally { ledger.close(); }
+        current(); requireAtWire();
+        return requireAtWire;
+      });
+  }
+
+  async projectConnectedMiniParserMedia<T>(owner: BrainDocument,
+    target: ConnectedMiniParserMediaTarget & Readonly<{ path: string; webSource?: ConnectedMiniWebSource }>,
+    retain: (proof: ConnectedMiniParserMediaProof, source: TrainingSource, journal: JournalEntry) => Promise<T>,
+    signal?: AbortSignal): Promise<{ brain: BrainDocument; source: TrainingSource; retained: T } | undefined> {
+    const document = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    if (!document || !original || basename(target.path) !== target.sourceName)
+      throw new Error("Connected Mini parser media projection requires its original saved owner and source name.");
+    const directory = this.brainDirectory(owner.id), path = this.documentPath(owner.id), options = this.catalogReadOptions(signal);
+    const selected = target.selectedRootSha256 === undefined ? original : await this.readMiniConnectedSource(owner.id, signal);
+    if (selected.descriptor.sha256 !== original.descriptor.sha256)
+      throw new Error("Connected Mini parser media changed its owned native graph.");
+    await readWholeBrainCatalogMetadata(path, options, document);
+    return withSelectedMiniParserMediaReceipt(directory, selected, target, options, async (proof, current) => {
+      if (!proof) return undefined;
+      const requireCurrent = () => { current(); this.requireConnectedMiniImageFile(path, document.stat); };
+      await this.assertConnectedMiniSnapshotFences(directory, selected, signal);
+      const { records, parameterSteps, preparedMedia } = proof.receipt;
+      const source: TrainingSource = { id: proof.id, name: target.sourceName, path: target.path, kind: "archive", bytes: target.originalBytes,
+        importedAt: proof.createdAt, policy: "encode", rawTextRetained: false, contentHash: target.contentSha256, learnedIdeas: 0,
+        learnedConcepts: 0, learnedSynapses: 0, learnedRecords: records, learnedParameterSteps: parameterSteps, parametersChanged: true,
+        parserBindingSha256: preparedMedia.parserBindingSha256, parserExecution: preparedMedia.parserExecution,
+        ...(target.webSource ? { ...target.webSource, license: "Web source; verify the publisher's terms", licenseUrl: target.webSource.provenanceUrl } : {}) };
+      const journal: JournalEntry = { id: sha256(`${proof.id}\0plugin-media-host-journal-v1`), kind: "learning", createdAt: proof.createdAt,
+        summary: `Learned native media from ${source.name}.`, detail: `${records} exact parser assets, ${parameterSteps} parameter updates` };
+      if ((await this.unlearningJournals(owner.id, [journal])).length !== 1)
+        throw new Error("Connected Mini parser media history is excluded by current installation policy.");
+      requireCurrent();
+      const retained = await retain(proof, source, journal), bytes = Buffer.byteLength(JSON.stringify([source, journal]));
+      await this.admitMetadataTransfer(65536 + 4 * bytes, "Connected Mini parser media activity projection");
+      await ensureDiskReserve(directory, 65536 + bytes);
+      const ledger = await this.openConnectedMiniFileActivity("image", directory, owner.id);
+      try {
+        const activity = ledger.commitConnectedMiniParserMedia(source, journal, requireCurrent);
+        return { brain: { ...owner, activity, trainingSources: [source], journal: [journal] }, source, retained };
+      } finally { ledger.close(); }
+    });
+  }
+
+  /** Called only while the original web writer is held. Archive host
+   * evidence and approved bytes without publishing a neural checkpoint. */
+  async archiveConnectedMiniWebFile(owner: BrainDocument, lease: CrawlSourceLease, assertScope: () => Promise<void>,
+    signal = new AbortController().signal, parserBindingSha256?: string): Promise<{ brain: BrainDocument; source: TrainingSource }> {
+    const document = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    const url = new URL(lease.url), urlIdentity = sha256(lease.url);
+    const directory = this.brainDirectory(owner.id), cache = join(directory, "datasets", "web-cache"), parent = dirname(lease.path);
+    if (!document || !original || lease.connectedMiniDataset !== undefined || url.toString() !== lease.url || url.username || url.password ||
+        parserBindingSha256 !== undefined && !/^[a-f0-9]{64}$/.test(parserBindingSha256) ||
+        !["https:", "http:"].includes(url.protocol) || !["text", "image", "audio", "video"].includes(lease.kind) ||
+        !Number.isSafeInteger(lease.bytes) || lease.bytes < 1 || !/^[a-f0-9]{64}$/.test(lease.contentHash) ||
+        (parent !== cache && (dirname(parent) !== cache || !SAFE_ID.test(basename(parent)))) ||
+        lease.path !== join(parent, lease.file) || !new RegExp(`^${urlIdentity}\\.[a-z0-9]{1,12}$`).test(lease.file) ||
+        lease.metadataPath !== join(parent, `${urlIdentity}.lease.json`))
+      throw new Error("Connected Mini quarantine requires its exact original acquired web source and no pending Encode.");
+    const outer = this.documentPath(owner.id), root = join(directory, "engine", "brain.json"), descriptor = this.miniConnectedManifestPath(owner.id);
+    const [sourceStat, leaseStat, rootStat, descriptorStat] = await Promise.all([
+      lstat(lease.path, { bigint: true }), lstat(lease.metadataPath, { bigint: true }), lstat(root, { bigint: true }), lstat(descriptor, { bigint: true })
+    ]);
+    if (!sourceStat.isFile() || sourceStat.nlink !== 1n || sourceStat.size !== BigInt(lease.bytes) ||
+        !leaseStat.isFile() || leaseStat.nlink !== 1n ||
+        await realpath(lease.path) !== lease.path || await realpath(lease.metadataPath) !== lease.metadataPath)
+      throw new Error("Connected Mini quarantine source no longer has its original owned bytes.");
+    const requireCurrent = () => {
+      signal.throwIfAborted();
+      this.hostPolicyOptions.beforeSavedDataAccess?.();
+      this.requireConnectedMiniImageFile(outer, document.stat);
+      this.requireConnectedMiniImageFile(root, rootStat);
+      this.requireConnectedMiniImageFile(descriptor, descriptorStat);
+      this.requireConnectedMiniImageFile(lease.path, sourceStat);
+      this.requireConnectedMiniImageFile(lease.metadataPath, leaseStat);
+    };
+    await readWholeBrainCatalogMetadata(root, this.catalogReadOptions(signal), { sha256: original.selectedRootSha256, bytes: Number(rootStat.size) });
+    await this.assertConnectedMiniSnapshotFences(directory, original, signal);
+    requireCurrent();
+    const ledger = await this.openConnectedMiniFileActivity(lease.kind, directory, owner.id);
+    try {
+      const sourceId = connectedMiniWebQuarantineId(owner.id, lease.url, lease.contentHash, lease.kind, parserBindingSha256);
+      const previous = ledger.trainingSourceById(sourceId);
+      let blobHash = previous?.blobHash;
+      if (!previous && owner.config.memoryRecipe !== "synapses-only") {
+        blobHash = await this.storeFileAsBlob(lease.path, { signal, checkpoint: async () => requireCurrent(),
+          checkDisk: (path, operationWriteBytes) => requireDiskWrite(path, { operationWriteBytes }) });
+      } else {
+        if (await fileSha256(lease.path, signal) !== lease.contentHash)
+          throw new Error("Connected Mini quarantine source differs from its acquired hash.");
+        if (blobHash && !await verifiedExistingBlob(join(this.root, ".blobs", lease.contentHash), lease.contentHash))
+          throw new Error("Connected Mini quarantine lost its previously selected archive bytes.");
+      }
+      if (blobHash !== undefined && blobHash !== lease.contentHash)
+        throw new Error("Connected Mini quarantine did not retain the original acquired content.");
+      const importedAt = previous?.importedAt ?? new Date().toISOString();
+      const name = url.hostname + url.pathname;
+      const source: TrainingSource = { id: sourceId, name, kind: lease.kind, bytes: lease.bytes, importedAt,
+        policy: "archive", rawTextRetained: false, contentHash: lease.contentHash, ...(blobHash ? { blobHash } : {}),
+        ...(parserBindingSha256 ? { parserBindingSha256 } : {}),
+        learnedIdeas: 0, learnedConcepts: 0, learnedSynapses: 0, learnedRecords: 0, learnedParameterSteps: 0, parametersChanged: false,
+        provenanceUrl: lease.url, license: "Web source; verify the publisher's terms", licenseUrl: lease.url };
+      const journal: JournalEntry = { id: sha256(`${sourceId}\0host-quarantine-v1`), createdAt: importedAt, kind: "learning",
+        summary: `Quarantined web source ${name}.`, detail: "No native learning or parameter change." };
+      await this.admitMetadataTransfer(65536 + 4 * Buffer.byteLength(JSON.stringify([source, journal])), "Connected Mini web quarantine receipt");
+      await ensureDiskReserve(directory, 65536 + Buffer.byteLength(JSON.stringify([source, journal])));
+      await assertScope();
+      requireCurrent();
+      const activity = ledger.commitConnectedMiniWebQuarantine(source, journal, requireCurrent);
+      return { brain: { ...owner, activity, trainingSources: [source], journal: [journal] }, source };
+    } finally { ledger.close(); }
+  }
+
+  /** Native proof and one atomic host activity pair, with no format-9 outer save. */
+  async projectConnectedMiniTeachFact(owner: BrainDocument, request: TeachFactRequest,
+    acknowledgement?: Readonly<{ rootSha256: string; receipt: TeachFactReceipt }>):
+    Promise<{ result: TeachFactResult } | { requireUnchanged: () => void }> {
+    const document = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    if (!document || !original || owner.id !== request.brainId || owner.readiness.state !== "ready")
+      throw new Error("Connected Mini Teach needs its originally reviewed ready owner.");
+    const selected = acknowledgement ? await this.readMiniConnectedSource(owner.id) : original;
+    if (selected.descriptor.sha256 !== original.descriptor.sha256 || acknowledgement &&
+        (selected.selectedRootSha256 !== acknowledgement.rootSha256 || selected.selectedRootSha256 === original.selectedRootSha256))
+      throw new Error("Connected Mini Teach acknowledgement differs from its exact advanced selected Root.");
+    const directory = this.brainDirectory(owner.id), path = this.documentPath(owner.id), options = this.catalogReadOptions();
+    await this.assertConnectedMiniSnapshotFences(directory, selected);
+    await readWholeBrainCatalogMetadata(path, options, document);
+    const sourceId = `teach-${sha256(`${request.brainId}\0${request.requestId}`).slice(0, 48)}`;
+    return withSelectedMiniTeachFactReceipt(directory, selected, request, options, async (proof, current) => {
+      const requireCurrent = () => { current(); this.requireConnectedMiniImageFile(path, document.stat); };
+      requireCurrent();
+      if (!proof) {
+        if (acknowledgement) throw new Error("Connected Mini Teach acknowledgement has no exact receipt in its selected Root.");
+        await ensureDiskReserve(directory, 64 * 1024);
+        const rootPath = join(directory, "engine", "brain.json"), root = lstatSync(rootPath, { bigint: true });
+        const descriptorPath = this.miniConnectedManifestPath(owner.id), descriptor = lstatSync(descriptorPath, { bigint: true });
+        const requireUnchanged = () => {
+          this.requireConnectedMiniImageFile(path, document.stat); this.requireConnectedMiniImageFile(rootPath, root);
+          this.requireConnectedMiniImageFile(descriptorPath, descriptor);
+        };
+        const ledger = await this.openConnectedMiniFileActivity("teach", directory, owner.id);
+        try { requireCurrent(); ledger.requireConnectedMiniTeachUnprojected(sourceId); }
+        finally { ledger.close(); }
+        requireCurrent(); requireUnchanged(); return { requireUnchanged };
+      }
+      const { createdAt, receipt } = proof;
+      if (acknowledgement && !isDeepStrictEqual(acknowledgement.receipt, receipt))
+        throw new Error("Connected Mini Teach acknowledgement differs from its sealed native receipt.");
+      const source: TrainingSource = { id: sourceId, name: "Taught fact", kind: "text", bytes: Buffer.byteLength(request.text, "utf8"),
+        contentHash: receipt.contentSha256, rawTextRetained: false, importedAt: createdAt, learnedIdeas: 0, learnedConcepts: 0, learnedSynapses: 0,
+        learnedRecords: 1, learnedParameterSteps: receipt.learning.parameterSteps, parametersChanged: true };
+      const journal: JournalEntry = { id: sourceId, createdAt, kind: "learning", summary: "Taught a short fact into current context and neural weights.",
+        detail: `requestId=${request.requestId}; contentHash=${receipt.contentSha256}; characters=${receipt.characters}; tokens=${receipt.tokenCount}` };
+      if ((await this.unlearningJournals(owner.id, [journal])).length !== 1)
+        throw new Error("Connected Mini Teach journal is excluded by current installation policy.");
+      const activityBytes = 64 * 1024 + 4 * Buffer.byteLength(JSON.stringify([source, journal]));
+      await admitWholeBrainCatalogMemory(options, activityBytes, "Connected Mini Teach activity projection");
+      await ensureDiskReserve(directory, activityBytes);
+      const ledger = await this.openConnectedMiniFileActivity("teach", directory, owner.id);
+      try {
+        const activity = ledger.commitConnectedMiniTeachFact(source, journal, requireCurrent);
+        return { result: { brain: { ...owner, activity, trainingSources: [source], journal: [journal] }, receipt } };
+      } finally { ledger.close(); }
+    });
+  }
+
+  /** Take no Worker action if a different transaction already owns this source or an incomplete host pair exists. */
+  async requireConnectedMiniFileDispatch(owner: BrainDocument, input: ConnectedMiniFileIngestTarget, signal?: AbortSignal): Promise<() => void> {
+    const document = this.connectedMiniImageOwners.get(owner), source = this.connectedMiniChatSource(owner);
+    const kind = input.kind ?? "image";
+    if (kind === "gif") throw new Error("Connected Mini GIF receipt lookup is not a fresh dispatch profile.");
+    const profile = connectedMiniFileProfile(kind, input.sourceName, input.parserAlias), label = kind === "image" ? "image" : profile.label;
+    if (!document || !source || input.selectedRootSha256 !== undefined) throw new Error(`Connected Mini ${label} dispatch requires its actual saved owner.`);
+    const directory = this.brainDirectory(owner.id);
+    await this.assertConnectedMiniSnapshotFences(directory, source, signal);
+    await ensureDiskReserve(directory, 64 * 1024);
+    const previousEpochSource = await this.requireConnectedMiniFilePriorEpoch(directory, source, input, signal);
+    return withSelectedMiniFileIngestReceipt(directory, source, input,
+      { ...this.catalogReadOptions(signal), ...(previousEpochSource ? {} : { rejectOtherTransaction: true as const }) }, async (existing, current) => {
+      current();
+      const rootPath = join(directory, "engine", "brain.json"), root = lstatSync(rootPath, { bigint: true });
+      const descriptorPath = this.miniConnectedManifestPath(owner.id), descriptor = lstatSync(descriptorPath, { bigint: true });
+      const requireAtWire = () => {
+        signal?.throwIfAborted();
+        this.requireConnectedMiniImageFile(this.documentPath(owner.id), document.stat);
+        this.requireConnectedMiniImageFile(rootPath, root);
+        this.requireConnectedMiniImageFile(descriptorPath, descriptor);
+      };
+      requireAtWire();
+      if (existing) throw new Error(`Connected Mini ${label} already has a selected native receipt; recover the original transaction.`);
+      const traceId = sha256(`${owner.id}\0${input.transactionKey}\0${profile.traceSuffix}`);
+      const ledger = await this.openConnectedMiniFileActivity(kind, directory, owner.id);
+      try { current(); ledger.requireConnectedMiniFileUnprojected(kind, input.contentSha256, traceId,
+        sha256(`${traceId}\0${profile.hostJournalSuffix}`), previousEpochSource, input.preparedPlugin ?? input.parserAlias); }
+      finally { ledger.close(); }
+      current(); requireAtWire(); return requireAtWire;
+    });
+  }
+
+  private async requireConnectedMiniFilePriorEpoch(directory: string, source: SavedMiniConnectedSource,
+    input: ConnectedMiniFileIngestTarget, signal?: AbortSignal): Promise<string | undefined> {
+    const { previousEpochTransactionKey, ...target } = input;
+    if (previousEpochTransactionKey === undefined) return undefined;
+    if (previousEpochTransactionKey === input.transactionKey) throw new Error("Connected Mini dataset passes cannot reuse their previous transaction.");
+    return withSelectedMiniFileIngestReceipt(directory, source, { ...target, selectedRootSha256: undefined,
+      transactionKey: previousEpochTransactionKey }, this.catalogReadOptions(signal), async (proof, current) => {
+      current();
+      if (!proof) throw new Error("Connected Mini later passes require the exact previous pass's selected native receipt.");
+      return proof.id;
+    });
+  }
+
+  private connectedMiniFileActivity(proof: ConnectedMiniFileIngestProof, input: Readonly<{ path: string; sourceName: string; bytes: number;
+    contentSha256: string; webSource?: ConnectedMiniWebSource }>) {
+    const { audio, video, text, csv, jsonl, parquet, arrow, pdf, sqlite } = proof, dialogue = arrow ?? parquet ?? jsonl, document = dialogue ?? sqlite ?? pdf ?? csv ?? text;
+    const kind: ConnectedMiniFileKind = audio ? "audio" : video ? "video" : sqlite ? "sqlite" : pdf ? "pdf" : arrow ? "arrow" : parquet ? "parquet" : jsonl ? "json" : csv ? "csv" : text ? "text" : "image";
+    const profile = connectedMiniFileProfile(kind, input.sourceName, proof.parserAlias), label = kind === "image" ? "image" : profile.label;
+    const stock = connectedMiniStockMediaProfile(kind, input.sourceName, proof.parserAlias);
+    const source: TrainingSource = Object.freeze({ id: proof.id, name: input.sourceName, path: input.path, kind, bytes: input.bytes,
+      learnedIdeas: 0, learnedConcepts: 0, learnedSynapses: 0, learnedRecords: document?.records ?? 1,
+      learnedParameterSteps: dialogue ? dialogue.windows + dialogue.dialoguePairs : audio?.windows ?? video?.windows ?? document?.windows ?? 1,
+      parametersChanged: true, importedAt: proof.createdAt, rawTextRetained: false, contentHash: input.contentSha256,
+      ...(proof.preparedPlugin ?? {}),
+      ...(proof.parserAlias ? { parserBindingSha256: proof.parserAlias.parserBindingSha256 } : {}),
+      ...(input.webSource ? { ...input.webSource, licenseUrl: input.webSource.provenanceUrl } : {}),
+      policy: "encode", license: input.webSource ? "Web source; verify the publisher's terms" : "User-provided source; license not declared" });
+    const journal: JournalEntry = Object.freeze({ id: sha256(`${proof.id}\0${profile.hostJournalSuffix}`), createdAt: proof.createdAt,
+      kind: "learning", summary: `Learned from ${source.name}.`, detail: audio
+        ? `${audio.processedSamples} ${stock ? "decoded audio" : "original PCM"} samples, ${audio.windows} native parameter update${audio.windows === 1 ? "" : "s"}, complete source traversal`
+        : video ? `${video.processedFrames} ${stock ? "decoded video" : "original GIF"} frames, ${video.windows} native parameter update${video.windows === 1 ? "" : "s"}, complete source traversal`
+        : dialogue ? `${dialogue.records} ${label} records, ${dialogue.windows} reading updates and ${dialogue.dialoguePairs} assistant-pair updates, complete source traversal`
+        : document ? `${document.records} ${sqlite ? "SQLite row" : pdf ? "PDF text page" : csv ? "CSV row" : "text record"}${document.records === 1 ? "" : "s"}, ${document.windows} native parameter update${document.windows === 1 ? "" : "s"}, complete source traversal`
+          : "1 still image, 1 native parameter update, complete source traversal" });
+    return { kind, profile, source, journal };
+  }
+
+  /** Private profile-only read: prove native trace + prior host pair, never make a new activity projection. */
+  async readConnectedMiniRepersonalizationFile<T>(owner: BrainDocument,
+    input: Readonly<{ kind: ConnectedMiniFileKind; bytes: number; contentSha256: string; transactionKey: string; priorSourceId?: string }>,
+    retain: (source: TrainingSource, journal: JournalEntry, requireCurrent: () => void) => Promise<T>, signal?: AbortSignal):
+    Promise<{ brain: BrainDocument; source: TrainingSource; retained: T } | undefined> {
+    const outer = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    if (!outer || !original || original.suspendedCheckpointId || !Number.isSafeInteger(input.bytes) || input.bytes < 1)
+      throw new Error("Connected Mini profile comparison needs its quiet saved native owner and exact file extent.");
+    const directory = this.brainDirectory(owner.id), path = this.documentPath(owner.id), options = this.catalogReadOptions(signal);
+    await readWholeBrainCatalogMetadata(path, options, outer);
+    await this.assertConnectedMiniSnapshotFences(directory, original, signal);
+    const ledger = BrainActivityLedger.openConnectedMiniFileEvidence(directory, owner.id);
+    if (!ledger) return undefined;
+    try {
+      const activity = lstatSync(ledger.path, { bigint: true });
+      const previous = ledger.connectedMiniPriorFileSource(input.contentSha256, input.priorSourceId);
+      if (!previous || previous.kind !== input.kind || previous.bytes !== input.bytes || previous.policy !== "encode" ||
+          typeof previous.path !== "string" || previous.name !== basename(previous.path) || !/^[a-f0-9]{64}$/.test(previous.id)) return undefined;
+      const target: ConnectedMiniFileIngestTarget = { transactionKey: input.transactionKey, contentSha256: input.contentSha256,
+        sourceName: previous.name, ...(input.kind === "image" ? { kind: input.kind } : { kind: input.kind, sourceBytes: input.bytes }) };
+      return await withSelectedMiniFileIngestReceipt(directory, original, target, { ...options, priorProjectedSourceId: previous.id }, async (proof, current) => {
+        if (!proof) return undefined;
+        const { source, journal, kind } = this.connectedMiniFileActivity(proof, { ...target, path: previous.path!, bytes: input.bytes });
+        if (kind !== input.kind) throw new Error("Connected Mini profile comparison changed the selected native file modality.");
+        const requireCurrent = () => { current(); this.requireConnectedMiniImageFile(path, outer.stat); this.requireConnectedMiniImageFile(ledger.path, activity); };
+        await this.assertConnectedMiniSnapshotFences(directory, original, signal);
+        if ((await this.unlearningJournals(owner.id, [journal], "model")).length !== 1)
+          throw new Error("Connected Mini profile comparison cannot reuse an excluded prior source.");
+        requireCurrent(); ledger.requireConnectedMiniPriorFilePair(source, journal);
+        const retained = await retain(source, journal, requireCurrent);
+        requireCurrent();
+        return { brain: { ...owner, activity: ledger.getSummary(), trainingSources: [source], journal: [journal] }, source, retained };
+      });
+    } finally { ledger.close(); }
+  }
+
+  /** Only a selected, same-owner native file trace can populate host activity. No Brain JSON write. */
+  async projectConnectedMiniFileIngest<T>(owner: BrainDocument,
+    input: ConnectedMiniFileIngestTarget & Readonly<{ path: string; bytes: number; webSource?: ConnectedMiniWebSource }>,
+    retain: (proof: ConnectedMiniFileIngestProof, source: TrainingSource, journal: JournalEntry) => Promise<T>,
+    signal?: AbortSignal): Promise<{ brain: BrainDocument; source: TrainingSource; retained: T } | undefined> {
+    const document = this.connectedMiniImageOwners.get(owner), original = this.connectedMiniChatSource(owner);
+    const requested = input.kind ?? "image", initialLabel = requested === "gif" ? "GIF" : requested === "image" ? "image" : connectedMiniFileProfile(requested, input.sourceName, input.parserAlias).label;
+    if (!document || !original || input.sourceName !== basename(input.path) || !Number.isSafeInteger(input.bytes) || input.bytes < 1 ||
+        (input.kind && input.kind !== "image" && input.sourceBytes !== input.bytes))
+      throw new Error(`Connected Mini ${initialLabel} projection requires its actual saved owner and exact source extent.`);
+    const directory = this.brainDirectory(owner.id), path = this.documentPath(owner.id), options = this.catalogReadOptions(signal);
+    const selected = input.selectedRootSha256 === undefined ? original : await this.readMiniConnectedSource(owner.id, signal);
+    if (selected.descriptor.sha256 !== original.descriptor.sha256) throw new Error(`Connected Mini ${initialLabel} receipt changed the owned native graph.`);
+    await readWholeBrainCatalogMetadata(path, options, document);
+    return withSelectedMiniFileIngestReceipt(directory, selected, input, options, async (proof, current) => {
+      if (!proof) return undefined;
+      const previousEpochSource = await this.requireConnectedMiniFilePriorEpoch(directory, selected, input, signal);
+      const requireCurrent = () => { current(); this.requireConnectedMiniImageFile(path, document.stat); };
+      requireCurrent();
+      const { csv, jsonl, parquet, arrow, pdf, sqlite } = proof;
+      const { kind, profile, source, journal } = this.connectedMiniFileActivity(proof, input);
+      const label = kind === "image" ? "image" : profile.label;
+      if (requested === "gif" ? kind !== "image" && kind !== "video" : kind !== requested) throw new Error("Connected Mini receipt changed its original file modality.");
+      await this.assertConnectedMiniSnapshotFences(directory, selected, signal);
+      if ((await this.unlearningJournals(owner.id, [journal])).length !== 1)
+        throw new Error(`Connected Mini ${label} learning journal is excluded by current installation policy.`);
+      requireCurrent();
+      const retained = await retain(proof, source, journal);
+      requireCurrent();
+      const activityBytes = 64 * 1024 + 4 * Buffer.byteLength(JSON.stringify([source, journal]));
+      await admitWholeBrainCatalogMemory(options, activityBytes, `Connected Mini ${profile.label} activity projection`);
+      await ensureDiskReserve(directory, activityBytes);
+      const ledger = await this.openConnectedMiniFileActivity(kind, directory, owner.id);
+      try {
+        const activity = proof.parserAlias ? ledger.commitConnectedMiniAliasIngest(source, journal,
+          sqlite ?? pdf ?? arrow ?? parquet ?? jsonl ?? csv ?? proof.text, proof.parserAlias, requireCurrent, previousEpochSource)
+          : kind === "audio" ? ledger.commitConnectedMiniAudioIngest(source, journal, requireCurrent, previousEpochSource)
+          : kind === "video" ? ledger.commitConnectedMiniVideoIngest(source, journal, requireCurrent, previousEpochSource)
+            : sqlite ? ledger.commitConnectedMiniSqliteIngest(source, journal, sqlite, requireCurrent, previousEpochSource)
+            : pdf ? ledger.commitConnectedMiniPdfIngest(source, journal, pdf, requireCurrent, previousEpochSource)
+            : arrow ? ledger.commitConnectedMiniArrowIngest(source, journal, arrow, requireCurrent, previousEpochSource)
+            : parquet ? ledger.commitConnectedMiniParquetIngest(source, journal, parquet, requireCurrent, previousEpochSource)
+              : jsonl ? ledger.commitConnectedMiniJsonlIngest(source, journal, jsonl, requireCurrent, previousEpochSource)
+              : csv ? ledger.commitConnectedMiniCsvIngest(source, journal, csv.normalizedBytes, requireCurrent, previousEpochSource)
+              : kind === "text" ? ledger.commitConnectedMiniTextIngest(source, journal, requireCurrent, previousEpochSource)
+              : ledger.commitConnectedMiniImageIngest(source, journal, requireCurrent, previousEpochSource);
+        const brain = { ...owner, activity, trainingSources: [source], journal: [journal] };
+        return { brain, source, retained };
+      } finally { ledger.close(); }
+    });
+  }
+
+  private async readExistingBrainDocument(id: string, path: string, raw: string): Promise<BrainDocument> {
+    const value = JSON.parse(raw) as unknown;
+    if (isRecord(value) && connectedMiniConfig(value.config)) {
+      if (path !== this.documentPath(id)) throw new Error("Connected Mini cannot substitute a backup for its current outer document.");
+      const expected = { bytes: Buffer.byteLength(raw), sha256: sha256(raw) };
+      const owned = await readWholeBrainCatalogMetadata(path, this.catalogReadOptions(), expected);
+      const { brain, source } = await this.reviewMiniConnectedDocument(id, owned.value, undefined, true);
+      await readWholeBrainCatalogMetadata(path, this.catalogReadOptions(), expected);
+      this.connectedMiniReadSources.set(brain, source);
+      this.issuedConnectedMiniReadSources.add(source);
+      return brain;
+    }
+    if (await pathExists(this.miniConnectedManifestPath(id))) {
+      throw new Error("Connected Mini outer document must preserve the actual format-9 descriptor.");
+    }
+    return normalizeBrain(value);
+  }
+
   async get(id: string, hydrateActivity = true): Promise<BrainDocument> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
     if (this.cloneReadOwner.getStore() !== id && await this.cloneCustody.pending(id)) {
@@ -6153,6 +7008,7 @@ export class BrainRepository {
     }
     const documentPath = this.documentPath(id);
     const hydrateProvenance = async (brain: BrainDocument): Promise<BrainDocument> => {
+      if (brain.config.nativeArchitecture?.formatVersion === 9) return brain; // Already derived from the owned exact files.
       const provenance = brain.provenance;
       if (provenance && !["ground-up", "merged-native"].includes(provenance.originKind)) {
         throw new Error("This saved instance has a non-native origin and is not supported.");
@@ -6183,15 +7039,21 @@ export class BrainRepository {
     };
     try {
       const raw = await readFile(documentPath, "utf8");
+      const document = await this.readExistingBrainDocument(id, documentPath, raw);
+      const miniSource = this.connectedMiniReadSources.get(document);
       const compact = await this.compactConversationDocument(
-        normalizeBrain(JSON.parse(raw)),
+        document,
         true,
         true
       );
-      const hydrated = await this.compactActivityDocument(compact, true, hydrateActivity);
+      // Connected native activity has its own write authority. Hydrate its
+      // current summary normally, but never cache it by rewriting the outer
+      // selected document during a post-Encode (or other ordinary) read.
+      const hydrated = await this.compactActivityDocument(compact, !miniSource, hydrateActivity);
       hydrated.toolPermissions = (
         await this.toolPermissionStore.read(hydrated.id, this.hostPolicyOptions.bootstrapToolPermissions === false ? DEFAULT_TOOL_PERMISSIONS : hydrated.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS)
       ).records;
+      if (miniSource) this.connectedMiniReadSources.set(hydrated, miniSource);
       return hydrateProvenance(hydrated);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -6199,7 +7061,7 @@ export class BrainRepository {
       if (!(await pathExists(backup))) throw new Error(`Brain "${id}" was not found.`);
       const recovered = await readFile(backup, "utf8");
       const brain = await this.compactConversationDocument(
-        normalizeBrain(JSON.parse(recovered)),
+        await this.readExistingBrainDocument(id, backup, recovered),
         true,
         true
       );
@@ -6217,13 +7079,28 @@ export class BrainRepository {
     }
   }
 
+  connectedMiniChatSource(brain: BrainDocument): SavedMiniConnectedSource | undefined {
+    if (brain.config.nativeArchitecture?.formatVersion !== 9) return undefined;
+    const proof = this.connectedMiniReadSources.get(brain);
+    if (!proof || proof.brainId !== brain.id || proof.descriptor.sha256 !== brain.config.nativeArchitecture.sha256) {
+      throw new Error("Connected Mini chat needs the originally verified saved document.");
+    }
+    return proof;
+  }
+
   /** A retained reply reads CURRENT outer settings under its real scalar/stat
    * census allowance. It never reruns legacy migration or loads an engine. */
-  async readForChatOutput(read: ChatOutputDocumentRead, sourceProvenance?: BrainProvenance): Promise<BrainDocument> {
+  async readForChatOutput(read: ChatOutputDocumentRead, sourceProvenance?: BrainProvenance,
+    miniSource?: SavedMiniConnectedSource): Promise<BrainDocument> {
     if (!(read instanceof ChatOutputDocumentRead) || read.source.brainDirectory !== this.brainDirectory(read.source.target.brainId) ||
         read.permissions !== this.toolPermissionStore) throw new Error("Current output hydration belongs to another actual repository/policy owner.");
     read.requireAdmitted(); this.hostPolicyOptions.beforeSavedDataAccess?.();
-    const brain = normalizeBrain(JSON.parse(await read.document()));
+    const terminal = read.source.connectedMini;
+    if (Boolean(terminal) !== Boolean(miniSource) || miniSource && (!this.issuedConnectedMiniReadSources.has(miniSource) ||
+        miniSource.brainId !== read.source.target.brainId || miniSource.descriptor.sha256 !== terminal?.architectureSha256)) {
+      throw new Error("Connected Mini reply differs from its originally verified native graph.");
+    }
+    const brain = normalizeBrain(JSON.parse(await read.document()), miniSource);
     if (brain.id !== read.source.target.brainId || brain.messages.length || brain.traces.length || (brain.journal?.length ?? 0) || brain.trainingSources.length)
       throw new Error("Retained output requires the already migrated current outer document, not a replacement or legacy write.");
     const conversation = ConversationLedger.forChatOutputRead(read), activity = BrainActivityLedger.forChatOutputRead(read);
@@ -6237,7 +7114,104 @@ export class BrainRepository {
     // Original verified provenance is identity-only fallback for older outer
     // documents; it never overwrites current config/name/access or ledgers.
     brain.provenance ??= sourceProvenance;
+    if (miniSource) {
+      const parentIds = miniConnectedImmediateMergeParents(miniSource.descriptor);
+      brain.provenance = { originKind: "merged-native", merge: { descriptorSha256: miniSource.descriptor.sha256,
+        parentIds, initialCurriculumRerun: false } };
+      brain.lineage.parentIds = [...parentIds];
+      this.connectedMiniOutputDocuments.set(brain, read.source);
+    }
     read.requireAdmitted(); return brain;
+  }
+
+  /** Project one verified native pair and trace; never rewrite format-9 configuration. */
+  async appendConnectedMiniChatOutput(document: BrainDocument, source: ChatOutputReceiveSource,
+    original: unknown, result: ChatResult): Promise<BrainDocument> {
+    if (!source.connectedMini || this.connectedMiniOutputDocuments.get(document) !== source ||
+        document.id !== result.brain.id || result.brain.id !== source.target.brainId) {
+      throw new Error("Connected Mini history append requires its actual admitted document and reply.");
+    }
+    const requireCurrent = () => {
+      source.requireResult(original);
+      source.requireReplyProjection(result.brainMessage.id, result.brainMessage.content, result.trace.id);
+      const worker = isRecord(original) ? original : {}, human = isRecord(worker.humanMessage) ? worker.humanMessage : {};
+      if (result.humanMessage.role !== "human" || result.brainMessage.role !== "brain" ||
+          result.humanMessage.id !== human.id || result.humanMessage.content !== human.content ||
+          result.humanMessage.turnId !== source.target.turnId || result.brainMessage.turnId !== source.target.turnId) {
+        throw new Error("Connected Mini history append changed the original observed input/reply.");
+      }
+    };
+    return this.appendConnectedMiniChatHistory(document.id, result, requireCurrent);
+  }
+
+  /** An exact cold receipt may restore the host pair but is never a live delivery/setting grant. */
+  appendConnectedMiniRecoveredChat(document: BrainDocument, proof: ConnectedMiniCommittedChatReceiptProof,
+    result: ChatResult): Promise<BrainDocument> {
+    if (!(proof instanceof ConnectedMiniCommittedChatReceiptProof) || this.connectedMiniChatSource(document) !== proof.savedSource ||
+        proof.brainDirectory !== this.brainDirectory(document.id) || proof.brainId !== document.id) {
+      throw new Error("Connected Mini recovery requires its actual issued document and reply proof.");
+    }
+    return this.appendConnectedMiniChatHistory(document.id, result, () => proof.requireProjection(result));
+  }
+
+  async hasConnectedMiniChatProjection(document: BrainDocument, turnId: string,
+    rows: { humanMessageId: string; brainMessageId: string; traceId: string }): Promise<boolean> {
+    if (!this.connectedMiniChatSource(document)) throw new Error("Connected Mini history lookup needs its saved owner.");
+    const ledger = await ConversationLedger.open(this.brainDirectory(document.id), document.id);
+    try { return ledger.hasProjectedNativeTurn(turnId, rows); }
+    finally { ledger.close(); }
+  }
+
+  /** Only a native-selected original brain message may enter host history.
+   * A missed idle ACK never gives permission to generate another copy. */
+  async projectConnectedMiniIdleSpeech(document: BrainDocument, expected?: Record<string, unknown>,
+    signal?: AbortSignal): Promise<ConnectedMiniIdleSpeechProof | undefined> {
+    const original = this.connectedMiniChatSource(document);
+    if (!original) throw new Error("Connected Mini idle speech needs its actual admitted saved owner.");
+    const selected = await this.readConnectedMiniLifecycleSource(document.id, signal);
+    if (!selected || selected.suspendedCheckpointId) {
+      if (expected) throw new Error("Connected Mini idle speech no longer has its selected quiescent Root.");
+      return undefined;
+    }
+    if (selected.descriptor.sha256 !== original.descriptor.sha256)
+      throw new Error("Connected Mini idle speech cannot project another graph's output.");
+    const directory = this.brainDirectory(document.id);
+    return withSelectedMiniIdleSpeech(directory, selected, expected, this.catalogReadOptions(signal), async (proof, current) => {
+      if (!proof) {
+        if (expected) throw new Error("Connected Mini idle speech acknowledgement has no exact saved message.");
+        return undefined;
+      }
+      const allowed = await this.unlearningValues(document.id, "message", [proof.message]);
+      current();
+      if (allowed.length !== 1 || !isDeepStrictEqual(allowed[0], proof.message)) return undefined;
+      const ledger = await ConversationLedger.open(directory, document.id);
+      try {
+        current();
+        if (ledger.hasProjectedNativeIdleSpeech(proof.message)) return undefined;
+        ledger.append([{ kind: "message", value: proof.message }]);
+        if (!ledger.hasProjectedNativeIdleSpeech(proof.message))
+          throw new Error("Connected Mini idle speech was not durably projected into its host history.");
+        current();
+        return proof;
+      } finally { ledger.close(); }
+    });
+  }
+
+  private async appendConnectedMiniChatHistory(brainId: string, result: ChatResult, requireCurrent: () => void): Promise<BrainDocument> {
+    requireCurrent();
+    const messages = await this.unlearningValues(brainId, "message", [result.humanMessage, result.brainMessage]);
+    const traces = await this.unlearningValues(brainId, "trace", [result.trace]);
+    const [trace] = traces;
+    if (messages.length !== 2 || traces.length !== 1 || !trace) throw new Error("Connected Mini reply is excluded by current installation policy.");
+    const ledger = await ConversationLedger.open(this.brainDirectory(brainId), brainId);
+    try {
+      requireCurrent();
+      result.brain.conversation = ledger.append([...messages.map(value => ({ kind: "message" as const, value })),
+        { kind: "trace", value: trace }]);
+      result.brain.messages = [];
+      result.brain.traces = [];
+      return result.brain;
+    } finally { ledger.close(); }
   }
 
   async persistedSubstrateOverview(
@@ -6259,6 +7233,7 @@ export class BrainRepository {
 
   async save(brain: BrainDocument, touch = true): Promise<BrainDocument> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (await pathExists(this.miniConnectedManifestPath(brain.id))) throw new Error(MINI_RUNTIME_UNAVAILABLE);
     let normalized = await this.compactConversationDocument(
       normalizeBrain(brain)
     );
@@ -6350,10 +7325,12 @@ export class BrainRepository {
         }
         const adaptationSource = brain.activity?.topAdaptation;
         const originKey = brain.originChecksum ?? brain.lineage.rootId;
+        const miniBpw = miniBpwForArchitecture(brain.config.nativeArchitecture);
         return {
           id: brain.id,
           name: brain.name,
           architectureChoice: brainArchitectureChoice(brain.config),
+          ...(miniBpw === undefined ? {} : { miniBpw }),
           preset: brain.config.preset,
           runtime: brain.config.runtime,
           updatedAt: brain.updatedAt,
@@ -6395,10 +7372,56 @@ export class BrainRepository {
    * reminders without replacing concurrent settings or learned/chat state. */
   async markPersonalized(id: string): Promise<BrainDocument> {
     return withBrainWrite(this, id, async () => {
+      if (await pathExists(this.miniConnectedManifestPath(id))) return this.saveConnectedMiniHostPreference(id, "personalized", true);
       const current = await this.get(id);
       if (current.config.personalized === true) return current;
       return this.updateConfigUnlocked(id, { ...current.config, personalized: true });
     });
+  }
+
+  /** Called by the dedicated setting setters under the instance writer. Only
+   * an exact outer preference changes; never republish the selected Mini Root. */
+  async saveConnectedMiniHostPreference<K extends "personalized" | "onlineLearning" | "idleCognition" | "bestWorkEnabled" | "bestWorkExplorationBranches">(
+    id: string, key: K, value: NonNullable<BrainConfig[K]>, guard?: ResourceConfigurationGuard
+  ): Promise<BrainDocument> {
+    if (key === "personalized" ? value !== true : key === "bestWorkExplorationBranches"
+      ? typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 16
+      : !["onlineLearning", "idleCognition", "bestWorkEnabled"].includes(key) || typeof value !== "boolean")
+      throw new Error("Choose an exact Connected Mini host preference.");
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini copy is still being completed.");
+    const directory = this.brainDirectory(id), path = this.documentPath(id), options = this.catalogReadOptions(guard?.signal);
+    const root = join(directory, "engine", "brain.json"), descriptor = this.miniConnectedManifestPath(id);
+    const [outerStat, rootStat, descriptorStat] = await Promise.all([
+      lstat(path, { bigint: true }), lstat(root, { bigint: true }), lstat(descriptor, { bigint: true })
+    ]);
+    const outer = await readWholeBrainCatalogMetadata(path, options);
+    const { brain, source } = await this.reviewMiniConnectedDocument(id, outer.value, guard?.signal, true);
+    if (!isRecord(outer.value) || !isRecord(outer.value.config))
+      throw new Error("Connected Mini lost its exact host settings.");
+    const current = () => {
+      this.hostPolicyOptions.beforeSavedDataAccess?.();
+      this.requireConnectedMiniImageFile(path, outerStat);
+      this.requireConnectedMiniImageFile(root, rootStat);
+      this.requireConnectedMiniImageFile(descriptor, descriptorStat);
+    };
+    await this.assertConnectedMiniSnapshotFences(directory, source, guard?.signal);
+    await readWholeBrainCatalogMetadata(path, options, { bytes: outer.raw.length, sha256: sha256(outer.raw) });
+    await assertResourceConfiguration(brain.config, guard);
+    current();
+    if (brain.config[key] === value) return brain;
+    const next = { ...outer.value, config: { ...outer.value.config, [key]: value } };
+    const wire = JSON.stringify(next, null, 2), staging = `${path}.${randomUUID()}.host-preference-next`;
+    await ensureDiskReserve(directory, Buffer.byteLength(wire) + 65536);
+    await guard?.applying?.(); await assertResourceConfiguration(brain.config, guard);
+    current();
+    try {
+      await writeFile(staging, wire, { flag: "wx", mode: 0o600, flush: true });
+      await assertResourceConfiguration(brain.config, guard);
+      current();
+      renameSync(staging, path);
+    } finally { await rm(staging, { force: true }); }
+    return this.readExistingBrainDocument(id, path, wire);
   }
 
   /** Host scheduling policy only; merge under the existing writer, never reconfigure neural state. */
@@ -6430,9 +7453,12 @@ export class BrainRepository {
       let target = await this.get(brainId);
       await assertResourceConfiguration(target.config, guard);
       if (target.config.idleCognition !== enabled) {
-        await guard?.applying?.(); await assertResourceConfiguration(target.config, guard);
-        target.config.idleCognition = enabled;
-        target = await this.save(target);
+        if (target.config.nativeArchitecture?.formatVersion === 9) {
+          target = await this.saveConnectedMiniHostPreference(brainId, "idleCognition", enabled, guard);
+        } else {
+          await guard?.applying?.(); await assertResourceConfiguration(target.config, guard);
+          target = await this.save({ ...target, config: { ...target.config, idleCognition: enabled } });
+        }
       }
       return {
         schemaVersion: 1,
@@ -6472,12 +7498,17 @@ export class BrainRepository {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const active = (await this.list()).filter(brain => brain.activeMode);
+    const active: BrainSummary[] = [];
+    for (const brain of await this.list()) {
+      // A saved Connected Mini document is inspectable, but the legacy
+      // migration cannot rewrite its locked controller configuration.
+      if (brain.activeMode && !await pathExists(this.miniConnectedManifestPath(brain.id))) active.push(brain);
+    }
     let result: BrainActiveModeResult | undefined;
     if (active.length > 1) {
       result = await withBrainWrite(this, active.map(brain => brain.id), async () => {
         const current = await Promise.all(active.map(brain => this.get(brain.id)));
-        const enabled = current.filter(brain => brain.config.idleCognition)
+        const enabled = current.filter(brain => brain.config.idleCognition && brain.config.nativeArchitecture?.formatVersion !== 9)
           .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
         const target = enabled[0];
         if (!target) return undefined;
@@ -6501,7 +7532,13 @@ export class BrainRepository {
 
   /** Normalize an untrusted renderer/import config without persisting it. */
   prepareConfig(config: unknown): BrainConfig {
-    return clone(normalizeConfig(config));
+    const normalized = normalizeConfig(config);
+    // A reviewed destination can name Mini before it has an assembled
+    // descriptor. Preserve the selection, not a native Create/Load grant.
+    if (isRecord(config) && config.architectureChoice === "mini" && config.nativeArchitecture === undefined) {
+      normalized.architectureChoice = "mini";
+    }
+    return clone(normalized);
   }
 
   private async updateConfigUnlocked(id: string, config: BrainConfig): Promise<BrainDocument> {
@@ -6520,9 +7557,9 @@ export class BrainRepository {
     name?: string,
     operation?: BrainStorageOperationHooks
   ): Promise<BrainDocument> {
-    return withBrainWrite(this, id, () =>
-      this.copyOnWriteClone(id, name, "fork", operation), operation?.signal
-    );
+    return withBrainWrite(this, id, async () => await pathExists(this.miniConnectedManifestPath(id))
+      ? this.copyLocalConnectedMini(id, name, "fork", operation)
+      : this.copyOnWriteClone(id, name, "fork", operation), operation?.signal);
   }
 
   async forkForSideChat(id: string, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
@@ -6530,14 +7567,272 @@ export class BrainRepository {
     return withBrainWrite(this, id, () => this.copyOnWriteClone(id, "Temporary side chat", "fork", operation, undefined, true), operation.signal);
   }
 
+  /** Main-only staging for the dedicated read-only side-chat owner. The public
+   * side-chat route must separately provide its managed Load and inference. */
+  async forkConnectedMiniForSideChat(parentId: string, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
+    const id = requireSafeId(parentId);
+    if (isSideChatForkId(id)) throw new Error("A side chat cannot fork another side chat.");
+    const { signal } = operation;
+    return withBrainWrite(this, id, async () => {
+      this.hostPolicyOptions.beforeSavedDataAccess?.();
+      if (!this.miniConnectedIdentityStager) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+      if (await this.cloneCustody.pending(id)) throw new Error("A side chat cannot use an unpublished parent.");
+      const repositoryRoot = await realpath(this.root), input = this.brainDirectory(id), directory = join(repositoryRoot, id);
+      const original = await lstat(input, { bigint: true }), options = this.catalogReadOptions(signal, false);
+      const requireDirectory = async () => {
+        signal.throwIfAborted();
+        const current = await lstat(input, { bigint: true });
+        if (!original.isDirectory() || !current.isDirectory() || current.dev !== original.dev || current.ino !== original.ino ||
+            current.birthtimeNs !== original.birthtimeNs || await realpath(input) !== directory)
+          throw new Error("Connected Mini side chat lost the exact saved parent directory.");
+      };
+      await requireDirectory();
+      const livePath = join(directory, "brain.json"), birthPath = join(directory, "origin.json");
+      const rootPath = join(directory, "engine", "brain.json"), firstPath = join(directory, "engine", "mini-connected-origin.json");
+      const [live, birth] = await Promise.all([readWholeBrainCatalogMetadata(livePath, options), readWholeBrainCatalogMetadata(birthPath, options)]);
+      const { brain: parent, source } = await this.reviewMiniConnectedDocument(id, live.value, signal);
+      const origin = normalizeBrain(birth.value, source);
+      const first = await readSavedMiniConnectedBirthCheckpoint(directory, id, options);
+      if (origin.lineage.rootId !== parent.lineage.rootId || parent.lineage.generation >= 1_000_000 ||
+          parent.originChecksum !== assertOriginChecksum(birth.value, "The connected Mini side-chat source origin") ||
+          first.connectedMini.architectureSha256 !== source.descriptor.sha256)
+        throw new Error("Connected Mini side chat needs the parent's matching native and outer birth.");
+      const requireSource = async () => {
+        await requireDirectory();
+        await this.requireQuiescentConnectedMiniFork(directory, parent, signal);
+        const root = await readWholeBrainCatalogMetadata(rootPath, options);
+        if (!isRecord(root.value) || Object.hasOwn(root.value, "connectedExecution") || sha256(root.raw) !== source.selectedRootSha256 ||
+            await this.hashConnectedMiniSnapshotFile(firstPath, signal) !== first.metadataSha256)
+          throw new Error("Connected Mini side chat needs the same quiescent native Root and birth.");
+        for (const [path, doc] of [[livePath, live], [birthPath, birth]] as const)
+          await readWholeBrainCatalogMetadata(path, options, { bytes: doc.raw.length, sha256: sha256(doc.raw) });
+        await this.assertConnectedMiniSnapshotFences(directory, source, signal);
+      };
+      await requireSource();
+
+      // Only the authenticated native closures cross this boundary. No parent
+      // host books, grants, plug-ins, artifacts, workspaces, or return baseline.
+      const area = await mkdtemp(join(repositoryRoot, ".connected-mini-import-"));
+      const areaOwner = await lstat(area, { bigint: true });
+      const checkDisk = async (bytes: number) => {
+        signal.throwIfAborted(); await operation.checkDisk(area, bytes); signal.throwIfAborted();
+      };
+      let targetId = "", custody: BrainCloneHandle | undefined, retainedStage = false;
+      let prepared: BrainDocument | undefined;
+      try {
+        const currentDirectory = join(area, "current", id), originDirectory = join(area, "origin", id);
+        await Promise.all(["current", "origin", "rebound"].map(scope => mkdir(join(area, scope), { mode: 0o700 })));
+        const current = await stageSavedMiniConnectedCheckpoint(directory, id, currentDirectory, { ...options, checkDisk });
+        const born = await stageSavedMiniConnectedBirthCheckpoint(directory, id, originDirectory, { ...options, checkDisk });
+        if (current.metadataSha256 !== source.selectedRootSha256 || born.metadataSha256 !== first.metadataSha256)
+          throw new Error("Connected Mini side chat cannot stage a different native checkpoint.");
+        await this.assertConnectedMiniSnapshotFences(currentDirectory, source, signal);
+        await this.assertConnectedMiniSnapshotFences(originDirectory, source, signal);
+        for (;;) {
+          signal.throwIfAborted(); targetId = `sidechat-${randomUUID()}`;
+          try { custody = await this.cloneCustody.begin(id, targetId, "fork"); break; }
+          catch (error) { if (!(error instanceof BrainCloneTargetExistsError)) throw error; }
+        }
+        const storageDirectory = join(area, "rebound", targetId), destination = this.brainDirectory(targetId);
+        const name = "Temporary side chat";
+        const sideConfig = (config: BrainConfig, descriptor: MiniConnectedNativeArchitectureDescriptor): BrainConfig => ({
+          ...clone(config), nativeArchitecture: descriptor, name, onlineLearning: false, recursiveImprovement: false,
+          idleCognition: false, bestWorkEnabled: false, agentForkEnabled: false, agentBranchOverrideEnabled: false
+        });
+        await operation.checkpoint({ phase: "materializing", label: "Staging the private Connected Mini side-chat checkpoint", targetBrainId: targetId });
+        await custody.validate();
+        const selected = await this.verifyFreshConnectedMiniStage({ repositoryRoot, currentDirectory, originDirectory, storageDirectory,
+          brainId: targetId, sourceBrainId: id, sourceCurrentRootSha256: current.metadataSha256, sourceOriginRootSha256: born.metadataSha256,
+          originalDescriptor: source.descriptor, config: sideConfig(parent.config, source.descriptor), signal, admit: options.admit }, options,
+        () => { retainedStage = true; });
+        await checkDisk(512 * 1024);
+        await custody.validate();
+        await rename(join(storageDirectory, "engine"), join(destination, "engine"));
+        await mkdir(join(destination, "conversation"), { mode: 0o700 });
+        await mkdir(BrainActivityLedger.directory(destination), { mode: 0o700 });
+        const conversation = await ConversationLedger.open(destination, targetId);
+        let conversationSummary: ReturnType<ConversationLedger["integrity"]>;
+        try { conversationSummary = conversation.integrity(); } finally { conversation.close(); }
+        const activity = await BrainActivityLedger.open(destination, targetId);
+        let activitySummary: BrainActivityLedgerSummary;
+        try { activitySummary = activity.integrity(); } finally { activity.close(); }
+        if (conversationSummary.totalEntries || activitySummary.journalCount || activitySummary.trainingSourceVersionCount)
+          throw new Error("Connected Mini side chat needs fresh child-owned host books.");
+        const now = new Date().toISOString(), parentIds = miniConnectedImmediateMergeParents(selected.descriptor);
+        const permissions = DEFAULT_TOOL_PERMISSIONS.map(permission => ({ ...permission, level: "off" as const, updatedAt: now }));
+        const shape = (config: BrainConfig): BrainDocument => ({
+          schemaVersion: BRAIN_SCHEMA_VERSION, releaseFormat: STABLE_RELEASE_FORMAT, id: targetId, name, createdAt: now, updatedAt: now,
+          readiness: { state: "ready", startedAt: now, completedAt: now, attempt: 1 },
+          lineage: { parentId: id, rootId: parent.lineage.rootId, parentIds: [...parentIds], generation: parent.lineage.generation + 1 },
+          provenance: { originKind: "merged-native", merge: { descriptorSha256: selected.descriptor.sha256, parentIds: [...parentIds], initialCurriculumRerun: false } },
+          config: sideConfig(config, selected.descriptor), concepts: {}, synapses: {}, ideas: [], workingMemory: [],
+          liquidState: { values: [], timeConstants: [], lastUpdatedAt: now }, messages: [], traces: [], trainingSources: [], journal: [],
+          conversation: conversationSummary, activity: activitySummary, toolPermissions: permissions,
+          counters: { plasticityEvents: 0, inferenceCount: 0, consolidationCycles: 0 }
+        });
+        const child = shape(parent.config), originDocument = shape(origin.config);
+        child.originChecksum = originDocument.originChecksum = originChecksumFor(originDocument);
+        const childJson = JSON.stringify(child, null, 2), originJson = JSON.stringify(originDocument, null, 2);
+        await checkDisk(Buffer.byteLength(childJson) + Buffer.byteLength(originJson) + 65536);
+        await atomicWrite(join(destination, "origin.json"), originJson);
+        await captureMiniConnectedBirthHost(destination, originDocument, { ...options, checkDisk });
+        await initializeInstanceVoice(destination, targetId, "copy-auto");
+        const installed = await this.toolPermissionStore.replaceIdentity(targetId, permissions);
+        if (installed.records.length !== permissions.length || installed.records.some(record => record.level !== "off"))
+          throw new Error("Connected Mini side-chat grants must all be off before publication.");
+        const projected = await this.reviewMiniConnectedDocument(targetId, child, signal);
+        if (projected.source.selectedRootSha256 !== selected.currentRootSha256 ||
+            await this.hashConnectedMiniSnapshotFile(join(destination, "engine", "mini-connected-origin.json"), signal) !== selected.originRootSha256)
+          throw new Error("Connected Mini side chat lost the exact staged child Root or birth.");
+        prepared = projected.brain;
+        prepared.toolPermissions = installed.records;
+        this.connectedMiniReadSources.set(prepared, projected.source);
+        this.issuedConnectedMiniReadSources.add(projected.source);
+        await custody.expectPublication(sha256(childJson));
+        await requireSource(); await custody.validate(); signal.throwIfAborted();
+        await atomicWrite(this.documentPath(targetId), childJson);
+        await custody.complete();
+        await this.observeCommittedBrain(prepared);
+        return prepared;
+      } catch (error) {
+        if (custody) {
+          try {
+            await custody.writerUnwound();
+            if ((await custody.abort()).state === "published") {
+              const result = prepared ?? await this.get(targetId, false);
+              await this.observeCommittedBrain(result);
+              return result;
+            }
+          } catch (cleanupError) { if (error instanceof Error) Object.assign(error, { recoverable: true, cleanupError }); }
+        }
+        throw error;
+      } finally {
+        const owned = !retainedStage && await lstat(area, { bigint: true }).catch(() => undefined);
+        if (owned && owned.isDirectory() && owned.dev === areaOwner.dev && owned.ino === areaOwner.ino && await realpath(area).catch(() => undefined) === area)
+          await removeTreeWithRetry(area).catch(error => console.warn("Connected Mini side-chat staging cleanup is pending:", error));
+      }
+    }, signal);
+  }
+
+  /** Read the exact native learned-role delta under both saved-owner locks.
+   * This neither changes the active allocation nor hydrates either host book. */
+  async readConnectedMiniForkLearnedDelta(parentId: string, childId: string, signal?: AbortSignal) {
+    if (parentId === childId || isSideChatForkId(parentId) || isSideChatForkId(childId))
+      throw new Error("Connected Mini learned return needs a genuine installed parent and child.");
+    return withBrainWrite(this, [parentId, childId], async () => {
+      this.hostPolicyOptions.beforeSavedDataAccess?.();
+      const options = this.catalogReadOptions(signal, false);
+      const read = async (id: string) => {
+        if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini learned return cannot use an unpublished owner.");
+        const directory = this.brainDirectory(id), path = this.documentPath(id);
+        const doc = await readWholeBrainCatalogMetadata(path, options);
+        const brain = doc.value;
+        if (!isRecord(brain) || brain.id !== id || !isRecord(brain.config) || brain.config.architectureChoice !== "mini" ||
+            !isRecord(brain.config.nativeArchitecture) || brain.config.nativeArchitecture.formatVersion !== 9 ||
+            !isRecord(brain.readiness) || brain.readiness.state !== "ready" || !isRecord(brain.lineage) || typeof brain.lineage.rootId !== "string")
+          throw new Error("Connected Mini learned return needs ready, same-architecture saved owners.");
+        return { directory, path, expected: { bytes: doc.raw.length, sha256: sha256(doc.raw) }, architecture: brain.config.nativeArchitecture,
+          rootId: brain.lineage.rootId, parentId: brain.lineage.parentId };
+      };
+      const [parent, child] = await Promise.all([read(parentId), read(childId)]);
+      if (child.parentId !== parentId || child.rootId !== parent.rootId)
+        throw new Error("Connected Mini learned return needs its original controlling parent.");
+      const baseline = await readMiniConnectedForkBaseline(child.directory, parentId, childId, options).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") throw new Error("This saved Mini agent has no original learned baseline. Its learned changes cannot be returned without guessing what the parent already knew.");
+        throw error;
+      });
+      // Serial admitted reads keep bounded verification scratch to one owner.
+      const parentLearned = await readSavedMiniConnectedLearnedSelection(parent.directory, parentId, options);
+      const childLearned = await readSavedMiniConnectedLearnedSelection(child.directory, childId, options);
+      if (canonicalJson(parent.architecture) !== canonicalJson(parentLearned.descriptor) ||
+          canonicalJson(child.architecture) !== canonicalJson(childLearned.descriptor))
+        throw new Error("Connected Mini learned return lost its saved layout binding.");
+      await this.assertConnectedMiniSnapshotFences(parent.directory, parentLearned, signal);
+      await this.assertConnectedMiniSnapshotFences(child.directory, childLearned, signal);
+      await Promise.all([parent, child].map(owner => readWholeBrainCatalogMetadata(owner.path, options, owner.expected)));
+      return { parent, child, parentLearned, childLearned, delta: planMiniConnectedForkLearnedDelta(baseline, parentLearned, childLearned) };
+    }, signal);
+  }
+
+  /** Publish only selected learned roles after the actual loaded parent retires. */
+  async installConnectedMiniForkLearnedDelta(review: Awaited<ReturnType<BrainRepository["readConnectedMiniForkLearnedDelta"]>>,
+    operation: BrainStorageOperationHooks, requireUnloaded: () => void): Promise<BrainDocument> {
+    const { parent, child, parentLearned, childLearned, delta } = review;
+    const parentId = parentLearned.brainId, childId = childLearned.brainId;
+    return withBrainWrite(this, [parentId, childId], async () => {
+      const options = this.catalogReadOptions(operation.signal, false);
+      const requireCurrent = async () => {
+        operation.signal.throwIfAborted(); requireUnloaded();
+        await operation.checkpoint({ phase: "materializing", label: "Returning the agent's learned Mini regions to the parent", targetBrainId: parentId });
+        await Promise.all([parent, child].map(owner => readWholeBrainCatalogMetadata(owner.path, options, owner.expected)));
+        await this.assertConnectedMiniSnapshotFences(parent.directory, parentLearned, operation.signal);
+        await this.assertConnectedMiniSnapshotFences(child.directory, childLearned, operation.signal);
+        requireUnloaded();
+      };
+      await requireCurrent();
+      let selected = false;
+      if (delta.linkBank || delta.regionalCores.length) {
+        const area = await mkdtemp(join(await realpath(this.root), ".connected-mini-return-"));
+        const owner = await lstat(area, { bigint: true });
+        const checkDisk = async (bytes: number) => { await operation.checkDisk(area, bytes); };
+        let retain = false;
+        try {
+          const staged = await stageSavedMiniConnectedLearnedReturn(parent.directory, child.directory, join(area, parentId), {
+            parent: parentLearned, child: childLearned, takeChildLinkBank: delta.linkBank !== undefined,
+            takeChildRegions: delta.regionalCores.map(region => region.index)
+          }, { ...options, checkDisk });
+          await installStagedMiniConnectedLearnedReturn(staged, { ...options, checkDisk, requireCurrent, requireUnloaded });
+          selected = true;
+        } catch (error) {
+          retain = error instanceof MiniConnectedLearnedReturnPublicationUncertain;
+          throw error;
+        } finally {
+          const current = !retain && await lstat(area, { bigint: true }).catch(() => undefined);
+          if (current && current.dev === owner.dev && current.ino === owner.ino && current.birthtimeNs === owner.birthtimeNs &&
+              await realpath(area).catch(() => undefined) === area) await removeTreeWithRetry(area).catch(() => undefined);
+        }
+      }
+      try {
+        // A Stop after the observed Root swap cannot report it as rolled back.
+        const doc = await readWholeBrainCatalogMetadata(parent.path, selected ? { ...options, signal: undefined } : options, parent.expected);
+        const result = await this.readExistingBrainDocument(parentId, parent.path, doc.raw.toString("utf8"));
+        await this.observeCommittedBrain(result);
+        return result;
+      } catch (error) {
+        if (selected && error instanceof Error) Object.assign(error, { nativeInstallationCommitted: true, brainId: parentId });
+        throw error;
+      }
+    }, operation.signal);
+  }
+
   /** Use the selected child as the exact native context source while the
    * requesting parent owns the newly scheduled agent. */
-  async forkAgentContext(parentId: string, sourceId: string, name: string, operation: BrainStorageOperationHooks): Promise<BrainDocument> {
-    if (parentId === sourceId || isSideChatForkId(sourceId)) throw new Error("Choose a saved native agent as the fork source.");
+  async forkAgentContext(parentId: string, sourceId: string, name: string, operation: BrainStorageOperationHooks,
+    boundary?: CommittedAgentForkBoundary): Promise<BrainDocument> {
+    if (parentId === sourceId || isSideChatForkId(sourceId) || boundary && sourceId.startsWith("sidechat-"))
+      throw new Error("Choose a saved native agent as the fork source.");
     return withBrainWrite(this, [parentId, sourceId], async () => {
-      const [parent, source] = await Promise.all([this.get(parentId, false), this.get(sourceId, false)]);
+      const connected = await pathExists(this.miniConnectedManifestPath(sourceId));
+      if (boundary && !connected) throw new Error("Selected Connected Mini Spawn needs a saved Connected Mini agent source.");
+      const read = connected ? async (id: string) => {
+        this.hostPolicyOptions.beforeSavedDataAccess?.();
+        if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini Start cannot read an unpublished owner.");
+        const path = this.documentPath(id);
+        // Start needs saved identity and lineage, not conversation hydration.
+        // get() can migrate a host ledger even with hydrateActivity disabled.
+        return this.readExistingBrainDocument(id, path, await readFile(path, "utf8"));
+      } : (id: string) => this.get(id, false);
+      const [parent, source] = await Promise.all([read(parentId), read(sourceId)]);
       if (source.lineage.parentId !== parentId || source.lineage.rootId !== parent.lineage.rootId)
         throw new Error("The selected fork source is not this parent's agent.");
+      if (connected) {
+        if (source.config.nativeArchitecture?.formatVersion !== 9 || parent.id !== parentId ||
+            source.id !== sourceId || isSideChatForkId(parentId))
+          throw new Error("Connected Mini Start needs its exact saved controller and child, not aliases.");
+        if (boundary && parent.config.nativeArchitecture?.formatVersion !== 9)
+          throw new Error("A selected Connected Mini agent fork needs its original format-9 controller.");
+        return this.copyLocalConnectedMini(sourceId, name, "fork", operation, parent, boundary);
+      }
       return this.copyOnWriteClone(sourceId, name, "fork", operation, undefined, false, parent);
     }, operation.signal);
   }
@@ -6566,9 +7861,44 @@ export class BrainRepository {
     }
     const owned = Object.freeze({ checkpointId, turnId, actionId, ...(inheritedExecutionId === undefined ? {} : { inheritedExecutionId }) });
     return withBrainWrite(this, id, async () => {
+      if (await pathExists(this.miniConnectedManifestPath(id))) {
+        if (inheritedExecutionId !== undefined) throw new Error("Connected Mini agent handoff needs its own Root-selected parent turn, not a borrowed cursor.");
+        return this.copyLocalConnectedMini(id, name, "fork", operation, undefined, owned);
+      }
       const digest = await this.requireCommittedAgentFork(id, owned, operation.signal);
       return this.copyOnWriteClone(id, name, "fork", operation, { ...owned, digest });
     }, operation.signal);
+  }
+
+  private async requireConnectedMiniAgentFork(directory: string, source: SavedMiniConnectedSource,
+    boundary: CommittedAgentForkBoundary, options: WholeBrainCatalogReadOptions, alternateSourceId?: string) {
+    if (boundary.inheritedExecutionId !== undefined || source.suspendedCheckpointId !== boundary.checkpointId)
+      throw new Error("Connected Mini agent fork no longer owns its exact paused parent checkpoint.");
+    const selected = await readSavedMiniConnectedExecutionManifest(directory, source.descriptor, source.selectedRootSha256, options);
+    const worker = selected.manifest.worker, frontier = selected.manifest.frontier;
+    if (selected.checkpointId !== boundary.checkpointId || selected.turnId !== boundary.turnId ||
+        !["single-pass", "selected-replay"].includes(String(selected.manifest.phase)) || !isRecord(frontier) ||
+        frontier.phase !== "native-text-token-boundary" || !isRecord(worker) || !isRecord(worker.inbox) ||
+        !Array.isArray(worker.actions) || !Array.isArray(worker.inbox.awaiting) || !isRecord(worker.inbox.expected)) {
+      throw new Error("Connected Mini agent fork must use the original selected action and typed inbox.");
+    }
+    const pending: Record<string, unknown>[] = [];
+    for (const action of worker.actions) {
+      if (!isRecord(action) || action.bestWorkDeferredResult !== true) continue;
+      const protocol = bestWorkDeferredAgentProtocol(action);
+      if (!protocol || action.bestWorkInlineResult === true || typeof action.actionId !== "string" ||
+          !/^[a-f0-9]{32}$/.test(action.actionId) || canonicalJson(worker.inbox.expected[action.actionId]) !== canonicalJson(protocol))
+        throw new Error("Connected Mini agent fork lost its chosen action or its inbox ownership.");
+      if (worker.inbox.awaiting.includes(action.actionId)) pending.push(action);
+    }
+    const action = pending[0];
+    if (pending.length !== 1 || action?.actionId !== boundary.actionId || !isRecord(action.arguments) ||
+        (alternateSourceId !== undefined
+          ? action.action !== "spawn" || action.arguments.forkFromAgentId !== alternateSourceId
+          : action.action !== "start" && (action.action !== "spawn" || Object.hasOwn(action.arguments, "forkFromAgentId")))) {
+      throw new Error("Connected Mini can only fork for its exact pending native action and selected source.");
+    }
+    return selected;
   }
 
   private async requireCommittedAgentFork(id: string, boundary: CommittedAgentForkBoundary,
@@ -6615,9 +7945,9 @@ export class BrainRepository {
     name?: string,
     operation?: BrainStorageOperationHooks
   ): Promise<BrainDocument> {
-    return withBrainWrite(this, id, () =>
-      this.copyOnWriteClone(id, name, "duplicate", operation), operation?.signal
-    );
+    return withBrainWrite(this, id, async () => await pathExists(this.miniConnectedManifestPath(id))
+      ? this.copyLocalConnectedMini(id, name, "duplicate", operation)
+      : this.copyOnWriteClone(id, name, "duplicate", operation), operation?.signal);
   }
 
   private async copyOnWriteClone(
@@ -6630,7 +7960,9 @@ export class BrainRepository {
     controllingParent?: Pick<BrainDocument, "id" | "lineage">
   ): Promise<BrainDocument> {
     storageOperation?.signal.throwIfAborted();
+    if (await pathExists(this.miniConnectedManifestPath(id))) throw new Error(MINI_RUNTIME_UNAVAILABLE);
     const source = await this.get(id);
+    if (source.config.nativeArchitecture?.formatVersion === 9) throw new Error(MINI_RUNTIME_UNAVAILABLE);
     const sourceOriginPath = join(this.brainDirectory(id), "origin.json");
     const hasSourceOrigin = await pathExists(sourceOriginPath);
     let sourceOriginBlob: string | undefined;
@@ -6793,7 +8125,7 @@ export class BrainRepository {
       if (agentFork && await this.requireCommittedAgentFork(source.id, agentFork, storageOperation!.signal) !== agentFork.digest) {
         throw new Error("Native agent fork's suspended source changed before child publication.");
       }
-      await custody.complete();
+      await custody.complete(operation === "fork" ? storageOperation?.beforeForkPublication : undefined);
       await this.observeCommittedBrain(completed);
       this.agentDataInstallations.delete(completed.id);
       return completed;
@@ -6958,7 +8290,7 @@ export class BrainRepository {
   async prepareNativeEvolutionSelection(id: string, candidateId: string, kind: NativeEvolutionInstallOperation,
     operation?: BrainStorageOperationHooks): Promise<VerifiedNativeEvolutionSelection> {
     return withBrainWrite(this, id, async () => {
-      await this.get(id);
+      if ((await this.get(id)).config.nativeArchitecture?.formatVersion === 9) throw new Error(MINI_RUNTIME_UNAVAILABLE);
       return issueNativeEvolutionSelection(this.brainDirectory(id), id, candidateId, kind, this.catalogReadOptions(operation?.signal));
     }, operation?.signal);
   }
@@ -6975,6 +8307,901 @@ export class BrainRepository {
     };
     return writer ? this.runNativeEvolutionWriter(writer, selection.brainId, snapshot)
       : withBrainWrite(this, selection.brainId, snapshot, operation?.signal);
+  }
+
+  private async assertConnectedMiniSnapshotFences(directory: string, source: Pick<SavedMiniConnectedSource, "brainId" | "descriptor">, signal?: AbortSignal): Promise<void> {
+    const engine = join(directory, "engine");
+    signal?.throwIfAborted(); await this.assertUnlearningSnapshotAllowed(source.brainId, engine);
+    for (const region of source.descriptor.regions) {
+      signal?.throwIfAborted();
+      const saved = join(engine, "mini-connected-sources", ...region.path.split("/"));
+      await this.assertUnlearningSnapshotAllowed(region.sourceId, saved);
+      if (region.originRootSha256 !== null) await this.assertUnlearningSnapshotAllowed(region.sourceId, join(saved, "origin"));
+    }
+    signal?.throwIfAborted();
+  }
+
+  private async hashConnectedMiniSnapshotFile(path: string, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    const before = await lstat(path, { bigint: true });
+    const identity = (info: typeof before) => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+    if (!before.isFile() || await realpath(path) !== path) throw new Error("Connected Mini Recovery Point file is not owned.");
+    const handle = await open(path, fsConstants.O_RDONLY | (process.platform === "win32" ? 0 : fsConstants.O_NOFOLLOW));
+    try {
+      const requireCurrent = async () => {
+        signal?.throwIfAborted();
+        if (identity(await handle.stat({ bigint: true })) !== identity(before) || identity(await lstat(path, { bigint: true })) !== identity(before))
+          throw new Error("Connected Mini Recovery Point file changed while hashing.");
+      };
+      await requireCurrent();
+      const hash = createHash("sha256");
+      for await (const chunk of handle.createReadStream({ autoClose: false, highWaterMark: 65_536, signal })) hash.update(chunk);
+      await requireCurrent(); return hash.digest("hex");
+    } finally { await handle.close(); }
+  }
+
+  private async verifyConnectedMiniStandaloneLedger(path: string, id: string): Promise<void> {
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile() || await realpath(path) !== path) throw new Error("Connected Mini saved ledger is not an owned regular file.");
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      const sidecar = await lstat(path + suffix).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      if (sidecar) throw new Error("Connected Mini saved ledger must not have a live SQLite sidecar.");
+    }
+    const file = await open(path, fsConstants.O_RDONLY | (process.platform === "win32" ? 0 : fsConstants.O_NOFOLLOW));
+    try {
+      const header = Buffer.alloc(100), { bytesRead } = await file.read(header, 0, header.length, 0);
+      if (bytesRead !== header.length || !header.subarray(0, 16).equals(Buffer.from("SQLite format 3\0")) || header[18] !== 1 || header[19] !== 1)
+        throw new Error("Connected Mini saved ledger is not an immutable standalone SQLite image.");
+    } finally { await file.close(); }
+    const database = new DatabaseSync(sqliteFilename(path), { readOnly: true });
+    try {
+      database.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-256;");
+      if (database.prepare("SELECT value FROM meta WHERE key='brainId'").get()?.value !== id ||
+          database.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("Connected Mini saved ledger lost its exact owner or integrity.");
+    } finally { database.close(); }
+  }
+
+  private async requireQuiescentConnectedMiniFork(directory: string, brain: BrainDocument, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (brain.readiness.state !== "ready") throw new Error("Connected Mini Fork requires a ready saved parent.");
+    const engine = join(directory, "engine"), path = join(engine, ".execution");
+    const architecture = brain.config.nativeArchitecture;
+    if (architecture?.formatVersion === 9) {
+      await requireQuiescentMiniConnectedHistory(engine, brain.id, architecture.sha256, architecture.regions.length,
+        this.catalogReadOptions(signal, false));
+      return;
+    }
+    const owned = await lstat(path).catch((cause: NodeJS.ErrnoException) => { if (cause.code !== "ENOENT") throw cause; });
+    if (!owned) return;
+    const refused = () => new Error("Connected Mini Fork needs a quiescent saved parent without a retained execution or continuation.");
+    if (!owned.isDirectory() || await realpath(path) !== path) throw refused();
+    // The ordinary controller keeps its original lifecycle guard. Its
+    // execution markers are not the format-9 Root-selected protocol.
+    for await (const entry of await opendir(path)) {
+      signal?.throwIfAborted();
+      if (entry.name !== "unloaded.json" || !entry.isFile()) throw refused();
+    }
+    const selected = await nativeExecutionFiles(engine, brain.id);
+    if (selected.active || selected.ordinaryRoot || [...selected.files.keys()].some(key => key !== ".execution/unloaded.json")) throw refused();
+    signal?.throwIfAborted();
+  }
+
+  private async selectConnectedMiniForkController(parent: BrainDocument, options: WholeBrainCatalogReadOptions,
+    committed?: Readonly<{ boundary: CommittedAgentForkBoundary; sourceId: string }>) {
+    const input = this.brainDirectory(parent.id), directory = await realpath(input), original = await lstat(input, { bigint: true });
+    const selected = Object.freeze({ id: parent.id, rootId: requireSafeId(parent.lineage.rootId), generation: parent.lineage.generation });
+    const checkOwner = async () => {
+      options.signal?.throwIfAborted();
+      const named = await lstat(input, { bigint: true });
+      if (!original.isDirectory() || !named.isDirectory() || named.dev !== original.dev || named.ino !== original.ino ||
+          named.birthtimeNs !== original.birthtimeNs || await realpath(input) !== directory || directory !== join(await realpath(this.root), parent.id))
+        throw new Error("Connected Mini Start requires its same owned controller directory, not an alias.");
+    };
+    await checkOwner();
+    if (parent.readiness.state !== "ready" || !Number.isSafeInteger(selected.generation) || selected.generation < 0 || selected.generation >= 1_000_000 ||
+        ![8, 9].includes(parent.config.nativeArchitecture?.formatVersion ?? 0))
+      throw new Error("Connected Mini Start needs an actual ready Mini controller and valid lineage.");
+    const path = join(directory, "brain.json"), engine = join(directory, "engine"), metadataPath = join(engine, "brain.json");
+    const doc = await readWholeBrainCatalogMetadata(path, options), wire = doc.value;
+    if (!isRecord(wire) || wire.id !== selected.id || !isRecord(wire.readiness) || wire.readiness.state !== "ready" ||
+        !isRecord(wire.lineage) || wire.lineage.rootId !== selected.rootId || wire.lineage.generation !== selected.generation)
+      throw new Error("Connected Mini Start lost its exact saved controlling parent lineage.");
+    const connected = this.connectedMiniChatSource(parent);
+    const solo = parent.config.nativeArchitecture?.formatVersion === 8 ?
+      await readSavedMiniRuntimeShapeFromPaths({ boundaryDirectory: directory, metadataPath, stateDirectory: join(engine, "state") }, parent.id, options) : undefined;
+    const expectedRoot = connected?.selectedRootSha256 ?? solo?.metadataSha256;
+    if (!expectedRoot || (connected?.descriptor ?? solo?.descriptor)?.sha256 !== parent.config.nativeArchitecture?.sha256)
+      throw new Error("Connected Mini Start needs its actual saved controller architecture.");
+    const root = await readWholeBrainCatalogMetadata(metadataPath, options);
+    if (sha256(root.raw) !== expectedRoot || !isRecord(root.value) || root.value.brain_id !== parent.id || root.value.native_execution != null ||
+        root.value.ultra_execution != null || connectedExecutionEntries(root.value).some(entry => ["queued", "suspended"].includes(entry.status)))
+      throw new Error("Connected Mini agent fork needs the same owned controller Root without an overlapping cursor.");
+    const requireCurrent = async () => {
+      await checkOwner();
+      await readWholeBrainCatalogMetadata(path, options, { bytes: doc.raw.length, sha256: sha256(doc.raw) });
+      await readWholeBrainCatalogMetadata(metadataPath, options, { bytes: root.raw.length, sha256: expectedRoot });
+      if (committed) {
+        if (!connected) throw new Error("Selected Connected Mini Spawn lost the exact connected controller.");
+        await this.assertConnectedMiniSnapshotFences(directory, connected, options.signal);
+        await this.requireConnectedMiniAgentFork(directory, connected, committed.boundary, options, committed.sourceId);
+      } else await this.requireQuiescentConnectedMiniFork(directory, parent, options.signal);
+    };
+    await requireCurrent();
+    return { selected, requireCurrent };
+  }
+
+  private async copyLocalConnectedMini(id: string, name: string | undefined, kind: "fork" | "duplicate", operation?: BrainStorageOperationHooks,
+    parent?: BrainDocument, agentBoundary?: CommittedAgentForkBoundary): Promise<BrainDocument> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    if (!this.miniConnectedIdentityStager) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+    if (await this.cloneCustody.pending(id)) throw new Error(`This copy is still being completed; it cannot be ${kind === "fork" ? "forked" : "duplicated"} yet.`);
+    const input = this.brainDirectory(id), directory = await realpath(input), options = this.catalogReadOptions(operation?.signal, false);
+    const folder = kind === "fork" ? await lstat(input, { bigint: true }) : undefined;
+    const requireForkOwner = async () => {
+      if (!folder) return;
+      const visible = await lstat(input, { bigint: true });
+      if (!folder.isDirectory() || !visible.isDirectory() || visible.dev !== folder.dev || visible.ino !== folder.ino ||
+          visible.birthtimeNs !== folder.birthtimeNs || await realpath(input) !== directory || directory !== join(await realpath(this.root), id))
+        throw new Error("Connected Mini Fork requires the same owned saved parent directory, not an alias.");
+    };
+    await requireForkOwner();
+    const currentPath = join(directory, "brain.json"), originPath = join(directory, "origin.json");
+    const live = await readWholeBrainCatalogMetadata(currentPath, options), birth = await readWholeBrainCatalogMetadata(originPath, options);
+    if (agentBoundary && (kind !== "fork" || !operation))
+      throw new Error("Connected Mini committed agent fork needs its original parent and operation.");
+    const ownPausedBoundary = parent ? undefined : agentBoundary;
+    const { brain: current, source } = await this.reviewMiniConnectedDocument(id, live.value, operation?.signal, Boolean(ownPausedBoundary));
+    const paused = ownPausedBoundary && await this.requireConnectedMiniAgentFork(directory, source, ownPausedBoundary, options);
+    if (kind === "fork" && !paused) await this.requireQuiescentConnectedMiniFork(directory, current, options.signal);
+    if (parent && (kind !== "fork" || parent.id.toUpperCase() === id.toUpperCase() || current.lineage.parentId !== parent.id ||
+        current.lineage.rootId !== parent.lineage.rootId)) throw new Error("Connected Mini Start needs the selected child's exact controlling parent.");
+    const controller = parent && await this.selectConnectedMiniForkController(parent, options,
+      agentBoundary ? { boundary: agentBoundary, sourceId: id } : undefined);
+    const forkPolicy = kind === "fork" ? this.toolPermissionStore.captureInstalledForkPolicy(id) : undefined;
+    const first = await readSavedMiniConnectedBirthCheckpoint(directory, id, options);
+    if (first.connectedMini.architectureSha256 !== source.descriptor.sha256 || current.originChecksum !== assertOriginChecksum(birth.value, "The connected Mini source origin"))
+      throw new Error(`Connected Mini ${kind === "fork" ? "Fork" : "Duplicate"} needs the original owner's matching immutable birth.`);
+    const origin = normalizeBrain(birth.value, source);
+    const originBooks = await readMiniConnectedBirthHost(directory, origin, { ...options, checkDisk: async bytes => {
+      if (operation) await operation.checkDisk(directory, bytes); else await ensureDiskReserve(directory, bytes);
+    } });
+    return this.installFreshConnectedMini({ live: true, descriptor: source.descriptor, ...(forkPolicy ? { forkPolicy } : {}),
+      ...(controller ? { controllingParent: controller.selected } : {}),
+      ...(paused ? { agentFork: { rootSha256: paused.rootSha256, checkpointId: paused.checkpointId, manifestSha256: paused.manifestSha256 } } : {}),
+      current: { directory, document: current, rootSha256: paused?.sourceSha256 ?? source.selectedRootSha256,
+        ledgers: { conversationLedgerPath: join(directory, "conversation", "ledger.sqlite3"), activityLedgerPath: BrainActivityLedger.databasePath(directory) } },
+      origin: { directory, document: origin, rootSha256: first.metadataSha256, ledgers: originBooks },
+      requireCurrent: async () => {
+        await requireForkOwner();
+        for (const [path, document] of [[currentPath, live], [originPath, birth]] as const)
+          await readWholeBrainCatalogMetadata(path, options, { bytes: document.raw.length, sha256: sha256(document.raw) });
+        for (const [path, expected] of [[join(directory, "engine", "brain.json"), source.selectedRootSha256],
+          [join(directory, "engine", "mini-connected-origin.json"), first.metadataSha256]] as const) {
+          if (await this.hashConnectedMiniSnapshotFile(path, operation?.signal) !== expected)
+            throw new Error(`Connected Mini changed a selected original Root during ${kind === "fork" ? "Fork" : "Duplicate"}.`);
+        }
+        await this.assertConnectedMiniSnapshotFences(directory, source, operation?.signal);
+        if (ownPausedBoundary) await this.requireConnectedMiniAgentFork(directory, source, ownPausedBoundary, options);
+        else if (kind === "fork") await this.requireQuiescentConnectedMiniFork(directory, current, options.signal);
+        await controller?.requireCurrent();
+        forkPolicy?.requireCurrent();
+      }
+    }, kind, operation, name);
+  }
+
+  private async stageFreshConnectedMiniHost(selection: MiniConnectedIdentitySelection, area: string, scope: "current" | "origin", targetId: string,
+    options: WholeBrainCatalogReadOptions, checkDisk: (bytes: number) => Promise<void>, verifyPointProjection = false) {
+    const originalId = selection.document.id, input = join(area, `${scope}-host`), output = join(area, `${scope}-rekeyed-host`);
+    const inputPaths = { conversationLedgerPath: join(input, "conversation", "ledger.sqlite3"), activityLedgerPath: BrainActivityLedger.databasePath(input) };
+    const paths = [[selection.ledgers.conversationLedgerPath, inputPaths.conversationLedgerPath],
+      [selection.ledgers.activityLedgerPath, inputPaths.activityLedgerPath]] as const;
+    const pins: { path: string; sha256: string }[] = [];
+    let total = 0;
+    for (const [index, [source, destination]] of paths.entries()) {
+      await this.verifyConnectedMiniStandaloneLedger(source, originalId);
+      const digest = await this.hashConnectedMiniSnapshotFile(source, options.signal), bytes = (await lstat(source)).size;
+      if (selection.ledgerSha256 && digest !== selection.ledgerSha256[index])
+        throw new Error("Connected Mini changed an original archive host ledger receipt.");
+      await checkDisk(bytes);
+      await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+      await copyFile(source, destination, fsConstants.COPYFILE_EXCL);
+      if (await fileSha256(destination, options.signal) !== digest) throw new Error("Connected Mini changed an original host book while privately copying it.");
+      total += bytes; pins.push({ path: source, sha256: digest });
+    }
+    // The rekey helper first validates the original ledger shape/owner and
+    // then runs stock cloning on its own copies. Read the original summaries
+    // only from *our* disposable copy after that validation, not from live files.
+    const staged = await stageMiniConnectedHostRekey(inputPaths, originalId, output, targetId, { ...options, checkDisk });
+    const census = new DatabaseSync(sqliteFilename(inputPaths.conversationLedgerPath), { readOnly: true });
+    let rows: number;
+    try {
+      rows = Number(census.prepare("SELECT count(*) AS n FROM entries").get()?.n);
+      if (verifyPointProjection) {
+        const find = census.prepare("SELECT payload_json FROM entries WHERE entry_key=? AND kind=?");
+        for (const [kind, objects] of [["message", selection.document.messages], ["trace", selection.document.traces]] as const) {
+          for (const value of objects) {
+            options.signal?.throwIfAborted();
+            const json = find.get(`${kind}:${value.id}`, kind)?.payload_json;
+            if (typeof json !== "string" || canonicalJson(JSON.parse(json)) !== canonicalJson(value))
+              throw new Error("Connected Mini Recovery Point has inline conversation evidence outside its verified host book.");
+          }
+        }
+      }
+    }
+    finally { census.close(); }
+    await admitWholeBrainCatalogMemory(options, total * 16 + rows * 2048 + 2 * 1024 * 1024, "Connected Mini original host summary verification");
+    const originalConversation = await ConversationLedger.open(input, originalId);
+    let conversation: ReturnType<ConversationLedger["integrity"]>;
+    try { conversation = originalConversation.integrity(); } finally { originalConversation.close(); }
+    const originalActivity = await BrainActivityLedger.open(input, originalId);
+    let activity: BrainActivityLedgerSummary;
+    try {
+      activity = originalActivity.integrity();
+      if (verifyPointProjection && ((selection.document.journal ?? []).some(row => canonicalJson(row) !== canonicalJson(originalActivity.journalById(row.id))) ||
+          selection.document.trainingSources.some(row => canonicalJson(row) !== canonicalJson(originalActivity.trainingSourceById(row.id))))) {
+        throw new Error("Connected Mini Recovery Point has inline activity evidence outside its verified host book.");
+      }
+    } finally { originalActivity.close(); }
+    if (scope === "origin" && (canonicalJson(conversation) !== canonicalJson(selection.document.conversation) ||
+        canonicalJson(activity) !== canonicalJson(selection.document.activity))) {
+      throw new Error("Connected Mini immutable birth host heads differ from its original document.");
+    }
+    // The ordinary snapshot producer may serialize hydrated presentation rows.
+    // They were proved against the included originals above. Use the rekeyed
+    // books as authority rather than re-append an old owner's inline rows.
+    const document = { ...selection.document, conversation, activity,
+      ...(verifyPointProjection ? { messages: [], traces: [], journal: [], trainingSources: [] } : {}) };
+    return { directory: output, staged, document, requireCurrent: async () => {
+      for (const pin of pins) {
+        await this.verifyConnectedMiniStandaloneLedger(pin.path, originalId);
+        if (await this.hashConnectedMiniSnapshotFile(pin.path, options.signal) !== pin.sha256)
+          throw new Error("Connected Mini original host book changed before fresh identity publication.");
+      }
+    } };
+  }
+
+  /** Only stock committed host assets. Nothing here modifies the original
+   * index or places host files inside either native Worker staging scope. */
+  private async stageFreshConnectedMiniAssets(selection: MiniConnectedIdentitySelection, originalEngine: string, host: string,
+    targetId: string, options: WholeBrainCatalogReadOptions, checkDisk: (bytes: number) => Promise<void>) {
+    const sourceId = selection.document.id, engine = join(host, "engine"), sourceArtifacts = join(originalEngine, "artifacts"), outputArtifacts = join(engine, "artifacts");
+    const sourceFiles = new Map<string, { bytes: number; sha256: string }>();
+    const names = async (): Promise<string[]> => {
+      const owner = await lstat(sourceArtifacts).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      if (!owner) return [];
+      if (!owner.isDirectory() || await realpath(sourceArtifacts) !== sourceArtifacts) throw new Error("Connected Mini source artifact directory is not owned.");
+      const entries = await readdir(sourceArtifacts, { withFileTypes: true });
+      const result: string[] = [];
+      for (const entry of entries) {
+        options.signal?.throwIfAborted();
+        if (!entry.isFile() || /(?:-wal|-shm|-journal)$/.test(entry.name)) throw new Error("Connected Mini artifacts must be standalone committed files, without active output or SQLite sidecars.");
+        assertAllowedBundlePath(`artifacts/${entry.name}`); result.push(entry.name);
+      }
+      return result.sort();
+    };
+    const remember = async (local: string, path: string) => {
+      const info = await lstat(path), sha256 = await this.hashConnectedMiniSnapshotFile(path, options.signal);
+      const archive = selection.assetReceipt?.(local);
+      if (selection.assetReceipt && (!archive || archive.bytes !== info.size || archive.sha256 !== sha256))
+        throw new Error("Connected Mini asset changed from its exact archive receipt.");
+      const receipt = { bytes: info.size, sha256 }; sourceFiles.set(local, receipt); return receipt;
+    };
+    await mkdir(engine, { recursive: true, mode: 0o700 });
+    const initial = await names();
+    if (initial.length) {
+      const originalDatabase = ArtifactIndexStore.databasePath(sourceArtifacts), originalLegacy = ArtifactIndexStore.legacyPath(sourceArtifacts);
+      const indexNames = [basename(originalDatabase), basename(originalLegacy)].filter(name => initial.includes(name));
+      if (indexNames.length !== 1) throw new Error("Connected Mini artifact files need one unambiguous committed index.");
+      const indexName = indexNames[0]!, path = join(sourceArtifacts, indexName), database = ArtifactIndexStore.databasePath(outputArtifacts);
+      if (path === originalDatabase) await this.verifyConnectedMiniStandaloneLedger(path, sourceId);
+      const indexReceipt = await remember(`artifacts/${indexName}`, path);
+      await admitWholeBrainCatalogMemory(options, 16 * indexReceipt.bytes + 2 * 1024 * 1024, "Connected Mini committed artifact index and row history");
+      await checkDisk(indexReceipt.bytes * 3 + 65536);
+      await copyMutableFileIsolated(path, join(outputArtifacts, indexName), { expectedSha256: indexReceipt.sha256, mode: 0o600 });
+      // Legacy stock migration may only run on this disposable copy. A live
+      // SQLite book is re-owned exactly as in ordinary archive import.
+      if (path === originalLegacy) (await ArtifactIndexStore.open(outputArtifacts, sourceId)).close();
+      const checkSchema = new DatabaseSync(sqliteFilename(database), { readOnly: true });
+      try {
+        checkSchema.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-256;");
+        const objects = checkSchema.prepare("SELECT name,type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_autoindex_%' ORDER BY name").all();
+        if (objects.length !== 2 || objects[0]?.name !== "artifacts" || objects[1]?.name !== "meta" || objects.some(row => row.type !== "table") ||
+            checkSchema.prepare("SELECT COUNT(*) AS n FROM meta").get()?.n !== 6)
+          throw new Error("Connected Mini artifact ledger has unsupported or live record kinds.");
+      } finally { checkSchema.close(); }
+      const original = await ArtifactIndexStore.open(outputArtifacts, sourceId);
+      let expected: PersistedArtifactIndex, head: ReturnType<ArtifactIndexStore["integrity"]>;
+      try { head = original.integrity(); expected = original.snapshot(targetId); } finally { original.close(); }
+      const outputIndex = new DatabaseSync(sqliteFilename(database));
+      try {
+        outputIndex.exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;");
+        let index = 0;
+        for (const row of outputIndex.prepare("SELECT payload_json FROM artifacts ORDER BY sequence").iterate()) {
+          options.signal?.throwIfAborted();
+          if (row.payload_json !== JSON.stringify(expected.artifacts[index++]))
+            throw new Error("Connected Mini artifact ledger has an unsupported or non-stock historical record.");
+        }
+        if (index !== expected.artifacts.length || outputIndex.prepare("UPDATE meta SET value=? WHERE key='brainId' AND value=?").run(targetId, sourceId).changes !== 1)
+          throw new Error("Connected Mini artifact ledger lost its exact original owner.");
+      } finally { outputIndex.close(); }
+      const rebound = await ArtifactIndexStore.open(outputArtifacts, targetId);
+      try {
+        if (canonicalJson(rebound.integrity()) !== canonicalJson(head) || canonicalJson(rebound.snapshot()) !== canonicalJson(expected))
+          throw new Error("Connected Mini re-key changed the original artifact ledger history.");
+      } finally { rebound.close(); }
+      const payloads = new Map<string, { bytes: number; sha256: string }>();
+      for (const artifact of expected.artifacts) {
+        const name = basename(artifact.relativePath), prior = payloads.get(name);
+        if (name === basename(database) || name === basename(originalLegacy) || prior && (prior.bytes !== artifact.bytes || prior.sha256 !== artifact.sha256))
+          throw new Error("Connected Mini artifact ledger contains colliding payload references.");
+        payloads.set(name, artifact);
+      }
+      if (canonicalJson([indexName, ...payloads.keys()].sort()) !== canonicalJson(initial))
+        throw new Error("Connected Mini artifact directory contains missing or unindexed media.");
+      for (const [name, expected] of payloads) {
+        const path = join(sourceArtifacts, name), observed = await remember(`artifacts/${name}`, path);
+        if (observed.bytes !== expected.bytes || observed.sha256 !== expected.sha256) throw new Error("Connected Mini indexed artifact bytes changed.");
+        await checkDisk(observed.bytes);
+        await copyMutableFileIsolated(path, join(outputArtifacts, name), { expectedSha256: observed.sha256, mode: 0o600 });
+      }
+    }
+    const taskScratch = join(host, "original-tasks");
+    await mkdir(taskScratch, { mode: 0o700 });
+    const taskEngine = join(taskScratch, "engine"), mcp = { ...options, checkDisk };
+    const tasks = await captureMcpTaskCustody(originalEngine, taskEngine, mcp);
+    for (const [local, path] of tasks) await remember(local, path);
+    if (tasks.size) {
+      await mergeMcpTaskCustody(taskEngine, engine, mcp);
+      const history = await mcpTaskCustodyFiles(engine, mcp);
+      if ([...history.keys()].some(name => !name.startsWith(`${MCP_TASK_DIRECTORY}/lineage/`)))
+        throw new Error("Connected Mini copied MCP evidence outside its dormant historical namespace.");
+    }
+    const stamp = (info: BigIntStats) => [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+    const staged = new Map<string, string>();
+    for (const [local, path] of await savedTreeFiles(engine)) staged.set(local, stamp(await lstat(path, { bigint: true })));
+    return { engine, sourceFiles, requireStaged: async () => {
+      const files = await savedTreeFiles(engine);
+      if (files.size !== staged.size) throw new Error("Connected Mini staged asset scope changed before publication.");
+      for (const [local, path] of files) if (stamp(await lstat(path, { bigint: true })) !== staged.get(local) || await realpath(path) !== path)
+        throw new Error("Connected Mini staged artifact or MCP history changed before publication.");
+    }, requireCurrent: async () => {
+      if (canonicalJson(await names()) !== canonicalJson(initial)) throw new Error("Connected Mini original artifact inventory changed before publication.");
+      for (const [local, receipt] of sourceFiles) if (local.startsWith("artifacts/")) {
+        if (await this.hashConnectedMiniSnapshotFile(join(originalEngine, local), options.signal) !== receipt.sha256)
+          throw new Error("Connected Mini original artifact bytes changed before publication.");
+      }
+      await withMcpTaskSnapshot(dirname(originalEngine), async () => {
+        const current = await mcpTaskCustodyFiles(originalEngine, mcp);
+        if (current.size !== tasks.size) throw new Error("Connected Mini original MCP history changed before publication.");
+        for (const [local, path] of current) if (await this.hashConnectedMiniSnapshotFile(path, options.signal) !== sourceFiles.get(local)?.sha256)
+          throw new Error("Connected Mini original MCP task receipt changed before publication.");
+      }, options.signal);
+    } };
+  }
+
+  private async verifyFreshConnectedMiniStage(input: MiniConnectedIdentityStageInput, options: WholeBrainCatalogReadOptions,
+    retain: () => void, includeLearnedSelection = false): Promise<SavedMiniConnectedReboundPair> {
+    const stage = this.miniConnectedIdentityStager;
+    if (!stage) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+    let receipt: SavedMiniConnectedReboundPair;
+    try { receipt = await stage(input); }
+    catch (error) {
+      if (error instanceof Error && error.name === "MiniConnectedRebindRetainedError") retain();
+      throw error;
+    }
+    if (receipt.brainId !== input.brainId || receipt.storageDirectory !== input.storageDirectory || receipt.neuralEngineVerified !== false)
+      throw new Error("Connected Mini actor returned a different private destination.");
+    const selected = await verifySavedMiniConnectedReboundPair(input.storageDirectory, { brainId: input.brainId, originalDescriptor: input.originalDescriptor,
+      currentRootSha256: receipt.currentRootSha256, originRootSha256: receipt.originRootSha256, architectureSha256: receipt.descriptor.sha256 },
+      { ...options, ...(includeLearnedSelection ? { includeLearnedSelection: true } : {}),
+        ...(input.sourcePause ? { reboundPauseCheckpointId: input.sourcePause.checkpointId } : {}) });
+    await this.assertConnectedMiniSnapshotFences(input.storageDirectory, selected, options.signal);
+    return selected;
+  }
+
+  private async moveFreshConnectedMiniAssets(sourceEngine: string, destinationEngine: string): Promise<void> {
+    for (const role of ["artifacts", MCP_TASK_DIRECTORY]) {
+      const source = join(sourceEngine, role);
+      if (!await pathExists(source)) continue;
+      await mkdir(destinationEngine, { recursive: true, mode: 0o700 });
+      await rename(source, join(destinationEngine, role));
+    }
+  }
+
+  private async rekeyConnectedMiniPointWorkspace(source: string, destination: string, scratch: string, sourceId: string, targetId: string,
+    options: WholeBrainCatalogReadOptions, checkDisk: (bytes: number) => Promise<void>) {
+    const workspace = await learningWorkspaceArchive(source, sourceId);
+    if (!workspace) return undefined;
+    if (workspace.nativeCoreSha256 || workspace.nativeBindingSha256)
+      throw new Error("Connected Mini Recovery Point workspace selects an unsupported separate native generation.");
+    const sourceIndex = workspace.files.get("inventory.sqlite3")!;
+    const original = `blobs/${await this.hashConnectedMiniSnapshotFile(sourceIndex, options.signal)}.data`;
+    const hooks = { signal: options.signal, checkDisk, admitMetadata: this.teacherMetadataAdmission(options.signal) };
+    await mkdir(scratch, { mode: 0o700 });
+    // The ordinary importer moves typed work to dormant new-owner records
+    // and retains the source inventory + blobs as history. Serialize that
+    // same standalone workspace for an ordinary future cold restore.
+    await adoptLearningWorkspace(workspace, scratch, targetId, hooks);
+    const rebound = await snapshotLearningWorkspace(scratch, destination, targetId, hooks);
+    if (!rebound || !rebound.files.has(original) || [...workspace.files.keys()].some(name => name.startsWith("blobs/") && !rebound.files.has(name)))
+      throw new Error("Connected Mini Recovery Point workspace lost exact archived source evidence during re-keying.");
+    return rebound;
+  }
+
+  private async rekeyConnectedMiniRecoveryPoints(originalSnapshots: string, snapshots: string, seed: MiniConnectedIdentitySeed,
+    originalBirth: string, originHost: { document: BrainDocument; staged: Awaited<ReturnType<typeof stageMiniConnectedHostRekey>> },
+    owner: BrainDocument, repositoryRoot: string, copiedRootSha256: string, operation?: BrainStorageOperationHooks): Promise<void> {
+    const sourceId = seed.current.document.id, targetId = owner.id, descriptor = owner.config.nativeArchitecture;
+    if (!seed.recoveryPoints || descriptor?.formatVersion !== 9 || !owner.originChecksum)
+      throw new Error("Connected Mini Recovery Points need their verified fresh saved graph and birth.");
+    const options = this.catalogReadOptions(operation?.signal, false);
+    await mkdir(snapshots, { mode: 0o700 });
+    const metas = (await readdir(originalSnapshots, { withFileTypes: true })).filter(file => file.name.endsWith(".meta.json"))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (!metas.length) throw new Error("Connected Mini private archive lost the declared Recovery Points.");
+    for (const meta of metas) {
+      options.signal?.throwIfAborted();
+      if (!meta.isFile()) throw new Error("Connected Mini Recovery Point metadata is not an owned file.");
+      const id = requireSafeId(meta.name.slice(0, -".meta.json".length), "snapshot id");
+      const previous = await this.validateConnectedMiniSnapshot(sourceId, id, operation, undefined, originalSnapshots);
+      const pause = previous.source.suspendedCheckpointId
+        ? await this.connectedMiniPauseForRecovery(previous.nativeDirectory, previous.source, options, true) : undefined;
+      if (previous.source.descriptor.sha256 !== seed.descriptor.sha256 || previous.summary.exportMissingPayloads?.length ||
+          typeof previous.summary.label !== "string" || !Number.isFinite(Date.parse(previous.summary.createdAt))) {
+        throw new Error("Connected Mini Recovery Point cannot re-key a foreign graph or incomplete saved point.");
+      }
+      const area = await mkdtemp(join(repositoryRoot, ".connected-mini-import-")), originalArea = await lstat(area, { bigint: true });
+      let retained = false;
+      const checkDisk = async (bytes: number) => {
+        options.signal?.throwIfAborted();
+        if (operation) await operation.checkDisk(area, bytes); else await ensureDiskReserve(area, bytes);
+        options.signal?.throwIfAborted();
+      };
+      try {
+        const currentDirectory = join(area, "current", sourceId), originDirectory = join(area, "origin", sourceId), storageDirectory = join(area, "rebound", targetId);
+        await Promise.all(["current", "origin", "rebound"].map(scope => mkdir(join(area, scope), { mode: 0o700 })));
+        const point = pause
+          ? await stageSavedMiniConnectedPausedRecovery(previous.nativeDirectory, sourceId, currentDirectory, pause.selector, { ...options, checkDisk })
+          : await stageSavedMiniConnectedCheckpoint(previous.nativeDirectory, sourceId, currentDirectory, { ...options, checkDisk });
+        const birth = await stageSavedMiniConnectedCheckpoint(originalBirth, sourceId, originDirectory, { ...options, checkDisk });
+        if (point.metadataSha256 !== previous.source.selectedRootSha256 || birth.metadataSha256 !== seed.origin.rootSha256 ||
+            point.connectedMini.architectureSha256 !== seed.descriptor.sha256 || birth.connectedMini.architectureSha256 !== seed.descriptor.sha256)
+          throw new Error("Connected Mini Recovery Point changed either source selection before native re-keying.");
+        const originalBase = join(originalSnapshots, id), originals = seed.recoveryPoints.files;
+        const host = { conversationLedgerPath: join(originalBase, "conversation", "ledger.sqlite3"), activityLedgerPath: BrainActivityLedger.databasePath(originalBase) };
+        const selection: MiniConnectedIdentitySelection = { directory: previous.nativeDirectory, document: previous.document,
+          rootSha256: point.metadataSha256, ledgers: host, ledgerSha256: [originals[`snapshots/${id}/conversation/ledger.sqlite3`]!.sha256,
+            originals[`snapshots/${id}/activity/ledger.sqlite3`]!.sha256], assetReceipt: path => originals[`snapshots/${id}/mini-connected/${sourceId}/engine/${path}`] };
+        const assets = await this.stageFreshConnectedMiniAssets(selection, join(previous.nativeDirectory, "engine"), join(area, "point-assets"), targetId, options, checkDisk);
+        const selectedFiles = [...(await savedTreeFiles(join(currentDirectory, "engine"))).keys(), ...assets.sourceFiles.keys()].sort();
+        if (canonicalJson([...(await savedTreeFiles(join(previous.nativeDirectory, "engine"))).keys()].sort()) !== canonicalJson(selectedFiles))
+          throw new Error("Connected Mini Recovery Point includes unsupported continuation files.");
+        const pointHost = await this.stageFreshConnectedMiniHost(selection, area, "current", targetId, options, checkDisk, true);
+        await operation?.checkpoint({ phase: "materializing", label: `Re-keying saved Recovery Point ${previous.summary.label}`, targetBrainId: targetId });
+        const rebound = await this.verifyFreshConnectedMiniStage({ repositoryRoot, currentDirectory, originDirectory, storageDirectory, brainId: targetId,
+          sourceBrainId: sourceId, sourceCurrentRootSha256: point.metadataSha256, sourceOriginRootSha256: birth.metadataSha256,
+          ...(pause ? { sourcePause: pause.selector } : {}),
+          originalDescriptor: seed.descriptor, config: clone(previous.document.config), signal: options.signal, admit: options.admit }, options, () => { retained = true; });
+        if (canonicalJson(rebound.descriptor) !== canonicalJson(descriptor) || Boolean(pause) !== Boolean(rebound.reboundPause))
+          throw new Error("Connected Mini Recovery Point returned a different fresh born graph or paused selection.");
+
+        const base = join(snapshots, id), nativeParent = join(base, "mini-connected"), nativeDirectory = join(nativeParent, targetId);
+        await mkdir(nativeParent, { recursive: true, mode: 0o700 });
+        // The separately rebound birth is only proof for the cold actor. A
+        // point owns its selected current files; restore retains the single
+        // exact birth already committed to the new installed identity.
+        const selected = rebound.reboundPause
+          ? await stageSavedMiniConnectedPausedRecovery(storageDirectory, targetId, nativeDirectory, rebound.reboundPause, { ...options, checkDisk })
+          : await stageSavedMiniConnectedCheckpoint(storageDirectory, targetId, nativeDirectory, { ...options, checkDisk });
+        if (selected.metadataSha256 !== rebound.currentRootSha256) throw new Error("Connected Mini Recovery Point lost its re-keyed Root.");
+        await assets.requireStaged();
+        await this.moveFreshConnectedMiniAssets(assets.engine, join(nativeDirectory, "engine"));
+        for (const role of ["conversation", "activity"]) await rename(join(pointHost.directory, role), join(base, role));
+        const workspace = await this.rekeyConnectedMiniPointWorkspace(join(originalBase, "learning-workspace"), join(base, "learning-workspace"),
+          join(area, "workspace-host"), sourceId, targetId, options, checkDisk);
+        const shaped = shapeMiniConnectedRekeyDocuments({ current: pointHost.document, origin: originHost.document, targetBrainId: targetId,
+          descriptor, currentHost: pointHost.staged, originHost: originHost.staged, defaultToolPermissions: DEFAULT_TOOL_PERMISSIONS }).current;
+        shaped.lineage = clone(owner.lineage);
+        shaped.originChecksum = owner.originChecksum;
+        const document = JSON.stringify(shaped, null, 2), { hashes, paths } = await this.connectedMiniSnapshotComponents(nativeDirectory, targetId, operation);
+        for (const [name, path] of [...(workspace?.files ?? [])].sort(([a], [b]) => a.localeCompare(b))) {
+          paths.push(`learning-workspace/${name}`); hashes.push(await this.hashConnectedMiniSnapshotFile(path, options.signal));
+        }
+        for (const path of [join(base, "conversation", "ledger.sqlite3"), BrainActivityLedger.databasePath(base)])
+          hashes.push(await this.hashConnectedMiniSnapshotFile(path, options.signal));
+        const storage = await snapshotStorageUsage(base, options.signal), documentBytes = Buffer.byteLength(document);
+        let reboundMiniPause: SavedSnapshotSummary["reboundMiniPause"];
+        if (pause) {
+          const oldCurrent = await readSavedMiniConnectedSource(seed.current.directory, sourceId, { ...options, inspectSuspended: true });
+          if (oldCurrent.selectedRootSha256 !== seed.current.rootSha256)
+            throw new Error("Original Connected Mini advanced during Recovery Point re-keying.");
+          if (await selectedMiniEffectFreeRecovery(seed.current.directory, oldCurrent,
+            { turnId: pause.turnId, inputSha256: pause.inputSha256, checkpointId: pause.selector.checkpointId,
+              pausedRootSha256: pause.selector.rootSha256, manifestSha256: pause.selector.manifestSha256,
+              ...(pause.settledReadOnlyTools ? { settledReadOnlyTools: true as const } : {}) }, options)) {
+            reboundMiniPause = { version: 1, owner: sourceId, copiedRootSha256,
+              pausedRootSha256: pause.selector.rootSha256, manifestSha256: pause.selector.manifestSha256 };
+          }
+        }
+        const summary: SavedSnapshotSummary = { id, brainId: targetId, label: previous.summary.label, createdAt: previous.summary.createdAt,
+          checksum: sha256(document), engineChecksum: sha256(hashes.join(":")), checkpointComponentSha256: hashes,
+          savedContinuation: { version: 1, componentPaths: paths }, connectedMini: { version: 1, metadataSha256: selected.metadataSha256, architectureSha256: descriptor.sha256 },
+          ...(reboundMiniPause ? { reboundMiniPause } : {}),
+          durableState: { conversationLedger: true, activityLedger: true, neuralConversationLedger: selected.connectedMini.applicationState !== undefined,
+            artifactIndex: await pathExists(ArtifactIndexStore.databasePath(join(nativeDirectory, "engine", "artifacts"))) },
+          metrics: recoveryPointMetrics(shaped, undefined, storage.logicalBytes + documentBytes), storage: { ...storage, files: storage.files + 2,
+            logicalBytes: storage.logicalBytes + documentBytes, physicalBytesAdded: storage.physicalBytesAdded + documentBytes } };
+        for (let pass = 0; pass < 4; pass++) {
+          const metadataBytes = Buffer.byteLength(JSON.stringify(summary, null, 2)), total = storage.logicalBytes + documentBytes + metadataBytes;
+          if (summary.storage!.logicalBytes === total) break;
+          summary.storage!.logicalBytes = total; summary.storage!.physicalBytesAdded = storage.physicalBytesAdded + documentBytes + metadataBytes;
+          summary.metrics.estimatedBytes = total;
+        }
+        const metadata = JSON.stringify(summary, null, 2);
+        await checkDisk(documentBytes + Buffer.byteLength(metadata));
+        await pointHost.requireCurrent(); await assets.requireCurrent();
+        await writeFile(`${base}.json`, document, { flag: "wx", mode: 0o600 });
+        await writeFile(`${base}.meta.json`, metadata, { flag: "wx", mode: 0o600 });
+        await this.validateConnectedMiniSnapshot(targetId, id, operation, undefined, snapshots);
+      } finally {
+        const observed = !retained && await lstat(area, { bigint: true }).catch(() => undefined);
+        if (observed && observed.isDirectory() && observed.dev === originalArea.dev && observed.ino === originalArea.ino && await realpath(area) === area)
+          await removeTreeWithRetry(area);
+      }
+    }
+  }
+
+  private async installFreshConnectedMini(seed: MiniConnectedIdentitySeed, kind: "import" | "duplicate" | "fork", operation?: BrainStorageOperationHooks,
+    name?: string): Promise<BrainDocument> {
+    const sourceId = seed.current.document.id;
+    if (!this.miniConnectedIdentityStager) throw new Error(MINI_RUNTIME_UNAVAILABLE);
+    if ((kind === "fork") !== Boolean(seed.forkPolicy) || seed.forkPolicy && !seed.live || seed.controllingParent && kind !== "fork")
+      throw new Error("Connected Mini Fork needs its original installed local parent policy.");
+    if (seed.agentFork && (kind !== "fork" || !seed.live || seed.controllingParent || !operation))
+      throw new Error("Connected Mini committed agent fork cannot substitute an ordinary copy, import or another agent source.");
+    for (const { document } of [seed.current, seed.origin]) {
+      if (document.id !== sourceId || document.messages.length || document.traces.length || document.trainingSources.length || document.journal?.length)
+        throw new Error("Connected Mini fresh identity needs its exact compact original host documents and ledgers.");
+    }
+    const repositoryRoot = await realpath(this.root), area = await mkdtemp(join(repositoryRoot, ".connected-mini-import-"));
+    const instance = await lstat(area, { bigint: true }), options = this.catalogReadOptions(operation?.signal, false);
+    const checkDisk = async (bytes: number) => {
+      options.signal?.throwIfAborted();
+      if (operation) await operation.checkDisk(area, bytes); else await ensureDiskReserve(area, bytes);
+      options.signal?.throwIfAborted();
+    };
+    let targetId = "", custody: BrainCloneHandle | undefined, retainedStage = false;
+    try {
+      const controller = seed.controllingParent;
+      const priorBase = controller && await readMiniConnectedForkBaseline(seed.current.directory, controller.id, sourceId, options)
+        .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      const keepForkBaseline = kind === "fork" && (!controller || Boolean(priorBase?.learned));
+      const currentDirectory = join(area, "current", sourceId), originDirectory = join(area, "origin", sourceId);
+      const originalEngine = { current: join(seed.current.directory, "engine"), origin: join(seed.origin.directory,
+        ...(seed.live ? [MINI_CONNECTED_BIRTH_HOST_DIRECTORY, "engine"] : ["engine"])) };
+      const originalSnapshots = seed.recoveryPoints && join(area, "original-snapshots");
+      if (originalSnapshots && !await this.copyConnectedMiniRecoveryPoints(seed.recoveryPoints!.directory, originalSnapshots, sourceId,
+        seed.descriptor.sha256, operation, seed.recoveryPoints!.files)) throw new Error("Connected Mini private archive lost its declared Recovery Points.");
+      await Promise.all(["current", "origin", "rebound"].map(scope => mkdir(join(area, scope), { mode: 0o700 })));
+      let parentLearned: SavedMiniConnectedLearnedSelection | undefined;
+      for (const [scope, source, target] of [["current", seed.current, currentDirectory], ["origin", seed.origin, originDirectory]] as const) {
+        const stageSelection = seed.live && scope === "origin" ? stageSavedMiniConnectedBirthCheckpoint : stageSavedMiniConnectedCheckpoint;
+        const stageOptions = { ...options, checkDisk,
+          ...(keepForkBaseline && scope === "current" ? { includeLearnedSelection: true as const } : {}) };
+        const checkpoint = scope === "current" && seed.agentFork
+          ? await stageSavedMiniConnectedAgentForkCheckpoint(source.directory, sourceId, target, seed.agentFork, stageOptions)
+          : await stageSelection(source.directory, sourceId, target, stageOptions);
+        if (checkpoint.metadataSha256 !== source.rootSha256 || checkpoint.connectedMini.architectureSha256 !== seed.descriptor.sha256)
+          throw new Error("Connected Mini changed its original Root or graph during fresh identity staging.");
+        if (scope === "current") parentLearned = checkpoint.learnedSelection;
+        await this.assertConnectedMiniSnapshotFences(target, { brainId: sourceId, descriptor: seed.descriptor }, operation?.signal);
+      }
+      const workspace = seed.live ? await snapshotLearningWorkspace(seed.current.directory, join(area, "learning-workspace"), sourceId,
+        { signal: options.signal, checkDisk, readOnlyFileHandoffs: true, admitMetadata: this.teacherMetadataAdmission(options.signal),
+          withPrivateVoiceSource: use => withMiniMergeSqliteReadImage(join(seed.current.directory, "voice", "workspace.sqlite3"),
+            area, options.signal, checkDisk, options.admit, path => use(dirname(dirname(path))), true) }) : seed.workspace;
+      for (;;) {
+        options.signal?.throwIfAborted(); targetId = randomUUID();
+        try { custody = await (kind === "import" ? this.cloneCustody.beginImport(sourceId, targetId) : this.cloneCustody.begin(sourceId, targetId, kind)); break; }
+        catch (error) { if (!(error instanceof BrainCloneTargetExistsError)) throw error; }
+      }
+      const currentAssets = await this.stageFreshConnectedMiniAssets(seed.current, originalEngine.current, join(area, "current-assets"), targetId, options, checkDisk);
+      const originAssets = await this.stageFreshConnectedMiniAssets(seed.origin, originalEngine.origin, join(area, "origin-assets"), targetId, options, checkDisk);
+      if (!seed.live) {
+        for (const [scope, assets, native] of [["current", currentAssets, currentDirectory], ["origin", originAssets, originDirectory]] as const) {
+          const selected = [...(await savedTreeFiles(join(native, "engine"))).keys(), ...assets.sourceFiles.keys()].sort();
+          if (canonicalJson([...(await savedTreeFiles(originalEngine[scope])).keys()].sort()) !== canonicalJson(selected))
+            throw new Error("Connected Mini archive contains bytes outside the exact native rebind and checked host asset closure.");
+        }
+      }
+      const currentHost = await this.stageFreshConnectedMiniHost(seed.current, area, "current", targetId, options, checkDisk);
+      const originHost = await this.stageFreshConnectedMiniHost(seed.origin, area, "origin", targetId, options, checkDisk);
+      const storageDirectory = join(area, "rebound", targetId), destination = this.brainDirectory(targetId);
+      await operation?.checkpoint({ phase: "materializing", label: "Rebinding both verified Connected Mini selections", targetBrainId: targetId });
+      await custody.validate(); options.signal?.throwIfAborted();
+      if (seed.controllingParent || seed.agentFork) await seed.requireCurrent();
+      seed.forkPolicy?.requireCurrent();
+      const selected = await this.verifyFreshConnectedMiniStage({ repositoryRoot, currentDirectory, originDirectory, storageDirectory, brainId: targetId,
+        sourceBrainId: sourceId, sourceCurrentRootSha256: seed.current.rootSha256, sourceOriginRootSha256: seed.origin.rootSha256,
+        originalDescriptor: seed.descriptor, config: clone(seed.current.document.config), signal: options.signal, admit: options.admit }, options,
+      () => { retainedStage = true; }, keepForkBaseline);
+      // Direct Fork's baseline is the real live selection, not its retained birth.
+      // Start keeps its earlier controller baseline while rekeying the current child.
+      const forkBase = keepForkBaseline ? await Promise.all([
+        readSavedMiniConnectedRootStamp(currentDirectory, seed.descriptor, seed.current.rootSha256, options),
+        readSavedMiniConnectedRootStamp(storageDirectory, selected.descriptor, selected.currentRootSha256, options)
+      ]) : undefined;
+      const documents = shapeMiniConnectedRekeyDocuments({ current: currentHost.document, origin: originHost.document,
+        targetBrainId: targetId, descriptor: selected.descriptor, currentHost: currentHost.staged, originHost: originHost.staged,
+        defaultToolPermissions: DEFAULT_TOOL_PERMISSIONS, controllingParent: seed.controllingParent });
+      if (kind !== "import") documents.current.config.name = documents.current.name =
+        (name?.trim() || `${documents.current.name}${kind === "fork" ? " fork" : " copy"}`).slice(0, 120);
+      const copiedAt = new Date().toISOString();
+      if (kind === "fork") documents.current.createdAt = documents.current.updatedAt = copiedAt;
+      // The old effective history was verified before this one deliberate
+      // local lineage record; keep the installed birth book unchanged.
+      const activity = await BrainActivityLedger.open(currentHost.directory, targetId);
+      try {
+        activity.appendJournals([{ id: randomUUID(), createdAt: copiedAt, kind: kind === "import" ? "system" : "fork",
+          summary: kind === "fork" ? `Forked from ${seed.current.document.name}.`
+            : kind === "duplicate" ? `Duplicated from ${seed.current.document.name}.` : "Imported from a Connected Mini archive.",
+          detail: JSON.stringify({ sourceBrainId: sourceId, operation: kind }) }]);
+        documents.current.activity = activity.integrity();
+      } finally { activity.close(); }
+      documents.current.originChecksum = documents.origin.originChecksum = originChecksumFor(documents.origin);
+      const rekeyedSnapshots = originalSnapshots && join(area, "fresh-snapshots");
+      if (originalSnapshots && rekeyedSnapshots) await this.rekeyConnectedMiniRecoveryPoints(originalSnapshots, rekeyedSnapshots, seed,
+        originDirectory, originHost, documents.current, repositoryRoot, selected.currentRootSha256, operation);
+      const currentJson = JSON.stringify(documents.current, null, 2), originJson = JSON.stringify(documents.origin, null, 2);
+      await checkDisk(Buffer.byteLength(currentJson) + Buffer.byteLength(originJson));
+      await currentAssets.requireStaged(); await originAssets.requireStaged();
+      await custody.validate();
+      await rename(join(storageDirectory, "engine"), join(destination, "engine"));
+      for (const role of ["conversation", "activity"]) await rename(join(currentHost.directory, role), join(destination, role));
+      await rename(originHost.directory, join(destination, MINI_CONNECTED_BIRTH_HOST_DIRECTORY));
+      await this.moveFreshConnectedMiniAssets(currentAssets.engine, join(destination, "engine"));
+      await this.moveFreshConnectedMiniAssets(originAssets.engine, join(destination, MINI_CONNECTED_BIRTH_HOST_DIRECTORY, "engine"));
+      if (rekeyedSnapshots) await rename(rekeyedSnapshots, join(destination, "snapshots"));
+      await atomicWrite(join(destination, "origin.json"), originJson);
+      await readMiniConnectedBirthHost(destination, documents.origin, { ...options, checkDisk });
+      if (workspace) await adoptLearningWorkspace(workspace, destination, targetId, { signal: options.signal, checkDisk,
+        admitMetadata: this.teacherMetadataAdmission(options.signal) });
+      await seed.requireCurrent(); await currentHost.requireCurrent(); await originHost.requireCurrent();
+      await currentAssets.requireCurrent(); await originAssets.requireCurrent();
+      await custody.validate(); options.signal?.throwIfAborted();
+      if (forkBase) {
+        if (!parentLearned || !selected.learnedSelection) throw new Error("Connected Mini Fork lost its exact learned baseline.");
+        await writeMiniConnectedForkBaseline(destination, forkBase[0], forkBase[1], checkDisk, [parentLearned, selected.learnedSelection], priorBase || undefined);
+      }
+      // Fork installs only the captured parent policy, at a fresh child
+      // revision. Portable/birth JSON remains off and cannot issue permission.
+      await this.toolPermissionStore.replaceIdentity(targetId, seed.forkPolicy?.records ?? documents.current.toolPermissions!);
+      await custody.expectPublication(sha256(currentJson));
+      if (seed.forkPolicy) {
+        const document = this.documentPath(targetId), unpublished = `${document}.${randomUUID()}.fork-next`, policy = seed.forkPolicy;
+        try {
+          await atomicWrite(unpublished, currentJson);
+          await seed.requireCurrent(); await currentHost.requireCurrent(); await originHost.requireCurrent();
+          await custody.validate(); options.signal?.throwIfAborted();
+          if (operation?.beforeForkPublication) {
+            await operation.beforeForkPublication();
+            options.signal?.throwIfAborted();
+          }
+          policy.requireCurrent(() => { renameSync(unpublished, document); });
+        } finally { await rm(unpublished, { force: true }); }
+      } else await atomicWrite(this.documentPath(targetId), currentJson);
+      await custody.complete();
+      const result = await this.get(targetId);
+      await this.observeCommittedBrain(result);
+      return result;
+    } catch (error) {
+      if (custody) {
+        try {
+          await custody.writerUnwound();
+          if ((await custody.abort()).state === "published") {
+            const result = await this.get(targetId); await this.observeCommittedBrain(result); return result;
+          }
+        } catch (cleanupError) { if (error instanceof Error) Object.assign(error, { recoverable: true, cleanupError }); }
+      }
+      throw error;
+    } finally {
+      const observed = !retainedStage && await lstat(area, { bigint: true }).catch(() => undefined);
+      if (observed && observed.isDirectory() && observed.dev === instance.dev && observed.ino === instance.ino && await realpath(area) === area)
+        await removeTreeWithRetry(area);
+    }
+  }
+
+  private async preserveConnectedMiniBirthForRecovery(live: string, staged: string, id: string,
+    architectureSha256: string, operation?: BrainStorageOperationHooks): Promise<void> {
+    const originalEngine = join(await realpath(live), "engine"), stagedEngine = join(await realpath(staged), "engine");
+    const marker = "mini-connected-origin.json";
+    if (!await pathExists(join(originalEngine, marker))) return; // Old connected checkpoints have no retained birth.
+    const options = this.catalogReadOptions(operation?.signal), birth = await readSavedMiniConnectedBirthCheckpoint(live, id, options);
+    if (birth.connectedMini.architectureSha256 !== architectureSha256) throw new Error("Connected Mini recovery cannot change its born graph.");
+    // The retained region tree is shared by the current and first Root. Copy
+    // only additional immutable link, application and grouped birth overlays.
+    const receipt = (value: unknown): { path: string; sha256: string } => {
+      if (!isRecord(value) || typeof value.path !== "string" || typeof value.sha256 !== "string") throw new Error("Malformed Connected Mini birth selection.");
+      assertAllowedBundlePath(value.path);
+      return { path: value.path, sha256: value.sha256 };
+    };
+    const overlays = (birth.connectedMini.selectedRegions ?? []).flatMap(region => {
+      if (!isRecord(region)) throw new Error("Malformed Connected Mini birth regional selection.");
+      return [receipt(region.core), receipt(region.activity)];
+    });
+    const files = [receipt(birth.connectedMini.selectedLinkBank), ...Object.values(birth.connectedMini.applicationState ?? {}).map(receipt), ...overlays,
+      { path: marker, sha256: birth.metadataSha256 }];
+    for (const file of files) {
+      operation?.signal.throwIfAborted();
+      const source = join(originalEngine, ...file.path.split("/")), destination = join(stagedEngine, ...file.path.split("/"));
+      if (!await pathExists(destination)) {
+        const info = await lstat(source);
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error("Connected Mini birth payload is not an owned file.");
+        if (operation) await operation.checkDisk(this.root, info.size); else await ensureDiskReserve(this.root, info.size);
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(source, destination, fsConstants.COPYFILE_EXCL);
+      }
+      if (await this.hashConnectedMiniSnapshotFile(destination, operation?.signal) !== file.sha256)
+        throw new Error("Connected Mini recovery cannot replace its exact birth payload.");
+    }
+    const retained = await readSavedMiniConnectedBirthCheckpoint(staged, id, options);
+    if (retained.metadataSha256 !== birth.metadataSha256 ||
+        (await readSavedMiniConnectedBirthCheckpoint(live, id, options)).metadataSha256 !== birth.metadataSha256) {
+      throw new Error("Connected Mini recovery lost its exact original selection.");
+    }
+  }
+
+  /** Hash the actual materialized members, not paths declared by snapshot JSON. */
+  private async connectedMiniSnapshotComponents(nativeDirectory: string, id: string, operation?: BrainStorageOperationHooks):
+  Promise<{ hashes: string[]; paths: string[] }> {
+    const files = await savedTreeFiles(await realpath(nativeDirectory)), metadata = files.get("engine/brain.json");
+    if (!metadata || [...files.keys()].some(path => !path.startsWith("engine/")))
+      throw new Error("Connected Mini Recovery Point has an invalid native file scope.");
+    const prefix = `mini-connected/${id}/`, paths: string[] = [], hashes = [await this.hashConnectedMiniSnapshotFile(metadata, operation?.signal)];
+    for (const relative of [...files.keys()].filter(path => path !== "engine/brain.json").sort()) {
+      operation?.signal.throwIfAborted();
+      paths.push(prefix + relative); hashes.push(await this.hashConnectedMiniSnapshotFile(files.get(relative)!, operation?.signal));
+    }
+    return { hashes, paths };
+  }
+
+  private async connectedMiniPauseForRecovery(directory: string, source: SavedMiniConnectedSource, options: WholeBrainCatalogReadOptions,
+    portable = false) {
+    const selected = await readSavedMiniConnectedExecutionManifest(directory, source.descriptor, source.selectedRootSha256, options);
+    const { frontier } = selected.manifest;
+    if (selected.checkpointId !== source.suspendedCheckpointId || !isRecord(frontier) ||
+        typeof frontier.inputSha256 !== "string")
+      throw new Error("Connected Mini Recovery Point lost its original selected pause.");
+    const mode = portable ? requirePortableMiniConnectedPause(selected.manifest) :
+      classifyLocalMiniConnectedPause(selected.manifest, source.brainId, selected.turnId);
+    if (mode === "settled-readonly" && selectedMiniVisualRequiresExplicitResume(selected.manifest))
+      throw new Error("A paused Connected Mini Recovery Point cannot combine settled tool history with live sensory capture.");
+    return { selector: { rootSha256: selected.rootSha256, checkpointId: selected.checkpointId, manifestSha256: selected.manifestSha256 },
+      turnId: selected.turnId, inputSha256: frontier.inputSha256, settledReadOnlyTools: mode === "settled-readonly" };
+  }
+
+  /** Same-owner validator for the producer's unpublished files and a later
+   * restore. Never apply this layout to the legacy archive/restore parser. */
+  private async validateConnectedMiniSnapshot(id: string, snapshotId: string, operation?: BrainStorageOperationHooks,
+    staged?: { summary: SavedSnapshotSummary; document: string }, snapshots = join(this.brainDirectory(id), "snapshots")): Promise<{
+      summary: SavedSnapshotSummary; document: BrainDocument; nativeDirectory: string; source: SavedMiniConnectedSource;
+    }> {
+    requireSafeId(snapshotId, "snapshot id");
+    const base = join(snapshots, snapshotId), options = this.catalogReadOptions(operation?.signal);
+    const canonicalBase = join(await realpath(snapshots), snapshotId);
+    if (!(await lstat(snapshots)).isDirectory() || await realpath(base) !== canonicalBase ||
+        !(await lstat(base)).isDirectory() || await pathExists(join(base, "engine")))
+      throw new Error("Connected Mini Recovery Point has a linked or legacy snapshot owner.");
+    const { summary, document: rawDocument } = staged ?? {
+      summary: (await readWholeBrainCatalogMetadata(`${base}.meta.json`, options)).value as SavedSnapshotSummary,
+      document: new TextDecoder("utf-8", { fatal: true }).decode((await readWholeBrainCatalogMetadata(`${base}.json`, options)).raw)
+    };
+    if (!isRecord(summary) || summary.brainId !== id || summary.id !== snapshotId || summary.checksum !== sha256(rawDocument) ||
+        !isRecord(summary.connectedMini) || summary.connectedMini.version !== 1 || Object.keys(summary.connectedMini).length !== 3 ||
+        !/^[a-f0-9]{64}$/.test(summary.connectedMini.metadataSha256) || !/^[a-f0-9]{64}$/.test(summary.connectedMini.architectureSha256) ||
+        !summary.durableState || summary.durableState.conversationLedger !== true || summary.durableState.activityLedger !== true ||
+        typeof summary.durableState.neuralConversationLedger !== "boolean" || typeof summary.durableState.artifactIndex !== "boolean" ||
+        summary.savedContinuation?.version !== 1 || !Array.isArray(summary.savedContinuation.componentPaths) ||
+        !Array.isArray(summary.checkpointComponentSha256)) throw new Error("Connected Mini Recovery Point metadata does not match its exact saved owner.");
+    const nativeDirectory = join(canonicalBase, "mini-connected", id), engine = join(nativeDirectory, "engine");
+    if (await realpath(nativeDirectory) !== nativeDirectory) throw new Error("Connected Mini Recovery Point escaped its actual owned native directory.");
+    const source = await readSavedMiniConnectedSource(nativeDirectory, id, { ...options, inspectSuspended: true });
+    if (source.selectedRootSha256 !== summary.connectedMini.metadataSha256 || source.descriptor.sha256 !== summary.connectedMini.architectureSha256)
+      throw new Error("Connected Mini Recovery Point selected another native Root or architecture.");
+    if (summary.reboundMiniPause !== undefined) {
+      const proof = summary.reboundMiniPause;
+      if (!isRecord(proof) || Object.keys(proof).sort().join(",") !== "copiedRootSha256,manifestSha256,owner,pausedRootSha256,version" ||
+          proof.version !== 1 || !source.suspendedCheckpointId || proof.owner === id ||
+          requireSafeId(proof.owner, "old pause owner") !== proof.owner ||
+          ![proof.copiedRootSha256, proof.manifestSha256, proof.pausedRootSha256].every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash)))
+        throw new Error("Connected Mini Recovery Point has an invalid original closed-pause receipt.");
+    }
+    const raw = JSON.parse(rawDocument) as unknown;
+    if (!isRecord(raw) || raw.id !== id || !connectedMiniConfig(raw.config))
+      throw new Error("Connected Mini Recovery Point has another outer document owner.");
+    const document = normalizeBrain(raw, source);
+    const { value: metadata, raw: rootBytes } = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), options);
+    if (sha256(rootBytes) !== source.selectedRootSha256 || !isRecord(metadata) ||
+        Boolean(metadata.applicationState) !== summary.durableState.neuralConversationLedger)
+      throw new Error("Connected Mini Recovery Point changed its selected controller state.");
+    await this.assertConnectedMiniSnapshotFences(nativeDirectory, source, operation?.signal);
+    await mcpTaskCustodyFiles(engine, this.mcpTaskOptions(operation));
+    const artifact = ArtifactIndexStore.databasePath(join(engine, "artifacts"));
+    if (await pathExists(artifact) !== summary.durableState.artifactIndex)
+      throw new Error("Connected Mini Recovery Point artifact index differs from its committed state.");
+    if (summary.durableState.artifactIndex) await this.verifyConnectedMiniStandaloneLedger(artifact, id);
+    const { hashes, paths } = await this.connectedMiniSnapshotComponents(nativeDirectory, id, operation);
+    const workspace = await learningWorkspaceArchive(join(canonicalBase, "learning-workspace"), id);
+    for (const [name, path] of [...(workspace?.files ?? [])].sort(([a], [b]) => a.localeCompare(b))) {
+      paths.push(`learning-workspace/${name}`); hashes.push(await this.hashConnectedMiniSnapshotFile(path, operation?.signal));
+    }
+    for (const ledger of [join(canonicalBase, "conversation", "ledger.sqlite3"), BrainActivityLedger.databasePath(canonicalBase)]) {
+      operation?.signal.throwIfAborted(); await this.verifyConnectedMiniStandaloneLedger(ledger, id); hashes.push(await this.hashConnectedMiniSnapshotFile(ledger, operation?.signal));
+    }
+    if (hashes[0] !== source.selectedRootSha256 || canonicalJson(paths) !== canonicalJson(summary.savedContinuation.componentPaths) ||
+        canonicalJson(hashes) !== canonicalJson(summary.checkpointComponentSha256) || sha256(hashes.join(":")) !== summary.engineChecksum)
+      throw new Error("Connected Mini Recovery Point component checksums differ from its committed files.");
+    operation?.signal.throwIfAborted();
+    return { summary, document, nativeDirectory, source };
+  }
+
+  /** Private archives move the original closed Recovery Point, not a second
+   * snapshot of the live model. Validate both physical ends before use. */
+  private async copyConnectedMiniRecoveryPoints(source: string, target: string, id: string, architectureSha256: string,
+    operation?: BrainStorageOperationHooks, fileTable?: Readonly<Record<string, { sha256: string; bytes: number }>>): Promise<boolean> {
+    const info = await lstat(source).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    if (!info) return false;
+    if (!info.isDirectory()) throw new Error("Connected Mini Recovery Points need an owned snapshot directory.");
+    const canonical = await realpath(source), entries = await readdir(canonical, { withFileTypes: true });
+    const records = entries.filter(entry => entry.name.endsWith(".meta.json"));
+    if (!records.length) return false;
+    const staged = join(await realpath(dirname(target)), basename(target));
+    let created: BigIntStats | undefined;
+    const requireStage = async () => {
+      const current = await lstat(target, { bigint: true });
+      if (!created || !current.isDirectory() || current.dev !== created.dev || current.ino !== created.ino || await realpath(target) !== staged)
+        throw new Error("Connected Mini Recovery Point staging lost its owned directory.");
+    };
+    const copy = async (relative: string, path: string) => {
+      operation?.signal.throwIfAborted();
+      const selected = await lstat(path), destination = join(staged, ...relative.split("/"));
+      if (!selected.isFile() || selected.isSymbolicLink()) throw new Error("Connected Mini Recovery Point member must be an owned regular file.");
+      if (operation) await operation.checkDisk(this.root, selected.size); else await ensureDiskReserve(this.root, selected.size);
+      await requireStage();
+      await mkdir(dirname(destination), { recursive: true });
+      if (await realpath(dirname(destination)) !== dirname(destination)) throw new Error("Connected Mini Recovery Point staging has a linked member path.");
+      await copyFile(path, destination, fsConstants.COPYFILE_EXCL);
+      if (fileTable) {
+        const expected = fileTable[`snapshots/${relative}`];
+        if (!expected || expected.bytes !== selected.size || await this.hashConnectedMiniSnapshotFile(destination, operation?.signal) !== expected.sha256)
+          throw new Error("Connected Mini archived Recovery Point bytes differ from the file table.");
+      }
+    };
+    for (const entry of records.sort((left, right) => left.name.localeCompare(right.name))) {
+      if (!entry.isFile()) throw new Error("Connected Mini Recovery Point metadata is not a regular file.");
+      const snapshotId = requireSafeId(entry.name.slice(0, -".meta.json".length), "snapshot id");
+      const before = await this.validateConnectedMiniSnapshot(id, snapshotId, operation, undefined, canonical);
+      if (before.source.descriptor.sha256 !== architectureSha256) throw new Error("Connected Mini archive Recovery Point belongs to a different born graph.");
+      if (before.source.suspendedCheckpointId) {
+        // Never drop a selected point to make a private archive appear complete.
+        await this.connectedMiniPauseForRecovery(before.nativeDirectory, before.source, this.catalogReadOptions(operation?.signal), true);
+      }
+      if (!created) {
+        await mkdir(target, { mode: 0o700 });
+        created = await lstat(target, { bigint: true });
+      }
+      await copy(`${snapshotId}.json`, join(canonical, `${snapshotId}.json`));
+      for (const [relative, path] of await savedTreeFiles(join(canonical, snapshotId))) await copy(`${snapshotId}/${relative}`, path);
+      await copy(`${snapshotId}.meta.json`, join(canonical, entry.name));
+      const after = await this.validateConnectedMiniSnapshot(id, snapshotId, operation, undefined, staged);
+      if (canonicalJson(after.summary) !== canonicalJson(before.summary) ||
+          after.source.descriptor.sha256 !== before.source.descriptor.sha256 || after.source.selectedRootSha256 !== before.source.selectedRootSha256) {
+        throw new Error("Connected Mini Recovery Point changed during archive staging.");
+      }
+    }
+    if (!created) return false;
+    await requireStage();
+    return true;
   }
 
   /** Acknowledge only the actual installed parent, never an install intention. */
@@ -7007,6 +9234,8 @@ export class BrainRepository {
     nativeSelection?: VerifiedNativeEvolutionSelection
   ): Promise<BrainSnapshotSummary> {
     const brain = await this.get(id);
+    const connectedSource = this.connectedMiniChatSource(brain);
+    if (connectedSource && nativeSelection) throw new Error(MINI_RUNTIME_UNAVAILABLE);
     const snapshotId = randomUUID();
     const createdAt = new Date().toISOString();
     const document = JSON.stringify(brain, null, 2);
@@ -7022,13 +9251,36 @@ export class BrainRepository {
     let neuralConversationIncluded = false;
     let artifactIndexIncluded = false;
     let savedContinuation: SavedSnapshotSummary["savedContinuation"];
+    let connectedMini: SavedSnapshotSummary["connectedMini"];
     try {
       await operation?.checkpoint({
         phase: "planning",
         label: "Validating the committed neural checkpoint"
       });
-      const persisted = await readPersistedSubstrateOverview(engineSource, brain.id);
-      if (await pathExists(join(engineSource, "brain.json"))) {
+      const persisted = connectedSource ? undefined : await readPersistedSubstrateOverview(engineSource, brain.id);
+      if (connectedSource) {
+        const directory = join(base, "mini-connected"), nativeDirectory = join(directory, id), targetEngine = join(nativeDirectory, "engine");
+        await this.assertConnectedMiniSnapshotFences(brainDirectory, connectedSource, operation?.signal);
+        await mkdir(directory, { recursive: true });
+        await operation?.checkpoint({ phase: "materializing", label: "Copying the exact connected Mini checkpoint" });
+        const options = {
+          ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => {
+            if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes);
+          }
+        } satisfies Parameters<typeof stageSavedMiniConnectedCheckpoint>[3];
+        const pause = connectedSource.suspendedCheckpointId ? await this.connectedMiniPauseForRecovery(brainDirectory, connectedSource, options) : undefined;
+        const proof = pause ? await stageSavedMiniConnectedPausedRecovery(brainDirectory, id, nativeDirectory, pause.selector, options) :
+          await stageSavedMiniConnectedCheckpoint(brainDirectory, id, nativeDirectory, options);
+        if (proof.metadataSha256 !== connectedSource.selectedRootSha256 || proof.connectedMini.architectureSha256 !== connectedSource.descriptor.sha256)
+          throw new Error("Connected Mini changed its selected source before Recovery Point materialization.");
+        connectedMini = { version: 1, metadataSha256: proof.metadataSha256, architectureSha256: proof.connectedMini.architectureSha256 };
+        neuralConversationIncluded = proof.connectedMini.applicationState !== undefined;
+        artifactIndexIncluded = (await this.copyArtifactSnapshot(engineSource, targetEngine, id, operation)) !== undefined;
+        await this.copyMcpTaskSnapshot(engineSource, targetEngine, operation);
+        const components = await this.connectedMiniSnapshotComponents(nativeDirectory, id, operation);
+        checkpointHashes.push(...components.hashes);
+        savedContinuation = { version: 1, componentPaths: components.paths };
+      } else if (await pathExists(join(engineSource, "brain.json"))) {
         await mkdir(engineSnapshot, { recursive: true });
         const { raw: metadata, value: metadataValue } = await readWholeBrainCatalogMetadata(join(engineSource, "brain.json"),
           this.catalogReadOptions(operation?.signal));
@@ -7183,6 +9435,7 @@ export class BrainRepository {
         engineChecksum,
         checkpointComponentSha256: checkpointHashes,
         savedContinuation,
+        ...(connectedMini ? { connectedMini } : {}),
         durableState: {
           conversationLedger: true,
           activityLedger: true,
@@ -7227,6 +9480,13 @@ export class BrainRepository {
       );
       operation?.signal.throwIfAborted();
       if (nativeSelection) await assertNativeEvolutionSelectionCurrent(nativeSelection, this.catalogReadOptions(operation?.signal));
+      if (connectedSource) {
+        await this.validateConnectedMiniSnapshot(id, snapshotId, operation, { summary, document });
+        await this.assertConnectedMiniSnapshotFences(brainDirectory, connectedSource, operation?.signal);
+        const live = await readWholeBrainCatalogMetadata(join(engineSource, "brain.json"), this.catalogReadOptions(operation?.signal));
+        if (sha256(live.raw) !== connectedSource.selectedRootSha256)
+          throw new Error("Connected Mini changed its selected generation before Recovery Point publication.");
+      }
       await writeFile(`${base}.json`, document, {
         encoding: "utf8",
         flag: "wx",
@@ -7330,15 +9590,37 @@ export class BrainRepository {
       label: "Validating recovery-point checksums and durable ledgers"
     });
     const current = await this.get(id);
-    const base = join(this.brainDirectory(id), "snapshots", snapshotId);
-    const [document, metadata] = await Promise.all([
-      readFile(`${base}.json`, "utf8"),
-      readFile(`${base}.meta.json`, "utf8")
-    ]);
-    const summary = JSON.parse(metadata) as SavedSnapshotSummary;
-    if (summary.brainId !== id || sha256(document) !== summary.checksum) {
-      throw new Error("Snapshot checksum validation failed.");
+    const liveMini = current.config.nativeArchitecture?.formatVersion === 9 ? this.connectedMiniChatSource(current) : undefined;
+    const connectedMini = liveMini ? await this.validateConnectedMiniSnapshot(id, snapshotId, operation) : undefined;
+    if (connectedMini && (!liveMini || connectedMini.source.descriptor.sha256 !== liveMini.descriptor.sha256)) {
+      throw new Error("The connected Mini Recovery Point belongs to a different born graph.");
     }
+    const pausedRecovery = connectedMini?.source.suspendedCheckpointId ? await this.connectedMiniPauseForRecovery(
+      connectedMini.nativeDirectory, connectedMini.source, this.catalogReadOptions(operation?.signal)) : undefined;
+    if (pausedRecovery && liveMini?.selectedRootSha256 !== pausedRecovery.selector.rootSha256) {
+      if (!liveMini) throw new Error("The paused Recovery Point no longer has its installed owner.");
+      const directory = await realpath(this.brainDirectory(id)), options = this.catalogReadOptions(operation?.signal);
+      const expected = { turnId: pausedRecovery.turnId, inputSha256: pausedRecovery.inputSha256,
+        checkpointId: pausedRecovery.selector.checkpointId, pausedRootSha256: pausedRecovery.selector.rootSha256,
+        manifestSha256: pausedRecovery.selector.manifestSha256,
+        ...(pausedRecovery.settledReadOnlyTools ? { settledReadOnlyTools: true as const } : {}) };
+      const rebound = connectedMini?.summary.reboundMiniPause;
+      const exactCurrent = await selectedMiniEffectFreeRecovery(directory, liveMini, expected, options);
+      const exactHistorical = !exactCurrent && rebound &&
+        liveMini.selectedRootSha256 === rebound.copiedRootSha256 &&
+        await selectedMiniEffectFreeRecovery(directory, liveMini, { ...expected, historicalOwner: rebound.owner,
+          pausedRootSha256: rebound.pausedRootSha256, manifestSha256: rebound.manifestSha256 }, options);
+      if (!exactCurrent && !exactHistorical)
+        throw new Error("That paused turn has advanced without an exact effect-free completion record. It was not restored.");
+    }
+    const base = join(this.brainDirectory(id), "snapshots", snapshotId);
+    const verified = connectedMini ?? await (async () => {
+      const [document, metadata] = await Promise.all([readFile(`${base}.json`, "utf8"), readFile(`${base}.meta.json`, "utf8")]);
+      const summary = JSON.parse(metadata) as SavedSnapshotSummary;
+      if (summary.brainId !== id || sha256(document) !== summary.checksum) throw new Error("Snapshot checksum validation failed.");
+      return { summary, document: normalizeBrain(JSON.parse(document)) };
+    })();
+    const { summary } = verified;
     if (
       summary.durableState &&
       (summary.durableState.conversationLedger !== true ||
@@ -7353,13 +9635,14 @@ export class BrainRepository {
     ) {
       throw new Error("Recovery-point durable-state declaration is invalid.");
     }
-    const restored = normalizeBrain(JSON.parse(document));
+    const restored = verified.document;
     restored.id = id;
     // Snapshot restore replaces neural/history state, not this identity's
     // current process-level Active Mode preference.
     restored.config.idleCognition = current.config.idleCognition;
     restored.lineage = current.lineage;
     restored.createdAt = current.createdAt;
+    if (connectedMini) restored.originChecksum = current.originChecksum;
     restored.journal = [
       ...(restored.journal ?? []),
       {
@@ -7370,11 +9653,11 @@ export class BrainRepository {
         detail: snapshotId
       }
     ];
-    const engineSnapshot = join(this.brainDirectory(id), "snapshots", snapshotId, "engine");
+    const engineSnapshot = join(connectedMini?.nativeDirectory ?? base, "engine");
     await this.assertUnlearningSnapshotAllowed(id, engineSnapshot);
-    const connectedSnapshot = await readConnectedArchiveDirectory(base, "connected", operation?.signal);
+    const connectedSnapshot = connectedMini ? undefined : await readConnectedArchiveDirectory(base, "connected", operation?.signal);
     await mcpTaskCustodyFiles(engineSnapshot, this.mcpTaskOptions(operation));
-    if (await pathExists(join(engineSnapshot, "brain.json"))) {
+    if (!connectedMini && await pathExists(join(engineSnapshot, "brain.json"))) {
       const { raw: engineMetadata, value: engineMetadataValue } = await readWholeBrainCatalogMetadata(join(engineSnapshot, "brain.json"),
         this.catalogReadOptions(operation?.signal));
       await validateConnectedArchive(connectedSnapshot, [{ engine: "engine", metadata: engineMetadataValue,
@@ -7497,6 +9780,7 @@ export class BrainRepository {
     const activityPath = BrainActivityLedger.databasePath(brainDirectory);
     const conversationBackup = `${conversationPath}.${randomUUID()}.previous`;
     const activityBackup = `${activityPath}.${randomUUID()}.previous`;
+    const originalMiniDocument = connectedMini ? (await readWholeBrainCatalogMetadata(this.documentPath(id), this.catalogReadOptions(operation?.signal))).raw : undefined;
     const evolutionArchivePath = join(brainDirectory, "evolution", "archive.json");
     const evolutionArchiveBackup = `${evolutionArchivePath}.${randomUUID()}.previous`;
     let evolutionArchiveBackedUp = false;
@@ -7508,6 +9792,12 @@ export class BrainRepository {
     let documentPromoted = false;
     let previousMoved = false;
     let promoted = false;
+    const rollbackDocument = async () => {
+      if (originalMiniDocument) {
+        await atomicWrite(this.documentPath(id), originalMiniDocument);
+        await this.observeCommittedBrain(current);
+      } else await this.save(current);
+    };
     const connectedHostPromotions: Array<{ path: string; backup: string; moved: boolean; promoted: boolean }> = [];
     const rollbackHostLedgers = async (): Promise<void> => {
       for (const item of [...connectedHostPromotions].reverse()) {
@@ -7569,7 +9859,55 @@ export class BrainRepository {
       const { raw: metadata, value: metadataValue } = await readWholeBrainCatalogMetadata(join(engineSnapshot, "brain.json"),
         this.catalogReadOptions(operation?.signal));
       const native = isUltraSavedState(metadataValue);
-      if (await pathExists(targetEngine)) {
+      if (connectedMini) {
+        const temporary = await mkdtemp(join(brainDirectory, ".mini-recovery-native-"));
+        try {
+          const options = { ...this.catalogReadOptions(operation?.signal), checkDisk: async (bytes: number) => {
+            if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes);
+          } };
+          const selected = pausedRecovery ? await stageSavedMiniConnectedPausedRecovery(connectedMini.nativeDirectory, id, join(temporary, id), pausedRecovery.selector, options) :
+            await stageSavedMiniConnectedCheckpoint(connectedMini.nativeDirectory, id, join(temporary, id), options);
+          if (selected.metadataSha256 !== connectedMini.source.selectedRootSha256) throw new Error("Connected Mini staged recovery selected another Root.");
+          await this.preserveConnectedMiniBirthForRecovery(brainDirectory, join(temporary, id), id,
+            connectedMini.source.descriptor.sha256, operation);
+          await rename(join(temporary, id, "engine"), stagedEngine);
+        } finally { await rm(temporary, { recursive: true, force: true }); }
+        // Preserve non-generation evidence but never copy an old/unselected
+        // Mini state tree into the selected checkpoint being installed.
+        const replaced = new Set(["brain.json", "mini-connected-origin.json", "mini-connected-sources", "mini-connected-banks",
+          "mini-connected-live", "mini-connected-state", "mini-connected-nap", "artifacts", MCP_TASK_DIRECTORY]);
+        for (const name of await readdir(targetEngine)) {
+          if (replaced.has(name) || name.startsWith(".mini-connected-")) continue;
+          if (pausedRecovery && name === ".execution") {
+            // The selected immutable files are already staged. Keep original
+            // unselected history and the explicit-unload marker without replacing that selection.
+            const saved = await savedTreeFiles(join(targetEngine, name));
+            for (const [relative, path] of saved) {
+              operation?.signal.throwIfAborted();
+              const destination = join(stagedEngine, name, ...relative.split("/"));
+              if (await pathExists(destination)) {
+                if (await this.hashConnectedMiniSnapshotFile(path, operation?.signal) !==
+                    await this.hashConnectedMiniSnapshotFile(destination, operation?.signal))
+                  throw new Error("Connected Mini Recovery Point and live history disagree on a selected execution file.");
+                continue;
+              }
+              const extent = (await lstat(path)).size;
+              if (operation) await operation.checkDisk(this.root, extent); else await ensureDiskReserve(this.root, extent);
+              await mkdir(dirname(destination), { recursive: true });
+              await cp(path, destination, { force: false, errorOnExist: true, preserveTimestamps: true });
+            }
+            continue;
+          }
+          await cp(join(targetEngine, name), join(stagedEngine, name), { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true,
+            filter: async path => {
+              operation?.signal.throwIfAborted();
+              const info = await lstat(path);
+              if (!info.isDirectory() && !info.isFile()) throw new Error("Connected Mini recovery found a linked or special preserved file.");
+              if (info.isFile()) await operation?.checkDisk(this.root, info.size);
+              return true;
+            } });
+        }
+      } else if (await pathExists(targetEngine)) {
         // Preserve append-only events, immutable origin, artifacts, and other
         // non-generation state while replacing the neural generation below.
         await cp(targetEngine, stagedEngine, {
@@ -7592,7 +9930,7 @@ export class BrainRepository {
         await mkdir(stagedEngine, { recursive: true });
       }
       if (native) await rm(join(stagedEngine, "brain.json"), { force: true });
-      for (const name of native ? [] : ["core.safetensors", "plasticity.safetensors"]) {
+      for (const name of native || connectedMini ? [] : ["core.safetensors", "plasticity.safetensors"]) {
         operation?.signal.throwIfAborted();
         const sourcePath = join(engineSnapshot, name);
         if (!(await pathExists(sourcePath))) continue;
@@ -7603,24 +9941,25 @@ export class BrainRepository {
           join(stagedEngine, name)
         );
       }
-      if (!native) await this.copyPackedTernaryDirectory(
+      if (!native && !connectedMini) await this.copyPackedTernaryDirectory(
         join(engineSnapshot, "packed-ternary"),
         join(stagedEngine, "packed-ternary"),
         operation
       );
-      if (!native) await this.copySubstrateSnapshot(
+      if (!native && !connectedMini) await this.copySubstrateSnapshot(
         engineSnapshot,
         stagedEngine,
         metadataValue,
         operation
       );
-      if (!native) await this.copyMutableStateSnapshot(
+      if (!native && !connectedMini) await this.copyMutableStateSnapshot(
         engineSnapshot,
         stagedEngine,
         metadataValue,
         operation
       );
-      await this.copySavedContinuation(engineSnapshot, stagedEngine, metadataValue, operation, stagedHost);
+      if (connectedMini) await captureMcpTaskCustody(engineSnapshot, stagedEngine, this.mcpTaskOptions(operation));
+      else await this.copySavedContinuation(engineSnapshot, stagedEngine, metadataValue, operation, stagedHost);
       const laterTaskStage = await mkdtemp(join(this.root, ".mcp-task-recovery-"));
       try {
         await captureMcpTaskCustody(targetEngine, join(laterTaskStage, "engine"), this.mcpTaskOptions(operation));
@@ -7647,7 +9986,7 @@ export class BrainRepository {
           engineSnapshot,
           "conversation.sqlite3"
         );
-        if (
+        if (!connectedMini &&
           summary.durableState?.neuralConversationLedger &&
           !(await pathExists(neuralConversation))
         ) {
@@ -7655,19 +9994,19 @@ export class BrainRepository {
             "Recovery point is missing its neural conversation ledger."
           );
         }
-        if (await pathExists(neuralConversation)) {
+        if (!connectedMini && await pathExists(neuralConversation)) {
           await copyFile(
             neuralConversation,
             join(stagedEngine, "conversation.sqlite3")
           );
-        } else {
+        } else if (!connectedMini) {
           await rm(join(stagedEngine, "conversation.sqlite3"), {
             force: true
           });
         }
       }
       // Metadata is the staged generation's final commit record.
-      await atomicWrite(join(stagedEngine, "brain.json"), metadata);
+      if (!connectedMini) await atomicWrite(join(stagedEngine, "brain.json"), metadata);
       const recoveredLearningWorkspace = await learningWorkspaceArchive(join(base, "learning-workspace"));
       if (recoveredLearningWorkspace) await adoptLearningWorkspace(recoveredLearningWorkspace, stagedHost, id, {
         signal: operation?.signal, targetCorePath: join(stagedEngine, "core.safetensors"),
@@ -7714,6 +10053,14 @@ export class BrainRepository {
 
       await beforePromotion?.();
       await this.assertUnlearningSnapshotAllowed(id, engineSnapshot);
+      if (connectedMini) {
+        const reread = await this.validateConnectedMiniSnapshot(id, snapshotId, operation);
+        if (reread.summary.checksum !== summary.checksum || reread.summary.engineChecksum !== summary.engineChecksum ||
+            reread.source.selectedRootSha256 !== connectedMini.source.selectedRootSha256 ||
+            (await this.readConnectedMiniLifecycleSource(id, operation?.signal))?.selectedRootSha256 !== liveMini?.selectedRootSha256) {
+          throw new Error("The connected Mini live source or Recovery Point changed before promotion.");
+        }
+      }
       if (await pathExists(targetEngine)) {
         await rename(targetEngine, previousEngine);
         previousMoved = true;
@@ -7775,13 +10122,29 @@ export class BrainRepository {
           );
           activityPromoted = true;
         }
-        await this.save(restored);
-        documentPromoted = true;
+        if (connectedMini) {
+          operation?.signal.throwIfAborted();
+          this.hostPolicyOptions.beforeSavedDataAccess?.();
+          const { brain: normalized, source } = await this.reviewMiniConnectedDocument(id, restored, operation?.signal, !!pausedRecovery);
+          if (source.selectedRootSha256 !== connectedMini.source.selectedRootSha256) throw new Error("Recovery did not install the exact selected Mini Root.");
+          await this.compactConversationDocument(normalized);
+          await this.compactActivityDocument(normalized, false, false);
+          normalized.toolPermissions = (await this.toolPermissionStore.read(id, current.toolPermissions ?? DEFAULT_TOOL_PERMISSIONS)).records;
+          normalized.updatedAt = new Date().toISOString();
+          normalized.name = normalized.config.name.trim() || normalized.name;
+          await atomicWrite(this.documentPath(id), JSON.stringify(normalized, null, 2));
+          documentPromoted = true;
+          await this.observeCommittedBrain(normalized);
+        } else {
+          await this.save(restored);
+          documentPromoted = true;
+        }
         await operation?.checkpoint({
           phase: "reloading",
-          label: "Reloading the exact recovered neural state"
+          label: connectedMini ? "Checking the recovered Mini while keeping it unloaded" : "Reloading the exact recovered neural state"
         });
         await afterPromotion?.();
+        const verifiedMini = connectedMini ? await this.get(id) : undefined;
         for (const item of connectedHostPromotions) {
           await rm(item.backup, { recursive: true, force: true }); item.moved = false; item.promoted = false;
         }
@@ -7799,7 +10162,7 @@ export class BrainRepository {
         conversationPromoted = false;
         activityPromoted = false;
         documentPromoted = false;
-        return this.get(id);
+        return verifiedMini ?? this.get(id);
       } catch (error) {
         await rollbackHostLedgers();
         await rename(targetEngine, failedEngine);
@@ -7810,7 +10173,7 @@ export class BrainRepository {
         }
         await rm(failedEngine, { recursive: true, force: true });
         if (documentPromoted) {
-          await this.save(current);
+          await rollbackDocument();
           documentPromoted = false;
         }
         throw error;
@@ -7826,7 +10189,7 @@ export class BrainRepository {
         previousMoved = false;
       }
       if (documentPromoted) {
-        await this.save(current);
+        await rollbackDocument();
         documentPromoted = false;
       }
       throw error;
@@ -7853,7 +10216,157 @@ export class BrainRepository {
     operation?: BrainStorageOperationHooks,
     beforeSnapshot?: () => void | Promise<void>
   ): Promise<void> {
-    return withBrainWrite(this, id, async () => { await beforeSnapshot?.(); return this.exportBundleUnlocked(id, destination, mode, operation); }, operation?.signal);
+    return withBrainWrite(this, id, async () => {
+      const connectedMini = await pathExists(this.miniConnectedManifestPath(id));
+      await beforeSnapshot?.();
+      if (connectedMini) return this.exportConnectedMiniBundle(id, destination, mode, operation);
+      return this.exportBundleUnlocked(id, destination, mode, operation);
+    }, operation?.signal);
+  }
+
+  private async exportConnectedMiniBundle(id: string, destination: string, mode: BrainExportMode,
+    operation?: BrainStorageOperationHooks): Promise<void> {
+    const originOnly = mode === "origin";
+    if (mode === "referenced") await this.initialize();
+    const brain = await this.get(id), source = this.connectedMiniChatSource(brain), brainDirectory = this.brainDirectory(id);
+    if (!source) throw new Error("Connected Mini export needs its actual ready saved graph.");
+    const options = this.catalogReadOptions(operation?.signal);
+    if (!originOnly && source.suspendedCheckpointId && mode !== "current" && mode !== "private-archive")
+      throw new Error("A paused Connected Mini needs a self-contained current or private .omni archive.");
+    const pause = !originOnly && source.suspendedCheckpointId ? await this.connectedMiniPauseForRecovery(brainDirectory, source, options, true) : undefined;
+    const checkDisk = async (directory: string, bytes: number) => {
+      if (operation) await operation.checkDisk(directory, bytes);
+      else await ensureDiskReserve(directory, bytes);
+    };
+    await this.assertConnectedMiniSnapshotFences(brainDirectory, source, operation?.signal);
+    await operation?.checkpoint({ phase: "planning", label: "Validating the current and original Mini selections" });
+    const area = await mkdtemp(join(this.root, ".connected-mini-export-"));
+    try {
+      const stage = async (scope: "current" | "origin") => {
+        const parent = join(area, scope), storageDirectory = join(parent, id);
+        await mkdir(parent, { mode: 0o700 });
+        const copy = scope === "current" ? stageSavedMiniConnectedCheckpoint : stageSavedMiniConnectedBirthCheckpoint;
+        const stageOptions = { ...options, checkDisk: (bytes: number) => checkDisk(area, bytes) };
+        const selected = scope === "current" && pause ? await stageSavedMiniConnectedPausedRecovery(brainDirectory, id, storageDirectory,
+          pause.selector, stageOptions) : await copy(brainDirectory, id, storageDirectory, stageOptions);
+        const proof = await readSavedMiniConnectedSource(storageDirectory, id, { ...options, inspectSuspended: true });
+        if (proof.selectedRootSha256 !== selected.metadataSha256 || proof.descriptor.sha256 !== source.descriptor.sha256 ||
+            scope === "current" && proof.selectedRootSha256 !== source.selectedRootSha256) {
+          throw new Error("Connected Mini export changed its selected source or original graph.");
+        }
+        await this.assertConnectedMiniSnapshotFences(storageDirectory, proof, operation?.signal);
+        const raw = await readWholeBrainCatalogMetadata(join(brainDirectory, scope === "current" ? "brain.json" : "origin.json"), options);
+        const owner = normalizeBrain(raw.value, proof);
+        if (owner.id !== id || owner.readiness.state !== "ready" || owner.config.nativeArchitecture?.sha256 !== source.descriptor.sha256)
+          throw new Error("Connected Mini export could not bind its actual saved outer document.");
+        const documentPath = join(parent, "brain.json");
+        await checkDisk(area, raw.raw.length);
+        await writeFile(documentPath, raw.raw, { flag: "wx", mode: 0o600 });
+        return { storageDirectory, documentPath, selectedRootSha256: proof.selectedRootSha256, owner };
+      };
+      const origin = await stage("origin");
+      const bornHost = await readMiniConnectedBirthHost(brainDirectory, origin.owner, { ...options, checkDisk: bytes => checkDisk(area, bytes) })
+        .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      if (originOnly && !bornHost) throw new Error("This connected Mini has no retained original host history for an origin-only export.");
+      if (bornHost) {
+        const bornEngine = join(brainDirectory, MINI_CONNECTED_BIRTH_HOST_DIRECTORY, "engine");
+        if (await pathExists(bornEngine)) {
+          for (const [relative, path] of await savedTreeFiles(bornEngine)) {
+            if (!relative.startsWith("artifacts/") && !relative.startsWith(`${MCP_TASK_DIRECTORY}/`))
+              throw new Error("Connected Mini origin contains an unknown immutable host asset.");
+            const target = join(origin.storageDirectory, "engine", ...relative.split("/"));
+            await checkDisk(area, (await lstat(path)).size);
+            await mkdir(dirname(target), { recursive: true });
+            await copyFile(path, target, fsConstants.COPYFILE_EXCL);
+          }
+        }
+      }
+      const current = originOnly ? origin : await stage("current"), host = join(area, "host");
+      if (!originOnly) {
+        const liveEngine = join(brainDirectory, "engine"), stagedEngine = join(current.storageDirectory, "engine");
+        await this.copyArtifactSnapshot(liveEngine, stagedEngine, id, operation);
+        await this.copyMcpTaskSnapshot(liveEngine, stagedEngine, operation);
+        for (const path of [join(brainDirectory, "conversation", "ledger.sqlite3"), BrainActivityLedger.databasePath(brainDirectory)]) {
+          const info = await lstat(path);
+          if (!info.isFile() || info.isSymbolicLink()) throw new Error("Connected Mini export needs its actual host ledgers.");
+          await checkDisk(area, info.size);
+        }
+        await ConversationLedger.clone(brainDirectory, host, id, id);
+        await BrainActivityLedger.clone(brainDirectory, host, id, id);
+      }
+      const workspace = originOnly ? undefined : await snapshotLearningWorkspace(brainDirectory, join(area, "learning-workspace"), id, {
+        signal: operation?.signal, checkDisk: async bytes => { await checkDisk(area, bytes); }, admitMetadata: this.teacherMetadataAdmission(operation?.signal)
+      });
+      const recoveryPointsDirectory = join(area, "snapshots");
+      const includesRecoveryPoints = mode === "private-archive" && await this.copyConnectedMiniRecoveryPoints(join(brainDirectory, "snapshots"),
+        recoveryPointsDirectory, id, source.descriptor.sha256, operation);
+      const live = await this.readConnectedMiniLifecycleSource(id, operation?.signal);
+      if (!live || !originOnly && live.selectedRootSha256 !== current.selectedRootSha256 ||
+          (await readSavedMiniConnectedBirthCheckpoint(brainDirectory, id, options)).metadataSha256 !== origin.selectedRootSha256) {
+        throw new Error("Connected Mini changed its saved selection before export.");
+      }
+      await this.assertConnectedMiniSnapshotFences(brainDirectory, live, operation?.signal);
+      const { rootId, generation, parentId, parentIds } = current.owner.lineage;
+      const lineage = { rootId, generation, ...(parentId === undefined ? {} : { parentId }), ...(parentIds === undefined ? {} : { parentIds }) };
+      const profile = originOnly ? "origin-portable" : mode === "private-archive" ? mode : mode === "referenced" ? "referenced-local" : "current-portable";
+      const bundle = { brain: { id, name: current.owner.name, lineage }, mode: profile,
+        connectedMini: { version: 1, architectureSha256: source.descriptor.sha256,
+          currentRootSha256: current.selectedRootSha256, originRootSha256: origin.selectedRootSha256 },
+        current, origin, conversationLedgerPath: originOnly ? bornHost!.conversationLedgerPath : join(host, "conversation", "ledger.sqlite3"),
+        activityLedgerPath: originOnly ? bornHost!.activityLedgerPath : BrainActivityLedger.databasePath(host),
+        ...(bornHost ? { originConversationLedgerPath: bornHost.conversationLedgerPath, originActivityLedgerPath: bornHost.activityLedgerPath } : {}),
+        ...(workspace ? { learningWorkspaceDirectory: join(area, "learning-workspace") } : {}),
+        ...(includesRecoveryPoints ? { recoveryPointsDirectory } : {}) } as const;
+      const write = (path: string, local?: { storeReference(source: string, receipt: { sha256: string; bytes: number }): Promise<void>;
+        prepareLease(): Promise<void> }) => writeMiniConnectedOmniArchive(path, bundle, { ...options, checkDisk,
+        ...(local ? { storeReference: local.storeReference } : {}),
+        checkpoint: operation || local ? async progress => {
+          await operation?.checkpoint({ phase: "writing", label: "Writing the verified Mini bundle", filesCompleted: progress.filesCompleted,
+            filesTotal: progress.filesTotal, logicalBytesCompleted: progress.bytesCompleted, logicalBytesTotal: progress.bytesTotal });
+          if (local && progress.filesCompleted === progress.filesTotal) await local.prepareLease();
+        } : undefined });
+      if (mode !== "referenced") await write(destination);
+      else await withLocalBlobCustody(this.root, async () => {
+        operation?.signal.throwIfAborted();
+        const resolved = join(await realpath(dirname(resolve(destination))), basename(destination));
+        const previous = await this.existingReferencedBundleHashes(resolved);
+        const pins = await mkdtemp(join(this.root, ".blobs", ".mini-archive-pins-")), hashes = new Set<string>();
+        let leasePrepared = false, published = false, leased = false;
+        try {
+          await write(resolved, {
+            storeReference: async (path, receipt) => {
+              if (hashes.has(receipt.sha256)) {
+                await this.resolveConnectedMiniReference(receipt);
+                return;
+              }
+              if (!await verifiedExistingBlob(join(this.root, ".blobs", receipt.sha256), receipt.sha256)) {
+                await checkDisk(this.root, receipt.bytes);
+                if (await this.storeFileAsBlob(path, operation) !== receipt.sha256)
+                  throw new Error("Connected Mini local tensor changed during blob admission.");
+              }
+              await link(await this.resolveConnectedMiniReference(receipt), join(pins, receipt.sha256));
+              hashes.add(receipt.sha256);
+            },
+            prepareLease: async () => {
+              if (leasePrepared) return;
+              if (!hashes.size) throw new Error("Connected Mini local archive has no admitted native blob.");
+              // Until the atomic replacement succeeds either archive can be
+              // the selected file. Protect both sets across that boundary.
+              await this.recordReferencedBundleLease(resolved, [...previous, ...hashes]);
+              leasePrepared = true;
+            }
+          });
+          published = true;
+          if (!leasePrepared) throw new Error("Connected Mini local archive lost its prepared retention lease.");
+          await this.recordReferencedBundleLease(resolved, hashes);
+          leased = true;
+        } finally {
+          // If final lease acknowledgement fails after publication, retain
+          // the physical pins rather than risk making that bundle unreadable.
+          if (!published || leased) await removeTreeWithRetry(pins);
+        }
+      });
+    } finally { await removeTreeWithRetry(area); }
   }
 
   private async exportBundleUnlocked(
@@ -7890,10 +10403,14 @@ export class BrainRepository {
       join(immutableEngine, "brain.json"), catalogOptions);
     const nativeUltra = isUltraSavedState(catalogCurrentMetadata) || isUltraSavedState(catalogOriginMetadata);
     const nativeBasic = isBasicSavedState(catalogCurrentMetadata) || isBasicSavedState(catalogOriginMetadata);
+    const nativeMini = isMiniArchiveState(liveMetadata.value) || isMiniArchiveState(catalogOriginMetadata);
     if (nativeBasic && (!isBasicSavedState(catalogCurrentMetadata) || !isBasicSavedState(catalogOriginMetadata) || nativeUltra)) {
       throw new Error("Basic export must preserve its actual Basic current and immutable origin MSS sources.");
     }
-    const nativeMss = nativeUltra || nativeBasic;
+    if (nativeMini && (!isMiniArchiveState(liveMetadata.value) || !isMiniArchiveState(catalogOriginMetadata) || nativeBasic || nativeUltra)) {
+      throw new Error("Mini export requires actual Mini current and immutable origin MSS sources.");
+    }
+    const nativeMss = nativeUltra || nativeBasic || nativeMini;
     const nativeCapture = nativeUltra ? await collectNativeUltraArchive({
       current: { engine: engineDirectory, metadata: catalogCurrentMetadata },
       origin: { engine: immutableEngine, metadata: catalogOriginMetadata }
@@ -7919,10 +10436,6 @@ export class BrainRepository {
       // invent a physical path for generated pending-state DATA here.
       await copyUltraStateFile(nativeCapture.archives[scope], name, target, { ...catalogOptions, checkDisk });
     };
-    const catalogArchive = await collectWholeBrainCatalogArchive({
-      current: { engineRoot: engineDirectory, metadata: catalogCurrentMetadata },
-      origin: { engineRoot: immutableEngine, metadata: catalogOriginMetadata }
-    }, catalogOptions);
     const taskArchive = await captureMcpTaskArchive({ current: engineDirectory, origin: immutableEngine },
       join(activityExportRoot, "mcp-task-capture"), this.mcpTaskOptions(operation));
     let embeddedMcpTasksPresent = false;
@@ -7940,6 +10453,20 @@ export class BrainRepository {
         ? clone(storedOriginValue) as BrainDocument
         : clone(currentBrain);
     normalizeBrain(portableBrain);
+    const readMiniSource = (engine: string, brainId: string) => readSavedMiniArchiveJournal({ boundaryDirectory: directory,
+      metadataPath: join(engine, "brain.json"), stateDirectory: join(engine, "state") }, brainId, catalogOptions);
+    const miniOrigin = nativeMini ? await readMiniSource(immutableEngine, originBrain.id) : undefined;
+    const miniLive = nativeMini ? await readMiniSource(liveEngine, currentBrain.id) : undefined;
+    const miniCurrent = mode === "origin" ? miniOrigin : miniLive;
+    if (miniLive && miniOrigin) {
+      assertMiniOmniArchitecture(miniLive, miniOrigin, currentBrain, originBrain);
+      assertMiniArchiveBirth(liveMetadata.raw, catalogOriginMetadataBytes, miniLive, miniOrigin, miniArchiveClaimsBuiltOrigin(originBrain));
+    }
+    else { requireNoMiniRuntimeEvidence(currentBrain); requireNoMiniRuntimeEvidence(originBrain); }
+    const catalogArchive = await collectWholeBrainCatalogArchive({
+      current: { engineRoot: engineDirectory, metadata: catalogCurrentMetadata },
+      origin: { engineRoot: immutableEngine, metadata: catalogOriginMetadata }
+    }, catalogOptions);
     const activityExportBrainDirectory = join(activityExportRoot, "brain");
     let rawEpisodesPresent = false;
     let activitySummary: BrainActivityLedgerSummary;
@@ -7986,7 +10513,7 @@ export class BrainRepository {
         ? await inspectPackedTernaryDirectory(selectedPackedPath, "Current")
         : undefined;
     const engineState = engineMaterialized
-      ? savedEngineState((await readWholeBrainCatalogMetadata(engineStatePath, catalogOptions)).raw)
+      ? savedEngineState((await readWholeBrainCatalogMetadata(engineStatePath, catalogOptions)).raw, miniCurrent)
       : strToU8(
           JSON.stringify(
             {
@@ -8166,7 +10693,7 @@ export class BrainRepository {
       immutableStateBytes = immutableMetadata.raw;
       immutableStateMetadata = immutableMetadata.value;
       assertUiNeuralOriginIdentity(originBrain, immutableStateMetadata);
-      assertNativeOmniEngineState(immutableStateMetadata, "Immutable origin");
+      if (!miniOrigin) assertNativeOmniEngineState(immutableStateMetadata, "Immutable origin");
     }
     const immutableCorePath = join(immutableEngine, "core.safetensors");
     const immutablePlasticPath = join(immutableEngine, "plasticity.safetensors");
@@ -8191,7 +10718,7 @@ export class BrainRepository {
       );
     }
     const immutableState = immutableStateBytes
-      ? savedEngineState(immutableStateBytes)
+      ? savedEngineState(immutableStateBytes, miniOrigin)
       : mode === "origin"
         ? engineState
         : strToU8(
@@ -8375,6 +10902,7 @@ export class BrainRepository {
     ] as const) {
       if (!metadata) continue;
       const execution = await nativeExecutionFiles(sourceEngine, String((metadata as Record<string, unknown>).brain_id));
+      if (nativeMini) assertMiniOmniExecutionArchive(metadata, execution);
       for (const [relative, path] of execution.files) {
         const name = `execution/${scope}/${relative}`;
         entries[name] = { name, sourcePath: path };
@@ -8490,8 +11018,8 @@ export class BrainRepository {
       },
       catalogOptions
     );
-    if (nativeBasic && (!currentMutableState || !originMutableState)) {
-      throw new Error("Basic export cannot omit either actual selected MSS role/replay closure.");
+    if ((nativeBasic || nativeMini) && (!currentMutableState || !originMutableState)) {
+      throw new Error("Native MSS export cannot omit either actual selected role/replay closure.");
     }
     // Content-addressed JSON must retain its exact bytes and generation
     // hashes. Validate text integrity without screening private saved content.
@@ -8507,7 +11035,10 @@ export class BrainRepository {
     }
     const recoveryPoints: NonNullable<OmniManifest["recoveryPoints"]> = [];
     const snapshotRoot = join(directory, "snapshots");
-    if (await pathExists(snapshotRoot)) {
+    const otherOwnerSnapshots = nativeMini && mode === "origin" && currentBrain.id !== originBrain.id;
+    if (otherOwnerSnapshots) entries["model-card.md"]!.contents = strToU8(Buffer.from(entries["model-card.md"]!.contents!).toString("utf8") +
+      "\nThis ancestor-only export excludes the descendant owner's recovery points. Export the current instance to transport them.\n");
+    if (!otherOwnerSnapshots && await pathExists(snapshotRoot)) {
       for (const entry of await readdir(snapshotRoot, { withFileTypes: true })) {
         if (!entry.name.endsWith(".meta.json")) continue;
         if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("Saved recovery-point record is unsafe.");
@@ -8524,7 +11055,7 @@ export class BrainRepository {
           await operation?.checkDisk(this.root, (await lstat(source)).size);
           await copyMutableFileIsolated(source, target);
         }
-        const checked = await validateSavedSnapshot(stagedBase, snapshotId, currentBrain.id, this.mcpTaskOptions(operation));
+        const checked = await validateSavedSnapshot(stagedBase, snapshotId, currentBrain.id, this.mcpTaskOptions(operation), miniLive?.descriptor.sha256);
         embeddedMcpTasksPresent ||= checked.mcpTasksPresent;
         embeddedTeacherMediaPresent ||= checked.embeddedTeacherMediaPresent;
         recoveryPoints.push({ id: snapshotId, brainId: currentBrain.id, missingPayloads: checked.missingPayloads });
@@ -8632,6 +11163,17 @@ export class BrainRepository {
       (immutableStateBytes && !(await readWholeBrainCatalogMetadata(immutableStatePath, catalogOptions)).raw.equals(immutableStateBytes))) {
       throw new Error("Saved instance changed during export; retry after its checkpoint finishes.");
     }
+    if (miniCurrent && miniOrigin) {
+      for (const [scope, bytes, proof] of [["current", engineState, miniCurrent], ["origin", immutableState, miniOrigin]] as const) {
+        const metadataPath = join(stagedSourceRoot, `mini-${scope}.json`);
+        await atomicWrite(metadataPath, Buffer.from(bytes));
+        const checked = await readSavedMiniRuntimeShapeFromPaths({ boundaryDirectory: activityExportRoot, metadataPath,
+          stateDirectory: join(stagedSourceRoot, "mutable", scope) }, proof.brainId, catalogOptions);
+        if (checked.metadataSha256 !== proof.metadataSha256 || checked.stateGeneration !== proof.stateGeneration) {
+          throw new Error("Mini archive changed its native selection during independent byte staging.");
+        }
+      }
+    }
     if (nativeCapture) {
       for (const [scope, bytes, owner] of [["current", engineState, portableBrain.id], ["origin", immutableState, originBrain.id]] as const) {
         const root = join(stagedSourceRoot, "native", scope);
@@ -8662,6 +11204,7 @@ export class BrainRepository {
       formatVersion: BUNDLE_VERSION,
       requiredFeatures: [...OMNI_BUNDLE_REQUIRED_FEATURES, ...(nativeCapture ? [ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE] : []),
         ...(nativeBasic ? [BASIC_NATIVE_MSS_REQUIRED_FEATURE] : []),
+        ...(nativeMini ? [MINI_NATIVE_MSS_REQUIRED_FEATURE] : []),
         ...(hasPassiveNativeExecutionHistory(Object.keys(entries)) ? [PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE] : []),
         ...(embeddedMcpTasksPresent || hasMcpTaskArchivePayload(Object.keys(entries)) ? [MCP_TASK_CUSTODY_REQUIRED_FEATURE] : []),
         ...(teacherMediaPresent ? [API_TEACHER_MEDIA_REQUIRED_FEATURE] : []),
@@ -8687,7 +11230,7 @@ export class BrainRepository {
       engineMaterialized,
       memoryRecipe: portableBrain.config.memoryRecipe ?? "adaptive-retention",
       rawEpisodesPresent,
-      quantization: nativeCapture ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : "ternary-effective",
+      quantization: nativeCapture ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : nativeMini ? MINI_OMNI_QUANTIZATION : "ternary-effective",
       ...(nativeCapture ? { nativeUltra: nativeCapture.declaration } : {}),
       conversationProjection: {
         historyIncluded: true,
@@ -8876,6 +11419,178 @@ export class BrainRepository {
     }
   }
 
+  private async importConnectedMiniBundle(archive: ExtractedZipArchive, operation?: BrainStorageOperationHooks, localReference = false): Promise<BrainDocument> {
+    const options = this.catalogReadOptions(operation?.signal);
+    const bundle = localReference ? await withLocalBlobCustody(this.root, () => validateMiniConnectedOmniArchive(archive, {
+      ...options, resolveReference: receipt => this.resolveConnectedMiniReference(receipt),
+      checkDisk: async (directory, bytes) => {
+        if (operation) await operation.checkDisk(directory, bytes); else await ensureDiskReserve(directory, bytes);
+      }
+    })) : await validateMiniConnectedOmniArchive(archive, options);
+    const id = requireSafeId(bundle.manifest.brain.id), binding = bundle.manifest.connectedMini;
+    const checkDisk = async (bytes: number) => {
+      if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes);
+    };
+    const current = await readSavedMiniConnectedSource(bundle.current.storageDirectory, id, { ...options, inspectSuspended: true });
+    const origin = await readSavedMiniConnectedSource(bundle.origin.storageDirectory, id, options);
+    if (current.descriptor.sha256 !== binding.architectureSha256 || origin.descriptor.sha256 !== current.descriptor.sha256 ||
+      current.selectedRootSha256 !== binding.currentRootSha256 || origin.selectedRootSha256 !== binding.originRootSha256) {
+      throw new Error("Connected Mini archive did not preserve both exact saved selections.");
+    }
+    await this.assertConnectedMiniSnapshotFences(bundle.current.storageDirectory, current, operation?.signal);
+    await this.assertConnectedMiniSnapshotFences(bundle.origin.storageDirectory, origin, operation?.signal);
+    const pause = current.suspendedCheckpointId ? await this.connectedMiniPauseForRecovery(bundle.current.storageDirectory, current, options, true) : undefined;
+    const [currentDocument, originDocument] = await Promise.all([
+      readWholeBrainCatalogMetadata(bundle.current.documentPath, options),
+      readWholeBrainCatalogMetadata(bundle.origin.documentPath, options)
+    ]);
+    if (sha256(currentDocument.raw) !== bundle.manifest.files["state/brain.json"]?.sha256 ||
+      sha256(originDocument.raw) !== bundle.manifest.files["origin/state/brain.json"]?.sha256) {
+      throw new Error("Connected Mini archive document changed after its file-table verification.");
+    }
+    const imported = normalizeBrain(currentDocument.value, current), born = normalizeBrain(originDocument.value, origin);
+    if (imported.id !== id || born.id !== id || imported.name !== bundle.manifest.brain.name || imported.readiness.state !== "ready" || born.readiness.state !== "ready")
+      throw new Error("Connected Mini archive changed its actual saved outer identity.");
+    const ledgers = [bundle.conversationLedgerPath, bundle.activityLedgerPath];
+    for (const ledger of ledgers) await this.verifyConnectedMiniStandaloneLedger(ledger, id);
+    const originLedgers = bundle.originConversationLedgerPath && bundle.originActivityLedgerPath
+      ? [bundle.originConversationLedgerPath, bundle.originActivityLedgerPath] as const : undefined;
+    if (originLedgers) for (const ledger of originLedgers) await this.verifyConnectedMiniStandaloneLedger(ledger, id);
+    const workspace = bundle.learningWorkspaceDirectory ? await learningWorkspaceArchive(bundle.learningWorkspaceDirectory, id) : undefined;
+
+    return withBrainWrite(this, id, async () => {
+      const directory = this.brainDirectory(id);
+      const area = await mkdtemp(join(this.root, ".connected-mini-import-"));
+      let custody: BrainCloneHandle | undefined, policyInstalled = false;
+      try {
+        try { custody = await this.cloneCustody.beginImport(id, id); }
+        catch (error) {
+          if (!(error instanceof BrainCloneTargetExistsError)) throw error;
+          if (bundle.hasRegisteredNapEvidence || current.napEvaluationRegistered || origin.napEvaluationRegistered)
+            throw new Error("Connected Mini archives with registered Nap evidence need their original unused identity. The installed brain was not overwritten.");
+          if (pause || bundle.hasPausedRecoveryPoints)
+            throw new Error("A Connected Mini archive with a paused turn or Recovery Point needs its original unused identity. The installed brain was not overwritten.");
+          if (!this.miniConnectedIdentityStager) throw new Error("A brain with this connected Mini identity already exists. It was not overwritten.");
+          if (!originLedgers || imported.originChecksum !== assertOriginChecksum(originDocument.value, "The connected Mini archived origin"))
+            throw new Error("Connected Mini collision import needs its complete matching original birth and immutable host books.");
+          const ledgerPair = ([conversationLedgerPath, activityLedgerPath]: readonly [string, string]) => ({ conversationLedgerPath, activityLedgerPath });
+          const ledgerReceipt = (a: string, b: string) => [bundle.manifest.files[a]!.sha256, bundle.manifest.files[b]!.sha256] as const;
+          const assetReceipt = (scope: "current" | "origin") => (path: string) => bundle.manifest.files[`connected-mini/${scope}/${id}/engine/${path}`];
+          return await this.installFreshConnectedMini({ descriptor: current.descriptor, workspace,
+            ...(bundle.recoveryPointsDirectory ? { recoveryPoints: { directory: bundle.recoveryPointsDirectory, files: bundle.manifest.files } } : {}),
+            current: { directory: bundle.current.storageDirectory, document: imported, rootSha256: binding.currentRootSha256,
+              ledgers: ledgerPair([ledgers[0]!, ledgers[1]!]), ledgerSha256: ledgerReceipt("conversation/ledger.sqlite3", "activity/ledger.sqlite3"),
+              assetReceipt: assetReceipt("current") },
+            origin: { directory: bundle.origin.storageDirectory, document: born, rootSha256: binding.originRootSha256,
+              ledgers: ledgerPair(originLedgers), ledgerSha256: ledgerReceipt("origin/conversation/ledger.sqlite3", "origin/activity/ledger.sqlite3"),
+              assetReceipt: assetReceipt("origin") },
+            requireCurrent: async () => {
+              for (const [scope, document, expected] of [["current", currentDocument, binding.currentRootSha256],
+                ["origin", originDocument, binding.originRootSha256]] as const) {
+                await readWholeBrainCatalogMetadata(bundle[scope].documentPath, options, { bytes: document.raw.length, sha256: sha256(document.raw) });
+                if (await this.hashConnectedMiniSnapshotFile(join(bundle[scope].storageDirectory, "engine", "brain.json"), operation?.signal) !== expected)
+                  throw new Error("Connected Mini archive changed a selected original Root during collision import.");
+                await this.assertConnectedMiniSnapshotFences(bundle[scope].storageDirectory, { brainId: id, descriptor: current.descriptor }, operation?.signal);
+              }
+            }
+          }, "import", operation);
+        }
+        const copy = async (scope: "current" | "origin") => {
+          const parent = join(area, scope), staged = join(parent, id);
+          await mkdir(parent, { mode: 0o700 });
+          const archiveEngine = join(bundle[scope].storageDirectory, "engine"), engine = join(staged, "engine");
+          const proof = scope === "current" && pause ? await stageSavedMiniConnectedPausedRecovery(bundle.current.storageDirectory, id, staged,
+            pause.selector, { ...options, checkDisk }) : await stageSavedMiniConnectedCheckpoint(bundle[scope].storageDirectory, id, staged, { ...options, checkDisk });
+          if (proof.metadataSha256 !== (scope === "current" ? binding.currentRootSha256 : binding.originRootSha256)) throw new Error("Connected Mini archive changed during staging.");
+          if (scope === "current" || originLedgers) {
+            const artifacts = ArtifactIndexStore.databasePath(join(archiveEngine, "artifacts"));
+            if (await pathExists(artifacts)) await this.verifyConnectedMiniStandaloneLedger(artifacts, id);
+            await this.copyArtifactSnapshot(archiveEngine, engine, id, operation);
+            await this.copyMcpTaskSnapshot(archiveEngine, engine, operation);
+          }
+          const declared = [...(await savedTreeFiles(archiveEngine)).keys()].sort();
+          if (canonicalJson(declared) !== canonicalJson([...(await savedTreeFiles(engine)).keys()].sort()))
+            throw new Error("Connected Mini archive contains files outside its exact selected native and host artifact closure.");
+          return engine;
+        };
+        const currentEngine = await copy("current"), originEngine = await copy("origin");
+        for (const [relative, path] of await savedTreeFiles(originEngine)) {
+          operation?.signal.throwIfAborted();
+          if (relative.startsWith("artifacts/") || relative.startsWith(`${MCP_TASK_DIRECTORY}/`)) continue;
+          const target = join(currentEngine, ...(relative === "brain.json" ? ["mini-connected-origin.json"] : relative.split("/")));
+          if (await pathExists(target)) {
+            if (await fileSha256(target) !== await fileSha256(path)) throw new Error("Connected Mini archive has different bytes at a shared native path.");
+          } else {
+            await checkDisk((await lstat(path)).size);
+            await mkdir(dirname(target), { recursive: true });
+            await copyFile(path, target, fsConstants.COPYFILE_EXCL);
+          }
+        }
+        if ((await readSavedMiniConnectedBirthCheckpoint(dirname(currentEngine), id, options)).metadataSha256 !== binding.originRootSha256)
+          throw new Error("Connected Mini archive is missing its actual immutable origin.");
+        await custody.validate();
+        await rename(currentEngine, join(directory, "engine"));
+        for (const [source, target, relative] of [[ledgers[0]!, join(directory, "conversation", "ledger.sqlite3"), "conversation/ledger.sqlite3"],
+          [ledgers[1]!, BrainActivityLedger.databasePath(directory), "activity/ledger.sqlite3"]] as const) {
+          await checkDisk((await lstat(source)).size);
+          await mkdir(dirname(target), { recursive: true });
+          await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+          if (await fileSha256(target) !== bundle.manifest.files[relative]?.sha256) throw new Error("Connected Mini archive changed its durable host ledger.");
+        }
+        if (workspace) await adoptLearningWorkspace(workspace, directory, id, { signal: operation?.signal, checkDisk,
+          admitMetadata: this.teacherMetadataAdmission(operation?.signal) });
+        const selected = await readSavedMiniConnectedSource(directory, id, { ...options, inspectSuspended: true });
+        if (selected.selectedRootSha256 !== current.selectedRootSha256 || selected.suspendedCheckpointId !== current.suspendedCheckpointId)
+          throw new Error("Connected Mini import lost its exact saved selection.");
+        await this.assertConnectedMiniSnapshotFences(directory, selected, operation?.signal);
+        await this.assertConnectedMiniSnapshotFences(bundle.origin.storageDirectory, origin, operation?.signal);
+        imported.config.idleCognition = false;
+        imported.toolPermissions = DEFAULT_TOOL_PERMISSIONS.map(permission => ({ ...permission, level: "off" }));
+        await checkDisk(originDocument.raw.length);
+        await atomicWrite(join(directory, "origin.json"), originDocument.raw);
+        if (originLedgers) {
+          const originalHost = join(directory, MINI_CONNECTED_BIRTH_HOST_DIRECTORY);
+          for (const [source, name] of [[originLedgers[0], "conversation/ledger.sqlite3"], [originLedgers[1], "activity/ledger.sqlite3"]] as const) {
+            const target = join(originalHost, ...name.split("/"));
+            await checkDisk((await lstat(source)).size);
+            await mkdir(dirname(target), { recursive: true });
+            await copyFile(source, target, fsConstants.COPYFILE_EXCL);
+            if (await fileSha256(target) !== bundle.manifest.files[`origin/${name}`]?.sha256)
+              throw new Error("Connected Mini import changed its immutable original host ledger.");
+          }
+          for (const name of ["artifacts", MCP_TASK_DIRECTORY]) if (await pathExists(join(originEngine, name))) {
+            await mkdir(join(originalHost, "engine"), { recursive: true });
+            await rename(join(originEngine, name), join(originalHost, "engine", name));
+          }
+          await readMiniConnectedBirthHost(directory, born, { ...options, checkDisk });
+        }
+        if (bundle.recoveryPointsDirectory && !await this.copyConnectedMiniRecoveryPoints(bundle.recoveryPointsDirectory, join(directory, "snapshots"),
+            id, selected.descriptor.sha256, operation, bundle.manifest.files)) {
+          throw new Error("Connected Mini private archive lost its declared Recovery Points.");
+        }
+        const document = JSON.stringify(imported, null, 2);
+        await checkDisk(Buffer.byteLength(document));
+        operation?.signal.throwIfAborted();
+        await custody.validate();
+        await this.toolPermissionStore.replaceIdentity(id, imported.toolPermissions); policyInstalled = true;
+        await custody.expectPublication(sha256(document));
+        await atomicWrite(this.documentPath(id), document);
+        await custody.complete();
+        const result = await this.get(id);
+        await this.observeCommittedBrain(result);
+        return result;
+      } catch (error) {
+        if (custody) {
+          await custody.writerUnwound();
+          const disposition = await custody.abort();
+          if (disposition.state === "published") return this.get(id);
+          if (disposition.state === "removed" && policyInstalled) await this.toolPermissionStore.removeIdentity(id);
+        }
+        throw error;
+      } finally { await removeTreeWithRetry(area); }
+    }, operation?.signal);
+  }
+
   private async importExtractedBundle(
     archive: ExtractedZipArchive,
     sourceLabel: string,
@@ -8899,13 +11614,19 @@ export class BrainRepository {
     if (!isRecord(manifestValue) || manifestValue.releaseFormat !== STABLE_RELEASE_FORMAT) {
       throw new Error("Unsupported or beta .omni neural release; supported stable native state is required.");
     }
+    if ((manifestValue.requiredFeatures as string[] | undefined)?.includes(NATIVE_CONNECTED_MINI_GRAPH_REQUIRED_FEATURE)) {
+      if (options.initializing) throw new Error("An archived connected Mini is already learned and cannot be adopted as fresh training material.");
+      return this.importConnectedMiniBundle(archive, operation, manifestValue.mode === "referenced-local");
+    }
     const nativeUltra = (manifestValue.requiredFeatures as string[] | undefined)?.includes(ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE) === true;
     const nativeBasic = (manifestValue.requiredFeatures as string[] | undefined)?.includes(BASIC_NATIVE_MSS_REQUIRED_FEATURE) === true;
+    const nativeMini = (manifestValue.requiredFeatures as string[] | undefined)?.includes(MINI_NATIVE_MSS_REQUIRED_FEATURE) === true;
     if (hasPassiveNativeExecutionHistory(names) && (bundleVersion !== 2 ||
         !(manifestValue.requiredFeatures as string[] | undefined)?.includes(PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE)))
       throw new Error("Passive original execution history requires its explicit supported format2 feature.");
     if (nativeBasic && (nativeUltra || bundleVersion !== 2)) throw new Error("Basic MSS archives need their distinct explicit format2 feature.");
-    const nativeMss = nativeUltra || nativeBasic;
+    if (nativeMini && (nativeUltra || nativeBasic || bundleVersion !== 2)) throw new Error("Mini MSS archives need their distinct explicit format2 feature.");
+    const nativeMss = nativeUltra || nativeBasic || nativeMini;
     if ([...names].some(name => name.startsWith("agent-data/") || /\/engine\/agent-(?:operations|observations)\//.test(name)) &&
         (bundleVersion !== 2 || !(manifestValue.requiredFeatures as string[] | undefined)?.includes(AGENT_OPERATION_DATA_REQUIRED_FEATURE)))
       throw new Error("Retained agent outcome data requires its explicit supported format2 feature.");
@@ -8951,7 +11672,7 @@ export class BrainRepository {
     if (
       manifestValue.architecture !== "OmniCortex" ||
       manifestValue.architectureSchemaVersion !== BRAIN_SCHEMA_VERSION ||
-      manifestValue.quantization !== (nativeUltra ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : "ternary-effective") ||
+      manifestValue.quantization !== (nativeUltra ? "native-ultra26" : nativeBasic ? "native-basic-radix3-g128-f16" : nativeMini ? MINI_OMNI_QUANTIZATION : "ternary-effective") ||
       !["current-portable", "origin-portable", "private-archive", "referenced-local"].includes(
         String(manifestValue.mode)
       )
@@ -9074,6 +11795,9 @@ export class BrainRepository {
       manifestValue.savedInstance.content !== "unsanitized" ||
       manifestValue.secretRedaction.replacements !== 0)) {
       throw new Error("The .omni bundle has an invalid saved-instance preservation contract.");
+    }
+    if (nativeMini && (!savedInstance || [...names].some(name => /^(?:native|native-birth|native-aux|substrate)\//.test(name)))) {
+      throw new Error("Mini requires its actual unsanitized saved-instance MSS archive, not an alternate native Store or substrate.");
     }
     if (
       !isRecord(manifestValue.licenseLedger) ||
@@ -9241,12 +11965,30 @@ export class BrainRepository {
     let originEngineValue: unknown;
     brainValue = (await readWholeBrainCatalogMetadata(entryPath("state/brain.json"), this.catalogReadOptions(operation?.signal))).value;
     originBrainValue = (await readWholeBrainCatalogMetadata(entryPath("origin/state/brain.json"), this.catalogReadOptions(operation?.signal))).value;
-    engineValue = (await readWholeBrainCatalogMetadata(entryPath("state/engine.json"), this.catalogReadOptions(operation?.signal))).value;
-    originEngineValue = (await readWholeBrainCatalogMetadata(entryPath("origin/state/engine.json"), this.catalogReadOptions(operation?.signal))).value;
+    const catalogOptions = this.catalogReadOptions(operation?.signal);
+    const currentRoot = await readWholeBrainCatalogMetadata(entryPath("state/engine.json"), catalogOptions);
+    const originRoot = await readWholeBrainCatalogMetadata(entryPath("origin/state/engine.json"), catalogOptions);
+    engineValue = currentRoot.value;
+    originEngineValue = originRoot.value;
     // Check both mutable and immutable metadata before any neural state is
     // installed. An imported foundation is never a native OmniCortex origin.
-    assertNativeOmniEngineState(engineValue, "Current .omni state");
-    assertNativeOmniEngineState(originEngineValue, "Origin .omni state");
+    const miniArchivePaths = (scope: "current" | "origin") => ({ boundaryDirectory: archive.root,
+      metadataPath: entryPath(scope === "current" ? "state/engine.json" : "origin/state/engine.json"),
+      stateDirectory: join(archive.root, "mutable", scope) });
+    if (nativeMini !== isMiniArchiveState(engineValue) || nativeMini !== isMiniArchiveState(originEngineValue)) {
+      throw new Error("The archive's current/origin Mini state differs from its explicit native MSS feature.");
+    }
+    const miniCurrent = nativeMini && isRecord(engineValue)
+      ? await readSavedMiniArchiveJournal(miniArchivePaths("current"), String(engineValue.brain_id), catalogOptions) : undefined;
+    const miniOrigin = nativeMini && isRecord(originEngineValue)
+      ? await readSavedMiniArchiveJournal(miniArchivePaths("origin"), String(originEngineValue.brain_id), catalogOptions) : undefined;
+    if (miniCurrent && miniOrigin) {
+      assertMiniOmniEngineState(currentRoot.raw, engineValue, "Current .omni state", miniCurrent);
+      assertMiniOmniEngineState(originRoot.raw, originEngineValue, "Origin .omni state", miniOrigin);
+    } else {
+      assertNativeOmniEngineState(engineValue, "Current .omni state");
+      assertNativeOmniEngineState(originEngineValue, "Origin .omni state");
+    }
     if (nativeUltra !== isUltraSavedState(engineValue) || nativeUltra !== isUltraSavedState(originEngineValue)) {
       throw new Error("The archive's current/origin format differs from its explicit native feature declaration.");
     }
@@ -9289,20 +12031,22 @@ export class BrainRepository {
       }
       appAuditPaths[scope] = files;
     }
+    let suspendedMini = false;
     for (const [scope, state, metadataPath, corePath, plasticPath] of [
       ["current", engineValue, "state/engine.json", "tensors/core.safetensors", "tensors/plastic.safetensors"],
       ["origin", originEngineValue, "origin/state/engine.json", "origin/tensors/core.safetensors", "origin/tensors/plastic.safetensors"]
     ] as const) {
       const execution = nativeViews ? await nativeExecutionFiles(nativeViews[scope].engine, String((state as Record<string, unknown>).brain_id)) :
         await nativeExecutionFiles(join(archive.root, "execution", scope), String((state as Record<string, unknown>).brain_id), {
-        metadataPath: entryPath(metadataPath), ...(nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
+        metadataPath: entryPath(metadataPath), ...(nativeMini ? { miniJournal: miniArchivePaths(scope) } : nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
           { neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! } })
       });
+      if (nativeMini) suspendedMini = assertMiniOmniExecutionArchive(state, execution) || suspendedMini;
       const declared = [...names].filter(name => name.startsWith(`execution/${scope}/`));
       if (declared.length !== execution.files.size || declared.some(name => !execution.files.has(name.slice(`execution/${scope}/`.length)))) throw new Error("The bundle's native execution payloads differ from their authenticated declaration.");
     }
     const connectedArchive = await readConnectedArchive(archive.entries, "connected", operation?.signal);
-    if (nativeViews && connectedArchive) throw new Error("Native Ultra parents cannot include a legacy connected tensor dependency substitute.");
+    if ((nativeViews || nativeMini) && connectedArchive) throw new Error("This native archive cannot include a legacy connected tensor dependency substitute.");
     const resolveBasicArchiveFile = (scope: "current" | "origin") => async (path: string): Promise<StreamingZipSource | undefined> => {
       const name = path === "brain.json" ? (scope === "current" ? "state/engine.json" : "origin/state/engine.json")
         : path.startsWith("state/") ? `mutable/${scope}/${safeMutableStateRelativePath(path.slice(6))}` : undefined;
@@ -9332,6 +12076,11 @@ export class BrainRepository {
 
     const imported = normalizeBrain(brainValue);
     const importedOrigin = normalizeBrain(originBrainValue);
+    if (miniCurrent && miniOrigin) {
+      assertMiniOmniArchitecture(miniCurrent, miniOrigin, imported, importedOrigin);
+      assertMiniArchiveBirth(currentRoot.raw, originRoot.raw, miniCurrent, miniOrigin, miniArchiveClaimsBuiltOrigin(importedOrigin));
+    }
+    else { requireNoMiniRuntimeEvidence(imported); requireNoMiniRuntimeEvidence(importedOrigin); }
     const hasActivityLedger = names.has("activity/ledger.sqlite3");
     let bundledActivitySummary: BrainActivityLedgerSummary | undefined;
     if (hasActivityLedger) {
@@ -9507,8 +12256,8 @@ export class BrainRepository {
       validateExtractedMutableStateSnapshot(archive, "mutable/current", engineValue, this.catalogReadOptions(operation?.signal)),
       validateExtractedMutableStateSnapshot(archive, "mutable/origin", originEngineValue, this.catalogReadOptions(operation?.signal))
     ]);
-    if (nativeBasic && (!currentMutableStatePaths.size || !originMutableStatePaths.size)) {
-      throw new Error("Basic import cannot install an absent current/origin MSS closure.");
+    if ((nativeBasic || nativeMini) && (!currentMutableStatePaths.size || !originMutableStatePaths.size)) {
+      throw new Error("Native MSS import cannot install an absent current/origin closure.");
     }
     const jointPaths = { current: new Set<string>(), origin: new Set<string>() };
     const operationalIntentPaths = { current: [] as string[], origin: [] as string[] };
@@ -9574,9 +12323,10 @@ export class BrainRepository {
           !Array.isArray(value.missingPayloads) || value.missingPayloads.some((path) => typeof path !== "string")) {
           throw new Error("Saved recovery-point declaration is invalid.");
         }
+        if (nativeMini && value.brainId !== imported.id) throw new Error("Mini Recovery Point does not belong to the archive's selected owner.");
         ids.add(value.id);
         const checked = await validateSavedSnapshot(join(archive.root, "snapshots", value.id), value.id, value.brainId,
-          this.mcpTaskOptions(operation));
+          this.mcpTaskOptions(operation), miniCurrent?.descriptor.sha256);
         if (checked.mcpTasksPresent && (bundleVersion !== 2 || !(manifestValue.requiredFeatures as string[] | undefined)?.includes(MCP_TASK_CUSTODY_REQUIRED_FEATURE))) {
           throw new Error("Historical MCP task custody requires its format2 feature declaration before adoption.");
         }
@@ -9616,6 +12366,7 @@ export class BrainRepository {
         break;
       } catch (error) {
         if (!(error instanceof BrainCloneTargetExistsError)) throw error;
+        if (suspendedMini) throw new Error("Mini identity changes cannot transfer an active continuation; import into a fresh repository or finish the original turn.");
         imported.id = randomUUID();
         directory = this.brainDirectory(imported.id);
         if (!rekeyed) {
@@ -9632,7 +12383,7 @@ export class BrainRepository {
     const importedEngineFor = (scope: "current" | "origin"): string => scope === "current"
       ? join(directory, "engine") : nativeViews?.origin.originLayout === "sibling-ultra-origin"
         ? join(directory, "ultra-origin", "engine") : join(directory, "engine", "origin");
-    if (isRecord(engineValue) && !nativeUltra) {
+    if (isRecord(engineValue) && !nativeUltra && (!nativeMini || rekeyed)) {
       engineValue.brain_id = imported.id;
       engineValue.name = imported.name;
     }
@@ -9767,13 +12518,15 @@ export class BrainRepository {
       destination: string
     ): Promise<void> => {
       for (const relative of [...paths].sort()) {
+        const archiveName = `${prefix}/${relative}`, miniRole = nativeMini && prefix.startsWith("mutable/");
         await materializeFile(
-          entryPath(`${prefix}/${relative}`),
+          entryPath(archiveName),
           join(destination, ...relative.split("/")),
           // Active pointers change as learning commits later generations.
           // Content-addressed generation manifests and blobs remain shareable.
-          !(prefix.endsWith("/current") && relative === "manifest.json") &&
-            !(prefix.startsWith("mutable/") && relative === "replay.sqlite3")
+          !miniRole && !(prefix.endsWith("/current") && relative === "manifest.json") &&
+            !(prefix.startsWith("mutable/") && relative === "replay.sqlite3"),
+          miniRole ? { bytes: archive.entries.get(archiveName)!.uncompressedBytes, sha256: checksums.get(archiveName)! } : undefined
         );
       }
     };
@@ -9783,12 +12536,24 @@ export class BrainRepository {
         mkdir(join(directory, "snapshots"), { recursive: true }),
         mkdir(join(directory, "engine"), { recursive: true })
       ]);
+      let miniReboundRoot: string | undefined;
+      if (nativeMini && rekeyed) {
+        const targetEngine = importedEngineFor("current");
+        await installSubstrate("mutable/current", currentMutableStatePaths, join(targetEngine, "state"));
+        miniReboundRoot = await rebindMiniCopiedIdentity(miniArchivePaths("current"), targetEngine, bundledBrainId, imported.id,
+          imported.name, { ...catalogOptions, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); } });
+        engineValue = JSON.parse(miniReboundRoot) as unknown;
+      }
+      const importCatalogOptions = (scope: "current" | "origin", sameIdentity: boolean) => ({
+        ...catalogOptions, sameIdentity, ...(nativeMini ? { miniMetadataPath: miniArchivePaths(scope).metadataPath,
+          miniBoundaryDirectory: archive.root, miniStateDirectory: miniArchivePaths(scope).stateDirectory } : {})
+      });
       let importedCatalog: WholeBrainCatalogAdoption | undefined;
       if (!nativeViews) {
       importedCatalog = await adoptWholeBrainCatalog(join(archive.root, "catalog", "current"), sourceCatalogMetadata,
-        engineValue, imported.id, { sameIdentity: !rekeyed, ...this.catalogReadOptions(operation?.signal) });
+        engineValue, imported.id, importCatalogOptions("current", !rekeyed));
       const importedOriginCatalog = await adoptWholeBrainCatalog(join(archive.root, "catalog", "origin"), originEngineValue,
-        originEngineValue, importedOrigin.id, { sameIdentity: true, ...this.catalogReadOptions(operation?.signal) });
+        originEngineValue, importedOrigin.id, importCatalogOptions("origin", true));
       if (isRecord(engineValue)) for (const field of ["whole_brain_catalog", "whole_brain_catalog_lineage"] as const) {
         if (Object.hasOwn(importedCatalog.metadata, field)) engineValue[field] = importedCatalog.metadata[field]; else delete engineValue[field];
       }
@@ -9954,7 +12719,7 @@ export class BrainRepository {
         }
       }
       }
-      if (engineMaterialized && !nativeViews && !nativeBasic) {
+      if (engineMaterialized && !nativeMss) {
         if (resolvedReferences) {
           await materializeReference(
             resolvedReferences.currentCore,
@@ -9998,7 +12763,7 @@ export class BrainRepository {
           join(directory, "engine", "substrate")
         );
       }
-      if (currentMutableStatePaths.size > 0) {
+      if (currentMutableStatePaths.size > 0 && !miniReboundRoot) {
         await installSubstrate(
           "mutable/current",
           currentMutableStatePaths,
@@ -10024,21 +12789,21 @@ export class BrainRepository {
       if (engineMaterialized && !nativeViews) {
         operation?.signal.throwIfAborted();
         const saved = await readWholeBrainCatalogMetadata(entryPath("state/engine.json"), this.catalogReadOptions(operation?.signal));
-        let engineDocument = nativeBasic && rekeyed
+        let engineDocument = nativeMini ? miniReboundRoot ?? saved.raw.toString("utf8") : nativeBasic && rekeyed
           ? await rebindBasicCopiedIdentity(archive.root, join(directory, "engine"), saved.raw, imported.id, imported.name, {
               ...this.catalogReadOptions(operation?.signal), checkDisk: async bytes => { if (operation) await operation.checkDisk(this.root, bytes); else await ensureDiskReserve(this.root, bytes); },
               resolvePath: path => entryPath(path === "brain.json" ? "state/engine.json" : `mutable/current/${safeMutableStateRelativePath(path.slice("state/".length))}`)
             })
           : rewriteNativeIdentity(saved.raw.toString("utf8"), imported.id, imported.name);
         if (rekeyed) engineDocument = rewriteNativeCatalogFields(engineDocument, importedCatalog!.metadata);
-        if (nativeBasic && isRecord(engineValue)) Object.assign(engineValue, JSON.parse(engineDocument));
+        if ((nativeBasic || nativeMini) && isRecord(engineValue)) Object.assign(engineValue, JSON.parse(engineDocument));
         await operation?.checkDisk(this.root, Buffer.byteLength(engineDocument));
         await atomicWrite(
           join(directory, "engine", "brain.json"),
           engineDocument
         );
       }
-      if (!nativeViews && !nativeBasic && isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
+      if (!nativeMss && isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
         if (resolvedReferences) {
           await materializeReference(
             resolvedReferences.originCore,
@@ -10092,7 +12857,7 @@ export class BrainRepository {
       if (!nativeViews && isRecord(originEngineValue) && originEngineValue.format === "omni-cortex-engine") {
         await materializeFile(
           entryPath("origin/state/engine.json"),
-          join(directory, "engine", "origin", "brain.json")
+          join(directory, "engine", "origin", "brain.json"), !nativeMini
         );
       }
       for (const [scope, state, targetEngine, metadataPath, corePath, plasticPath, targetBrainId] of [
@@ -10101,7 +12866,7 @@ export class BrainRepository {
       ] as const) {
         if (!nativeViews) await snapshotNativeExecution(join(archive.root, "execution", scope), targetEngine, {
           sourceBrainId: scope === "current" ? bundledBrainId : String((state as Record<string, unknown>).brain_id), targetBrainId,
-          metadataPath: entryPath(metadataPath), ...(nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
+          metadataPath: entryPath(metadataPath), ...(nativeMini ? { miniJournal: miniArchivePaths(scope) } : nativeBasic ? { basicStateDirectory: join(archive.root, "mutable", scope) } :
             { neuralPaths: { "core.safetensors": tensorPaths[corePath]!, "plasticity.safetensors": tensorPaths[plasticPath]! } }),
           signal: operation?.signal, checkDisk: async bytes => { await operation?.checkDisk(this.root, bytes); }
         });
@@ -10157,6 +12922,23 @@ export class BrainRepository {
       // Never publish a host identity whose saved metadata points at missing
       // catalog state. A collision preserves original registries as lineage;
       // it does not fabricate a current destination registry or activation.
+      if (miniCurrent && miniOrigin) {
+        for (const [scope, proof] of [["current", miniCurrent], ["origin", miniOrigin]] as const) {
+          const engine = importedEngineFor(scope);
+          const actual = await readSavedMiniRuntimeShapeFromPaths({ boundaryDirectory: directory,
+            metadataPath: join(engine, "brain.json"), stateDirectory: join(engine, "state") }, scope === "current" ? imported.id : proof.brainId, catalogOptions);
+          if (scope === "current" && rekeyed ? actual.miniState.coreSha256 !== proof.miniState.coreSha256 ||
+              actual.parameterChecksum !== proof.parameterChecksum || actual.descriptor.sha256 !== proof.descriptor.sha256
+            : actual.metadataSha256 !== proof.metadataSha256 || actual.stateGeneration !== proof.stateGeneration) {
+            throw new Error("Installed Mini archive state differs from its verified extracted role closure.");
+          }
+          if (scope === "current" && rekeyed) {
+            const rebound = await readWholeBrainCatalogMetadata(join(engine, "brain.json"), catalogOptions);
+            if (isRecord(rebound.value) && rebound.value.native_execution != null) throw new Error("Copied Mini Root retained ancestral execution authority.");
+            engineValue = rebound.value;
+          }
+        }
+      }
       await collectWholeBrainCatalog(join(directory, "engine"), engineValue, this.catalogReadOptions(operation?.signal));
       await collectWholeBrainCatalogLineage(join(directory, "engine"), engineValue, this.catalogReadOptions(operation?.signal));
       await collectWholeBrainCatalog(importedEngineFor("origin"), originEngineValue, this.catalogReadOptions(operation?.signal));
@@ -10168,10 +12950,12 @@ export class BrainRepository {
           name === `snapshots/${snapshot.id}.json` || name === `snapshots/${snapshot.id}.meta.json` ||
           name.startsWith(`snapshots/${snapshot.id}/`)).sort()) {
           await materializeFile(entryPath(path), join(directory, ...path.split("/")),
-            !/\.(?:json|sqlite3)$/.test(path));
+            !nativeMini && !/\.(?:json|sqlite3)$/.test(path), nativeMini ? {
+              bytes: archive.entries.get(path)!.uncompressedBytes, sha256: checksums.get(path)!
+            } : undefined);
         }
-        await rekeySavedSnapshot(join(directory, "snapshots", snapshot.id), imported.id, snapshot.missingPayloads,
-          this.catalogReadOptions(operation?.signal));
+        if (!nativeMini || snapshot.brainId !== imported.id) await rekeySavedSnapshot(join(directory, "snapshots", snapshot.id), imported.id, snapshot.missingPayloads,
+          catalogOptions, nativeMini ? join(archive.root, "snapshots", snapshot.id) : undefined);
       }
       await materializeFile(entryPath("origin/state/brain.json"), join(directory, "origin.json"));
       if (pluginArchive) {

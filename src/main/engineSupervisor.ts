@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { issueUnlearningSourceAdmission, privateUnlearningTransportParameters, type UnlearningSourceAdmission } from "./unlearningSourceAdmission";
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -9,6 +9,18 @@ import { PersistentCacheAuthStore } from "./persistentCacheAuthStore";
 import type { Writable } from "node:stream";
 import { waitHostComputePredecessors } from "./hostComputeWait";
 import type { EngineHealth, ToolInvocation } from "../shared/types";
+import { isSideChatForkId, type SideChatRetainedTurn } from "../shared/sideChat";
+import type { MiniConnectedLoadRequest } from "./miniConnectedLoadHandoff";
+import { miniConnectedCudaCandidateReady, miniSoloCudaCandidateReady } from "./miniConnectedCudaChat";
+import { MiniPrimaryKvResumeReceipt } from "./miniPrimaryKvResumeReceipt";
+import { connectedMiniFileProfile, connectedMiniStockMediaProfile, isConnectedMiniMediaName, isConnectedMiniTextName, isConnectedMiniJsonlName, isConnectedMiniParquetName,
+  isConnectedMiniArrowName, isConnectedMiniPdfName, isConnectedMiniSqliteName, isOwnedConnectedMiniSqliteSnapshot,
+  isConnectedMiniDocumentKind, type ConnectedMiniDocumentKind, type ConnectedMiniFileKind,
+  checkedConnectedMiniPreparedJsonl, connectedMiniPreparedJsonlPath, type ConnectedMiniPreparedJsonl,
+  checkedConnectedMiniParserAlias, type ConnectedMiniParserAlias } from "./miniConnectedFileEncode";
+import { checkedConnectedMiniMediaAssets, checkedConnectedMiniPreparedMedia, connectedMiniParserMediaPath,
+  type ConnectedMiniPreparedMedia } from "./miniConnectedParserMedia";
+import type { PluginPreparedMediaAsset } from "../shared/plugins";
 import { checkedBestWorkSteeringRequest, type BestWorkSteeringRequest } from "../shared/bestWorkSteering";
 import { checkedNativeImaginationDiscardTarget, checkedNativeImaginationDiscardAck, nativeImaginationDiscardTargetJson,
   type NativeImaginationDiscardTarget, type NativeImaginationDiscardAck } from "../shared/nativeImaginationDiscard";
@@ -19,6 +31,7 @@ import { AcceleratorSdkProvisioner, acceleratorSdkBackend, automaticAcceleratorS
   type AcceleratorSdkBackend, type AcceleratorSdkProgress, type PreparedAcceleratorSdk } from "./acceleratorSdkProvisioner";
 import { CodecRuntimeSetupBridge, codecRuntimeChallenge, sameCodecOwner, type CodecRuntimeOwner } from "./codecRuntimeBridge";
 import { observationReceipt, type ChatToolObservation, type ChatToolObservationReceipt } from "./chatToolObservation";
+import { miniUtilityEvidenceRoute } from "./miniConnectedUtilityEvidence";
 import type { NativeInheritedPresentation, NativeInstanceStatus } from "../shared/instanceLifecycleApi";
 import type { InstanceLifecycleState } from "../shared/instanceLifecycle";
 import type { ApprovedNativeMcpSamplingInput, NativeMcpSamplingResult } from "../shared/nativeMcpSampling";
@@ -184,6 +197,7 @@ interface PendingRequest {
   child: ChildProcessWithoutNullStreams;
   method: string;
   brainId?: string;
+  writtenRetainedResume?: { reservation: RequestReservation; checkpointId: string };
   idleSpeechJobId?: string;
   idleDelivery?: IdleOutputDelivery;
   chatDelivery?: Readonly<ChatOutputDelivery>;
@@ -200,7 +214,8 @@ interface PendingRequest {
   codecOwner?: CodecRuntimeOwner;
   codecSignal?: AbortSignal;
   codecChallenges?: Set<string>;
-  cleanup(): void;
+  retireMiniProjectionChat?(): void;
+  cleanup(terminal?: boolean): void;
 }
 
 export type IdleOutputReceiveAdmission = (source: IdleOutputReceiveBegin, workerPid: number,
@@ -216,6 +231,7 @@ interface ChatReceiveEntry {
   proof?: ChatOutputReceiveProof;
   lease?: HostReceiveRamLease;
   receiver?: AdmittedChatOutputReceive;
+  source?: ChatOutputReceiveSource;
   cleanup?: Promise<void>;
 }
 interface IdleReceiveEntry {
@@ -289,11 +305,152 @@ export interface EngineRequestContext {
   onTransition?(transition: EngineActivityTransition): void;
   /** Main-only safe-boundary admission check; never model-facing input. */
   beforeDispatch?(): void | Promise<void>;
+  /** Explicit Main-owned Mini factor transaction at the locked retirement boundary. */
+  miniFactorColdBoundary?: true;
+  /** Main-only installation ledger publication for an exact format-9 Load. */
+  beforeMiniConnectedLoad?(wire: ConnectedMiniLoadWire): Promise<() => void>;
+  /** Main-only publication for the one exact format-8 primary KV Load. */
+  beforeMiniPrimaryKvLoad?(wire: ConnectedMiniLoadWire): Promise<() => void>;
+  /** Main-only one-shot publication for a frozen Mini merge phase. */
+  beforeMiniConnectedMerge?(wire: ConnectedMiniMergeWire): Promise<() => void>;
+  /** Main-only one-shot publication for an unpublished fresh-ID staging operation. */
+  beforeMiniConnectedRebind?(wire: ConnectedMiniLoadWire): Promise<() => void>;
+  /** Exact already-loaded ordinary Chat after a qualified runtime decision.
+   * No production caller until the whole workload clears the timing gate. */
+  beforeMiniMetalChat?(wire: MiniMetalChatWire): Promise<import("./sharedResourceRegistry").MiniMetalChatGrant | undefined>;
+  /** Dedicated CUDA, only for the original child with an installed native paired candidate. */
+  beforeMiniCudaChat?(wire: MiniCudaChatWire): Promise<import("./sharedResourceRegistry").MiniCudaChatGrant | undefined>;
+  /** This exact desktop wire may review a non-NVIDIA projection if CUDA is unavailable. */
+  allowMiniGpuFallback?: true;
+  /** An internal format-8 Chat must use the child's separate solo capability. */
+  miniSoloCudaChat?: true;
+  /** Main-only coordinates of a verified ordinary Mini saved text turn. */
+  miniProjectionResume?: Readonly<{ checkpointId: string; inputSha256: string; workerPid: number; requireCurrent(): void } &
+    ({ formatVersion: 8 } | { formatVersion: 9; rootSha256: string; manifestSha256: string })>;
   /** Main-only nonlearning source cleanup; never a model-facing argument. */
   unlearningSourceAdmission?: UnlearningSourceAdmission;
   /** Actual main-issued committed-turn expectation, never serialized to Worker. */
   chatOutputReceive?: ChatOutputReceiveExpectation;
 }
+
+export interface ConnectedMiniSideTurnRequest {
+  readonly brainId: string;
+  readonly storagePath: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly retained: SideChatRetainedTurn[];
+  readonly allowedReads?: readonly ("system.time" | "utility.calculate")[];
+  readonly observation?: string;
+  readonly inheritedRemaining?: number;
+}
+
+export interface ConnectedMiniSideContextRequest {
+  readonly brainId: string;
+  readonly storagePath: string;
+  readonly childId: string;
+  readonly childStoragePath: string;
+  readonly expectedParentRootSha256: string;
+  readonly expectedChildRootSha256: string;
+  readonly sealSha256: string;
+}
+
+export interface MiniMetalChatWire {
+  readonly brainId: string;
+  readonly storageDirectory: string;
+  readonly workerPid: number;
+  readonly requestId: string;
+  readonly requireCurrent: () => void;
+  readonly cudaCandidateReady?: true;
+}
+export type MiniCudaChatWire = MiniMetalChatWire;
+
+function isMiniProjectionResumeWire(params: Record<string, unknown>, turnId: string | undefined,
+  selected: NonNullable<EngineRequestContext["miniProjectionResume"]>): boolean {
+  return typeof turnId === "string" && params.streamId === turnId && params.checkpointId === selected.checkpointId &&
+    Array.isArray(params.pendingObservations) && params.pendingObservations.length === 0 &&
+    Array.isArray(params.pendingNoResultActions) && params.pendingNoResultActions.length === 0 &&
+    Object.keys(params).every(key => ["brainId", "storagePath", "streamId", "checkpointId", "toolSchemas", "pendingObservations",
+      "pendingNoResultActions", "bestWorkDeferredHandoff", "bestWorkDeferredStart"].includes(key));
+}
+
+export interface ConnectedMiniLoadWire {
+  readonly supervisor: EngineSupervisor;
+  readonly workerPid: number;
+  readonly request: Readonly<MiniConnectedLoadRequest>;
+  requireCurrentBoundWire(workerPid: number, request: MiniConnectedLoadRequest): void;
+}
+
+function positiveMiniDiskLoadConfig(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const config = value as Record<string, unknown>;
+  const native = config.nativeArchitecture as Record<string, unknown> | undefined;
+  return native?.formatVersion === 8 && [config.contextOffloadBudgetBytes, config.memoryOffloadBytes]
+    .some(bytes => typeof bytes === "number" && bytes > 0);
+}
+
+export interface ConnectedMiniMergeWire extends ConnectedMiniLoadWire {
+  readonly operation: "assemble" | "verify";
+}
+
+type MiniConnectedFileEncodeRequest<K extends ConnectedMiniFileKind> = Readonly<{
+  brainId: string; storagePath: string; path: string; name: string; jobId: string;
+  kind: K; policy: "encode"; contentHash: string; transactionKey: string; idempotencyKey: string;
+  manifestId: string; manifestHash: string; entryIndex: number; epoch: number; allowReplay: false; committedSqliteSnapshot: K extends "sqlite" ? boolean : false;
+  runId?: string; previousEpochTransactionKey?: string; preparedPlugin?: ConnectedMiniPreparedJsonl; parserAlias?: ConnectedMiniParserAlias;
+}>;
+export type MiniConnectedImageEncodeRequest = MiniConnectedFileEncodeRequest<"image">;
+export type MiniConnectedAudioEncodeRequest = MiniConnectedFileEncodeRequest<"audio">;
+export type MiniConnectedVideoEncodeRequest = MiniConnectedFileEncodeRequest<"video">;
+export type MiniConnectedTextEncodeRequest = MiniConnectedFileEncodeRequest<ConnectedMiniDocumentKind>;
+export type MiniConnectedParserMediaEncodeRequest = Omit<MiniConnectedFileEncodeRequest<ConnectedMiniFileKind>, "kind" | "preparedPlugin" | "parserAlias"> &
+  Readonly<{ kind: "archive"; preparedMedia: ConnectedMiniPreparedMedia; mediaAssets: readonly PluginPreparedMediaAsset[] }>;
+type MiniConnectedFileEncodeContext = Readonly<{
+  brainId: string; requestId: string; label: string;
+  beforeWire(): Promise<() => void>;
+}>;
+export type MiniConnectedImageEncodeContext = MiniConnectedFileEncodeContext;
+
+/** Main-only capture registration for one already-loaded solo Mini Resume. */
+export interface RetainedMiniLiveObservationOwner {
+  readonly brainId: string;
+  readonly turnId: string;
+  readonly checkpointId: string;
+  readonly workerPid: number;
+  requireCurrent(): void;
+  requireRegistration(): void;
+}
+/** Main-issued capture session on one loaded format-9 Worker, with no turn or tool custody. */
+export interface ConnectedMiniLiveVisualOwner {
+  readonly kind: "connected-mini-live-visual";
+  readonly brainId: string;
+  readonly sessionId: string;
+  readonly workerPid: number;
+  readonly architectureSha256: string;
+  readonly regionCount: number;
+  readonly activityWidth: number;
+  readonly supportsActiveChat: boolean;
+  requireCurrent(): void;
+  requireRuntime(turnId?: string): void;
+  requireForActiveChat(turnId: string, checkpointId?: string): ConnectedMiniLiveResumeCapture | undefined;
+  readonly neuralChatProfile?: "visual" | "audio" | "mixed";
+  requireNeuralChatWorker?(): void;
+  beginNeuralChatPause?(turnId: string, requestId: string, packet: Record<string, unknown>, previousCheckpointId?: string):
+    import("./miniConnectedVisualPause").MiniConnectedVisualPauseFlight;
+}
+export interface ConnectedMiniLiveResumeCapture {
+  readonly checkpointId: string;
+  readonly manifestSha256: string;
+  readonly rootSha256: string;
+}
+export type ConnectedMiniWorkingSnapshotWire = Readonly<{ turnId: string; requestId: string }>;
+export class ConnectedMiniWorkingSnapshotWireExpired extends Error {
+  constructor() { super("The original reply ended before the Working-only snapshot settled. It was not retried."); }
+}
+type RetainedMiniReplyReceipt = Readonly<{ owner: RetainedMiniLiveObservationOwner; reply: ChatOutputReceiveSource }> | MiniPrimaryKvResumeReceipt;
+type RetainedMiniControlAuthorization = RetainedMiniReplyReceipt | Readonly<{ owner: RetainedMiniLiveObservationOwner; reply?: undefined }>;
+
+export const MINI_CONNECTED_REBIND_METHOD = "stage_mini_connected_pair_rebind";
+export type EngineWorkerRole = "neural" | "inspection" | "mini-rebind-stage";
 
 export interface EngineCancellationAcknowledgement {
   requestId: string;
@@ -302,6 +459,7 @@ export interface EngineCancellationAcknowledgement {
   workerTerminationAcknowledged: boolean;
   codecSetupCancellationAcknowledged?: true;
   artifactCancellationAcknowledged?: true;
+  connectedMiniNapCancellationAcknowledged?: true;
 }
 
 /** A request-correlated JSON-RPC failure with the worker's typed data intact. */
@@ -338,9 +496,20 @@ interface RequestReservation {
   readonly brainId?: string;
   readonly jobId?: string;
   readonly turnId?: string;
+  readonly resumeCheckpointId?: string;
   readonly controller: AbortController;
   readonly onTransition?: (transition: EngineActivityTransition) => void;
   readonly beforeDispatch?: () => void | Promise<void>;
+  readonly miniFactorColdBoundary?: true;
+  readonly beforeMiniConnectedLoad?: EngineRequestContext["beforeMiniConnectedLoad"];
+  readonly beforeMiniPrimaryKvLoad?: EngineRequestContext["beforeMiniPrimaryKvLoad"];
+  readonly beforeMiniConnectedMerge?: EngineRequestContext["beforeMiniConnectedMerge"];
+  readonly beforeMiniConnectedRebind?: EngineRequestContext["beforeMiniConnectedRebind"];
+  readonly beforeMiniMetalChat?: EngineRequestContext["beforeMiniMetalChat"];
+  readonly beforeMiniCudaChat?: EngineRequestContext["beforeMiniCudaChat"];
+  readonly allowMiniGpuFallback?: true;
+  readonly miniSoloCudaChat?: true;
+  readonly miniProjectionResume?: EngineRequestContext["miniProjectionResume"];
   readonly chatOutputReceive?: ChatOutputReceiveExpectation;
   readonly externalSignal?: AbortSignal;
   readonly externalAbort?: () => void;
@@ -353,6 +522,7 @@ interface RequestReservation {
   workerTerminationAcknowledged: boolean;
   codecSetupCancellationAcknowledged?: true;
   artifactCancellationAcknowledged?: true;
+  connectedMiniNapCancellationAcknowledged?: true;
   inlineScopeCancellationRequested?: true;
   dispatched: boolean;
   cancelled: boolean;
@@ -531,7 +701,7 @@ const BEST_WORK_CHECKPOINT_RAM_METHODS = new Set(["best_work_checkpoint_ram_sour
 function inferredActivityOwner(
   method: string,
   priority: EngineRequestPriority,
-  workerRole: "neural" | "inspection"
+  workerRole: EngineWorkerRole
 ): EngineActivityOwner {
   if (workerRole === "inspection" || method === "query_whole_brain" || method === "query_substrate" || method === "query_cortex" || method === "query_concept_id_view" || method === "stage_ultra_complete_rebind" || SPARSE_COMMITTED_METHODS.has(method)) return "inspection";
   if (priority === "background" || method === "idle_cycle") return "idle";
@@ -558,7 +728,7 @@ function inferredActivityLabel(method: string, owner: EngineActivityOwner): stri
 
 export class EngineSupervisor extends EventEmitter {
   private readonly options: EngineSupervisorOptions;
-  private readonly workerRole: "neural" | "inspection";
+  private readonly workerRole: EngineWorkerRole;
   private readonly persistentCacheAuth?: PersistentCacheAuthStore;
   private trustedBackendRequestProvider?: TrustedBackendRequestProvider;
   private idleOutputReceiveAdmission?: IdleOutputReceiveAdmission;
@@ -588,6 +758,9 @@ export class EngineSupervisor extends EventEmitter {
   private readonly requestReservationsById = new Map<string, RequestReservation>();
   private readonly hostComputeReservations = new Set<RequestReservation>();
   private activeRequest?: RequestReservation;
+  private readonly miniProjectionChatRetirements = new Map<ChildProcessWithoutNullStreams, () => void>();
+  private readonly miniCudaChatReadyWorkers = new WeakSet<ChildProcessWithoutNullStreams>();
+  private readonly miniSoloCudaChatReadyWorkers = new WeakSet<ChildProcessWithoutNullStreams>();
   private readonly instanceDispatchHolds = new Set<string>();
   private readonly instanceDispatchWaiters = new Map<string, Set<() => void>>();
   private backgroundPreemption?: Promise<void>;
@@ -596,14 +769,18 @@ export class EngineSupervisor extends EventEmitter {
 
   constructor(
     options: EngineSupervisorOptions,
-    workerRole: "neural" | "inspection" = "neural"
+    workerRole: EngineWorkerRole = "neural"
   ) {
     super();
     this.options = options;
     this.workerRole = workerRole;
+    if (this.miniConnectedRebindStage && (options.memoryOwnerMode !== "brain-worker-family" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(options.memoryOwnerBrainId ?? ""))) {
+      throw new Error("Connected Mini stage-only Worker needs its dedicated managed owner.");
+    }
     const authRoot = options.persistentCacheAuthRoot ?? (options.unlearningSourceFenceRoot
       ? join(dirname(resolve(options.unlearningSourceFenceRoot)), "persistent-cache-auth") : undefined);
-    if (authRoot) this.persistentCacheAuth = new PersistentCacheAuthStore(authRoot, options.persistentCacheAuthAdmission);
+    if (authRoot && !this.miniConnectedRebindStage) this.persistentCacheAuth = new PersistentCacheAuthStore(authRoot, options.persistentCacheAuthAdmission);
     this.codecBridge = new CodecRuntimeSetupBridge(async (signal, progress) => {
       if (!this.options.prepareVideoRuntime) throw new Error("Trusted pinned codec setup is unavailable in this runtime.");
       return this.options.prepareVideoRuntime(signal, progress);
@@ -625,7 +802,7 @@ export class EngineSupervisor extends EventEmitter {
   holdInstanceDispatch(brainId: string): void { this.instanceDispatchHolds.add(brainId); }
   /** Main-only provider. Inspection workers deliberately never inherit it. */
   setTrustedBackendRequestProvider(provider?: TrustedBackendRequestProvider): void {
-    if (this.workerRole === "inspection") return;
+    if (this.workerRole !== "neural") return;
     this.trustedBackendRequestProvider = provider;
   }
   setIdleOutputReceiveAdmission(provider?: IdleOutputReceiveAdmission): void {
@@ -640,7 +817,7 @@ export class EngineSupervisor extends EventEmitter {
   private prepareTrustedBackendParameters(method: string, params: Record<string, unknown>, signal?: AbortSignal): Record<string, unknown> | Promise<Record<string, unknown>> {
     if (Object.prototype.hasOwnProperty.call(params, "trustedBackendExtensions"))
       throw new Error("Native backend extensions are reserved for the trusted main host.");
-    if (this.workerRole === "inspection" || !this.trustedBackendRequestProvider) return params;
+    if (this.workerRole !== "neural" || !this.trustedBackendRequestProvider) return params;
     return this.trustedBackendRequestProvider(method, params, signal).then(prepared => { signal?.throwIfAborted(); return prepared; });
   }
   releaseInstanceDispatch(brainId: string): void {
@@ -648,7 +825,12 @@ export class EngineSupervisor extends EventEmitter {
     for (const wake of this.instanceDispatchWaiters.get(brainId) ?? []) wake();
   }
   private instanceDispatchHeld(reservation: RequestReservation): boolean {
+    const factor = reservation.miniFactorColdBoundary === true && reservation.owner === "evolution" && reservation.beforeDispatch &&
+      ["prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install",
+        "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+        "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor"].includes(reservation.method);
     return Boolean(reservation.brainId && this.instanceDispatchHolds.has(reservation.brainId) &&
+      !factor &&
       !BEST_WORK_CHECKPOINT_RAM_METHODS.has(reservation.method) &&
       !["load", "resume_chat", "resume_inherited_chat", "suspend_instance", "stop_suspended_chat", "stop_inherited_chat", "chat_receipt", "acknowledge_inherited_imagination"].includes(reservation.method));
   }
@@ -763,9 +945,21 @@ export class EngineSupervisor extends EventEmitter {
         context?.jobId ??
         (typeof params.jobId === "string" ? params.jobId : undefined),
       turnId: context?.turnId,
+      ...(method === "resume_chat" && typeof params.checkpointId === "string" && /^[a-f0-9]{32}$/.test(params.checkpointId) &&
+        params.streamId === context?.turnId ? { resumeCheckpointId: params.checkpointId } : {}),
       controller,
       onTransition: context?.onTransition,
       beforeDispatch: context?.beforeDispatch,
+      miniFactorColdBoundary: context?.miniFactorColdBoundary,
+      beforeMiniConnectedLoad: context?.beforeMiniConnectedLoad,
+      beforeMiniPrimaryKvLoad: context?.beforeMiniPrimaryKvLoad,
+      beforeMiniConnectedMerge: context?.beforeMiniConnectedMerge,
+      beforeMiniConnectedRebind: context?.beforeMiniConnectedRebind,
+      beforeMiniMetalChat: context?.beforeMiniMetalChat,
+      beforeMiniCudaChat: context?.beforeMiniCudaChat,
+      allowMiniGpuFallback: context?.allowMiniGpuFallback,
+      miniSoloCudaChat: context?.miniSoloCudaChat,
+      miniProjectionResume: context?.miniProjectionResume && Object.freeze({ ...context.miniProjectionResume }),
       chatOutputReceive: context?.chatOutputReceive,
       externalSignal: signal,
       externalAbort,
@@ -838,12 +1032,13 @@ export class EngineSupervisor extends EventEmitter {
       phase,
       workerTerminationAcknowledged: reservation.workerTerminationAcknowledged,
       ...(reservation.codecSetupCancellationAcknowledged ? { codecSetupCancellationAcknowledged: true as const } : {}),
-      ...(reservation.artifactCancellationAcknowledged ? { artifactCancellationAcknowledged: true as const } : {})
+      ...(reservation.artifactCancellationAcknowledged ? { artifactCancellationAcknowledged: true as const } : {}),
+      ...(reservation.connectedMiniNapCancellationAcknowledged ? { connectedMiniNapCancellationAcknowledged: true as const } : {})
     };
   }
 
   private inspectionSupervisor(): EngineSupervisor {
-    if (this.workerRole === "inspection") return this;
+    if (this.workerRole !== "neural") return this;
     if (!this.inspectionWorker) {
       this.inspectionWorker = new EngineSupervisor(
         this.options,
@@ -858,8 +1053,10 @@ export class EngineSupervisor extends EventEmitter {
   }
 
   get independentBrainWorkers(): boolean { return false; }
+  get miniConnectedRebindStage(): boolean { return this.workerRole === "mini-rebind-stage"; }
   ownedBrainIds(): readonly string[] { return []; }
   prepareBrainOwner(_brainId: string): void {}
+  prepareMiniConnectedRebindOwner(_brainId: string): void { throw new Error("Connected Mini rebind needs a dedicated stage-only Worker."); }
   /** Trusted Main deletion/identity replacement, never a model RPC option. */
   async revokePersistentCacheAuthentication(brainId: string): Promise<boolean> {
     if (typeof brainId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brainId) ||
@@ -980,10 +1177,16 @@ export class EngineSupervisor extends EventEmitter {
     // A packaged build must exercise its self-contained, non-pickle worker first.
     // A source-Python worker is a development/recovery launch form of the
     // same authoritative OmniCortex engine, never an alternate brain.
+    const localAccelerator = process.env.OMNI_TORCH_ACCELERATOR_BACKEND?.trim().toLowerCase();
+    const preferredLocalRuntime = !packagedRequired && Boolean(configured && worker) && this.workerRole === "neural" &&
+      ["rocm", "xpu", "lpu", "graphnpu"].includes(localAccelerator ?? "");
+    // An explicit local vendor environment applies to new workers only. If
+    // it cannot launch, try the bundled worker without advertising its SDK.
+    if (preferredLocalRuntime) candidates.push({ candidate: { command: configured!, prefix: [] }, direct: false });
     if (packagedExecutable && existsSync(packagedExecutable)) {
       candidates.push({ candidate: { command: packagedExecutable, prefix: [] }, direct: true });
     }
-    if (!packagedRequired && configured && worker) {
+    if (!preferredLocalRuntime && !packagedRequired && configured && worker) {
       candidates.push({ candidate: { command: configured, prefix: [] }, direct: false });
     }
     if (!packagedRequired && worker) {
@@ -1022,10 +1225,15 @@ export class EngineSupervisor extends EventEmitter {
     const expectsCacheAuth = Boolean(this.workerRole === "neural" && this.options.memoryOwnerMode === "brain-worker-family" &&
       this.options.memoryOwnerBrainId && this.persistentCacheAuth);
     const cacheAuth = expectsCacheAuth ? await this.persistentCacheAuth!.bootstrap(this.options.memoryOwnerBrainId!) : undefined;
+    const workerEnvironment = acceleratorWorkerEnvironment({ ...process.env, ...this.sdkEnvironment });
+    if (this.miniConnectedRebindStage) {
+      for (const key of Object.keys(workerEnvironment))
+        if (key.startsWith("OMNI_ACCELERATOR_SDK_") || key === "OMNI_TORCH_ACCELERATOR_BACKEND") delete workerEnvironment[key];
+    }
     const child = spawn(candidate.command, args, {
       cwd: direct ? dirname(candidate.command) : dirname(worker as string),
       env: {
-        ...managedWorkerMemoryEnvironment(acceleratorWorkerEnvironment({ ...process.env, ...this.sdkEnvironment }), this.options.sharedResourceLedgerPath, this.options.memoryOwnerMode, this.options.memoryOwnerBrainId, this.options.memoryOwnerSession),
+        ...managedWorkerMemoryEnvironment(workerEnvironment, this.options.sharedResourceLedgerPath, this.options.memoryOwnerMode, this.options.memoryOwnerBrainId, this.options.memoryOwnerSession),
         PYTHONUNBUFFERED: "1",
         OMNI_PROTOCOL_VERSION: String(PROTOCOL_VERSION),
         OMNI_WORKER_ROLE: this.workerRole,
@@ -1073,7 +1281,11 @@ export class EngineSupervisor extends EventEmitter {
     }
 
     try {
-      await this.rawRequest("health", {}, 30_000);
+      const health = await this.rawRequest("health", {}, 30_000);
+      if (this.child === child && this.workerRole === "neural") {
+        if (miniConnectedCudaCandidateReady(health)) this.miniCudaChatReadyWorkers.add(child);
+        if (miniSoloCudaCandidateReady(health)) this.miniSoloCudaChatReadyWorkers.add(child);
+      }
       this.lastError = "";
     } catch (error) {
       throw new Error(`Worker health handshake failed: ${messageFromError(error)}`);
@@ -1363,6 +1575,9 @@ export class EngineSupervisor extends EventEmitter {
           if (!(proof instanceof ChatOutputReceiveProof)) throw new Error("Chat expectation returned no actual committed-source proof.");
           entry.proof = proof; this.chatReceiveRetirements.add(entry); current();
           pending.chatOutputCommitted = true; pending.retainCommittedOutput?.();
+          // A verified terminal source is only sent after the native Chat
+          // handler leaves its projection window; retained body copies are separate.
+          pending.retireMiniProjectionChat?.();
           chatOutputReceiveForecast(begin.bodyBytes);
           if (!this.chatOutputReceiveAdmission || !Number.isSafeInteger(child.pid)) throw new Error("Chat receive awaits real Main host RAM admission.");
           entry.lease = await this.chatOutputReceiveAdmission(begin, child.pid!, current);
@@ -1390,10 +1605,10 @@ export class EngineSupervisor extends EventEmitter {
       if (!received.complete) return;
       const pending = this.pending.get(entry.begin.requestId);
       if (pending !== entry.pending) throw new Error("Chat terminal body lost its original pending request.");
-      entry.phase = "complete"; this.chatReceives.delete(row.requestId);
+      entry.phase = "complete"; entry.source = received.source; this.chatReceives.delete(row.requestId);
       this.receivedChatOutputs.set(chatOutputDeliveryKey(entry.begin.delivery), entry);
       this.chatOutputSources.set(received.result as object, received.source);
-      this.pending.delete(entry.begin.requestId); pending.cleanup();
+      this.pending.delete(entry.begin.requestId); pending.cleanup(true);
       pending.resolve(pending.method === "chat_result_delivery" ? {
         ...entry.begin.delivery, format: "omni-chat-result-delivery-ack", result: received.result,
       } : received.result);
@@ -1549,7 +1764,7 @@ export class EngineSupervisor extends EventEmitter {
         }
       }
       this.pending.delete(record.id);
-      pending.cleanup();
+      pending.cleanup(true);
       if (record.error) {
         const message =
           typeof record.error.message === "string"
@@ -1689,7 +1904,11 @@ export class EngineSupervisor extends EventEmitter {
     control = false,
     idleRequestId?: string,
     chatOutputReceive?: ChatOutputReceiveExpectation,
-    unlearningSourceAdmission?: UnlearningSourceAdmission
+    unlearningSourceAdmission?: UnlearningSourceAdmission,
+    miniConnectedWork?: RequestReservation,
+    miniFileWire?: { reservation: RequestReservation; prepare: MiniConnectedFileEncodeContext["beforeWire"] },
+    miniProjectionChat?: RequestReservation,
+    retainedMiniMetadata?: { reservation: RequestReservation; authority: RetainedMiniControlAuthorization }
   ): Promise<unknown> {
     const child = this.child;
     if (!child || child.killed || child.exitCode !== null || !child.stdin.writable) {
@@ -1701,8 +1920,8 @@ export class EngineSupervisor extends EventEmitter {
     // Keep controls independent of settings I/O: they must still Stop/Steer an
     // active request. Each new operation snapshots installation policy only at
     // dispatch. It is not an RPC argument a model or plugin can override.
-    let acceleration = true;
-    if (!control && method !== "health" && method !== "shutdown" && this.options.readAccelerationEnabled) {
+    let acceleration = !this.miniConnectedRebindStage;
+    if (acceleration && !control && method !== "health" && method !== "shutdown" && this.options.readAccelerationEnabled) {
       try { acceleration = await this.options.readAccelerationEnabled() === true; }
       catch (error) {
         // Unreadable settings cannot turn an explicit Off into On, or make
@@ -1723,7 +1942,7 @@ export class EngineSupervisor extends EventEmitter {
         !this.activeRequest.dispatched || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(idleRequestId))) {
       return Promise.reject(new Error("Idle dispatch lost its exact main-owned request identity."));
     }
-    const id = idleRequestId ?? randomUUID();
+    const id = miniConnectedWork?.requestId ?? miniFileWire?.reservation.requestId ?? idleRequestId ?? randomUUID();
     if (this.pending.has(id)) return Promise.reject(new Error("Worker request identity is already in use."));
     let chatDelivery: Readonly<ChatOutputDelivery> | undefined;
     let chatResume: Readonly<ChatOutputResume> | undefined;
@@ -1748,13 +1967,149 @@ export class EngineSupervisor extends EventEmitter {
         if (signal?.aborted) throw new Error(`Worker request "${method}" was cancelled before saved-origin dispatch.`);
       }
     } catch (error) { return Promise.reject(error); }
-    const loadedMetadata = method === "weight_inspect" || method === "native_operation_auto_prepare" ||
+    let retireMiniWork: (() => void) | undefined;
+    const retireMiniPublication = () => {
+      if (!retireMiniWork) return;
+      const retire = retireMiniWork; retireMiniWork = undefined;
+      try { retire(); } catch (error) {
+        this.emit("diagnostic", `Could not retire the exact Connected Mini publication: ${messageFromError(error)}`);
+      }
+    };
+    if (miniConnectedWork) {
+      const { brainId, storagePath } = params;
+      const workerPid = child.pid;
+      const rebind = method === MINI_CONNECTED_REBIND_METHOD;
+      const primaryKv = miniConnectedWork.beforeMiniPrimaryKvLoad;
+      const operation = method === "full_merge_assemble" ? "assemble" : method === "full_merge_verify" ? "verify" : undefined;
+      const config = params.config;
+      const assemblyDeclarations = operation === "assemble" && !!config && typeof config === "object" && !Array.isArray(config) &&
+        Object.keys(config).length === 1 && (config as Record<string, unknown>).architectureChoice === "mini" &&
+        Array.isArray(params.parents) && params.parents.length >= 2;
+      const noAssemblyDeclarations = !Object.hasOwn(params, "config") && !Object.hasOwn(params, "parents");
+      if (control || (rebind ? !this.miniConnectedRebindStage : this.workerRole !== "neural") || this.options.memoryOwnerMode !== "brain-worker-family" ||
+          typeof brainId !== "string" || brainId !== this.options.memoryOwnerBrainId || brainId !== miniConnectedWork.brainId ||
+          typeof storagePath !== "string" || !isAbsolute(storagePath) || Object.hasOwn(params, "storage_path") ||
+          typeof workerPid !== "number" || !Number.isSafeInteger(workerPid) || workerPid < 1 ||
+          !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) ||
+          (primaryKv ? method !== "load" || !positiveMiniDiskLoadConfig(params.config) || Reflect.ownKeys(params).length !== 3
+            : rebind ? !miniConnectedWork.beforeMiniConnectedRebind || Reflect.ownKeys(params).length !== 2
+            : operation ? !miniConnectedWork.beforeMiniConnectedMerge || (operation === "assemble" ? !assemblyDeclarations : !noAssemblyDeclarations)
+            : method !== "load" || !miniConnectedWork.beforeMiniConnectedLoad || !noAssemblyDeclarations)) {
+        throw new Error("Connected Mini work requires its exact managed Worker and private transport.");
+      }
+      const request = Object.freeze({ brainId, storageDirectory: storagePath, requestId: id });
+      const requireCurrentBoundWire = (pid: number, other: MiniConnectedLoadRequest) => {
+        if (pid !== workerPid || other.brainId !== brainId || other.storageDirectory !== storagePath || other.requestId !== id ||
+            this.child !== child || child.killed || child.exitCode !== null || !child.stdin.writable || signal?.aborted ||
+            this.activeRequest !== miniConnectedWork || !miniConnectedWork.dispatched || this.pending.has(id)) {
+          throw new Error("Connected Mini lost its exact Worker and bound wire request.");
+        }
+      };
+      requireCurrentBoundWire(workerPid, request);
+      try {
+        const wire = { supervisor: this, workerPid, request, requireCurrentBoundWire };
+        retireMiniWork = primaryKv ? await primaryKv(Object.freeze(wire))
+          : rebind ? await miniConnectedWork.beforeMiniConnectedRebind!(Object.freeze(wire))
+          : operation ? await miniConnectedWork.beforeMiniConnectedMerge!(Object.freeze({ ...wire, operation }))
+          : await miniConnectedWork.beforeMiniConnectedLoad!(Object.freeze(wire));
+        if (typeof retireMiniWork !== "function") throw new Error("Connected Mini did not retain its original publication owner.");
+        requireCurrentBoundWire(workerPid, request);
+      } catch (error) {
+        retireMiniPublication();
+        throw error;
+      }
+    }
+    const miniFactorInstall = ["prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install",
+      "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+      "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor"].includes(method);
+    const privateMiniLearning = ["connected_mini_nap", "connected_mini_factor", "connected_mini_evolution"].includes(method);
+    const loadedMetadata = miniFactorInstall || retainedMiniMetadata !== undefined || method === "weight_inspect" || method === "native_operation_auto_prepare" ||
       method === "idle_speech_saved_presentation" || method === "idle_speech_result_delivery" || method === "idle_speech_result_receipt" ||
       method === "chat_result_delivery" || method === "chat_result_delivery_receipt" || method === "acknowledge_inherited_imagination" || method === "chat_output_resume" ||
       method === "chat_output_ram_source" || method === "chat_output_review_ram" || BEST_WORK_CHECKPOINT_RAM_METHODS.has(method) ||
       method === "prepare_inherited_imagination_discard" || method === "discard_inherited_imagination_data" ||
       method === "native_operation_auto_release_stopped" || method === "hardware_topology" && params.measure !== true &&
       typeof params.brainId === "string" && typeof params.storagePath === "string";
+    if (miniFileWire) {
+      const label = params.kind === "video" ? "animated GIF" : params.kind === "audio" ? "PCM WAV" : "still-image";
+      const requireWire = () => {
+        if (control || method !== "ingest" || miniConnectedWork || this.child !== child || child.killed || child.exitCode !== null ||
+            !child.stdin.writable || signal?.aborted || this.activeRequest !== miniFileWire.reservation ||
+            this.instanceDispatchHeld(miniFileWire.reservation) || this.pending.has(id))
+          throw new Error(`Connected Mini ${label} Encode lost its exact loaded wire owner before dispatch.`);
+      };
+      requireWire();
+      const current = await miniFileWire.prepare();
+      requireWire(); current();
+    }
+    let actualWriteStarted = false;
+    let retireMiniProjection: ((outcome: "not-written" | "terminal" | "worker-closed") => void) | undefined;
+    // The ordinary request's existing preference snapshot is final. A
+    // missing/unreadable setting cannot publish optional device authority.
+    const cuda = miniProjectionChat?.beforeMiniCudaChat !== undefined;
+    const cudaReady = miniProjectionChat?.miniSoloCudaChat ? this.miniSoloCudaChatReadyWorkers : this.miniCudaChatReadyWorkers;
+    const cudaCandidateReady = cuda && cudaReady.has(child);
+    const projectionResume = miniProjectionChat?.miniProjectionResume;
+    const projection = projectionResume && !isMiniProjectionResumeWire(params, miniProjectionChat?.turnId, projectionResume) ? undefined
+      : cuda ? cudaCandidateReady || miniProjectionChat?.allowMiniGpuFallback ? miniProjectionChat?.beforeMiniCudaChat : undefined
+        : miniProjectionChat?.beforeMiniMetalChat;
+    if (acceleration && this.options.readAccelerationEnabled && miniProjectionChat && projection) {
+      const label = cuda && !miniProjectionChat.allowMiniGpuFallback ? "CUDA" : "accelerator";
+      const owner = params.brainId, storage = params.storagePath, pid = child.pid;
+      const requireCurrent = () => {
+        if (control || method !== (projectionResume ? "resume_chat" : "chat") || this.workerRole !== "neural" || this.options.memoryOwnerMode !== "brain-worker-family" ||
+            typeof owner !== "string" || owner !== this.options.memoryOwnerBrainId || owner !== miniProjectionChat.brainId ||
+            typeof storage !== "string" || !isAbsolute(storage) || Object.hasOwn(params, "storage_path") || storage !== chatOutputReceive?.brainDirectory ||
+            !Number.isSafeInteger(pid) || pid! < 1 || this.child !== child || child.killed || child.exitCode !== null || !child.stdin.writable ||
+            this.activeRequest !== miniProjectionChat || !miniProjectionChat.dispatched || this.instanceDispatchHeld(miniProjectionChat) ||
+            !chatOutputReceive || chatOutputReceive !== miniProjectionChat.chatOutputReceive || signal?.aborted || this.pending.has(id)) {
+          throw new Error(`Connected Mini ${label} lost its exact ordinary Chat wire.`);
+        }
+        if (projectionResume) {
+          const saved = chatOutputReceive.savedOriginOwner(child);
+          if (pid !== projectionResume.workerPid || miniProjectionChat.resumeCheckpointId !== projectionResume.checkpointId ||
+              saved.brainId !== owner || saved.turnId !== params.streamId || saved.inputSha256 !== projectionResume.inputSha256 || saved.executionId !== null)
+            throw new Error(`Mini ${label} lost its exact original Resume wire.`);
+          projectionResume.requireCurrent();
+        }
+      };
+      requireCurrent();
+      if (this.miniProjectionChatRetirements.has(child)) throw new Error(`The prior Connected Mini ${label} window remains in retirement.`);
+      const grant = await projection(Object.freeze({ brainId: owner as string, storageDirectory: storage as string,
+        workerPid: pid!, requestId: id, requireCurrent,
+        ...(cudaCandidateReady ? { cudaCandidateReady: true as const } : {}) }));
+      if (grant) {
+        retireMiniProjection = outcome => {
+          try {
+            if (grant.settle(outcome)) this.miniProjectionChatRetirements.delete(child);
+          } catch (error) {
+            this.emit("diagnostic", `Connected Mini ${label} retirement remains held: ${messageFromError(error)}`);
+          }
+        };
+        this.miniProjectionChatRetirements.set(child, () => retireMiniProjection?.("worker-closed"));
+      }
+      try { requireCurrent(); }
+      catch (error) { retireMiniProjection?.("not-written"); throw error; }
+    }
+    if (retainedMiniMetadata) {
+      const { reservation, authority } = retainedMiniMetadata, reply = authority.reply;
+      const brainId = authority instanceof MiniPrimaryKvResumeReceipt ? authority.brainId : authority.owner.brainId;
+      if (control || !(reply ? method === "chat_result_delivery_receipt" : ["start_observation", "stop_observation", "cancel_observation"].includes(method)) ||
+          miniConnectedWork || miniFileWire || miniProjectionChat || chatOutputReceive ||
+          this.activeRequest !== reservation || !reservation.dispatched || this.child !== child || signal?.aborted || params.brainId !== brainId)
+        throw new Error("Retained Mini lost its exact metadata or terminal receipt wire.");
+      if (authority.reply) {
+        this.requireRetainedMiniReplyReceipt(authority);
+        const reply = authority.reply;
+        const exact = { ...reply.target, format: "omni-chat-result-delivery-receipt", storagePath: reply.brainDirectory };
+        if (Object.keys(params).length !== Object.keys(exact).length || Object.entries(exact).some(([key, value]) => params[key] !== value))
+          throw new Error("Retained Mini result receipt changed its admitted reply wire.");
+      } else {
+        const { owner } = authority;
+        this.requireRetainedMiniObservationChild(owner, method === "start_observation");
+        if (method === "start_observation") owner.requireRegistration(); // after asynchronous policy reads, at the write
+      }
+    }
     return new Promise((resolveRequest, rejectRequest) => {
       let cancellationTimeout: NodeJS.Timeout | undefined;
       const timeout = timeoutMs === ENGINE_REQUEST_NO_DEADLINE
@@ -1804,7 +2159,7 @@ export class EngineSupervisor extends EventEmitter {
           }, COOPERATIVE_CANCEL_GRACE_MS);
           return;
         }
-        if (method === "weight_program" || method === "weight_clear_context" || method.startsWith("weight_unlearning_")) {
+        if (miniFactorInstall || privateMiniLearning || method === "weight_program" || method === "weight_clear_context" || method.startsWith("weight_unlearning_")) {
           // These private same-brain checks have their own scoped read/clear
           // boundary. Stop must not kill the warm owner, discard unrelated
           // learning, or start a replacement after a slow unwind.
@@ -1883,12 +2238,15 @@ export class EngineSupervisor extends EventEmitter {
           COOPERATIVE_CANCEL_GRACE_MS);
           return;
         }
-        if (method === "admit_app_observation" || method === "teach_fact") {
+        const connectedMiniMutation = typeof params.expectedRootSha256 === "string" && ["fresh_attention", "feedback", "learn_action_result"].includes(method);
+        if (method === "admit_app_observation" || method === "teach_fact" || connectedMiniMutation) {
           // Native read/decode has an exact active-request cancellation flag.
           // Once ordinary mutation starts its atomic save must settle; a slow
           // disk or codec unwind is never authority to kill this warm owner.
           if (pending.codecChallenges?.size) this.codecBridge.cancel(owner => owner.requestId === id);
-          const operation = method === "teach_fact" ? "Teach" : "App observation";
+          const operation = connectedMiniMutation ? (method === "learn_action_result" ? "Connected Mini tool learning"
+            : method === "feedback" ? "Connected Mini feedback" : "Connected Mini Fresh Attention")
+            : method === "teach_fact" ? "Teach" : "App observation";
           if (!this.signalCooperativeCancellation(child)) this.emit("diagnostic", `${operation} cancellation signal was unavailable; its current save boundary remains owned.`);
           cancellationTimeout = setTimeout(() => this.emit("diagnostic",
             `${operation} is still settling its read/save boundary; the warm worker was not terminated.`), COOPERATIVE_CANCEL_GRACE_MS);
@@ -1997,10 +2355,12 @@ export class EngineSupervisor extends EventEmitter {
           forceAfterGrace();
         }
       };
-      const cleanup = (): void => {
+      const cleanup = (terminal = false): void => {
         if (timeout) clearTimeout(timeout);
         if (cancellationTimeout) clearTimeout(cancellationTimeout);
         signal?.removeEventListener("abort", abort);
+        if (!actualWriteStarted) retireMiniProjection?.("not-written");
+        else if (terminal) retireMiniProjection?.("terminal");
       };
       this.pending.set(id, {
         child,
@@ -2008,6 +2368,7 @@ export class EngineSupervisor extends EventEmitter {
         ...(chatDelivery ? { chatDelivery } : {}),
         ...(chatResume ? { chatOutputResume: chatResume } : {}),
         ...(chatOutputReceive ? { chatOutputReceive } : {}),
+        ...(retireMiniProjection ? { retireMiniProjectionChat: () => retireMiniProjection?.("terminal") } : {}),
         retainCommittedOutput: () => { if (timeout) clearTimeout(timeout); if (cancellationTimeout) clearTimeout(cancellationTimeout); },
         ...(typeof params.brainId === "string" ? { brainId: params.brainId } : {}),
         ...(method === "idle_speech_result_delivery" ? { idleDelivery: checkedIdleOutputDelivery({
@@ -2030,11 +2391,16 @@ export class EngineSupervisor extends EventEmitter {
         abort();
         return;
       }
-      let actualWriteStarted = false;
       const write = (savedOriginAttempt?: Readonly<ChatOutputSavedOriginAttempt>) => {
         const line = `${JSON.stringify({ jsonrpc: "2.0", id, method,
           ...(acceleration === false ? { accelerationEnabled: false } : {}),
           params: savedOriginAttempt ? { ...params, savedOriginAttempt } : params })}\n`;
+        const resume = this.activeRequest, pending = this.pending.get(id);
+        if (method === "resume_chat" && !control && pending && resume?.method === method && resume.dispatched &&
+            typeof params.checkpointId === "string" && params.checkpointId === resume.resumeCheckpointId &&
+            params.streamId === resume.turnId && params.brainId === resume.brainId) {
+          pending.writtenRetainedResume = { reservation: resume, checkpointId: params.checkpointId };
+        }
         actualWriteStarted = true;
         return child.stdin.write(line, (error) => {
         if (!error) return;
@@ -2080,7 +2446,7 @@ export class EngineSupervisor extends EventEmitter {
           pending.reject(error instanceof Error ? error : new Error(String(error)));
         }
       }
-    });
+    }).finally(retireMiniPublication);
   }
 
   /**
@@ -2151,6 +2517,56 @@ export class EngineSupervisor extends EventEmitter {
     priority: EngineRequestPriority = "foreground",
     context?: EngineRequestContext
   ): Promise<T> {
+    if ((this.miniConnectedRebindStage && ![MINI_CONNECTED_REBIND_METHOD, "health", "shutdown"].includes(method)) ||
+        (!this.miniConnectedRebindStage && method === MINI_CONNECTED_REBIND_METHOD)) {
+      throw new Error("Connected Mini rebind uses a stage-only Worker, not a neural or inspection runtime.");
+    }
+    if (method === MINI_CONNECTED_REBIND_METHOD && (typeof context?.beforeMiniConnectedRebind !== "function" ||
+        !context.brainId || params.brainId !== context.brainId || params.brainId !== this.options.memoryOwnerBrainId ||
+        typeof params.storagePath !== "string" || !isAbsolute(params.storagePath) || Reflect.ownKeys(params).length !== 2) ||
+        (method !== MINI_CONNECTED_REBIND_METHOD && context?.beforeMiniConnectedRebind !== undefined)) {
+      throw new Error("Private Connected Mini rebind transport requires exactly its one-shot publication and owner path.");
+    }
+    if (context?.beforeMiniConnectedLoad !== undefined && (method !== "load" || typeof context.beforeMiniConnectedLoad !== "function"))
+      throw new Error("Private Connected Mini transport is only available for its Load request.");
+    const primaryKv = context?.beforeMiniPrimaryKvLoad, positiveMiniLoad = method === "load" && positiveMiniDiskLoadConfig(params.config);
+    if (primaryKv !== undefined ? !positiveMiniLoad || typeof primaryKv !== "function" || context?.owner !== "system" ||
+        priority !== "foreground" || context.beforeMiniConnectedLoad !== undefined ||
+        context.beforeMiniConnectedMerge !== undefined || context.beforeMiniConnectedRebind !== undefined
+      : positiveMiniLoad) {
+      throw new Error("The private Mini primary KV transport requires its exact Main-owned Load.");
+    }
+    if (context?.beforeMiniConnectedMerge !== undefined && ((method !== "full_merge_assemble" && method !== "full_merge_verify") ||
+        typeof context.beforeMiniConnectedMerge !== "function" || context.beforeMiniConnectedLoad !== undefined))
+      throw new Error("Private Connected Mini Merge transport is only available for its exact merge phase.");
+    const projectionResume = context?.miniProjectionResume;
+    const resumeChild = projectionResume ? this.child : undefined;
+    const requireProjectionResumeChild = () => {
+      if (projectionResume && (!resumeChild || this.child !== resumeChild || resumeChild.pid !== projectionResume.workerPid ||
+          resumeChild.killed || resumeChild.exitCode !== null || !resumeChild.stdin.writable))
+        throw new Error("Mini projection Resume requires its original loaded Worker.");
+    };
+    const projection = context?.beforeMiniMetalChat !== undefined || context?.beforeMiniCudaChat !== undefined;
+    if (projectionResume !== undefined && (!projection || method !== "resume_chat" ||
+        (projectionResume.formatVersion !== 8 && (projectionResume.formatVersion !== 9 ||
+          typeof projectionResume.rootSha256 !== "string" || !/^[a-f0-9]{64}$/.test(projectionResume.rootSha256) ||
+          typeof projectionResume.manifestSha256 !== "string" || !/^[a-f0-9]{64}$/.test(projectionResume.manifestSha256))) ||
+        typeof projectionResume.checkpointId !== "string" || !/^[a-f0-9]{32}$/.test(projectionResume.checkpointId) ||
+        typeof projectionResume.inputSha256 !== "string" || !/^[a-f0-9]{64}$/.test(projectionResume.inputSha256) ||
+        !Number.isSafeInteger(projectionResume.workerPid) || projectionResume.workerPid < 1 || typeof projectionResume.requireCurrent !== "function" ||
+        typeof params.brainId !== "string" || isSideChatForkId(params.brainId) ||
+        context?.beforeMiniCudaChat !== undefined && (context.miniSoloCudaChat === true) !== (projectionResume.formatVersion === 8) ||
+        !isMiniProjectionResumeWire(params, context?.turnId, projectionResume)))
+      throw new Error("Mini projection Resume requires its exact effect-free saved text wire.");
+    if (projection && context &&
+        (method !== (projectionResume ? "resume_chat" : "chat") || context.owner !== "chat" || priority !== "foreground" || !context.chatOutputReceive ||
+          (context.beforeMiniCudaChat === undefined ? typeof context.beforeMiniMetalChat !== "function" :
+            typeof context.beforeMiniCudaChat !== "function" || context.beforeMiniMetalChat !== undefined)))
+      throw new Error("Private Connected Mini projection transport is only available for its original ordinary Chat and one device domain.");
+    if (context?.miniSoloCudaChat !== undefined && (context.miniSoloCudaChat !== true || typeof context.beforeMiniCudaChat !== "function"))
+      throw new Error("Private solo Mini CUDA capability selection requires its original CUDA Chat transport.");
+    if (context?.allowMiniGpuFallback !== undefined && (context.allowMiniGpuFallback !== true || typeof context.beforeMiniCudaChat !== "function"))
+      throw new Error("Private Mini desktop GPU fallback requires the original GPU Chat transport.");
     if (Object.prototype.hasOwnProperty.call(params, "trustedBackendExtensions")) throw new Error("Native backend extensions are reserved for the trusted main host.");
     if (["chat_output_resume", "chat_output_ram_source", "chat_output_review_ram"].includes(method) || BEST_WORK_CHECKPOINT_RAM_METHODS.has(method))
       throw new Error("Retained chat output must use its exact already-loaded Main owner; generic request cannot start or replace it.");
@@ -2196,6 +2612,7 @@ export class EngineSupervisor extends EventEmitter {
     }
     try {
       await waitHostComputePredecessors(precedingHosts, requestSignal);
+      requireProjectionResumeChild();
       if (requestSignal.aborted) {
         throw new Error(`Worker request "${method}" was cancelled.`);
       }
@@ -2225,6 +2642,7 @@ export class EngineSupervisor extends EventEmitter {
         // intentionally terminates the one serial worker. A different queued
         // request owns a different operation and must continue on a clean
         // replacement rather than fail with "worker unavailable".
+        requireProjectionResumeChild();
         if (!(await NATIVE_START_SCOPE.run(this, () => this.start()))) throw new Error(this.lastError);
         if (requestSignal.aborted) {
           throw new Error(`Worker request "${method}" was cancelled.`);
@@ -2259,7 +2677,12 @@ export class EngineSupervisor extends EventEmitter {
               requestSignal,
               false,
               method === "idle_cycle" ? reservation.requestId : undefined,
-              reservation.chatOutputReceive
+              reservation.chatOutputReceive,
+              undefined,
+              reservation.beforeMiniConnectedLoad || reservation.beforeMiniConnectedMerge || reservation.beforeMiniConnectedRebind ||
+                reservation.beforeMiniPrimaryKvLoad ? reservation : undefined,
+              undefined,
+              reservation.beforeMiniMetalChat || reservation.beforeMiniCudaChat ? reservation : undefined
             )) as T;
           } catch (error) {
             // Foreground ownership deliberately terminates an active optional
@@ -2514,9 +2937,200 @@ export class EngineSupervisor extends EventEmitter {
    * this operation permission to start or replace a worker. */
   async requestLoadedNativeCandidate<T>(method: string, params: Record<string, unknown>, timeoutMs: number,
     signal: AbortSignal, context: EngineRequestContext): Promise<T> {
-    if (!["weight_inspect", "evolution.propose", "evolution.evaluate", "evolution.list", "evolution.promote", "evolution.reject", "evolution.rollback", "cancel"].includes(method))
+    if (!["weight_inspect", "evolution.propose", "evolution.evaluate", "evolution.list", "evolution.promote", "evolution.reject", "evolution.rollback", "prepare_mini_factor_install", "prepare_mini_connected_nap_install", "prepare_mini_connected_factor_install", "connected_mini_nap", "connected_mini_factor", "connected_mini_evolution", "cancel"].includes(method))
       throw new Error("Unsupported loaded native candidate operation.");
-    return this.loadedOwnerSerialRequest<T>(method, params, timeoutMs, signal, context, "Native candidate");
+    return this.loadedOwnerSerialRequest<T>(method, params, ["connected_mini_nap", "connected_mini_factor", "connected_mini_evolution"].includes(method)
+      ? ENGINE_REQUEST_NO_DEADLINE : timeoutMs, signal, context, "Native candidate");
+  }
+
+  /** This native-only Encode uses the owner's selected warm runtime, not the
+   * ordinary ingest path which can start a Worker or attach reviewed add-ons. */
+  async ingestLoadedConnectedMiniImage(params: MiniConnectedImageEncodeRequest, workerPid: number,
+    signal: AbortSignal, context: MiniConnectedImageEncodeContext): Promise<unknown> {
+    return this.ingestLoadedConnectedMiniFile("image", params, workerPid, signal, context);
+  }
+
+  async ingestLoadedConnectedMiniAudio(params: MiniConnectedAudioEncodeRequest, workerPid: number,
+    signal: AbortSignal, context: MiniConnectedFileEncodeContext): Promise<unknown> {
+    return this.ingestLoadedConnectedMiniFile("audio", params, workerPid, signal, context);
+  }
+
+  async ingestLoadedConnectedMiniVideo(params: MiniConnectedVideoEncodeRequest, workerPid: number,
+    signal: AbortSignal, context: MiniConnectedFileEncodeContext): Promise<unknown> {
+    return this.ingestLoadedConnectedMiniFile("video", params, workerPid, signal, context);
+  }
+
+  async ingestLoadedConnectedMiniText(params: MiniConnectedTextEncodeRequest, workerPid: number,
+    signal: AbortSignal, context: MiniConnectedFileEncodeContext): Promise<unknown> {
+    if (!isConnectedMiniDocumentKind(params.kind))
+      throw new Error("Connected Mini document Encode requires plain text, CSV, JSON Lines, Parquet, Arrow IPC, a standalone text PDF, or standalone SQLite.");
+    return this.ingestLoadedConnectedMiniFile(params.kind, params, workerPid, signal, context);
+  }
+
+  async ingestLoadedConnectedMiniParserMedia(params: MiniConnectedParserMediaEncodeRequest, workerPid: number,
+    signal: AbortSignal, context: MiniConnectedFileEncodeContext): Promise<unknown> {
+    const evidence = checkedConnectedMiniPreparedMedia(params.preparedMedia, params.contentHash);
+    const mediaAssets = checkedConnectedMiniMediaAssets(params.mediaAssets, evidence);
+    const fields = ["brainId", "storagePath", "path", "name", "jobId", "kind", "policy", "contentHash", "transactionKey", "idempotencyKey",
+      "manifestId", "manifestHash", "entryIndex", "epoch", "allowReplay", "committedSqliteSnapshot", "preparedMedia", "mediaAssets",
+      ...(params.runId !== undefined ? ["runId"] : []), ...(params.epoch > 0 ? ["previousEpochTransactionKey"] : [])];
+    const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+    if (Reflect.ownKeys(params).length !== fields.length || fields.some(field => !Object.hasOwn(params, field)) ||
+        params.brainId !== context.brainId || params.brainId !== this.options.memoryOwnerBrainId || this.options.memoryOwnerMode !== "brain-worker-family" ||
+        ![params.brainId, params.manifestId, ...(params.runId === undefined ? [] : [params.runId])].every(value => identifier.test(value)) ||
+        !Number.isSafeInteger(workerPid) || workerPid <= 0 || !isAbsolute(params.storagePath) ||
+        [params.path, params.storagePath, params.name, params.jobId].some(value => typeof value !== "string" || value.includes("\0")) ||
+        !params.name || params.name !== params.name.trim() || Buffer.byteLength(params.name) > 1024 ||
+        params.kind !== "archive" || params.policy !== "encode" || params.allowReplay !== false || params.committedSqliteSnapshot !== false ||
+        ![params.contentHash, params.transactionKey, params.manifestHash].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+        params.idempotencyKey !== params.transactionKey ||
+        !Number.isSafeInteger(params.entryIndex) || params.entryIndex < 0 || !Number.isSafeInteger(params.epoch) || params.epoch < 0 ||
+        params.epoch > 0 && (!/^[a-f0-9]{64}$/.test(params.previousEpochTransactionKey ?? "") || params.previousEpochTransactionKey === params.transactionKey) ||
+        params.path !== connectedMiniParserMediaPath(params.storagePath, params.transactionKey) ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(context.requestId) || typeof context.beforeWire !== "function")
+      throw new Error("Connected Mini parser media Encode requires its exact loaded Main owner and original transaction.");
+    const requirePid = () => {
+      if (this.pid !== workerPid) throw new Error("Connected Mini parser media Encode lost its existing Worker; no replacement was started.");
+    };
+    requirePid();
+    return this.loadedOwnerSerialRequest("ingest", { ...params, preparedMedia: evidence, mediaAssets }, ENGINE_REQUEST_NO_DEADLINE, signal,
+      { requestId: context.requestId, brainId: params.brainId, jobId: params.jobId, owner: "training", label: context.label },
+      "Connected Mini parser media Encode", async () => {
+        requirePid(); const current = await context.beforeWire();
+        return () => { requirePid(); current(); };
+      });
+  }
+
+  private async ingestLoadedConnectedMiniFile(kind: ConnectedMiniFileKind, params: MiniConnectedFileEncodeRequest<ConnectedMiniFileKind>,
+    workerPid: number, signal: AbortSignal, context: MiniConnectedFileEncodeContext): Promise<unknown> {
+    const preparedPlugin = params.preparedPlugin === undefined ? undefined
+      : checkedConnectedMiniPreparedJsonl(params.preparedPlugin, params.contentHash);
+    const parserAlias = params.parserAlias === undefined ? undefined : checkedConnectedMiniParserAlias(params.parserAlias, kind);
+    const { label } = connectedMiniFileProfile(kind, params.name, parserAlias);
+    const mediaName = kind === "audio" || kind === "video";
+    const fields = ["brainId", "storagePath", "path", "name", "jobId", "kind", "policy", "contentHash", "transactionKey", "idempotencyKey",
+      "manifestId", "manifestHash", "entryIndex", "epoch", "allowReplay", "committedSqliteSnapshot",
+      ...(preparedPlugin ? ["preparedPlugin"] : []),
+      ...(parserAlias ? ["parserAlias"] : []),
+      ...(params.runId !== undefined ? ["runId"] : []), ...(params.epoch > 0 ? ["previousEpochTransactionKey"] : [])];
+    if (Reflect.ownKeys(params).length !== fields.length || fields.some(field => !Object.hasOwn(params, field)) ||
+        params.brainId !== context.brainId || params.brainId !== this.options.memoryOwnerBrainId || this.options.memoryOwnerMode !== "brain-worker-family" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(params.brainId) || !Number.isSafeInteger(workerPid) || workerPid <= 0 ||
+        !isAbsolute(params.path) || !isAbsolute(params.storagePath) || !params.name || Buffer.byteLength(params.name) > 1024 ||
+        [params.path, params.storagePath, params.name, params.jobId].some(value => typeof value !== "string" || value.includes("\0")) ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(params.manifestId) ||
+        params.kind !== kind || (mediaName && (!isConnectedMiniMediaName(kind, params.path, parserAlias) || !isConnectedMiniMediaName(kind, params.name, parserAlias) ||
+          connectedMiniStockMediaProfile(kind, params.path, parserAlias) !== connectedMiniStockMediaProfile(kind, params.name, parserAlias))) ||
+        (!parserAlias && ((kind === "text" && (!isConnectedMiniTextName(params.path) || !isConnectedMiniTextName(params.name))) ||
+          (kind === "csv" && (!/\.csv$/i.test(params.path) || !/\.csv$/i.test(params.name))) ||
+          (kind === "json" && (!isConnectedMiniJsonlName(params.path) || !preparedPlugin && !isConnectedMiniJsonlName(params.name))) ||
+          (kind === "parquet" && (!isConnectedMiniParquetName(params.path) || !isConnectedMiniParquetName(params.name))) ||
+          (kind === "arrow" && (!isConnectedMiniArrowName(params.path) || !isConnectedMiniArrowName(params.name))) ||
+          (kind === "pdf" && (!isConnectedMiniPdfName(params.path) || !isConnectedMiniPdfName(params.name))) ||
+          (kind === "sqlite" && (!isConnectedMiniSqliteName(params.path) || !isConnectedMiniSqliteName(params.name))))) ||
+        (parserAlias && (preparedPlugin || basename(params.path) !== params.name)) ||
+        (preparedPlugin && (kind !== "json" || params.path !== connectedMiniPreparedJsonlPath(params.storagePath, params.transactionKey, preparedPlugin))) ||
+        params.policy !== "encode" || !Number.isSafeInteger(params.epoch) || params.epoch < 0 || params.allowReplay !== false ||
+        (params.runId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(params.runId)) ||
+        (params.epoch > 0 && (!/^[a-f0-9]{64}$/.test(params.previousEpochTransactionKey ?? "") || params.previousEpochTransactionKey === params.transactionKey)) ||
+        (params.committedSqliteSnapshot !== false && (params.committedSqliteSnapshot !== true || kind !== "sqlite" ||
+          parserAlias || preparedPlugin || basename(params.path) !== params.name ||
+          !isOwnedConnectedMiniSqliteSnapshot(params.storagePath, params.manifestId, params.path, params.contentHash))) ||
+        ![params.contentHash, params.transactionKey, params.manifestHash].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+        params.idempotencyKey !== params.transactionKey || !Number.isSafeInteger(params.entryIndex) || params.entryIndex < 0 ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(context.requestId) || typeof context.beforeWire !== "function")
+      throw new Error(`Connected Mini ${label} Encode requires its exact loaded Main owner and source request.`);
+    const requirePid = () => {
+      if (this.pid !== workerPid) throw new Error(`Connected Mini ${kind === "image" ? "image" : label} Encode lost its existing Worker; no replacement was started.`);
+    };
+    requirePid();
+    return this.loadedOwnerSerialRequest("ingest", { ...params }, ENGINE_REQUEST_NO_DEADLINE, signal,
+      { requestId: context.requestId, brainId: params.brainId, jobId: params.jobId, owner: "training", label: context.label },
+      `Connected Mini ${label} Encode`, async () => {
+        requirePid(); const current = await context.beforeWire();
+        return () => { requirePid(); current(); };
+      });
+  }
+  /** A private side turn may use only its exact existing dedicated Worker. */
+  async requestLoadedConnectedMiniSideTurn(params: ConnectedMiniSideTurnRequest, workerPid: number,
+    signal: AbortSignal, context: EngineRequestContext): Promise<unknown> {
+    const { brainId, storagePath, turnId, text, retained, allowedReads, observation, inheritedRemaining } = params;
+    if (!isSideChatForkId(brainId) || this.options.memoryOwnerMode !== "brain-worker-family" ||
+        this.options.memoryOwnerBrainId !== brainId || context.brainId !== brainId || context.turnId !== turnId ||
+        context.owner !== "system" || typeof context.beforeDispatch !== "function" || !isAbsolute(storagePath) ||
+        !Number.isSafeInteger(workerPid) || workerPid <= 0 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(turnId) ||
+        typeof text !== "string" || !text.trim() || text.includes("\0") || !Array.isArray(retained) ||
+        allowedReads !== undefined && (!Array.isArray(allowedReads) || allowedReads.some(id => id !== "system.time" && id !== "utility.calculate")) ||
+        observation !== undefined && (allowedReads !== undefined || typeof observation !== "string" || Buffer.byteLength(observation) > 8192) ||
+        inheritedRemaining !== undefined && (!Number.isSafeInteger(inheritedRemaining) || inheritedRemaining < 0))
+      throw new Error("Connected Mini side turn requires its exact loaded Main temporary owner and read-only request.");
+    const child = this.child;
+    const requireOwner = () => {
+      signal.throwIfAborted();
+      if (!child || this.child !== child || this.pid !== workerPid || child.killed || child.exitCode !== null)
+        throw new Error("Connected Mini side turn lost its original Worker; no replacement was started.");
+    };
+    requireOwner();
+    const result = await this.loadedOwnerSerialRequest<unknown>("side_chat_turn", { brainId, storagePath, turnId, text, retained,
+      ...(allowedReads === undefined ? {} : { allowedReads }), ...(observation === undefined ? {} : { observation }),
+      ...(inheritedRemaining === undefined ? {} : { inheritedRemaining }) }, ENGINE_REQUEST_NO_DEADLINE, signal,
+    { ...context, beforeDispatch: async () => { requireOwner(); await context.beforeDispatch!(); requireOwner(); } }, "Connected Mini side turn");
+    requireOwner();
+    return result;
+  }
+
+  async requestLoadedConnectedMiniSideContext(params: ConnectedMiniSideContextRequest, workerPid: number,
+    signal: AbortSignal, context: EngineRequestContext): Promise<unknown> {
+    const { brainId, storagePath, childId, childStoragePath, expectedParentRootSha256, expectedChildRootSha256, sealSha256 } = params;
+    if (isSideChatForkId(brainId) || !isSideChatForkId(childId) || this.options.memoryOwnerMode !== "brain-worker-family" ||
+        this.options.memoryOwnerBrainId !== brainId || context.brainId !== brainId || context.owner !== "system" ||
+        typeof context.beforeDispatch !== "function" || this.pid !== workerPid || !isAbsolute(storagePath) ||
+        !isAbsolute(childStoragePath) || [expectedParentRootSha256, expectedChildRootSha256, sealSha256].some(value => !/^[a-f0-9]{64}$/.test(value)))
+      throw new Error("Connected Mini side-context return needs its exact existing parent Worker and Main seal.");
+    return this.loadedOwnerSerialRequest<unknown>("apply_connected_mini_side_context", { brainId, storagePath, childId,
+      childStoragePath, expectedParentRootSha256, expectedChildRootSha256, sealSha256 }, ENGINE_REQUEST_NO_DEADLINE, signal,
+    { ...context, beforeDispatch: async () => {
+      if (this.pid !== workerPid) throw new Error("The original Connected Mini side-context recipient changed.");
+      await context.beforeDispatch!();
+    } }, "Connected Mini side-context return");
+  }
+  async requestLoadedConnectedMiniFreshAttention<T>(params: Readonly<{ brainId: string; storagePath: string; operationId: string; expectedRootSha256: string }>,
+    workerPid: number, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    const { brainId, storagePath, operationId, expectedRootSha256 } = params;
+    if (isSideChatForkId(brainId) || this.options.memoryOwnerMode !== "brain-worker-family" || this.options.memoryOwnerBrainId !== brainId ||
+        context.brainId !== brainId || context.owner !== "system" || typeof context.beforeDispatch !== "function" ||
+        !Number.isSafeInteger(workerPid) || workerPid <= 0 || this.pid !== workerPid || !isAbsolute(storagePath) ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(operationId) || !/^[a-f0-9]{64}$/.test(expectedRootSha256))
+      throw new Error("Connected Mini Fresh Attention needs the original loaded Worker and exact reviewed Root.");
+    return this.loadedOwnerSerialRequest<T>("fresh_attention", { brainId, storagePath, operationId, expectedRootSha256 },
+      ENGINE_REQUEST_NO_DEADLINE, signal, context, "Connected Mini Fresh Attention");
+  }
+  async requestLoadedConnectedMiniFeedback(params: Readonly<{ brainId: string; storagePath: string; messageId: string;
+    direction: "up" | "down"; expectedRootSha256: string }>, workerPid: number, signal: AbortSignal, context: EngineRequestContext): Promise<unknown> {
+    const { brainId, storagePath, messageId, direction, expectedRootSha256 } = params;
+    if (isSideChatForkId(brainId) || this.options.memoryOwnerMode !== "brain-worker-family" || this.options.memoryOwnerBrainId !== brainId ||
+        context.brainId !== brainId || context.owner !== "system" || typeof context.beforeDispatch !== "function" ||
+        !Number.isSafeInteger(workerPid) || workerPid <= 0 || this.pid !== workerPid || !isAbsolute(storagePath) ||
+        !/^[a-f0-9]{32}$/.test(messageId) || (direction !== "up" && direction !== "down") || !/^[a-f0-9]{64}$/.test(expectedRootSha256))
+      throw new Error("Connected Mini feedback needs the original loaded Worker and one reviewed reply.");
+    return this.loadedOwnerSerialRequest<unknown>("feedback", { brainId, storagePath, messageId, direction, expectedRootSha256 },
+      ENGINE_REQUEST_NO_DEADLINE, signal, context, "Connected Mini neural feedback");
+  }
+  async requestLoadedConnectedMiniActionResult<T>(params: Readonly<{ brainId: string; storagePath: string; evidenceId: string;
+    executionId: string; evidencePath: string; evidenceSha256: string; provenance: Record<string, unknown>; payloadJson: string;
+    expectedRootSha256: string }>, workerPid: number, signal: AbortSignal, context: EngineRequestContext): Promise<T> {
+    const { brainId, storagePath, evidenceId, executionId, evidencePath, evidenceSha256, provenance, payloadJson, expectedRootSha256 } = params;
+    if (isSideChatForkId(brainId) || this.options.memoryOwnerMode !== "brain-worker-family" || this.options.memoryOwnerBrainId !== brainId ||
+        context.brainId !== brainId || context.requestId !== evidenceId || context.owner !== "training" || typeof context.beforeDispatch !== "function" ||
+        !Number.isSafeInteger(workerPid) || workerPid <= 0 || this.pid !== workerPid || !isAbsolute(storagePath) ||
+        evidencePath !== join(storagePath, "engine", "action-result-learning", "evidence", `${evidenceId}.jsonl`) ||
+        ![evidenceId, evidenceSha256, expectedRootSha256].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+        !/^[a-f0-9-]{36}$/.test(executionId) || provenance.originBrainId !== brainId || !miniUtilityEvidenceRoute(provenance.toolId, provenance.action) ||
+        typeof payloadJson !== "string" || !payloadJson || Buffer.byteLength(payloadJson) > 32 * 1024)
+      throw new Error("Connected Mini tool learning needs its exact original supported read-only result and loaded Worker.");
+    return this.loadedOwnerSerialRequest<T>("learn_action_result", { brainId, storagePath, evidenceId, executionId,
+      evidencePath, evidenceSha256, provenance, payloadJson, expectedRootSha256 }, ENGINE_REQUEST_NO_DEADLINE, signal, context,
+    "Connected Mini completed read-only outcome");
   }
   /** Read-only logical weight inspection uses the existing chat boundary queue
    * while a tool is awaited. It never queues behind its own generation or
@@ -2683,7 +3297,8 @@ export class EngineSupervisor extends EventEmitter {
     current(); const value = await this.rawRequest(method, params, 10_000, undefined, true) as T; current(); return value;
   }
   private async loadedOwnerSerialRequest<T>(method: string, params: Record<string, unknown>, timeoutMs: number,
-    signal: AbortSignal, context: EngineRequestContext, activity: string): Promise<T> {
+    signal: AbortSignal, context: EngineRequestContext, activity: string, prepareMiniFileWire?: MiniConnectedFileEncodeContext["beforeWire"],
+    retainedMetadata?: RetainedMiniControlAuthorization, visual?: ConnectedMiniLiveVisualOwner): Promise<T> {
     const child = this.child;
     const requireOwner = (): void => {
       if (this.workerRole !== "neural" || !child || this.child !== child || child.killed || child.exitCode !== null ||
@@ -2691,17 +3306,26 @@ export class EngineSupervisor extends EventEmitter {
         throw new Error(`${activity} work requires the same explicitly loaded existing worker; no replacement was started.`);
     };
     signal.throwIfAborted(); requireOwner();
-    const reservation = this.createRequestReservation(method, params, "foreground", signal, context);
+    const connectedMiniResult = method === "learn_action_result" && typeof params.expectedRootSha256 === "string";
+    if (connectedMiniResult && [...this.requestReservations].some(entry => !entry.cancelled)) throw new BackgroundRequestDeferredError(method);
+    const reservation = this.createRequestReservation(method, params, connectedMiniResult ? "background" : "foreground", signal, context);
     const turn = this.reserveRequestTurn(reservation.controller.signal);
     try {
       await turn.ready; reservation.controller.signal.throwIfAborted(); requireOwner();
-      if (this.instanceDispatchHeld(reservation)) throw new Error(`${activity} work waits for its current loaded execution boundary.`);
+      if (retainedMetadata && (!(retainedMetadata.reply ? method === "chat_result_delivery_receipt" :
+          ["start_observation", "stop_observation", "cancel_observation"].includes(method)) ||
+          params.brainId !== (retainedMetadata instanceof MiniPrimaryKvResumeReceipt ? retainedMetadata.brainId : retainedMetadata.owner.brainId)))
+        throw new Error("Only metadata registration or retirement may cross a retained Mini dispatch hold.");
+      if (this.instanceDispatchHeld(reservation) && !retainedMetadata) throw new Error(`${activity} work waits for its current loaded execution boundary.`);
+      if (visual && (!['start_observation', 'observe_packet', 'resolve_observation_control'].includes(method) ||
+          params.brainId !== visual.brainId || params.sessionId !== visual.sessionId))
+        throw new Error("Connected Mini visual admission holds exactly one closed native capture wire.");
       await reservation.beforeDispatch?.();
       reservation.controller.signal.throwIfAborted(); requireOwner();
       // This continuation borrows its original frozen request/configuration.
       // Re-reading/injecting current backend extensions would substitute a
       // new execution input at the retained finisher/materializer boundary.
-      const preparedParams = ["weight_unlearning_begin", "weight_unlearning_count_tokens", "weight_unlearning_sources", "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_program", "weight_clear_context", "chat_output_resume", "chat_output_ram_source", "chat_output_review_ram", "acknowledge_inherited_imagination", "continue_inherited_imagination",
+      const preparedParams = prepareMiniFileWire || retainedMetadata || visual || connectedMiniResult || ["side_chat_turn", "apply_connected_mini_side_context", "fresh_attention", "feedback", "weight_unlearning_begin", "weight_unlearning_count_tokens", "weight_unlearning_sources", "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_program", "weight_clear_context", "chat_output_resume", "chat_output_ram_source", "chat_output_review_ram", "acknowledge_inherited_imagination", "continue_inherited_imagination",
         "prepare_inherited_imagination_discard", "discard_inherited_imagination_data"].includes(method) || BEST_WORK_CHECKPOINT_RAM_METHODS.has(method) ? params :
         this.prepareTrustedBackendParameters(method, params, reservation.controller.signal);
       const dispatchedParams = preparedParams instanceof Promise ? await preparedParams : preparedParams;
@@ -2710,7 +3334,9 @@ export class EngineSupervisor extends EventEmitter {
       reservation.queuePosition = undefined; reservation.queuedBehind = undefined;
       this.transitionActivity(reservation, "running");
       const result = await this.rawRequest(method, dispatchedParams, timeoutMs, reservation.controller.signal, false,
-        undefined, reservation.chatOutputReceive, context.unlearningSourceAdmission) as T;
+        undefined, reservation.chatOutputReceive, context.unlearningSourceAdmission, undefined,
+        prepareMiniFileWire ? { reservation, prepare: prepareMiniFileWire } : undefined, undefined,
+        retainedMetadata ? { reservation, authority: retainedMetadata } : undefined) as T;
       // Display metadata is not a neural completion/replacement receipt. Its
       // ACK can only describe the same already-loaded worker that read it.
       if (["weight_unlearning_begin", "weight_unlearning_count_tokens", "weight_unlearning_sources", "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_program", "weight_clear_context", "idle_speech_saved_presentation", "idle_speech_result_delivery", "idle_speech_result_receipt", "chat_result_delivery", "chat_result_delivery_receipt", "chat_output_resume", "chat_output_ram_source", "chat_output_review_ram", "acknowledge_inherited_imagination", "continue_inherited_imagination"].includes(method)) requireOwner();
@@ -2726,8 +3352,13 @@ export class EngineSupervisor extends EventEmitter {
       // A real committed ACK remains evidence even if Stop arrived afterward.
       this.transitionActivity(reservation, "complete"); return result;
     } catch (error) {
+      if (["connected_mini_nap", "connected_mini_factor", "connected_mini_evolution"].includes(method) && error instanceof EngineRequestError && error.code === -32800 &&
+          error.data && typeof error.data === "object" &&
+          (error.data as Record<string, unknown>)[method === "connected_mini_nap" ? "connectedMiniNapCancelled" :
+            method === "connected_mini_factor" ? "connectedMiniFactorCancelled" : "connectedMiniEvolutionCancelled"] === true &&
+          (error.data as Record<string, unknown>).safeBoundary === true) reservation.connectedMiniNapCancellationAcknowledged = true;
       this.transitionActivity(reservation, reservation.controller.signal.aborted &&
-        (!reservation.dispatched || method.startsWith("weight_unlearning_") || method === "weight_program" || method === "weight_clear_context" || method === "weight_inspect" || method === "cached_decoder_execution_prepare" || method === "native_operation_auto_prepare" ||
+        (!reservation.dispatched || reservation.connectedMiniNapCancellationAcknowledged || method.startsWith("weight_unlearning_") || method === "weight_program" || method === "weight_clear_context" || method === "weight_inspect" || method === "cached_decoder_execution_prepare" || method === "native_operation_auto_prepare" ||
           method === "prepare_inherited_imagination_discard" ||
           method === "idle_speech_saved_presentation" || method === "idle_speech_result_delivery" || method === "idle_speech_result_receipt" ||
           method === "chat_result_delivery" || method === "chat_result_delivery_receipt" || method === "acknowledge_inherited_imagination" || method === "chat_output_resume" ||
@@ -2757,12 +3388,12 @@ export class EngineSupervisor extends EventEmitter {
     }, 10_000, undefined, true) as { requested: boolean; acknowledged: boolean };
   }
 
-  async steerChat(brainId: string, turnId: string, successorTurnId: string): Promise<{
-    requested: boolean; warm: boolean;
+  async steerChat(brainId: string, turnId: string, successorTurnId: string, requireOpen = false): Promise<{
+    requested: boolean; warm: boolean; successorTurnId?: string;
   }> {
     if (this.workerRole !== "neural") throw new Error("Warm Steer requires the neural worker.");
-    return await this.rawRequest("steer_chat", { brainId, streamId: turnId, successorTurnId },
-      10_000, undefined, true) as { requested: boolean; warm: boolean };
+    return await this.rawRequest("steer_chat", { brainId, streamId: turnId, successorTurnId, ...(requireOpen ? { requireOpen } : {}) },
+      10_000, undefined, true) as { requested: boolean; warm: boolean; successorTurnId?: string };
   }
 
   async steerBestWork(input: BestWorkSteeringRequest): Promise<boolean> {
@@ -2922,12 +3553,39 @@ export class EngineSupervisor extends EventEmitter {
         label: "Finish original retained reply", chatOutputReceive: expectation }, "Retained chat output");
   }
 
-  async acknowledgeChatOutputDelivery(target: Readonly<ChatOutputDelivery>, storagePath: string, signal: AbortSignal): Promise<void> {
+  private requireRetainedMiniReplyReceipt(authority: RetainedMiniReplyReceipt): void {
+    const { reply } = authority, primary = authority instanceof MiniPrimaryKvResumeReceipt;
+    const owner = primary ? authority : authority.owner;
+    if (!owner || !(reply instanceof ChatOutputReceiveSource))
+      throw new Error("Retained Mini result receipt requires its actual completed same-Worker Resume custody.");
+    if (primary) {
+      // Invoke the actual issuer's WeakMap check, not a lookalike's callback.
+      MiniPrimaryKvResumeReceipt.prototype.requireCurrent.call(authority);
+      this.requireRetainedMiniWorker(owner, "Retained Mini result receipt");
+    } else this.requireRetainedMiniObservationChild(authority.owner);
+    const entry = this.receivedChatOutputs.get(chatOutputDeliveryKey(reply.target));
+    if (reply.target.originalMethod !== "resume_chat" ||
+        reply.target.brainId !== owner.brainId || reply.target.turnId !== owner.turnId || entry?.phase !== "complete" || entry.source !== reply ||
+        entry.child !== this.child || entry.pending.writtenRetainedResume?.checkpointId !== owner.checkpointId) {
+      throw new Error("Retained Mini result receipt requires its actual completed same-Worker Resume custody.");
+    }
+    reply.require();
+  }
+
+  async acknowledgeChatOutputDelivery(target: Readonly<ChatOutputDelivery>, storagePath: string, signal: AbortSignal,
+    retained?: RetainedMiniReplyReceipt): Promise<void> {
     target = checkedChatOutputDelivery(target);
     if (!isAbsolute(storagePath)) throw new Error("Chat result receipt requires its exact loaded source.");
+    const current = retained ? () => {
+      if (!(retained.reply instanceof ChatOutputReceiveSource) || !sameChatOutputDelivery(target, retained.reply.target) || storagePath !== retained.reply.brainDirectory)
+        throw new Error("Retained Mini result receipt changed the exact original reply target.");
+      this.requireRetainedMiniReplyReceipt(retained);
+    } : undefined;
+    current?.();
     const result = await this.loadedOwnerSerialRequest<unknown>("chat_result_delivery_receipt",
       { ...target, format: "omni-chat-result-delivery-receipt", storagePath }, ENGINE_REQUEST_NO_DEADLINE, signal,
-      { requestId: `chat-receipt-${randomUUID()}`, brainId: target.brainId, owner: "inspection", label: "Confirm durable committed reply" }, "Chat result receipt");
+      { requestId: `chat-receipt-${randomUUID()}`, brainId: target.brainId, owner: "inspection", label: "Confirm durable committed reply", beforeDispatch: current },
+      "Chat result receipt", undefined, retained);
     checkedChatOutputReceipt(result, target);
   }
 
@@ -3036,6 +3694,10 @@ export class EngineSupervisor extends EventEmitter {
     const result = await this.rawRequest("instance_status", { brainId, storagePath }, 30_000, undefined, true) as NativeInstanceStatus;
     if (!result || result.brainId !== brainId || typeof result.learnedRuntimeResident !== "boolean" ||
         !Number.isSafeInteger(result.minimumContextTokens) || result.minimumContextTokens < 0 || !Array.isArray(result.reconnect) ||
+        result.connectedMini !== undefined && (result.connectedMini?.formatVersion !== 9 ||
+          typeof result.connectedMini.architectureSha256 !== "string" || typeof result.connectedMini.selectedRootSha256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(result.connectedMini.architectureSha256) ||
+          !/^[a-f0-9]{64}$/.test(result.connectedMini.selectedRootSha256)) ||
         result.resumeCompatibility !== undefined && (typeof result.resumeCompatibility?.compatible !== "boolean" ||
           result.resumeCompatibility.reason !== undefined && typeof result.resumeCompatibility.reason !== "string")) {
       throw new Error("Invalid native instance status.");
@@ -3116,8 +3778,33 @@ export class EngineSupervisor extends EventEmitter {
     }
   }
 
+  private requireRetainedMiniObservationChild(owner: RetainedMiniLiveObservationOwner, requireActiveSelection = true): void {
+    if (requireActiveSelection) owner.requireCurrent();
+    this.requireRetainedMiniWorker(owner, "Retained Mini capture");
+  }
+
+  private requireRetainedMiniWorker(owner: Pick<RetainedMiniLiveObservationOwner, "brainId" | "workerPid">, activity: string): void {
+    const child = this.child;
+    if (this.workerRole !== "neural" || this.options.memoryOwnerMode !== "brain-worker-family" ||
+        this.options.memoryOwnerBrainId !== owner.brainId || !child || this.pid !== owner.workerPid || child.killed ||
+        child.exitCode !== null || !child.stdin.writable || this.starting || this.stopping || this.terminating) {
+      throw new Error(`${activity} needs its original already-loaded Worker.`);
+    }
+  }
+
+  canRouteRetainedMiniLiveObservation(owner: RetainedMiniLiveObservationOwner): boolean {
+    try { this.requireRetainedMiniObservationChild(owner); } catch { return false; }
+    const active = this.activeRequest;
+    return Boolean(active && active.dispatched && !active.cancelled && !active.controller.signal.aborted && active.method === "resume_chat" &&
+      active.brainId === owner.brainId && active.turnId === owner.turnId && active.resumeCheckpointId === owner.checkpointId &&
+      [...this.pending.values()].some(pending => pending.child === this.child && pending.method === "resume_chat" &&
+        pending.brainId === owner.brainId && pending.chatStreamId === owner.turnId && !pending.chatOutputCommitted &&
+        pending.writtenRetainedResume?.reservation === active && pending.writtenRetainedResume.checkpointId === owner.checkpointId));
+  }
+
   /** An existing reply's owner consumes capture only at its safe boundary. */
-  async requestLiveObservation<T>(method: string, params: Record<string, unknown>, timeoutMs = 120_000): Promise<T> {
+  async requestLiveObservation<T>(method: string, params: Record<string, unknown>, timeoutMs = 120_000,
+    authority?: RetainedMiniLiveObservationOwner | ConnectedMiniLiveVisualOwner, expectedSnapshot?: ConnectedMiniWorkingSnapshotWire): Promise<T> {
     if (!["start_observation", "observe_packet", "resolve_observation_control", "stop_observation", "cancel_observation"].includes(method))
       throw new Error("Unsupported live observation operation.");
     const child = this.child;
@@ -3125,6 +3812,123 @@ export class EngineSupervisor extends EventEmitter {
         !child.stdin.writable || this.starting || this.stopping || this.terminating)
       throw new Error("Live capture requires its existing loaded neural worker.");
     const active = this.activeRequest;
+    const connected = authority && "kind" in authority ? authority : undefined;
+    const retained = authority && !("kind" in authority) ? authority : undefined;
+    if (expectedSnapshot && !connected) throw new ConnectedMiniWorkingSnapshotWireExpired();
+    if (connected) {
+      const control = params.control && typeof params.control === "object" ? params.control as Record<string, unknown> : undefined;
+      if (params.brainId !== connected.brainId || params.sessionId !== connected.sessionId || method === "resolve_observation_control" &&
+          ((control?.kind !== "snapshot" && control?.kind !== "configure") || control.source !== "human" || control.sessionId !== connected.sessionId))
+        throw new Error("Connected Mini capture only accepts the exact session and its explicit human capture control.");
+      const requireWorker = () => this.requireRetainedMiniWorker(connected, "Connected Mini live capture");
+      requireWorker();
+      const snapshotControl = method === "resolve_observation_control" && control?.kind === "snapshot";
+      const settings = params.settings && typeof params.settings === "object" && !Array.isArray(params.settings)
+        ? params.settings as Record<string, unknown> : undefined;
+      const snapshotPacket = method === "observe_packet" && params.modality === "video" && typeof settings?.observationControlId === "string";
+      const snapshot = connected.supportsActiveChat && (snapshotControl || snapshotPacket);
+      if (expectedSnapshot && (!snapshot || active?.method !== "chat" || active.turnId !== expectedSnapshot.turnId ||
+          !active.dispatched || active.cancelled || active.controller.signal.aborted || this.instanceDispatchHeld(active)))
+        throw new ConnectedMiniWorkingSnapshotWireExpired();
+      if (method === "stop_observation" || method === "cancel_observation") {
+        // Flag-only on the exact registered session, even while the writer is
+        // settling a packet or paused on unrelated work. Never a worker restart.
+        const result = await this.rawRequest("enqueue_live_observation", { brainId: connected.brainId,
+          streamId: connected.sessionId, operation: method, payload: params }, timeoutMs, undefined, true) as T;
+        requireWorker(); return result;
+      }
+      if (active && ["chat", "resume_chat", "resume_inherited_chat"].includes(active.method)) {
+        const turnId = active.turnId;
+        const resume = active.method === "resume_chat" ? active.resumeCheckpointId : undefined;
+        const audio = params.modality === "audio";
+        const ordinarySnapshot = snapshot && active.method === "chat";
+        const neural = (active.method === "chat" || active.method === "resume_chat" && resume !== undefined) && connected.beginNeuralChatPause !== undefined &&
+          (audio ? connected.neuralChatProfile !== "visual" : connected.neuralChatProfile !== "audio");
+        const allowedPacket = method === "observe_packet" && (params.modality === "image" || params.modality === "video" || audio);
+        const allowedSnapshot = ordinarySnapshot && (expectedSnapshot !== undefined || snapshotControl && control?.state === "requested");
+        if ((!connected.supportsActiveChat && !neural) || (active.method !== "chat" && (active.method !== "resume_chat" || !resume)) ||
+            (!allowedPacket && !(allowedSnapshot && snapshotControl)) || snapshot && !allowedSnapshot ||
+            audio && !["audio/webm", "audio/ogg", "audio/mp4"].includes(String(params.mimeType)) ||
+            active.brainId !== connected.brainId || !turnId)
+          throw new Error("Connected Mini active capture needs its exact working session or the original ordinary Chat's approved neural packet.");
+        const matches = [...this.pending].filter(([, pending]) => pending.child === child && pending.method === active.method &&
+          pending.brainId === connected.brainId && pending.chatStreamId === turnId && pending.chatOutputReceive === active.chatOutputReceive);
+        if (matches.length !== 1) {
+          if (expectedSnapshot) throw new ConnectedMiniWorkingSnapshotWireExpired();
+          throw new Error("Connected Mini no longer owns the exact running reply wire.");
+        }
+        const [requestId, pending] = matches[0]!;
+        if (expectedSnapshot && requestId !== expectedSnapshot.requestId) throw new ConnectedMiniWorkingSnapshotWireExpired();
+        const requireReply = () => {
+          requireWorker();
+          if (this.child !== child || this.activeRequest !== active || !active.dispatched || active.cancelled || active.controller.signal.aborted ||
+              this.pending.get(requestId) !== pending || pending.chatOutputCommitted || this.instanceDispatchHeld(active) ||
+              resume !== undefined && (pending.writtenRetainedResume?.reservation !== active || pending.writtenRetainedResume.checkpointId !== resume))
+            throw new Error("Connected Mini live capture lost the original ordinary Chat boundary.");
+          if (neural) return undefined;
+          const selected = connected.requireForActiveChat(turnId, resume);
+          if (resume !== selected?.checkpointId) throw new Error("Connected Mini capture lost its exact selected Resume.");
+          return selected;
+        };
+        const selected = requireReply();
+        const frame = neural ? connected.beginNeuralChatPause!(turnId, requestId, params, resume) : undefined;
+        const result = await this.rawRequest("enqueue_live_observation", { brainId: connected.brainId, streamId: turnId,
+          operation: ordinarySnapshot && snapshotControl ? "resolve_observation_control" : "observe_packet",
+          payload: params }, ENGINE_REQUEST_NO_DEADLINE, undefined, true).catch(error => {
+          if (expectedSnapshot && error instanceof EngineRequestError && error.code === -32800 &&
+              ["capture-turn-retired", "capture-session-retired"].includes(error.message)) throw new ConnectedMiniWorkingSnapshotWireExpired();
+          throw error;
+        });
+        requireWorker();
+        const proof = ordinarySnapshot && snapshotControl ? result :
+          result && typeof result === "object" ? (result as Record<string, unknown>).connectedMiniCapture : undefined;
+        if (frame) {
+          // The packet and original Chat return on separate RPCs. The ACK
+          // cannot reach the UI ahead of its Main-verified paused frontier.
+          await frame.requirePacket(proof);
+          requireWorker(); return result as T;
+        }
+        const binding = proof && typeof proof === "object" ? (proof as Record<string, unknown>).activeChat : undefined;
+        if (!binding || typeof binding !== "object" || Array.isArray(binding))
+          throw new Error("Connected Mini working capture returned no original Chat-bound activity receipt.");
+        const row = binding as Record<string, unknown>;
+        if (row.turnId !== turnId || row.requestId !== requestId || row.cursorChanged !== false || row.replyConditioned !== false ||
+            typeof row.generationStep !== "number" || !Number.isSafeInteger(row.generationStep) || row.generationStep < 0 ||
+            row.verifiedLocalCodecReused !== (audio ? true : undefined) ||
+            row.checkpointId !== selected?.checkpointId || row.manifestSha256 !== selected?.manifestSha256 ||
+            row.selectedRootSha256 !== selected?.rootSha256 || resume !== selected?.checkpointId || selected !== undefined &&
+            (proof as Record<string, unknown>).unchangedRootSha256 !== selected.rootSha256)
+          throw new Error("Connected Mini working capture receipt changed the original reply boundary.");
+        return result as T;
+      }
+      const requireCurrent = (): void => { requireWorker(); connected.requireCurrent(); };
+      requireCurrent();
+      // The actual bounded observation and its Root save settle together.
+      // A transport timer must not kill this owner mid-publication.
+      const result = await this.loadedOwnerSerialRequest<T>(method, params, ENGINE_REQUEST_NO_DEADLINE, new AbortController().signal,
+        { requestId: randomUUID(), owner: "system", label: "Observe with the loaded Connected Mini", brainId: connected.brainId,
+          beforeDispatch: requireCurrent }, "Connected Mini live capture", undefined, undefined, connected);
+      requireWorker(); return result;
+    }
+    if (retained) {
+      const retiring = method === "stop_observation" || method === "cancel_observation";
+      if (params.brainId !== retained.brainId || !["start_observation", "observe_packet", "stop_observation", "cancel_observation"].includes(method))
+        throw new Error("Retained Mini capture cannot borrow another owner or observation operation.");
+      this.requireRetainedMiniObservationChild(retained, !retiring);
+      if (method === "start_observation") retained.requireRegistration();
+      if ((method === "start_observation" || retiring) && !active) {
+        // Metadata only while paused, on the existing serial writer. Do not
+        // call request() here: it can start a replacement or apply add-ons.
+        const result = await this.loadedOwnerSerialRequest<T>(method, params, timeoutMs, new AbortController().signal,
+          { requestId: randomUUID(), owner: "system", label: "Manage capture metadata for the saved Mini turn", brainId: retained.brainId,
+            beforeDispatch: () => { this.requireRetainedMiniObservationChild(retained, !retiring); if (!retiring) retained.requireRegistration(); } },
+          "Retained Mini capture metadata", undefined, { owner: retained });
+        this.requireRetainedMiniObservationChild(retained, !retiring); return result;
+      }
+      if (!(retiring ? active?.method === "resume_chat" && active.brainId === retained.brainId && active.turnId === retained.turnId &&
+          active.resumeCheckpointId === retained.checkpointId : this.canRouteRetainedMiniLiveObservation(retained)))
+        throw new Error("Retained Mini capture is waiting for its exact active Resume; no packet was sent.");
+    }
     if (!active || !["chat", "resume_chat", "resume_inherited_chat"].includes(active.method))
       return this.request<T>(method, params, timeoutMs);
     const current = (): void => {
@@ -3132,6 +3936,8 @@ export class EngineSupervisor extends EventEmitter {
           !active.turnId || active.cancelled || active.controller.signal.aborted || !child || this.child !== child ||
           child.killed || child.exitCode !== null || !child.stdin.writable || this.starting || this.stopping || this.terminating)
         throw new Error("Live capture no longer owns this exact loaded reply worker.");
+      if (retained && !(method === "stop_observation" || method === "cancel_observation") && !this.canRouteRetainedMiniLiveObservation(retained))
+        throw new Error("Retained Mini capture no longer owns the exact Resume stream.");
     };
     current();
     let videoRuntime: Record<string, unknown> | undefined;
@@ -3697,6 +4503,7 @@ export class EngineSupervisor extends EventEmitter {
     }
     try {
       if (typeof child.exitCode === "number" || typeof child.signalCode === "string") {
+        this.miniProjectionChatRetirements.get(child)?.();
         this.emit("worker-closed", { pid: child.pid });
       }
       if (this.child !== child) return;

@@ -12,6 +12,7 @@ import threading
 import uuid
 import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 
 import torch
@@ -29,6 +30,7 @@ _STANDARD_RESTORES = weakref.WeakSet()
 _ORDINARY_PUBLICATIONS = weakref.WeakSet()
 _ORDINARY_COMPLETION_PENDING = weakref.WeakSet()
 _ORDINARY_SLOT = "_ordinary_pending_execution_publication"
+_MINI_VISIBLE_STAGE = ContextVar("omni_mini_visible_checkpoint_stage", default=None)
 UNSELECTED_FORMAT = "omni-native-unselected-execution-evidence"
 UNSELECTED_FILE = "UNSELECTED.json"
 
@@ -84,6 +86,13 @@ def same_execution_source(left, right):
         {k: v for k, v in right.items() if k not in ("status", "worker")})
 
 
+def _mini_visible_generation(value):
+    return (type(value) is dict and value.get("version") == 2
+        and type(value.get("frontier")) is dict and value["frontier"].get("phase") == "native-text-token-boundary"
+        and value.get("phase") in ("single-pass", "selected-replay") and type(value.get("binding")) is dict
+        and type(value["binding"].get("miniSource")) is dict and "basicSource" not in value["binding"])
+
+
 def _sync_ordinary_root(proof):
     # The actual proof retains THIS selected directory across ACK loss.
     if proof.directory is not None: os.fsync(proof.directory)
@@ -102,7 +111,7 @@ def _ordinary_neural_files(brain, binding):
     result = {}
     for role, name in (("core", "core.safetensors"), ("plasticity", "plasticity.safetensors")):
         expected = generation["roles"][role]
-        source_name = "state/" + expected["path"] if "basicSource" in binding else name
+        source_name = "state/" + expected["path"] if "basicSource" in binding or "miniSource" in binding else name
         with _owned_fd(brain.engine_path, source_name, expected["bytes"]) as fd:
             sha = hashlib.sha256()
             while True:
@@ -476,6 +485,13 @@ def ordinary_finalization_publication(brain):
 
 def ordinary_execution_metadata(brain, metadata):
     """Actual ordinary Save hook. Metadata DATA never issues a publisher."""
+    staged = _MINI_VISIBLE_STAGE.get()
+    if staged is not None:
+        owner, capture = staged
+        if brain is not owner:
+            raise ValueError("Mini cursor Save changed its original loaded owner")
+        metadata["native_execution"] = capture(metadata)
+        return
     publication = ordinary_finalization_publication(brain)
     if publication is not None:
         if publication.saving is not brain: raise RuntimeError("only the original capsule may enter its Save suffix")
@@ -907,22 +923,46 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def binding_state_for(brain, turn_id):
+def binding_state_for(brain, turn_id, *, selected=None):
     # Runtime resource settings can change without changing these immutable
     # authoritative learned/control generations. No shape/model substitute.
     from .basic_execution_state import basic_execution_binding
     basic = basic_execution_binding(brain, turn_id)
     if basic is not None:
         return basic
+    mount = getattr(brain, "_mini_connected_mount", None)
+    if mount is not None:
+        from .mini_connected_execution_selection import mini_connected_execution_runtime_sha256, mini_connected_execution_source
+        from .trusted_backend_extensions import current_backend_fingerprint
+        mount.require_owner()
+        current = mount.checkpoint.selected_root
+        source = current if selected is None else selected
+        if (current["brain_id"] != brain.brain_id or source.get("brain_id") != brain.brain_id
+                or source.get("architectureSha256") != current["architectureSha256"]
+                or mount.checkpoint.decoder is not brain.decoder):
+            raise ValueError("Connected Mini execution lost its mounted native source")
+        body = {"brainId": brain.brain_id, "turnId": turn_id, "attentionEpoch": brain._attention_epoch(),
+                "connectedMiniSourceSha256": mini_connected_execution_source(source),
+                "connectedMiniRuntimeSha256": mini_connected_execution_runtime_sha256()}
+        backend_fingerprint = current_backend_fingerprint()
+        if backend_fingerprint is not None:
+            body["trustedBackendExtensionsSha256"] = backend_fingerprint
+        return body
     body = {"brainId": brain.brain_id, "turnId": turn_id,
-        "mutable": brain.mutable_state_manifest, "substrate": brain.memory.persistence_manifest,
+        "mutable": brain.mutable_state_manifest,
         "coreSha256": brain.parameter_checksum(),
         "attentionEpoch": brain._attention_epoch()}
+    if getattr(brain, "_mini_native_host", None) is not None:
+        from .mini_application_checkpoint import mini_execution_runtime_sha256, mini_execution_source
+        body["miniSource"] = mini_execution_source(brain, body["coreSha256"])
+        body["miniRuntimeSha256"] = mini_execution_runtime_sha256()
+    else:
+        body["substrate"] = brain.memory.persistence_manifest
     from .trusted_backend_extensions import current_backend_fingerprint
     backend_fingerprint = current_backend_fingerprint()
     if backend_fingerprint is not None:
         body["trustedBackendExtensionsSha256"] = backend_fingerprint
-    if not isinstance(body["mutable"], dict) or not isinstance(body["substrate"], dict):
+    if not isinstance(body["mutable"], dict) or not isinstance(body.get("miniSource", body.get("substrate")), dict):
         raise ValueError("native suspension requires committed neural generation pointers")
     return body
 
@@ -966,20 +1006,36 @@ class ExecutionCheckpointStore:
         authoritative_ordinary = None
         metadata_path = self.engine / "brain.json"
         metadata = self._read(metadata_path) if metadata_path.is_file() else None
+        if metadata is not None and metadata.get("format") == "omni-mini-connected-engine" and "connectedExecution" in metadata:
+            from .mini_connected_application import _validate_root
+            from .mini_connected_execution_selection import read_mini_connected_execution_manifest
+            if self.policy is None:
+                raise ValueError("Connected Mini cursor verification needs an admitted checkpoint reader")
+            _validate_root(metadata, self.brain_id)
+            manifest = read_mini_connected_execution_manifest(self.engine, metadata, self.policy)
+            if expected_id is not None and manifest["checkpointId"] != expected_id:
+                raise ValueError("Connected Mini cursor is not the requested Root-selected checkpoint")
+            if self._read(metadata_path) != metadata:
+                raise ValueError("Connected Mini cursor Root changed during its verification")
+            return manifest
         if metadata is not None and metadata.get("native_execution") is not None:
             native = metadata["native_execution"]
             if (metadata.get("brain_id") != self.brain_id or (metadata.get("config") or {}).get("hardware_tier") == "ultra-workstation"
                     or type(native) is not dict or native.get("format") != self.format or native.get("version") != 2
                     or native.get("brainId") != self.brain_id or not re.fullmatch(r"[a-f0-9]{32}", str(native.get("checkpointId", "")))
                     or type(native.get("frontier")) is not dict or native["frontier"].get("checkpointId") != native["checkpointId"]
-                    or native["frontier"].get("phase") != "native-chat-finalization-boundary"
+                    or native["frontier"].get("phase") != "native-chat-finalization-boundary" and not _mini_visible_generation(native)
                     or native.get("status") not in ("suspended", "completed", "stopped")):
                 raise ValueError("ordinary Root has another actual finished execution selector")
             if native["status"] == "suspended":
                 binding = native.get("binding", {})
                 if (type(binding) is not dict or binding.get("mutable") != metadata.get("mutable_state")
-                        or "basicSource" not in binding and binding.get("substrate") != (metadata.get("substrate") or {}).get("persistence")):
+                        or "basicSource" not in binding and "miniSource" not in binding
+                            and binding.get("substrate") != (metadata.get("substrate") or {}).get("persistence")):
                     raise ValueError("ordinary capsule differs from its actual selected learned Root")
+                if "miniSource" in binding:
+                    from .mini_application_checkpoint import require_saved_mini_execution_source
+                    require_saved_mini_execution_source(metadata, binding)
                 if "basicSource" in binding:
                     from .basic_whole_brain_catalog import basic_catalog_data_digest
                     source = binding["basicSource"]
@@ -1088,6 +1144,149 @@ class ExecutionCheckpointStore:
             "checkpointId": value["checkpointId"], "manifestSha256": digest})
         return value
 
+    def _capture_generation(self, brain, context, cursor, phase, worker_state, journal, continuation,
+                            directory, identifier, activity_clock, compatibility, rng_owner, *, selected=None, cancelled=None):
+        binding_state = binding_state_for(brain, context["turn_id"], selected=selected)
+        binding = hashlib.sha256(canonical(binding_state)).hexdigest()
+        if "miniSource" in binding_state:
+            from .mini_application_checkpoint import require_saved_mini_execution_source
+            require_saved_mini_execution_source(self._read(self.engine / "brain.json") if selected is None else selected, binding_state)
+        connected_files = None
+        connected_best_work = None
+        if "connectedMiniSourceSha256" in binding_state:
+            if selected is None:
+                raise ValueError("Connected Mini execution must capture against its staged Root selection")
+            # The Root transaction already staged these exact immutable roles;
+            # there is no synthetic single dense core for the connected graph.
+            from .mini_connected_execution_selection import mini_connected_execution_neural_files
+            from .mini_connected_best_work import mini_connected_best_work_settings
+            connected_files = mini_connected_execution_neural_files(selected)
+            connected_best_work = mini_connected_best_work_settings(brain)
+        journal_receipt = journal.export_resume_state(directory / "diagnostic", binding_id=binding)
+        activity = {"context": {key: value for key, value in context.items() if key != "before_parameters"},
+            "cursor": cursor, "continuation": continuation, **rng_owner, "activityClock": activity_clock}
+        if connected_files is None:
+            writer = ExecutionStateWriter(directory, policy=self.policy)
+            payload = writer.encode(activity)
+        else:
+            from .mini_connected_cursor_paging import MiniConnectedCursorWriter
+            writer = MiniConnectedCursorWriter(directory, brain, cancelled=cancelled)
+            metadata_bytes = 65536 + 192 * sum(pager.status()["livePages"] for pager in writer.pagers)
+            with self.policy.reserve_ram(metadata_bytes, "Connected Mini paused working-page inventory"):
+                payload = writer.encode(activity)
+                writer.require_captured_pages()
+        frontier = {"checkpointId": identifier, "turnId": context["turn_id"], "inputSha256": context["input_sha256"],
+            "lastStreamSequence": worker_state["lastStreamSequence"], "sampledTokens": int(cursor.generated.shape[1]) - cursor.input_length,
+            "publishedTokens": cursor.emission_start - cursor.input_length,
+            "phase": getattr(cursor, "frontier_kind", "native-text-token-boundary"), "exactSupportedResume": True}
+        return {"format": self.format, "version": 2, "brainId": self.brain_id, "checkpointId": identifier,
+            "status": "suspended", "bindingId": binding, "binding": binding_state, "phase": phase, "frontier": frontier,
+            "minimumContextTokens": cursor.minimum_context_tokens(), "journal": journal_receipt, "files": writer.files,
+            "payload": payload, "worker": worker_state, "backend": str(brain.device), "runtimeCompatibility": compatibility,
+            **({"connectedMiniBestWork": connected_best_work} if connected_best_work is not None else {}),
+            "presentation": {"input": context["clean"], "publishedText": worker_state["publishedText"],
+                "actions": worker_state["actions"], "inputReceipt": context["admitted_input"]},
+            "neuralFiles": connected_files if connected_files is not None else
+                (_ordinary_neural_files(brain, binding_state) if "basicSource" in binding_state or "miniSource" in binding_state else
+                {name: {"sha256": file_digest(brain.engine_path / name), "bytes": (brain.engine_path / name).stat().st_size}
+                    for name in ("core.safetensors", "plasticity.safetensors")})}
+
+    def stage_mini_connected_generation(self, brain, context, cursor, *, phase, worker_state, journal, continuation, selected, cancelled=None):
+        """Write the immutable capsule for the mounted Root CAS, never a second active pointer."""
+        from .execution_compatibility import capture_execution_compatibility
+        from .execution_rng import capture_execution_rng
+        from .mini_connected_execution_selection import require_mini_connected_cursor_type
+        from .root_metadata_publication import _bound
+        from .ultra_state_store import _Directory
+
+        mount = getattr(brain, "_mini_connected_mount", None)
+        if (mount is None or self.brain_id != brain.brain_id or self.engine != brain.engine_path
+                or self.policy is not brain.resource_policy
+                or context.get("before_parameters") is not journal or continuation.get("phase") != phase
+                or worker_state.get("turnId") != context.get("turn_id")):
+            raise ValueError("Connected Mini token staging needs its exact original live cursor and checkpoint Store")
+        require_mini_connected_cursor_type(cursor, phase)
+        mount.require_owner()
+        clock = brain._owned_activity_clock()
+        if not clock.paused:
+            raise ValueError("Connected Mini token staging needs the original selected pause clock")
+        identifier = uuid.uuid4().hex
+        directory = self._root(create=True) / identifier
+        directory.mkdir(mode=0o700)
+        record = self._capture_generation(brain, context, cursor, phase, worker_state, journal, continuation,
+            directory, identifier, clock.snapshot(), capture_execution_compatibility(brain.device),
+            {"globalRng": capture_execution_rng(brain.device)}, selected=selected, cancelled=cancelled)
+        with self.policy.reserve_ram(3 * _bound(record) + 262144, "Connected Mini selected token frontier metadata"):
+            encoded = canonical(record)
+            self.policy.require_disk(len(encoded) + 65536, "Connected Mini selected token frontier manifest")
+            atomic_write_json(directory / ("m-" + hashlib.sha256(encoded).hexdigest() + ".json"), record)
+        for path in (directory / "diagnostic", directory, self.root):
+            with _Directory.root(path) as opened:
+                opened.fsync()
+        return record
+
+    def _save_mini_visible(self, brain, context, cursor, phase, worker_state, journal, continuation):
+        from .execution_compatibility import capture_execution_compatibility
+        from .execution_rng import capture_execution_rng
+        from .offload import NeuralStateResourcePause
+        from .root_metadata_publication import _bound, observe_root_metadata_publication
+        from .ultra_state_store import _Directory
+
+        if (self.brain_id != brain.brain_id or self.engine != brain.engine_path or _MINI_VISIBLE_STAGE.get() is not None
+                or context["before_parameters"] is not journal or continuation.get("phase") != phase
+                or phase not in ("single-pass", "selected-replay")):
+            raise ValueError("Mini pause needs the exact original admitted generation, journal and Store")
+        clock = brain._owned_activity_clock()
+        previously_paused = clock.paused
+        self._root(create=True)
+        identifier = uuid.uuid4().hex
+        directory = self.root / identifier
+        directory.mkdir(mode=0o700)
+        record = None
+        clock.pause()
+
+        def stage(metadata):
+            nonlocal record
+            if record is not None:
+                raise RuntimeError("Mini pause cannot stage the original frontier twice")
+            record = self._capture_generation(brain, context, cursor, phase, worker_state, journal, continuation,
+                directory, identifier, clock.snapshot(), capture_execution_compatibility(brain.device),
+                {"globalRng": capture_execution_rng(brain.device)}, selected=metadata)
+            if not _mini_visible_generation(record) or record["binding"]["mutable"] != metadata["mutable_state"]:
+                raise ValueError("Mini token cursor must name its staged learned generation")
+            policy = self.policy or brain.resource_policy
+            with policy.reserve_ram(3 * _bound(record) + 262144, "Mini selected token frontier metadata"):
+                encoded = canonical(record)
+                policy.require_disk(len(encoded) + 65536, "Mini selected token frontier manifest")
+                atomic_write_json(directory / ("m-" + hashlib.sha256(encoded).hexdigest() + ".json"), record)
+            for path in (directory / "diagnostic", directory, self.root):
+                with _Directory.root(path) as opened:
+                    opened.fsync()
+            return record
+
+        def acknowledge(proof):
+            if (proof.root is not brain or record is None or proof.metadata.get("native_execution") != record
+                    or proof.metadata.get("mutable_state") != record["binding"]["mutable"]):
+                raise ValueError("Mini pause and learned state were not selected by the same Root")
+            _sync_ordinary_root(proof)
+
+        with observe_root_metadata_publication(brain, acknowledge) as witness:
+            token = _MINI_VISIBLE_STAGE.set((brain, stage))
+            try:
+                brain.save()
+            finally:
+                _MINI_VISIBLE_STAGE.reset(token)
+                if witness.fate() in ("not-attempted", "old") and not previously_paused:
+                    clock.resume()
+            if witness.fate() != "selected" or not witness.acknowledged or record is None:
+                raise RuntimeError("Mini suspension did not select an actual durable token Root")
+        try:
+            self._publish(directory, record)  # derived; selection already happened in brain.json
+        except (OSError, NeuralStateResourcePause) as error:
+            if getattr(error, "retirement_owner", None) is not None:
+                raise
+        return record
+
     def save(self, brain, context, cursor, *, phase, worker_state, journal, continuation):
         if getattr(brain.config, "hardware_tier", None) == "ultra-workstation":
             from .ultra_execution_checkpoint import save_ultra_execution
@@ -1113,6 +1312,9 @@ class ExecutionCheckpointStore:
                 error.retirement_owner = publication.receipt or publication
                 error.checkpoint_committed = publication.root_selected
                 raise  # Unknown/new immutable evidence is never recursively deleted.
+        from .generation_cursor import NativeGenerationCursor
+        if getattr(brain, "_mini_native_host", None) is not None and type(cursor) is NativeGenerationCursor:
+            return self._save_mini_visible(brain, context, cursor, phase, worker_state, journal, continuation)
         self._root(create=True)
         identifier = uuid.uuid4().hex
         directory = self.root / identifier
@@ -1142,32 +1344,13 @@ class ExecutionCheckpointStore:
                 context["response_boundary_checksum"] = generation["metadata"]["parameterChecksum"]
             else:
                 brain.save()
-            binding = binding_for(brain, context["turn_id"])
-            journal_receipt = journal.export_resume_state(directory / "diagnostic", binding_id=binding)
-            values = {key: value for key, value in context.items() if key != "before_parameters"}
-            writer = ExecutionStateWriter(directory, policy=self.policy)
             if basic:
                 from .basic_execution_state import basic_private_rng_marker
                 rng_owner = {"privateRngOwner": basic_private_rng_marker(brain)}
             else:
                 rng_owner = {"globalRng": global_rng}
-            payload = writer.encode({"context": values, "cursor": cursor, "continuation": continuation,
-                **rng_owner, "activityClock": activity_clock})
-            sampled = int(cursor.generated.shape[1]) - cursor.input_length
-            published = cursor.emission_start - cursor.input_length
-            frontier = {"checkpointId": identifier, "turnId": context["turn_id"], "inputSha256": context["input_sha256"],
-                "lastStreamSequence": worker_state["lastStreamSequence"], "sampledTokens": sampled,
-                "publishedTokens": published, "phase": getattr(cursor, "frontier_kind", "native-text-token-boundary"), "exactSupportedResume": True}
-            presentation = {"input": context["clean"], "publishedText": worker_state["publishedText"],
-                "actions": worker_state["actions"], "inputReceipt": context["admitted_input"]}
-            result = {"format": self.format, "version": 2, "brainId": self.brain_id, "checkpointId": identifier,
-                "status": "suspended", "bindingId": binding, "binding": binding_state_for(brain, context["turn_id"]), "phase": phase, "frontier": frontier,
-                "minimumContextTokens": cursor.minimum_context_tokens(),
-                "journal": journal_receipt, "files": writer.files, "payload": payload, "worker": worker_state,
-                "presentation": presentation, "backend": str(brain.device), "runtimeCompatibility": compatibility,
-                "neuralFiles": _ordinary_neural_files(brain, binding_state_for(brain, context["turn_id"])) if basic else
-                    {name: {"sha256": file_digest(brain.engine_path / name), "bytes": (brain.engine_path / name).stat().st_size}
-                        for name in ("core.safetensors", "plasticity.safetensors")}}
+            result = self._capture_generation(brain, context, cursor, phase, worker_state, journal, continuation,
+                directory, identifier, activity_clock, compatibility, rng_owner)
             self._publish(directory, result)
             committed = True
             return result
@@ -1179,7 +1362,8 @@ class ExecutionCheckpointStore:
                 if not previously_paused:
                     clock.resume()
 
-    def restore(self, brain, expected_id, *, _ultra_inherited_binding=None, _standard_inherited_source=None):
+    def restore(self, brain, expected_id, *, _ultra_inherited_binding=None, _standard_inherited_source=None,
+                _prepare_connected_mini_resume=None, _prepare_solo_mini_resume_append=None):
         value = self.current(expected_id)
         if _ultra_inherited_binding is None:
             expected_binding = binding_for(brain, value["frontier"]["turnId"])
@@ -1200,6 +1384,16 @@ class ExecutionCheckpointStore:
         if value["backend"] != str(brain.device):
             raise ValueError("exact native continuation requires its recorded compute backend")
         self.require_supported_frontier(value)
+        if _mini_visible_generation(value):
+            # Before live state can advance, restore an omitted derived
+            # pointer from the exact (already verified) authoritative Root.
+            selected = self._read(self.engine / "brain.json").get("native_execution")
+            pointer = self.root / "active.json"
+            expected = {"brainId": self.brain_id, "checkpointId": expected_id,
+                "manifestSha256": hashlib.sha256(canonical(value)).hexdigest()}
+            if (selected is not None and same_execution_source(selected, value)
+                    and (not pointer.exists() or self._read(pointer) != expected)):
+                self._publish(self.root / expected_id, value)
         if _standard_inherited_source is not None:
             from .connected_execution_owner import StandardInheritedSourceBinding
             if type(_standard_inherited_source) is not StandardInheritedSourceBinding or _ultra_inherited_binding is not None:
@@ -1213,11 +1407,27 @@ class ExecutionCheckpointStore:
                 source_permit = _FinalizationRestoreSourcePermit(_FINALIZATION_SOURCE_KEY, self, brain, value)
                 source_scope = prepare_restore_source(source_permit)
             options = {} if source_scope is None else {"_finalization_source": source_scope}
-            if value.get("version") == 3 and torch.device(brain.device).type != "cpu":
+            if "connectedMiniSourceSha256" in value.get("binding", {}):
+                from .mini_connected_cursor_paging import MiniConnectedCursorReader
+                if options or _ultra_inherited_binding is not None or _standard_inherited_source is not None:
+                    raise ValueError("Connected Mini cursor cannot borrow a different restore authority")
+                if (_prepare_connected_mini_resume is not None and value["phase"] == "single-pass"
+                        and value["frontier"]["phase"] == "native-text-token-boundary"):
+                    # Existing CPU qualification or a warm device decision
+                    # needs the exact quiescent source before page restoration.
+                    # This caller-owned optimization cannot replace the reader,
+                    # saved manifest, cache or the original continuation below.
+                    _prepare_connected_mini_resume(value)
+                reader = MiniConnectedCursorReader(directory, value["files"], brain)
+            elif value.get("version") == 3 and torch.device(brain.device).type != "cpu":
                 from .ultra_execution_tensor_reader import UltraExecutionStateReader
                 reader = UltraExecutionStateReader(directory, value["files"], brain=brain,
                     pager=brain.working_attention_pager, device=brain.device, policy=self.policy, **options)
             else:
+                if (_prepare_solo_mini_resume_append is not None and not options
+                        and _ultra_inherited_binding is None and _standard_inherited_source is None
+                        and _mini_visible_generation(value) and value["phase"] == "single-pass"):
+                    _prepare_solo_mini_resume_append(value)
                 reader = ExecutionStateReader(directory, value["files"], pager=brain.working_attention_pager,
                     device=brain.device, policy=self.policy, **options)
             if source_scope is not None: source_scope.attach_reader(reader)
@@ -1315,6 +1525,17 @@ class ExecutionCheckpointStore:
         else:
             from .execution_compatibility import require_execution_compatibility
             require_execution_compatibility(value.get("runtimeCompatibility"), value["backend"])
+        binding = value.get("binding")
+        if type(binding) is dict and "connectedMiniSourceSha256" in binding:
+            from .mini_connected_execution_selection import mini_connected_execution_runtime_sha256
+            from .mini_connected_best_work import require_mini_connected_best_work
+            # A satisfying manifest supplied by a caller is not authority:
+            # `current` re-authenticates the actually selected Root + file.
+            if (self.current(value["checkpointId"]) != value
+                    or binding.get("connectedMiniRuntimeSha256") != mini_connected_execution_runtime_sha256()):
+                raise ValueError("Connected Mini continuation changed its selected Root or exact runtime")
+            require_mini_connected_best_work(value.get("connectedMiniBestWork"))
+            return value
         payload = value.get("payload")
         if not isinstance(payload, dict) or payload.get("kind") != "map" or not isinstance(payload.get("entries"), list):
             raise ValueError("exact continuation has no closed activity payload")
@@ -1330,6 +1551,15 @@ class ExecutionCheckpointStore:
         if not parsed.paused:
             raise ValueError("saved execution activity clock must be paused")
         metadata = self._read(self.engine / "brain.json")
+        binding = value.get("binding")
+        if "mini_application_checkpoint" in metadata or isinstance(binding, dict) and "miniSource" in binding:
+            from .mini_application_checkpoint import mini_execution_runtime_sha256, require_saved_mini_execution_source
+            require_saved_mini_execution_source(metadata, binding)
+            if binding.get("miniRuntimeSha256") != mini_execution_runtime_sha256():
+                raise ValueError("Mini continuation runtime changed from its recorded LittleBit sources")
+            if (binding.get("turnId") != value["frontier"]["turnId"]
+                    or hashlib.sha256(canonical(binding)).hexdigest() != value["bindingId"]):
+                raise ValueError("Mini continuation lost its exact suspended binding")
         if value["version"] == 2 and value["frontier"]["phase"] == "native-chat-finalization-boundary":
             selected = metadata.get("native_execution")
             if (type(selected) is not dict or selected.get("status") != "suspended" or not same_execution_source(selected, value)):
@@ -1340,6 +1570,8 @@ class ExecutionCheckpointStore:
 
     def update_worker(self, expected_id, worker_state):
         value = self.current(expected_id)
+        if value.get("binding", {}).get("connectedMiniSourceSha256") is not None:
+            raise ValueError("Connected Mini cursor updates must be selected by its original Root")
         if value["status"] != "suspended" or worker_state.get("turnId") != value["frontier"]["turnId"]:
             raise ValueError("observation update does not own a suspended turn")
         value = {**value, "worker": worker_state}
@@ -1347,6 +1579,8 @@ class ExecutionCheckpointStore:
 
     def finish(self, expected_id, *, turn_id, stopped=False):
         value = self.current(expected_id)
+        if value.get("binding", {}).get("connectedMiniSourceSha256") is not None:
+            raise ValueError("Connected Mini cursor completion must be selected by its original Root")
         if value["frontier"]["turnId"] != turn_id:
             raise ValueError("native completion does not own this suspended turn")
         if value["status"] != "suspended":

@@ -360,7 +360,7 @@ def encode_mp4_file(value, *, directory, policy, executable, fps=8, audio=None, 
 def payload_sha256(payload): return payload.sha256 if isinstance(payload, EncodedMediaFile) else hashlib.sha256(payload).hexdigest()
 
 
-def existing_media_sha256(path):
+def existing_media_sha256(path, *, cancelled=None):
     path = Path(path); before = path.lstat()
     if not stat.S_ISREG(before.st_mode): raise RuntimeError("media artifact must remain a regular file")
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -370,6 +370,9 @@ def existing_media_sha256(path):
         if key(opened) != key(before): raise RuntimeError("media artifact changed before checksum")
         digest = hashlib.sha256()
         while True:
+            if cancelled is not None and cancelled():
+                from .modalities import ModalityGenerationCancelled
+                raise ModalityGenerationCancelled("retained media verification was cancelled")
             block = os.read(descriptor, IO_BYTES)
             if not block: break
             digest.update(block)

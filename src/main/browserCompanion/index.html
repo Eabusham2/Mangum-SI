@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Omni AGI Studio · Companion</title>
+  <link rel="stylesheet" href="/companion/style.css">
+  <script type="module" src="/companion/client.js"></script>
+</head>
+<body>
+  <main>
+    <header><h1>Omni AGI Studio</h1><p>Browser companion</p></header>
+    <p id="status" role="status" aria-live="polite">Pair with the Studio host to continue.</p>
+    <section id="pair-panel" aria-labelledby="pair-title">
+      <h2 id="pair-title">Pair with Studio</h2>
+      <form id="pair">
+        <label>One-time code <input id="pair-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+        <button type="submit">Pair</button>
+      </form>
+    </section>
+    <div id="workspace" hidden>
+      <nav aria-label="Brain selection">
+        <label>Brain <select id="brains"></select></label>
+        <button type="button" id="refresh">Refresh</button>
+        <button type="button" id="disconnect">Disconnect</button>
+      </nav>
+      <section id="conversation">
+        <h2>Conversation</h2>
+        <button type="button" id="earlier" hidden>Load earlier</button>
+        <ol id="history" aria-label="Messages"></ol>
+        <p id="reply" hidden></p>
+        <details id="best-work" hidden>
+          <summary id="branch-status">Best Work</summary>
+          <form id="steer">
+            <label>Best Work branch <select id="branches"></select></label>
+            <label>Steering direction <input id="direction" maxlength="4096" required></label>
+            <button type="submit" id="steer-button">Steer Best Work</button>
+          </form>
+          <p id="branch-draft" class="draft" hidden></p>
+        </details>
+        <form id="chat">
+          <label>Message <textarea id="message" required rows="3"></textarea></label>
+          <button type="submit" id="send">Send</button>
+          <button type="button" id="enqueue" hidden>Queue message</button>
+          <button type="button" id="steer-reply" hidden>Steer reply with draft</button>
+          <button type="button" id="stop" disabled>Stop reply</button>
+          <button type="button" id="pause" disabled>Pause reply</button>
+          <button type="button" id="resume">Resume saved reply</button>
+        </form>
+        <div class="voice-conversation">
+          <button type="button" id="start-voice-conversation">Start voice conversation</button>
+          <label class="check"><input type="checkbox" id="hands-free-voice"> Hands-free interrupt</label>
+          <button type="button" id="end-voice-conversation" hidden>End voice conversation</button>
+          <button type="button" id="continue-voice-conversation" hidden>Listen again</button>
+          <button type="button" id="interrupt-voice-playback" hidden>Interrupt playback</button>
+          <p id="voice-conversation-status" aria-live="polite"></p>
+        </div>
+        <ul id="queued-messages" aria-label="Queued messages"></ul>
+        <button type="button" id="send-queued" hidden>Send next queued message</button>
+        <form id="attach">
+          <label>Task-only file <input id="attachment-file" type="file" required></label>
+          <button type="submit">Attach to next message</button>
+        </form>
+        <ul id="task-files" aria-label="Pending task files"></ul>
+        <details>
+          <summary>Live observation</summary>
+          <p>Send frames continuously to Studio’s temporary working memory. This does not train or attach a file.</p>
+          <button type="button" id="start-live-camera">Share camera live</button>
+          <button type="button" id="start-live-microphone">Share microphone live</button>
+          <button type="button" id="start-live-screen">Share screen live</button>
+          <button type="button" id="stop-live" disabled>End live observation</button>
+          <p id="live-input-status" aria-live="polite"></p>
+          <video id="live-input-video" muted playsinline hidden></video>
+        </details>
+        <details>
+          <summary>Capture media</summary>
+          <p>Record a short clip locally. Review it before attaching it to your next message.</p>
+          <button type="button" id="record-microphone">Record microphone</button>
+          <button type="button" id="record-camera">Record camera</button>
+          <button type="button" id="record-screen">Record screen</button>
+          <button type="button" id="stop-capture" disabled>Stop capture</button>
+          <button type="button" id="discard-capture" disabled>Discard capture</button>
+          <audio id="audio-preview" controls hidden></audio>
+          <video id="video-preview" controls playsinline hidden></video>
+          <button type="button" id="attach-capture" disabled>Attach capture</button>
+        </details>
+        <details>
+          <summary>Tool approvals</summary>
+          <button type="button" id="list-reviews">Find pending tool reviews</button>
+          <ul id="tool-reviews"></ul>
+        </details>
+        <details>
+          <summary>Questions</summary>
+          <button type="button" id="list-questions">Find pending questions</button>
+          <ul id="questions"></ul>
+        </details>
+      </section>
+      <details>
+        <summary>Saved generated media</summary>
+        <button type="button" id="review-gallery">Review generated media</button>
+        <button type="button" id="next-gallery" hidden>Next media page</button>
+        <p id="gallery-status" aria-live="polite"></p>
+        <ul id="gallery-rows"></ul>
+        <div id="gallery-preview"></div>
+      </details>
+      <section>
+        <h2>Brain controls</h2>
+        <button type="button" id="load">Load</button>
+        <button type="button" id="unload">Unload</button>
+        <label>Backup type <select id="backup-mode">
+          <option value="current">Current backup</option>
+          <option value="origin">Original backup</option>
+          <option value="private-archive">Private archive with Recovery Points</option>
+        </select></label>
+        <button type="button" id="export">Download backup</button>
+        <form id="learn">
+          <label>Learn from a file <input id="learn-file" type="file" required></label>
+          <button type="submit">Send to Learn</button>
+        </form>
+        <form id="import">
+          <label>Import a backup <input id="import-file" type="file" accept=".omni" required></label>
+          <button type="submit">Import on Studio</button>
+        </form>
+      </section>
+      <details>
+        <summary>Brain settings</summary>
+        <button type="button" id="review-brain-settings">Review brain settings</button>
+        <fieldset id="brain-settings" hidden aria-label="Reviewed brain settings"></fieldset>
+      </details>
+      <details>
+        <summary>Plugins and tool permissions</summary>
+        <button type="button" id="review-companion-access">Review plugins and tool permissions</button>
+        <fieldset id="companion-access" hidden aria-label="Plugins and tool permissions"></fieldset>
+      </details>
+      <details>
+        <summary>RAM and context</summary>
+        <button type="button" id="review-resources">Review RAM and context</button>
+        <form id="resources" hidden>
+          <label>RAM mode <select id="ram-mode"><option value="auto">Auto</option><option value="manual">Manual</option></select></label>
+          <label id="ram-percent-field" hidden>RAM share (%) <input id="ram-percent" type="number" min="30" max="100"></label>
+          <label>Context tokens <input id="context-tokens" type="number" min="8" required></label>
+          <button type="submit">Apply allocation</button>
+        </form>
+      </details>
+      <details>
+        <summary>Accelerator allocation</summary>
+        <button type="button" id="review-accelerators">Review accelerator allocation</button>
+        <div id="accelerators"></div>
+      </details>
+      <details>
+        <summary>Recovery points and Brain Map</summary>
+        <button type="button" id="list-recovery">Find recovery points</button>
+        <ul id="recovery-points"></ul>
+        <form id="create-recovery">
+          <label>Recovery point label <input id="recovery-label" maxlength="120"></label>
+          <button type="submit">Save recovery point</button>
+        </form>
+        <button type="button" id="brain-map">Read saved Brain Map</button>
+        <button type="button" id="map-more" hidden>Next map page</button>
+        <ul id="map-records"></ul>
+      </details>
+      <details>
+        <summary>Training &amp; Evolution</summary>
+        <button type="button" id="evolution-refresh">Review saved improvement runs</button>
+        <button type="button" id="nap">Run Nap on Studio</button>
+        <form id="evolution-start">
+          <label>Improvement objective <input id="evolution-objective" maxlength="4000" required></label>
+          <label>Plain-text examples <textarea id="evolution-text" rows="3" maxlength="32768"></textarea></label>
+          <button type="submit">Start improvement run</button>
+        </form>
+        <ul id="evolution-runs"></ul>
+      </details>
+      <details>
+        <summary>Agents &amp; native forks</summary>
+        <p>Queue work on an existing native fork, or review a separate learned-state merge into this brain. Helper starts and tool approvals stay in Studio.</p>
+        <button type="button" id="agent-refresh">Refresh agent status</button>
+        <p id="agent-note"></p>
+        <h3>Native forks</h3>
+        <ul id="agent-forks" aria-label="Native forks"></ul>
+        <form id="agent-create" hidden>
+          <label>Native fork name <input id="agent-fork-name" maxlength="120" required></label>
+          <button type="submit">Review &amp; create fork</button>
+          <small>Creates a saved, unloaded fork. No task starts.</small>
+        </form>
+        <form id="agent-message" hidden>
+          <label>Native fork for task <select id="agent-child" required></select></label>
+          <label>Fork task instructions <textarea id="agent-text" maxlength="4096" rows="3" required></textarea></label>
+          <button type="submit">Review &amp; queue task</button>
+          <small>The task can load and run the selected fork when its allocation is ready. It does not merge learned state.</small>
+        </form>
+        <h3>Recent native jobs</h3>
+        <ul id="agent-jobs" aria-label="Native agent jobs"></ul>
+        <h3>Recent external helpers</h3>
+        <ul id="agent-helpers" aria-label="External helpers"></ul>
+      </details>
+      <details>
+        <summary>Build and Merge</summary>
+        <button type="button" id="review-build-files">Review selected Build files</button>
+        <form id="stage-build">
+          <label>Initial learning files <input id="build-files" type="file" multiple required></label>
+          <button type="submit">Add files to this Build</button>
+        </form>
+        <ul id="build-selections" aria-label="Selected Build files"></ul>
+        <form id="build">
+          <label>Brain name <input id="build-name" maxlength="120" required></label>
+          <label>Architecture <select id="architecture" aria-label="Architecture"><option value="mini">Mini</option><option value="basic">Basic</option><option value="standard">Standard</option><option value="ultra" selected>Ultra</option></select></label>
+          <label id="bpw-field" hidden>Mini BPW <select id="mini-bpw"><option>0.10</option><option selected>0.30</option><option>0.55</option></select></label>
+          <label class="check"><input id="personalized" type="checkbox" checked> Personalized</label>
+          <button type="submit">Build on Studio</button>
+        </form>
+        <form id="merge">
+          <label>Merged brain name <input id="merge-name" maxlength="120" required></label>
+          <label>Parents <select id="parents" multiple size="3" required></select></label>
+          <button type="submit">Merge on Studio</button>
+        </form>
+        <button type="button" id="review-merge-operations">Review saved Merge operations</button>
+        <ul id="merge-operations" aria-label="Saved merge operations"></ul>
+      </details>
+    </div>
+  </main>
+</body>
+</html>

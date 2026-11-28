@@ -1,5 +1,6 @@
 param(
-  [string]$Python = "python"
+  [string]$Python = "python",
+  [string]$NativeArm64DependencyReceipt = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,6 +9,8 @@ $Worker = Join-Path $RepoRoot "engine\\worker.py"
 $DistRoot = Join-Path $RepoRoot "engine-dist"
 $WorkRoot = Join-Path $RepoRoot ".engine-build"
 $LockInstaller = Join-Path $RepoRoot "scripts\install-engine-lock.py"
+$MiniCudaBuilder = Join-Path $RepoRoot "scripts\build-mini-cuda-kernel.py"
+$EngineBuildProfile = if ($env:OMNI_ENGINE_BUILD_PROFILE) { $env:OMNI_ENGINE_BUILD_PROFILE } else { "default" }
 
 if (-not (Test-Path $Worker)) {
   throw "OmniCortex worker not found at $Worker"
@@ -17,14 +20,33 @@ if (-not (Test-Path $LockInstaller)) {
   throw "Engine dependency lock installer not found at $LockInstaller"
 }
 
-if ($env:OMNI_SKIP_BUILD_DEPENDENCY_INSTALL -eq "1") {
-  & $Python $LockInstaller --verify-only
+$MiniCudaVerifyOptions = @("--expect-absent")
+if ($EngineBuildProfile -ceq "cuda128") {
+  if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne "X64") {
+    throw "The cuda128 worker build requires a native Windows x64 host."
+  }
+  & $Python $MiniCudaBuilder --check-toolkit "12.8"
+  if ($LASTEXITCODE -ne 0) { throw "The cuda128 worker requires the CUDA Toolkit 12.8 nvcc compiler." }
+  $MiniCudaVerifyOptions = @("--require-toolkit", "12.8")
+} elseif ($EngineBuildProfile -cne "default") {
+  throw "OMNI_ENGINE_BUILD_PROFILE must be default or cuda128."
+}
+
+if ($NativeArm64DependencyReceipt) {
+  if ($EngineBuildProfile -cne "default") { throw "Native ARM64 candidate freeze and a release worker profile cannot be combined." }
+  & $Python -I (Join-Path $RepoRoot "scripts\build-windows-arm64-frozen-candidate.py") `
+    --verify-scratch --dependency-receipt $NativeArm64DependencyReceipt
+  if ($LASTEXITCODE -ne 0) { throw "The isolated native ARM64 runtime and source snapshot did not qualify." }
+  $env:OMNI_BUILD_WINDOWS_ARM64_FROZEN_CANDIDATE = "1"
+}
+elseif ($env:OMNI_SKIP_BUILD_DEPENDENCY_INSTALL -eq "1") {
+  & $Python $LockInstaller --profile $EngineBuildProfile --verify-only
   if ($LASTEXITCODE -ne 0) {
     throw "The existing Python environment does not match the reviewed engine release lock."
   }
 }
 else {
-  & $Python $LockInstaller
+  & $Python $LockInstaller --profile $EngineBuildProfile
   if ($LASTEXITCODE -ne 0) {
     throw "Installing the reviewed engine release lock failed with exit code $LASTEXITCODE"
   }
@@ -40,16 +62,27 @@ if ($LASTEXITCODE -ne 0) { throw "Basic CPU ABI3/4/5/6 kernel build failed" }
 if ($LASTEXITCODE -ne 0) { throw "Foreign Basic vision artifact staging check failed" }
 & $Python (Join-Path $RepoRoot "scripts\build-basic-cpu-worker-kernel.py") --engine-build --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
 if ($LASTEXITCODE -ne 0) { throw "Foreign Basic CPU worker artifact staging check failed" }
+& $Python (Join-Path $RepoRoot "scripts\build-mini-native-kernels.py") --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
+if ($LASTEXITCODE -ne 0) { throw "Mini LittleBit CPU kernel build failed" }
 & $Python (Join-Path $RepoRoot "scripts\build-packed-device-kernels.py") --if-available
 if ($LASTEXITCODE -ne 0) { throw "Optional packed device kernel build failed" }
-& $Python (Join-Path $RepoRoot "scripts\build-packed-vulkan-kernels.py") --if-available
-if ($LASTEXITCODE -ne 0) { throw "Optional packed Vulkan kernel build failed" }
+$VulkanBuildArguments = if ($NativeArm64DependencyReceipt -or $env:GITHUB_ACTIONS -ceq "true") { @() } else { @("--if-available") }
+& $Python (Join-Path $RepoRoot "scripts\build-packed-vulkan-kernels.py") @VulkanBuildArguments
+if ($LASTEXITCODE -ne 0) { throw "Packed Vulkan kernel build failed" }
 
 if (Test-Path $DistRoot) {
   Remove-Item -Recurse -Force $DistRoot
 }
 if (Test-Path $WorkRoot) {
   Remove-Item -Recurse -Force $WorkRoot
+}
+$MiniCudaStage = Join-Path $WorkRoot "mini-cuda-artifact"
+$MiniCudaData = @()
+if ($EngineBuildProfile -ceq "cuda128") {
+  & $Python $MiniCudaBuilder --require-toolkit "12.8" --output-directory $MiniCudaStage
+  if ($LASTEXITCODE -ne 0) { throw "The selected Mini CUDA kernel build failed" }
+  # Keep the exact compiler bytes; this optional library is digest-bound.
+  $MiniCudaData = @("--add-data", "$MiniCudaStage;omni_core/native")
 }
 
 # Classify the actual Windows frozen stdio boundary before the large neural
@@ -105,6 +138,7 @@ Write-Host "Checking frozen Windows stdio transport (no neural runtime)."
   --collect-all referencing `
   --collect-all attrs `
   --collect-all rpds `
+  @MiniCudaData `
   $Worker
 if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller failed with exit code $LASTEXITCODE"
@@ -115,6 +149,12 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
   throw "Packaged worker source-contract verification failed with exit code $LASTEXITCODE"
 }
+
+& $Python (Join-Path $RepoRoot "scripts\build-mini-native-kernels.py") --verify-worker-root (Join-Path $DistRoot "omni-engine")
+if ($LASTEXITCODE -ne 0) { throw "Packaged Mini LittleBit CPU kernel verification failed" }
+& $Python $MiniCudaBuilder `
+  --verify-worker-root (Join-Path $DistRoot "omni-engine") --staged-directory $MiniCudaStage @MiniCudaVerifyOptions
+if ($LASTEXITCODE -ne 0) { throw "Packaged Mini CUDA artifact receipt verification failed" }
 
 # Keep imageio-ffmpeg's BSD wrapper, but do not convey the separately licensed
 # wheel-provided FFmpeg executable without complete corresponding source and

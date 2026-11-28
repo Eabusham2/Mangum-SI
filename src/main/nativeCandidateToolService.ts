@@ -4,6 +4,7 @@ import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import type { AwaitNativeCandidateReplyCommit } from "./learningExecutionContext";
 import type { InstanceRuntimeReplacement } from "./instanceLifecycleController";
 import { nativeEvolutionJobRetained, registerNativeEvolutionAuthority } from "./nativeEvolutionAuthority";
+import { UnlearningSourceAdmission, type ConnectedMiniRecallGrant } from "./unlearningSourceAdmission";
 import {
   nativeCandidateArgumentsJson,
   nativeCandidateToolRequest,
@@ -39,6 +40,7 @@ interface LiveJob {
   awaitReplyCommit?: AwaitNativeCandidateReplyCommit;
   pendingReassessment?: string;
   pendingInstallation?: () => Promise<unknown>;
+  privateMiniRecall?: ConnectedMiniRecallGrant;
 }
 const pendingStates = new Set<NativeCandidateToolState>(["queued", "waiting-load", "waiting-boundary", "running", "stopping"]);
 const identityPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -62,7 +64,8 @@ export class NativeCandidateToolService {
   constructor(private readonly dependencies: NativeCandidateToolDependencies) {}
 
   async execute(brainId: string, action: string, args: Record<string, unknown>, requestId: string,
-    signal: AbortSignal, authority?: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit): Promise<NativeCandidateToolJob> {
+    signal: AbortSignal, authority?: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit,
+    miniRecall?: ConnectedMiniRecallGrant): Promise<NativeCandidateToolJob> {
     identity(brainId, "native candidate owner"); identity(requestId, "native candidate request");
     if (!authority) throw new Error("Native candidate tools require the current main-owned permission/origin scope.");
     if (this.closed) throw new Error("Native candidate tools are shutting down.");
@@ -91,6 +94,16 @@ export class NativeCandidateToolService {
     // Validate and copy before the first admission await. The persisted hash
     // binds exact semantic operands, not mutable caller-owned objects.
     const request = nativeCandidateToolRequest(brainId, raw);
+    if (miniRecall) {
+      const { operand, admission } = miniRecall;
+      if (!(admission instanceof UnlearningSourceAdmission) || request.candidateKind !== "weights" ||
+          request.weightPatch?.format !== "omni-mini-factor-patch" || !request.weightPatch.target.startsWith("mini.region.") ||
+          request.provenance?.source !== "private-native-unlearning" || request.provenance.targetSha256 !== operand.targetSha256 ||
+          typeof operand.topic !== "string" || !operand.topic.trim() || operand.topic.includes("\0") ||
+          request.provenance.privateRecallTopicSha256 !== hash(operand.topic))
+        throw new Error("Connected Mini forgetting needs its actual private recall grant and inspected factor proposal.");
+      miniRecall = Object.freeze({ admission, operand: Object.freeze({ ...operand }) });
+    }
     const sha = hash(nativeCandidateArgumentsJson({ brainId, arguments: raw }));
     const key = `${brainId}\0${requestId}`;
     const previous = this.requestTails.get(key);
@@ -98,7 +111,7 @@ export class NativeCandidateToolService {
       if (previous.sha !== sha) throw new Error("The concurrent native request changed operands.");
       return previous.promise;
     }
-    const promise = this.propose(brainId, requestId, sha, raw, request, signal, authority, awaitReplyCommit).finally(() => {
+    const promise = this.propose(brainId, requestId, sha, raw, request, signal, authority, awaitReplyCommit, miniRecall).finally(() => {
       if (this.requestTails.get(key)?.promise === promise) this.requestTails.delete(key);
     });
     this.requestTails.set(key, { sha, promise });
@@ -107,7 +120,7 @@ export class NativeCandidateToolService {
 
   private async propose(brainId: string, requestId: string, requestSha256: string, raw: Record<string, unknown>,
     request: ReturnType<typeof nativeCandidateToolRequest>, signal: AbortSignal,
-    source: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit): Promise<NativeCandidateToolJob> {
+    source: HostActionOriginAuthority, awaitReplyCommit?: AwaitNativeCandidateReplyCommit, privateMiniRecall?: ConnectedMiniRecallGrant): Promise<NativeCandidateToolJob> {
     const original = { revision: source.revision, signal: source.signal, assertCurrent: source.assertCurrent };
     const retained = await this.dependencies.controller.nativeToolJobForRequest(brainId, requestId);
     if (retained) {
@@ -145,7 +158,7 @@ export class NativeCandidateToolService {
       await baseGuard();
       const saved = await this.dependencies.controller.putNativeToolJob(brainId, job);
       if (saved.id !== id) { dispose(); return this.retireWithoutGrant(brainId, saved); }
-      const live: LiveJob = { job: saved, controller: control, dispose, controllerStarted: false, awaitReplyCommit,
+      const live: LiveJob = { job: saved, controller: control, dispose, controllerStarted: false, awaitReplyCommit, privateMiniRecall,
         authority: { revision: original.revision, signal: control.signal, assertCurrent: async () => {
           await baseGuard();
           if (this.live.get(id) !== live) throw new Error("The native proposal no longer owns its deferred operation.");
@@ -199,6 +212,7 @@ export class NativeCandidateToolService {
     const work = this.run(live).finally(() => {
       if (live.work === work) delete live.work;
       if (!["waiting-load", "waiting-boundary"].includes(live.job.state) && !live.stopWork) {
+        delete live.privateMiniRecall;
         live.dispose(); if (this.live.get(live.job.id) === live) this.live.delete(live.job.id);
       }
     });
@@ -223,6 +237,7 @@ export class NativeCandidateToolService {
         live.controllerStarted = true;
         const run = await this.dependencies.controller.startAuthorized(structuredClone(live.job.request), {
           authority: live.authority,
+          privateMiniRecall: live.privateMiniRecall,
           onRunCreated: async (runId, candidateId) => { await this.update(live, { runId, candidateId }); },
           deferReassessment: async event => {
             live.pendingReassessment = event.parentCandidateId;

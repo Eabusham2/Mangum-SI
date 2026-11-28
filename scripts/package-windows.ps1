@@ -14,6 +14,9 @@ if ($HostArch -ne $Arch) {
     "The worker follows the architecture of the selected Python runtime. Current host: $HostArch."
   )
 }
+if ($env:OMNI_ENGINE_BUILD_PROFILE -ceq "cuda128" -and ($Arch -ne "x64" -or $SkipBuild.IsPresent)) {
+  throw "Packaging the cuda128 profile requires a fresh worker build on native Windows x64."
+}
 
 Push-Location $RepoRoot
 try {

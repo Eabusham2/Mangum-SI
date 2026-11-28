@@ -116,9 +116,9 @@ describe("complete sandbox-compatible Studio preload entry", () => {
     expect(api).toBeDefined();
     const notified = vi.fn();
     const disconnect = api!.onChanged(notified);
-    await api!.get(); await api!.check(); await api!.download(); await api!.install(); await api!.setAutomatic(false);
+    await api!.get(); await api!.check(); await api!.download(); await api!.install(); await api!.savePackage(); await api!.setAutomatic(false);
     expect(local.invoke.mock.calls).toEqual([[IPC.desktopUpdates.get], [IPC.desktopUpdates.check],
-      [IPC.desktopUpdates.download], [IPC.desktopUpdates.install], [IPC.desktopUpdates.setAutomatic, false]]);
+      [IPC.desktopUpdates.download], [IPC.desktopUpdates.install], [IPC.desktopUpdates.savePackage], [IPC.desktopUpdates.setAutomatic, false]]);
     const state = { currentVersion: "2.0.0", automatic: false, phase: "current" };
     local.emit(IPC.desktopUpdates.changed, state);
     expect(notified).toHaveBeenCalledExactlyOnceWith(state);

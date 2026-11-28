@@ -61,15 +61,17 @@ def _file_sha(path, cancelled=None):
     return digest.hexdigest()
 
 
-def load_registered_geometry_holdouts(engine_path, *, cancelled=None):
-    engine = Path(engine_path).resolve()
-    metadata = read_json(engine / "brain.json")
-    reference = metadata.get("geometry_holdout_registration")
+def _geometry_reference(reference):
     if (not isinstance(reference, dict) or set(reference) != {"format", "formatVersion", "manifestPath", "manifestSha256"}
         or reference["format"] != "omni-geometry-holdout-registration" or type(reference["formatVersion"]) is not int
         or reference["formatVersion"] != 1 or reference["manifestPath"] != "evaluation/geometry-holdouts.json"
         or not _sha(reference["manifestSha256"])):
         raise ValueError("geometry requires a protected saved-instance real-data holdout registration")
+    return reference
+
+
+def _load_geometry_registration(engine, reference, *, cancelled=None):
+    reference = _geometry_reference(reference)
     path = _registered_file(engine, reference["manifestPath"])
     if _file_sha(path, cancelled) != reference["manifestSha256"]:
         raise ValueError("registered geometry holdout manifest hash changed")
@@ -104,12 +106,26 @@ def load_registered_geometry_holdouts(engine_path, *, cancelled=None):
         "root": str(engine), "registeredDataVerified": True}
 
 
+def load_registered_geometry_holdouts(engine_path, *, cancelled=None):
+    engine = Path(engine_path).resolve()
+    metadata = read_json(engine / "brain.json")
+    return _load_geometry_registration(engine, metadata.get("geometry_holdout_registration"), cancelled=cancelled)
+
+
 def register_geometry_holdouts(brain, declarations, *, cancelled=None):
     """Explicit selected real data only; no generated fallback or hidden split."""
+    return _write_geometry_registration(brain, declarations, cancelled=cancelled)
+
+
+def _write_geometry_registration(brain, declarations, *, cancelled=None, private_engine=None):
+    """The same stock preparation, optionally under a fresh unselected cohort."""
     if not isinstance(declarations, dict) or set(declarations) != {"token", "modality", "tool"}:
         raise ValueError("geometry holdouts require token/modality/tool source declarations")
-    engine, categories, owned, leases = Path(brain.engine_path), {}, [], []
+    engine, categories, owned, leases = Path(brain.engine_path if private_engine is None else private_engine), {}, [], []
     evaluation = engine / "evaluation"
+    if private_engine is not None and (not engine.is_absolute() or engine.is_symlink() or engine.resolve(strict=True) != engine
+            or not engine.is_dir() or os.path.lexists(evaluation)):
+        raise ValueError("private geometry registration needs a fresh actual evaluation cohort")
     for directory in (evaluation, evaluation / "data"):
         if directory.is_symlink(): raise ValueError("geometry owned directory is a symlink")
         directory.mkdir(parents=True, exist_ok=True)
@@ -165,17 +181,21 @@ def register_geometry_holdouts(brain, declarations, *, cancelled=None):
         reference = {"format": "omni-geometry-holdout-registration", "formatVersion": 1,
             "manifestPath": "evaluation/geometry-holdouts.json", "manifestSha256": _file_sha(staged)}
         os.replace(staged, manifest); installed = True
-        brain.geometry_holdout_registration = reference
-        brain.save()
-        if read_json(engine / "brain.json").get("geometry_holdout_registration") != reference:
-            raise ValueError("saved instance did not persist its protected holdout registration")
+        if private_engine is None:
+            brain.geometry_holdout_registration = reference
+            brain.save()
+            if read_json(engine / "brain.json").get("geometry_holdout_registration") != reference:
+                raise ValueError("saved instance did not persist its protected holdout registration")
         manifest_lease.commit(path=manifest)
+        if private_engine is not None:
+            return reference, _load_geometry_registration(engine, reference, cancelled=cancelled)
         return load_registered_geometry_holdouts(engine, cancelled=cancelled)
     except BaseException:
         # Do not roll back a registration already committed by the save.
-        committed = reference is not None and read_json(engine / "brain.json").get("geometry_holdout_registration") == reference
+        committed = private_engine is None and reference is not None and read_json(engine / "brain.json").get("geometry_holdout_registration") == reference
         if not committed:
-            brain.geometry_holdout_registration = previous
+            if private_engine is None:
+                brain.geometry_holdout_registration = previous
             if installed:
                 if previous_manifest is None: manifest.unlink(missing_ok=True)
                 else:

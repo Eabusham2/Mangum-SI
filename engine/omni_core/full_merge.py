@@ -57,6 +57,8 @@ def _architecture_evidence(value: Any) -> Optional[str]:
         if version is None:
             version = native.get("format_version")
         if type(version) is int:
+            if version in (8, 9):
+                return "mini"
             if version in (6, 7):
                 return "basic"
             if version in (3, 4):
@@ -66,7 +68,7 @@ def _architecture_evidence(value: Any) -> Optional[str]:
     selected = config.get("architectureChoice")
     if selected is None:
         selected = config.get("architecture_choice")
-    if selected in ("basic", "standard", "ultra"):
+    if selected in ("mini", "basic", "standard", "ultra"):
         return selected
     tier = config.get("hardware_tier")
     if tier is None:
@@ -85,7 +87,7 @@ def _require_same_merge_architecture(parent_configs, destination_config=None) ->
         raise ValueError("choose at least two brains of the same architecture to merge")
     choice = _brain_architecture_choice(parent_configs[0])
     if any(_brain_architecture_choice(config) != choice for config in parent_configs):
-        raise ValueError("merge only Basic with Basic, Standard with Standard, or Ultra with Ultra")
+        raise ValueError("merge only Mini with Mini, Basic with Basic, Standard with Standard, or Ultra with Ultra")
     if destination_config is not None:
         destination = _architecture_evidence(destination_config)
         if destination is not None and destination != choice:
@@ -167,6 +169,9 @@ def require_full_merge_architecture(root: Path, parent_declarations, destination
     # RAM admission ends. This is a rejection check, never Source authority.
     configs = [{"architectureChoice": family} for family in families]
     choice = _require_same_merge_architecture(configs, destination_config)
+    if choice == "mini":
+        from .mini_native_architecture import require_mini_runtime
+        require_mini_runtime()
     if settings is not None:
         _require_same_merge_architecture(configs, {"native_architecture": settings.native_architecture,
                                                    "hardware_tier": settings.hardware_tier})
@@ -184,6 +189,8 @@ def require_saved_full_merge_architecture(root: Path, brain_id: str, *, cancelle
             if metadata.get("brain_id") != brain_id or not isinstance(config, Mapping):
                 raise ValueError("merged architecture configuration belongs to another source identity")
             architecture = _brain_architecture_choice(config)
+            from .mini_native_architecture import reject_unavailable_mini_config
+            reject_unavailable_mini_config(config)
             if architecture == "basic":
                 from .basic_connected_layout import validate_basic_connected_architecture
                 native = validate_basic_connected_architecture(config.get("native_architecture"))

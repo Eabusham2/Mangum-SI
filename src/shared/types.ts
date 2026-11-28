@@ -2,6 +2,9 @@ import type { TrainingTelemetry } from "./trainingTelemetry";
 import type { NativeArchitectureDescriptor } from "../main/nativeCoreInventory";
 import type { StandardNativeArchitectureDescriptor } from "../main/standardNativeArchitecture";
 import type { BasicNativeArchitectureDescriptor } from "../main/basicNativeArchitecture";
+import type { MiniNativeArchitectureDescriptor } from "../main/miniNativeArchitecture";
+import type { MiniBpwPreset } from "./miniBpw";
+import type { MiniConnectedNativeArchitectureDescriptor } from "../main/miniConnectedRuntimePlan";
 import type { BasicConnectedArchitectureDescriptor } from "../main/basicConnectedArchitecture";
 import type { NewBasicArchitectureProfile } from "../main/omniArchitectureProfile";
 import type { BasicConnectedSavedResourceProfile } from "../main/basicConnectedSavedInventory";
@@ -10,7 +13,7 @@ import type { UltraConnectedNativeArchitectureDescriptor } from "../main/ultraCo
 import type { UltraConnectedArchitectureProfile } from "../main/ultraConnectedArchitectureProfile";
 import type { DeviceResourcePlan, DeviceResourceSettings, DeviceResourceTopology } from "./deviceResources";
 import type { CortexPage, CortexQuery, CortexActivityQuery, CortexActivity } from "./cortexInspection";
-import type { WeightPatch } from "./weightSpace";
+import type { NativeWeightPatch } from "./weightSpace";
 import type { NativeUnlearningJob } from "./nativeUnlearning";
 import type { ChatCleanupMarker } from "./unlearningSources";
 export type { TrainingTelemetry } from "./trainingTelemetry";
@@ -60,7 +63,7 @@ export type WorkingMemoryMode = "auto" | "extended" | "manual";
 export type SystemRamMode = "auto" | "manual";
 export type StoragePoolMode = "auto" | "manual";
 /** Explicit learned architecture; the hardware tier remains a resource preset. */
-export type ArchitectureChoice = "basic" | "standard" | "ultra";
+export type ArchitectureChoice = "mini" | "basic" | "standard" | "ultra";
 
 /**
  * Stable v1 user choices.
@@ -72,10 +75,12 @@ export type ArchitectureChoice = "basic" | "standard" | "ultra";
  */
 export interface BrainConfig {
   architectureChoice?: ArchitectureChoice;
+  /** Creation-time Mini profile; the sealed native descriptor governs reload. */
+  miniBpw?: MiniBpwPreset;
   /** Explicit creation-time choice; missing on older brains preserves their permissions. */
   personalized?: boolean;
   /** Main-selected exact native shape; never accepted as a renderer shape override. */
-  nativeArchitecture?: AnyNativeArchitectureDescriptor;
+  nativeArchitecture?: SavedNativeArchitectureDescriptor;
   deviceResources?: DeviceResourceSettings;
   name: string;
   preset: ArchitecturePreset;
@@ -138,7 +143,9 @@ export interface BrainConfig {
 }
 
 /** Descriptor3 is an explicit same-brain Ultra variant, never a legacy shape alias. */
-export type AnyNativeArchitectureDescriptor = NativeArchitectureDescriptor | BasicNativeArchitectureDescriptor | BasicConnectedArchitectureDescriptor | StandardNativeArchitectureDescriptor | UltraNativeArchitectureDescriptor | UltraConnectedNativeArchitectureDescriptor;
+export type AnyNativeArchitectureDescriptor = NativeArchitectureDescriptor | MiniNativeArchitectureDescriptor | BasicNativeArchitectureDescriptor | BasicConnectedArchitectureDescriptor | StandardNativeArchitectureDescriptor | UltraNativeArchitectureDescriptor | UltraConnectedNativeArchitectureDescriptor;
+/** Existing connected Mini journals are not fresh-build/RCC architecture values. */
+export type SavedNativeArchitectureDescriptor = AnyNativeArchitectureDescriptor | MiniConnectedNativeArchitectureDescriptor;
 export type StandardBrainConfig = BrainConfig & { nativeArchitecture?: NativeArchitectureDescriptor | StandardNativeArchitectureDescriptor };
 export type UltraBrainConfig = BrainConfig & { nativeArchitecture: UltraNativeArchitectureDescriptor | UltraConnectedNativeArchitectureDescriptor };
 
@@ -280,6 +287,7 @@ export interface ChatInputAcceptedReceipt {
   inputSha256: string;
   humanMessageId: string;
   afterimageId: string;
+  miniRegionalAdmissions?: ReadonlyArray<Readonly<{ regionId: string; assemblyId: string }>>;
   createdAt: string;
   attentionEpoch: number;
   slowJobId?: string;
@@ -473,6 +481,8 @@ export interface BrainReadiness {
       hardwareTier: HardwareTier;
       modalities: ModalityKind[];
       origin: "ground-up";
+      /** Original Main-selected material Basic birth, independent of current config. */
+      basicBirthArchitectureSha256?: string;
     };
     resources: Array<
       | { kind: "selection"; selectionId: string }
@@ -585,6 +595,7 @@ export interface BrainSummary {
   name: string;
   /** Actual saved native architecture, with legacy metadata fallback. */
   architectureChoice?: ArchitectureChoice;
+  miniBpw?: MiniBpwPreset;
   preset: ArchitecturePreset;
   runtime: InferenceRuntime;
   updatedAt: string;
@@ -1093,6 +1104,7 @@ export interface CreateBrainRequest {
 
 export interface WorkingMemoryPlanRequest {
   architectureChoice?: ArchitectureChoice;
+  miniBpw?: MiniBpwPreset;
   /** Main adds current saved user-facts bytes; renderer never supplies those bytes. */
   personalized?: boolean;
   /** Local native-picker proof for a not-yet-created destination. */
@@ -2363,6 +2375,12 @@ export interface LiveObservationSession {
     imageNeural: boolean;
     audioNeural: boolean;
     videoNeural: boolean;
+    /** Human snapshot bursts use this already-negotiated resolution/revision. */
+    fixedCurrentSnapshotBurst?: true;
+    /** Temporary exact measured camera/screen geometry, not permission. */
+    measuredConfigure?: true;
+    /** Main may retain this approved session's handle during an exact warm pause, with delivery off. */
+    retainedNeuralPauseCapture?: true;
   };
   capture: {
     mode: LiveObservationCaptureMode;
@@ -2460,7 +2478,7 @@ export interface LiveObservationPacketResult {
       tileGridColumns: number;
       tileSelection: "uniform-resource-scaled";
       tileBinding: "ternary-position-vsa";
-      spatialTileEncoder: "same-brain-ternary-image-region";
+      spatialTileEncoder: "same-brain-ternary-image-region" | "same-brain-mini-littlebit-image-region";
       temporalFrames: number;
       rawTilesStored: false;
     };
@@ -2581,6 +2599,8 @@ export interface AgentMergePreview {
   reviewToken: string;
   /** Authoritative worker state bound into reviewToken and rechecked at merge. */
   substrate: AgentMergeSubstratePreview;
+  /** Connected Mini learned roles in the exact preview, not an overlay count. */
+  learnedMiniRoles?: number;
   newConcepts: number;
   newIdeas: number;
   newSynapses: number;
@@ -3069,11 +3089,14 @@ export interface IdleCycleResult {
   reason?:
     | "instance-unloaded"
     | "idle-cognition-disabled"
+    | "idle-learning-disabled"
     | "initial-learning"
     | "foreground-work"
     | "idle-speech-paused"
     | "cooldown"
-    | "no-learned-assemblies";
+    | "no-learned-assemblies"
+    | "no-pending-replay"
+    | "no-idle-memory";
   retryAfterSeconds?: number;
   trace?: IdleCognitionTrace;
   actions: StructuredAction[];
@@ -3162,6 +3185,9 @@ export interface EvolutionCandidate {
   /** Exact authorized request retained as operational lineage, not a prompt. */
   continuationRequest?: EvolutionStartRequest;
   processMeasurement?: Record<string, unknown>;
+  /** This candidate can be evaluated, but cannot be installed in the current runtime. */
+  promotionAvailable?: boolean;
+  installationReceiptPending?: boolean;
 }
 
 export interface RecursiveEvolutionReassessment {
@@ -3204,7 +3230,7 @@ export interface EvolutionStartRequest {
    */
   candidateKind?: "source" | "neural" | "data" | "substrate" | "architecture" | "weights";
   /** Direct logical connection changes, evaluated without pretending they are gradient training. */
-  weightPatch?: WeightPatch;
+  weightPatch?: NativeWeightPatch;
   texts?: string[];
   sourceIds?: string[];
   epochs?: number;

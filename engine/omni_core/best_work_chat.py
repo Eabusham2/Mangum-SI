@@ -662,18 +662,30 @@ def run_search_chat(brain, context, state, *, stream_callback=None, cancel_check
         try:
             replay_bias = (state["internalMemory"] if sensory_boundary is not None and sensory_boundary.bindings
                 else selected["initialMemoryBias"])
-            replayed, entropies = (prompt, []) if private_steered else brain.decoder.generate(prompt,
-                memory_bias=replay_bias, max_new_tokens=context["generation_tokens"], temperature=selected["temperature"],
-                top_k=state["topK"], noise=state["organicNoise"] * (1.0 + .04 * context["ponder_steps"]),
-                seed=int(selected["seed"]), printable_only=True, token_callback=stream_token, cancelled=cancel_check,
-                activity_callback=activity, steer_check=steer_check, suspension_check=suspension_check,
-                allow_cached_execution=acceleration_enabled(),
-                conditioning_callback=brain._generation_observation_callback(tool_observation_provider,
-                    context["experience"].get("assembly_id", context["experience"].get("idea_id", "")),
-                    sensory_boundary=sensory_boundary) if tool_observation_provider is not None else None,
-                **({"_ultra_working_source": working_source} if working_source is not None else {}),
-                **standard_selected_replay_scope(brain.decoder, selected),
-                **({"layer_loop": selected["layerLoop"]} if selected.get("layerLoop") is not None else {}))
+            mini_append = None
+            if (not private_steered and acceleration_enabled() and restored is None and scope is not None
+                    and selected.get("layerLoop") is None
+                    and (getattr(brain.config, "native_architecture", None) or {}).get("formatVersion") == 8):
+                from .mini_solo_metal_acceleration import prepare_mini_solo_selected_replay_append
+
+                mini_append = prepare_mini_solo_selected_replay_append(brain, scope, prompt, replay_bias, turn_id=turn_id)
+            try:
+                replayed, entropies = (prompt, []) if private_steered else brain.decoder.generate(prompt,
+                    memory_bias=replay_bias, max_new_tokens=context["generation_tokens"], temperature=selected["temperature"],
+                    top_k=state["topK"], noise=state["organicNoise"] * (1.0 + .04 * context["ponder_steps"]),
+                    seed=int(selected["seed"]), printable_only=True, token_callback=stream_token, cancelled=cancel_check,
+                    activity_callback=activity, steer_check=steer_check, suspension_check=suspension_check,
+                    allow_cached_execution=acceleration_enabled(),
+                    conditioning_callback=brain._generation_observation_callback(tool_observation_provider,
+                        context["experience"].get("assembly_id", context["experience"].get("idea_id", "")),
+                        sensory_boundary=sensory_boundary) if tool_observation_provider is not None else None,
+                    **({"_ultra_working_source": working_source} if working_source is not None else {}),
+                    **standard_selected_replay_scope(brain.decoder, selected),
+                    **({"layer_loop": selected["layerLoop"]} if selected.get("layerLoop") is not None else {}),
+                    **({"_mini_selected_replay_append": mini_append} if mini_append is not None else {}))
+            finally:
+                if mini_append is not None:
+                    mini_append.close()
             from .standard_regional_eligibility import take_standard_contribution
             standard_contribution = take_standard_contribution(replayed)
             if standard_contribution is not None: selected["standardContribution"] = standard_contribution

@@ -180,7 +180,9 @@ class _StandardSearch:
                 or type(provider.__self__) is not RegionalExecutionConsumer or provider.__self__.active):
             return None
         state = self.search.states.get(key)
-        if state is None or state["uses"] >= state["cadence"] or state.get("linuxModes"):
+        # This private leaf only replays paid Torch/graph routes. Do not
+        # substitute Torch for a public full-window native variant.
+        if state is None or state["uses"] >= state["cadence"] or state.get("nativeWindowVariants"):
             return None
         committed = state["committed"]
         if committed is None:
@@ -431,7 +433,7 @@ class _StandardSearch:
                 return value
             output_width = width if transpose else rows
             output_dtype = torch.int64 if integer else activity.dtype
-            linux_modes = {}
+            native_variants, native_declined = {}, set()
             qualifier, qualifier_lease, qualifier_outputs = None, None, 0
             qualifier_bytes = activity.shape[0] * rows * 8 * 2
             def begin_qualification():
@@ -508,13 +510,16 @@ class _StandardSearch:
                                         if getattr(error, "retirement_owner", None) is not None: raise
                                         raise CandidateUnavailable("integrated NPU lost its exact fitted receipt") from error
                                 elif (len(plan) == 1 and local_width == width and local_rows == rows
-                                        and local_a.shape[0] == activity.shape[0] and linux_modes.get(target) == "vulkan-linux"):
+                                        and local_a.shape[0] == activity.shape[0]
+                                        and (implementation := native_variants.get(target, "torch")) != "torch"):
+                                    if target in native_declined:
+                                        raise CandidateUnavailable("Standard native variant already declined this operation")
                                     try:
-                                        value = runner.execute(function, local_a, local_s, local_t, local_width,
-                                            local_rows, stopped, implementation="vulkan-linux")
+                                        value = runner.execute_standard_native_variant(function, local_a, local_s, local_t,
+                                            local_width, local_rows, stopped, implementation=implementation)
                                     except CandidateUnavailable:
-                                        linux_modes[target] = "torch"
-                                        value = runner.execute(function, local_a, local_s, local_t, local_width, local_rows, stopped)
+                                        native_declined.add(target)
+                                        raise  # A Torch fallback is not the timed native route.
                                 else:
                                     value = runner.execute(function, local_a, local_s, local_t, local_width, local_rows, stopped)
                             else:
@@ -597,22 +602,27 @@ class _StandardSearch:
                 old = None if prior is None else prior["binding"]
                 if (type(old) is tuple and old != search_binding and old[:-2] == search_binding[:-2]):
                     defer_retune_from = old
-            linux_candidates = tuple((target, self.controller.runners[target]) for target in names if target != name
-                and integer and name == "cpu" and type(self.controller.runners.get(target)) is _GpuRunner
-                and getattr(self.controller.runners[target], "_native_implementation", None) == "vulkan-linux"
-                and getattr(self.controller.runners[target], "_native_kernel_qualified", False))
-            linux_proof = None
-            if linux_candidates:
-                linux_proof = (search_binding, signature, tuple(target for target, _runner in linux_candidates))
+            native_candidates = ()
+            if integer and name == "cpu":
+                native_candidates = tuple((target, runner, implementation) for target in names if target != name
+                    and type(runner := self.controller.runners.get(target)) is _GpuRunner
+                    and (implementation := runner.standard_native_variant()) is not None)
+            native_proof = None
+            if native_candidates:
+                native_proof = (search_binding, signature, tuple((target, implementation, id(runner.receipt))
+                    for target, runner, implementation in native_candidates))
                 prior = self.search.states.get(key) or {}
-                if prior.get("linuxModeProof") == linux_proof:
-                    linux_modes.update(prior["linuxModes"])
+                if prior.get("nativeWindowProof") == native_proof and prior["uses"] < prior["cadence"]:
+                    native_variants.update(prior["nativeWindowVariants"])
                 else:
-                    for target, runner in linux_candidates:
-                        linux_modes[target] = runner.measured_linux_implementation(function, activity, signs, states,
-                            width, rows, cancelled, current)
-                search_binding += (tuple(linux_modes.items()),)
-                defer_retune_from = None  # Another same-device implementation is a new qualification.
+                    for target, runner, implementation in native_candidates:
+                        selected = runner.measure_standard_native_variant(function, activity, signs, states,
+                            width, rows, cancelled, current, implementation=implementation)
+                        if selected != "torch":
+                            native_variants[target] = selected
+                if native_variants:
+                    search_binding += (tuple(native_variants.items()),)
+                    defer_retune_from = None  # Another same-device implementation is a new qualification.
             if graph_receipts:
                 search_binding += ((_FITTED_GRAPH_BINDING, tuple(sorted(graph_receipts.items()))),)
                 defer_retune_from = None  # A replaced session needs its own exact timing.
@@ -641,8 +651,9 @@ class _StandardSearch:
                         except BaseException:
                             pass
             state = self.search.states.get(key)
-            if state is not None and linux_proof is not None:
-                state["linuxModeProof"], state["linuxModes"] = linux_proof, dict(linux_modes)
+            if state is not None and native_proof is not None:
+                state["nativeWindowProof"] = None if native_declined else native_proof
+                state["nativeWindowVariants"] = dict(native_variants)
             status = {**self.search.status(key), "operation": function.__name__, "homeDevice": name,
                       "numericalLaw": "signed64-exact" if integer else str(accumulator) + "-ordered-reduction",
                       "unavailableCandidates": unavailable}

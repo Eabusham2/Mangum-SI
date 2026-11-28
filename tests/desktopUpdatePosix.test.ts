@@ -1,10 +1,13 @@
 import { createRequire } from "node:module";
-import { execFileSync } from "node:child_process";
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { PosixHelper } from "../src/main/desktopUpdatePosix";
+import { copyStagedPortableRuntime, type PosixHelper } from "../src/main/desktopUpdatePosix";
+import { portableLinuxLauncher } from "../src/main/portableRuntimeNative.mjs";
+import { assertPortableLaunchStillCurrent, readPortableBootstrap } from "../src/main/portableBootstrap";
 
 const helperPath = resolve("scripts/desktop-update-posix.cjs");
 const helper = () => createRequire(import.meta.url)(helperPath) as PosixHelper;
@@ -33,6 +36,20 @@ function elf(arch: "arm64" | "x64", suffix: string, appImage = false) {
 async function rootFixture() {
   const root = await mkdtemp(join(tmpdir(), "omni-posix-update-test-"));
   scratch.push(root); return root;
+}
+
+async function archiveIdentity(path: string): Promise<string> {
+  const stat = await lstat(path, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+}
+
+function runtimeReceipt(platform: "darwin" | "linux", overrides: Record<string, unknown> = {}) {
+  const mac = platform === "darwin";
+  return JSON.stringify({ format: "omni-portable-runtime", version: 1, portableProtocol: 1, runtimeTransitionProtocol: 1,
+    runtimeLayout: "portable-posix-native-v1", appVersion: "2.1.0", sourceCommit: "a".repeat(40),
+    platform, architecture: "arm64", workerArchitecture: "arm64",
+    executable: mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio",
+    appAsar: { path: mac ? "Contents/Resources/app.asar" : "resources/app.asar", bytes: 100, sha256: "b".repeat(64) }, ...overrides });
 }
 
 async function imageFixture(onRemovable = false) {
@@ -77,6 +94,47 @@ async function linuxFixture(nextVersion = "2.1.0", extra?: (candidate: string) =
   return { home, target, executable, host, input };
 }
 
+async function portableRuntimeFixture() {
+  const home = await rootFixture(), root = join(home, "portable"), control = join(root, ".omni-portable-runtime");
+  const workspaceId = "00000000-1111-2222-3333-444444444444", slot = "slot-99999999-1111-2222-3333-444444444444";
+  const candidate = join(control, slot);
+  await linuxApplication(root, "2.0.0", "old runtime");
+  await mkdir(control, { mode: 0o700 });
+  await linuxApplication(candidate, "2.1.0", "replacement");
+  const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+  const descriptor = async (directory: string, release: string, slot: string | null) => {
+    const receiptPath = "resources/tools/portable-runtime.json";
+    await mkdir(join(directory, "resources/tools"));
+    await writeFile(join(directory, receiptPath), release);
+    const files = await Promise.all(["omni-agi-studio", "resources/app.asar", receiptPath].map(async path => {
+      const file = join(directory, path), bytes = await readFile(file);
+      return { path, bytes: bytes.length, sha256: digest(bytes), mode: (await lstat(file)).mode & 0o777 };
+    }));
+    return { slot, receiptSha256: digest(release), runtime: { platform: "linux" as const, architecture: "arm64" as const,
+      workerArchitecture: "arm64" as const, executable: "omni-agi-studio", files } };
+  };
+  const previous = await descriptor(root, "original receipt", null), replacement = {
+    ...await descriptor(candidate, "next receipt", slot), release: { appVersion: "2.1.0", sourceCommit: "a".repeat(40), archiveSha256: "b".repeat(64) }
+  };
+  const manifestSha256 = digest("original manifest");
+  const marker = JSON.stringify({ format: "omni-portable-launcher", version: 1, manifest: "portable-workspace.json", id: workspaceId, manifestSha256 });
+  await writeFile(join(root, "omni-portable.json"), marker);
+  await writeFile(join(root, "portable-workspace.json"), "original manifest");
+  await mkdir(join(root, "data", "brains"), { recursive: true });
+  await writeFile(join(root, "data", "brains", "persisted.fixture"), "latest saved state");
+  const executable = join(root, "omni-agi-studio");
+  const boot = readPortableBootstrap({ platform: "linux", packaged: true, executablePath: executable, installedUserDataRoot: home })!;
+  await mkdir(boot.deviceDataRoot, { recursive: true, mode: 0o700 });
+  await writeFile(join(boot.deviceDataRoot, "portable-destination.json"), "original approval");
+  const launcher = portableLinuxLauncher(slot), old = await readFile(executable);
+  const transition = { format: "omni-portable-runtime-transition" as const, version: 1 as const, platform: "linux" as const, manifestSha256,
+    workspaceId, previous, replacement };
+  await helper().preparePortableRuntimeExchange({ root: boot.root, deviceDataRoot: boot.deviceDataRoot, locationSha256: boot.locationSha256,
+    executable, parentPid: process.pid, helperPath, transition, launcher }, { platform: "linux" });
+  const stage = join(control, (await readdir(control)).find(leaf => leaf.startsWith("transaction-"))!);
+  return { stage, root, home, control, executable, candidate, slot, boot, old, launcher, marker, digest };
+}
+
 async function macFixture({ candidateTeam = "VENDORTEAM", eligible = true, nextVersion = "2.1.0", nativeExtractor = false } = {}) {
   const home = await rootFixture(), archive = join(home, "download.zip"), candidate = join(await rootFixture(), "Omni AGI Studio.app");
   const target = join(home, "Omni AGI Studio.app"), relativeExe = join("Contents", "MacOS", "Omni AGI Studio");
@@ -116,6 +174,136 @@ async function macFixture({ candidateTeam = "VENDORTEAM", eligible = true, nextV
 }
 
 describe.skipIf(process.platform === "win32")("POSIX desktop update", () => {
+  it.each([
+    ["exact", {}, true], ["legacy", { runtimeTransitionProtocol: undefined }, false],
+    ["unsupported protocol", { runtimeTransitionProtocol: 2 }, false], ["string protocol", { runtimeTransitionProtocol: "1" }, false],
+    ["different version", { appVersion: "2.0.0" }, false], ["different commit", { sourceCommit: "c".repeat(40) }, false],
+    ["different shell architecture", { architecture: "x64" }, false], ["different worker architecture", { workerArchitecture: "x64" }, false],
+  ] as const)("reads the %s Linux recovery receipt without extracting the runtime", async (_description, overrides, supportsRecovery) => {
+    const f = await linuxFixture("2.1.0", async candidate => {
+      const tools = join(candidate, "resources/tools");
+      await mkdir(tools);
+      await writeFile(join(tools, "portable-runtime.json"), runtimeReceipt("linux", overrides));
+    });
+    const before = await readdir(f.home);
+    await expect(helper().inspectPortableRuntimeRecovery({ ...f.input, archiveIdentity: await archiveIdentity(f.input.archive),
+      sourceCommit: "a".repeat(40) }, f.host)).resolves.toBe(supportsRecovery);
+    expect(await readdir(f.home)).toEqual(before);
+  });
+
+  it("rejects a substituted archive identity before inspecting its recovery receipt", async () => {
+    const f = await linuxFixture();
+    await expect(helper().inspectPortableRuntimeRecovery({ ...f.input, archiveIdentity: "changed", sourceCommit: "a".repeat(40) }, f.host))
+      .rejects.toThrow(/verified download/i);
+  });
+
+  it.runIf(process.platform === "darwin").each([false, true])("reads only the exact regular recovery receipt from a macOS ZIP (linked: %s)", async linked => {
+    const home = await rootFixture(), app = join(home, "Omni AGI Studio.app"), resources = join(app, "Contents", "Resources");
+    const archive = join(home, "download.zip"), location = join(resources, "portable-runtime.json");
+    await mkdir(resources, { recursive: true });
+    await writeFile(linked ? join(resources, "other.json") : location, runtimeReceipt("darwin"));
+    if (linked) await symlink("other.json", location);
+    execFileSync("/usr/bin/ditto", ["-c", "-k", "--keepParent", app, archive]);
+    const before = await readdir(home);
+    await expect(helper().inspectPortableRuntimeRecovery({ mode: "mac", archive, archiveIdentity: await archiveIdentity(archive),
+      version: "2.1.0", arch: "arm64", sourceCommit: "a".repeat(40) }, { platform: "darwin" })).resolves.toBe(!linked);
+    expect(await readdir(home)).toEqual(before);
+  });
+
+  it("copies the Linux release into the already reserved private runtime slot", async () => {
+    const root = await rootFixture(), source = join(root, "source"), slot = join(root, "reserved");
+    await linuxApplication(source, "2.1.0", "staged runtime");
+    await symlink("app.asar", join(source, "resources", "metadata-link"));
+    await mkdir(slot, { mode: 0o700 });
+    const owner = (await lstat(slot)).ino;
+    await copyStagedPortableRuntime(source, slot, "linux");
+    expect((await lstat(slot)).ino).toBe(owner);
+    expect(await readFile(join(slot, "omni-agi-studio"))).toEqual(elf("arm64", "staged runtime"));
+    expect((await lstat(join(slot, "resources", "metadata-link"))).isSymbolicLink()).toBe(true);
+    await expect(copyStagedPortableRuntime(source, slot, "linux")).rejects.toThrow(/already exists/i);
+  });
+
+  it("boots the original with a dead writer whose complete lock inode was published just before a crash", async () => {
+    const f = await portableRuntimeFixture(), pending = join(f.control, ".writer-crashed.next");
+    const exit = spawnSync(process.execPath, ["-e", ""]);
+    expect(exit.status).toBe(0);
+    await writeFile(pending, JSON.stringify({ pid: exit.pid, workspaceId: f.boot.workspaceId }), { mode: 0o600 });
+    await link(pending, join(f.control, "writer.json"));
+    expect(readPortableBootstrap({ platform: "linux", packaged: true, executablePath: f.executable, installedUserDataRoot: f.home }))
+      .toMatchObject({ workspaceId: f.boot.workspaceId });
+  });
+
+  it.each([false, true])("atomically publishes or rolls back the Linux launcher (injected post-switch fault: %s)", async fault => {
+    const f = await portableRuntimeFixture();
+    let launch = false;
+    const run = helper().runPortableRuntimeExchange(f.stage, { platform: "linux", waitForExit: async () => undefined,
+      relaunch: async (target, _mode, ...notice: unknown[]) => {
+        expect(target).toBe(f.boot.root);
+        expect(await readdir(f.control)).not.toContain("writer.json");
+        expect(await readFile(f.executable)).toEqual(fault ? f.old : Buffer.from(f.launcher));
+        expect(notice).toEqual(fault ? [true] : []);
+        launch = true;
+      }, ...(fault ? { rename: async (from: string, to: string) => {
+        await rename(from, to); throw new Error("injected fault immediately after atomic publish");
+      } } : {}) });
+    if (fault) await expect(run).rejects.toThrow("injected fault");
+    else await run;
+    expect(launch).toBe(true);
+    if (fault) expect(JSON.parse(await readFile(join(f.stage, "result.json"), "utf8"))).toMatchObject({
+      state: "original-relaunch-requested", error: "injected fault immediately after atomic publish"
+    });
+    expect(await readFile(f.executable)).toEqual(fault ? f.old : Buffer.from(f.launcher));
+    expect(await readFile(join(f.root, "data", "brains", "persisted.fixture"), "utf8")).toBe("latest saved state");
+    expect(await readFile(join(f.root, "omni-portable.json"), "utf8")).toBe(f.marker);
+    expect(await readFile(join(f.boot.deviceDataRoot, "portable-destination.json"), "utf8")).toBe("original approval");
+    expect(() => assertPortableLaunchStillCurrent(f.boot, { platform: "linux", packaged: true,
+      executablePath: f.executable, installedUserDataRoot: f.home })).toThrow(/changed during launch/);
+    const authorized = JSON.parse(await readFile(join(f.boot.deviceDataRoot, "portable-runtime-authority.json"), "utf8"));
+    expect(authorized.transitionSha256s).toEqual([f.digest(await readFile(join(f.control, "transition.json")))]);
+    const args = { platform: "linux", packaged: true, executablePath: join(f.candidate, "omni-agi-studio"), installedUserDataRoot: f.home };
+    if (fault) expect(() => readPortableBootstrap(args)).toThrow(/currently selected/);
+    else expect(readPortableBootstrap(args)).toMatchObject({ runtimeSlot: f.slot, workspaceId: f.boot.workspaceId, userDataRoot: f.boot.userDataRoot });
+  });
+
+  it("does not relaunch when the active launcher has neither proven identity after the parent exited", async () => {
+    const f = await portableRuntimeFixture();
+    let launch = false;
+    await expect(helper().runPortableRuntimeExchange(f.stage, { platform: "linux", waitForExit: async () => undefined,
+      relaunch: async () => { launch = true; }, rename: async (from, to) => {
+        await rename(from, to);
+        const other = join(f.stage, "unknown-launcher");
+        await writeFile(other, "unknown new launcher", { mode: 0o755 });
+        await rename(other, to);
+        throw new Error("unexpected active launcher replacement");
+      }
+    })).rejects.toThrow("unexpected active launcher replacement");
+    expect(launch).toBe(false);
+    expect(await readdir(f.control)).not.toContain("writer.json");
+    expect(await readFile(f.executable, "utf8")).toBe("unknown new launcher");
+  });
+
+  it("stages a verified Linux runtime for a fresh portable copy without treating the sealed workspace as an installation target", async () => {
+    const f = await linuxFixture();
+    await mkdir(join(f.target, "data"));
+    await writeFile(join(f.target, "data", "saved.fixture"), "existing portable saved data");
+    await writeFile(join(f.target, "omni-portable.json"), "existing sealed marker");
+    const staged = await helper().stagePortableWorkspaceRuntime({ ...f.input, mode: "linux-portable",
+      archiveIdentity: await archiveIdentity(f.input.archive) }, f.host);
+    expect(await readFile(join(staged.directory, "omni-agi-studio"))).toEqual(elf("arm64", "new runtime"));
+    expect(await readFile(f.executable)).toEqual(elf("arm64", "old runtime"));
+    expect(await readFile(join(f.target, "data", "saved.fixture"), "utf8")).toBe("existing portable saved data");
+    expect(await readFile(join(f.target, "omni-portable.json"), "utf8")).toBe("existing sealed marker");
+    await staged.discard();
+    expect((await readdir(f.home)).some(name => name.startsWith(".omni-desktop-update-"))).toBe(false);
+  });
+
+  it("rejects a macOS portable-copy package that Gatekeeper refuses and discards its staging tree", async () => {
+    const f = await macFixture({ eligible: false });
+    await expect(helper().stagePortableWorkspaceRuntime({ ...f.input, archiveIdentity: await archiveIdentity(f.input.archive) }, f.host)).rejects.toThrow(/Gatekeeper/i);
+    expect((await readdir(f.home)).some(name => name.startsWith(".omni-desktop-update-"))).toBe(false);
+    expect(await readFile(f.executable, "utf8")).toBe("installed bundle");
+  });
+
   it("waits for the original process before replacing the AppImage and keeps its recovery copy", async () => {
     const { home, host, input, target } = await imageFixture();
     await helper().preparePosixUpdate(input, host);
@@ -164,6 +352,13 @@ describe.skipIf(process.platform === "win32")("POSIX desktop update", () => {
     await writeFile(program, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
     await expect(helper().relaunchPosix(program, "linux-appimage")).resolves.toBeUndefined();
     await expect(helper().relaunchPosix(join(home, "missing"), "linux-appimage")).rejects.toMatchObject({ code: "ENOENT" });
+
+    const recovered = join(home, "restored-fixture", "omni-agi-studio");
+    await mkdir(join(home, "restored-fixture"));
+    await writeFile(recovered, '#!/bin/sh\nprintf "%s" "$1" > "$0.notice"\n', { mode: 0o700 });
+    const relaunch = helper().relaunchPosix as (path: string, mode: "linux-portable", restored: true) => Promise<void>;
+    await relaunch(join(home, "restored-fixture"), "linux-portable", true);
+    await expect.poll(() => readFile(`${recovered}.notice`, "utf8").catch(() => "")).toBe("--omni-portable-update-restored");
   });
 
   it("rejects an AppImage with a different ELF architecture before staging", async () => {

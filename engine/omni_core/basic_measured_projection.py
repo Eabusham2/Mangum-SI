@@ -48,6 +48,20 @@ def measured_basic_enabled(policy):
     return current_backend_fingerprint() is None
 
 
+def _selected_projection_rows(manager):
+    topology = manager.topology()
+    resolve = getattr(manager, "effective_allocations", None)
+    selections = (resolve(observed_topology=topology) if callable(resolve)
+        else manager.settings.get("allocations", ()))
+    rows = {row["id"]: row for row in topology["devices"]}
+    for selection in selections:
+        if selection.get("enabled") is True:
+            identifier = selection.get("deviceId")
+            row = rows.get(identifier)
+            if row is None or _projection_interface(row):
+                yield identifier, row
+
+
 def _check(cancelled):
     if cancelled():
         raise InterruptedError("Basic measured projection cancelled")
@@ -324,24 +338,31 @@ class BasicMeasuredProjection:
         return type(None), ()
 
     def identity(self):
+        from .shared_resource_ledger import SharedQuotaPause
         manager = self.policy.device_resources
-        rows = {row["id"]: row for row in manager.topology()["devices"]}
-        selected = [row for row in manager.settings.get("allocations", ()) if row.get("enabled") is True]
+        explicit = {row["deviceId"] for row in manager.settings.get("allocations", ())}
+        owner = self.policy.shared_resource_owner_id
         candidates, bindings = [], []
-        for selection in selected:
-            identifier = selection.get("deviceId")
-            row = rows.get(identifier)
+        for identifier, row in _selected_projection_rows(manager):
             if row is None:
                 if identifier in self.known:
                     raise RuntimeError("a selected Basic projection accelerator disappeared")
                 continue
-            if not _projection_interface(row):
-                continue
-            self.known.add(identifier)
             name = row["executionDevice"]
-            grant = None if row.get("projectionOnly") else self.policy.shared_ledger.device_grant(self.policy.shared_resource_owner_id, name)
+            grant = None
+            if not row.get("projectionOnly"):
+                try:
+                    grant = self.policy.shared_ledger.device_grant(owner, name)
+                except SharedQuotaPause as error:
+                    # Fresh discovery may outrun Main's grant. Do not stage on
+                    # an unadmitted implicit default, or hide a lost selection.
+                    if (identifier in explicit or identifier in self.known
+                            or error.status != {"owner": owner, "executionDevice": name, "deviceGrantVerified": False}):
+                        raise
+                    continue
             if grant is not None and (grant["device_id"] != row["id"] or grant["memory_group_id"] != row["memoryGroupId"]):
                 raise RuntimeError("Basic projection Main grant no longer matches its physical device")
+            self.known.add(identifier)
             bindings.append((_physical(row), _optional_identity(row), None if grant is None else tuple(sorted(grant.items()))))
             candidates.append(row)
         return (1, _LAW, str(torch.__version__), tuple(bindings)), candidates
@@ -600,14 +621,10 @@ def basic_measured_runtime_binding(policy):
     if not measured_basic_enabled(policy):
         return None
     manager = policy.device_resources
-    rows = {row["id"]: row for row in manager.topology()["devices"]}
     from .optional_packed_kernels import _sdk_identity
     candidates = []
-    for selected in manager.settings.get("allocations", ()):
-        if selected.get("enabled") is not True:
-            continue
-        row = rows.get(selected.get("deviceId"))
-        if row is None or not _projection_interface(row):
+    for _identifier, row in _selected_projection_rows(manager):
+        if row is None:
             continue
         runtime = (list(_sdk_identity(row["executionDevice"], row))
             if row.get("backend") in {"npu", "tpu", "lpu", "xpu"} and not row.get("projectionOnly") else

@@ -52,6 +52,7 @@ _ACTIVE_PAGER: contextvars.ContextVar[Optional["WorkingAttentionPager"]] = (
 )
 _ACTIVE_CANCELLATION = contextvars.ContextVar("omni_working_attention_cancellation", default=None)
 _ACTIVE_HOT_TAIL = contextvars.ContextVar("omni_prepaid_hot_kv_publication", default=None)
+_ACTIVE_RESIDENT_SAVED_ACTIVATIONS = contextvars.ContextVar("omni_scoped_resident_saved_activations", default=None)
 _SPLIT_COORDINATES_OWNED = object()
 _FIXED_TAIL_PADDING = bytes(4096)
 _FIXED_PROFILE = functools.partial(sys.getprofile)
@@ -74,6 +75,52 @@ class WorkingAttentionCancelled(RuntimeError):
 
 def current_working_attention_pager() -> Optional["WorkingAttentionPager"]:
     return _ACTIVE_PAGER.get()
+
+
+class _ResidentSavedActivationScope:
+    def __init__(self, pagers, policy, factory):
+        self.tiles = {pager: pager.device_tile_budget_bytes for pager in pagers}
+        self.policy, self.factory, self.thread = policy, factory, threading.get_ident()
+        self.active, self.open = None, True
+
+    @contextmanager
+    def hooks(self, pager):
+        if (not self.open or self.thread != threading.get_ident() or current_working_attention_pager() is not pager
+                or pager not in self.tiles or pager._closed or pager._closing or pager.resource_policy is not self.policy
+                or pager.compute_device.type != "cpu" or pager.scratch_budget_bytes != 0
+                or self.tiles[pager] != pager.device_tile_budget_bytes):
+            raise RuntimeError("resident saved activities need their original active CPU pager and policy")
+        if self.active is not None:
+            owner, pack, unpack = self.active
+            if owner is not pager:
+                raise RuntimeError("resident saved activities cannot nest a different pager")
+            # Decoder.forward installs its own nested hooks. Use the same
+            # already-open packer and accounting rather than a second pool.
+            with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+                yield
+            return
+        with self.factory(pager) as (pack, unpack):
+            self.active = (pager, pack, unpack)
+            try:
+                yield
+            finally:
+                self.active = None
+
+
+@contextmanager
+def _scoped_resident_saved_activation_hooks(pagers, policy, factory):
+    if (type(pagers) is not tuple or not pagers or not callable(factory)
+            or _ACTIVE_RESIDENT_SAVED_ACTIVATIONS.get() is not None
+            or any(type(pager) is not WorkingAttentionPager or pager.resource_policy is not policy
+                   or pager.compute_device.type != "cpu" or pager.scratch_budget_bytes != 0 for pager in pagers)):
+        raise ValueError("resident saved activity needs its exact scoped CPU owners")
+    resident = _ResidentSavedActivationScope(pagers, policy, factory)
+    token = _ACTIVE_RESIDENT_SAVED_ACTIVATIONS.set(resident)
+    try:
+        yield
+    finally:
+        resident.open = False
+        _ACTIVE_RESIDENT_SAVED_ACTIVATIONS.reset(token)
 
 
 def kv_context_bytes(
@@ -132,6 +179,7 @@ class _ActivityPage:
     capacity: Optional[int] = None
     verified_fixed_binding: Optional[tuple] = None
     split_predecessor: Optional[str] = None
+    retained_context: bool = False
 
 
 @dataclass(frozen=True)
@@ -372,6 +420,7 @@ class WorkingAttentionPager:
         page_tokens: int = 256,
         compute_device: Optional[torch.device] = None,
         retained_context_pools: Tuple[Dict[str, Any], ...] = (),
+        retained_kv_spill_only: bool = False,
     ):
         self._state_lock = threading.RLock()
         self.directory = Path(directory).resolve()
@@ -394,6 +443,7 @@ class WorkingAttentionPager:
         self._fixed_write_pins = set()
         self._fixed_read_pins: Dict[str, int] = {}
         self._deferred_activity_readers = None
+        self._retained_kv_primary = None
         self._retained_context_pools: Tuple[Dict[str, Any], ...] = ()
         self.configure_retained_context_pools(retained_context_pools)
         self._spill_bytes = 0
@@ -434,6 +484,65 @@ class WorkingAttentionPager:
             "savedActivationBytes": 0,
             "cancellationChecks": 0,
         }
+        if retained_kv_spill_only is not False:
+            self.configure_retained_kv_spill_only(retained_kv_spill_only)
+
+    @property
+    def retained_kv_spill_only(self) -> bool:
+        return self._retained_kv_primary is not None
+
+    def _selected_retained_kv_primary(self):
+        from .native_core_paging import _native_file_identity
+        from .offload import ResourcePolicy
+
+        policy = self.resource_policy
+        if (type(policy) is not ResourcePolicy or self.compute_device.type != "cpu" or policy.execution_device != "cpu"
+                or not 0 < self.scratch_budget_bytes <= policy.shared_storage_pool_bytes or self._retained_context_pools):
+            raise ValueError("retained KV spill needs its admitted CPU and primary storage pool")
+        manager = policy.device_resources
+        if manager is not None:
+            settings = manager.settings
+            if (settings["allowStorageSpill"] is not True or settings["storageDirectories"]
+                    or (settings.get("regionalExecution") or {}).get("enabled")
+                    or any(row["enabled"] and row["deviceId"] != "ram:system" for row in settings["allocations"])):
+                raise ValueError("retained KV spill cannot use alternate device or storage grants")
+        root = policy.probe_path.resolve(strict=True)
+        if not self.directory.is_relative_to(root) or self.directory.resolve() != self.directory:
+            raise ValueError("retained KV spill needs its owned primary activity directory")
+        parent = self.directory
+        while not parent.exists() and parent != root:
+            parent = parent.parent
+        original = root.lstat()
+        if (not stat.S_ISDIR(original.st_mode) or not parent.is_dir()
+                or parent.lstat().st_dev != original.st_dev):
+            raise ValueError("retained KV spill cannot borrow a different filesystem")
+        return policy, root, _native_file_identity(original)
+
+    @_pager_state_guard
+    def configure_retained_kv_spill_only(self, enabled: bool) -> None:
+        """Select an already admitted primary scope only at an empty pager."""
+        if type(enabled) is not bool or self._closed or self._closing:
+            raise ValueError("retained KV spill requires an open pager and a boolean selection")
+        selected = self._selected_retained_kv_primary() if enabled else None
+        if selected == self._retained_kv_primary:
+            return
+        if (self._pages or self._owned_spill_leases or self._cold_unreturned_pages
+                or self._deferred_activity_readers is not None):
+            self._pause("retained KV spill policy change requires an empty activity pager")
+        self._retained_kv_primary = selected
+
+    def _require_retained_kv_page(self, page):
+        if (type(page) is not _ActivityPage or page.retained_context is not True
+                or self._pages.get(page.identifier) is not page):
+            self._pause("activity remains resident: primary scratch is reserved for retained KV")
+        if (self.resource_policy is not self._retained_kv_primary[0]
+                or self.compute_device.type != "cpu" or page.capacity is not None
+                or page.split_predecessor is not None):
+            raise ValueError("retained KV spill lost its original ordinary CPU authority")
+
+    def _require_retained_kv_primary(self):
+        if self._selected_retained_kv_primary() != self._retained_kv_primary:
+            raise ValueError("retained KV spill lost its original primary payer or filesystem")
 
     @_pager_state_guard
     def status(self) -> Dict[str, Any]:
@@ -442,6 +551,7 @@ class WorkingAttentionPager:
                      if self._measured_context_tiers() is not None else "exact-query-key-tiled-ram-first-activity-spill"),
             "residentBudgetBytes": self.resident_budget_bytes,
             "scratchBudgetBytes": self.scratch_budget_bytes,
+            **({"retainedKvSpillOnly": True} if self.retained_kv_spill_only else {}),
             "deviceTileBudgetBytes": self.device_tile_budget_bytes,
             "residentBudgetExcludesBoundedTransfers": True,
             "residentBytes": self._resident_bytes,
@@ -476,6 +586,8 @@ class WorkingAttentionPager:
         Reconfiguration does not drop/migrate pages or shrink chosen context.
         Retired owners remain charged until their original pages are released.
         """
+        if self.retained_kv_spill_only and pools:
+            raise ValueError("retained KV spill cannot use alternate resident context pools")
         checked, groups, devices = [], set(), set()
         for raw in pools:
             pool = dict(raw)
@@ -726,12 +838,15 @@ class WorkingAttentionPager:
                 and str(page.tensor.device) == str(device) else 0)
 
     def _save_device_page(self, tensor: torch.Tensor, pool: Dict[str, Any], *, replaces=None) -> str:
+        if self.retained_kv_spill_only:
+            raise ValueError("retained KV spill has no alternate device placement")
         device = pool["executionDevice"]
         size = tensor.numel() * tensor.element_size()
         if self._device_resident_bytes.get(device, 0) + size > pool["budgetBytes"] + self._replacement_credit(replaces, device):
             self._pause("retained context device partition is full")
         value = self._copy(tensor, torch.device(device), copy=True)
-        page = _ActivityPage(uuid.uuid4().hex, tuple(int(value) for value in tensor.shape), tensor.dtype, int(size), value)
+        page = _ActivityPage(uuid.uuid4().hex, tuple(int(value) for value in tensor.shape), tensor.dtype, int(size), value,
+            retained_context=True)
         self._pages[page.identifier] = page
         self._register_resident(page)
         self._metrics["largestPageBytes"] = max(self._metrics["largestPageBytes"], size)
@@ -744,7 +859,7 @@ class WorkingAttentionPager:
         Original storage remains authoritative until a successful CPU copy or
         fully verified spill publication. Stop/pressure never drops a page.
         """
-        if self._pressure_migration_active:
+        if self.retained_kv_spill_only or self._pressure_migration_active:
             return  # An observer cannot reclaim the source of its own copy.
         budget = getattr(self.resource_policy, "device_budget", None)
         if not callable(budget):
@@ -889,11 +1004,19 @@ class WorkingAttentionPager:
     @_pager_state_guard
     def reserve_owned_spill(self, size: int, operation: str = "saved activity image"):
         self.check_cancelled()
+        if self.retained_kv_spill_only:
+            self._pause("activity remains resident: primary scratch is reserved for retained KV")
         shared, allocated = self._reserve_page_spill(size, operation, ".saved-activation")
         return _OwnedSpillLease(self, allocated, shared)
 
-    def _reserve_page_spill(self, size, operation, suffix, *, backing=None, _placed_only=False):
-        place = getattr(self.resource_policy, "allocate_spill_file", None)
+    def _reserve_page_spill(self, size, operation, suffix, *, backing=None, _placed_only=False, _page=None):
+        if self.retained_kv_spill_only:
+            self._require_retained_kv_page(_page)
+            self._require_retained_kv_primary()
+            if (_placed_only or backing is None or backing is not _page.backing or suffix != ".activity"
+                    or backing.receipt.path.parent != self.directory):
+                raise ValueError("retained KV spill needs its original primary page backing")
+        place = None if self.retained_kv_spill_only else getattr(self.resource_policy, "allocate_spill_file", None)
         placed = place(size, operation, suffix, cancelled=self.check_cancelled) if callable(place) else None
         if _placed_only and placed is None:
             self._pause("shared KV suffix awaits its authorized selected placement")
@@ -938,6 +1061,8 @@ class WorkingAttentionPager:
         page.backing = None
 
     def _spill(self, page: _ActivityPage) -> None:
+        if self.retained_kv_spill_only:
+            self._require_retained_kv_page(page)
         if page.identifier in self._migration_pins:
             self._pause("retained activity page is pinned by its bounded pressure migration")
         if page.path is None:
@@ -966,8 +1091,12 @@ class WorkingAttentionPager:
     def _write_spill_page(self, page, backing):
         from types import BuiltinFunctionType
         preissued = backing.preissued
+        if self.retained_kv_spill_only:
+            self._require_retained_kv_page(page)
+            if preissued is not None:
+                raise ValueError("retained KV spill cannot borrow a pending placed allocation")
         if preissued is None:
-            quota, promised = self._reserve_page_spill(page.size, "working activity page", ".activity", backing=backing)
+            quota, promised = self._reserve_page_spill(page.size, "working activity page", ".activity", backing=backing, _page=page)
         else:
             quota, promised = backing.quota, preissued
             self._require_preissued_activity(page)
@@ -987,6 +1116,8 @@ class WorkingAttentionPager:
             payload = flat.view(torch.uint8).numpy().tobytes()
         self.check_cancelled()
         backing.require_drive()
+        if self.retained_kv_spill_only:
+            self._require_retained_kv_primary()
         if preissued is not None:
             self._require_preissued_activity(page)
             backing.preissued = None  # The exact pending reservation can open only once.
@@ -1008,6 +1139,8 @@ class WorkingAttentionPager:
             receipt.capture(backing.descriptor)
         finally:
             backing.descriptor_identity = receipt.identity
+        if self.retained_kv_spill_only and receipt.identity[0] != self._retained_kv_primary[2][0]:
+            raise ValueError("created retained KV file is not on the selected primary filesystem")
         with os.fdopen(backing.descriptor, "wb", closefd=False) as handle:
             if handle.write(payload) != len(payload):
                 raise OSError("working activity page had a short write")
@@ -1072,7 +1205,7 @@ class WorkingAttentionPager:
         )
 
     def _supports_fixed_kv_tail(self):
-        if not acceleration_enabled():
+        if self.retained_kv_spill_only or not acceleration_enabled():
             return False
         from .device_resources import DeviceResourceManager
         from .offload import ResourcePolicy
@@ -1168,6 +1301,7 @@ class WorkingAttentionPager:
         page, backing, receipt = owner.page, owner.backing, owner.receipt
         return (self._cold_unreturned_pages.get(identifier) is owner
             and self._pages.get(identifier) is page and page.retire_unreturned
+            and (not self.retained_kv_spill_only or page.retained_context is True)
             and page.references == 1 and not page.retiring and page.tensor is None
             and page.path is not None and page.path.parent == self.directory
             and page.backing is backing and backing.receipt is receipt
@@ -1217,11 +1351,19 @@ class WorkingAttentionPager:
             self.check_cancelled()
             self._pause("private Best Work prefix needs resident headroom without evicting live pages")
 
-    def _evict_to(self, target: int, *, excluded_devices=()) -> None:
+    def _evict_to(self, target: int, *, excluded_devices=(), _allow_protected=False) -> None:
         target = max(0, int(target))
         while self._resident_bytes > target and self._hot:
             self._guard_trial_residency()
-            identifier = next((key for key in self._hot if key not in self._migration_pins), None)
+            if self.retained_kv_spill_only:
+                identifier = next((key for key in self._hot if key not in self._migration_pins
+                    and (self._pages[key].retained_context is True or self._pages[key].retire_unreturned)), None)
+                if identifier is None:
+                    if _allow_protected:
+                        return
+                    self._pause("activity remains resident: primary scratch is reserved for retained KV")
+            else:
+                identifier = next((key for key in self._hot if key not in self._migration_pins), None)
             if identifier is None:
                 self._pause("working activity reclaim awaits its bounded pressure migration")
             page = self._pages[identifier]
@@ -1234,6 +1376,13 @@ class WorkingAttentionPager:
     @_pager_state_guard
     def save_page(self, tensor: torch.Tensor, *, retained_context: bool = False, replaces=None, _fixed_tail_row_bytes=None) -> str:
         self.check_cancelled()
+        if self.retained_kv_spill_only:
+            if type(retained_context) is not bool or tensor.device.type != "cpu" or _fixed_tail_row_bytes is not None:
+                raise ValueError("retained KV spill needs a typed ordinary CPU activity page")
+            if replaces is not None:
+                original = self._pages.get(replaces)
+                if original is None or original.retained_context is not retained_context:
+                    raise ValueError("retained KV spill cannot reclassify a replacement page")
         size = tensor.numel() * tensor.element_size()
         # Reserve before copying an accelerator tensor to host. The temporary
         # copy is bounded by page size even when the hot pool is zero bytes.
@@ -1277,7 +1426,13 @@ class WorkingAttentionPager:
         if loan is not None and not loan.matches(self, tensor, replaces):
             loan = None
         replacement_credit = self._replacement_credit(replaces, "cpu")
-        self._evict_to(max(0, self.resident_budget_bytes + replacement_credit - size))
+        if self.retained_kv_spill_only and not retained_context:
+            protected = sum(page.size for key in self._hot if (page := self._pages[key]).retained_context is not True
+                            and not page.retire_unreturned)
+            if protected + size > self.resident_budget_bytes + replacement_credit:
+                self._pause("activity remains resident: primary scratch is reserved for retained KV")
+        self._evict_to(max(0, self.resident_budget_bytes + replacement_credit - size),
+                       _allow_protected=self.retained_kv_spill_only and retained_context)
         reclaim = getattr(self, "reclaim_packed", None)
         reclaimed = False
         status = self._resource_status(size)
@@ -1291,7 +1446,7 @@ class WorkingAttentionPager:
         if status.get("memoryPressure"):
             if callable(reclaim):
                 reclaim(torch.device("cpu"), size); reclaimed = True
-            self._evict_to(0)
+            self._evict_to(0, _allow_protected=self.retained_kv_spill_only)
             self._policy_at = 0.0
             if self._resource_status(size).get("memoryPressure"):
                 self._pause("activity page transfer paused at live RAM reserve")
@@ -1309,6 +1464,7 @@ class WorkingAttentionPager:
             page = _ActivityPage(
                 uuid.uuid4().hex, tuple(int(value) for value in tensor.shape), tensor.dtype, int(size),
                 tensor.detach().to(device="cpu", copy=True).contiguous(),
+                retained_context=retained_context,
             )
             if held is not None:
                 held.mark_allocated(size)
@@ -1345,6 +1501,10 @@ class WorkingAttentionPager:
         if (self._closed or self._pages.get(page.identifier) is not page or page.tensor is not None or page.unlink_confirmed
                 or page.path is None or page.digest is None):
             raise ValueError("cold working activity lost its current page owner")
+        if self.retained_kv_spill_only:
+            self._require_retained_kv_page(page)
+            if page.path.parent != self.directory or page.backing is None or page.backing.placed_open is not None:
+                raise ValueError("cold retained KV lost its original primary page backing")
         binding = (page.identifier, page.path, page.shape, page.dtype, page.size, page.digest)
         if page.capacity is None:
             return binding
@@ -1684,6 +1844,8 @@ class WorkingAttentionPager:
     def read_page_range(self, identifier: str, start: int, end: int, *, device: Optional[torch.device] = None,
                         _cold_pair=None) -> torch.Tensor:
         """Read only a contiguous token range from a time-major activity page."""
+        if self.retained_kv_spill_only and (_cold_pair is not None or device is not None and torch.device(device).type != "cpu"):
+            raise ValueError("retained KV spill requires ordinary exact CPU readback")
         if _cold_pair is not None:
             from .cold_kv_pair import _Pair
             if type(_cold_pair) is not _Pair:
@@ -1952,9 +2114,9 @@ class WorkingAttentionPager:
         finally:
             self._closing = False
 
-    def sequence(self, tensor: torch.Tensor, axis: int = -2, *, _fixed_tail=False) -> "PagedTensorSequence":
-        sequence = PagedTensorSequence(self, tuple(tensor.shape), tensor.dtype, axis)
-        if _fixed_tail:
+    def sequence(self, tensor: torch.Tensor, axis: int = -2, *, _fixed_tail=False, _retained_context=True) -> "PagedTensorSequence":
+        sequence = PagedTensorSequence(self, tuple(tensor.shape), tensor.dtype, axis, _retained_context=_retained_context)
+        if _fixed_tail and _retained_context:
             sequence._fixed_tail = self._supports_fixed_kv_tail()
         try:
             sequence.append(tensor)
@@ -1969,7 +2131,7 @@ class WorkingAttentionPager:
 
     @_pager_state_guard
     def append_fixed_kv_pair(self, key, value, next_key, next_value):
-        if self._closed or self._closing:
+        if self.retained_kv_spill_only or self._closed or self._closing:
             return False
         for cursor in (key, value):
             if (type(cursor) is not PagedTensorSequence or getattr(cursor, "_close_pending", False)
@@ -1986,7 +2148,7 @@ class WorkingAttentionPager:
 
     @_pager_state_guard
     def append_shared_kv_pair(self, key, value, next_key, next_value):
-        if self._closed or self._closing or self.resident_budget_bytes != 0:
+        if self.retained_kv_spill_only or self._closed or self._closing or self.resident_budget_bytes != 0:
             return False
         for cursor, incoming in ((key, next_key), (value, next_value)):
             if type(cursor) is not PagedTensorSequence or getattr(cursor, "_close_pending", False) or not cursor.pages:
@@ -2003,7 +2165,7 @@ class WorkingAttentionPager:
         return append_shared_pair(self, key, value, next_key, next_value)
 
     def append_hot_kv_pair(self, key, value, next_key, next_value):
-        if (not acceleration_enabled() or self._closed or self._closing or not self._resident_bytes
+        if (self.retained_kv_spill_only or not acceleration_enabled() or self._closed or self._closing or not self._resident_bytes
                 or type(self.compute_device) is not torch.device or self.compute_device.type != "cpu"
                 or type(next_key) is not torch.Tensor or tuple(next_key.shape) not in ((1, 4, 1, 64), (1, 8, 1, 64))
                 or type(key) is not PagedTensorSequence or key.axis != 2 or key._closed or key._close_pending
@@ -2016,12 +2178,16 @@ class WorkingAttentionPager:
             return maybe_append_pair(self, key, value, next_key, next_value)
 
     def _make_preissued_activity(self, shape, dtype, size):
+        if self.retained_kv_spill_only:
+            raise ValueError("retained KV spill cannot stage a placed suffix")
         identifier = uuid.uuid4().hex
-        page = _ActivityPage(identifier, shape, dtype, size, None)
+        page = _ActivityPage(identifier, shape, dtype, size, None, retained_context=True)
         page.backing = _ActivitySpill(self.directory / (identifier + ".activity"), identifier)
         return page
 
     def _reserve_preissued_activity(self, page, expected):
+        if self.retained_kv_spill_only:
+            raise ValueError("retained KV spill cannot reserve a placed suffix")
         backing = page.backing
         self._pages[page.identifier] = page
         self._owned_spill_leases[backing.key] = 0
@@ -2072,6 +2238,12 @@ class WorkingAttentionPager:
 
     @contextmanager
     def saved_activation_hooks(self) -> Iterator[None]:
+        resident = _ACTIVE_RESIDENT_SAVED_ACTIVATIONS.get()
+        if resident is not None:
+            with resident.hooks(self):
+                yield
+            return
+
         def pack(tensor: torch.Tensor) -> Any:
             # Packed learned synapses remain the core pager's responsibility.
             # A detached small tensor avoids hook reference cycles.
@@ -2107,9 +2279,12 @@ class PagedTensorSequence:
     """Append-only exact tensor pages along one sequence axis."""
 
     def __init__(
-        self, pager: WorkingAttentionPager, shape: Tuple[int, ...], dtype: torch.dtype, axis: int = -2
+        self, pager: WorkingAttentionPager, shape: Tuple[int, ...], dtype: torch.dtype, axis: int = -2, *, _retained_context=True,
     ):
+        if type(_retained_context) is not bool:
+            raise ValueError("paged activity needs its boolean retained-context lineage")
         self.pager = pager
+        self._retained_context = _retained_context
         self.axis = int(axis) % len(shape)
         self._shape = list(int(value) for value in shape)
         self._shape[self.axis] = 0
@@ -2291,6 +2466,7 @@ class PagedTensorSequence:
         size = 512 + len(self.pages) * 64
         result = object.__new__(PagedTensorSequence)
         result.pager, result.axis, result.dtype = self.pager, self.axis, self.dtype
+        result._retained_context = self._retained_context
         result._shape, result.pages, result.ends = [], [], []
         result._closed, result._page_tokens, result._fork_meta_lease = False, self._page_tokens, None
         result._close_active = result._close_pending = False
@@ -2369,19 +2545,20 @@ class PagedTensorSequence:
                         with (prepaid.publish(merged) if prepaid is not None else nullcontext()):
                             if getattr(self, "_fixed_tail", False):
                                 row_bytes = self.pager._fixed_tail_row_bytes(merged, page_tokens)
-                                staged.append(self.pager.save_page(merged, retained_context=True, replaces=old_identifier,
+                                staged.append(self.pager.save_page(merged, retained_context=self._retained_context, replaces=old_identifier,
                                     _fixed_tail_row_bytes=row_bytes))
                             else:
-                                staged.append(self.pager.save_page(merged, retained_context=True, replaces=old_identifier))
+                                staged.append(self.pager.save_page(merged, retained_context=self._retained_context, replaces=old_identifier))
                     length += count; ends.append(length); start = count
             for start in range(start, tensor.shape[self.axis], page_tokens):
                 count = min(page_tokens, tensor.shape[self.axis] - start)
                 if getattr(self, "_fixed_tail", False):
                     chunk = tensor.narrow(self.axis, start, count).movedim(self.axis, 0)
-                    identifier = self.pager.save_page(chunk, retained_context=True,
+                    identifier = self.pager.save_page(chunk, retained_context=self._retained_context,
                         _fixed_tail_row_bytes=self.pager._fixed_tail_row_bytes(chunk, page_tokens))
                 else:
-                    identifier = self.pager.save_page(tensor.narrow(self.axis, start, count).movedim(self.axis, 0), retained_context=True)
+                    identifier = self.pager.save_page(tensor.narrow(self.axis, start, count).movedim(self.axis, 0),
+                                                      retained_context=self._retained_context)
                 staged.append(identifier); length += int(count); ends.append(length)
             self.pager.check_cancelled()
             self._require_page_coordinates()
@@ -2533,7 +2710,7 @@ def _open_hot_append_scratch(pager, cursor, incoming, identifier, size, previous
     # Count the current tail, not the full history. Keep the ordinary path at
     # the earliest tails and beyond the qualified 256-token output page.
     if (not 16 <= previous_tokens < 256 or type(pager) is not WorkingAttentionPager
-            or not acceleration_enabled()
+            or pager.retained_kv_spill_only or not acceleration_enabled()
             or type(pager.compute_device) is not torch.device or pager.compute_device.type != "cpu"):
         return None
     from .hot_kv_append import maybe_scratch
@@ -2805,7 +2982,10 @@ class SavedActivityTensor:
         target = torch.device(self.device if device is None else device)
         size = self.numel * self.element_size
         manager = getattr(self.pager.resource_policy, "device_resources", None)
-        ram_only = manager is not None and manager.settings.get("allowStorageSpill") is False
+        # An exact zero scratch grant is also a real no-spill policy when
+        # there is no separate device resource manager (for example CPU Mini).
+        ram_only = ((target.type == "cpu" and (self.pager.scratch_budget_bytes == 0 or self.pager.retained_kv_spill_only))
+                    or (manager is not None and manager.settings.get("allowStorageSpill") is False))
         if target.type == "cpu" and not ram_only:
             if self.numel == 0:
                 return torch.empty(self.shape, dtype=self.dtype, device=target)
@@ -3041,7 +3221,7 @@ _PAIRED_KV_PREFILL_CALLBACK_ADDRESS = id(_MASK_CALLBACK_CODE)
 def _cold_pair_front(pager, key, value):
     # Only a hint to avoid planning for a wholly warm pair on a pager with
     # other spilled state. The canonical pair revalidates every actual page.
-    if type(pager._pages) is not dict:
+    if pager.retained_kv_spill_only or type(pager._pages) is not dict:
         return False
     for source in (key, value):
         if (type(source) is not PagedTensorSequence or source.pager is not pager or source._closed
@@ -3104,7 +3284,8 @@ def _attention_forward(
             and not getattr(value, "requires_grad", False)):
         from .resident_attention_decomposition import maybe_decompose_resident_tile
         lookahead_tile = maybe_decompose_resident_tile
-    if (accelerated and sequence == 1 and type(pager) is WorkingAttentionPager and pager._spill_bytes > 0
+    if (accelerated and sequence == 1 and type(pager) is WorkingAttentionPager
+            and not pager.retained_kv_spill_only and pager._spill_bytes > 0
             and dropout == 0.0 and type(query) is torch.Tensor and query.device.type in ("cpu", "mps")
             and not query.requires_grad):
         from .cold_kv_pair import maybe_read_pair
@@ -3118,7 +3299,7 @@ def _attention_forward(
             and causal is True and type(offset) is int and offset >= sequence
             and dropout == 0.0
             and type(query) is _MASK_TENSOR and torch.Tensor is _MASK_TENSOR
-            and type(pager) is WorkingAttentionPager and pager._spill_bytes > 0
+            and type(pager) is WorkingAttentionPager and not pager.retained_kv_spill_only and pager._spill_bytes > 0
             and type(key) is PagedTensorSequence and type(value) is PagedTensorSequence and key is not value
             and _get_current_dispatch_mode is not None and _get_current_function_mode is not None
             and _get_current_dispatch_mode() is None and _get_current_function_mode() is None
@@ -3221,9 +3402,10 @@ class _ExactTiledCausalAttention(torch.autograd.Function):
             ctx.sources = None
         else:
             sources: List[PagedTensorSequence] = []
+            kv_only = type(pager) is WorkingAttentionPager and pager.retained_kv_spill_only
             try:
                 for tensor in (query, key, value, output, log_norm):
-                    sources.append(pager.sequence(tensor))
+                    sources.append(pager.sequence(tensor, _retained_context=False) if kv_only else pager.sequence(tensor))
             except BaseException:
                 for source in sources:
                     source.close()

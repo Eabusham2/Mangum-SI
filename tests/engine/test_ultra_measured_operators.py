@@ -14,6 +14,8 @@ import test_ultra_torch as F
 torch, O, C = F.torch, F.operators, F.connections
 R = importlib.import_module(F.PACKAGE + ".ultra_cpu_projection")
 K = importlib.import_module(F.PACKAGE + ".ultra_operator_kernel")
+D = importlib.import_module(F.PACKAGE + ".device_resources")
+Q = importlib.import_module(F.PACKAGE + ".shared_resource_ledger")
 
 
 class Lease:
@@ -123,6 +125,80 @@ class UltraMeasuredOperatorCases(unittest.TestCase):
                     return owner._project_in_phase(values, snapshot, transpose=transpose, use_bias=bias, capability=capability)
             return router.execute(owner, values, snapshot, transpose=transpose, use_bias=bias,
                 capability=capability, original=original)
+
+    def effective_device_fixture(self, *, disabled=False):
+        host = Host(("cuda:0",))
+        manager = host.policy.device_resources
+        topology = manager.topology()
+        topology["devices"][0].update(kind="gpu", nativeComputeSupported=True,
+            availableBytes=65536, allocatedBytes=0, reservedBytes=0)
+        graph_only = {**topology["devices"][0], "id": "fixture-graph", "executionDevice": "npu:0",
+            "backend": "npu", "kind": "npu", "projectionOnly": True}
+        topology["devices"].append(graph_only)
+        manager.settings["allocations"] = ([{"deviceId": "fixture-cuda:0", "enabled": False}] if disabled else [])
+        manager.topology = lambda: topology
+        manager.effective_allocations = lambda *, observed_topology: D._effective_device_allocations(observed_topology, manager.settings)
+        return host, manager
+
+    def test_auto_reads_default_allocation_and_never_probes_graph_only_or_explicitly_disabled_device(self):
+        for disabled, expected in ((False, {"cuda:0"}), (True, set())):
+            with self.subTest(disabled=disabled):
+                host, _manager = self.effective_device_fixture(disabled=disabled)
+                router = R.UltraOperatorRouter(host); router.search.close(); router.search = Plans()
+                owner = F.owner(self.matrix()); snapshot = owner.capture_projection()
+                values = torch.ones((4, 5), dtype=torch.float64)
+                try:
+                    with patch.object(R, "UltraOperatorRunner", Runner):
+                        output = self.invoke(router, owner, values, snapshot)
+                    self.assertTrue(K.same_projection_bits(output, owner.project(values, snapshot)))
+                    self.assertEqual(set(router.runners), expected)
+                    self.assertEqual({name for name, *_ in Runner.calls}, expected)
+                finally:
+                    router.close(); snapshot.close(); owner.close(); Runner.calls = []
+
+    def test_implicit_device_without_grant_uses_cpu_then_reconsiders_when_same_topology_gains_grant(self):
+        host, manager = self.effective_device_fixture()
+        router = R.UltraOperatorRouter(host); router.search.close(); router.search = Plans()
+        owner = F.owner(self.matrix()); snapshot = owner.capture_projection()
+        values = torch.ones((4, 5), dtype=torch.float64)
+        grant = host.policy.shared_ledger.device_grant
+        def no_grant(_owner, execution_device):
+            raise Q.SharedQuotaPause("implicit fixture awaiting a Main grant", {
+                "executionDevice": execution_device, "deviceGrantVerified": False})
+        try:
+            with patch.object(R, "UltraOperatorRunner", Runner):
+                host.policy.shared_ledger.device_grant = no_grant
+                result = self.invoke(router, owner, values, snapshot)
+                self.assertTrue(K.same_projection_bits(result, owner.project(values, snapshot)))
+                self.assertFalse(router.cpu_incumbent_only(owner, values))
+                self.assertEqual(Runner.created, [])
+                host.policy.shared_ledger.device_grant = grant
+                self.invoke(router, owner, values, snapshot)
+                self.assertEqual(set(router.runners), {"cuda:0"})
+                manager.settings["allocations"] = [{"deviceId": "fixture-cuda:0", "enabled": True}]
+                host.policy.shared_ledger.device_grant = no_grant
+                with self.assertRaisesRegex(Q.SharedQuotaPause, "awaiting a Main grant"):
+                    self.invoke(router, owner, values, snapshot)
+        finally: router.close(); snapshot.close(); owner.close()
+
+    def test_cpu_only_fast_path_reconsiders_a_new_device_even_without_a_manual_settings_change(self):
+        host, manager = self.effective_device_fixture()
+        topology = manager.topology()
+        manager.topology = lambda: {"devices": []}
+        router = R.UltraOperatorRouter(host); router.search.close(); router.search = Plans()
+        owner = F.owner(self.matrix()); snapshot = owner.capture_projection()
+        values = torch.ones((2, 5), dtype=torch.float64)
+        try:
+            with patch("time.monotonic", return_value=100.0):
+                self.invoke(router, owner, values, snapshot)
+                self.assertTrue(router.cpu_incumbent_only(owner, values))
+            manager.topology = lambda: topology
+            with patch("time.monotonic", return_value=106.0), patch.object(R, "UltraOperatorRunner", Runner):
+                self.assertFalse(router.cpu_incumbent_only(owner, values))
+                result = self.invoke(router, owner, values, snapshot)
+                self.assertTrue(K.same_projection_bits(result, owner.project(values, snapshot)))
+                self.assertEqual(set(router.runners), {"cuda:0"})
+        finally: router.close(); snapshot.close(); owner.close()
 
     def test_each_device_and_mixed_axes_preserve_strengths_parallel_bias_and_owner(self):
         host = Host(("cuda:0", "cuda:1", "npu:0", "tpu:0", "lpu:0", "xpu:0"))

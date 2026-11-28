@@ -1,6 +1,6 @@
 import type { EvolutionRun, EvolutionStartRequest } from "./types";
 import { normalizeCompatibleArchitectureMutation } from "./architectureMutation";
-import { validateWeightPatch } from "./weightSpace";
+import { validateNativeWeightPatch } from "./weightSpace";
 import { validateNapRequest } from "./nap";
 import { validateAutonomousPracticeRequest } from "./autonomousPractice";
 
@@ -82,7 +82,7 @@ export function nativeCandidateToolRequest(brainId: string, input: Record<string
     for (const field of ["texts", "sourceIds", "epochs", "learningRate", "latentReplay", "architectureChange", "addExperts", "geometryHoldouts"]) {
       if (Object.hasOwn(input, field)) throw new Error("Direct weight patches cannot silently mix training or architecture changes.");
     }
-    request.weightPatch = validateWeightPatch(input.weightPatch, brainId);
+    request.weightPatch = validateNativeWeightPatch(input.weightPatch, brainId);
   } else if (Object.hasOwn(input, "weightPatch")) {
     throw new Error("A direct weight patch requires a weights candidate.");
   }

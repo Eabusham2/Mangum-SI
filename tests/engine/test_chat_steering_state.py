@@ -2,7 +2,7 @@
 import sys
 import threading
 import unittest
-from contextlib import nullcontext
+from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,17 +15,21 @@ from worker import ChatSteeringState, RpcFault, Worker
 class ChatSteeringTests(unittest.TestCase):
     def test_pre_neural_yield_does_not_construct_or_access_a_model(self):
         # An inert namespace intentionally has no decoder/parameters/memory.
-        # The actual method must yield before any neural work can be touched.
+        # The method body must yield before any neural work. The real entry
+        # decorator separately authenticates a live finalization-source owner.
         owner = SimpleNamespace(brain_id="brain", completed_chat_turns=[],
-            config=SimpleNamespace(max_seq_len=256),
+            config=SimpleNamespace(max_seq_len=256, hardware_tier="personal"), _activity_now=lambda: None,
             _validated_chat_turn_id=AdaptiveBrain._validated_chat_turn_id)
-        result = AdaptiveBrain.chat(owner, "original input", turn_id="old", steer_check=lambda: True)
+        result = unwrap(AdaptiveBrain.chat)(owner, "original input", turn_id="old", steer_check=lambda: True)
         self.assertTrue(result["zeroTokenYield"])
         self.assertFalse(result["turnCommitted"])
         self.assertEqual(result["text"], "")
     def test_exact_emitted_prefix_has_no_trim_or_fabricated_ending(self):
         result = generation_completion([1, 2], lambda _ids: " actual prefix ", True)
-        self.assertEqual(result, {"text": " actual prefix ", "steered": True, "nativeStopped": False, "zeroTokenYield": False})
+        self.assertEqual({key: result[key] for key in ("text", "steered", "nativeStopped", "zeroTokenYield")},
+            {"text": " actual prefix ", "steered": True, "nativeStopped": False, "zeroTokenYield": False})
+        binding = result["publicTextBinding"]
+        self.assertEqual((binding["normalization"], binding["removedPrefixUtf16"], binding["removedSuffixUtf16"]), ("identity", 0, 0))
 
     def test_private_candidate_and_empty_yield_never_manufacture_question_mark(self):
         self.assertEqual(generation_completion([1, 2], lambda _ids: "private answer", True, True)["text"], "")
@@ -51,6 +55,8 @@ class ChatSteeringTests(unittest.TestCase):
         worker._steering_lock = threading.RLock()
         worker._chat_steering = {}
         worker._cooperative_cancel = threading.Event()
+        worker._mcp_sampling_lock = threading.RLock()
+        worker._mcp_sampling_records = {}
         return worker
 
     def steer(self, worker, **params):
@@ -76,17 +82,30 @@ class ChatSteeringTests(unittest.TestCase):
             with self.assertRaises(RpcFault): self.steer(worker, **params)
         self.assertFalse(session.requested.is_set())
 
+    def test_open_generation_steer_is_exact_and_cannot_be_overwritten(self):
+        worker = self.worker()
+        session = ChatSteeringState("brain", "old")
+        worker._chat_steering[("brain", "old")] = session
+        self.assertFalse(self.steer(worker, requireOpen=True)["result"]["requested"])
+        self.assertFalse(session.requested.is_set())
+        session.claimed = True
+        session.generation_open = False
+        self.assertFalse(self.steer(worker, requireOpen=True)["result"]["requested"])
+        session.generation_open = True
+        self.assertEqual(self.steer(worker, requireOpen=True)["result"]["successorTurnId"], "new")
+        self.assertFalse(self.steer(worker, successorTurnId="other")["result"]["requested"])
+        self.assertEqual(session.successor_id, "new")
+
     def test_zero_yield_worker_path_does_not_reload_or_invent_committed_response(self):
         worker = self.worker()
-        brain = SimpleNamespace(brain_id="brain", conversation=SimpleNamespace(summary=lambda: {}),
-            resource_policy=SimpleNamespace(status=lambda **_: {"memoryPressure": False}, reserve_ram=lambda *_: nullcontext()),
-            chat=lambda *_args, **_kwargs: {"steered": True, "zeroTokenYield": True, "turnCommitted": False})
-        worker._get = lambda _params: brain
+        brain = SimpleNamespace(brain_id="brain")
         worker._restore_committed_brain_after_failed_chat = lambda *_args, **_kwargs: self.fail("warm yield reloaded the brain")
         with self.assertRaises(RpcFault) as raised:
-            worker._chat({"brainId": "brain", "input": "original input", "streamId": "old"}, "rpc-old", lambda: True)
+            worker._complete_chat_output_result({"steered": True, "zeroTokenYield": True, "turnCommitted": False},
+                None, brain, "old", "a" * 64)
         self.assertEqual(raised.exception.code, -32801)
         self.assertTrue(raised.exception.data["zeroTokenYield"])
+        self.assertEqual(raised.exception.data["turnId"], "old")
         self.assertFalse(worker._cooperative_cancel.is_set())
 
 

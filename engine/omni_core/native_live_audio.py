@@ -16,12 +16,14 @@ import json
 import os
 from pathlib import Path
 import queue
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import stat
 import subprocess
 import threading
 import sys
+import time
 import wave
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from types import BuiltinFunctionType
 
 import torch
@@ -275,7 +277,145 @@ def _encoded_format(payload, mime):
     raise ValueError("live audio MIME does not match a supported container")
 
 
-def _encoded_windows(brain, payload, mime, receipt, cancelled):
+def _posix_active_audio_blocks(process, source, count, check):
+    incoming, outgoing = process.stdin.fileno(), process.stdout.fileno()
+    os.set_blocking(incoming, False)
+    os.set_blocking(outgoing, False)
+    offset = 0
+    with DefaultSelector() as ready:
+        ready.register(incoming, EVENT_WRITE)
+        ready.register(outgoing, EVENT_READ)
+        while ready.get_map():
+            check()
+            for key, _ in ready.select(timeout=.05):
+                check()
+                if key.fd == incoming:
+                    try:
+                        offset += os.write(incoming, source[offset:offset + _IO_BYTES])
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError as error:
+                        raise ValueError("live audio codec did not consume its complete capture") from error
+                    if offset == len(source):
+                        ready.unregister(incoming)
+                        process.stdin.close()
+                else:
+                    try:
+                        piece = os.read(outgoing, count())
+                    except BlockingIOError:
+                        continue
+                    if piece:
+                        yield piece
+                    else:
+                        ready.unregister(outgoing)
+
+
+def _windows_active_audio_blocks(process, source, count, check):
+    # On Windows CPython 3.11, select cannot wait on subprocess pipes and
+    # os.set_blocking is not available. Configure only the parent's write end
+    # for PIPE_NOWAIT; the read handle needs no access beyond PeekNamedPipe.
+    from _winapi import ERROR_BROKEN_PIPE, ERROR_NO_DATA, PeekNamedPipe, ReadFile, SetNamedPipeHandleState, WriteFile
+    from msvcrt import get_osfhandle
+
+    incoming, outgoing = (get_osfhandle(stream.fileno()) for stream in (process.stdin, process.stdout))
+    closed = (ERROR_BROKEN_PIPE, ERROR_NO_DATA, 233)  # ERROR_PIPE_NOT_CONNECTED
+
+    def require_input(error):
+        if getattr(error, "winerror", None) in closed:
+            raise ValueError("live audio codec did not consume its complete capture") from error
+        raise error
+
+    try:
+        SetNamedPipeHandleState(incoming, 1, None, None)  # PIPE_NOWAIT | PIPE_READMODE_BYTE
+    except OSError as error:
+        require_input(error)
+    offset, eof = 0, False
+    while offset < len(source) or not eof:
+        check()
+        progress = False
+        if offset < len(source):
+            # Windows can return zero rather than a partial write when the
+            # whole request will not fit. Probe smaller chunks before waiting
+            # so a clip larger than the pipe's quota never stalls on its size.
+            request_size = min(_IO_BYTES, len(source) - offset)
+            while request_size:
+                try:
+                    written, _ = WriteFile(incoming, source[offset:offset + request_size])
+                except OSError as error:
+                    require_input(error)
+                if written:
+                    offset += written
+                    progress = True
+                    break
+                request_size //= 2
+            if offset == len(source):
+                process.stdin.close()
+        if not eof:
+            try:
+                available, _ = PeekNamedPipe(outgoing)
+                # This is the only reader of this handle. Never request more
+                # than is already available or can fit the current PCM window.
+                if available:
+                    piece, _ = ReadFile(outgoing, min(count(), available))
+                    if piece:
+                        yield piece
+                        progress = True
+            except OSError as error:
+                if getattr(error, "winerror", None) not in closed:
+                    raise
+                eof = True
+        if not progress and (offset < len(source) or not eof):
+            time.sleep(.01)
+
+
+def _active_encoded_pipe(brain, process, payload, receipt, cancelled):
+    """Transfer a pinned local clip on its serialized caller, with no pipe threads."""
+    size = int(brain.config.audio_samples) * 4
+    pending = bytearray()
+    check = partial(_check, brain, cancelled)
+
+    def receive():
+        if len(pending) % 4:
+            raise ValueError("live audio codec returned a partial PCM sample")
+        values = _pcm_values(pending, 4, 1, floating=True)
+        actual = values.numel()
+        pending.clear()
+        receipt["decodedWindows"] += 1
+        receipt["modelSamples"] += actual
+        return F.pad(values, (0, int(brain.config.audio_samples) - actual)).reshape(1, 1, -1).to(brain.device), actual / 16000.
+
+    try:
+        transfer = _windows_active_audio_blocks if os.name == "nt" else _posix_active_audio_blocks
+        with memoryview(payload) as source, closing(transfer(process, source, lambda: size - len(pending), check)) as blocks:
+            for piece in blocks:
+                pending.extend(piece)
+                if len(pending) == size:
+                    yield receive()
+        if pending:
+            check()
+            yield receive()
+        while process.poll() is None:
+            check()
+            try: process.wait(timeout=.05)
+            except subprocess.TimeoutExpired: pass
+        check()
+        if process.returncode != 0 or not receipt["modelSamples"]:
+            raise ValueError("live audio codec did not completely traverse the capture")
+    finally:
+        # On every terminal path release the actual raw input/output handles
+        # before yielding back to the containing chat. No reader can outlive it.
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try: process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait(timeout=2)
+        finally:
+            for stream in (process.stdin, process.stdout):
+                if stream is not None and not stream.closed: stream.close()
+
+
+def _encoded_windows(brain, payload, mime, receipt, cancelled, *, used_codec=None, active_pipe=False):
     format_name, allowed_formats = _encoded_format(payload, mime)
     size = int(brain.config.audio_samples) * 4
     budget = 16 * 1024 ** 2 + len(payload) * 4 + size * 64
@@ -285,8 +425,16 @@ def _encoded_windows(brain, payload, mime, receipt, cancelled):
             "-protocol_whitelist", "pipe", "-format_whitelist", allowed_formats, "-f", format_name]
         if format_name == "mov": arguments.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
         arguments.extend(["-i", "pipe:0", "-map", "0:a", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+        if active_pipe:
+            _check(brain, cancelled)
         process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0 if active_pipe else -1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        if active_pipe:
+            yield from _active_encoded_pipe(brain, process, payload, receipt, cancelled)
+            if used_codec is not None:
+                used_codec(executable)
+            return
         stopped, blocks, writer_error = threading.Event(), queue.Queue(maxsize=1), []
         def offer(piece):
             while not stopped.is_set():
@@ -336,6 +484,8 @@ def _encoded_windows(brain, payload, mime, receipt, cancelled):
                 stopped.wait(.02)
             if process.returncode != 0 or writer_error or not receipt["modelSamples"]:
                 raise ValueError("live audio codec did not completely traverse the capture")
+            if used_codec is not None:
+                used_codec(executable)
         finally:
             stopped.set()
             if process.poll() is None:
@@ -351,7 +501,8 @@ def _encoded_windows(brain, payload, mime, receipt, cancelled):
                 if stream is not None and not stream.closed: stream.close()
 
 
-def perceive_live_audio(brain, payload, mime_type, settings, cancelled=None):
+def perceive_live_audio(brain, payload, mime_type, settings, cancelled=None, *, _used_codec=None, _max_model_samples=None,
+                       _active_pipe=False):
     """Return one current-brain latent after every decoded native audio window."""
     cancelled = cancelled or (lambda: False)
     if not isinstance(payload, bytes) or not payload:
@@ -361,6 +512,8 @@ def perceive_live_audio(brain, payload, mime_type, settings, cancelled=None):
     if not brain.config.audio_enabled:
         raise ValueError("this brain's native audio region is disabled")
     mime = mime_type.strip().lower().split(";", 1)[0]
+    if _active_pipe and (os.name not in ("posix", "nt") or mime in _PCM_FLOAT | _PCM_SHORT | _WAV):
+        raise ValueError("Active encoded capture needs its original bounded local pipe owner")
     diagnostics = {"sourceBytes": len(payload), "sourceSha256": hashlib.sha256(payload).hexdigest(),
         "modelSampleRate": 16000, "modelSamples": 0, "decodedWindows": 0,
         "wholeInputTraversed": False, "nativeSensory": False, "transcriptUsed": False}
@@ -376,17 +529,25 @@ def perceive_live_audio(brain, payload, mime_type, settings, cancelled=None):
             brain.modalities.eval()
             with torch.no_grad(), native_parameter_read_only(), pager.activate(cancelled) if pager is not None else nullcontext():
                 windows = (_pcm_windows(brain, payload, mime, settings, diagnostics, cancelled)
-                    if mime in _PCM_FLOAT | _PCM_SHORT | _WAV else _encoded_windows(brain, payload, mime, diagnostics, cancelled))
+                    if mime in _PCM_FLOAT | _PCM_SHORT | _WAV else _encoded_windows(brain, payload, mime, diagnostics, cancelled,
+                        used_codec=_used_codec, active_pipe=_active_pipe))
                 try:
                     for index, (tensor, elapsed) in enumerate(windows):
                         _check(brain, cancelled)
+                        if _max_model_samples is not None and diagnostics["modelSamples"] > _max_model_samples:
+                            raise ValueError("live audio exceeded its original bounded active capture window; no partial clip was accepted")
                         with brain.resource_policy.reserve_ram(int(brain.config.audio_samples) * 128 + dimensions * 64 + _IO_BYTES * 2,
                                 "live audio native perception window"):
                             from .native_sensory_feedback import perceive_native
                             embedding = perceive_native(brain, "audio", tensor)
                             if embedding.shape != (1, dimensions) or not bool(torch.isfinite(embedding).all()):
                                 raise ValueError("live audio perception returned invalid same-brain activity")
-                            symbol = brain.memory.space.symbol("native-live-audio-window:%d" % index)
+                            name = "native-live-audio-window:%d" % index
+                            if getattr(brain, "_mini_connected_mount", None) is not None:
+                                from .mini_connected_live_visual import mini_connected_live_symbol
+                                symbol = mini_connected_live_symbol(brain, name)
+                            else:
+                                symbol = brain.memory.space.symbol(name)
                             position = brain._idea_model_vector(symbol).detach().cpu().float().reshape(-1)
                             if position.numel() != dimensions or not bool(torch.isfinite(position).all()):
                                 raise ValueError("live audio position binding has invalid same-brain dimensions")

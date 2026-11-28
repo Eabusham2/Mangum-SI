@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import type { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
-import { createPackage } from "@electron/asar";
+import { createPackage, uncache } from "@electron/asar";
 import { afterEach, describe, expect, it } from "vitest";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -27,7 +27,7 @@ async function fixture(portable: boolean) {
 describe("portable Windows build receipts (owned inert files only)", () => {
   it("afterPack uses the installed builder's real Arch enum, verifies compiled source presence and records only actual package-byte evidence", async () => {
     const root = await fixture(true), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as (context: unknown) => Promise<void>;
-    await hook({ electronPlatformName: "linux" }); // No file lookup or receipt for another platform.
+    await hook({ electronPlatformName: "freebsd" }); // No file lookup or receipt for unsupported platforms.
     await hook({ electronPlatformName: "win32", arch: 3, appOutDir: root, packager: { appInfo: { version: "1.1.1" } } });
     const url = pathToFileURL(join(process.cwd(), "scripts", "portable-runtime-receipt.mjs")).href;
     const reader = await import(url) as { verifyWindowsPortableRuntimeReceipt(value: { directory: string; version: string }): Promise<Record<string, unknown>> };
@@ -73,5 +73,54 @@ describe("portable Windows build receipts (owned inert files only)", () => {
     expect(source).toContain('packaged.main !== "out/main/index.js"');
     expect(source).toContain("extractFile(path, normalize(packaged.main), false)");
     expect(source).not.toContain("extractFile(path, packaged.main, false)");
+  });
+});
+
+describe("POSIX portable build receipts (inert native headers and archive)", () => {
+  it.each(["linux", "darwin"] as const)("seals %s from actual package bytes and requires the new compiled layout", async platform => {
+    const root = await fixture(true), mac = platform === "darwin";
+    const executable = mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+    const resources = mac ? "Contents/Resources" : "resources";
+    const native = Buffer.alloc(64);
+    if (mac) { native.writeUInt32LE(0xfeedfacf, 0); native.writeUInt32LE(0x0100000c, 4); }
+    else { native.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); native.writeUInt16LE(183, 18); }
+    await mkdir(dirname(join(root, executable)), { recursive: true });
+    await mkdir(join(root, resources, "engine-runtime"), { recursive: true });
+    await writeFile(join(root, executable), native, { mode: 0o755 });
+    await writeFile(join(root, resources, "engine-runtime", "omni-engine"), native, { mode: 0o755 });
+    const archive = async (fragment: string) => {
+      const path = join(root, "owned-inert-asar");
+      await writeFile(join(path, "out", "main", "index.js"), `/* Inert fixture: omni-portable-launcher omni-portable-workspace portable-destination.json portable-adoption ${fragment} */`);
+      const archivePath = join(root, resources, "app.asar");
+      await finished(await createPackage(path, archivePath) as unknown as Writable, { cleanup: true });
+      uncache(archivePath);
+    };
+    await archive("");
+    const url = pathToFileURL(join(process.cwd(), "scripts", "portable-runtime-receipt.mjs")).href;
+    const receipts = await import(url) as {
+      writePosixPortableRuntimeReceipt(options: unknown): Promise<unknown>;
+      verifyPosixPortableRuntimeReceipt(options: unknown): Promise<unknown>;
+    };
+    const options = { directory: root, platform, architecture: "arm64", version: "1.1.1", sourceCommit: "a".repeat(40) };
+    await expect(receipts.writePosixPortableRuntimeReceipt(options)).rejects.toThrow("stale");
+    await archive("portable-posix-native-v1");
+    if (mac) {
+      await archive("portable-posix-native-v1 omni-portable-runtime-transition");
+      const helper = join(root, resources, "tools", "omni-portable-exchange");
+      await expect(receipts.writePosixPortableRuntimeReceipt(options)).rejects.toThrow(/exchange helper/);
+      await mkdir(dirname(helper), { recursive: true });
+      const intel = Buffer.from(native); intel.writeUInt32LE(0x01000007, 4);
+      await writeFile(helper, intel, { mode: 0o755 });
+      await expect(receipts.writePosixPortableRuntimeReceipt(options)).rejects.toThrow(/exchange helper/);
+      await writeFile(helper, native);
+    }
+    const receipt = await receipts.writePosixPortableRuntimeReceipt(options);
+    expect(receipt).toMatchObject({ runtimeLayout: "portable-posix-native-v1", platform, architecture: "arm64", workerArchitecture: "arm64", executable });
+    if (mac) expect(receipt).toMatchObject({ runtimeTransitionProtocol: 1 });
+    const receiptPath = mac ? "Contents/Resources/portable-runtime.json" : "resources/tools/portable-runtime.json";
+    expect(JSON.parse(await readFile(join(root, receiptPath), "utf8"))).toEqual(receipt);
+    expect(await receipts.verifyPosixPortableRuntimeReceipt(options)).toMatchObject({ sourceCommit: options.sourceCommit, runtimeReceiptVerified: true, selectedInstanceTested: false, neuralAcceptanceTested: false });
+    await writeFile(join(root, resources, "app.asar"), "tampered");
+    await expect(receipts.verifyPosixPortableRuntimeReceipt(options)).rejects.toThrow("ASAR");
   });
 });

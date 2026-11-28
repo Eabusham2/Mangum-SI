@@ -8,7 +8,7 @@ import { AgentChildOutput, AgentParentOutputPending } from "./agentOutputTransfe
  * No prompt-wrapped foreign model or implicit grant. Only main composes this.
  */
 export function managedAgentRunner(dependencies: {
-  service: Pick<BrainService, "repository" | "updateConfig" | "loadInstance">;
+  service: Pick<BrainService, "repository" | "updateConfig" | "loadInstance"> & Partial<Pick<BrainService, "withConnectedMiniAgentBestWork">>;
   actions: Pick<ChatActionController, "send" | "cancel">;
   tools: Pick<ToolExecutor, "cancel">;
   requireRunnable(brainId: string): void;
@@ -31,7 +31,9 @@ export function managedAgentRunner(dependencies: {
     try {
       const child = await service.repository.get(brainId);
       if (child.config.idleCognition) throw new Error("A spawned agent must not start a separate idle-cognition owner.");
-      await service.updateConfig(brainId, { ...child.config, bestWorkEnabled: context.bestWorkEnabled,
+      const connectedMini = child.config.nativeArchitecture?.formatVersion === 9;
+      if (connectedMini && !service.withConnectedMiniAgentBestWork) throw new Error("Connected Mini agent branches need their private Main request scope.");
+      if (!connectedMini) await service.updateConfig(brainId, { ...child.config, bestWorkEnabled: context.bestWorkEnabled,
         bestWorkExplorationBranches: context.bestWorkExplorationBranches });
       signal.throwIfAborted(); dependencies.requireRunnable(brainId);
       const loaded = await service.loadInstance(brainId);
@@ -57,7 +59,9 @@ export function managedAgentRunner(dependencies: {
       await dependencies.prepareTools?.(brainId, context.parentBrainId, signal);
       signal.throwIfAborted(); dependencies.requireRunnable(brainId);
       chatDispatched = true;
-      const result = await actions.send(brainId, objective, signal, turnId);
+      const send = () => actions.send(brainId, objective, signal, turnId);
+      const result = connectedMini ? await service.withConnectedMiniAgentBestWork!(child, context.parentBrainId, turnId,
+        context.bestWorkEnabled, context.bestWorkExplorationBranches, send) : await send();
       // Actual synchronous Core registration precedes runner return. A copy
       // failure retains this result; the caller must not repeat actions.send.
       return context.output ? context.output.retainResult(result) : result;

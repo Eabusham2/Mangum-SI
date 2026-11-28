@@ -2,6 +2,40 @@ import { _electron as electron, expect, test } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { FullMergeStartRequest } from "../../src/shared/fullMerge";
+
+test("Mini merge reviews both saved parents before submitting the typed request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-mini-merge-ui-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name, value]) => name !== "ELECTRON_RUN_AS_NODE" && value !== undefined)) as Record<string, string>;
+  const application = await electron.launch({ args: [resolve("tests/e2e/full-merge-main.cjs")], env: {
+    ...env, OMNI_MERGE_UI_DATA: root, OMNI_MERGE_UI_REPO: process.cwd(), OMNI_MERGE_UI_MINI: "1"
+  } });
+  try {
+    const page = await application.firstWindow();
+    await expect(page.getByText("Aster · Mini", { exact: true })).toBeVisible();
+    await expect(page.getByText("Lumen · Mini", { exact: true })).toBeVisible();
+    await page.getByText("Memory and storage settings", { exact: true }).click();
+    await expect(page.getByLabel("Hardware policy")).toHaveValue("personal");
+    await expect(page.getByLabel("Context tokens")).toHaveValue("2048");
+    await expect(page.getByLabel("Working patterns", { exact: true })).toHaveValue("384");
+    await expect(page.getByLabel("Context tokens")).not.toBeEditable();
+    await expect(page.getByRole("button", { name: "Choose destination spill drives…" })).toHaveCount(0);
+    await page.getByLabel("Storage reservation (GiB)").fill("0.75");
+    await page.getByLabel("Name", { exact: true }).fill("Connected Mini fixture");
+    const submit = page.getByRole("button", { name: "Create merged brain" });
+    await expect(submit).toBeDisabled();
+    await page.getByLabel("I confirm these settings and access choices", { exact: false }).check();
+    await submit.click();
+    await expect(page.getByText("Copying complete snapshots", { exact: true })).toBeVisible();
+    const submitted = await page.evaluate(() => (window as unknown as { __fullMergeRequests: FullMergeStartRequest[] }).__fullMergeRequests);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toMatchObject({ name: "Connected Mini fixture", hardwareTier: "personal", parentIds: ["parent-0", "parent-1"],
+      config: { architectureChoice: "mini", workingMemorySlots: 384, contextWindowTokens: 2048, storagePoolBytes: 3 * 2 ** 28 },
+      accessPolicy: { credentials: "none", mcp: "disabled" } });
+    expect(submitted[0]).not.toHaveProperty("spillPoolSelectionId");
+    expect(submitted[0]?.config).not.toHaveProperty("nativeArchitecture");
+  } finally { await application.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 test("complete merge review reaches typed transport and renders pause/resume/stop receipts across themes", async () => {
   const root = await mkdtemp(join(tmpdir(), "omni-merge-ui-"));

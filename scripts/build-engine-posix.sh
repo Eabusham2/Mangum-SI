@@ -9,6 +9,8 @@ DIST_ROOT="${REPO_ROOT}/engine-dist"
 WORK_ROOT="${REPO_ROOT}/.engine-build"
 PYTHON_BIN="${OMNI_BUILD_PYTHON:-python3}"
 LOCK_INSTALLER="${REPO_ROOT}/scripts/install-engine-lock.py"
+MINI_CUDA_BUILDER="${REPO_ROOT}/scripts/build-mini-cuda-kernel.py"
+ENGINE_BUILD_PROFILE="${OMNI_ENGINE_BUILD_PROFILE:-default}"
 
 case "$(uname -s)" in
   Darwin) HOST_PLATFORM="mac" ;;
@@ -34,13 +36,28 @@ if [[ ! -f "${LOCK_INSTALLER}" ]]; then
   exit 2
 fi
 
+case "${ENGINE_BUILD_PROFILE}" in
+  default) ;;
+  cuda128)
+    if [[ "${HOST_PLATFORM}" != "linux" || "$(uname -m)" != "x86_64" ]]; then
+      echo "The cuda128 worker build requires a native Linux x86_64 host." >&2
+      exit 2
+    fi
+    "${PYTHON_BIN}" "${MINI_CUDA_BUILDER}" --check-toolkit 12.8
+    ;;
+  *)
+    echo "OMNI_ENGINE_BUILD_PROFILE must be default or cuda128." >&2
+    exit 2
+    ;;
+esac
+
 if [[ "${OMNI_SKIP_BUILD_DEPENDENCY_INSTALL:-0}" == "1" ]]; then
-  "${PYTHON_BIN}" "${LOCK_INSTALLER}" --verify-only || {
+  "${PYTHON_BIN}" "${LOCK_INSTALLER}" --profile "${ENGINE_BUILD_PROFILE}" --verify-only || {
     echo "The existing Python environment does not match the reviewed engine release lock." >&2
     exit 1
   }
 else
-  "${PYTHON_BIN}" "${LOCK_INSTALLER}"
+  "${PYTHON_BIN}" "${LOCK_INSTALLER}" --profile "${ENGINE_BUILD_PROFILE}"
 fi
 
 # These are fixed, repository-local build directories rather than user paths.
@@ -52,11 +69,21 @@ fi
   --output-directory "${REPO_ROOT}/engine/omni_core/native"
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-basic-cpu-worker-kernel.py" --engine-build \
   --output-directory "${REPO_ROOT}/engine/omni_core/native"
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-mini-native-kernels.py" \
+  --output-directory "${REPO_ROOT}/engine/omni_core/native" --include-intel-metal
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-swiglu-kernel.py" \
   --output-directory "${REPO_ROOT}/engine/omni_core/native"
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-device-kernels.py" --if-available
-"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-vulkan-kernels.py" --if-available
+if [[ "${HOST_PLATFORM}" == "linux" && "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-vulkan-kernels.py"
+else
+  "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-packed-vulkan-kernels.py" --if-available
+fi
 rm -rf -- "${DIST_ROOT}" "${WORK_ROOT}"
+MINI_CUDA_STAGE="${WORK_ROOT}/mini-cuda-artifact"
+if [[ "${ENGINE_BUILD_PROFILE}" == "cuda128" ]]; then
+  "${PYTHON_BIN}" "${MINI_CUDA_BUILDER}" --require-toolkit 12.8 --output-directory "${MINI_CUDA_STAGE}"
+fi
 
 COPY_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-native-draft-copy.py" \
   --output "${WORK_ROOT}/native-modules/_native_draft_copy.so")"
@@ -67,6 +94,10 @@ COLUMN_BATCH_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-colu
 TILED_I8_MODULE="$("${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-tiled-i8-kernel.py" \
   --output "${WORK_ROOT}/native-modules/omni_standard_cpu_tiled_i8.dylib")"
 set --
+if [[ "${ENGINE_BUILD_PROFILE}" == "cuda128" ]]; then
+  # Preserve the exact compiler bytes for the worker's runtime receipt.
+  set -- "$@" --add-data "${MINI_CUDA_STAGE}:omni_core/native"
+fi
 if [[ -n "${COPY_MODULE}" ]]; then
   set -- "$@" --add-binary "${COPY_MODULE}:omni_core"
 fi
@@ -121,6 +152,15 @@ fi
 if [[ "${HOST_PLATFORM}" == "mac" ]]; then
   "${PYTHON_BIN}" "${REPO_ROOT}/scripts/finalize-native-kernel-manifest.py" \
     --worker-root "${DIST_ROOT}/omni-engine"
+fi
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-mini-native-kernels.py" \
+  --verify-worker-root "${DIST_ROOT}/omni-engine"
+if [[ "${ENGINE_BUILD_PROFILE}" == "cuda128" ]]; then
+  "${PYTHON_BIN}" "${MINI_CUDA_BUILDER}" --require-toolkit 12.8 \
+    --verify-worker-root "${DIST_ROOT}/omni-engine" --staged-directory "${MINI_CUDA_STAGE}"
+else
+  "${PYTHON_BIN}" "${MINI_CUDA_BUILDER}" --expect-absent \
+    --verify-worker-root "${DIST_ROOT}/omni-engine" --staged-directory "${MINI_CUDA_STAGE}"
 fi
 "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build-standard-cpu-swiglu-kernel.py" --verify-if-present \
   --output-directory "${DIST_ROOT}/omni-engine/_internal/omni_core/native"

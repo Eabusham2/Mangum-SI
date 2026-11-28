@@ -13,6 +13,8 @@ import { basicConnectedSavedInventory } from "./basicConnectedSavedInventory";
 import { validateBasicBrainShape } from "./basicNativeArchitecture";
 import { basicSavedGrowthOwners } from "./basicSavedLayoutInventory";
 import { validateNapState } from "./napState";
+import { validateMiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
+import type { MiniCatalogSourceBinding } from "../shared/wholeBrainInspection";
 
 const CATALOG_FORMAT = "omni-whole-brain-catalog";
 const LINEAGE_FORMAT = "omni-whole-brain-catalog-lineage";
@@ -26,6 +28,10 @@ export interface WholeBrainCatalogReadOptions {
   admit?(bytes: number, purpose: string): Promise<void> | void;
   /** Actual installation-local picker owner, never bundle/token/PID flags. */
   pendingMediaData?: SpillPoolAuthority;
+  /** Owned extraction can separate the Mini root/MSS from catalog entries. */
+  miniBoundaryDirectory?: string;
+  miniMetadataPath?: string;
+  miniStateDirectory?: string;
 }
 export async function admitWholeBrainCatalogMemory(options: WholeBrainCatalogReadOptions, bytes: number, purpose: string): Promise<void> {
   options.signal?.throwIfAborted();
@@ -211,6 +217,48 @@ export function checkedBasicCatalogSourceBinding(value: unknown): Row {
   return row;
 }
 
+export function checkedMiniCatalogSourceBinding(value: unknown): MiniCatalogSourceBinding {
+  const row = object(value, "Mini catalog source binding");
+  const hashes = ["coreSha256", "generationSha256", "nativeArchitectureSha256"] as const;
+  exactKeys(row, ["format", ...hashes], "Mini catalog source binding");
+  if (row.format !== "omni-mini-application-checkpoint-1" ||
+      hashes.some(key => { const value = row[key]; return typeof value !== "string" || !SHA.test(value); }))
+    throw new Error("Invalid Mini native catalog source receipt.");
+  return structuredClone(row) as unknown as MiniCatalogSourceBinding;
+}
+
+export function checkMiniCatalogOwnerRecord(row: Row, generation: unknown): void {
+  const native = row.sourceKind === "mini-unified-mss" || row.miniStreams !== undefined ||
+    row.className === "MiniPagedProjection" || row.className === "MiniPagedVector";
+  if (!native) return;
+  if (generation === undefined || row.kind !== "owner" || row.evidence !== "actual-registered-object" ||
+      row.sourceKind !== "mini-unified-mss" || row.sourceGeneration !== generation)
+    throw new Error("Mini factor requires its own selected native MSS catalog.");
+  exactKeys(row, ["kind", "id", "canonicalAlias", "className", "packedFields", "evidence", "sourceKind",
+    "sourceGeneration", "nativeOwnerId", "miniStreams"], "Mini catalog factor owner");
+  text(row.nativeOwnerId, "Mini catalog owner name");
+  const alias = text(row.canonicalAlias, "Mini catalog registered module alias");
+  const fields = row.className === "MiniPagedProjection" ? ["_mini_packed_weights", "_mini_fp32_masters"]
+    : row.className === "MiniPagedVector" ? ["_mini_fp16_values", "_mini_fp32_masters"] : [];
+  if (!fields.length || !/^[\w-]+(?:\.[\w-]+)+$/.test(alias) || !Array.isArray(row.miniStreams) ||
+      !Array.isArray(row.packedFields) || row.packedFields.length)
+    throw new Error("Mini catalog factor cannot impersonate a legacy packed tensor owner.");
+  if (row.className === "MiniPagedProjection" && row.miniStreams.length === 3) fields.push("_mini_packed_bias");
+  if (row.miniStreams.length !== fields.length) throw new Error("Mini catalog native stream census differs.");
+  const base = alias.startsWith("memory.") ? alias : `forest.${alias}`;
+  for (const [i, value] of row.miniStreams.entries()) {
+    const stream = object(value, "Mini catalog factor stream"), field = fields[i];
+    exactKeys(stream, ["field", "tensorKey", "byteLength", "sha256", "encoding"], "Mini catalog factor stream");
+    const encoding = field === "_mini_packed_weights" ? "littlebit-binary-f16" :
+      field === "_mini_fp32_masters" ? "f32le-training-master" : "f16le";
+    const align = encoding === "littlebit-binary-f16" ? 1 : encoding === "f16le" ? 2 : 4;
+    if (stream.field !== field || stream.tensorKey !== `${base}.${field}` || stream.encoding !== encoding ||
+        !count(stream.byteLength) || !stream.byteLength || stream.byteLength % align !== 0 ||
+        typeof stream.sha256 !== "string" || !SHA.test(stream.sha256))
+      throw new Error("Mini catalog native stream escaped its exact checkpoint namespace or geometry.");
+  }
+}
+
 function checkedBasicGrowthData(value: unknown, constructor: Row, head: Row): void {
   const born = object(constructor.shape, "Basic original constructor shape").layers;
   if (!Number.isSafeInteger(born) || Number(born) < 1) throw new Error("Basic catalog lost its immutable born layer count.");
@@ -281,6 +329,25 @@ function bindingFromMetadata(metadata: Row): Row {
   const brainId = text(metadata.brain_id, "whole-brain brain identity");
   const mutable = object(metadata.mutable_state ?? {}, "mutable-state pointer"), substrate = object(metadata.substrate ?? {}, "substrate pointer");
   const persistence = object(substrate.persistence ?? {}, "substrate persistence pointer");
+  const raw = (metadata.config as Row | undefined)?.native_architecture;
+  const version = (raw as Row | undefined)?.formatVersion;
+  let mini: MiniCatalogSourceBinding | undefined;
+  if (Object.hasOwn(metadata, "mini_application_checkpoint") || version === 8 || version === 9) {
+    if (metadata.format !== "omni-cortex-engine" || metadata.release_format !== "stable-1.0" || metadata.schema_version !== 1 ||
+        ["connected_regions", "connected_layout", "connected_graph_states", "basicNativeDomain", "ultra_state", "nap_memory",
+          "packed_ternary_manifest"].some(key => metadata[key] != null) || substrate.persistence != null)
+      throw new Error("Mini catalog requires its original solo native checkpoint.");
+    const descriptor = validateMiniNativeArchitectureDescriptor(raw), files = object(metadata.files, "Mini catalog file selector");
+    mini = checkedMiniCatalogSourceBinding(metadata.mini_application_checkpoint);
+    exactKeys(mutable, ["format", "formatVersion", "activeGeneration", "contentSha256", "generationManifest",
+      "generationManifestSha256", "replayCount"], "Mini catalog MSS selector");
+    const core = `state/blobs/${mini.coreSha256}.safetensors`, generation = mini.generationSha256;
+    if (mutable.format !== "omni-mutable-state" || mutable.formatVersion !== 1 || mutable.activeGeneration !== generation ||
+        mutable.contentSha256 !== generation || mutable.generationManifest !== `generations/${generation}/manifest.json` ||
+        typeof mutable.generationManifestSha256 !== "string" || !SHA.test(mutable.generationManifestSha256) || !count(mutable.replayCount) ||
+        descriptor.sha256 !== mini.nativeArchitectureSha256 || files.core !== core || files.substrate !== core)
+      throw new Error("Mini catalog does not select its original unified MSS roles.");
+  }
   const basic = basicCatalogSourceFromMetadata(metadata, mutable);
   let native = mutable.format === "omni-ultra-native-neural-component"
     ? checkedUltraCatalogSourceBinding({ format: "omni-ultra-store2-catalog-binding", version: 1, neural: mutable.pointer, memory: persistence.pointer }) : undefined;
@@ -293,8 +360,9 @@ function bindingFromMetadata(metadata: Row): Row {
         selected.rootMemoryRegionId !== header.ownership.bridgeRegionId || selected.connectedStateSha256 !== wholeBrainCatalogDigest(header)) throw new Error("Native catalog lacks its exact recursive CURRENT memory source binding.");
     native = selected;
   }
+  if (mini && (basic || native)) throw new Error("Mini catalog cannot mix its native MSS with another source.");
   if (basic && native) throw new Error("Catalog cannot mix Basic MSS and Ultra Store2 sources.");
-  if (!native && !basic && (typeof mutable.activeGeneration !== "string" || !SHA.test(mutable.activeGeneration) ||
+  if (!native && !basic && !mini && (typeof mutable.activeGeneration !== "string" || !SHA.test(mutable.activeGeneration) ||
       typeof persistence.activeGeneration !== "string" || !SHA.test(persistence.activeGeneration))
     ) throw new Error("Whole-brain catalog needs committed core and substrate generations.");
   const descriptor = (value: unknown): string | null => {
@@ -310,10 +378,11 @@ function bindingFromMetadata(metadata: Row): Row {
     return checksum;
   };
   return { brainId, coreGeneration: native ? object(native.neural).manifestSha256 : mutable.activeGeneration,
-    substrateGeneration: basic ? basic.stateGeneration : native ? object(native.memory).manifestSha256 : persistence.activeGeneration,
+    substrateGeneration: mini ? mini.generationSha256 : basic ? basic.stateGeneration : native ? object(native.memory).manifestSha256 : persistence.activeGeneration,
     attentionOverlaySha256: basic ? basicCatalogDataDigest(metadata.attention_overlay ?? {}) : wholeBrainCatalogDigest(metadata.attention_overlay ?? {}),
     connectedDescriptorSha256: descriptor(metadata.connected_regions),
-    connectedGraphStatesSha256: descriptor(metadata.connected_graph_states), ...(native ? { nativeSource: native } : {}), ...(basic ? { basicSource: basic } : {}) };
+    connectedGraphStatesSha256: descriptor(metadata.connected_graph_states), ...(native ? { nativeSource: native } : {}),
+    ...(basic ? { basicSource: basic } : {}), ...(mini ? { miniSource: mini } : {}) };
 }
 /** Child Store2 pointers, not legacy activeGeneration or runtime authority. */
 export function checkedUltraCatalogSourceBinding(value: unknown): Row {
@@ -356,7 +425,15 @@ function checkedPointer(value: unknown, binding?: Row): Row {
     "counts", "index", "semanticAxisMapping", "activityObserved"], "Whole-brain catalog pointer");
   exactKeys(actualBinding, ["brainId", "coreGeneration", "substrateGeneration", "attentionOverlaySha256",
     "connectedDescriptorSha256", "connectedGraphStatesSha256", ...(actualBinding.nativeSource !== undefined ? ["nativeSource"] : []),
-    ...(actualBinding.basicSource !== undefined ? ["basicSource"] : [])], "Whole-brain catalog binding");
+    ...(actualBinding.basicSource !== undefined ? ["basicSource"] : []),
+    ...(actualBinding.miniSource !== undefined ? ["miniSource"] : [])], "Whole-brain catalog binding");
+  if (actualBinding.miniSource !== undefined) {
+    const mini = checkedMiniCatalogSourceBinding(actualBinding.miniSource);
+    if (actualBinding.basicSource !== undefined || actualBinding.nativeSource !== undefined ||
+        actualBinding.coreGeneration !== mini.generationSha256 || actualBinding.substrateGeneration !== mini.generationSha256 ||
+        actualBinding.connectedDescriptorSha256 !== null || actualBinding.connectedGraphStatesSha256 !== null)
+      throw new Error("Mini catalog needs the same native MSS generation for both roles.");
+  }
   if (actualBinding.basicSource !== undefined) {
     const basic = checkedBasicCatalogSourceBinding(actualBinding.basicSource);
     if (actualBinding.nativeSource !== undefined || basic.stateGeneration !== actualBinding.coreGeneration ||
@@ -374,7 +451,8 @@ function checkedPointer(value: unknown, binding?: Row): Row {
     throw new Error("Whole-brain catalog pointer identity differs.");
   const counts = object(row.counts, "whole-brain catalog counts"), names = ["regions", "owners", "aliases", "memberships", "bridges", "inspections"];
   if (Object.keys(counts).sort(codepoint).join("\0") !== [...names].sort(codepoint).join("\0") ||
-      names.some(name => !count(counts[name])) || names.reduce((sum, name) => sum + Number(counts[name]), 0) !== row.records)
+      names.some(name => !count(counts[name])) || names.reduce((sum, name) => sum + Number(counts[name]), 0) !== row.records ||
+      actualBinding.miniSource !== undefined && (counts.inspections !== 0 || counts.bridges !== 0))
     throw new Error("Whole-brain catalog declared counts differ.");
   checkedIndex(row.index);
   return structuredClone(row);
@@ -417,6 +495,7 @@ async function collectPointerFiles(root: string, pointerValue: unknown, options:
   await admitWholeBrainCatalogMemory(options, 1024 * 1024, "pointer/index scratch");
   const pointer = checkedPointer(pointerValue), files = new Map<string, WholeBrainCatalogFile>();
   const index = checkedIndex(pointer.index);
+  const binding = object(pointer.binding), miniGeneration = binding.miniSource === undefined ? undefined : binding.coreGeneration;
   const indexFile = await safeFile(root, index.path, index.bytes, index.sha256, options.signal); files.set(index.path, indexFile);
   let cursor = pointer.tailSha256 as string | null, remaining = pointer.shards as number, rows = 0;
   const kinds: Readonly<Record<string, string>> = { region: "regions", owner: "owners", alias: "aliases",
@@ -434,6 +513,7 @@ async function collectPointerFiles(root: string, pointerValue: unknown, options:
     for (const record of body.records) {
       const row = object(record, "whole-brain catalog record"), name = typeof row.kind === "string" && Object.hasOwn(kinds, row.kind) ? kinds[row.kind] : undefined;
       if (!name || typeof row.id !== "string" || !row.id || row.id.includes("\0")) throw new Error("Whole-brain catalog record identity/kind differs.");
+      checkMiniCatalogOwnerRecord(row, miniGeneration);
       observedCounts[name] = observedCounts[name]! + 1;
     }
     rows += body.records.length; files.set(relative, file);
@@ -450,10 +530,32 @@ export async function collectWholeBrainCatalog(engineRoot: string, metadataValue
   options: WholeBrainCatalogReadOptions = {}): Promise<WholeBrainCatalogClosure | undefined> {
   const metadata = object(metadataValue, "whole-brain source metadata"), pointerValue = metadata.whole_brain_catalog;
   if (pointerValue === undefined) return undefined;
-  const binding = bindingFromMetadata(metadata), pointer = checkedPointer(pointerValue, binding);
+  const binding = bindingFromMetadata(metadata);
+  if (pointerValue === null && binding.miniSource !== undefined) return undefined;
+  const pointer = checkedPointer(pointerValue, binding);
   const root = options.prefix ? join(engineRoot, ...options.prefix.split("/")) : engineRoot;
-  return { sourceBrainId: binding.brainId as string, sourceMetadataSha256: wholeBrainCatalogDigest(metadata), pointer,
-    files: await collectPointerFiles(root, pointer, options) };
+  const brainId = binding.brainId as string;
+  let selectedMetadata = metadata;
+  let requireCurrent: (() => Promise<void>) | undefined;
+  if (binding.miniSource !== undefined) {
+    const { readSavedMiniRuntimeShapeFromPaths } = await import("./savedRuntimeShape");
+    const metadataPath = options.miniMetadataPath ?? join(root, "brain.json");
+    const paths = { boundaryDirectory: options.miniBoundaryDirectory ?? root, metadataPath,
+      stateDirectory: options.miniStateDirectory ?? join(root, "state") };
+    const proof = await readSavedMiniRuntimeShapeFromPaths(paths, brainId, options);
+    if (wholeBrainCatalogCanonical(proof.miniState) !== wholeBrainCatalogCanonical(binding.miniSource))
+      throw new Error("Mini catalog is not bound to the physically selected native checkpoint.");
+    requireCurrent = async () => {
+      const bytes = (await lstat(metadataPath)).size;
+      selectedMetadata = object((await readWholeBrainCatalogMetadata(metadataPath, options, { bytes, sha256: proof.metadataSha256 })).value);
+      if (wholeBrainCatalogCanonical(bindingFromMetadata(selectedMetadata)) !== wholeBrainCatalogCanonical(binding) ||
+          wholeBrainCatalogCanonical(selectedMetadata.whole_brain_catalog) !== wholeBrainCatalogCanonical(pointer))
+        throw new Error("Mini catalog differs from its physically selected native Root.");
+    };
+  }
+  const files = await collectPointerFiles(root, pointer, options);
+  await requireCurrent?.();
+  return { sourceBrainId: brainId, sourceMetadataSha256: wholeBrainCatalogDigest(selectedMetadata), pointer, files };
 }
 
 function checkedLineagePointer(value: unknown): Row {
@@ -504,7 +606,8 @@ function lineageEntry(current: WholeBrainCatalogClosure): WholeBrainCatalogLinea
 export async function collectWholeBrainCatalogLineage(engineRoot: string, metadataValue: unknown,
   options: WholeBrainCatalogReadOptions = {}): Promise<WholeBrainCatalogLineageClosure> {
   const metadata = object(metadataValue), raw = metadata.whole_brain_catalog_lineage;
-  if (raw === undefined) return { entries: new Map(), files: new Map() };
+  // Native saves represent no inherited catalog as an explicit null.
+  if (raw === undefined || raw === null) return { entries: new Map(), files: new Map() };
   const pointer = checkedLineagePointer(raw), root = options.prefix ? join(engineRoot, ...options.prefix.split("/")) : engineRoot;
   const files = new Map<string, WholeBrainCatalogFile>(), entries = new Map<string, WholeBrainCatalogLineageEntry>();
   let cursor = pointer.tailSha256 as string | null, remaining = pointer.shards as number, observed = 0;
@@ -556,10 +659,10 @@ async function buildLineage(entries: ReadonlyMap<string, WholeBrainCatalogLineag
 
 export async function adoptWholeBrainCatalog(sourceEngine: string, sourceMetadataValue: unknown,
   targetMetadataValue: unknown, targetBrainId: string,
-  options: { sameIdentity: boolean; signal?: AbortSignal; sourcePrefix?: string; admit?: WholeBrainCatalogReadOptions["admit"] } = { sameIdentity: false }): Promise<WholeBrainCatalogAdoption> {
+  options: WholeBrainCatalogReadOptions & { sameIdentity: boolean; sourcePrefix?: string } = { sameIdentity: false }): Promise<WholeBrainCatalogAdoption> {
   const sourceMetadata = object(sourceMetadataValue), targetMetadata = structuredClone(object(targetMetadataValue));
   text(targetBrainId, "whole-brain target identity");
-  const current = await collectWholeBrainCatalog(sourceEngine, sourceMetadata, { signal: options.signal, prefix: options.sourcePrefix, admit: options.admit });
+  const current = await collectWholeBrainCatalog(sourceEngine, sourceMetadata, { ...options, prefix: options.sourcePrefix });
   const inherited = await collectWholeBrainCatalogLineage(sourceEngine, sourceMetadata, { signal: options.signal, prefix: options.sourcePrefix, admit: options.admit });
   if (options.sameIdentity) {
     if (current && current.sourceBrainId !== targetBrainId) throw new Error("Same-identity catalog copy names another brain.");

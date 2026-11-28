@@ -2,7 +2,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { rm, mkdtemp } from "node:fs/promises";
+import { lstat, realpath, rm, mkdtemp } from "node:fs/promises";
 import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import {
   app,
@@ -32,13 +32,15 @@ import { RemoteHostRegistry, RemoteHostProtocolRegistry } from "./remoteHostRegi
 import { initializeRemoteHosting } from "./remoteHostingMain";
 import { consumeInternalChatOutput } from "./chatOutputNonDesktop";
 import { BrainRepository, resolveBrainDataRoot, type BrainPluginPortabilityHooks } from "./brainRepository";
-import { readPortableBootstrap } from "./portableBootstrap";
+import { assertPortableLaunchStillCurrent, readPortableBootstrap } from "./portableBootstrap";
 import { DesktopUpdateService } from "./desktopUpdates";
+import { inspectSealedPortableRuntimeRecovery, prepareSealedPortableRuntimeUpdate, stagePortableWorkspaceRuntime } from "./desktopUpdatePosix";
 import { OfficialMcpCatalog } from "./officialMcpCatalog";
 import { findMcpLibrary } from "./mcpLibraryFinder";
 import { registerMcpLibraryIpc } from "./mcpLibraryIpc";
 import { desktopUpdateMode, prepareDesktopUpdateInstall, registerDesktopUpdatesIpc } from "./desktopUpdateIntegration";
 import { PortableWorkspaceService } from "./portableWorkspaceService";
+import { portableUpdateSavedRoots } from "./portableUpdateSavedRoots";
 import { RegionalExecutionService } from "./regionalExecutionService";
 import { DecoderExecutionService } from "./decoderExecutionService";
 import { CachedDecoderExecutionService } from "./cachedDecoderExecutionService";
@@ -76,6 +78,7 @@ import { registerExternalAgentsIpc } from "./externalAgentsIpc";
 import { CliModelClient, cliModelChildPids } from "./cliModelClient";
 import { NativeAgentCoordinator } from "./nativeAgentCoordinator";
 import { SideChatService, SideChatUnconfirmedMerge, type SideChatRuntime } from "./sideChatService";
+import { createConnectedMiniSideChatReader } from "./connectedMiniSideChat";
 import { registerSideChatIpc } from "./sideChatIpc";
 import { executeSideRead, sideReadRequest, sideReadTools } from "./sideChatReadTools";
 import type { SideChatRetainedTurn } from "../shared/sideChat";
@@ -86,12 +89,14 @@ import { requireBestWorkDeferredEffect } from "./bestWorkDeferredEffect";
 import { isCliModelProvider } from "../shared/cliModels";
 import { modelProvider } from "../shared/modelProviders";
 import { agentResourceMeasurement } from "./agentResourceMeasurement";
+import { assertSavedMiniConnectedRuntimePlanCurrent } from "./miniConnectedRuntimePlan";
 import { managedAgentRunner } from "./managedAgentRunner";
 import { InheritedPluginToolPolicy } from "./pluginAgentInheritance";
 import { nativeAgentToolPreparation, combinedAgentPermissionCeiling, invalidateInheritedAgentTools } from "./nativeAgentToolPreparation";
 import { ExternalAdviceAuthorityStore } from "./externalAdviceAuthority";
 import { ExternalAdviceClient } from "./externalAdviceClient";
 import { BrainStorageOperationManager } from "./brainStorageOperations";
+import { saveStudioNativeFork, type StudioNativeForkOrigin } from "./studioNativeFork";
 import { ExternalAdviceService } from "./externalAdviceService";
 import { APP_MODEL_CONNECTIONS_ID } from "../shared/externalAdvice";
 import { selectRecentAdviceContext } from "./externalAdviceContext";
@@ -346,9 +351,10 @@ let disposeNativeAgentsIpc: (() => void) | undefined;
 const nativeSpawnCleanup = new Set<import("./agentForkService").AgentForkLease>();
 const nativeRecoveredReplyAcks = new Set<string>();
 const installedUserDataRoot = app.getPath("userData");
-const portableBootstrap = readPortableBootstrap({ platform: process.platform, packaged: app.isPackaged,
+const portableBootstrapInput = { platform: process.platform, packaged: app.isPackaged,
   executablePath: process.execPath, installedUserDataRoot: process.platform === "win32" && process.env.LOCALAPPDATA
-    ? join(resolve(process.env.LOCALAPPDATA), "OmniAGI") : installedUserDataRoot });
+    ? join(resolve(process.env.LOCALAPPDATA), "OmniAGI") : installedUserDataRoot };
+const portableBootstrap = readPortableBootstrap(portableBootstrapInput);
 if (portableBootstrap) {
   mkdirSync(portableBootstrap.userDataRoot, { recursive: true, mode: 0o700 });
   if (!lstatSync(portableBootstrap.userDataRoot).isDirectory() || lstatSync(portableBootstrap.userDataRoot).isSymbolicLink()) throw new Error("Portable user data must be a real folder, not a link.");
@@ -1082,6 +1088,7 @@ async function bootstrap(): Promise<void> {
   const resourcePlanner = new ResourcePlanner(repository.root, {
     measurementCollector: createNativeComputeMeasurementCollector(engine),
     deviceTopology: (settings) => deviceResources.topologyForAuto(settings),
+    connectedMiniProjectionTopology: () => deviceResources.topology({ measure: false }),
     spillCapacity: (settings, topology, context) => deviceResources.spillCapacity(settings, topology, context)
   });
   destinationStoragePlanner = resourcePlanner;
@@ -1119,6 +1126,7 @@ async function bootstrap(): Promise<void> {
     registry,
     () => interfaceSettings.accelerationEnabled()
   );
+  repository.attachMiniConnectedIdentityStager(input => service.stageMiniConnectedIdentity(input));
   service.setChatOutputSourceMemoryReading(outputMemoryReading);
   service.setRuntimeAdmissionGuard(() => {
     if (portableBootstrap && !portableWorkspaceRuntime) throw new Error("Portable destination review is preparing; no neural work is admitted.");
@@ -1269,8 +1277,9 @@ async function bootstrap(): Promise<void> {
   pluginBackendRuntime = pluginBackends;
   engine.setTrustedBackendRequestProvider((method, params, signal) => pluginBackends.requestParameters(method, params, signal));
   jobs.on("event", ({ job }: import("../shared/types").RuntimeJobEvent) => osWork.observeRuntimeJob(job));
+  const mobileBuildRoot = join(await realpath(repository.root), ".mobile-build-material");
   const buildSelections = new BuildResourceSelectionStore(
-    join(deviceDataRoot, "pending-build-resources.json")
+    join(deviceDataRoot, "pending-build-resources.json"), mobileBuildRoot
   );
   const starterMaterials = new StarterMaterialsService({ root: join(deviceDataRoot, "starter-materials"), selections: buildSelections, githubCollections: true,
     fetch: (url, init, beforeRequest) => safeFetch(url, init, 3, { beforeRequest }) });
@@ -1554,13 +1563,16 @@ async function bootstrap(): Promise<void> {
     readConfig: async id => (await repository.get(id, false)).config,
     readResources: async (rootBrainId, childIds) => {
       await registry.refreshPendingRuntimeSelections();
-      const config = (await repository.get(rootBrainId, false)).config;
-      const plan = await service.planWorkingMemory({ brainId: rootBrainId, mode: "manual",
-        requestedItems: String(config.workingMemorySlots), requestedContextTokens: String(config.contextWindowTokens),
-        systemRamMode: config.systemRamMode, systemRamSharePercent: config.systemRamSharePercent,
-        storagePoolMode: config.storagePoolMode, storagePoolBytes: String(config.storagePoolBytes),
-        deviceResources: config.deviceResources });
-      const measurement = agentResourceMeasurement({ rootBrainId, childIds, plan, residency: await runtimeResidency(), registry: registry.status() });
+      const { plan, connected } = await service.planNativeAgentFamilyResources(rootBrainId);
+      const residency = await runtimeResidency();
+      if (connected) await assertSavedMiniConnectedRuntimePlanCurrent(connected);
+      const measurement = agentResourceMeasurement({ rootBrainId, childIds, plan, residency, registry: registry.status() });
+      if (connected) {
+        // The family estimator already adds the context bytes separately.
+        // Reserve at least this exact saved graph's full CPU requirement per owner.
+        measurement.runtimeDemandBytes = Math.max(measurement.runtimeDemandBytes ?? 0,
+          connected.requiredCurrentRamBytes - plan.context.evidence.selectedContextResidentBytes);
+      }
       const foreignReserved = externalAgentPool?.reserved(rootBrainId) ?? 0;
       if (foreignReserved) {
         measurement.familyResidentBytes = (measurement.familyResidentBytes ?? 0) + foreignReserved;
@@ -1852,6 +1864,10 @@ async function bootstrap(): Promise<void> {
   mcpAppService = mcpApps; mcp.setAppHost(mcpApps);
   const evolution = new EvolutionController(repository, tools, engine);
   evolution.setNativeEvolutionInstaller((selection, operationId, context) => service.installNativeEvolutionSelection(selection, operationId, context));
+  evolution.setMiniFactorInstaller((selection, context) => service.installMiniFactorCandidate(selection, context));
+  evolution.setMiniFactorRecovery(attempt => service.recoverMiniFactorInstallation(attempt));
+  evolution.setMiniNapInstaller((selection, context) => service.installMiniNapCandidate(selection, context));
+  evolution.setMiniNapRecovery(attempt => service.recoverMiniNapInstallation(attempt));
   const questions = new UserQuestionService({
     brainDirectory: async id => { await repository.get(id); return repository.brainDirectory(id); },
     onError: (error, brainId) => console.error(`Question state for ${brainId}:`, error)
@@ -2226,6 +2242,20 @@ async function bootstrap(): Promise<void> {
     weights: weightSpaceTools,
     deferWrite: (id, operation, signal) => withBrainWrite(repository, id, operation, signal),
     assertOwner: async id => { service.requireRuntimeAdmissionOpen(); await repository.get(id, false); },
+    connectedMiniSourceOnly: async id => (await repository.get(id, false)).config.nativeArchitecture?.formatVersion === 9,
+    connectedMiniFactorEvaluationReady: async id => {
+      const saved = await repository.readConnectedMiniLifecycleSource(id);
+      return saved?.napEvaluationRegistered === true && !saved.suspendedCheckpointId;
+    },
+    submitConnectedMiniFactor: (id, requestId, weightPatch, provenance, operand, signal, authority) => {
+      const admission = nativeUnlearningSources.admissionFor(authority);
+      if (!admission) throw new Error("Connected Mini forgetting lost its settled private source grant.");
+      return nativeCandidateTools.execute(id, "propose", { candidateKind: "weights",
+        objective: "Explicit private same-brain unlearning attempt", recursive: false, weightPatch, provenance },
+        requestId, signal, authority, undefined, { operand, admission });
+    },
+    reloadedConnectedMiniForgetting: (id, job, operationId, targetSha256, topicSha256) =>
+      evolution.reloadedConnectedMiniForgetting(id, job, operationId, targetSha256, topicSha256),
     assertLoadedBoundary: async id => {
       service.requireRuntimeAdmissionOpen(); service.requireInstanceLoaded(id);
       if (!service.instanceLifecycle.canRun(id)) throw new Error("Continue the saved native turn before unlearning.");
@@ -2557,12 +2587,65 @@ async function bootstrap(): Promise<void> {
     readMessage: (childId, messageId) => repository.conversationMessage(childId, messageId)
   });
   nativeAgentMessageRuntime = nativeMessages;
-  async function withAgentMergeCapacity<T>(parentId: string, current: (() => Promise<void>) | undefined, work: () => Promise<T>): Promise<T> {
+  async function withAgentMergeCapacity<T>(parentId: string, current: (() => Promise<void>) | undefined, work: () => Promise<T>,
+    signal?: AbortSignal): Promise<T> {
     await current?.();
-    const lease = await agentForks.acquire(parentId);
+    const lease = await agentForks.acquire(parentId, { signal });
     try { await current?.(); return await work(); }
     finally { await lease.release(); }
   }
+  const nativeAgentAuthority = async (id: string) => {
+    const brain = await repository.get(id, false), permission = await repository.toolPermissionSnapshot(id);
+    return {
+      brain,
+      grant: { epoch: id, enabled: brain.config.agentForkEnabled === true && permission.records.some(row => row.toolId === "agent.fork" && row.level !== "off"),
+        revision: createHash("sha256").update(JSON.stringify({ config: [brain.config.agentForkEnabled, brain.config.agentMaxConcurrent], permission: permission.revision })).digest("hex") }
+    };
+  };
+  const createCompanionFork = async (id: string, name: string, operationId: string, origin: StudioNativeForkOrigin) => {
+    const manager = storageOperationRuntime;
+    if (!manager) throw new Error("Studio fork storage is unavailable.");
+    const assertIdle = () => {
+      service.requireRuntimeAdmissionOpen();
+      portableWorkspace.assertRuntimeAllowed();
+      agentForks.requireRunnable(id);
+      if (actions.isBusy(id) || jobs.list(id).some(job => ["queued", "running", "cancelling"].includes(job.state)) ||
+          learning.isLearning(id) || service.isChatParameterLearningActive(id))
+        throw new Error("Finish the selected brain’s current work before creating a fork.");
+    };
+    await origin.assertCurrent();
+    assertIdle();
+    const selected = await nativeAgentAuthority(id), rootId = selected.brain.lineage.rootId;
+    const root = rootId === id ? selected.brain : await repository.get(rootId, false);
+    if (!selected.grant.enabled || selected.brain.id !== id || selected.brain.readiness.state !== "ready" ||
+        root.id !== rootId || root.lineage.rootId !== rootId || root.readiness.state !== "ready" ||
+        agentForks.isChild(id) && agentForks.rootFor(id) !== rootId)
+      throw new Error("The selected brain has no current native fork authority and family allocation.");
+    const lifecycle = await service.instanceStatus(id);
+    if (lifecycle.brainId !== id || !["loaded", "unloaded"].includes(lifecycle.phase) || lifecycle.resume ||
+        lifecycle.inheritedExecutions?.pending || lifecycle.inheritedExecutions?.rootMutationHeld || lifecycle.pausedJobIds.length)
+      throw new Error("The saved source must be at an idle, non-suspended lifecycle boundary.");
+    const assertCurrent = async () => {
+      await origin.assertCurrent();
+      const current = await nativeAgentAuthority(id);
+      if (!current.grant.enabled || current.grant.revision !== selected.grant.revision ||
+          current.brain.id !== id || current.brain.updatedAt !== selected.brain.updatedAt ||
+          current.brain.readiness.state !== "ready" || current.brain.lineage.rootId !== rootId ||
+          current.brain.lineage.generation !== selected.brain.lineage.generation)
+        throw new Error("The selected saved owner or native agent authority changed.");
+      await origin.assertCurrent();
+      assertIdle();
+      agentForks.requireRunnable(rootId);
+    };
+    await assertCurrent();
+    // The copy remains unloaded; hold only an unbound reservation on the
+    // verified saved family, including when its selected parent is a fork.
+    const lease = await agentForks.acquire(rootId, { signal: origin.signal });
+    try {
+      if (lease.rootBrainId !== rootId) throw new Error("Native fork resource ownership changed.");
+      return await saveStudioNativeFork(repository, manager, id, name, operationId, { signal: origin.signal, assertCurrent });
+    } finally { await lease.release(); }
+  };
   const nativeAgents = new NativeAgentCoordinator({
     repository,
     canDispatchMessage: async id => { const status = await agentForks.status(id); return status.enabled && !status.paused && status.availableSlots > 0; },
@@ -2575,14 +2658,10 @@ async function bootstrap(): Promise<void> {
     },
     parentReady: async id => (await service.instanceStatus(id)).phase === "loaded" && !actions.isBusy(id) &&
       !jobs.list(id).some(job => ["queued", "running", "cancelling"].includes(job.state)),
-    authority: async id => { const authority = await (async () => {
-      const brain = await repository.get(id, false), permission = await repository.toolPermissionSnapshot(id);
-      return { epoch: id, enabled: brain.config.agentForkEnabled === true && permission.records.some(row => row.toolId === "agent.fork" && row.level !== "off"),
-        revision: createHash("sha256").update(JSON.stringify({ config: [brain.config.agentForkEnabled, brain.config.agentMaxConcurrent], permission: permission.revision })).digest("hex") };
-    })(); return authority; },
+    authority: async id => (await nativeAgentAuthority(id)).grant,
     sendChild: (parent, child, text, signal, request, current) => nativeMessages.send(parent, child, text, signal, request, current),
-    previewMerge: (child, parent, current) => withAgentMergeCapacity(parent, current, () => service.previewMerge(child, parent, current, true)),
-    merge: (child, parent, token, current) => withAgentMergeCapacity(parent, current, () => service.merge(child, parent, token, current, true)),
+    previewMerge: (child, parent, current, signal) => withAgentMergeCapacity(parent, current, () => service.previewMerge(child, parent, current, true, signal), signal),
+    merge: (child, parent, token, current, signal) => withAgentMergeCapacity(parent, current, () => service.merge(child, parent, token, current, true, signal), signal),
     brainRoot: async id => { await repository.get(id, false); return repository.brainDirectory(id); },
     admitRead: (_id, bytes) => profileAdmission(bytes),
     admitWrite: async (id, bytes) => { await profileAdmission(bytes); await requireDiskWrite(repository.brainDirectory(id), { operationWriteBytes: bytes }); }
@@ -2604,6 +2683,12 @@ async function bootstrap(): Promise<void> {
     },
     checkDisk: (path, amount) => requireDiskWrite(path, { operationWriteBytes: amount }),
     start: async (parentId): Promise<SideChatRuntime> => {
+      const connectedMini = await repository.readConnectedMiniLifecycleSource(parentId);
+      if (connectedMini) {
+        if (connectedMini.suspendedCheckpointId) throw new Error("Finish or stop the retained Connected Mini reply before opening a side turn.");
+        return createConnectedMiniSideChatReader(parentId, { service, agents: agentForks,
+          checkDisk: (path, operationWriteBytes) => requireDiskWrite(path, { operationWriteBytes }) });
+      }
       const resources = new AbortController();
       const lease = await agentForks.acquire(parentId, { signal: resources.signal, temporarySideChat: true });
       let forkId: string | undefined;
@@ -2752,26 +2837,37 @@ async function bootstrap(): Promise<void> {
       wakeAgentMessages(event.brainId);
   });
   tools.setExternalAgentCommand(async (id, action, args, signal, originCurrent, dispatchId, bestWorkEffect, helperAgentId) => {
+    let connectedSpawn: Awaited<ReturnType<typeof service.prepareBestWorkAgentSpawn>>;
     const current = async () => {
       await originCurrent();
       if (bestWorkEffect) requireBestWorkDeferredEffect(bestWorkEffect);
+      connectedSpawn?.requireCurrent();
     };
     const requestId = args.requestId === undefined ? bestWorkEffect?.actionId ?? dispatchId : args.requestId as string;
     signal.throwIfAborted(); await current();
     if (action === "spawn") {
       if (Object.keys(args).some(key => !["objective", "requestId", "forkFromAgentId"].includes(key))) throw new Error("A self-fork takes an objective and an optional native agent source.");
       const source = args.forkFromAgentId;
+      if (bestWorkEffect) {
+        if (bestWorkEffect.brainId !== id) throw new Error("Native Spawn belongs to another parent.");
+        connectedSpawn = await service.prepareBestWorkAgentSpawn(bestWorkEffect, args, signal);
+        if (connectedSpawn && helperAgentId) throw new Error("Selected Connected Mini Spawn may only run under its original native parent.");
+      }
       if (source !== undefined && (helperAgentId || typeof source !== "string" || !(await nativeAgents.list(id)).some(child => child.id === source)))
         throw new Error("Only the parent can select one of its actual native agent context sources.");
       return spawnNativeAgent({ parentId: id, objective: args.objective as string, requestId }, {
         admit: (_id, bytes) => profileAdmission(bytes), acquire: (parent, signal) => agentForks.acquire(parent, { signal }),
         fork: async (parent, objective, signal) => {
-          await current(); await service.preflightStart(parent, { selectActiveRuntime: false }); signal.throwIfAborted();
+          await current();
+          if (connectedSpawn) await connectedSpawn.preflight();
+          else await service.preflightStart(parent, { selectActiveRuntime: false });
+          signal.throwIfAborted();
           const name = `${objective.trim().slice(0, 52)} · agent`;
           const operation = { signal,
             checkpoint: async () => { signal.throwIfAborted(); await current(); },
             checkDisk: async (directory: string, bytes: number) => requireDiskWrite(directory, { operationWriteBytes: bytes }) };
-          return typeof source === "string" ? repository.forkAgentContext(parent, source, name, operation)
+          return typeof source === "string" ? repository.forkAgentContext(parent, source, name, operation,
+            connectedSpawn ? bestWorkEffect : undefined)
             : bestWorkEffect ? repository.forkCommittedForAgent(parent, name, bestWorkEffect, operation)
             : repository.fork(parent, name, operation);
         },
@@ -2841,12 +2937,164 @@ async function bootstrap(): Promise<void> {
     return executeExternalAgentCommand(externalAgents, id, action, { ...args, ...(["start", "send", "steer", "continue"].includes(action) ? { requestId } : {}) }, signal, current);
   });
   externalAgents.subscribe(event => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.externalAgents.event, event); });
+  const brainSettings = new BrainSettingsBridge({ repository, service, workspaceControls, agentForks,
+    cancelOptionalCycle: id => idleCognition?.cancelActive(id) ?? Promise.resolve(false) });
   mobileGateway = new MobileGateway(
     repository,
     service,
     actions,
-    (brainId) => jobs.isInitializing(brainId)
+    (brainId) => jobs.isInitializing(brainId),
+    undefined,
+    (attachment, signal, admit) => learning.resumeNativeContinuation(attachment.brainId, attachment, taskSignal =>
+      actions.sendMobileTurn(attachment.brainId, attachment.input, AbortSignal.any([signal, taskSignal]),
+        attachment.frontier.turnId, admit, attachment)),
+    questions,
+    taskAttachments,
+    {
+      export: async (brainId, destination, mode, signal) => {
+        const manager = storageOperationRuntime;
+        if (!manager) throw new Error("Studio backup operations are unavailable.");
+        const operationId = randomUUID(), session = manager.create(operationId, "export", brainId);
+        const abort = (): void => { session.cancel(); };
+        signal.addEventListener("abort", abort, { once: true });
+        try {
+          signal.throwIfAborted();
+          await repository.exportBundle(brainId, destination, mode, session.hooks, async () => {
+            if (mode === "origin") return;
+            const paused = (mode === "current" || mode === "private-archive") &&
+              (await repository.readConnectedMiniLifecycleSource(brainId, session.hooks.signal))?.suspendedCheckpointId;
+            if (!paused) await service.flushNeuralCheckpoint(brainId, operationId, session.hooks);
+          });
+          session.complete();
+        } catch (error) { session.fail(error); throw error; }
+        finally {
+          signal.removeEventListener("abort", abort);
+          manager.finish(operationId);
+        }
+      },
+      import: async (source, signal) => {
+        const manager = storageOperationRuntime;
+        if (!manager) throw new Error("Studio backup operations are unavailable.");
+        const operationId = randomUUID(), session = manager.create(operationId, "import");
+        const abort = (): void => { session.cancel(); };
+        signal.addEventListener("abort", abort, { once: true });
+        try {
+          signal.throwIfAborted();
+          const brain = await repository.importBundle(source, {}, session.hooks);
+          session.complete({ targetBrainId: brain.id });
+          return brain;
+        } catch (error) { session.fail(error); throw error; }
+        finally {
+          signal.removeEventListener("abort", abort);
+          manager.finish(operationId);
+        }
+      },
+      registerBuildMaterial: async (id, deviceId, path, name, bytes) => {
+        const createdAt = new Date().toISOString();
+        await buildSelections.put({ id, kind: "files", label: name, itemCount: 1, fileCount: 1, bytes, paths: [path],
+          createdAt, updatedAt: createdAt, state: "selected", mobileDeviceId: deviceId });
+      },
+      listBuildMaterials: deviceId => buildSelections.listMobileSelections(deviceId),
+      getBuildMaterial: async (id, deviceId) => {
+        if (!/^mobile-build-[a-f0-9-]{36}$/.test(id)) return;
+        const item = await buildSelections.get(id);
+        if (!item || item.mobileDeviceId !== deviceId || item.state !== "selected" || item.paths.length !== 1) return;
+        const path = item.paths[0]!, directory = join(mobileBuildRoot, id);
+        if (dirname(path) !== directory) return;
+        const file = await lstat(path).catch(() => undefined);
+        if (!file?.isFile() || file.size !== item.bytes || await realpath(path).catch(() => undefined) !== path) return;
+        return { directory, path };
+      },
+      discardBuildMaterial: async (id, deviceId) => {
+        if (!await buildSelections.deleteSelected(id, deviceId)) throw new Error("This Build source no longer exists.");
+      },
+      build: async ({ name, architecture, miniBpw, personalized, selectionIds }) => {
+        service.requireRuntimeAdmissionOpen();
+        const { DEFAULT_CONFIG } = await import("../shared/types");
+        const hardwareTier = architecture === "ultra" ? "ultra-workstation" as const : undefined;
+        const sources = (selectionIds ?? []).map(selectionId => ({ kind: "selection" as const, selectionId }));
+        await personalizedBuildMaterials.validatePrepared({ personalized: false, initialResources: sources });
+        const staged = await personalizedBuildMaterials.stage(personalized);
+        const initialResources = [...sources, ...(staged ? [{ kind: "selection" as const, selectionId: staged.selectionId }] : [])];
+        const request = { config: { ...DEFAULT_CONFIG, name, architectureChoice: architecture, personalized, workingMemoryMode: "auto" as const,
+          systemRamMode: "auto" as const, systemRamSharePercent: 0, ...(miniBpw === undefined ? {} : { miniBpw }) },
+          personalized, hardwareTier,
+          workingMemory: { mode: "auto" as const, architectureChoice: architecture, personalized, hardwareTier,
+            systemRamMode: "auto" as const, ...(miniBpw === undefined ? {} : { miniBpw }) },
+          ...(initialResources.length ? { initialResources } : {}) };
+        try { return await initialization.create(request); }
+        catch (error) {
+          if (staged && !service.hasBuildPersistenceStarted(request) && (await buildSelections.get(staged.selectionId))?.state === "selected") {
+            await personalizedBuildMaterials.retire(staged.selectionId);
+          }
+          throw error;
+        }
+      },
+      merge: async ({ name, parentIds }) => {
+        const { DEFAULT_CONFIG } = await import("../shared/types");
+        const { requireSameMergeArchitecture } = await import("../shared/brainArchitecture");
+        const { miniMergeReview } = await import("../shared/miniMergeReview");
+        const parents = await Promise.all(parentIds.map(id => repository.get(id, false)));
+        const architecture = requireSameMergeArchitecture(parents.map(parent => parent.config));
+        const assertIdle = async (): Promise<void> => {
+          for (const id of parentIds) {
+            if (actions.isBusy(id) || jobs.list(id).some(job => ["queued", "running", "cancelling"].includes(job.state)))
+              throw new Error("Pause each parent's active chat and learning before starting Merge.");
+          }
+        };
+        await assertIdle();
+        const mini = architecture === "mini" ? miniMergeReview(parents) : undefined;
+        const config = { ...DEFAULT_CONFIG, name, architectureChoice: architecture, idleCognition: false,
+          bestWorkEnabled: architecture === "ultra",
+          ...(mini ? { workingMemorySlots: mini.workingMemorySlots, contextWindowTokens: mini.contextWindowTokens,
+            memoryResidentItems: Math.min(DEFAULT_CONFIG.memoryResidentItems, mini.workingMemorySlots),
+            extendedWorkingMemory: false, memoryOffloadBytes: 0, contextOffloadBudgetBytes: 0,
+            storagePoolBytes: mini.suggestedStoragePoolBytes } : {}) };
+        await Promise.all(parentIds.map(id => idleCognition?.cancelActive(id)));
+        return service.startFullMerge({ operationId: randomUUID(), parentIds, name, config,
+          hardwareTier: mini?.hardwareTier ?? (architecture === "ultra" ? "ultra-workstation" : "personal"),
+          accessPolicy: { credentials: "none", mcp: "disabled", toolPermissions: [] } }, assertIdle);
+      },
+      listMerges: () => service.listFullMerges(),
+      controlMerge: (operationId, command) => command === "pause" ? service.pauseFullMerge(operationId)
+        : command === "resume" ? service.resumeFullMerge(operationId) : service.cancelFullMerge(operationId)
+    },
+    async attachment => {
+      const { brainId, inheritedExecutionId: executionId, frontier } = attachment;
+      if (!executionId) return false;
+      // This checks existing Studio-local adoption only. The phone never
+      // approves inherited files, receives their disclosure, or copies a grant.
+      const review = await inheritedTaskFiles.prepare({ brainId, executionId });
+      return review === null || review.state === "approved" && review.brainId === brainId && review.executionId === executionId &&
+        review.rootTurnId === frontier.turnId && review.frontier.checkpointId === frontier.checkpointId &&
+        review.inputSha256 === frontier.inputSha256;
+    },
+    {
+      controller: evolution,
+      admission: (brainId, requireLoaded) => {
+        service.requireRuntimeAdmissionOpen();
+        if (actions.isBusy(brainId) || jobs.isLearning(brainId) || learning.isLearning(brainId) ||
+            service.isChatParameterLearningActive(brainId) || requireLoaded && !service.instanceLifecycle.canRun(brainId))
+          throw new Error("The brain has no quiet current Evolution boundary.");
+      }
+    },
+    () => deviceResources.topology({ measure: false }),
+    { native: nativeAgents, helper: externalAgents, createFork: createCompanionFork }
   );
+  mobileGateway.attachBrainSettings(brainSettings);
+  mobileGateway.attachCompanionAccess({
+    brain: service, plugins,
+    assertWritable: () => { service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed(); },
+    approve: async (review, signal) => {
+      const window = mainWindow;
+      if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return false;
+      const decision = await dialog.showMessageBox(window, {
+        type: "warning", title: "Omni AGI Studio — companion access", message: "Approve this companion access change?",
+        detail: review.detail, buttons: ["Decline", "Approve exact change"], defaultId: 0, cancelId: 0, noLink: true, signal
+      });
+      return decision.response === 1 && mainWindow === window && !window.isDestroyed() && !signal.aborted && !quitCleanupInProgress;
+    }
+  });
   idleCognition = new IdleCognitionScheduler(repository, actions, {
     intervalMs: 12_000,
     startupDelayMs: 30_000,
@@ -2858,6 +3106,8 @@ async function bootstrap(): Promise<void> {
     preemptBackground: brainId => engine!.claimForeground(brainId),
     onError: (error) => console.error("Idle cognition cycle failed:", error)
   });
+  mobileGateway.attachLiveObservations(jobs);
+  if (mediaArtifacts) mobileGateway.attachCompanionMedia(mediaArtifacts);
   evolution.setRecursiveReassessmentHandler(async (event, admission) => {
     // Observe a completed experiment, then offer the ordinary idle scheduler
     // its next opportunity. The neural action head chooses new work or none;
@@ -2924,15 +3174,37 @@ async function bootstrap(): Promise<void> {
         service.requireRuntimeAdmissionOpen(); await requireCurrent();
       })
     });
-    const host = { executable: process.execPath, resources: process.resourcesPath, parentPid: process.pid,
+    const sealedWorkspaceRoot = portableBootstrap && portableBootstrap.platform !== "win32" ? portableBootstrap.root : undefined;
+    const host = { executable: process.execPath, resources: process.resourcesPath, parentPid: process.pid, sealedPortableWorkspace: !!sealedWorkspaceRoot,
       protectedRoots: [repository.root, app.getPath("userData"), deviceDataRoot],
       appImage: process.platform === "linux" ? process.env.APPIMAGE : undefined, openPackage: (file: string) => shell.openPath(file) };
     desktopUpdates = new DesktopUpdateService({ currentVersion: app.getVersion(), arch: process.arch,
       mode: desktopUpdateMode({ ...host, packaged: app.isPackaged, platform: process.platform, portableWorkspace: !!portableBootstrap }),
       stagingRoot: join(deviceDataRoot, "desktop-updates"), preferencesPath: join(deviceDataRoot, "desktop-update-preferences.json"),
+      ...(sealedWorkspaceRoot ? { portablePackage: {
+        protectedRoots: [sealedWorkspaceRoot, ...host.protectedRoots],
+        ...(process.platform === "linux" || existsSync(join(host.resources, "tools", "omni-portable-exchange")) ? {
+          inspectRecovery: (candidate, archive, archiveIdentity, signal) => inspectSealedPortableRuntimeRecovery({
+            candidate, archive, archiveIdentity, signal, resources: host.resources
+          })
+        } : {}),
+        chooseDirectory: async () => {
+          const window = mainWindow;
+          if (!window || window.isDestroyed() || quitCleanupInProgress) return;
+          const result = await dialog.showOpenDialog(window, { title: "Save the verified package outside this portable workspace",
+            defaultPath: app.getPath("downloads"), buttonLabel: "Save package here", properties: ["openDirectory"] });
+          return result.canceled || quitCleanupInProgress ? undefined : result.filePaths[0];
+        }
+      } } : {}),
       changed: state => {
         if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(IPC.desktopUpdates.changed, state);
-      }, requestQuit: () => app.quit(), prepareInstall: (candidate, file) => prepareDesktopUpdateInstall(candidate, file, host)
+      }, requestQuit: () => app.quit(), prepareInstall: (candidate, file, archiveIdentity) => prepareDesktopUpdateInstall(candidate, file, {
+        ...host,
+        ...(sealedWorkspaceRoot && portableBootstrap ? { prepareSealedRuntime: async (exact, archive) =>
+          prepareSealedPortableRuntimeUpdate({ candidate: exact, archive, archiveIdentity, resources: host.resources,
+            bootstrap: portableBootstrap, workspace: portableWorkspace,
+            protectedRoots: [...host.protectedRoots, ...await portableUpdateSavedRoots(repository)] }) } : {})
+      })
     });
     disposeDesktopUpdatesIpc = registerDesktopUpdatesIpc({ ipc: ipcMain, requireTrustedSender, service: desktopUpdates,
       confirmInstall: async state => {
@@ -2940,7 +3212,9 @@ async function bootstrap(): Promise<void> {
         if (!window || window.isDestroyed() || quitCleanupInProgress) return false;
         const result = await dialog.showMessageBox(window, { type: "question", title: "Omni AGI Studio update",
           message: `Install Omni AGI Studio ${state.availableVersion}?`,
-          detail: "Omni will finish saving before an in-place update. Your system installer may ask you to complete the installation.",
+          detail: state.portableInPlace
+            ? "Omni will finish saving and replace only the verified runtime. Saved folders and approval stay unchanged. This in-place update is authorized for this device and path only; create a verified new copy if you plan to move the workspace."
+            : "Omni will finish saving before an in-place update. Your system installer may ask you to complete the installation.",
           buttons: ["Not now", "Install update"], defaultId: 0, cancelId: 0, noLink: true });
         return result.response === 1;
       }
@@ -2962,6 +3236,23 @@ async function bootstrap(): Promise<void> {
     nativeOperationAuto,
     regionalExecution,
     portableWorkspace,
+    ...(desktopUpdates && portableBootstrap && portableBootstrap.platform !== "win32" ? {
+      portableUpdateRuntime: (version, operation, use) => desktopUpdates!.withVerifiedPortableDownload(version, async (candidate, file, archiveIdentity, updaterSignal) => {
+        const signal = AbortSignal.any([operation.signal, updaterSignal]);
+        await operation.checkpoint({ phase: "portable-update-runtime", label: "Verifying and extracting the downloaded update" });
+        await operation.checkDisk(dirname(file), candidate.size);
+        const mac = candidate.mode === "mac-portable-workspace";
+        const staged = await stagePortableWorkspaceRuntime({ mode: mac ? "mac" : "linux-portable", archive: file, archiveIdentity,
+          executable: process.execPath, version: candidate.version, arch: candidate.arch, signal }, process.resourcesPath);
+        try {
+          signal.throwIfAborted();
+          return await use({ runtimeDirectory: staged.directory, verifiedRuntime: { platform: mac ? "darwin" : "linux",
+            architecture: candidate.arch, appVersion: candidate.version, sourceCommit: candidate.sourceCommit, archiveSha256: candidate.sha256 } });
+        } finally {
+          await staged.discard().catch(() => console.warn("Could not retire the private portable update staging directory."));
+        }
+      })
+    } : {}),
     advice,
     adviceAuthority,
     actionReviewer,
@@ -3146,8 +3437,6 @@ async function bootstrap(): Promise<void> {
       return saved;
     } }, background: () => backgroundRuntime
   });
-  const brainSettings = new BrainSettingsBridge({ repository, service, workspaceControls, agentForks,
-    cancelOptionalCycle: id => idleCognition?.cancelActive(id) ?? Promise.resolve(false) });
   for (const operation of brainSettings.operations()) settings.register({ ...operation,
     description: operation.mutates ? "Changes queue at the existing safe boundary. Finish the current reply; queued is not applied. Read brain.operation-status in a later turn rather than polling behind your own active turn." : "Read actual saved metadata or an existing operation receipt; no brain is loaded.",
     prepare: (context, args) => brainSettings.prepare(context.brainId, operation.id, args),
@@ -3206,6 +3495,18 @@ async function bootstrap(): Promise<void> {
   await pluginApplicationRuntime.initialize();
   disposePluginApplicationIpc = registerPluginApplicationIpc({ ipc: ipcMain, requireTrustedSender, service: pluginApplicationRuntime });
   mainWindow = await createWindow();
+  // The recovery handoff flag is presentation-only. Bootstrap already
+  // verified the selected portable runtime independently of any argument.
+  if (!remoteServerRequested && portableBootstrap && portableBootstrap.platform !== "win32" &&
+      process.argv.includes("--omni-portable-update-restored")) {
+    const restored = await portableWorkspace.status().catch(() => undefined);
+    if (restored && restored.state !== "blocked") {
+      void dialog.showMessageBox(mainWindow, { type: "warning", title: "Desktop updates",
+        message: "The update was not installed.",
+        detail: "Studio reopened the verified previous version. Your saved workspace was kept.", buttons: ["OK"] })
+        .catch(() => console.warn("Could not show the portable update recovery notice."));
+    }
+  }
   installWorkspaceTabsMenu({ menu: Menu, platform: process.platform,
     focusedStudio: () => {
       const focused = BrowserWindow.getFocusedWindow();
@@ -3301,6 +3602,7 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
   app.quit();
 } else {
+  if (portableBootstrap) assertPortableLaunchStillCurrent(portableBootstrap, portableBootstrapInput);
   app.on("second-instance", (_event, argv) => {
     void showOrCreateMainWindow().then(() =>
       importQueuedBundles(queuedOmniPaths(argv))

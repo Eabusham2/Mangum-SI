@@ -20,6 +20,22 @@ respective upstream licenses. Exact dependency versions are recorded in
 `package-lock.json`, `engine/requirements.txt`, and the target-specific,
 hash-locked worker closures in `engine/locks/`.
 
+### NVIDIA CUDA Runtime for Mini
+
+The Windows x64 and Linux x64/ARM64 desktop builds use NVIDIA CUDA Toolkit 12.8 Update 1
+to compile an Omni Mini kernel with the static CUDA Runtime identified in
+[Attachment A of the NVIDIA CUDA Toolkit license](https://docs.nvidia.com/cuda/archive/12.8.1/eula/index.html#attachment-a).
+The corresponding NVIDIA license is preserved in `resources/licenses/NVIDIA-CUDA-12.8-LICENSE.txt`.
+The Windows ARM64 desktop instead includes a CUDA 13.4.3 SM121 sidecar for its
+emulated x64 worker, with the corresponding NVIDIA license in
+`resources/licenses/NVIDIA-CUDA-13.4-LICENSE.txt`.
+The Windows ARM64 desktop build's x64 RTX Spark worker sidecar links the CUDA
+13.4.3 runtime instead. Its NVIDIA license is preserved separately in
+`resources/licenses/NVIDIA-CUDA-13.4-LICENSE.txt`.
+The linked NVIDIA code is for use by this application, under the upstream
+terms; the Omni licenses do not grant rights to it. The application does not
+redistribute the CUDA compiler or an NVIDIA driver.
+
 ### Native JSON Schema validation
 
 The Python worker uses these MIT-licensed packages to validate structured

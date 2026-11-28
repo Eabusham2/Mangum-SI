@@ -103,6 +103,33 @@ describe("initial Build resource persistence", () => {
     });
   });
 
+  it("keeps phone selections outside the ordinary picker and Learn across Main restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-phone-build-selection-"));
+    roots.push(root);
+    const dir = join(root, ".mobile-build-material"), id = "mobile-build-selected";
+    const index = join(root, "state.json"), paths = [join(dir, id, "notes.txt")];
+    const createdAt = new Date().toISOString();
+    const store = new BuildResourceSelectionStore(index, dir);
+    await store.put({ id, kind: "files", label: "notes.txt", itemCount: 1, bytes: 9, paths, mobileDeviceId: "phone-a",
+      createdAt, updatedAt: createdAt, state: "selected" });
+    const restored = new BuildResourceSelectionStore(index, dir);
+    await expect(restored.list()).resolves.toEqual([]);
+    await expect(restored.listMobileSelections("phone-a")).resolves.toEqual([{ id, name: "notes.txt", bytes: 9 }]);
+    await expect(restored.listMobileSelections("phone-b")).resolves.toEqual([]);
+    await expect(restored.isMobileSelection(id)).resolves.toBe(true);
+    await expect(restored.claimForLearning(id, "other-brain", "learn-job")).rejects.toThrow(/mobile/i);
+    await expect(restored.deleteSelected(id, "phone-b")).rejects.toThrow(/mobile/i);
+    await expect(restored.get(id)).resolves.toMatchObject({ mobileDeviceId: "phone-a", state: "selected" });
+    await restored.claim(id, "original-build");
+    await expect(restored.listMobileSelections("phone-a")).resolves.toEqual([]);
+    await expect(restored.deleteSelected(id, "phone-a")).rejects.toThrow(/owns this material/);
+    await restored.commitManifest(id, "original-dataset");
+    await restored.complete(id);
+    await expect(new BuildResourceSelectionStore(index, dir).get(id)).resolves.toMatchObject({
+      state: "complete", brainId: "original-build", manifestId: "original-dataset", paths
+    });
+  });
+
   it("returns an observable job before hashing and transitions into training only after commit", async () => {
     let releaseManifest = (): void => undefined;
     const manifestReady = new Promise<void>((resolve) => {
@@ -193,13 +220,16 @@ describe("initial Build resource persistence", () => {
 
     expect(job.kind).toBe("ingestion");
     expect(["queued", "running"]).toContain(job.state);
-    expect(service.ingestManifest).not.toHaveBeenCalled();
-    expect(jobs.list("brain-a")[0]?.output).toMatchObject({
-      phase: "snapshot",
-      preview: { hashedBytes: 8_192 }
-    });
+    try {
+      await vi.waitFor(() => expect(jobs.list("brain-a")[0]?.output).toMatchObject({
+        phase: "snapshot",
+        preview: { hashedBytes: 8_192 }
+      }));
+      expect(service.ingestManifest).not.toHaveBeenCalled();
+    } finally {
+      releaseManifest();
+    }
 
-    releaseManifest();
     await expect(jobs.wait(job.id)).resolves.toMatchObject({ state: "complete" });
     expect(order).toEqual(["hashing", "manifest", "committed", "training", "complete"]);
     expect(events.some((value) => value.includes("Hashing initial source"))).toBe(true);
@@ -212,15 +242,18 @@ describe("initial Build resource persistence", () => {
         _paths: string[],
         options: { signal?: AbortSignal }
       ) => new Promise<never>((_resolve, reject) => {
-        options.signal?.addEventListener("abort", () => {
+        const abort = () => {
           const error = new Error("cancelled");
           error.name = "AbortError";
           reject(error);
-        }, { once: true });
+        };
+        if (options.signal?.aborted) abort();
+        else options.signal?.addEventListener("abort", abort, { once: true });
       })),
       ingestManifest: vi.fn()
     } as unknown as BrainService;
     const engine = Object.assign(new EventEmitter(), {
+      cancelRequest: vi.fn(),
       interruptAndRestart: vi.fn()
     }) as unknown as EngineSupervisor;
     const jobs = new RuntimeJobManager(service, engine);
@@ -229,7 +262,9 @@ describe("initial Build resource persistence", () => {
       ["/dataset"]
     );
 
+    await vi.waitFor(() => expect(service.previewDataset).toHaveBeenCalledOnce());
     await expect(jobs.cancel(job.id)).resolves.toMatchObject({ state: "cancelled" });
+    expect(engine.cancelRequest).not.toHaveBeenCalled();
     expect(engine.interruptAndRestart).not.toHaveBeenCalled();
     expect(service.ingestManifest).not.toHaveBeenCalled();
   });

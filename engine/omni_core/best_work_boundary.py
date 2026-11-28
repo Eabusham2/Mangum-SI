@@ -12,18 +12,22 @@ from .utf8_text_boundary import Utf8TextBoundary
 
 _DEFERRED_HANDOFF = ContextVar("omni_best_work_deferred_handoff", default=False)
 _DEFERRED_START = ContextVar("omni_best_work_deferred_start", default=False)
+_CONNECTED_MINI_SPAWN = ContextVar("omni_best_work_connected_mini_spawn", default=False)
+_NATIVE_SPAWN_SOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NATIVE_START_ARGUMENTS = {"objective", "workers", "bestWorkEnabled", "assemblyIds", "assemblyIdPage",
     "assemblyIdView", "sourceTurnId", "organic"}
 
 
 @contextmanager
-def best_work_deferred_handoff_scope(enabled, *, start_enabled=False):
+def best_work_deferred_handoff_scope(enabled, *, start_enabled=False, connected_mini_spawn=False):
     """The real chat owner must be able to release its writer at the checkpoint."""
     token = _DEFERRED_HANDOFF.set(enabled is True)
     start_token = _DEFERRED_START.set(start_enabled is True)
+    mini_token = _CONNECTED_MINI_SPAWN.set(connected_mini_spawn is True)
     try:
         yield
     finally:
+        _CONNECTED_MINI_SPAWN.reset(mini_token)
         _DEFERRED_START.reset(start_token)
         _DEFERRED_HANDOFF.reset(token)
 
@@ -97,8 +101,11 @@ def best_work_deferred_protocol(action):
     return "agent.fork", "start"
 
 
-def best_work_deferred_action_enabled(action, *, spawn, start):
+def best_work_deferred_action_enabled(action, *, spawn, start, connected_mini_spawn=False):
     protocol = best_work_deferred_protocol(action)
+    if connected_mini_spawn and protocol == ("agent.fork", "spawn") and "forkFromAgentId" in action["arguments"]:
+        source = action["arguments"]["forkFromAgentId"]
+        return spawn and type(source) is str and _NATIVE_SPAWN_SOURCE.fullmatch(source) is not None and not source.startswith("sidechat-")
     return protocol is not None and (spawn if protocol[1] == "spawn" else start)
 
 
@@ -157,7 +164,8 @@ def best_work_waits_for_action(action):
     if best_work_inline_protocol(action) is not None:
         action["bestWorkInlineResult"] = True
         return True
-    if best_work_deferred_action_enabled(action, spawn=_DEFERRED_HANDOFF.get(), start=_DEFERRED_START.get()):
+    if best_work_deferred_action_enabled(action, spawn=_DEFERRED_HANDOFF.get(), start=_DEFERRED_START.get(),
+                                         connected_mini_spawn=_CONNECTED_MINI_SPAWN.get()):
         action["bestWorkDeferredResult"] = True
         return True
     return False

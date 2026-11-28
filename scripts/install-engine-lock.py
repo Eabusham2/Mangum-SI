@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import platform
 import re
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -187,6 +189,35 @@ TARGET_PACKAGES = {
     "windows-x86_64": BASE_PACKAGES | {"pefile", "pywin32-ctypes"},
 }
 
+# Optional worker only, matched to the official 2.10.0+cu128 CPython 3.11
+# wheel metadata. Windows bundles its device DLLs in Torch; Linux declares
+# these separate binary dependencies (cuda-bindings also needs pathfinder).
+CUDA128_LINUX_PINS = {
+    "cuda-bindings": "12.9.4",
+    "cuda-pathfinder": "1.3.4",
+    "nvidia-cublas-cu12": "12.8.4.1",
+    "nvidia-cuda-cupti-cu12": "12.8.90",
+    "nvidia-cuda-nvrtc-cu12": "12.8.93",
+    "nvidia-cuda-runtime-cu12": "12.8.90",
+    "nvidia-cudnn-cu12": "9.10.2.21",
+    "nvidia-cufft-cu12": "11.3.3.83",
+    "nvidia-cufile-cu12": "1.13.1.3",
+    "nvidia-curand-cu12": "10.3.9.90",
+    "nvidia-cusolver-cu12": "11.7.3.90",
+    "nvidia-cusparse-cu12": "12.5.8.93",
+    "nvidia-cusparselt-cu12": "0.7.1",
+    "nvidia-nccl-cu12": "2.27.5",
+    "nvidia-nvjitlink-cu12": "12.8.93",
+    "nvidia-nvshmem-cu12": "3.4.5",
+    "nvidia-nvtx-cu12": "12.8.90",
+    "triton": "3.6.0",
+}
+CUDA128_LOCK_SHA256 = {
+    "linux-x86_64": "43e12fc5ecdf9a8c2dccbdbe02fc21b195206bca30a8c96b1133b460cf5dfc28",
+    "windows-x86_64": "967e2bb66a006c3d35cf890287b4d115a0b98974e05c0c44294aee1bd7c8122d",
+}
+PROFILES = ("default", "cuda128")
+
 RUNTIME_INPUT_PACKAGES = {
     "attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py",
     "ijson",
@@ -210,6 +241,19 @@ def canonical_name(name: str) -> str:
 
 def current_target() -> str:
     system = sys.platform
+    if system == "win32":
+        # Wheel compatibility follows the running Python executable, not the
+        # Windows host architecture (which can be exposed under emulation).
+        abi = sysconfig.get_platform().lower()
+        if abi == "win-amd64":
+            return "windows-x86_64"
+        if abi == "win-arm64":
+            raise RuntimeError(
+                "Native Windows ARM64 is not a locked worker target; use the release "
+                "matrix's x64 CPython worker under Windows emulation."
+            )
+        raise RuntimeError(f"Unsupported engine lock target: {system}/{abi}")
+
     machine = platform.machine().lower()
     if machine in {"amd64", "x64", "x86-64"}:
         machine = "x86_64"
@@ -220,29 +264,37 @@ def current_target() -> str:
         return f"macos-{machine}"
     if system.startswith("linux") and machine in {"aarch64", "x86_64"}:
         return f"linux-{machine}"
-    if system == "win32" and machine == "x86_64":
-        return "windows-x86_64"
-    if system == "win32" and machine in {"arm64", "aarch64"}:
-        raise RuntimeError(
-            "Native Windows ARM64 is not a locked worker target; use the release "
-            "matrix's x64 CPython worker under Windows emulation."
-        )
     raise RuntimeError(f"Unsupported engine lock target: {system}/{machine}")
 
 
-def lock_path(target: str) -> Path:
+def lock_path(target: str, profile: str = "default") -> Path:
     if target not in TARGET_PINS:
         raise RuntimeError(f"Unknown engine lock target: {target}")
+    if profile == "cuda128":
+        if target not in CUDA128_LOCK_SHA256:
+            raise RuntimeError(f"The cuda128 worker profile is not available for {target}.")
+        return LOCK_DIRECTORY / f"{target}-cuda128-py311.lock"
+    if profile != "default":
+        raise RuntimeError(f"Unknown engine build profile: {profile}")
     return LOCK_DIRECTORY / f"{target}-py311.lock"
 
 
 def parse_lock(path: Path) -> dict[str, str]:
     if not path.is_file():
         raise RuntimeError(f"Engine lock is missing: {path}")
+    text = path.read_text(encoding="utf-8")
+    identity = target_from_path(path)
+    cuda = identity.endswith("-cuda128")
+    target = identity.removesuffix("-cuda128")
+    if target not in TARGET_PINS or (cuda and target not in CUDA128_LOCK_SHA256):
+        raise RuntimeError(f"Unknown engine lock target/profile: {identity}")
+    if cuda and hashlib.sha256(text.encode("utf-8")).hexdigest() != CUDA128_LOCK_SHA256[target]:
+        # Text-mode newline normalization keeps the same lock seal on Windows.
+        raise RuntimeError(f"{path} must select the reviewed {target} cuda128 wheel closure.")
     options: set[str] = set()
     pins: dict[str, str] = {}
     wheel_hashes: dict[str, str] = {}
-    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -269,14 +321,19 @@ def parse_lock(path: Path) -> dict[str, str]:
         missing = sorted(required_options - options)
         raise RuntimeError(f"{path} is missing lock options: {', '.join(missing)}")
     pytorch_index = "--extra-index-url https://download.pytorch.org/whl/cpu"
-    if target_from_path(path).startswith(("linux-", "windows-")):
+    if cuda:
+        cuda_index = "--extra-index-url https://download.pytorch.org/whl/cu128"
+        if options != required_options | {cuda_index}:
+            raise RuntimeError(f"{path} must use only the reviewed PyPI and PyTorch cu128 wheel indexes.")
+    elif target.startswith(("linux-", "windows-")):
         if pytorch_index not in options:
             raise RuntimeError(f"{path} is missing the reviewed PyTorch CPU wheel index.")
     elif pytorch_index in options:
         raise RuntimeError(f"{path} must resolve its native macOS Torch wheel from PyPI.")
 
-    target = target_from_path(path)
-    expected_packages = TARGET_PACKAGES[target]
+    cuda_pins = ({"torch": "2.10.0+cu128", **(CUDA128_LINUX_PINS if target.startswith("linux-") else {})}
+                 if cuda else {})
+    expected_packages = TARGET_PACKAGES[target] | cuda_pins.keys()
     if set(pins) != expected_packages:
         missing = sorted(expected_packages - set(pins))
         unexpected = sorted(set(pins) - expected_packages)
@@ -286,9 +343,10 @@ def parse_lock(path: Path) -> dict[str, str]:
     expected = {
         name: COMMON_PINS[name]
         for name in expected_packages
-        if name not in TARGET_PINS[target]
+        if name not in TARGET_PINS[target] and name not in cuda_pins
     }
     expected.update(TARGET_PINS[target])
+    expected.update(cuda_pins)
     for name, version in expected.items():
         if pins.get(name) != version:
             raise RuntimeError(
@@ -340,6 +398,8 @@ def verify_all_locks() -> None:
         raise RuntimeError("Internal audited engine package inventory is inconsistent.")
     for target in sorted(TARGET_PINS):
         parse_lock(lock_path(target))
+    for target in sorted(CUDA128_LOCK_SHA256):
+        parse_lock(lock_path(target, "cuda128"))
 
 
 def require_release_python(target: str) -> None:
@@ -395,17 +455,21 @@ def main() -> int:
     actions.add_argument("--verify-locks", action="store_true")
     actions.add_argument("--verify-only", action="store_true")
     parser.add_argument("--target", choices=sorted(TARGET_PINS))
+    parser.add_argument("--profile", choices=PROFILES, default="default")
     arguments = parser.parse_args()
 
     if arguments.verify_locks:
         verify_all_locks()
         pin_count = sum(len(packages) for packages in TARGET_PACKAGES.values())
         print(f"Verified {len(TARGET_PINS)} engine locks ({pin_count} target package pins).")
+        print(f"Verified {len(CUDA128_LOCK_SHA256)} optional cuda128 engine locks.")
         return 0
 
     target = arguments.target or current_target()
+    path = lock_path(target, arguments.profile)
+    if arguments.profile == "cuda128" and target != current_target():
+        raise RuntimeError("The cuda128 worker requires a native Linux or Windows x64 release interpreter.")
     require_release_python(target)
-    path = lock_path(target)
     parse_lock(path)
     if arguments.print_lock:
         print(path)

@@ -329,6 +329,7 @@ export interface LivePerceptionSnapshotCaptureRequest {
   burstCount: number;
   intervalMs: number;
   maxPacketBytes: number;
+  preserveCaptureRevision?: true;
 }
 
 export interface LivePerceptionCaptureHandle {
@@ -338,9 +339,11 @@ export interface LivePerceptionCaptureHandle {
   getPreviewStream?(): MediaStream | undefined;
   onEnded?(listener: () => void): () => void;
   setPacketByteLimit(bytes: number): void;
+  pausePacketDelivery?(paused: boolean): void;
   start(listener: (packet: LivePerceptionCapturePacket) => void): void;
   reconfigure(
-    request: Required<Pick<LivePerceptionConfigureRequest, "mode" | "width" | "height" | "fps">>
+    request: Required<Pick<LivePerceptionConfigureRequest, "mode" | "width" | "height" | "fps">>,
+    requireMeasured?: true
   ): Promise<LivePerceptionNegotiatedCapture>;
   snapshotBurst(
     request: LivePerceptionSnapshotCaptureRequest,
@@ -571,6 +574,8 @@ export class LivePerceptionController {
   private lifecycle = 0;
   private sequence = 0;
   private localInFlight = 0;
+  private packetDeliveryPaused = false;
+  private measuredConfigureInFlight = false;
   private disposed = false;
   private snapshotAbort?: AbortController;
   private controlQueue: Promise<void> = Promise.resolve();
@@ -600,6 +605,16 @@ export class LivePerceptionController {
 
   getPreview(): Readonly<LivePerceptionPreview> {
     return this.preview;
+  }
+
+  setPacketDeliveryPaused(paused: boolean): void {
+    this.packetDeliveryPaused = paused;
+    this.captureHandle?.pausePacketDelivery?.(paused || this.measuredConfigureInFlight);
+  }
+
+  private holdMeasuredConfigure(inFlight: boolean): void {
+    this.measuredConfigureInFlight = inFlight;
+    this.captureHandle?.pausePacketDelivery?.(this.packetDeliveryPaused || inFlight);
   }
 
   async start(
@@ -693,6 +708,7 @@ export class LivePerceptionController {
       this.updatePreview({ stream: capture.getPreviewStream?.() });
       this.sequence = 0;
       this.localInFlight = 0;
+      this.packetDeliveryPaused = false;
       this.patch({
         enabled: true,
         phase: "observing",
@@ -730,6 +746,17 @@ export class LivePerceptionController {
   ): Promise<LiveObservationControl> {
     const session = this.state.session;
     if (!this.state.enabled || !session) throw new Error("Live Perception is not observing.");
+    if (session.capabilities.measuredConfigure) {
+      const plan = this.state.plan, capture = this.state.negotiatedCapture;
+      if (!plan || !capture?.width || !capture.height || !capture.fps) throw new Error("Current capture geometry is unavailable.");
+      const bounds = configurationBounds({ ...plan,
+        resourcePixelsPerSecond: Math.min(plan.resourcePixelsPerSecond, capture.width * capture.height * capture.fps) }, capture, request);
+      if (session.retention === "working" && (bounds.mode !== capture.mode || bounds.fps !== capture.fps ||
+          bounds.width !== request.width || bounds.height !== request.height || bounds.width === capture.width && bounds.height === capture.height))
+        throw new Error("Working-only Configure needs an exact different resolution at the current capture priority and frame rate.");
+      return this.options.modality.requestObservationControl({ sessionId: session.id, kind: "configure",
+        requested: { ...bounds, durationMs: Math.min(request.durationMs ?? 5_000, plan.maxTemporaryConfigureMs) } });
+    }
     return this.options.modality.requestObservationControl({
       sessionId: session.id,
       kind: "configure",
@@ -746,6 +773,15 @@ export class LivePerceptionController {
   ): Promise<LiveObservationControl> {
     const session = this.state.session;
     if (!this.state.enabled || !session) throw new Error("Live Perception is not observing.");
+    if (session.capabilities.fixedCurrentSnapshotBurst) {
+      const plan = this.state.plan, capture = this.state.negotiatedCapture;
+      if (!plan || !capture || request.resolutionMode !== undefined && request.resolutionMode !== "current" ||
+          request.width !== undefined || request.height !== undefined)
+        throw new Error("Connected Mini snapshots use the current negotiated capture resolution.");
+      const bounded = snapshotBounds(plan, capture, { ...request, resolutionMode: "current" });
+      return this.options.modality.requestObservationControl({ sessionId: session.id, kind: "snapshot",
+        requested: { resolutionMode: "current", burstCount: bounded.burstCount, intervalMs: bounded.intervalMs } });
+    }
     return this.options.modality.requestObservationControl({
       sessionId: session.id,
       kind: "snapshot",
@@ -771,9 +807,13 @@ export class LivePerceptionController {
     if (!this.state.enabled || !handle || !plan || !capture) {
       throw new Error("Live Perception is not observing.");
     }
-    const bounded = configurationBounds(plan, capture, request);
-    const actual = await handle.reconfigure(bounded);
-    this.patch({ negotiatedCapture: actual, plan: { ...plan, mode: actual.mode } });
+    const measured = this.state.session?.capabilities.measuredConfigure;
+    if (measured && (!request.mode || !request.width || !request.height || !request.fps))
+      throw new Error("Connected Mini requires the already-approved exact geometry.");
+    const bounded = measured ? { mode: request.mode!, width: request.width!, height: request.height!, fps: request.fps! }
+      : configurationBounds(plan, capture, request);
+    const actual = await handle.reconfigure(bounded, measured);
+    if (!measured) this.patch({ negotiatedCapture: actual, plan: { ...plan, mode: actual.mode } });
     return actual;
   }
 
@@ -794,6 +834,7 @@ export class LivePerceptionController {
     if (this.snapshotAbort) throw new Error("A snapshot burst is already active.");
     const bounded = snapshotBounds(plan, capture, request);
     bounded.maxPacketBytes = session.maxPacketBytes;
+    if (session.capabilities.fixedCurrentSnapshotBurst) bounded.preserveCaptureRevision = true;
     const controlId = this.state.activeControl?.id;
     if (!controlId) {
       throw new Error("Snapshot capture requires an audited observation control.");
@@ -844,14 +885,14 @@ export class LivePerceptionController {
       );
       if (lifecycle === this.lifecycle) this.patch({
         negotiatedCapture: handle.getCapture(),
-        snapshot: {
+        ...(!bounded.preserveCaptureRevision ? { snapshot: {
           state: "complete",
           resolutionMode: actual.resolutionMode,
           requestedFrames: actual.burstCount,
           acceptedFrames: actual.framesAccepted,
           controlId: this.state.activeControl?.id
         },
-        lastSnapshot: actual
+        lastSnapshot: actual } : {})
       });
       return actual;
     } catch (error) {
@@ -977,7 +1018,7 @@ export class LivePerceptionController {
     const session = this.state.session;
     if (
       lifecycle !== this.lifecycle ||
-      !this.state.enabled ||
+      !this.state.enabled || this.packetDeliveryPaused || this.measuredConfigureInFlight ||
       !session ||
       !session.modalities.includes(captured.modality)
     ) {
@@ -1067,6 +1108,7 @@ export class LivePerceptionController {
     }
     this.patch({ activeControl: control });
     if (control.kind === "snapshot") {
+      const fixed = this.state.session?.capabilities.fixedCurrentSnapshotBurst === true;
       try {
         const actual = await this.performSnapshotBurst({
           resolutionMode: control.requested.resolutionMode ?? "native",
@@ -1084,9 +1126,16 @@ export class LivePerceptionController {
           resolutionMode: actual.resolutionMode,
           burstCount: actual.burstCount,
           intervalMs: actual.intervalMs,
-          revision: (this.state.session?.capture.revision ?? actual.revision) + 1
+          revision: (this.state.session?.capture.revision ?? actual.revision) + (fixed ? 0 : 1)
         });
+        const snapshot = this.state.snapshot;
+        if (fixed && this.state.session?.id === control.sessionId && snapshot?.controlId === control.id)
+          this.patch({ snapshot: { ...snapshot, state: "complete" }, lastSnapshot: actual });
       } catch (error) {
+        const snapshot = this.state.snapshot;
+        if (fixed && snapshot?.controlId === control.id && snapshot.state === "capturing")
+          this.patch({ snapshot: { ...snapshot, state: isAbort(error) ? "cancelled" : "failed",
+            error: error instanceof Error ? error.message : "Snapshot control did not settle." } });
         await this.resolveControl(
           control,
           isAbort(error) ? "cancelled" : "rejected",
@@ -1100,10 +1149,12 @@ export class LivePerceptionController {
     }
 
     const previous = { ...this.state.negotiatedCapture! };
+    const measured = this.state.session?.capabilities.measuredConfigure === true;
     const durationMs = Math.min(
       control.requested.durationMs ?? 5_000,
       this.state.plan!.maxTemporaryConfigureMs
     );
+    if (measured) this.holdMeasuredConfigure(true);
     try {
       const actual = await this.applyReconfigure({
         mode: control.requested.mode,
@@ -1118,8 +1169,10 @@ export class LivePerceptionController {
         fps: actual.fps,
         durationMs,
         revertToRevision: previous.revision,
-        revision: (this.state.session?.capture.revision ?? actual.revision) + 1
+        revision: measured ? actual.revision : (this.state.session?.capture.revision ?? actual.revision) + 1
       });
+      if (measured && this.state.session?.id === control.sessionId && this.state.plan)
+        this.patch({ negotiatedCapture: actual, plan: { ...this.state.plan, mode: actual.mode } });
       const schedule = this.options.setTimeout ?? globalThis.setTimeout.bind(globalThis);
       const timer = schedule(() => {
         this.revertTimers.delete(control.id);
@@ -1127,13 +1180,19 @@ export class LivePerceptionController {
       }, durationMs);
       this.revertTimers.set(control.id, timer);
     } catch (error) {
-      await this.resolveControl(
-        control,
-        "rejected",
-        undefined,
-        error instanceof Error ? error.message : "Capture reconfiguration failed."
-      );
+      const reason = error instanceof Error ? error.message : "Capture reconfiguration failed.";
+      try { await this.resolveControl(control, "rejected", undefined, reason); }
+      finally {
+        if (this.state.session?.id === control.sessionId && this.state.session.capabilities.measuredConfigure) {
+          // `closeCapture` waits for this very control queue. Disarm now,
+          // but let this handler settle before it releases the failed track.
+          const release = this.closeCapture("cancel");
+          const generation = this.lifecycle;
+          void release.then(() => { if (this.lifecycle === generation) this.patch({ error: reason }); });
+        }
+      }
     } finally {
+      if (measured) this.holdMeasuredConfigure(false);
       this.patch({ activeControl: undefined });
     }
   }
@@ -1143,6 +1202,8 @@ export class LivePerceptionController {
     previous: LivePerceptionNegotiatedCapture
   ): Promise<void> {
     if (!this.state.enabled || control.sessionId !== this.state.session?.id) return;
+    const measured = this.state.session?.capabilities.measuredConfigure;
+    if (measured) this.holdMeasuredConfigure(true);
     try {
       const handle = this.captureHandle;
       if (!handle || !previous.width || !previous.height || !previous.fps) {
@@ -1155,17 +1216,22 @@ export class LivePerceptionController {
         width: previous.width,
         height: previous.height,
         fps: previous.fps
-      });
-      this.patch({ negotiatedCapture: restored });
+      }, measured);
+      if (!measured) this.patch({ negotiatedCapture: restored });
       await this.resolveControl(control, "reverted", {
         mode: restored.mode,
         width: restored.width,
         height: restored.height,
         fps: restored.fps,
-        revision: (this.state.session?.capture.revision ?? restored.revision) + 1
+        revision: measured ? restored.revision : (this.state.session?.capture.revision ?? restored.revision) + 1
       });
+      if (measured && this.state.session?.id === control.sessionId && this.state.plan)
+        this.patch({ negotiatedCapture: restored, plan: { ...this.state.plan, mode: restored.mode } });
     } catch (error) {
+      if (this.state.session?.id === control.sessionId && this.state.session.capabilities.measuredConfigure) await this.closeCapture("cancel");
       this.patch({ error: error instanceof Error ? error.message : "Capture settings could not revert." });
+    } finally {
+      if (measured) this.holdMeasuredConfigure(false);
     }
   }
 
@@ -1379,6 +1445,9 @@ export function createBrowserLivePerceptionCapture(
         const videoTracks = stream.getVideoTracks();
         const audioTracks = stream.getAudioTracks();
         const videoTrack = videoTracks[0];
+        if ((source === "microphone" || source === "mixed") && (audioTracks.length === 0 || source === "mixed" && !videoTrack)) {
+          throw new Error("The requested microphone or mixed capture tracks were not granted.");
+        }
         const bounds = nativeBounds(videoTrack);
         const plan = planForNative(requestedPlan, bounds);
         const createVideo = environment.createVideo ?? (() => document.createElement("video"));
@@ -1404,6 +1473,9 @@ export function createBrowserLivePerceptionCapture(
         let listener: ((packet: LivePerceptionCapturePacket) => void) | undefined;
         let stopped = false;
         let encoding = false;
+        let packetDeliveryPaused = false;
+        let packetDeliveryEpoch = 0;
+        let startAudioClip: (() => void) | undefined;
         let maxPacketBytes = Number.MAX_SAFE_INTEGER;
         let revision = 0;
         let activeCapture: LivePerceptionNegotiatedCapture = {
@@ -1429,11 +1501,18 @@ export function createBrowserLivePerceptionCapture(
 
         const applyCapture = async (
           request: Required<Pick<LivePerceptionConfigureRequest, "mode" | "width" | "height" | "fps">>,
-          nextRevision = revision + 1
+          nextRevision = revision + 1,
+          requireMeasured?: true
         ): Promise<LivePerceptionNegotiatedCapture> => {
           if (!videoTrack || !canvas) throw new Error("The active source has no visual track.");
+          if (requireMeasured && (typeof videoTrack.applyConstraints !== "function" || typeof videoTrack.getSettings !== "function"))
+            throw new Error("The capture device cannot measure or apply reviewed settings.");
           await videoTrack.applyConstraints?.(constraintsFor(request));
           const settings = videoTrack.getSettings?.() ?? {};
+          if (requireMeasured && (typeof settings.width !== "number" || typeof settings.height !== "number" ||
+              typeof settings.frameRate !== "number" || ![settings.width, settings.height, settings.frameRate].every(Number.isFinite) ||
+              settings.width < request.width || settings.height < request.height || settings.frameRate < request.fps))
+            throw new Error("The capture device did not confirm the requested output geometry; no fallback was selected.");
           const width = evenDimension(Math.min(request.width, settings.width ?? request.width));
           const height = evenDimension(Math.min(request.height, settings.height ?? request.height));
           const fps = Math.max(1, Math.min(request.fps, settings.frameRate ?? request.fps));
@@ -1489,13 +1568,14 @@ export function createBrowserLivePerceptionCapture(
         };
         const beginVideoTimer = (): void => {
           clearVideoTimer();
-          if (!listener || !videoTrack || !activeCapture.fps || stopped) return;
+          if (!listener || !videoTrack || !activeCapture.fps || stopped || packetDeliveryPaused) return;
           const run = async (): Promise<void> => {
-            if (encoding || stopped || !listener) return;
+            if (encoding || stopped || !listener || packetDeliveryPaused) return;
+            const epoch = packetDeliveryEpoch;
             encoding = true;
             try {
               const packet = await captureFrame(activeCapture, maxPacketBytes);
-              if (!stopped) listener?.(packet);
+              if (!stopped && !packetDeliveryPaused && epoch === packetDeliveryEpoch) listener?.(packet);
             } catch {
               // A later frame can recover from a transient not-ready encoder.
             } finally {
@@ -1545,6 +1625,19 @@ export function createBrowserLivePerceptionCapture(
           setPacketByteLimit(bytes) {
             maxPacketBytes = positiveInteger(bytes, "Live packet byte limit");
           },
+          pausePacketDelivery(paused) {
+            if (paused === packetDeliveryPaused) return;
+            packetDeliveryPaused = paused;
+            packetDeliveryEpoch += 1;
+            if (paused) {
+              clearVideoTimer();
+              if (audioTimer !== undefined) { clearTimeoutHandle(audioTimer); audioTimer = undefined; }
+              if (audioRecorder && audioRecorder.state !== "inactive") audioRecorder.stop();
+            } else {
+              beginVideoTimer();
+              startAudioClip?.();
+            }
+          },
           start(nextListener) {
             if (stopped) return;
             listener = nextListener;
@@ -1556,25 +1649,29 @@ export function createBrowserLivePerceptionCapture(
                 );
               }
               const audioStream = environment.createMediaStream(audioTracks);
-              const recordClip = (): void => {
-                if (stopped) return;
+              startAudioClip = (): void => {
+                if (stopped || packetDeliveryPaused || !listener || audioRecorder) return;
                 const chunks: Blob[] = [];
                 const capturedRevision = activeCapture.revision;
+                const epoch = packetDeliveryEpoch;
                 const recorder = audioMimeType
                   ? new Recorder(audioStream, { mimeType: audioMimeType })
                   : new Recorder(audioStream);
                 audioRecorder = recorder;
                 recorder.ondataavailable = (event) => {
-                  if (event.data.size > 0) chunks.push(event.data);
+                  if (!stopped && !packetDeliveryPaused && epoch === packetDeliveryEpoch && event.data.size > 0) chunks.push(event.data);
                 };
                 recorder.onstop = () => {
-                  if (stopped) return;
+                  if (audioRecorder !== recorder) return;
+                  audioRecorder = undefined;
+                  if (audioTimer !== undefined) { clearTimeoutHandle(audioTimer); audioTimer = undefined; }
+                  if (stopped || packetDeliveryPaused || epoch !== packetDeliveryEpoch) { startAudioClip?.(); return; }
                   const blob = new Blob(chunks, {
                     type: recorder.mimeType || audioMimeType || "audio/webm"
                   });
                   if (blob.size > 0 && blob.size <= maxPacketBytes) {
                     void blob.arrayBuffer().then((buffer) => {
-                      if (stopped || !listener) return;
+                      if (stopped || packetDeliveryPaused || epoch !== packetDeliveryEpoch || !listener) return;
                       const settings = audioTracks[0]?.getSettings();
                       listener({
                         modality: "audio",
@@ -1590,33 +1687,36 @@ export function createBrowserLivePerceptionCapture(
                       });
                     });
                   }
-                  if (!stopped) recordClip();
+                  startAudioClip?.();
                 };
                 recorder.start();
                 audioTimer = timeout(() => {
-                  if (recorder.state !== "inactive") recorder.stop();
+                  audioTimer = undefined;
+                  if (audioRecorder === recorder && recorder.state !== "inactive") recorder.stop();
                 }, plan.audioChunkMs);
               };
-              recordClip();
+              startAudioClip();
             }
           },
-          async reconfigure(request) {
-            const actual = await applyCapture(request);
+          async reconfigure(request, requireMeasured) {
+            const actual = await applyCapture(request, revision + 1, requireMeasured);
             beginVideoTimer();
             return actual;
           },
           async snapshotBurst(request, emit, signal) {
             if (!videoTrack || !canvas) throw new Error("The active source has no visual track.");
             clearVideoTimer();
-            while (encoding) {
-              await abortableBrowserDelay(2, signal, timeout, clearTimeoutHandle);
-            }
             const previous = { ...activeCapture };
-            const snapshotRevision = previous.revision + 1;
+            const fixed = request.preserveCaptureRevision === true;
+            const snapshotRevision = previous.revision + (fixed ? 0 : 1);
             let snapshotCapture: LivePerceptionNegotiatedCapture | undefined;
             let accepted = 0;
             try {
-              snapshotCapture = await applyCapture({
+              while (encoding) await abortableBrowserDelay(2, signal, timeout, clearTimeoutHandle);
+              if (fixed && (request.resolutionMode !== "current" || request.width !== previous.width || request.height !== previous.height ||
+                  request.fps !== previous.fps || request.mode !== previous.mode))
+                throw new Error("This snapshot must use the exact live source without reconfiguring it.");
+              snapshotCapture = fixed ? previous : await applyCapture({
                 mode: request.mode,
                 width: request.width,
                 height: request.height,
@@ -1649,7 +1749,7 @@ export function createBrowserLivePerceptionCapture(
               };
             } finally {
               if (!stopped) {
-                await applyCapture({
+                if (!fixed) await applyCapture({
                   mode: previous.mode,
                   width: previous.width!,
                   height: previous.height!,

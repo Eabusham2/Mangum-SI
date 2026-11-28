@@ -270,6 +270,33 @@ class AppObservationCommitError(RuntimeError):
         self.committed = committed
 
 
+def observation_successor(approved, previous):
+    """Compare and advance the exact reviewed FIFO; None means an unchanged retry."""
+    record, digest = approved.record, frontier_sha256(previous)
+    if previous is not None and previous["streamId"] == record["streamId"] and previous["ordinal"] == record["ordinal"]:
+        if (previous["recordSha256"] != approved.record_sha256 or previous["dataSha256"] != approved.data_sha256
+                or previous["disposition"] != approved.disposition):
+            raise ValueError("App observation retry conflicts with the committed current head")
+        return None
+    if approved.expected_frontier_sha256 != digest:
+        raise ValueError("App observation frontier changed; read the current native head before retry")
+    prior_audit = (previous or {}).get("content", {}).get("audit")
+    if prior_audit is not None and approved.previous_audit_archived_sha256 != prior_audit["sha256"]:
+        raise ValueError("The applied current App audit must be durably archived by the host before any next claim")
+    if prior_audit is None and approved.previous_audit_archived_sha256 is not None:
+        raise ValueError("App archival proof has no matching prior native audit")
+    if previous is not None and previous["streamId"] == record["streamId"]:
+        if record["ordinal"] != previous["ordinal"] + 1 or record["previousSha256"] != previous["recordSha256"]:
+            raise ValueError("App observation requires strict FIFO and its exact source predecessor")
+    elif record["ordinal"] != 1 or record["previousSha256"] != EMPTY_FRONTIER:
+        raise ValueError("A new App observation stream must start at its reviewed first record")
+    return {"format": HEAD_FORMAT, "version": 1, "streamId": record["streamId"], "ordinal": record["ordinal"],
+        "recordSha256": approved.record_sha256, "dataSha256": approved.data_sha256, "previousSha256": record["previousSha256"],
+        "baseFrontierSha256": digest,
+        "disposition": approved.disposition, "state": "observed" if approved.disposition == "observe" else "advanced-without-observation",
+        "committedAt": datetime.now(timezone.utc).isoformat(), "learning": None}
+
+
 def _durable_head_is(brain, candidate):
     from .execution_checkpoint import ExecutionCheckpointStore
     metadata = ExecutionCheckpointStore(brain.engine_path, brain.brain_id, policy=brain.resource_policy)._read(brain.engine_path / "brain.json")
@@ -293,30 +320,10 @@ def admit_native_app_observation(brain, params, *, cancelled=lambda: False):
         if prior_audit is not None:
             from .app_observation_audit import verify_audit_file
             verify_audit_file(brain.engine_path, prior_audit, policy=brain.resource_policy)
-        digest = frontier_sha256(previous)
         record = approved.record
-        if previous is not None and previous["streamId"] == record["streamId"] and previous["ordinal"] == record["ordinal"]:
-            if (previous["recordSha256"] != approved.record_sha256 or previous["dataSha256"] != approved.data_sha256
-                    or previous["disposition"] != approved.disposition):
-                raise ValueError("App observation retry conflicts with the committed current head")
+        candidate = observation_successor(approved, previous)
+        if candidate is None:
             return {**native_app_observation_frontier(brain), "duplicate": True}
-        if approved.expected_frontier_sha256 != digest:
-            raise ValueError("App observation frontier changed; read the current native head before retry")
-        if prior_audit is not None and approved.previous_audit_archived_sha256 != prior_audit["sha256"]:
-            raise ValueError("The applied current App audit must be durably archived by the host before any next claim")
-        if prior_audit is None and approved.previous_audit_archived_sha256 is not None:
-            raise ValueError("App archival proof has no matching prior native audit")
-        same_stream = previous is not None and previous["streamId"] == record["streamId"]
-        if same_stream:
-            if record["ordinal"] != previous["ordinal"] + 1 or record["previousSha256"] != previous["recordSha256"]:
-                raise ValueError("App observation requires strict FIFO and its exact source predecessor")
-        elif record["ordinal"] != 1 or record["previousSha256"] != EMPTY_FRONTIER:
-            raise ValueError("A new App observation stream must start at its reviewed first record")
-        candidate = {"format": HEAD_FORMAT, "version": 1, "streamId": record["streamId"], "ordinal": record["ordinal"],
-            "recordSha256": approved.record_sha256, "dataSha256": approved.data_sha256, "previousSha256": record["previousSha256"],
-            "baseFrontierSha256": digest,
-            "disposition": approved.disposition, "state": "observed" if approved.disposition == "observe" else "advanced-without-observation",
-            "committedAt": datetime.now(timezone.utc).isoformat(), "learning": None}
         mutated = committed = False
         spool = None
         result = None

@@ -6,7 +6,7 @@ import type {
 } from "../shared/types";
 import type { EngineEvent } from "./engineSupervisor";
 import { BrainRepository } from "./brainRepository";
-import { BrainService, RuntimeJobManager } from "./brainService";
+import { BrainService, hasMiniPrimaryKvPreference, RuntimeJobManager } from "./brainService";
 import {
   BuildInitializationPlanStore,
   type BuildInitializationPlan,
@@ -161,7 +161,7 @@ export class BuildInitializationCoordinator {
       );
       brainId ||= brain.id;
       await this.plans.foundationReady(brain.id);
-      return await this.run(brain.id, onFoundationProgress, onLearningProgress);
+      return await this.run(brain, onFoundationProgress, onLearningProgress);
     } catch (error) {
       if (brainId) await this.recordFailure(brainId, error);
       throw error;
@@ -175,6 +175,19 @@ export class BuildInitializationCoordinator {
   async complete(brainId: string): Promise<BrainDocument> {
     const brain = await this.repository.get(brainId);
     if (brain.readiness.state === "ready") return brain;
+    if (!hasMiniPrimaryKvPreference(brain.config)) return this.completePlan(brain);
+    const existing = this.active.get(brainId);
+    if (existing) return existing;
+    const operation = this.service.withMiniPrimaryKvBuild(brain, () => this.completePlan(brain));
+    this.active.set(brainId, operation);
+    try { return await operation; }
+    finally { if (this.active.get(brainId) === operation) this.active.delete(brainId); }
+  }
+
+  private async completePlan(brain: BrainDocument, retireMini = hasMiniPrimaryKvPreference(brain.config)): Promise<BrainDocument> {
+    const brainId = brain.id;
+    if (brain.readiness.state === "ready") return brain;
+    if (retireMini !== hasMiniPrimaryKvPreference(brain.config)) throw new Error("Mini Build's original disk-backed runtime choice changed.");
     const plan = await this.plans.get(brainId);
     if (!plan || plan.phase !== "initial-learning") {
       throw new Error("Initial neural learning has not reached a recoverable completion point.");
@@ -195,14 +208,18 @@ export class BuildInitializationCoordinator {
     // exists. A metadata refusal leaves initialization recoverable for retry.
     for (const task of plan.tasks) if (task.kind === "selection")
       await this.recordPersonalizedInitial?.(brainId, task.selectionId);
-    const completed = await this.repository.completeInitialization(brainId);
+    const completed = await this.repository.completeInitialization(brainId,
+      retireMini ? current => this.service.retireMiniPrimaryKvBuild(current) : undefined);
     this.jobs.completeInitialization(brainId);
     await Promise.allSettled([
       ...plan.tasks
         .filter((task) => task.kind === "selection")
         .map(async (task) => {
           await this.personalized?.retire(task.selectionId);
-          await this.selections.delete(task.selectionId);
+          // The dataset cursor retains the original source path so replay can
+          // verify and read it. Keep ownership metadata for phone-owned bytes.
+          if (!await this.selections.isMobileSelection(task.selectionId))
+            await this.selections.delete(task.selectionId);
         }),
       this.plans.remove(brainId)
     ]);
@@ -216,13 +233,15 @@ export class BuildInitializationCoordinator {
   ): Promise<BrainDocument> {
     const current = await this.repository.get(brainId);
     if (current.readiness.state === "ready") return current;
+    const active = this.active.get(brainId);
+    if (active && hasMiniPrimaryKvPreference(current.config)) return active;
     try {
       await this.ensurePlan(current);
       await this.plans.retry(brainId);
-      await this.repository.retryInitialization(brainId);
+      const brain = await this.repository.retryInitialization(brainId);
       this.jobs.beginInitialization(brainId);
       return await this.run(
-        brainId,
+        brain,
         onFoundationProgress,
         onLearningProgress
       );
@@ -249,7 +268,8 @@ export class BuildInitializationCoordinator {
     // parallel and exhausting RAM before the resource planner can react.
     for (const brainId of initializing) {
       try {
-        await this.ensurePlan(await this.repository.get(brainId));
+        const brain = await this.repository.get(brainId);
+        await this.ensurePlan(brain);
         this.jobs.beginInitialization(brainId);
         await this.plans.update(brainId, (current) => ({
           ...current,
@@ -260,7 +280,7 @@ export class BuildInitializationCoordinator {
           )
         }));
         const completed = await this.run(
-          brainId,
+          brain,
           (event) => onFoundationProgress?.(brainId, event),
           (event) => onLearningProgress?.(brainId, event)
         );
@@ -273,14 +293,15 @@ export class BuildInitializationCoordinator {
   }
 
   private async run(
-    brainId: string,
+    brain: BrainDocument,
     onFoundationProgress?: (event: EngineEvent) => void,
     onLearningProgress?: (event: InitialLearningProgress) => void
   ): Promise<BrainDocument> {
+    const brainId = brain.id;
     const existing = this.active.get(brainId);
     if (existing) return existing;
     const operation = this.runUnlocked(
-      brainId,
+      brain,
       onFoundationProgress,
       onLearningProgress
     );
@@ -294,10 +315,18 @@ export class BuildInitializationCoordinator {
   }
 
   private async runUnlocked(
-    brainId: string,
+    brain: BrainDocument,
     onFoundationProgress?: (event: EngineEvent) => void,
     onLearningProgress?: (event: InitialLearningProgress) => void
   ): Promise<BrainDocument> {
+    const run = () => this.runPlan(brain, onFoundationProgress, onLearningProgress);
+    return hasMiniPrimaryKvPreference(brain.config) ? this.service.withMiniPrimaryKvBuild(brain, run) : run();
+  }
+
+  private async runPlan(brain: BrainDocument, onFoundationProgress?: (event: EngineEvent) => void,
+    onLearningProgress?: (event: InitialLearningProgress) => void): Promise<BrainDocument> {
+    const { id: brainId } = brain;
+    const miniBuild = hasMiniPrimaryKvPreference(brain.config);
     let plan = await this.requiredPlan(brainId);
     if (plan.phase === "failed") {
       throw new Error(plan.failure?.message ?? "Initialization requires retry.");
@@ -309,6 +338,8 @@ export class BuildInitializationCoordinator {
         event => { this.recordFoundation(brainId, event); onFoundationProgress?.(event); }
       );
       plan = await this.plans.foundationReady(brainId);
+    } else if (miniBuild && plan.tasks.some(task => task.state !== "complete")) {
+      await this.service.reopenMiniPrimaryKvBuild(brain, plan.foundation);
     }
     for (let index = 0; index < plan.tasks.length; index += 1) {
       plan = await this.requiredPlan(brainId);
@@ -322,7 +353,7 @@ export class BuildInitializationCoordinator {
         onLearningProgress
       );
     }
-    const completed = await this.complete(brainId);
+    const completed = await this.completePlan(await this.repository.get(brainId), miniBuild);
     const operation = this.buildOperation(brainId);
     this.trainingLog.observeBuild(operation.id, hostCommittedBuildProgressEvent({ brainId, sequence: 0,
       timing: { startedAt: operation.startedAt, updatedAt: new Date().toISOString(), elapsedMs: Math.max(0, performance.now() - operation.started) } }));
@@ -441,7 +472,7 @@ export class BuildInitializationCoordinator {
       // Job creation/running and very early record events can occur before the
       // coordinator subscribes. Publish the current snapshot immediately so a
       // retry overlay never disappears while the durable job is still active.
-      reportProgress(job);
+      reportProgress(this.jobs.list(brainId).find(current => current.id === job.id) ?? job);
       const finished = await this.jobs.wait(job.id, undefined, 0);
       persistTelemetry(finished, true);
       await flushTelemetry();

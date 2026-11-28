@@ -221,11 +221,13 @@ def query_whole_brain(engine, brain_id, query=None, *, admit, cancelled=None, co
     metadata, metadata_sha = read_owned_json(engine, "brain.json", admit=admit, cancelled=cancelled)
     if metadata.get("brain_id") != brain_id:
         raise ValueError("whole-brain source belongs to another identity")
-    from .whole_brain_catalog import binding_from_metadata
-    binding = binding_from_metadata(metadata)
     pointer = metadata.get("whole_brain_catalog")
     if pointer is not None:
         pointer = validate_catalog_pointer(pointer, metadata)
+        binding = pointer["binding"]
+    else:
+        from .whole_brain_catalog import binding_from_metadata
+        binding = binding_from_metadata(metadata)
     snapshot = {**binding, "metadataSha256": metadata_sha, "catalogSha256": digest(pointer) if pointer else None}
     raw = dict(query or {})
     if set(raw) - {"entity", "cursor", "pageSize", "regionId", "ownerId", "catalogFacet", "cortex", "substrate"}:
@@ -233,6 +235,14 @@ def query_whole_brain(engine, brain_id, query=None, *, admit, cancelled=None, co
     entity, size = raw.get("entity", "catalog"), raw.get("pageSize", 64)
     if entity not in ("catalog", "cortex", "substrate") or type(size) is not int or not 1 <= size <= 256:
         raise ValueError("invalid whole-brain source facet/page size")
+    mini = binding.get("miniSource")
+    require_mini_current = None
+    if mini is not None:
+        if entity != "catalog":
+            raise ValueError("Mini supports its native owner catalog, not legacy cortex/substrate tensor facets")
+        from .mini_whole_brain_catalog import verify_mini_catalog_checkpoint
+        require_mini_current = verify_mini_catalog_checkpoint(engine, metadata, mini,
+                                                              admit=admit, cancelled=cancelled)
     region_id, owner_id = raw.get("regionId", ""), raw.get("ownerId", "")
     if not isinstance(region_id, str) or not isinstance(owner_id, str):
         raise ValueError("invalid whole-brain region identity")
@@ -245,6 +255,8 @@ def query_whole_brain(engine, brain_id, query=None, *, admit, cancelled=None, co
     unavailable = ["semantic-neuron/router-channel/decoder-axis mapping is not recorded"]
     if pointer is None:
         unavailable.append("historical checkpoint has no registered-owner catalog; no registry was fabricated or loaded")
+    if mini is not None:
+        unavailable.append("Mini native factor ownership is inspectable; tensor and sparse graph facets are not published here")
     response = {"format": "omni-whole-brain-inspection", "version": 1, "brainId": brain_id, "snapshot": snapshot,
                 "entity": entity, "scope": scope, "catalog": {"available": pointer is not None,
                 "reason": "actual registered owner catalog" if pointer else "missing-historical-owner-registry",
@@ -259,6 +271,8 @@ def query_whole_brain(engine, brain_id, query=None, *, admit, cancelled=None, co
 
     def assert_current():
         check_cancel(cancelled)
+        if require_mini_current is not None:
+            require_mini_current()
         _, current_sha = read_owned_json(engine, "brain.json", admit=admit, cancelled=cancelled)
         if current_sha != metadata_sha:
             raise ValueError("whole-brain committed source changed during inspection")

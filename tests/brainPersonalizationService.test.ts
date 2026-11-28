@@ -113,6 +113,20 @@ describe("explicit private user-facts refresh and persistent one-time prompts", 
     expect(await f.service.check(f.brainId)).toMatchObject({ personalized: true, hasFacts: true, shouldPrompt: false });
     expect(JSON.stringify(await f.service.check(f.brainId))).not.toMatch(/sha256|selectionId|Explicit current/);
   });
+  it("uses native Encode for Connected Mini both before and after the private manifest is saved", async () => {
+    const f = await fixture(false);
+    f.repository.get.mockImplementation(async id => ({ id, config: {
+      personalized: f.flags.get(id) ?? false, nativeArchitecture: { formatVersion: 9 }
+    } }));
+    const first = await f.service.start(f.brainId);
+    expect(f.jobs.startBuildResource.mock.calls[0]?.[0]).toMatchObject({ policy: "encode", epochs: 1 });
+    await f.finish(first.jobId!, "failed"); await f.drained();
+    expect(f.repository.markPersonalized).not.toHaveBeenCalled();
+    const resumed = await f.service.start(f.brainId);
+    expect(f.jobs.startIngestion.mock.calls[0]?.[0]).toMatchObject({ policy: "encode", resume: true, manifestId: `manifest-${first.jobId}` });
+    await f.finish(resumed.jobId!, "complete"); await f.drained();
+    expect(f.repository.markPersonalized).toHaveBeenCalledExactlyOnceWith(f.brainId);
+  });
   it("atomically prompts once per observed content change and keeps that decision across reopen", async () => {
     const f = await fixture(true);
     const results = await Promise.all([f.service.check(f.brainId), f.service.check(f.brainId)]);

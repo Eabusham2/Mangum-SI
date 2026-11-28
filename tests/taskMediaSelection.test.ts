@@ -7,13 +7,13 @@ import Ajv from "ajv";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrainRepository } from "../src/main/brainRepository";
 import { BrainService, type RuntimeJobManager } from "../src/main/brainService";
-import { TaskAttachmentService } from "../src/main/taskAttachmentService";
+import { reaffirmTaskMediaSelection, TaskAttachmentService } from "../src/main/taskAttachmentService";
 import { TaskContinuationAttachments } from "../src/main/taskContinuationAttachments";
 import { ToolExecutor } from "../src/main/toolExecutor";
 import { declaredFileCapabilityPack } from "../src/main/fileCapabilityPack";
 import { scopeTaskAttachmentSchema } from "../src/main/taskAttachmentSchemas";
 import type { ChatTaskAttachmentKind, ChatTaskMediaSelection, ChatTaskAttachmentResolved } from "../src/shared/taskAttachments";
-import type { BrainDocument, ToolPermissionRecord } from "../src/shared/types";
+import { DEFAULT_CONFIG, type BrainDocument, type ToolPermissionRecord } from "../src/shared/types";
 import type { ActionEvent, ChatResult, ToolExecutionResult } from "../src/shared/types";
 import { publicMediaSelectionAction, publicMediaSelectionExecution, publicMediaSelectionResult } from "../src/main/taskMediaPresentation";
 
@@ -44,7 +44,7 @@ async function fixture() {
 describe("explicit native task-media selection host boundary", () => {
   it("makes actual task IDs selectable by native argument heads without broadening grants or modifying the shared catalog", () => {
     const service = { externalToolSchemas: new Map() } as unknown as BrainService;
-    const brain = { toolPermissions: [{ toolId: "task.attachments", label: "Current task attachments", level: "ask", updatedAt: time }] } as BrainDocument;
+    const brain = { config: DEFAULT_CONFIG, toolPermissions: [{ toolId: "task.attachments", label: "Current task attachments", level: "ask", updatedAt: time }] } as BrainDocument;
     const original = BrainService.prototype.neuralToolSchemas.call(service, brain).find(value => value.id === "task.attachments")!;
     const snapshot = structuredClone(original);
     const files = [{ attachmentId: "image-id", kind: "image" }, { attachmentId: "document-id", kind: "file" }] as ChatTaskAttachmentResolved[];
@@ -63,7 +63,7 @@ describe("explicit native task-media selection host boundary", () => {
   it("publishes the builtin attachment routes to the actual native schema path without overriding Off", async () => {
     const service = { externalToolSchemas: new Map() } as unknown as BrainService;
     for (const level of ["auto", "ask", "off"] as const) {
-      const brain = { toolPermissions: [{ toolId: "task.attachments", label: "Current task attachments", level, updatedAt: time }] } as BrainDocument;
+      const brain = { config: DEFAULT_CONFIG, toolPermissions: [{ toolId: "task.attachments", label: "Current task attachments", level, updatedAt: time }] } as BrainDocument;
       const schema = BrainService.prototype.neuralToolSchemas.call(service, brain).find(value => value.id === "task.attachments");
       if (level === "off") expect(schema).toBeUndefined();
       else {
@@ -72,6 +72,7 @@ describe("explicit native task-media selection host boundary", () => {
       }
     }
     const descriptions = await BrainService.prototype.describeTools.call({ ...service,
+      repository: { get: async () => ({ config: DEFAULT_CONFIG }) },
       listToolPermissions: async () => [{ toolId: "task.attachments", label: "Current task attachments", level: "auto", updatedAt: time }] }, brainId);
     expect(descriptions.tools[0]).toMatchObject({ id: "task.attachments", source: "builtin", actions: ["list", "read", "inspect"] });
   });
@@ -112,8 +113,13 @@ describe("explicit native task-media selection host boundary", () => {
     const selected = await f.facade.execute(brainId, "successor", "inspect", { attachmentId: file.id }, new AbortController().signal,
       { actionEventId: "successor-action" }) as ChatTaskMediaSelection;
     expect(selected.turnId).toBe("successor"); expect(selected.attachment).toEqual(original);
+    const args = { attachmentId: file.id }, context = { actionEventId: "successor-action" };
+    await expect(reaffirmTaskMediaSelection(f.facade, brainId, "successor", args, context, selected, new AbortController().signal)).resolves.toBeUndefined();
+    await expect(reaffirmTaskMediaSelection(f.facade, brainId, "successor", args, { actionEventId: "not-the-action" },
+      selected, new AbortController().signal)).rejects.toThrow(/original.*selection/);
     expect(await f.base.listForTurn(brainId, "successor")).toEqual([]);
     f.setEpoch(4);
+    await expect(reaffirmTaskMediaSelection(f.facade, brainId, "successor", args, context, selected, new AbortController().signal)).rejects.toThrow(/Fresh attention/);
     await expect(f.facade.execute(brainId, "successor", "inspect", { attachmentId: file.id }, new AbortController().signal,
       { actionEventId: "later-action" })).rejects.toThrow(/Fresh attention/);
   });

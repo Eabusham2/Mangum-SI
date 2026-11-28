@@ -44,8 +44,11 @@ else
   if [[ "$MODE" == "signed" ]]; then
     : "${OMNI_IOS_TEAM_ID:?Set OMNI_IOS_TEAM_ID to your Apple Developer team identifier.}"
     BUILD_ARGUMENTS+=(DEVELOPMENT_TEAM="$OMNI_IOS_TEAM_ID")
-    if [[ -n "${OMNI_IOS_PROVISIONING_PROFILE:-}" ]]; then
-      BUILD_ARGUMENTS+=(CODE_SIGN_STYLE=Manual PROVISIONING_PROFILE_SPECIFIER="$OMNI_IOS_PROVISIONING_PROFILE")
+    if [[ -n "${OMNI_IOS_PROVISIONING_PROFILE:-}" || -n "${OMNI_IOS_BROADCAST_PROVISIONING_PROFILE:-}" ]]; then
+      : "${OMNI_IOS_PROVISIONING_PROFILE:?Set the companion provisioning profile for manual signing.}"
+      : "${OMNI_IOS_BROADCAST_PROVISIONING_PROFILE:?Set the broadcast extension provisioning profile for manual signing.}"
+      BUILD_ARGUMENTS+=(CODE_SIGN_STYLE=Manual OMNI_IOS_PROVISIONING_PROFILE="$OMNI_IOS_PROVISIONING_PROFILE"
+        OMNI_IOS_BROADCAST_PROVISIONING_PROFILE="$OMNI_IOS_BROADCAST_PROVISIONING_PROFILE")
     else
       BUILD_ARGUMENTS+=(CODE_SIGN_STYLE=Automatic)
     fi
@@ -53,7 +56,7 @@ else
       BUILD_ARGUMENTS+=(CODE_SIGN_IDENTITY="$OMNI_IOS_SIGNING_IDENTITY")
     fi
     if [[ -n "${OMNI_IOS_BUNDLE_ID:-}" ]]; then
-      BUILD_ARGUMENTS+=(PRODUCT_BUNDLE_IDENTIFIER="$OMNI_IOS_BUNDLE_ID")
+      BUILD_ARGUMENTS+=(OMNI_IOS_BUNDLE_ID="$OMNI_IOS_BUNDLE_ID")
     fi
     if [[ "${OMNI_IOS_ALLOW_PROVISIONING_UPDATES:-0}" == "1" ]]; then
       BUILD_ARGUMENTS+=(-allowProvisioningUpdates)

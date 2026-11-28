@@ -39,7 +39,9 @@ History uses the returned `beforeSequence` cursor. Empty pages can still have an
 
 Queue entries belong to their original brain. Stop requests wait for the host's outcome; interrupted or suspended work retains queued text. Back returns to the connection overview with the session retained.
 
-**Learn** uploads selected material through the host learning pipeline. It accepts documents, media, ZIP and `.skill` files and displays warnings returned by Studio. Desktop-only actions are listed in the [companion guide](../../docs/v2/mobile-companions.md#actions-to-complete-in-studio).
+**Learn** uploads selected material through the host learning pipeline. It accepts documents, media, ZIP and `.skill` files and displays warnings returned by Studio. **Attach → Take photo** opens the phone camera; **Attach → Record microphone** records a foreground clip up to 60 seconds with Android permission. Review and attach the original to the current task, or discard it. Attach uploads to Studio without using Learn, changing draft text, or sending the chat turn.
+
+**Live observation** is separate from Attach. Select **Microphone** or **Camera** and confirm working-memory sharing to the selected Studio brain. If Android asks for camera or microphone permission, grant it and choose the live source again. **Screen** uses Android's system picker for each session and shares picture only. Use **Stop live observation**, or leave the foreground chat to stop. Live observation does not send a message, attach a file, or start Learn. Desktop-only actions are listed in the [companion guide](../../docs/v2/mobile-companions.md#actions-to-complete-in-studio).
 
 ## Test fixtures
 

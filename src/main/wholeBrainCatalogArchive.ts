@@ -2,6 +2,7 @@ import { resolve, join } from "node:path";
 import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { readBasicIdentityTransport } from "./basicIdentityTransport";
+import { deriveOriginalMiniArchiveGeneration } from "./miniOmniArchive";
 import { collectWholeBrainCatalog, collectWholeBrainCatalogLineage, safeWholeBrainCatalogPath, wholeBrainCatalogZipSources,
   wholeBrainCatalogCanonical, wholeBrainCatalogDigest, wholeBrainCatalogBinding, readWholeBrainCatalogMetadata,
   admitWholeBrainCatalogMemory,
@@ -15,12 +16,16 @@ export const OMNI_BUNDLE_VERSION = 2;
 export const WHOLE_BRAIN_CATALOG_REQUIRED_FEATURE = "whole-brain-catalog-closure-v1";
 export const ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE = "ultra-complete-parent-v1";
 export const BASIC_NATIVE_MSS_REQUIRED_FEATURE = "basic-native-mss-v1";
+export const MINI_NATIVE_MSS_REQUIRED_FEATURE = "mini-native-mss-v1";
+export const NATIVE_CONNECTED_MINI_GRAPH_REQUIRED_FEATURE = "native-connected-mini-graph-v1";
 export const PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE = "passive-native-execution-history-v1";
 export const OMNI_BUNDLE_REQUIRED_FEATURES = Object.freeze([WHOLE_BRAIN_CATALOG_REQUIRED_FEATURE]);
 export const OMNI_BUNDLE_SUPPORTED_FEATURES = Object.freeze([...OMNI_BUNDLE_REQUIRED_FEATURES, MCP_TASK_CUSTODY_REQUIRED_FEATURE,
-  API_TEACHER_MEDIA_REQUIRED_FEATURE, ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE, BASIC_NATIVE_MSS_REQUIRED_FEATURE, PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE, AGENT_OPERATION_DATA_REQUIRED_FEATURE]);
+  API_TEACHER_MEDIA_REQUIRED_FEATURE, ULTRA_COMPLETE_PARENT_REQUIRED_FEATURE, BASIC_NATIVE_MSS_REQUIRED_FEATURE, MINI_NATIVE_MSS_REQUIRED_FEATURE,
+  NATIVE_CONNECTED_MINI_GRAPH_REQUIRED_FEATURE, PASSIVE_EXECUTION_HISTORY_REQUIRED_FEATURE, AGENT_OPERATION_DATA_REQUIRED_FEATURE]);
 type Metadata = Record<string, unknown>;
-export interface WholeBrainArchiveScope { engineRoot: string; metadata: unknown; stateDirectory?: string; }
+export interface WholeBrainArchiveScope { engineRoot: string; metadata: unknown; stateDirectory?: string;
+  metadataPath?: string; boundaryDirectory?: string; }
 export interface WholeBrainCatalogArchive {
   files: Map<string, WholeBrainCatalogFile>;
   sources: StreamingZipSource[];
@@ -48,7 +53,9 @@ export async function collectWholeBrainCatalogArchive(scopes: { current: WholeBr
   const files = new Map<string, WholeBrainCatalogFile>(), sources: StreamingZipSource[] = [];
   for (const name of ["current", "origin"] as const) {
     options.signal?.throwIfAborted(); const scope = scopes[name];
-    const catalog = await collectWholeBrainCatalog(scope.engineRoot, scope.metadata, options);
+    const scopeOptions = { ...options, miniMetadataPath: scope.metadataPath, miniStateDirectory: scope.stateDirectory,
+      miniBoundaryDirectory: scope.boundaryDirectory };
+    const catalog = await collectWholeBrainCatalog(scope.engineRoot, scope.metadata, scopeOptions);
     const lineage = await collectWholeBrainCatalogLineage(scope.engineRoot, scope.metadata, options), prefix = `catalog/${name}`;
     if (catalog) {
       const counts = catalog.pointer.counts as Record<string, unknown>;
@@ -70,10 +77,27 @@ export async function collectWholeBrainCatalogArchive(scopes: { current: WholeBr
         const identity = await readBasicIdentityTransport(scope.engineRoot, data, generation.value, { ...options, resolvePath: statePath });
         for (const candidate of identity.catalogBindings) { const { brainId: _source, ...original } = candidate; equivalentStates.push(original); }
       }
-      const candidates = [...lineage.entries.values()].filter(entry => {
+      const candidates = [];
+      const reversedMini = new Map<string, string>();
+      for (const entry of lineage.entries.values()) {
         const { brainId: _source, ...saved } = entry.catalogPointer.binding as Record<string, unknown>;
-        return equivalentStates.some(original => wholeBrainCatalogCanonical(saved) === wholeBrainCatalogCanonical(original));
-      });
+        if (equivalentStates.some(original => wholeBrainCatalogCanonical(saved) === wholeBrainCatalogCanonical(original))) {
+          candidates.push(entry); continue;
+        }
+        if (state.miniSource === undefined || saved.miniSource === undefined) continue;
+        const mini = state.miniSource as Metadata, prior = saved.miniSource as Metadata;
+        const expected = { ...state, coreGeneration: prior.generationSha256, substrateGeneration: prior.generationSha256,
+          miniSource: { ...mini, generationSha256: prior.generationSha256 } };
+        if (wholeBrainCatalogCanonical(saved) !== wholeBrainCatalogCanonical(expected)) continue;
+        let reversed = reversedMini.get(entry.sourceBrainId);
+        if (reversed === undefined) {
+          reversed = await deriveOriginalMiniArchiveGeneration({ boundaryDirectory: scope.boundaryDirectory ?? scope.engineRoot,
+            metadataPath: scope.metadataPath ?? join(scope.engineRoot, "brain.json"),
+            stateDirectory: scope.stateDirectory ?? join(scope.engineRoot, "state") }, String(binding.brainId), entry.sourceBrainId, options);
+          reversedMini.set(entry.sourceBrainId, reversed);
+        }
+        if (reversed === prior.generationSha256) candidates.push(entry);
+      }
       const pointers = new Set(candidates.map(entry => wholeBrainCatalogCanonical(entry.catalogPointer)));
       if (!candidates.length) throw new Error(`Format2 export/import requires a real saved ${name} whole-brain catalog binding or exact corresponding retained lineage. No registry was invented or implicitly Loaded.`);
       if (pointers.size !== 1) throw new Error(`Ambiguous ${name} catalog lineage: more than one distinct registry matches the saved state; an explicit source mapping is required.`);
@@ -117,8 +141,9 @@ export async function validateWholeBrainCatalogArchive(archive: ExtractedZipArch
     return { files: new Map(), sources: [] };
   }
   const closure = await collectWholeBrainCatalogArchive({ current: { engineRoot: join(archive.root, "catalog", "current"), metadata: metadata.current,
-      stateDirectory: join(archive.root, "mutable", "current") },
-    origin: { engineRoot: join(archive.root, "catalog", "origin"), metadata: metadata.origin, stateDirectory: join(archive.root, "mutable", "origin") } }, options);
+      stateDirectory: join(archive.root, "mutable", "current"), metadataPath: join(archive.root, "state", "engine.json"), boundaryDirectory: archive.root },
+    origin: { engineRoot: join(archive.root, "catalog", "origin"), metadata: metadata.origin, stateDirectory: join(archive.root, "mutable", "origin"),
+      metadataPath: join(archive.root, "origin", "state", "engine.json"), boundaryDirectory: archive.root } }, options);
   const declared = names.filter(name => name.startsWith("catalog/")), actualRoot = await realpath(archive.root);
   if (declared.length !== closure.files.size || declared.some(name => !closure.files.has(name))) throw new Error("The .omni catalog namespace differs from its exact current/origin/lineage closure; orphan payloads are not adopted.");
   for (const [name, file] of closure.files) {

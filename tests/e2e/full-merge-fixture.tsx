@@ -5,7 +5,9 @@ import { DEFAULT_CONFIG, type BrainSummary, type OmniApi } from "../../src/share
 import type { FullMergeProgress, FullMergeStartRequest } from "../../src/shared/fullMerge";
 import "../../src/renderer/src/styles.css";
 
+const mini = new URLSearchParams(location.search).get("tier") === "mini";
 const parents: BrainSummary[] = ["Aster", "Lumen"].map((name, index) => ({ id: `parent-${index}`, name,
+  ...(mini ? { architectureChoice: "mini" as const } : {}),
   preset: "whole-brain", runtime: "adaptive-core", updatedAt: "2026-10-07T00:00:00Z", concepts: 4, synapses: 8,
   activeMode: false, generation: 0, rootId: `parent-${index}` }));
 let operations: FullMergeProgress[] = JSON.parse(localStorage.getItem("merge-fixture-operations") ?? "[]");
@@ -25,7 +27,10 @@ const api = { brain: {
   list: async () => summaries(), listFullMerges: async () => operations,
   fullMergeStatus: async (id: string) => find(id),
   onFullMerge: (listener: (value: FullMergeProgress) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-  get: async (id: string) => ({ id, config: { ...DEFAULT_CONFIG, name: "Parent settings" }, toolPermissions: [] }),
+  get: async (id: string) => ({ id, readiness: { state: "ready" }, config: { ...DEFAULT_CONFIG, name: "Parent settings",
+    ...(mini ? { architectureChoice: "mini", contextWindowTokens: id === "parent-0" ? 2048 : 4096,
+      storagePoolBytes: 2 ** 28, nativeArchitecture: { architectureChoice: "mini", formatVersion: 8,
+        hardwareTier: id === "parent-0" ? "micro" : "personal", shape: { workingMemoryItems: id === "parent-0" ? 128 : 256 } } } : {}) }, toolPermissions: [] }),
   startFullMerge: (request: FullMergeStartRequest) => {
     requests.push(request);
     publish({ operationId: request.operationId, targetBrainId: `merged-${request.operationId}`, name: request.name, state: "copying",
@@ -40,10 +45,12 @@ const api = { brain: {
 }, catalog: { selectSpillPools: async () => ({ selectionId: "fixture-native-picker", directories: ["/fixture/selected-drive"] }) } } as unknown as OmniApi;
 function Fixture() {
   const [brains, setBrains] = useState(summaries);
+  const [open, setOpen] = useState(mini);
   return <main style={{ maxWidth: 1100, margin: "0 auto", padding: 24 }}>
     <p>Synthetic UI transport fixture — no model is loaded.</p>
     <div role="status" data-testid="parent-count">{parents.length} original parents preserved · {brains.length} library instances</div>
-    <FullMergePanel summaries={brains} api={api} onPublished={() => setBrains(summaries())} onOpen={() => undefined} />
+    <FullMergePanel summaries={brains} api={api} onPublished={() => setBrains(summaries())} onOpen={() => undefined}
+      {...(mini ? { open, selectedParentIds: parents.map(parent => parent.id), onClose: () => setOpen(false) } : {})} />
   </main>;
 }
 document.documentElement.dataset.colorScheme = "dark";

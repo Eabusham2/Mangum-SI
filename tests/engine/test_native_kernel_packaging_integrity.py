@@ -623,9 +623,11 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         function = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "_library")
         class Function:
             restype = argtypes = None
-            def __call__(self): return 1
+            result = 1
+            def __call__(self): return self.result
         loaded = SimpleNamespace(**{name: Function() for name in ("omni_packed_kernel_abi", "omni_weighted_ternary_forward_i8",
-            "omni_weighted_ternary_input_gradient_f32", "omni_weighted_ternary_forward_f32", "omni_weighted_ternary_forward_f64")})
+            "omni_weighted_ternary_input_gradient_f32", "omni_weighted_ternary_forward_i8_literal",
+            "omni_weighted_ternary_input_gradient_f32_literal", "omni_weighted_ternary_forward_f32", "omni_weighted_ternary_forward_f64")})
         calls = []
         namespace = {"__file__": str(module / "packed_native_kernel.py"), "Path": Path, "json": json,
             "hashlib": hashlib, "sys": SimpleNamespace(platform="darwin"), "lru_cache": functools.lru_cache,
@@ -638,9 +640,11 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         I.finalize_manifest(module, root, compiled_manifest=manifest)
         self.assertIs(namespace["_library"](), loaded)
         namespace["_library"].cache_clear()
+        loaded.omni_packed_kernel_abi.result = 2
+        with self.assertRaisesRegex(RuntimeError, "ABI is incompatible"): namespace["_library"]()
         raw = bytearray(library.read_bytes()); raw[521] ^= 1; library.write_bytes(raw)
         with self.assertRaisesRegex(RuntimeError, "integrity verification failed"): namespace["_library"]()
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
 
     def test_unexpected_rpaths_headers_and_foreign_file_roots_are_refused(self):
         root, module, library, manifest = self.fixture()

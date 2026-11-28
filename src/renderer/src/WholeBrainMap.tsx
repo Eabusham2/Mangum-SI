@@ -5,7 +5,8 @@ import { BrainMapSubstrateGraph, type BrainMapGraphEdge, type BrainMapGraphNode 
 import { routerActivityGraph } from "./RouterActivityBrainMap";
 import { checkedRouterViewport, retainRouterObservation } from "./RouterSpikeView";
 import type { RouterSpikeActivity, RouterSpikeQuery } from "../../shared/routerActivity";
-import { hydrateWholeBrainViewport, initialWholeBrainQueries, retainWholeBrainWindow, sameWholeBrainSnapshot, wholeBrainWindowPages, type WholeBrainViewport } from "../../shared/wholeBrainViewport";
+import { hydrateWholeBrainViewport, initialWholeBrainQueries, retainWholeBrainWindow, rootWholeBrainWindow,
+  sameWholeBrainSnapshot, wholeBrainWindowPages, type WholeBrainViewport } from "../../shared/wholeBrainViewport";
 import "./wholeBrainMap.css";
 
 /** Only display coordinates are shared. Actual source identities stay intact. */
@@ -111,7 +112,7 @@ function WholeBrainMapOwner({ brainId, api, observeActivity, onBack, before, aft
         projectWholeBrainInspection({ pages: [fresh.overview, ...wholeBrainWindowPages(fresh.windows)] });
         if (scope !== owner.current || sequence.current !== ticket) return;
         overviewRef.current = fresh.overview; rootWindows.current = fresh.windows; query.current = fresh.query;
-        windowQueries.current = initialMapWindowQueries();
+        windowQueries.current = fresh.overview.snapshot.miniSource ? {} : initialMapWindowQueries();
         setOverview(fresh.overview); setWindows(fresh.windows); setPage(fresh.active); setAnchors({});
         setSelected(""); setSelectedEdgeId(""); setPreviousQueries([]);
         return;
@@ -196,9 +197,10 @@ function WholeBrainMapOwner({ brainId, api, observeActivity, onBack, before, aft
   };
   const wholeBrain = () => {
     if (!overview || busyRef.current) return;
-    setPage(rootWindows.current.aggregates); setWindows(rootWindows.current); setAnchors({});
+    const root = rootWholeBrainWindow(overview, rootWindows.current);
+    setPage(root.active); setWindows(rootWindows.current); setAnchors({});
     setSelected(""); setSelectedEdgeId(""); setPreviousQueries([]); setError("");
-    windowQueries.current = initialMapWindowQueries(); query.current = initialWholeBrainQueries[2]!;
+    windowQueries.current = overview.snapshot.miniSource ? {} : initialMapWindowQueries(); query.current = root.query;
   };
   const selectedLabel = projected.graph?.nodes.find(value => value.id === selected)?.label;
   const previous = previousQueries.at(-1);

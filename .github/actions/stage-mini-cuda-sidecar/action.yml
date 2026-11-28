@@ -1,0 +1,26 @@
+name: Stage Mini CUDA sidecar
+description: Compile the direct Mini CUDA sidecar for standard CPU-Torch worker packages
+inputs:
+  profile:
+    description: Standard desktop build, or RTX Spark SM121 for the x64 worker in a Windows ARM64 package
+    default: standard
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Windows' && runner.arch == 'X64'
+      shell: pwsh
+      env:
+        OMNI_MINI_CUDA_BUILD_PROFILE: ${{ inputs.profile }}
+      run: |
+        $SidecarStage = Join-Path $env:RUNNER_TEMP "omni-mini-cuda-sidecar"
+        python scripts/stage-mini-cuda-sidecar.py --output-directory $SidecarStage --profile $env:OMNI_MINI_CUDA_BUILD_PROFILE
+        if ($LASTEXITCODE -ne 0) { throw "The Mini CUDA sidecar build failed." }
+        "OMNI_MINI_CUDA_SIDECAR_STAGE=$SidecarStage" >> $env:GITHUB_ENV
+    - if: runner.os == 'Linux'
+      shell: bash
+      env:
+        OMNI_MINI_CUDA_BUILD_PROFILE: ${{ inputs.profile }}
+      run: |
+        sidecar_stage="$RUNNER_TEMP/omni-mini-cuda-sidecar"
+        python scripts/stage-mini-cuda-sidecar.py --output-directory "$sidecar_stage" --profile "$OMNI_MINI_CUDA_BUILD_PROFILE"
+        printf 'OMNI_MINI_CUDA_SIDECAR_STAGE=%s\n' "$sidecar_stage" >> "$GITHUB_ENV"

@@ -7,6 +7,10 @@ import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "./sqliteFilename";
+import { isMiniCudaExecutionDevice, isMiniCudaPhysicalDevice } from "./miniConnectedCudaChat";
+import { isNativeIntelMiniMetalId } from "./miniConnectedMetalChat";
+import { isMiniOptionalProjectionDeclaration } from "./miniOptionalProjection";
+import { isMiniVulkanProjectionDeclaration } from "./miniVulkanProjection";
 import { validManagedProcessBirth } from "./managedProcessIdentity";
 import { requireIssuedGlobalResidency } from "./runtimeResidencyCollector";
 import { requireSharedHostMemoryHeadroom, sharedHostMemoryReading } from "./sharedHostMemoryAdmission";
@@ -47,6 +51,12 @@ export interface RuntimeDeviceDeclaration {
   deviceId: string; executionDevice: string; memoryGroupId: string;
   ceilingBytes: number; sharedWithRam: boolean;
 }
+export interface MiniChatDeviceGrant {
+  /** Only the correlated stdio transport can pronounce one of these boundaries. */
+  settle(outcome: "not-written" | "terminal" | "worker-closed"): boolean;
+}
+export type MiniMetalChatGrant = MiniChatDeviceGrant;
+export type MiniCudaChatGrant = MiniChatDeviceGrant;
 export interface ActiveRuntimeDeviceDeclaration {
   owner: string; device_id: string; execution_device: string; memory_group_id: string;
   ceiling: number; shared_with_ram: number; epoch: number; pid: number; session: string; selection_sha256: string;
@@ -643,6 +653,7 @@ export class SharedResourceRegistry {
   private readonly agentParentOutputEpochCarries = new WeakMap<HostReceiveEpochCarry, Map<AgentParentOutputScope, AgentParentOutputEpochCarry>>();
   private readonly agentScopeAdmissions = new WeakMap<AgentParentOutputScope, AgentScopeAdmission>();
   private readonly issuedRuntimeSelections = new Map<string, { selection: SharedRamSelection; row: ActiveRuntimeRamDeclaration; previous?: ActiveRuntimeRamDeclaration }>();
+  private readonly miniChatDeviceGrants = new Map<string, { ram: ActiveRuntimeRamDeclaration; device: ActiveRuntimeDeviceDeclaration }>();
   private readonly pendingOutputRamReviews = new Set<ChatOutputRamReview>();
   private readonly hostResultStorageOwners = new WeakMap<ChatOutputReceiveSource, HostResultStorageLease>();
   private readonly hostResultStorageRetirements = new Set<HostResultStorageLease>();
@@ -775,13 +786,17 @@ export class SharedResourceRegistry {
       .all(owner) as unknown as ActiveRuntimeDeviceDeclaration[];
   }
 
-  private publishDevices(runtime: ActiveRuntimeRamDeclaration, declarations: readonly RuntimeDeviceDeclaration[]): void {
+  private publishDevices(runtime: ActiveRuntimeRamDeclaration, declarations: readonly RuntimeDeviceDeclaration[], miniProjection = false): void {
+    if (this.miniChatDeviceGrants.has(runtime.owner)) throw new Error("Connected Mini projection Chat retains its original device selection.");
     const checked: RuntimeDeviceDeclaration[] = [], devices = new Set<string>(), execution = new Set<string>();
     for (const raw of declarations) {
       if (!raw || Object.keys(raw).sort().join(",") !== "ceilingBytes,deviceId,executionDevice,memoryGroupId,sharedWithRam"
           || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(raw.deviceId)
           || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,255}$/.test(raw.memoryGroupId)
-          || !/^(?:(?:cuda|xpu|npu|tpu|lpu):[0-9]+|mps)$/.test(raw.executionDevice) || typeof raw.sharedWithRam !== "boolean"
+          || !(/^(?:(?:cuda|xpu|npu|tpu|lpu):[0-9]+|mps)$/.test(raw.executionDevice) || miniProjection &&
+            (isMiniVulkanProjectionDeclaration(raw) || typeof raw.executionDevice === "string" &&
+              raw.executionDevice.startsWith("graphnpu:") && isMiniOptionalProjectionDeclaration(raw)))
+          || typeof raw.sharedWithRam !== "boolean"
           || raw.sharedWithRam !== (raw.memoryGroupId === "ram:system")
           || devices.has(raw.deviceId) || execution.has(raw.executionDevice)) {
         throw new Error("Runtime accelerator declaration must identify an exact selected physical device.");
@@ -813,6 +828,87 @@ export class SharedResourceRegistry {
       }
       this.publishDevices(runtime, declarations);
     });
+  }
+
+  /** Exact dispatch-only device capacity, never a path to change CPU RAM or
+   * actor identity. Existing ordinary epoch writers cannot supersede it. */
+  issueMiniMetalChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniMetalChatGrant {
+    const group = declaration.sharedWithRam ? "ram:system" : "mps:0";
+    const physical = declaration.deviceId === "mps:0" ? declaration.sharedWithRam === true : isNativeIntelMiniMetalId(declaration.deviceId);
+    if (!selection.owner || !physical || declaration.executionDevice !== "mps" || declaration.memoryGroupId !== group ||
+        !Number.isSafeInteger(declaration.ceilingBytes) || declaration.ceilingBytes < 1) {
+      throw new Error("Connected Mini Metal Chat requires its reviewed physical Metal allocation.");
+    }
+    return this.issueMiniChatDeviceGrant(selection, declaration, "Metal");
+  }
+
+  issueMiniCudaChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniCudaChatGrant {
+    const shared = declaration.sharedWithRam === true;
+    if (!selection.owner || !isMiniCudaPhysicalDevice(declaration.deviceId) || !isMiniCudaExecutionDevice(declaration.executionDevice) ||
+        typeof declaration.sharedWithRam !== "boolean" || shared && process.platform !== "linux" &&
+          !(process.platform === "win32" && process.arch === "arm64") ||
+        declaration.memoryGroupId !== (shared ? "ram:system" : declaration.deviceId) ||
+        !Number.isSafeInteger(declaration.ceilingBytes) || declaration.ceilingBytes < 1) {
+      throw new Error("Connected Mini CUDA Chat requires its reviewed NVIDIA UUID, execution ordinal and physical memory group.");
+    }
+    return this.issueMiniChatDeviceGrant(selection, declaration, "CUDA");
+  }
+
+  /** Borrow the original selection object; never turn a budget snapshot into an issued grant. */
+  issueMiniOptionalProjectionGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniChatDeviceGrant {
+    if (!selection.owner || !(isMiniOptionalProjectionDeclaration(declaration) || isMiniVulkanProjectionDeclaration(declaration)))
+      throw new Error("Mini Chat needs an exact measured accelerator allocation.");
+    return this.issueMiniChatDeviceGrant(selection, declaration, "Accelerator");
+  }
+
+  currentMiniChatRamSelection(brainId: string, epoch: number): SharedRamSelection | undefined {
+    const owner = ownerId(brainId), selection = this.issuedRuntimeSelections.get(owner)?.selection;
+    if (!selection || selection.owner !== owner || selection.epoch !== epoch) return undefined;
+    const ram = this.runtimeRows().find(row => row.owner === owner);
+    if (ram?.pid === process.pid && ram.session === this.session && ram.epoch === epoch && ram.budget === selection.selectedBytes)
+      return selection;
+    return undefined;
+  }
+
+  private issueMiniChatDeviceGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>, domain: "Metal" | "CUDA" | "Accelerator"): MiniChatDeviceGrant {
+    const owner = selection.owner;
+    if (!owner) throw new Error("Connected Mini projection Chat requires its actual selected CPU owner.");
+    this.requireSynchronized();
+    const pin = this.transaction(() => {
+      const issued = this.issuedRuntimeSelections.get(owner), ram = this.runtimeRows().find(row => row.owner === owner);
+      if (!ram || issued?.selection !== selection || ram.pid !== process.pid || ram.session !== this.session || ram.epoch !== selection.epoch ||
+          ram.budget !== selection.selectedBytes || declaration.sharedWithRam && declaration.ceilingBytes > ram.budget ||
+          this.deviceRows(owner).length || this.miniChatDeviceGrants.has(owner)) {
+        throw new Error(`Connected Mini ${domain} Chat needs its current registry-issued CPU RAM selection.`);
+      }
+      if (!declaration.sharedWithRam && this.database.prepare(`SELECT 1 FROM active_runtime_devices
+          WHERE lower(memory_group_id)=lower(?) AND ceiling>0 LIMIT 1`).get(declaration.memoryGroupId)) {
+        throw new Error(`Connected Mini ${domain} Chat cannot borrow a dedicated physical group already selected by another owner.`);
+      }
+      this.publishDevices(ram, [declaration], true);
+      const device = this.deviceRows(owner)[0];
+      if (!device) throw new Error(`Connected Mini ${domain} Chat failed to retain its device row.`);
+      return { ram, device };
+    });
+    this.miniChatDeviceGrants.set(owner, pin);
+    let settled = false;
+    return Object.freeze({ settle: (outcome: "not-written" | "terminal" | "worker-closed") => {
+      if (settled) return true;
+      if (this.miniChatDeviceGrants.get(owner) !== pin || !["not-written", "terminal", "worker-closed"].includes(outcome)) {
+        throw new Error(`Connected Mini ${domain} retirement has another original runtime owner.`);
+      }
+      const retired = this.transaction(() => {
+        const { epoch, device_id: device, selection_sha256: sha } = pin.device;
+        if (outcome !== "worker-closed" && this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ultra_device_leases'").get() &&
+            this.database.prepare("SELECT 1 FROM ultra_device_leases WHERE owner=? AND device_id=? AND epoch=? AND selection_sha256=? LIMIT 1")
+              .get(owner, device, epoch, sha)) return false;
+        this.database.prepare("DELETE FROM active_runtime_devices WHERE owner=? AND device_id=? AND epoch=? AND pid=? AND session=? AND selection_sha256=?")
+          .run(owner, device, epoch, pin.device.pid, pin.device.session, sha);
+        return true;
+      });
+      if (retired) { this.miniChatDeviceGrants.delete(owner); settled = true; }
+      return retired;
+    } });
   }
   private policyBytes(key: string): number | undefined {
     const row = this.database.prepare("SELECT bytes FROM policy WHERE key=?").get(key);
@@ -942,6 +1038,12 @@ export class SharedResourceRegistry {
     return { rows, overhead: rows.length ? overhead : 0, ceiling, physical };
   }
   private publishRuntime(value: ReturnType<SharedResourceRegistry["allocate"]>): void {
+    for (const [owner, { ram }] of this.miniChatDeviceGrants) {
+      const current = value.rows.find(row => row.owner === owner);
+      if (!current || Object.keys(ram).some(key => current[key as keyof ActiveRuntimeRamDeclaration] !== ram[key as keyof ActiveRuntimeRamDeclaration])) {
+        throw new Error("Connected Mini projection Chat retains its original RAM epoch until the actual device retirement.");
+      }
+    }
     this.database.prepare("DELETE FROM active_runtime_ram").run();
     const insert = this.database.prepare("INSERT INTO active_runtime_ram VALUES(?,?,?,?,?,?,?,?,?)");
     for (const row of value.rows) {
@@ -1094,6 +1196,7 @@ export class SharedResourceRegistry {
   selectActiveRuntime(brainId: string, poolBytes: number, systemRamBudgetBytes: number, requireCurrent?: () => void,
     checkpointCarry?: CheckpointAgentRamCarry): SharedRamSelection {
     const id = ownerId(brainId);
+    if (this.miniChatDeviceGrants.has(id)) throw new Error("Connected Mini projection Chat retains its original RAM epoch.");
     const pool = byteCount(poolBytes);
     const budget = byteCount(systemRamBudgetBytes);
     this.requireCheckpointSelectionAdmission(id, checkpointCarry);
@@ -3295,6 +3398,7 @@ export class SharedResourceRegistry {
   async admitRuntime(brainId: string, poolBytes: number, requestedBudgetBytes: number, admission: RuntimeRamAdmission,
     requireCurrent?: () => void, checkpointCarry?: CheckpointAgentRamCarry): Promise<SharedRamSelection> {
     const id = ownerId(brainId), pool = byteCount(poolBytes), maximum = byteCount(requestedBudgetBytes);
+    if (this.miniChatDeviceGrants.has(id)) throw new Error("Connected Mini projection Chat retains its original RAM epoch.");
     this.requireCheckpointSelectionAdmission(id, checkpointCarry);
     for (const value of [admission.physicalCeilingBytes, admission.availableRamBytes, admission.minimumAdditionalBytes]) byteCount(value);
     if (!["auto", "manual"].includes(admission.mode)) throw new Error("RAM admission must preserve the reviewed Auto or Manual policy.");

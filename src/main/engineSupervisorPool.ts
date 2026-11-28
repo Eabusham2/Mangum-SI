@@ -1,5 +1,5 @@
-import { EngineSupervisor, type EngineActivityTransition, type EngineRequestContext, type EngineRequestPriority,
-  type EngineSupervisorOptions, type TrustedBackendRequestProvider, type IdleOutputReceiveAdmission, type ChatOutputReceiveAdmission } from "./engineSupervisor";
+import { EngineSupervisor, MINI_CONNECTED_REBIND_METHOD, type EngineActivityTransition, type EngineRequestContext, type EngineRequestPriority,
+  type EngineSupervisorOptions, type EngineWorkerRole, type TrustedBackendRequestProvider, type IdleOutputReceiveAdmission, type ChatOutputReceiveAdmission } from "./engineSupervisor";
 import type { EngineHealth } from "../shared/types";
 import type { UnlearningSourceAdmission } from "./unlearningSourceAdmission";
 import type { NativeImaginationReceiveAdmission } from "./nativeImaginationReceive";
@@ -8,12 +8,15 @@ import type { AcceleratorSdkBackend } from "./acceleratorSdkProvisioner";
 const validBrainId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 const ownerlessMetadataMethods = new Set(["health", "hardware_topology", "hardware_projection_profile"]);
 const coldInspectionMethods = new Set(["query_whole_brain", "query_substrate", "query_cortex", "query_concept_id_view", "sparse_substrate_inspect",
-  "sparse_substrate_export", "sparse_substrate_validate_bundle", "sparse_substrate_prepare", "sparse_substrate_prepare_rollback", "sparse_substrate_head", "cancel"]);
+  "sparse_substrate_export", "sparse_substrate_validate_bundle", "sparse_substrate_prepare", "sparse_substrate_prepare_rollback", "sparse_substrate_head",
+  "chat_receipt", "cancel"]);
 const terminal = new Set(["complete", "failed", "cancelled"]);
+type OwnedWorkerRole = Exclude<EngineWorkerRole, "inspection">;
 
 /** Separate serial supervisors, never a shared mutable model or current-brain pointer. */
 export class EngineSupervisorPool extends EngineSupervisor {
   private readonly brainSupervisors = new Map<string, EngineSupervisor>();
+  private readonly miniRebindOwners = new Set<string>();
   private readonly requestOwners = new Map<string, { brainId: string; token?: object }>();
   private readonly heldBrains = new Set<string>();
   private readonly acceleratorSdkSelections = new Map<string, AcceleratorSdkBackend | undefined>();
@@ -22,19 +25,27 @@ export class EngineSupervisorPool extends EngineSupervisor {
   private poolChatOutputReceiveAdmission?: ChatOutputReceiveAdmission;
   private poolNativeImaginationReceiveAdmission?: NativeImaginationReceiveAdmission;
   private poolStopping = false;
-  private readonly createOwned: (brainId: string) => EngineSupervisor;
-  constructor(options: EngineSupervisorOptions, dependencies: { createSupervisor?: (brainId: string, options: EngineSupervisorOptions) => EngineSupervisor } = {}) {
+  private readonly createOwned: (brainId: string, role: OwnedWorkerRole) => EngineSupervisor;
+  constructor(options: EngineSupervisorOptions, dependencies: { createSupervisor?: (brainId: string, options: EngineSupervisorOptions, role: OwnedWorkerRole) => EngineSupervisor } = {}) {
     super({ ...options, memoryOwnerMode: "app-family" });
-    this.createOwned = brainId => (dependencies.createSupervisor ?? ((_id, settings) => new EngineSupervisor(settings)))(brainId,
+    this.createOwned = (brainId, role) => (dependencies.createSupervisor ?? ((_id, settings, selected) => new EngineSupervisor(settings, selected)))(brainId,
       { ...options,
         ...(this.acceleratorSdkSelections.has(brainId) ? { acceleratorSdkBackend: this.acceleratorSdkSelections.get(brainId) } : {}),
-        memoryOwnerMode: "brain-worker-family", memoryOwnerBrainId: brainId });
+        memoryOwnerMode: "brain-worker-family", memoryOwnerBrainId: brainId }, role);
     // Stream observers are independent live owners and always remove listeners.
     this.setMaxListeners(0);
   }
   override get independentBrainWorkers(): boolean { return true; }
   override ownedBrainIds(): readonly string[] { return [...this.brainSupervisors.keys()]; }
-  override prepareBrainOwner(brainId: string): void { this.supervisor(brainId); }
+  override prepareBrainOwner(brainId: string): void {
+    if (this.miniRebindOwners.has(brainId)) throw new Error("Connected Mini stage-only ownership must retire before neural work.");
+    this.supervisor(brainId);
+  }
+  override prepareMiniConnectedRebindOwner(brainId: string): void {
+    const id = this.owner(brainId);
+    if (this.brainSupervisors.has(id)) throw new Error("Connected Mini stage-only rebind needs its own fresh Worker owner.");
+    this.supervisor(id, "mini-rebind-stage");
+  }
   override configureUnloadedAcceleratorSdk(brainId: string, backend?: AcceleratorSdkBackend): void {
     const id = this.owner(brainId);
     if (this.poolStopping) throw new Error("Studio is closing; accelerator runtime selection is unavailable.");
@@ -69,14 +80,15 @@ export class EngineSupervisorPool extends EngineSupervisor {
       throw new Error("The neural request and main reservation belong to different brains.");
     return context?.brainId ?? (params.brainId as string | undefined);
   }
-  private supervisor(brainId: string): EngineSupervisor {
+  private supervisor(brainId: string, role: OwnedWorkerRole = "neural"): EngineSupervisor {
     const id = this.owner(brainId);
     if (this.poolStopping) throw new Error("Studio is closing; no new brain worker is admitted.");
     let engine = this.brainSupervisors.get(id);
     if (engine) return engine;
-    engine = this.createOwned(id);
+    engine = this.createOwned(id, role);
     if (engine === this || [...this.brainSupervisors.values()].includes(engine)) throw new Error("Each brain needs a distinct supervisor.");
     this.brainSupervisors.set(id, engine);
+    if (role === "mini-rebind-stage") this.miniRebindOwners.add(id);
     engine.setTrustedBackendRequestProvider(this.poolBackendRequestProvider);
     engine.setIdleOutputReceiveAdmission(this.poolIdleOutputReceiveAdmission);
     engine.setChatOutputReceiveAdmission(this.poolChatOutputReceiveAdmission);
@@ -128,7 +140,14 @@ export class EngineSupervisorPool extends EngineSupervisor {
       if (!ownerlessMetadataMethods.has(method)) return Promise.reject(new Error(`Neural method ${method} requires an exact brain owner.`));
       return super.request<T>(method, params, timeoutMs, signal, priority, context);
     }
-    if (coldInspectionMethods.has(method) && !this.brainSupervisors.get(brainId)?.pid)
+    const miniStage = this.miniRebindOwners.has(brainId);
+    if ((miniStage && ![MINI_CONNECTED_REBIND_METHOD, "health", "shutdown"].includes(method)) ||
+        (!miniStage && method === MINI_CONNECTED_REBIND_METHOD)) {
+      return Promise.reject(new Error("Connected Mini rebind requires its dedicated stage-only Worker owner."));
+    }
+    const coldMiniSuspension = method === "suspend_instance" && typeof params.expectedMiniSelectedRootSha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(params.expectedMiniSelectedRootSha256);
+    if ((coldInspectionMethods.has(method) || coldMiniSuspension) && !this.brainSupervisors.get(brainId)?.pid)
       return super.request<T>(method, params, timeoutMs, signal, priority, context);
     const engine = this.supervisor(brainId);
     return this.tracked(brainId, context?.requestId, () => engine.request<T>(method, params, timeoutMs, signal, priority, context));
@@ -227,6 +246,9 @@ export class EngineSupervisorPool extends EngineSupervisor {
   override requestLiveObservation<T>(...args: Parameters<EngineSupervisor["requestLiveObservation"]>): Promise<T> {
     return this.existing(this.owner(args[1].brainId)).requestLiveObservation<T>(...args);
   }
+  override canRouteRetainedMiniLiveObservation(...args: Parameters<EngineSupervisor["canRouteRetainedMiniLiveObservation"]>): boolean {
+    return this.brainSupervisors.get(this.owner(args[0].brainId))?.canRouteRetainedMiniLiveObservation(...args) ?? false;
+  }
   override authorizeInlineImagination(...args: Parameters<EngineSupervisor["authorizeInlineImagination"]>) { return this.existing(this.owner(args[0].brainId)).authorizeInlineImagination(...args); }
   override awaitInlineArtifact(...args: Parameters<EngineSupervisor["awaitInlineArtifact"]>) { return this.existing(this.owner(args[0].brainId)).awaitInlineArtifact(...args); }
   override continueInheritedImagination(...args: Parameters<EngineSupervisor["continueInheritedImagination"]>) {
@@ -249,6 +271,51 @@ export class EngineSupervisorPool extends EngineSupervisor {
   }
   override requestLoadedNativeCandidate<T>(...args: Parameters<EngineSupervisor["requestLoadedNativeCandidate"]>): Promise<T> {
     const id = this.owner(this.requestOwner(args[1], args[4])); return this.tracked(id, args[4].requestId, () => this.existing(id).requestLoadedNativeCandidate<T>(...args));
+  }
+  override ingestLoadedConnectedMiniImage(...args: Parameters<EngineSupervisor["ingestLoadedConnectedMiniImage"]>): Promise<unknown> {
+    const id = this.owner(args[0].brainId);
+    if (id !== args[3].brainId) return Promise.reject(new Error("Connected Mini still-image Encode has a different Main owner."));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).ingestLoadedConnectedMiniImage(...args));
+  }
+  override ingestLoadedConnectedMiniAudio(...args: Parameters<EngineSupervisor["ingestLoadedConnectedMiniAudio"]>): Promise<unknown> {
+    const id = this.owner(args[0].brainId);
+    if (id !== args[3].brainId) return Promise.reject(new Error("Connected Mini PCM WAV Encode has a different Main owner."));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).ingestLoadedConnectedMiniAudio(...args));
+  }
+  override ingestLoadedConnectedMiniVideo(...args: Parameters<EngineSupervisor["ingestLoadedConnectedMiniVideo"]>): Promise<unknown> {
+    const id = this.owner(args[0].brainId);
+    if (id !== args[3].brainId) return Promise.reject(new Error("Connected Mini animated GIF Encode has a different Main owner."));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).ingestLoadedConnectedMiniVideo(...args));
+  }
+  override ingestLoadedConnectedMiniText(...args: Parameters<EngineSupervisor["ingestLoadedConnectedMiniText"]>): Promise<unknown> {
+    const id = this.owner(args[0].brainId);
+    if (id !== args[3].brainId) return Promise.reject(new Error("Connected Mini text Encode has a different Main owner."));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).ingestLoadedConnectedMiniText(...args));
+  }
+  override ingestLoadedConnectedMiniParserMedia(...args: Parameters<EngineSupervisor["ingestLoadedConnectedMiniParserMedia"]>): Promise<unknown> {
+    const id = this.owner(args[0].brainId);
+    if (id !== args[3].brainId) return Promise.reject(new Error("Connected Mini parser media Encode has a different Main owner."));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).ingestLoadedConnectedMiniParserMedia(...args));
+  }
+  override requestLoadedConnectedMiniSideTurn(...args: Parameters<EngineSupervisor["requestLoadedConnectedMiniSideTurn"]>): Promise<unknown> {
+    const id = this.owner(this.requestOwner({ brainId: args[0].brainId }, args[3]));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).requestLoadedConnectedMiniSideTurn(...args));
+  }
+  override requestLoadedConnectedMiniSideContext(...args: Parameters<EngineSupervisor["requestLoadedConnectedMiniSideContext"]>): Promise<unknown> {
+    const id = this.owner(this.requestOwner({ brainId: args[0].brainId }, args[3]));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).requestLoadedConnectedMiniSideContext(...args));
+  }
+  override requestLoadedConnectedMiniFreshAttention<T>(...args: Parameters<EngineSupervisor["requestLoadedConnectedMiniFreshAttention"]>): Promise<T> {
+    const id = this.owner(this.requestOwner(args[0], args[3]));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).requestLoadedConnectedMiniFreshAttention<T>(...args));
+  }
+  override requestLoadedConnectedMiniFeedback(...args: Parameters<EngineSupervisor["requestLoadedConnectedMiniFeedback"]>): Promise<unknown> {
+    const id = this.owner(this.requestOwner(args[0], args[3]));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).requestLoadedConnectedMiniFeedback(...args));
+  }
+  override requestLoadedConnectedMiniActionResult<T>(...args: Parameters<EngineSupervisor["requestLoadedConnectedMiniActionResult"]>): Promise<T> {
+    const id = this.owner(this.requestOwner(args[0], args[3]));
+    return this.tracked(id, args[3].requestId, () => this.existing(id).requestLoadedConnectedMiniActionResult<T>(...args));
   }
   override requestLoadedWeightInspection<T>(...args: Parameters<EngineSupervisor["requestLoadedWeightInspection"]>): Promise<T> {
     const id = this.owner(this.requestOwner(args[0], args[2]));
@@ -285,7 +352,10 @@ export class EngineSupervisorPool extends EngineSupervisor {
     const id = this.owner(brainId), engine = this.brainSupervisors.get(id); if (!engine) return;
     await engine.stop();
     if (engine.managedProcessIds.length) throw new Error("The brain worker's process release is not yet confirmed.");
-    if (this.brainSupervisors.get(id) === engine) this.brainSupervisors.delete(id);
+    if (this.brainSupervisors.get(id) === engine) {
+      this.brainSupervisors.delete(id);
+      this.miniRebindOwners.delete(id);
+    }
   }
   override async stop(): Promise<void> {
     this.poolStopping = true;

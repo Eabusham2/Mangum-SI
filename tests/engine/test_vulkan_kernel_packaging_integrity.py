@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,18 @@ class LinuxVulkanBuildCustody(unittest.TestCase):
                 pointer.write_text(json.dumps(manifest))
                 bundle = verify()
                 self.assertEqual((bundle.binary, bundle.loader, bundle.fingerprint[3]), (binary, loader, B.digest(loader)))
+                resources = root / "resources"
+                frozen = resources / "engine-runtime/_internal/omni_core"
+                for copy in (resources / "engine/omni_core", frozen):
+                    shutil.copytree(native, copy / "native")
+                    shutil.copytree(kernels, copy / "kernels")
+                packaged = runpy.run_path(str(ROOT / "scripts/verify-mini-vulkan-package.py"))["verify"]
+                self.assertEqual(packaged(resources, "linux", "x64")["shaderSha256"], manifest["shaderSha256"])
+                alternate = frozen / "native" / shader.name
+                alternate.write_bytes(b"\x03\x02\x23\x07" + bytes(20))
+                (frozen / "native" / pointer.name).write_text(json.dumps({**manifest, "shaderSha256": B.digest(alternate)}))
+                with self.assertRaisesRegex(ValueError, "package receipts differ"):
+                    packaged(resources, "linux", "x64")
                 for changes in ({"runtime": "../libvulkan.so.1"}, {"architecture": "aarch64"},
                                 {"sha256": "1" * 64}, {"deviceQualificationPerformed": True}):
                     pointer.write_text(json.dumps({**manifest, **changes}))
@@ -114,6 +127,47 @@ class LinuxVulkanBuildCustody(unittest.TestCase):
                 with self.assertRaises(ValueError): verify()
                 shader.unlink(); shader.symlink_to(loader)
                 with self.assertRaises(ValueError): verify()
+
+
+class WindowsVulkanBuildCustody(unittest.TestCase):
+    @staticmethod
+    def pe(path, machine):
+        image = bytearray(90)
+        image[:2] = b"MZ"
+        image[60:64] = (64).to_bytes(4, "little")
+        image[64:68] = b"PE\0\0"
+        image[68:70] = machine.to_bytes(2, "little")
+        image[86:88] = (0x2000).to_bytes(2, "little")
+        image[88:90] = b"\x0b\x02"
+        path.write_bytes(image)
+
+    def test_offline_windows_package_requires_the_exact_shim_arch_but_not_a_gpu_loader(self):
+        with tempfile.TemporaryDirectory(prefix="omni-windows-vulkan-integrity-") as folder:
+            root = Path(folder).resolve()
+            native, kernels = root / "native", root / "kernels"
+            native.mkdir(); kernels.mkdir()
+            for name in B.SOURCES: shutil.copy2(ROOT / "engine/omni_core/kernels" / name, kernels / name)
+            binary, shader = native / LINUX.WINDOWS_LIBRARY, native / LINUX.WINDOWS_SHADER
+            self.pe(binary, 0x8664)
+            shader.write_bytes(b"\x03\x02\x23\x07" + bytes(16))
+            manifest = dict(format="omni-vulkan-packed-integer-windows", version=1, abi=1, backend="vulkan",
+                platform="windows", architecture="amd64", physicalBinding="exact-main-physical-device-uuid",
+                file=binary.name, shader=shader.name, runtime=LINUX.WINDOWS_RUNTIME, runtimePolicy="trusted-system-loader",
+                operations=["mini-packed-i64-to-cpu-i64"], deviceQualificationPerformed=False, fixedBufferBytes=2097152,
+                sourceSha256=B.source_identity(kernels), sha256=B.digest(binary), shaderSha256=B.digest(shader),
+                compiler="fixture", shaderCompiler="fixture")
+            pointer = native / LINUX.WINDOWS_MANIFEST
+            pointer.write_text(json.dumps(manifest))
+            with patch.object(LINUX, "windows_system_loader", return_value=None):
+                def verify(*, require_loader=True):
+                    return LINUX.verify_windows_bundle(root, "amd64", source_identity=B.source_identity, require_loader=require_loader)
+                bundle = verify(require_loader=False)
+                self.assertEqual(bundle.fingerprint[:3], tuple(manifest[name] for name in ("sourceSha256", "sha256", "shaderSha256")))
+                self.assertIsNone(bundle.loader)
+                with self.assertRaises(ValueError): verify()
+                self.pe(binary, 0xaa64)  # A worker shim (unlike System32's loader) cannot be another ABI.
+                pointer.write_text(json.dumps({**manifest, "sha256": B.digest(binary)}))
+                with self.assertRaises(ValueError): verify(require_loader=False)
 
 
 class VulkanPackagingCustody(unittest.TestCase):

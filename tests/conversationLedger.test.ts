@@ -9,6 +9,23 @@ import { BrainRepository } from "../src/main/brainRepository";
 import { ConversationLedger } from "../src/main/conversationLedger";
 import { DEFAULT_CONFIG, type ActionEvent, type ChatMessage } from "../src/shared/types";
 
+it("recognizes only the exact committed unpaired idle message on retry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "omni-idle-ledger-"));
+  try {
+    const ledger = await ConversationLedger.open(directory, "idle-fixture");
+    try {
+      const message: ChatMessage = { id: "native-idle-message", role: "brain", content: "A saved idle thought.",
+        createdAt: "2030-01-02T03:04:05.123Z", attentionEpoch: 1, runtime: "adaptive-core", status: "complete" };
+      expect(ledger.hasProjectedNativeIdleSpeech(message)).toBe(false);
+      ledger.append([{ kind: "message", value: message }]);
+      expect(ledger.hasProjectedNativeIdleSpeech(message)).toBe(true);
+      expect(() => ledger.hasProjectedNativeIdleSpeech({ ...message, content: "A rewritten thought." })).toThrow(/differs/i);
+      expect(() => ledger.hasProjectedNativeIdleSpeech({ ...message, turnId: "fabricated-turn" })).toThrow(/unpaired/i);
+      expect(ledger.summary().messageCount).toBe(1);
+    } finally { ledger.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 it("counts visible pages without mistaking hidden traces for older chat entries", async () => {
   const directory = await mkdtemp(join(tmpdir(), "omni-visible-ledger-page-"));
   try {
@@ -24,6 +41,8 @@ it("counts visible pages without mistaking hidden traces for older chat entries"
         { id: "first", role: "human", content: "first", createdAt: at(1) },
         { id: "second", role: "brain", content: "second", createdAt: at(3) }
       ], [trace("leading", 0), trace("between", 2), trace("trailing", 4)]);
+      expect(ledger.hasProjectedNativeTurn("turn", { humanMessageId: "first", brainMessageId: "second", traceId: "between" })).toBe(true);
+      expect(ledger.hasProjectedNativeTurn("turn", { humanMessageId: "first", brainMessageId: "not-published", traceId: "between" })).toBe(false);
       const summary = ledger.summary();
       const latest = ledger.page(undefined, 1);
       expect(latest.entries.map(entry => [entry.sequence, entry.message?.id])).toEqual([[4, "second"]]);

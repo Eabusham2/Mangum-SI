@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
-import { open, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { freemem, platform, totalmem } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import type {
@@ -16,6 +16,17 @@ import type {
 import { requireUltraWorkstationReady } from "../shared/ultraReadiness";
 import { standardArchitecturePublicReady } from "../shared/standardReadiness";
 import { basicArchitecturePublicReady } from "../shared/basicReadiness";
+import { hasMiniWorkingMemoryPolicy, isArchitectureChoice, isMiniNativeFormatVersion, isMiniWorkingMemoryMode,
+  MINI_RUNTIME_UNAVAILABLE, requireNoMiniRuntimeEvidence } from "../shared/brainArchitecture";
+import { makeMiniNativeArchitecture, MINI_FRESH_HARDWARE_TIER, miniRuntimeProfileForBpw,
+  validateMiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
+import { isMiniBpwPreset, miniBpwForArchitecture } from "../shared/miniBpw";
+import type { MiniConnectedRccMeasurement, SavedMiniConnectedRuntimePlan } from "./miniConnectedRuntimePlan";
+import { hasInvalidMiniProjectionPreferences, matchesMiniCudaCatalogHost, planMiniCudaChatDevice } from "./miniConnectedCudaChat";
+import { planNativeIntelMiniMetalChatDevice } from "./miniConnectedMetalChat";
+import { planMiniOptionalProjection } from "./miniOptionalProjection";
+import { planMiniVulkanProjection } from "./miniVulkanProjection";
+import { readSavedMiniRuntimeShape, type SavedMiniRuntimeShape } from "./savedRuntimeShape";
 import {
   defaultGroundUpWorkingMemoryItems,
   capacityDerivedNativeArchitectureProfile,
@@ -26,7 +37,8 @@ import {
   groundUpArchitectureProfile,
   type GroundUpArchitectureProfile, type NewStandardArchitectureProfile, type NewBasicArchitectureProfile
 } from "./omniArchitectureProfile";
-import { makeBasicNativeArchitecture, validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
+import { BASIC_FRESH_HARDWARE_TIER, basicMaterialBirthInput, canonicalBasicData, makeBasicNativeArchitecture,
+  validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
 import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
 import { basicSizingInventory } from "./basicSizingInventory";
 import type { BasicConnectedSavedResourceProfile } from "./basicConnectedSavedInventory";
@@ -37,6 +49,7 @@ import { standardRegionalActivityEnvelope } from "./standardRegionalInventory";
 import { nativeCoreInventory, packedOwnerMetadataReserve, packedLearningScratchBytes } from "./nativeCoreInventory";
 import { ultraArchitectureProfile, ultraContextGeometry, type UltraArchitectureProfile } from "./ultraArchitectureProfile";
 import { initialLearningMaterialsSummary } from "./initialLearningMaterialInventory";
+import type { InitialLearningMaterialsSummary } from "./initialLearningDevelopment";
 import { validateUltraNativeArchitectureDescriptor, type UltraNativeArchitectureDescriptor } from "./ultraNativeArchitecture";
 import { ultraConnectedArchitectureProfile, ultraSavedArchitectureProfile, requireIssuedUltraConnectedProfile,
   type UltraConnectedArchitectureProfile, type UltraConnectedSizingParent } from "./ultraConnectedArchitectureProfile";
@@ -52,6 +65,7 @@ import { authorizedSpillCapacity } from "./authorizedSpillCapacity";
 import { planDeviceResources, validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { demandAllocationIncrease } from "./demandAllocation";
 import { applyNewBrainBuildHeadroom } from "./newBrainBuildHeadroom";
+import { runtimeRamAdmission } from "./runtimeRamAdmission";
 import { retainedContextPools, checkpointPackedOwnerMinimum, checkpointNonpackedControls, contextCapacity, contextSnapshotBytes, contextColdSpillBytes,
   type RetainedContextPool, type RetainedContextMinimum } from "./retainedContextCapacity";
 import type { AuthorizedSpillStorageSnapshot, DeviceResourceSettings, DeviceResourceTopology } from "../shared/deviceResources";
@@ -116,6 +130,8 @@ export interface ResourcePlannerDependencies {
   /** Explicit main hardware-profiling dependency; never a renderer override. */
   measurementCollector?: NativeComputeMeasurementCollector;
   deviceTopology?: (settings: DeviceResourceSettings) => Promise<DeviceResourceTopology>;
+  /** Capacity discovery only; optional Chat acceleration never requests transfer benchmarks. */
+  connectedMiniProjectionTopology?: () => Promise<DeviceResourceTopology>;
   spillCapacity?: (settings: DeviceResourceSettings, topology: DeviceResourceTopology,
     context: { brainId?: string; selectionId?: string }) => Promise<AuthorizedSpillStorageSnapshot>;
 }
@@ -381,7 +397,7 @@ const CONTEXT_MODEL_SHAPE_BY_TIER: Record<
 // Electron, the supervised worker, tokenizer state, and routing metadata are
 // resident alongside the native core. Auto accounts for that baseline instead
 // of pretending raw tensor bytes are the entire process working set.
-const BASE_RUNTIME_MEMORY_BYTES = 256 * MIB;
+export const BASE_RUNTIME_MEMORY_BYTES = 256 * MIB;
 
 const TRAINING_WINDOW_BY_TIER: Record<HardwareTier, number> = {
   micro: 256,
@@ -484,6 +500,8 @@ export interface PlanWorkingMemoryInput {
   retainedContextPools?: RetainedContextPool[];
   spillStorage?: AuthorizedSpillStorageSnapshot;
   allowStorageSpill?: boolean;
+  /** Main-measured solo Mini primary volume, only for the KV/snapshot census. */
+  miniPrimaryKvSpill?: boolean;
   request: WorkingMemoryPlanRequest;
   resources: ResourceSnapshot;
   benchmark: StorageBenchmark;
@@ -493,6 +511,10 @@ export interface PlanWorkingMemoryInput {
   runtimeMetadataReserveBytes?: number;
   /** Exact project-owned architecture accounting for a new native build. */
   architectureProfile?: GroundUpArchitectureProfile | NewStandardArchitectureProfile | NewBasicArchitectureProfile | BasicConnectedSavedResourceProfile;
+  /** Mini-only fresh preview: extra CPU training memory beyond encoded weights and controls. */
+  miniTrainingMasterBytes?: number;
+  /** Actual Mini journal extents; unlike the preview, these are not new construction writes. */
+  savedMini?: Pick<SavedMiniRuntimeShape, "selectedRoleBytes" | "trainingMasterBytes"> & { contextTokens: number; contextFloorTokens: number };
   acceleratorAvailable?: boolean;
   modelContextLimitTokens?: number;
   modelHiddenSize?: number;
@@ -536,6 +558,32 @@ type PolicyResourcePlan = Omit<WorkingMemoryResourcePlan, "architecture" | "nati
   architecture?: WorkingMemoryResourcePlan["architecture"] | UltraArchitectureProfile | UltraConnectedArchitectureProfile;
   nativeArchitecture?: WorkingMemoryResourcePlan["nativeArchitecture"] | UltraNativeArchitectureDescriptor;
 };
+type WorkingMemoryRccPlan = WorkingMemoryResourcePlan & {
+  savedMini?: Omit<SavedMiniRuntimeShape, "descriptor"> & {
+    payloadChecksumsVerified: true;
+    neuralEngineVerified: false;
+    contextResizable: boolean;
+  };
+};
+
+function preserveReviewedMiniColdCapacity(plan: WorkingMemoryResourcePlan, ceiling: number): WorkingMemoryResourcePlan {
+  const needed = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
+  const blocked = (reason: string): WorkingMemoryResourcePlan =>
+    ({ ...plan, allowed: false, blockers: [...plan.blockers, reason] });
+  if (needed > ceiling) return blocked("The original Mini Build needs more local cold-page storage than its reviewed ceiling.");
+  if (needed === ceiling) return plan;
+  const disk = plan.diskSpace, requiredStoragePoolBytes = plan.resources.requiredStoragePoolBytes + ceiling - needed;
+  const diskSpace = calculateDiskSpaceReport({
+    measuredAt: disk.measuredAt, diskTotalBytes: disk.diskTotalBytes, diskFreeBytes: disk.diskFreeBytes,
+    mandatoryReserveBytes: disk.mandatoryReserveBytes, components: { selectedDatasetBytes: disk.selectedDatasetBytes,
+      modelBytes: disk.modelBytes, checkpointBytes: disk.checkpointBytes, maximumWorkingMemorySpillBytes: ceiling,
+      futureGrowthBytes: disk.futureGrowthBytes, operationWriteBytes: disk.operationWriteBytes },
+  });
+  if (!Number.isSafeInteger(requiredStoragePoolBytes) || diskSpace.paused || requiredStoragePoolBytes > plan.resources.sharedStoragePoolBytes)
+    return blocked("The original Mini Build cold-page ceiling and snapshot do not fit the selected primary pool.");
+  return { ...plan, diskSpace, resources: { ...plan.resources, requiredStoragePoolBytes },
+    context: { ...plan.context, evidence: { ...plan.context.evidence, contextOffloadBudgetBytes: ceiling } } };
+}
 
 export function planWorkingMemory(input: UltraPolicyPlanInput): UltraPolicyResourcePlan;
 export function planWorkingMemory(input: UltraConnectedPolicyPlanInput): UltraConnectedPolicyResourcePlan;
@@ -599,28 +647,43 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
     )
   };
   const modelBytes = safeWhole(input.modelBytes);
+  const savedMini = input.savedMini;
   const runtimeMetadataReserveBytes = safeWhole(input.runtimeMetadataReserveBytes ?? 0);
   const admissionScope = input.admissionScope ?? "capacity";
   const allowStorageSpill = input.allowStorageSpill !== false;
   const selectedDrives = input.spillStorage;
+  const primaryMiniKv = input.miniPrimaryKvSpill === true;
+  const pricedSavedMini = savedMini && admissionScope === "existing-runtime" && input.fixedWorkingMemoryItems !== undefined;
+  const pricedMiniBirth = admissionScope === "capacity" && !savedMini && !architectureProfile &&
+    Number.isSafeInteger(input.miniTrainingMasterBytes) && input.miniTrainingMasterBytes! > 0;
+  if (primaryMiniKv && (!(pricedSavedMini || pricedMiniBirth) || allowStorageSpill || selectedDrives || input.acceleratorAvailable !== false ||
+      input.retainedContextPools?.length)) {
+    throw new Error("Primary Mini KV pricing requires the exact CPU geometry without model, device or learned-item spill.");
+  }
+  const allowContextSpill = allowStorageSpill || primaryMiniKv;
   const diskReserveBytes = adaptiveDiskReserve({
     platform: platform(),
     diskTotalBytes: resources.diskTotalBytes,
     diskFreeBytes: resources.diskFreeBytes
   });
-  const checkpointHeadroomBytes = Math.ceil(
-    modelBytes * MODEL_CHECKPOINT_HEADROOM_RATIO
-  );
-  const initialModelWriteBytes = architectureProfile ? modelBytes : 0;
-  const immutableOriginWriteBytes = architectureProfile ? modelBytes : 0;
+  // Resumable Mini checkpoints retain exact FP32 factor masters. Those
+  // bytes are required on disk even though packed inference never needs them.
+  const checkpointModelBytes = savedMini?.selectedRoleBytes ?? safeWhole(modelBytes + (input.miniTrainingMasterBytes ?? 0));
+  const checkpointHeadroomBytes = Math.ceil(checkpointModelBytes * MODEL_CHECKPOINT_HEADROOM_RATIO);
+  const newModel = architectureProfile !== undefined || input.miniTrainingMasterBytes !== undefined;
+  const initialModelWriteBytes = newModel ? checkpointModelBytes : 0;
+  const immutableOriginWriteBytes = newModel ? checkpointModelBytes : 0;
+  // No fresh model/origin write for a saved Mini. Budget a successor to the
+  // actual selected roles, since the old immutable generation stays readable.
+  const runtimeCheckpointWriteBytes = safeWhole(checkpointHeadroomBytes + (savedMini?.selectedRoleBytes ?? 0));
   const checkpointWriteBytes = safeWhole(
-    immutableOriginWriteBytes + checkpointHeadroomBytes
+    immutableOriginWriteBytes + runtimeCheckpointWriteBytes
   );
   const fixedBuildWriteBytes = safeWhole(
     initialModelWriteBytes + checkpointWriteBytes
   );
   // A native checkpoint includes non-weight metaplastic/router metadata.
-  // Runtime residency is based on packed ternary learned weights plus a
+  // Runtime residency is based on encoded learned weights plus a
   // conservative metadata reserve, never a full-precision learned mirror.
   const modelWorkingSetBytes = Math.ceil(
     (architectureProfile?.residentInferenceStateBytes ?? (modelBytes + runtimeMetadataReserveBytes)) *
@@ -678,11 +741,11 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       input.modelContextLimitTokens ?? DEFAULT_MODEL_CONTEXT_LIMIT_TOKENS
     )
   );
-  const contextFloorTokens = CONTEXT_FLOOR_TOKENS_BY_TIER[hardwareTier];
+  const contextFloorTokens = savedMini?.contextFloorTokens ?? CONTEXT_FLOOR_TOKENS_BY_TIER[hardwareTier];
   const acceleratorAvailable =
     basicBirth ? false : input.acceleratorAvailable ?? request.acceleratorAvailable ??
       (hardwareTier === "gpu" || hardwareTier === "workstation");
-  const estimatedResidentModelBytes = architectureProfile
+  const residentModelEstimate = architectureProfile
     ? Math.max(
         8 * MIB,
         architectureProfile.residentInferenceStateBytes +
@@ -691,6 +754,9 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       )
     : Math.max(512 * MIB, Math.ceil(modelBytes * 1.5) + 128 * MIB,
         modelBytes + (input.modelUpdateScratchBytes ?? 0) + 128 * MIB) + runtimeMetadataReserveBytes;
+  const estimatedResidentModelBytes = savedMini
+    ? Math.max(residentModelEstimate, checkpointModelBytes - savedMini.trainingMasterBytes + 128 * MIB) + savedMini.trainingMasterBytes
+    : residentModelEstimate;
   const fullFoundationRuntimeBytes =
     Math.max(modelWorkingSetBytes, estimatedResidentModelBytes) +
     BASE_RUNTIME_MEMORY_BYTES;
@@ -704,7 +770,8 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const actualManualCoreMinimum = request.mode === "manual" && maximumPackedOwnerBytes !== undefined && nonpackedControlBytes !== undefined
     ? ultraProfile?.minimumReadTileResidencyBytes ?? Math.max(8 * MIB, maximumPackedOwnerBytes + nonpackedControlBytes + (architectureProfile?.pythonOwnerMetadataReserveBytes ?? runtimeMetadataReserveBytes))
     : undefined;
-  const minimumLayerResidencyBytes = ultraProfile?.minimumReadTileResidencyBytes ?? actualManualCoreMinimum ?? (legacyProfile
+  const minimumLayerResidencyBytes = savedMini ? estimatedResidentModelBytes
+    : ultraProfile?.minimumReadTileResidencyBytes ?? actualManualCoreMinimum ?? (legacyProfile
     ? Math.max(
         8 * MIB,
         legacyProfile.fixedControlBufferReserveBytes +
@@ -823,12 +890,14 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const boundedStoragePoolCapacity = storagePoolMode === "manual"
     ? Math.min(maximumStoragePoolBytes, safeWhole(Number(requestedStoragePoolText ?? 0)))
     : maximumStoragePoolBytes;
-  const primaryRequiredBytes = admissionScope === "existing-runtime" ? checkpointHeadroomBytes
+  const primaryRequiredBytes = admissionScope === "existing-runtime" ? runtimeCheckpointWriteBytes
     : fixedBuildWriteBytes + trainingScratchBytes + baseGrowthHeadroomBytes;
   const selectedDriveCapacity = selectedDrives ? authorizedSpillCapacity(selectedDrives, {
     selectedPoolBytes: boundedStoragePoolCapacity, primaryRequiredBytes
   }) : undefined;
-  const contextSpillCapacityBytes = allowStorageSpill ? Math.max(0,
+  const contextSpillCapacityBytes = primaryMiniKv ? Math.max(0,
+    Math.min(primaryPoolCapacityBytes, boundedStoragePoolCapacity) - primaryRequiredBytes - workspaceResidentBytes)
+    : allowStorageSpill ? Math.max(0,
     (selectedDriveCapacity?.capacityBytes ?? (boundedStoragePoolCapacity - primaryRequiredBytes)) - plannedCoreScratchBytes) : 0;
   const contextResidentWorkingBytes = Math.max(0, contextResidentBudgetBytes - workspaceResidentBytes);
   const retainedDeviceContextBytes = safeWhole((input.retainedContextPools ?? []).reduce((sum, pool) => sum + pool.budgetBytes, 0));
@@ -837,7 +906,8 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const contextCheckpointCapacityBytes = Math.max(0, Math.min(primaryPoolCapacityBytes, boundedStoragePoolCapacity)
     - primaryRequiredBytes - plannedCoreScratchBytes - workspaceResidentBytes);
   const contextSharedStorageCapacityBytes = Math.max(0,
-    boundedStoragePoolCapacity - primaryRequiredBytes - plannedCoreScratchBytes - workspaceResidentBytes);
+    (primaryMiniKv ? Math.min(primaryPoolCapacityBytes, boundedStoragePoolCapacity) : boundedStoragePoolCapacity)
+      - primaryRequiredBytes - plannedCoreScratchBytes - workspaceResidentBytes);
   // Selected-drive capacity constrains runtime cold spill, NOT snapshots.
   // Checkpoints stay on primary even when only extra drives were authorized
   // for spill. The bounded shared pool already caps the deduplicated physical
@@ -903,14 +973,14 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       requestedContextText,
       String(contextMaximumTokens)
     ) <= 0;
-  const selectedContextTokens =
+  const selectedContextTokens = savedMini?.contextTokens ?? (
     request.mode === "manual" && request.requestedContextTokens !== undefined
       ? requestedContextFits
         ? Number(requestedContextText)
         : 0
       : request.mode === "extended"
         ? extendedContextTokens
-        : autoContextTokens;
+        : autoContextTokens);
   const selectedContextIndexBytes = selectedContextTokens * residentIndexBytesPerToken;
   const selectedContextKvBytes = selectedContextTokens * estimatedKvActivationBytesPerToken;
   const selectedContextKvResidentBytes = Math.min(selectedContextKvBytes,
@@ -923,7 +993,7 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   // The full paused snapshot is reserved separately. Runtime spill covers the
   // allocation-rounded cold remainder, not an artificial choose-one tier or
   // a second copy of every hot RAM/VRAM page. New pressure pauses, never crops.
-  const contextOffloadBudgetBytes = allowStorageSpill ? contextColdSpillBytes(selectedContextTokens, {
+  const contextOffloadBudgetBytes = allowContextSpill ? contextColdSpillBytes(selectedContextTokens, {
     ramWorkingBytes: contextResidentWorkingBytes, deviceContextBytes: retainedDeviceContextBytes,
     kvBytesPerToken: estimatedKvActivationBytesPerToken, indexBytesPerToken: residentIndexBytesPerToken,
     pagedKvBytesPerToken, pageTokens
@@ -1027,7 +1097,8 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       modelBytes: initialModelWriteBytes,
       checkpointBytes: checkpointWriteBytes + contextCheckpointReserveBytes,
       maximumWorkingMemorySpillBytes:
-        admissionScope === "existing-runtime" ? 0 : memorySpillBytes + (primaryEphemeralBytes > 0 ? contextOffloadBudgetBytes : 0),
+        admissionScope === "existing-runtime" ? (primaryMiniKv ? contextOffloadBudgetBytes : 0) :
+          memorySpillBytes + (primaryEphemeralBytes > 0 ? contextOffloadBudgetBytes : 0),
       futureGrowthBytes:
         admissionScope === "existing-runtime" ? 0 : futureGrowthHeadroomBytes,
       operationWriteBytes: admissionScope === "existing-runtime"
@@ -1050,7 +1121,7 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
     resources.diskFreeBytes >=
     diskReserveBytes + (
       admissionScope === "existing-runtime"
-        ? checkpointHeadroomBytes + contextCheckpointReserveBytes
+        ? runtimeCheckpointWriteBytes + contextCheckpointReserveBytes
         : fixedBuildWriteBytes + contextCheckpointReserveBytes + (primaryEphemeralBytes > 0 ? modelOffloadScratchBytes : 0)
     );
   const diskFitsSelection =
@@ -1075,12 +1146,12 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
     request.mode !== "manual" ||
     request.requestedItems === undefined ||
     (requestedFits && selectedItems > 0 && selectedItems <= sliderMaximumItems);
-  const contextSelectionFits =
+  const contextSelectionFits = savedMini ? selectedContextTokens <= contextMaximumTokens : (
     request.mode !== "manual" ||
     request.requestedContextTokens === undefined ||
     (requestedContextFits &&
       selectedContextTokens > 0 &&
-      selectedContextTokens <= contextMaximumTokens);
+      selectedContextTokens <= contextMaximumTokens));
   const enforceContextFloor = input.enforceContextFloor !== false;
   const blockers: string[] = [];
   const warnings: string[] = [];
@@ -1088,7 +1159,8 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   if (!Number.isSafeInteger(resources.totalMemoryBytes) || resources.totalMemoryBytes <= 0) {
     blockers.push("Physical RAM capacity measurement is unavailable. Retry measurement before selecting the RAM allocation.");
   }
-  if (!allowStorageSpill && offloadRequired) blockers.push("Storage spill is off. Increase the RAM allocation or enable storage spill before loading this selection.");
+  if (!allowStorageSpill && (modelSpillBytes > 0 || memorySpillItems > 0 || !primaryMiniKv && selectedContextSpillBytes > 0))
+    blockers.push("Storage spill is off. Increase the RAM allocation or enable storage spill before loading this selection.");
   if (selectedDriveCapacity) {
     const ephemeralBytes = modelOffloadScratchBytes + contextOffloadBudgetBytes;
     if (ephemeralBytes > selectedDriveCapacity.currentlyAvailableBytes) blockers.push("Selected spill drives are temporarily occupied or have pending writes. The selected context is retained; free space or wait for those operations to finish.");
@@ -1262,15 +1334,15 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
     );
   }
   // The bounded packed-update block needs real training RAM. Activation
-  // tensors and temporary gradients are budgeted separately below; none is
-  // counted as a resident learned FP32 master or optimizer copy.
+  // tensors and temporary gradients are budgeted separately below. Mini has
+  // an additional FP32 factor/scale master, unlike Basic's packed updates.
   const additionalTrainingStateBytes = architectureProfile
     ? Math.max(
         0,
         architectureProfile.minimumTrainingStateBytes -
           architectureProfile.residentInferenceStateBytes
       )
-    : 0;
+    : input.miniTrainingMasterBytes ?? 0;
   const trainingHeadroomBytes = Math.max(
     0,
     safeRamBytes -
@@ -1518,7 +1590,7 @@ function validBenchmark(
 }
 
 async function boundedStorageBenchmark(root: string, now: Date): Promise<StorageBenchmark> {
-  const volumeId = String((await stat(root)).dev);
+  const volumeId = String((await stat(root, { bigint: true })).dev);
   const cachePath = join(root, ".resource-benchmark-v2.json");
   try {
     const cached = JSON.parse(await readFile(cachePath, "utf8")) as unknown;
@@ -1599,6 +1671,7 @@ async function checkpointModelProfile(
   let metadataRead = false;
   try {
     const metadata = JSON.parse(await readFile(metadataPath, "utf8")) as {
+      format?: unknown;
       connected_regions?: unknown;
       config?: {
         native_architecture?: { formatVersion?: unknown };
@@ -1609,6 +1682,12 @@ async function checkpointModelProfile(
       };
     };
     metadataRead = true;
+    if (metadata.format === "omni-mini-connected-engine" || metadata.config?.native_architecture?.formatVersion === 9) {
+      throw new Error("Saved Connected Mini needs its private exact existing-runtime review.");
+    }
+    if (isMiniNativeFormatVersion(metadata.config?.native_architecture?.formatVersion) || Object.hasOwn(metadata, "mini_application_checkpoint"))
+      throw new Error("Saved Mini runtime planning requires its matching format-8 application configuration and selected journal.");
+    requireNoMiniRuntimeEvidence(metadata);
     if (metadata.config?.native_architecture?.formatVersion === 6 || metadata.config?.native_architecture?.formatVersion === 7) {
       throw new Error("Saved Basic requires its actual selected-MSS census; legacy strengthened checkpoint bytes cannot size plain Basic owners.");
     }
@@ -1670,7 +1749,8 @@ async function checkpointModelProfile(
 interface ResourcePlannerOptions {
   /** Explicit selection only; never inferred from hardware or RAM pressure. */
   architectureChoice?: ArchitectureChoice;
-  newBasic?: { seed: number; liquidSteps: number; liquidMode: "cfc" | "ltc" };
+  newBasic?: { seed: number; liquidSteps: number; liquidMode: "cfc" | "ltc"; birthMaterials?: InitialLearningMaterialsSummary;
+    pendingSpillOwnerId?: string };
   /** Private Main-issued actual selected MSS census, never renderer DATA. */
   basicSavedCensus?: BasicPersistedResourceCensus;
   /** Main-only explicit new design; never read from a renderer config/shape. */
@@ -1703,17 +1783,18 @@ interface ResourcePlannerOptions {
 
 /** Choice is an explicit architecture identity, never a hardware/RAM hint.
  * Missing choice preserves old callers; a saved legacy descriptor is not
- * silently upgraded to any of the three new architectures.
+ * silently upgraded to another architecture.
  */
 function resolveArchitectureChoice(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): ArchitectureChoice | undefined {
   const supplied = [request.architectureChoice, options.architectureChoice, options.config?.architectureChoice];
-  for (const value of supplied) if (value !== undefined && !["basic", "standard", "ultra"].includes(value)) {
+  for (const value of supplied) if (value !== undefined && !isArchitectureChoice(value)) {
     throw new Error("Invalid explicit architecture choice.");
   }
   const choices = new Set(supplied.filter((value): value is ArchitectureChoice => value !== undefined));
   if (choices.size > 1) throw new Error("Requested architecture choices conflict; resource settings cannot convert a brain.");
   const descriptor = options.config?.nativeArchitecture;
-  const savedChoice = descriptor?.formatVersion === 6 || descriptor?.formatVersion === 7 ? "basic" : descriptor?.formatVersion === 5 ? "standard"
+  const savedChoice = isMiniNativeFormatVersion(descriptor?.formatVersion) ? "mini"
+    : descriptor?.formatVersion === 6 || descriptor?.formatVersion === 7 ? "basic" : descriptor?.formatVersion === 5 ? "standard"
     : descriptor?.formatVersion === 3 || descriptor?.formatVersion === 4 ? "ultra" : undefined;
   const explicit = choices.values().next().value as ArchitectureChoice | undefined;
   if (explicit && descriptor && explicit !== savedChoice
@@ -1733,7 +1814,8 @@ function sealFreshResourcePlan(plan: WorkingMemoryResourcePlan): WorkingMemoryRe
     // This is still cold constructor DATA: adopt the context this exact plan
     // selected before any neural object is born. Later RCC keeps that born
     // geometry separately and never resizes learned owners to change context.
-    const sealed = makeBasicNativeArchitecture({ ...descriptor.shape, maxSequenceLength: plan.context.selectedTokens },
+    const sealed = plan.context.selectedTokens < 8 && !plan.allowed ? descriptor
+      : makeBasicNativeArchitecture({ ...descriptor.shape, maxSequenceLength: plan.context.selectedTokens },
       descriptor.hardwareTier, descriptor.sizing, descriptor.constructorPlan.nonModuleLearnedMemory.seed);
     const profile = plan.architecture;
     return { ...plan, nativeArchitecture: sealed,
@@ -1781,6 +1863,17 @@ export interface UltraConnectedWorkingMemoryResourcePlan extends Omit<UltraConne
   runtimeQualificationIncomplete: boolean;
 }
 type RuntimeDevicePlanIdentity = Pick<WorkingMemoryResourcePlan, "allowed" | "deviceResources">;
+export interface SavedMiniPrimaryKvReview {
+  readonly brainId: string;
+  readonly brainDirectory: string;
+  readonly filesystemDeviceId: string;
+  readonly engineDirectoryInode: string;
+  readonly selectedRootSha256: string;
+  readonly nativeArchitectureSha256: string;
+  readonly contextTokens: number;
+  readonly coldPageBudgetBytes: number;
+  readonly primaryStoragePoolBytes: number;
+}
 
 export class ResourcePlanner {
   readonly root: string;
@@ -1788,6 +1881,14 @@ export class ResourcePlanner {
   private readonly runtimeDevicePlans = new WeakMap<RuntimeDevicePlanIdentity, {
     signature: string; declarations: readonly RuntimeDeviceDeclaration[];
   }>();
+  private readonly savedMiniConnectedPlans = new WeakMap<WorkingMemoryResourcePlan, {
+    proof: SavedMiniConnectedRuntimePlan; storagePoolBytes: number;
+  }>();
+  private readonly savedSoloMiniProjectionPlans = new WeakMap<WorkingMemoryResourcePlan, string>();
+  private miniProjectionTopology?: DeviceResourceTopology;
+  private miniProjectionDiscovery?: Promise<void>;
+  private miniProjectionDiscoveryAttempt = Number.NEGATIVE_INFINITY;
+  private readonly savedMiniPrimaryKvPlans = new WeakMap<WorkingMemoryResourcePlan, SavedMiniPrimaryKvReview>();
 
   /** Only the exact plan measured in this main process can issue device grants. */
   runtimeDeviceDeclarations(plan: RuntimeDevicePlanIdentity): readonly RuntimeDeviceDeclaration[] {
@@ -1805,10 +1906,10 @@ export class ResourcePlanner {
     this.dependencies = dependencies;
   }
 
-  private async resources(): Promise<ResourceSnapshot> {
+  private async resources(directory = this.root): Promise<ResourceSnapshot> {
     return this.dependencies.readResources
       ? this.dependencies.readResources()
-      : defaultResourceSnapshot(this.root);
+      : defaultResourceSnapshot(directory);
   }
 
   private async benchmark(): Promise<StorageBenchmark> {
@@ -1816,6 +1917,236 @@ export class ResourcePlanner {
     return this.dependencies.benchmark
       ? this.dependencies.benchmark()
       : boundedStorageBenchmark(this.root, now);
+  }
+
+  /** Same desktop CPU/primary-volume measurement for saved Load and the
+   * owned, unpublished Mini merge stage. It does not review or issue policy. */
+  async measureMiniPrimaryVolume(directory: string, filesystemDeviceId: string): Promise<MiniConnectedRccMeasurement> {
+    const root = await realpath(this.root), selectedPath = await realpath(directory), path = relative(root, selectedPath);
+    const before = await stat(this.root, { bigint: true }), selected = await lstat(directory, { bigint: true });
+    if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path) ||
+        !before.isDirectory() || !selected.isDirectory() || String(before.dev) !== filesystemDeviceId || selected.dev !== before.dev) {
+      throw new Error("Connected Mini needs the actual selected primary engine volume of this repository.");
+    }
+    const benchmark = await this.benchmark(), resources = await this.resources(directory);
+    const after = await stat(this.root, { bigint: true }), current = await lstat(directory, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || current.dev !== selected.dev || current.ino !== selected.ino ||
+        await realpath(directory) !== selectedPath || benchmark.volumeId !== filesystemDeviceId) {
+      throw new Error("Connected Mini measurements need the exact selected primary engine volume.");
+    }
+    return { filesystemDeviceId, resources, benchmark };
+  }
+
+  /** Private fit review, not a Load or spill grant. Main must hand the same
+   * selection to its Worker under current owner/volume custody before use. */
+  async planSavedMiniPrimaryKv(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): Promise<WorkingMemoryRccPlan> {
+    const { config, brainDirectory } = options;
+    if (!request.brainId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.brainId) ||
+        !brainDirectory || resolve(brainDirectory) !== join(this.root, request.brainId) ||
+        options.admissionScope !== "existing-runtime" || config?.architectureChoice !== "mini" ||
+        config.nativeArchitecture?.formatVersion !== 8 ||
+        !(request.mode === "extended" || request.mode === "manual" && config.workingMemoryMode === "extended")) {
+      throw new Error("Primary Mini KV review needs the exact saved solo Mini and an Extended selection.");
+    }
+    const directory = join(brainDirectory, "engine");
+    const before = await lstat(directory, { bigint: true });
+    const placement = await this.measureMiniPrimaryVolume(directory, String(before.dev));
+    // A cold Load prices the existing physical pool, even if Settings
+    // originally chose it automatically. The review cannot resize that pool.
+    const exactLoad = request.mode === "manual";
+    const priced = await this.planSavedMini(exactLoad ? { ...request, storagePoolMode: "manual",
+      storagePoolBytes: String(config.storagePoolBytes) } : request, options, placement);
+    const plan = exactLoad ? { ...priced, resources: { ...priced.resources, storagePoolMode: config.storagePoolMode } } : priced;
+    const after = await lstat(directory, { bigint: true });
+    if (!after.isDirectory() || before.dev !== after.dev || before.ino !== after.ino ||
+        await realpath(directory) !== join(await realpath(this.root), request.brainId, "engine"))
+      throw new Error("Primary Mini KV review lost its original engine volume.");
+    const coldPageBudgetBytes = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
+    if (plan.allowed && coldPageBudgetBytes > 0 && plan.savedMini && plan.nativeArchitecture?.formatVersion === 8) {
+      this.savedMiniPrimaryKvPlans.set(plan, Object.freeze({
+        brainId: request.brainId, brainDirectory, filesystemDeviceId: placement.filesystemDeviceId, engineDirectoryInode: String(after.ino),
+        selectedRootSha256: plan.savedMini.metadataSha256, nativeArchitectureSha256: plan.nativeArchitecture.sha256,
+        contextTokens: plan.context.selectedTokens, coldPageBudgetBytes, primaryStoragePoolBytes: plan.resources.sharedStoragePoolBytes
+      }));
+    }
+    return plan;
+  }
+
+  /** Check proof identity and the same selected bytes before a separate
+   * Main/Worker lease handoff. No reservation or activation happens here. */
+  async requireSavedMiniPrimaryKvReview(plan: WorkingMemoryResourcePlan): Promise<SavedMiniPrimaryKvReview> {
+    const review = this.savedMiniPrimaryKvPlans.get(plan);
+    if (!review || !plan.allowed || plan.mode !== "extended" || plan.nativeArchitecture?.sha256 !== review.nativeArchitectureSha256 ||
+        plan.context.selectedTokens !== review.contextTokens || plan.context.evidence.contextOffloadBudgetBytes !== review.coldPageBudgetBytes ||
+        plan.diskSpace.maximumWorkingMemorySpillBytes !== review.coldPageBudgetBytes ||
+        plan.resources.sharedStoragePoolBytes !== review.primaryStoragePoolBytes)
+      throw new Error("Primary Mini KV needs the unchanged original Main review.");
+    const directory = join(review.brainDirectory, "engine");
+    const requireVolume = async () => {
+      const current = await lstat(directory, { bigint: true });
+      if (!current.isDirectory() || String(current.dev) !== review.filesystemDeviceId || String(current.ino) !== review.engineDirectoryInode ||
+          await realpath(directory) !== join(await realpath(this.root), review.brainId, "engine"))
+        throw new Error("Primary Mini KV review lost its original engine volume.");
+    };
+    await requireVolume();
+    const selected = await readSavedMiniRuntimeShape(review.brainDirectory, review.brainId);
+    if (selected.metadataSha256 !== review.selectedRootSha256 || selected.descriptor.sha256 !== review.nativeArchitectureSha256)
+      throw new Error("Primary Mini KV selected Root changed since the fit review.");
+    await requireVolume();
+    return review;
+  }
+
+  /** Main-only, existing connected Load. Return the original native evidence
+   * and RCC identity; ordinary sizing/settings and Build never use this path. */
+  async planSavedMiniConnectedRuntime(brainDirectory: string, brainId: string, config: BrainConfig,
+    options?: WholeBrainCatalogReadOptions & { resumeCheckpointId?: string }): Promise<SavedMiniConnectedRuntimePlan> {
+    const descriptor = config.nativeArchitecture;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brainId) || resolve(brainDirectory) !== join(this.root, brainId) ||
+        !descriptor || descriptor.formatVersion !== 9 || descriptor.graphId !== brainId ||
+        descriptor.architectureChoice !== "mini" || config.architectureChoice !== "mini" ||
+        ["native_architecture", "architecture_choice", "config"].some(key => Object.hasOwn(config, key))) {
+      throw new Error("Saved Connected Mini planning needs the exact repository owner and format-9 configuration.");
+    }
+    const { sha256, ...body } = descriptor;
+    if (sha256 !== createHash("sha256").update(canonicalBasicData(body), "utf8").digest("hex")) {
+      throw new Error("Saved Connected Mini application descriptor differs from its exact sealed architecture.");
+    }
+    if (!["auto", "manual"].includes(config.workingMemoryMode) || config.extendedWorkingMemory ||
+        config.memoryOffloadBytes !== 0 || (config.contextOffloadBudgetBytes ?? 0) !== 0) {
+      throw new Error("Saved Connected Mini needs its fixed resident context on the CPU without alternate spill capacity.");
+    }
+    const { storagePoolBytes, storagePoolMode, systemRamMode, systemRamSharePercent, contextWindowTokens, workingMemorySlots } = config;
+    const deviceResources = config.deviceResources === undefined ? undefined : validateDeviceResourceSettings(config.deviceResources);
+    if (!Number.isSafeInteger(storagePoolBytes) || storagePoolBytes <= 0) {
+      throw new Error("Saved Connected Mini needs its existing positive storage pool.");
+    }
+    const { planSavedMiniConnectedRuntime: review } = await import("./miniConnectedRuntimePlan");
+    const proof = await review(brainDirectory, brainId, { executionDevice: "cpu", deviceResources,
+      systemRamMode, systemRamSharePercent, storagePoolMode, storagePoolBytes },
+    target => this.measureMiniPrimaryVolume(target.engineDirectory, target.filesystemDeviceId), options);
+    if (proof.architectureSha256 !== sha256 || proof.rcc.hardwareTier !== body.hardwareTier) {
+      throw new Error("Saved Connected Mini Root differs from its exact application architecture.");
+    }
+    if (proof.contextTokens !== contextWindowTokens || proof.workingMemoryItems !== workingMemorySlots) {
+      throw new Error("Saved Connected Mini context and working-memory geometry must match its selected native state.");
+    }
+    const disk = proof.rcc.diskSpace;
+    const operationBytes = [disk.modelBytes, disk.checkpointBytes, disk.maximumWorkingMemorySpillBytes,
+      disk.futureGrowthBytes, disk.operationWriteBytes].reduce((sum, bytes) => sum + BigInt(bytes), 0n);
+    if (operationBytes > BigInt(storagePoolBytes)) {
+      throw new Error("Saved Connected Mini storage pool cannot cover this Load; review its saved allocation explicitly.");
+    }
+    this.savedMiniConnectedPlans.set(proof.rcc, { proof, storagePoolBytes });
+    return proof;
+  }
+
+  /** Preserve the normal registry criteria and the original CPU-only RCC
+   * capability. Only a real saved connected review adds its verified floor. */
+  runtimeRamAdmissionForPlan(plan: WorkingMemoryResourcePlan, storagePoolBytes: number): ReturnType<typeof runtimeRamAdmission> {
+    const admission = runtimeRamAdmission(plan), connected = this.savedMiniConnectedPlans.get(plan);
+    if (!connected) return admission;
+    if (!plan.allowed || !connected.proof.eligible) throw new Error("A blocked Connected Mini plan cannot authorize Load.");
+    if (connected.storagePoolBytes !== storagePoolBytes) throw new Error("Connected Mini Load requires its exact saved storage pool.");
+    const minimumBytes = Math.max(admission.minimumBytes, connected.proof.requiredCurrentRamBytes);
+    if (minimumBytes > admission.maximumBytes) throw new Error("Connected Mini Load cannot fit its reviewed CPU RAM ceiling.");
+    return { ...admission, minimumBytes, demandBytes: Math.max(admission.demandBytes, minimumBytes) };
+  }
+
+  /** Optional Metal workspace only. Arithmetic and speed still
+   * have to qualify in the original loaded worker; CPU placement is unchanged. */
+  async reviewMiniMetalChat(plan: WorkingMemoryResourcePlan, config: BrainConfig, ramCeiling: number,
+    signal?: AbortSignal, resume?: Readonly<{ checkpointId: string; rootSha256: string; manifestSha256: string }>): Promise<RuntimeDeviceDeclaration | undefined> {
+    const saved = this.savedMiniConnectedPlans.get(plan)?.proof;
+    const native = config.nativeArchitecture, solo = this.savedSoloMiniProjectionPlans.get(plan);
+    const connected = native?.formatVersion === 9 && this.matchesConnectedMiniProjectionSelection(saved, resume) && native.sha256 === saved.architectureSha256;
+    const soloFit = !resume && native?.formatVersion === 8 && solo === native.sha256 && plan.allowed;
+    if (process.platform !== "darwin" || !["arm64", "x64"].includes(process.arch) || (!connected && !soloFit) ||
+        !Number.isSafeInteger(ramCeiling) || ramCeiling < (saved?.requiredCurrentRamBytes ?? runtimeRamAdmission(plan).minimumBytes) ||
+        !this.dependencies.connectedMiniProjectionTopology) return undefined;
+    const settings = config.deviceResources ? validateDeviceResourceSettings(config.deviceResources) : {
+      version: 1 as const, allocations: [], allowStorageSpill: false, autoIncreaseStorage: false, storageDirectories: []
+    };
+    const preference = settings.allocations.find(row => row.deviceId === "mps:0");
+    if (preference?.enabled === false) return undefined;
+    const topology = this.observedMiniProjectionTopology(signal);
+    if (!topology || topology.neuralModelConstructed !== false || topology.measurementRequested || topology.platform.toLowerCase() !== "darwin") return undefined;
+    if (process.arch === "x64") return planNativeIntelMiniMetalChatDevice(settings, topology, ramCeiling, plan.resources.availableSafeRamBytes);
+    if (!["arm64", "aarch64"].includes(topology.architecture.toLowerCase())) return undefined;
+    const candidates = topology.devices.filter(row => row.id === "mps:0" && row.memoryGroupId === "ram:system" &&
+      row.unifiedMemory === true && row.backend === "mps" && row.executionDevice === "mps" && deviceTensorTransportSupported(row));
+    if (candidates.length !== 1) return undefined;
+    const device = candidates[0]!;
+    const physical = Math.min(device.totalBytes ?? Number.MAX_SAFE_INTEGER, device.recommendedLimitBytes ?? Number.MAX_SAFE_INTEGER,
+      device.availableBytes as number, plan.resources.availableSafeRamBytes);
+    const permitted = preference?.mode === "manual" ? Math.floor(physical * preference.percent / 100) : physical;
+    const ceilingBytes = Math.min(ramCeiling, permitted);
+    // No need to publish a device row that cannot even cover the existing
+    // cold native-module allowance. The Worker independently admits all work.
+    if (!Number.isSafeInteger(ceilingBytes) || ceilingBytes <= 64 * MIB) return undefined;
+    return Object.freeze({ deviceId: "mps:0", executionDevice: "mps", memoryGroupId: "ram:system", sharedWithRam: true, ceilingBytes });
+  }
+
+  /** Read-only borrowed projection workspace, never a revised CPU plan. */
+  reviewMiniOptionalProjection(plan: WorkingMemoryResourcePlan, config: BrainConfig, ramCeiling: number,
+    signal?: AbortSignal, resume?: Readonly<{ checkpointId: string; rootSha256: string; manifestSha256: string }>): RuntimeDeviceDeclaration | undefined {
+    const saved = this.savedMiniConnectedPlans.get(plan)?.proof, native = config.nativeArchitecture;
+    const connected = native?.formatVersion === 9 && this.matchesConnectedMiniProjectionSelection(saved, resume) && native.sha256 === saved.architectureSha256;
+    const solo = !resume && native?.formatVersion === 8 && plan.allowed && this.savedSoloMiniProjectionPlans.get(plan) === native.sha256;
+    if ((!connected && !solo) || !Number.isSafeInteger(ramCeiling) ||
+        ramCeiling < (saved?.requiredCurrentRamBytes ?? runtimeRamAdmission(plan).minimumBytes)) return undefined;
+    const topology = this.observedMiniProjectionTopology(signal);
+    return topology ? planMiniOptionalProjection(topology, config.deviceResources, ramCeiling) ??
+      planMiniVulkanProjection(topology, config.deviceResources, ramCeiling) : undefined;
+  }
+
+  async reviewConnectedMiniCudaChat(plan: WorkingMemoryResourcePlan, config: BrainConfig, ramCeiling: number,
+    signal?: AbortSignal, resume?: Readonly<{ checkpointId: string; rootSha256: string; manifestSha256: string }>): Promise<RuntimeDeviceDeclaration | undefined> {
+    const saved = this.savedMiniConnectedPlans.get(plan)?.proof;
+    if ((process.platform !== "linux" && process.platform !== "win32") || !this.matchesConnectedMiniProjectionSelection(saved, resume) ||
+        config.nativeArchitecture?.formatVersion !== 9 || config.nativeArchitecture.sha256 !== saved.architectureSha256 ||
+        !Number.isSafeInteger(ramCeiling) || ramCeiling < saved.requiredCurrentRamBytes) return undefined;
+    return this.reviewMiniCudaTopology(config, ramCeiling, signal);
+  }
+
+  private matchesConnectedMiniProjectionSelection(saved: SavedMiniConnectedRuntimePlan | undefined,
+    resume: Readonly<{ checkpointId: string; rootSha256: string; manifestSha256: string }> | undefined): saved is SavedMiniConnectedRuntimePlan {
+    return !!saved?.eligible && (!resume ? saved.resume === undefined : saved.selectedRootSha256 === resume.rootSha256 &&
+      saved.resume?.checkpointId === resume.checkpointId && saved.resume.manifestSha256 === resume.manifestSha256);
+  }
+
+  async reviewSoloMiniCudaChat(plan: WorkingMemoryResourcePlan, config: BrainConfig, ramCeiling: number,
+    signal?: AbortSignal): Promise<RuntimeDeviceDeclaration | undefined> {
+    const native = config.nativeArchitecture;
+    if ((process.platform !== "linux" && process.platform !== "win32") || !["x64", "arm64"].includes(process.arch) || !plan.allowed ||
+        native?.formatVersion !== 8 || this.savedSoloMiniProjectionPlans.get(plan) !== native.sha256 ||
+        !Number.isSafeInteger(ramCeiling) || ramCeiling < runtimeRamAdmission(plan).minimumBytes) return undefined;
+    return this.reviewMiniCudaTopology(config, ramCeiling, signal);
+  }
+
+  private reviewMiniCudaTopology(config: BrainConfig, ramCeiling: number, signal?: AbortSignal): RuntimeDeviceDeclaration | undefined {
+    const topology = this.observedMiniProjectionTopology(signal);
+    if (!topology || !matchesMiniCudaCatalogHost(topology, process.platform, process.arch)) return undefined;
+    return planMiniCudaChatDevice(topology, config.deviceResources, ramCeiling);
+  }
+
+  private observedMiniProjectionTopology(signal?: AbortSignal): DeviceResourceTopology | undefined {
+    const discover = this.dependencies.connectedMiniProjectionTopology;
+    if (!discover) return undefined;
+    signal?.throwIfAborted();
+    const now = (this.dependencies.now?.() ?? new Date()).getTime();
+    const topology = this.miniProjectionTopology, when = Date.parse(topology?.measuredAt ?? "");
+    if (!topology || !Number.isFinite(when) || when > now + 1000 || now - when > 60_000) {
+      // Never park the live Chat wire behind hardware discovery. A subsequent
+      // eligible request can consume this no-model, no-transfer-probe observation.
+      if (!this.miniProjectionDiscovery && now - this.miniProjectionDiscoveryAttempt >= 15_000) {
+        this.miniProjectionDiscoveryAttempt = now;
+        this.miniProjectionDiscovery = Promise.resolve().then(discover)
+          .then(value => { this.miniProjectionTopology = value; }, () => { this.miniProjectionTopology = undefined; })
+          .finally(() => { this.miniProjectionDiscovery = undefined; });
+      }
+      return undefined;
+    }
+    return topology;
   }
 
   async measureNativeCompute(request: NativeComputeMeasurementRequest): Promise<NativeProjectionComputeProfile | undefined> {
@@ -2237,7 +2568,7 @@ export class ResourcePlanner {
     }
   }
 
-  async plan(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions = {}): Promise<WorkingMemoryResourcePlan> {
+  async plan(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions = {}): Promise<WorkingMemoryRccPlan> {
     const plan = await this.planWithoutBuildHeadroom(request, options);
     if (!request.brainId && !options.config && !options.brainDirectory && options.admissionScope !== "existing-runtime") {
       const owned = this.runtimeDevicePlans.get(plan);
@@ -2250,8 +2581,17 @@ export class ResourcePlanner {
     return plan;
   }
 
-  private async planWithoutBuildHeadroom(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): Promise<WorkingMemoryResourcePlan> {
+  private async planWithoutBuildHeadroom(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): Promise<WorkingMemoryRccPlan> {
+    if (request.miniBpw !== undefined && (!isMiniBpwPreset(request.miniBpw)
+        || resolveArchitectureChoice(request, options) !== "mini")) throw new Error("Only Mini accepts a supported BPW preset.");
+    if (options.config?.nativeArchitecture?.formatVersion === 9) throw new Error("Saved Connected Mini needs its private exact existing-runtime review.");
+    if (options.config?.nativeArchitecture?.formatVersion === 8) {
+      resolveArchitectureChoice(request, options);
+      return this.planSavedMini(request, options);
+    }
+    requireNoMiniRuntimeEvidence(options.config);
     const architectureChoice = resolveArchitectureChoice(request, options);
+    if (architectureChoice === "mini") return this.planNewMini(request, options);
     if (options.config?.nativeArchitecture?.formatVersion === 6 || options.config?.nativeArchitecture?.formatVersion === 7) {
       const descriptor = options.config.nativeArchitecture.formatVersion === 7
         ? validateBasicConnectedArchitectureDescriptor(options.config.nativeArchitecture)
@@ -2277,7 +2617,8 @@ export class ResourcePlanner {
             || options.nativeComputeDevice !== undefined || options.nativePrimitiveWorkBudgetMicroseconds !== undefined) {
           throw new Error("Basic requires its own fresh RAM-first inventory, not recorded legacy bytes or another kernel's benchmark.");
         }
-        options = { ...options, hardwareTier: options.hardwareTier ?? request.hardwareTier, architectureChoice, acceleratorAvailable: false,
+        request = { ...request, hardwareTier: BASIC_FRESH_HARDWARE_TIER };
+        options = { ...options, hardwareTier: BASIC_FRESH_HARDWARE_TIER, architectureChoice, acceleratorAvailable: false,
           newBasic: options.newBasic ?? { seed: 7, liquidSteps: 3, liquidMode: "cfc" } };
       } else {
         options = { ...options, hardwareTier: options.hardwareTier ?? request.hardwareTier, architectureChoice,
@@ -2350,7 +2691,7 @@ export class ResourcePlanner {
       let spillStorage: AuthorizedSpillStorageSnapshot | undefined;
       if (settings.allowStorageSpill && settings.storageDirectories.length > 0) {
         if (!this.dependencies.spillCapacity) throw new Error("Selected drives await local spill authorization.");
-        spillStorage = await this.dependencies.spillCapacity(settings, topology, { brainId: request.brainId,
+        spillStorage = await this.dependencies.spillCapacity(settings, topology, { brainId: request.brainId ?? options.newBasic?.pendingSpillOwnerId,
           selectionId: request.spillPoolSelectionId });
       }
       base = await this.planCore(selectedRequest, { ...options, spillStorage, allowStorageSpill: settings.allowStorageSpill });
@@ -2518,8 +2859,8 @@ export class ResourcePlanner {
       nonpackedControlBytes: options.nonpackedControlBytes ?? checkpoint.nonpackedControlBytes,
       modelUpdateScratchBytes: options.modelUpdateScratchBytes ?? checkpoint.modelUpdateScratchBytes,
       modelWorkspaceSlots: options.modelWorkspaceSlots ?? checkpoint.modelWorkspaceSlots ??
-        (options.brainDirectory && options.config ? (options.config.nativeArchitecture?.formatVersion === 7 ? undefined
-          : options.config.nativeArchitecture?.shape.workspaceLatents) ?? Math.max(8, Math.floor(options.config.workingMemorySlots / 4)) : undefined),
+        (options.brainDirectory && options.config ? (options.config.nativeArchitecture && "workspaceLatents" in options.config.nativeArchitecture.shape
+          ? options.config.nativeArchitecture.shape.workspaceLatents : undefined) ?? Math.max(8, Math.floor(options.config.workingMemorySlots / 4)) : undefined),
       fixedWorkingMemoryItems: options.fixedWorkingMemoryItems ?? checkpoint.workingMemoryItems ??
         (options.brainDirectory ? options.config?.workingMemorySlots : undefined),
       minimumStoragePoolBytes:
@@ -2548,6 +2889,7 @@ export class ResourcePlanner {
       const descriptor = options.config.nativeArchitecture;
       if (descriptor?.formatVersion === 6 || descriptor?.formatVersion === 7)
         throw new Error("Saved Basic cannot fall through its selected-MSS census into a fresh/legacy sizing path.");
+      if (isMiniNativeFormatVersion(descriptor?.formatVersion)) throw new Error(MINI_RUNTIME_UNAVAILABLE);
       const legacy = groundUpArchitectureProfile(hardwareTier, options.config.workingMemorySlots);
       // The archived descriptor remains unchanged. Unit-strength migration of
       // a native v1 checkpoint needs the current connection-state allocation.
@@ -2592,8 +2934,8 @@ export class ResourcePlanner {
       acceleratorAvailable: options.newBasic ? false : sharedInput.acceleratorAvailable ?? false,
       liquidMode: options.newBasic?.liquidMode ?? "cfc" as const
     };
-    const initialLearningMaterials = options.newStandardRegional
-      ? initialLearningMaterialsSummary(bootstrap.resources.trainingSourceBytes, true) : undefined;
+    const initialLearningMaterials = options.newBasic?.birthMaterials ?? (options.newStandardRegional || options.newBasic
+      ? initialLearningMaterialsSummary(bootstrap.resources.trainingSourceBytes, true) : undefined);
     const baselineReferenceShape = CONTEXT_MODEL_SHAPE_BY_TIER[hardwareTier];
     const baselineResidual = Math.max(0, bootstrap.resources.systemRamBudgetBytes - sizingInput.runtimeBaselineReserveBytes);
     const baselineActivityPartition = Math.floor(baselineResidual * 0.30);
@@ -2626,7 +2968,7 @@ export class ResourcePlanner {
         seed: options.newBasic.seed, liquidSteps: options.newBasic.liquidSteps,
         baselineContextTokens: Math.max(2048, baselineContextTokens),
         baselineResidentWorkingMemoryItems: request.mode === "auto" || request.mode === "manual" && request.requestedItems === undefined
-          ? items : Math.min(items, baselineResidentItems) });
+          ? items : Math.min(items, baselineResidentItems) }, initialLearningMaterials);
       if (options.newStandardRegional) return standardRamFirstNativeArchitectureProfile({ ...input, baselineContextTokens,
         baselineResidentWorkingMemoryItems: request.mode === "auto" || request.mode === "manual" && request.requestedItems === undefined
           ? items : Math.min(items, baselineResidentItems) }, options.newStandardRegional);
@@ -2651,7 +2993,7 @@ export class ResourcePlanner {
         modelHiddenSize: architectureProfile.dModel,
         modelLayers: architectureProfile.layers,
         architectureProfile,
-        ...(options.newStandardRegional ? {
+        ...(options.newStandardRegional || options.newBasic ? {
           modelWorkspaceSlots: architectureProfile.workspaceLatents,
           fixedWorkingMemoryItems: architectureProfile.workingMemoryItems
         } : {})
@@ -2660,8 +3002,8 @@ export class ResourcePlanner {
         const fits = architectureProfile.nativeArchitecture.sizing.fitsPolicyTarget !== false;
         planned = { ...planned, nativeArchitecture: architectureProfile.nativeArchitecture,
           allowed: planned.allowed && fits,
-          blockers: fits ? planned.blockers : [...planned.blockers, options.newStandardRegional
-            ? "The Standard learning-material target does not fit this RCC allocation. Increase the allocation; its model size was not reduced."
+          blockers: fits ? planned.blockers : [...planned.blockers, options.newStandardRegional || options.newBasic
+            ? `The ${options.newBasic ? "Basic" : "Standard"} learning-material target does not fit this RCC allocation. Increase the allocation; its model size was not reduced.`
             : "The minimum native shape does not fit the selected core/storage sizing reserve."],
           warnings: [...planned.warnings,
             "Native counts are exact shape inventory; resource/work reserves and any primitive-to-wide-shape extrapolation are estimates, not neural throughput or quality proof.",
@@ -2669,7 +3011,7 @@ export class ResourcePlanner {
             ...(measurementWarning ? [measurementWarning] : [])] };
       }
       if (
-        planned.selectedItems < 1 ||
+        options.newBasic || planned.selectedItems < 1 ||
         planned.selectedItems === profileItems
       ) {
         return sealFreshResourcePlan(planned);
@@ -2696,6 +3038,329 @@ export class ResourcePlanner {
       nativeArchitecture: architectureProfile.nativeArchitecture,
       warnings: [...stable.warnings, "Auto item rounding was stabilized before sealing the exact native shape.",
         ...(measurementWarning ? [measurementWarning] : [])] });
+  }
+
+  /** An unfinished Basic build owns the first material seed, even if later
+   * source estimates or the measured machine envelope have changed. */
+  async planPendingBasicBuild(config: BrainConfig, trainingSourceBytes: number, brainId?: string): Promise<WorkingMemoryResourcePlan> {
+    const descriptor = validateBasicNativeArchitectureDescriptor(config.nativeArchitecture);
+    const shape = descriptor.shape;
+    const birthMaterials = basicMaterialBirthInput(shape, descriptor.hardwareTier, descriptor.sizing);
+    if (!birthMaterials || config.architectureChoice !== "basic" || config.workingMemorySlots !== shape.workingMemoryItems ||
+        config.contextWindowTokens !== shape.maxSequenceLength || !Number.isSafeInteger(config.storagePoolBytes) ||
+        config.storagePoolBytes < 1 || !Number.isSafeInteger(trainingSourceBytes) || trainingSourceBytes < 0) {
+      throw new Error("Pending Basic Build requires its original material birth geometry and admitted storage selection.");
+    }
+    if (brainId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(brainId) ||
+        config.deviceResources?.allowStorageSpill && config.deviceResources.storageDirectories.length > 0 && !brainId) {
+      throw new Error("Pending Basic Build requires its saved owner's spill authorization.");
+    }
+    const priced = await this.plan({
+      architectureChoice: "basic", hardwareTier: BASIC_FRESH_HARDWARE_TIER, mode: "manual",
+      requestedItems: String(shape.workingMemoryItems), requestedContextTokens: String(shape.maxSequenceLength),
+      systemRamMode: config.systemRamMode, systemRamSharePercent: config.systemRamSharePercent,
+      storagePoolMode: "manual", storagePoolBytes: String(config.storagePoolBytes),
+      trainingSourceBytes, deviceResources: config.deviceResources, acceleratorAvailable: false
+    }, { enforceContextFloor: true, newBasic: { seed: descriptor.constructorPlan.nonModuleLearnedMemory.seed,
+      liquidSteps: shape.liquidSteps, liquidMode: shape.liquidMode, birthMaterials, pendingSpillOwnerId: brainId } });
+    const exact = priced.nativeArchitecture?.formatVersion === 6 &&
+      canonicalBasicData(priced.nativeArchitecture.shape) === canonicalBasicData(shape) &&
+      priced.selectedItems === shape.workingMemoryItems && priced.context.selectedTokens === shape.maxSequenceLength &&
+      priced.resources.sharedStoragePoolBytes === config.storagePoolBytes;
+    const profile = priced.architecture;
+    // Retain Main's issued device-plan identity and its unchanged placement.
+    // Only the immutable birth evidence is restored to the latest live quote.
+    priced.nativeArchitecture = descriptor;
+    if (profile?.format === "omni-ground-up-architecture-profile" && "architectureChoice" in profile && profile.architectureChoice === "basic")
+      priced.architecture = { ...profile, nativeArchitecture: descriptor };
+    if (!exact) {
+      priced.allowed = false;
+      priced.blockers = [...priced.blockers, "Live resources do not admit the original Basic birth shape without resizing."];
+    }
+    return priced;
+  }
+
+  private async planNewMini(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): Promise<WorkingMemoryResourcePlan> {
+    if ((request.hardwareTier ?? options.hardwareTier) === "ultra-workstation")
+      throw new Error("The selected Mini architecture conflicts with the Ultra resource path.");
+    const hardwareTier = MINI_FRESH_HARDWARE_TIER;
+    if (request.brainId !== undefined || options.brainDirectory !== undefined || options.config !== undefined ||
+        options.admissionScope === "existing-runtime") throw new Error(MINI_RUNTIME_UNAVAILABLE);
+    if (options.modelBytes !== undefined || options.nativeComputeDevice !== undefined || options.nativePrimitiveWorkBudgetMicroseconds !== undefined)
+      throw new Error("Mini Build requires its own factor inventory, not another runtime's measured bytes or primitive evidence.");
+
+    const resources = await this.resources(), benchmark = await this.benchmark();
+    const chosen = request.deviceResources === undefined ? undefined : validateDeviceResourceSettings(request.deviceResources);
+    const ram = chosen?.allocations.find(entry => entry.deviceId === "ram:system");
+    const primaryKv = request.mode === "extended" && chosen?.allowStorageSpill === true &&
+      !chosen.autoIncreaseStorage && !chosen.storageDirectories.length;
+    const cpuRequest = { ...request, hardwareTier, acceleratorAvailable: false,
+      ...(ram ? { systemRamMode: ram.mode, systemRamSharePercent: ram.mode === "manual" ? ram.percent : undefined } : {}) };
+    // The single fresh Mini cortex is fixed; RCC admits it or reports that
+    // it does not fit. A detected device tier never selects another cortex.
+    const dModel = 192, layers = 6;
+    let items = prospectiveGroundUpWorkingMemoryItems(request, hardwareTier);
+    let tokens = 2048;
+    let result: WorkingMemoryResourcePlan;
+    const profile = miniRuntimeProfileForBpw(request.miniBpw);
+    let descriptor = makeMiniNativeArchitecture({ dModel, layers, feedForward: 3 * dModel,
+      nHeads: 8, vsaDimensions: 4 * dModel, routerNeurons: dModel,
+      modalityChannels: 24, imageSize: 16, audioSamples: 1024,
+      videoFrames: 4, workingMemoryItems: items, workspaceLatents: Math.max(8, Math.floor(items / 4)),
+      vocabSize: 261, maxSequenceLength: tokens, liquidSteps: 3, liquidMode: "cfc" }, hardwareTier, 7, profile);
+    for (let round = 0; ; round++) {
+      const shape = descriptor.shape, controls = descriptor.constructorPlan.counts;
+      result = planWorkingMemory({ request: cpuRequest, resources, benchmark, hardwareTier,
+        modelBytes: descriptor.sizing.artifactPayloadBytes + controls.rootNonweightTensorBytes + controls.externalLiquidStateBytes,
+        miniTrainingMasterBytes: descriptor.sizing.trainingMasterBytes, acceleratorAvailable: false,
+        modelHiddenSize: dModel, modelLayers: layers, modelWorkspaceSlots: shape.workspaceLatents,
+        // Only the selected local CPU and primary storage path is supported.
+        allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, enforceContextFloor: options.enforceContextFloor });
+      items = Math.max(1, result.selectedItems);
+      tokens = Math.max(8, result.context.selectedTokens);
+      if ((items === shape.workingMemoryItems && tokens === shape.maxSequenceLength) || round === 3) break;
+      descriptor = makeMiniNativeArchitecture({ ...shape, workingMemoryItems: items,
+        workspaceLatents: Math.max(8, Math.floor(items / 4)), maxSequenceLength: tokens }, hardwareTier, 7, profile);
+    }
+    const blockers = [...result.blockers];
+    if (ram?.enabled === false || chosen?.regionalExecution?.enabled || hasInvalidMiniProjectionPreferences(chosen)) {
+      blockers.push("Mini Build needs its CPU RAM allocation. It supports at most one fixed compatible accelerator preference for Chat, not regional placement.");
+    }
+    if (ram?.autoIncrease) blockers.push("Mini Build requires the usual Auto or a reviewed manual CPU RAM cap without automatic increases.");
+    if (request.spillPoolSelectionId !== undefined || options.spillStorage !== undefined ||
+        !!options.retainedContextPools?.length || !!chosen?.storageDirectories.length) {
+      blockers.push("Mini Build does not admit an external storage or configured spill pool.");
+    }
+    if (request.mode === "extended" && chosen?.allowStorageSpill && chosen.autoIncreaseStorage)
+      blockers.push("Disk-backed Mini Build needs a reviewed fixed primary storage pool.");
+    if (descriptor.shape.workingMemoryItems !== result.selectedItems || descriptor.shape.maxSequenceLength !== result.context.selectedTokens) {
+      blockers.push("The current Mini allocation does not select a stable native working-memory and context geometry.");
+    }
+    return { ...result, nativeArchitecture: descriptor, allowed: result.allowed && !blockers.length, blockers };
+  }
+
+  /** Recheck the frozen selection of a Main-owned Build before its first commit.
+   * BrainService verifies the durable initializing document and missing root;
+   * the Worker separately authenticates any interrupted attempt directory. */
+  async planPendingMiniBuild(config: BrainConfig, trainingSourceBytes: number): Promise<WorkingMemoryResourcePlan> {
+    const descriptor = validateMiniNativeArchitectureDescriptor(config.nativeArchitecture);
+    if (config.miniBpw !== undefined && config.miniBpw !== miniBpwForArchitecture(descriptor))
+      throw new Error("Pending Mini Build requires its original sealed BPW profile.");
+    const shape = descriptor.shape, controls = descriptor.constructorPlan.counts;
+    if (config.architectureChoice !== "mini" ||
+        !hasMiniWorkingMemoryPolicy(config.workingMemoryMode, config.extendedWorkingMemory) ||
+        config.workingMemorySlots !== shape.workingMemoryItems || config.contextWindowTokens !== shape.maxSequenceLength ||
+        !Number.isSafeInteger(config.storagePoolBytes) || config.storagePoolBytes < 1)
+      throw new Error("Pending Mini Build requires its exact originally selected CPU geometry and primary storage pool.");
+    const settings = config.deviceResources === undefined ? undefined : validateDeviceResourceSettings(config.deviceResources);
+    const ram = settings?.allocations.find(entry => entry.deviceId === "ram:system"), declared = config.contextOffloadBudgetBytes ?? 0,
+      logical = config.memoryOffloadBytes;
+    const primaryKv = declared > 0 || logical > 0;
+    if (ram?.enabled === false || ram?.autoIncrease || settings?.regionalExecution?.enabled ||
+        hasInvalidMiniProjectionPreferences(settings) ||
+        settings?.storageDirectories.length || !Number.isSafeInteger(declared) || !Number.isSafeInteger(logical) || declared < 0 || logical < 0 ||
+        (primaryKv && (config.workingMemoryMode !== "extended" || settings?.allowStorageSpill !== true || settings.autoIncreaseStorage ||
+          declared < 4096 || declared % 4096 !== 0 || logical < 1 || logical > declared)))
+      throw new Error("Pending Mini Build requires its reviewed local primary KV selection; no other spill is supported.");
+    const systemRamMode = ram?.mode ?? config.systemRamMode;
+    const resources = await this.resources(), benchmark = await this.benchmark();
+    const priced = planWorkingMemory({ request: {
+      // Recheck the same chosen numbers, not today's Auto shape.
+      mode: "manual", requestedItems: String(shape.workingMemoryItems), requestedContextTokens: String(shape.maxSequenceLength),
+      acceleratorAvailable: false, systemRamMode,
+      systemRamSharePercent: systemRamMode === "manual" ? ram?.percent ?? config.systemRamSharePercent : undefined,
+      storagePoolMode: "manual", storagePoolBytes: String(config.storagePoolBytes), trainingSourceBytes
+    }, resources, benchmark, hardwareTier: descriptor.hardwareTier,
+      modelBytes: descriptor.sizing.artifactPayloadBytes + controls.rootNonweightTensorBytes + controls.externalLiquidStateBytes,
+      miniTrainingMasterBytes: descriptor.sizing.trainingMasterBytes, acceleratorAvailable: false,
+      modelHiddenSize: shape.dModel, modelLayers: shape.layers, modelWorkspaceSlots: shape.workspaceLatents,
+      fixedWorkingMemoryItems: shape.workingMemoryItems, modelContextLimitTokens: shape.maxSequenceLength,
+      allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, enforceContextFloor: true });
+    const plan = primaryKv ? preserveReviewedMiniColdCapacity(priced, declared) : priced;
+    const exact = plan.selectedItems === shape.workingMemoryItems && plan.context.selectedTokens === shape.maxSequenceLength &&
+      plan.resources.sharedStoragePoolBytes === config.storagePoolBytes;
+    return applyNewBrainBuildHeadroom({ ...plan, nativeArchitecture: descriptor, allowed: plan.allowed && exact,
+      blockers: exact ? plan.blockers : [...plan.blockers, "Live resources do not admit the original Mini Build selection without resizing."] });
+  }
+
+  private async planSavedMini(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions,
+    primaryPlacement?: MiniConnectedRccMeasurement): Promise<WorkingMemoryRccPlan> {
+    const { brainDirectory, config } = options;
+    if (!config || !brainDirectory || !request.brainId || options.admissionScope === "capacity") {
+      throw new Error("Saved Mini runtime planning requires its matching format-8 application configuration, working directory, and brain identity.");
+    }
+    if (["native_architecture", "architecture_choice", "config"].some(key => Object.hasOwn(config, key)))
+      throw new Error("Saved Mini runtime planning cannot use alternate configuration aliases.");
+    const descriptor = validateMiniNativeArchitectureDescriptor(config.nativeArchitecture);
+    const shape = descriptor.shape, items = String(shape.workingMemoryItems);
+    const bornBpw = miniBpwForArchitecture(descriptor);
+    if ((config.miniBpw !== undefined && config.miniBpw !== bornBpw) ||
+        (request.miniBpw !== undefined && request.miniBpw !== bornBpw))
+      throw new Error("Saved Mini cannot switch its born BPW profile through resource settings.");
+    if (request.hardwareTier === "ultra-workstation" || options.hardwareTier === "ultra-workstation")
+      throw new Error("Saved Mini runtime planning cannot use the Ultra resource path.");
+    if (!hasMiniWorkingMemoryPolicy(config.workingMemoryMode, config.extendedWorkingMemory) || !isMiniWorkingMemoryMode(request.mode))
+      throw new Error("Saved Mini requires a matching working-memory mode and Extended policy.");
+    if (config.workingMemorySlots !== shape.workingMemoryItems ||
+        request.requestedItems !== undefined && positiveIntegerText(request.requestedItems) !== items)
+      throw new Error("Saved Mini runtime has fixed born working-memory geometry; working items must match the descriptor.");
+    const explicitContext = request.requestedContextTokens !== undefined || request.mode === "manual"
+      ? Number(positiveIntegerText(request.requestedContextTokens)) : undefined;
+    if (explicitContext !== undefined && (!Number.isSafeInteger(explicitContext) || explicitContext < 8) ||
+        !Number.isSafeInteger(config.contextWindowTokens) || config.contextWindowTokens < 8)
+      throw new Error("Saved Mini active context requires an exact whole-number selection of at least eight tokens.");
+    if ([options.modelBytes, options.modelHiddenSize, options.modelLayers, options.modelWorkspaceSlots, options.modelContextGeometry,
+      options.maximumPackedOwnerBytes, options.maximumNativeBufferBytes, options.nonpackedControlBytes, options.modelUpdateScratchBytes,
+      options.modelContextLimitTokens, options.fixedWorkingMemoryItems, options.nativeSizingMode, options.nativePrimitiveWorkBudgetMicroseconds,
+      options.basicSavedCensus].some(value => value !== undefined) || request.personalized !== undefined || (request.trainingSourceBytes ?? 0) !== 0)
+      throw new Error("Saved Mini runtime planning accepts only its selected journal accounting, not fresh or foreign model overrides.");
+
+    const rawSettings = request.deviceResources ?? config.deviceResources;
+    const settings = rawSettings === undefined ? undefined : validateDeviceResourceSettings(rawSettings);
+    const ram = settings?.allocations.find(entry => entry.deviceId === "ram:system");
+    if (ram?.enabled === false || settings?.regionalExecution?.enabled || hasInvalidMiniProjectionPreferences(settings) ||
+        options.nativeComputeDevice !== undefined && !["cpu", "cpu:0"].includes(options.nativeComputeDevice))
+      throw new Error("Saved Mini needs its CPU RAM allocation and at most one fixed compatible accelerator preference for Chat, without regional placement.");
+    if (ram?.autoIncrease) throw new Error("Saved Mini has no automatic RAM increase grant; use the usual Auto or a reviewed manual CPU RAM cap.");
+    const primaryMiniKv = primaryPlacement !== undefined && settings?.allowStorageSpill === true;
+    const declaredKvBytes = config.contextOffloadBudgetBytes ?? 0, declaredSpill = config.memoryOffloadBytes;
+    if (request.spillPoolSelectionId !== undefined || options.spillStorage !== undefined || !!options.retainedContextPools?.length ||
+        !!settings?.storageDirectories.length || (declaredKvBytes > 0 || declaredSpill > 0) && !primaryMiniKv)
+      throw new Error("Saved Mini does not admit configured spill or external storage-backed runtime capacity.");
+    if (primaryPlacement && (!primaryMiniKv || !Number.isSafeInteger(declaredKvBytes) || declaredKvBytes < 0 ||
+        !Number.isSafeInteger(declaredSpill) || declaredSpill < 0 || declaredSpill > declaredKvBytes ||
+        (declaredKvBytes > 0 && (config.workingMemoryMode !== "extended" || declaredKvBytes % 4096 !== 0 || declaredSpill === 0))))
+      throw new Error("Primary Mini KV review requires its checked local storage preference and exact declared cold-page capacity.");
+
+    const systemRamMode = ram?.mode ?? request.systemRamMode ?? config.systemRamMode;
+    const systemRamSharePercent = systemRamMode === "manual" ? ram?.percent ?? request.systemRamSharePercent ?? config.systemRamSharePercent : undefined;
+    const storagePoolMode = request.storagePoolMode ?? config.storagePoolMode;
+    const storagePoolBytes = storagePoolMode === "manual" ? request.storagePoolBytes ?? String(config.storagePoolBytes) : undefined;
+    if (storagePoolMode === "manual" && !Number.isSafeInteger(Number(positiveIntegerText(storagePoolBytes))))
+      throw new Error("Saved Mini primary storage needs a positive exact whole-number byte ceiling.");
+
+    const resources = primaryPlacement?.resources ?? await this.resources(),
+      benchmark = primaryPlacement?.benchmark ?? await this.benchmark();
+    // Close the file evidence after measurement, not before an async probe
+    // that can outlive the currently selected checkpoint.
+    const { descriptor: persisted, ...facts } = await readSavedMiniRuntimeShape(brainDirectory, request.brainId).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        throw new Error("Saved Mini runtime needs its current authenticated journal and role files.", { cause: error });
+      throw error;
+    });
+    if (facts.brainId !== request.brainId || persisted.sha256 !== descriptor.sha256)
+      throw new Error("Saved Mini journal identity or descriptor differs from the application's stored native selection.");
+
+    // An unloaded Settings change is a reviewed preference, not evidence the
+    // older journal was already resized. Do not overwrite it in Settings.
+    const savedExtended = request.mode === "extended" && config.workingMemoryMode === "extended"
+      ? config.contextWindowTokens : undefined;
+    let contextTokens = explicitContext ?? savedExtended ?? facts.currentContextTokens;
+    // A previously authenticated tiny window is still reopenable. New
+    // desktop selections observe the normal floor; intentionally small born
+    // recipes keep their original lower policy.
+    const desktopFloor = Math.min(CONTEXT_FLOOR_TOKENS_BY_TIER[persisted.hardwareTier], shape.maxSequenceLength);
+    const contextFloorFor = (tokens: number) =>
+      tokens === facts.currentContextTokens ? Math.min(desktopFloor, tokens) : desktopFloor;
+    const priceContext = (tokens: number) => planWorkingMemory({ request: { mode: "auto", systemRamMode, systemRamSharePercent, storagePoolMode, storagePoolBytes },
+      resources, benchmark, hardwareTier: persisted.hardwareTier,
+      modelBytes: facts.packedLearnedStateBytes + facts.hostNonweightPayloadBytes,
+      savedMini: { contextTokens: tokens, contextFloorTokens: contextFloorFor(tokens), selectedRoleBytes: facts.selectedRoleBytes,
+        trainingMasterBytes: facts.trainingMasterBytes },
+      allowStorageSpill: false, acceleratorAvailable: false, miniPrimaryKvSpill: primaryMiniKv,
+      modelHiddenSize: shape.dModel, modelLayers: shape.layers, modelWorkspaceSlots: shape.workspaceLatents,
+      fixedWorkingMemoryItems: shape.workingMemoryItems, nonpackedControlBytes: facts.hostNonweightPayloadBytes,
+      minimumStoragePoolBytes: options.minimumStoragePoolBytes ?? config.storagePoolBytes, admissionScope: "existing-runtime" });
+
+    const ramLimits = (plan: WorkingMemoryResourcePlan) => {
+      const evidence = plan.context.evidence;
+      const { workspaceResidentBytes, residentTokenBytesPerToken, contextMetadataBytesPerToken } = evidence;
+      if (workspaceResidentBytes === undefined || residentTokenBytesPerToken === undefined || contextMetadataBytesPerToken === undefined)
+        throw new Error("Saved Mini cannot price an unmeasured context geometry.");
+      const fixedRamBytes = plan.resources.residentFoundationBytes + workspaceResidentBytes + evidence.reservedTrainingTransferBytes
+        + shape.workingMemoryItems * evidence.estimatedResidentMemoryItemBytes;
+      const ramPerToken = evidence.estimatedKvActivationBytesPerToken + residentTokenBytesPerToken + contextMetadataBytesPerToken;
+      return { resizeRamMaximum: safeWhole((plan.resources.currentOmniAvailableBytes - fixedRamBytes) / ramPerToken),
+        existingRamMaximum: safeWhole((plan.resources.systemRamBudgetBytes - fixedRamBytes) / ramPerToken),
+        selectedResidentBytes: fixedRamBytes - workspaceResidentBytes + evidence.selectedContextResidentBytes };
+    };
+    let plan = priceContext(contextTokens);
+    // Entering Extended is an operational context proposal, never a change
+    // to born items. Rechecking an already-selected Extended window retains
+    // the authenticated geometry instead of rescaling it on every launch.
+    if (request.mode === "extended" && config.workingMemoryMode !== "extended" && explicitContext === undefined) {
+      const candidate = primaryMiniKv ? plan.context.extendedTokens : Math.min(plan.context.extendedTokens, ramLimits(plan).resizeRamMaximum);
+      if (candidate > contextTokens && candidate >= desktopFloor) {
+        contextTokens = candidate;
+        plan = priceContext(contextTokens);
+      }
+    }
+    const contextFloorTokens = contextFloorFor(contextTokens), resizing = contextTokens !== facts.currentContextTokens;
+    const blockers = [...plan.blockers];
+    let selectedDiskSpace = plan.diskSpace, selectedContext = plan.context;
+    const primaryCeilingTooLarge = storagePoolMode === "manual" && Number(storagePoolBytes) > plan.resources.maximumStoragePoolBytes &&
+      (config.storagePoolMode !== "manual" || Number(storagePoolBytes) !== config.storagePoolBytes);
+    if (primaryCeilingTooLarge)
+      blockers.push("The requested Mini primary storage ceiling exceeds measured free capacity.");
+    if (contextTokens < facts.minimumContextTokens)
+      blockers.push(`Saved Mini requires at least ${facts.minimumContextTokens.toLocaleString()} retained context tokens; no input was discarded.`);
+
+    const { resizeRamMaximum, existingRamMaximum, selectedResidentBytes } = ramLimits(plan);
+    if (resizing && !primaryMiniKv && contextTokens > resizeRamMaximum)
+      blockers.push("The CPU context change exceeds currently available RAM with Mini's complete working items and training reserve. No spill is granted.");
+    if (primaryMiniKv) {
+      if (selectedResidentBytes > plan.resources.systemRamBudgetBytes || resizing && selectedResidentBytes > plan.resources.currentOmniAvailableBytes)
+        blockers.push("Mini needs RAM for its resident context, complete learned workspace, and training transfer reserve.");
+      if (plan.offload.modelSpillBytes !== 0 || plan.offload.pagedMemoryItems !== 0)
+        blockers.push("Primary Mini disk-backed context cannot page weights or learned working-memory items.");
+      if (request.mode === "manual") {
+        const required = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
+        if (required > declaredKvBytes) {
+          blockers.push("The saved Mini selection needs more local cold-page capacity than its reviewed KV budget.");
+        } else if (declaredKvBytes > required) {
+          // Physical conditions may improve after Settings. Continue to
+          // price the exact durable ceiling at cold Load, rather than
+          // secretly changing the policy recorded by the user.
+          const disk = plan.diskSpace;
+          selectedDiskSpace = calculateDiskSpaceReport({ diskTotalBytes: disk.diskTotalBytes, diskFreeBytes: disk.diskFreeBytes,
+            mandatoryReserveBytes: disk.mandatoryReserveBytes, components: { selectedDatasetBytes: disk.selectedDatasetBytes,
+              modelBytes: disk.modelBytes, checkpointBytes: disk.checkpointBytes, maximumWorkingMemorySpillBytes: declaredKvBytes,
+              futureGrowthBytes: disk.futureGrowthBytes, operationWriteBytes: disk.operationWriteBytes } });
+          if (selectedDiskSpace.paused || BigInt(disk.checkpointBytes) + BigInt(declaredKvBytes) > BigInt(plan.resources.sharedStoragePoolBytes))
+            blockers.push("The reviewed Mini KV ceiling and complete snapshot no longer fit the selected primary storage pool.");
+          selectedContext = { ...plan.context, evidence: { ...plan.context.evidence, contextOffloadBudgetBytes: declaredKvBytes } };
+        }
+      }
+    }
+    const resizeFloor = Math.max(desktopFloor, facts.minimumContextTokens);
+    const resizeMaximum = primaryMiniKv ? plan.context.maximumTokens : Math.min(plan.context.maximumTokens, resizeRamMaximum);
+    const existingFits = facts.currentContextTokens <= (primaryMiniKv ? plan.context.maximumTokens : Math.min(plan.context.maximumTokens, existingRamMaximum));
+    const ramSelectionValid = systemRamMode !== "manual" || typeof systemRamSharePercent === "number" && systemRamSharePercent >= 30 && systemRamSharePercent <= 100;
+    const mayResize = !primaryCeilingTooLarge && ramSelectionValid && resizeMaximum >= resizeFloor;
+    const maximumTokens = Math.max(existingFits ? facts.currentContextTokens : 0, mayResize ? resizeMaximum : 0);
+    const contextResizable = mayResize && (resizeMaximum > facts.currentContextTokens || resizeFloor < facts.currentContextTokens);
+    const itemsFit = plan.sliderMaximumItems >= shape.workingMemoryItems;
+    // Status/Load internal calls pass exact application settings in a
+    // manual-shaped recheck; only a selected context proposal changes mode.
+    const mode = request.mode === "manual" && request.requestedItems !== undefined && contextTokens === config.contextWindowTokens
+      ? config.workingMemoryMode : request.mode;
+    const admitted: WorkingMemoryRccPlan = { ...plan, diskSpace: selectedDiskSpace, mode, nativeArchitecture: persisted, allowed: blockers.length === 0, blockers,
+      sliderMaximumItems: itemsFit ? shape.workingMemoryItems : 0, sliderMaximumItemsText: itemsFit ? items : "0",
+      suitableRange: { minimumItems: shape.workingMemoryItems, autoItems: shape.workingMemoryItems,
+        maximumItems: shape.workingMemoryItems, extendedItems: shape.workingMemoryItems },
+      context: { ...selectedContext, autoTokens: facts.currentContextTokens,
+        extendedTokens: mode === "extended" ? contextTokens : facts.currentContextTokens, maximumTokens,
+        suitableMinimumTokens: Math.max(contextFloorTokens, facts.minimumContextTokens),
+        suitableMaximumTokens: Math.min(maximumTokens, Math.max(facts.currentContextTokens, plan.context.suitableMaximumTokens)) },
+      savedMini: { ...facts, payloadChecksumsVerified: true, neuralEngineVerified: false, contextResizable },
+      warnings: [...plan.warnings,
+        "Saved Mini context is an operational CPU selection; its born descriptor and learned working-memory geometry do not change.",
+        primaryMiniKv ? "This review prices only cold KV pages beside the full snapshot on the original primary volume; it does not grant a disk lease."
+          : "No runtime storage spill is granted.",
+        "Journal checksums and role bytes are verified; RAM/disk fit is a planning estimate, not a neural worker load, inference, or speed check."] };
+    if (admitted.allowed && !primaryMiniKv && !resizing && contextTokens === config.contextWindowTokens)
+      this.savedSoloMiniProjectionPlans.set(admitted, persisted.sha256);
+    return admitted;
   }
 
   private async planSavedBasicCore(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions): Promise<WorkingMemoryResourcePlan> {

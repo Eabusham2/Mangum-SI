@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { freemem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { copyMutableFileIsolated, writeMutableFileIsolated } from "./mutableFileIsolation";
@@ -19,6 +19,7 @@ import { checkedUltraRefinementRegionAddress, ultraRefinementStoreRoot, type Ult
 import type { WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
 import { basicCatalogDataDigest } from "./wholeBrainCatalogPortability";
 import { readBasicIdentityTransport } from "./basicIdentityTransport";
+import { readSavedMiniRuntimeShapeFromPaths, type MiniSavedJournalPaths } from "./savedRuntimeShape";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CHECKPOINT = /^[a-f0-9]{32}$/;
@@ -117,11 +118,13 @@ export interface NativeExecutionSourceOptions {
   neuralPaths?: Partial<Record<"core.safetensors" | "plasticity.safetensors", string>>;
   /** Actual archive mutable/<scope> directory; not a JSON-provided path. */
   basicStateDirectory?: string;
+  /** Private archive Mini state path, issued by Main, never manifest input. */
+  miniJournal?: MiniSavedJournalPaths;
   /** An already hash-checked archive inventory, not a filesystem authority. */
   executionFiles?: ReadonlyMap<string, string>;
 }
 
-function validateExecutionTree(value: unknown, files: Record<string, unknown>, ultra = false): void {
+function validateExecutionTree(value: unknown, files: Record<string, unknown>, ultra = false, mini = false): void {
   if (value === null || ["string", "boolean"].includes(typeof value)) return;
   if (typeof value === "number") { if (!Number.isFinite(value)) throw new Error("Execution activity metadata is not finite."); return; }
   const item = record(value);
@@ -135,19 +138,19 @@ function validateExecutionTree(value: unknown, files: Record<string, unknown>, u
     const keys = new Set<string>();
     for (const pair of item.entries) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || keys.has(pair[0])) throw new Error("Execution map has invalid or duplicate keys.");
-      keys.add(pair[0]); validateExecutionTree(pair[1], files, ultra);
+      keys.add(pair[0]); validateExecutionTree(pair[1], files, ultra, mini);
     }
     return;
   }
   if (["list", "tuple", "set"].includes(item.kind)) {
     if (!Array.isArray(item.items)) throw new Error("Execution collection is invalid.");
-    for (const nested of item.items) validateExecutionTree(nested, files, ultra);
+    for (const nested of item.items) validateExecutionTree(nested, files, ultra, mini);
     return;
   }
   if (["paged-sequence", "saved-activity"].includes(item.kind)) {
     if (!Array.isArray(item.pages) || !Array.isArray(item.shape) || !item.pages.length ||
         item.shape.some((axis: unknown) => !Number.isSafeInteger(axis) || (axis as number) < 0)) throw new Error("Execution page geometry is invalid.");
-    for (const nested of item.pages) validateExecutionTree(nested, files, ultra);
+    for (const nested of item.pages) validateExecutionTree(nested, files, ultra, mini);
     return;
   }
   if (ultra && item.kind === "ultra-generation-v1") {
@@ -166,8 +169,9 @@ function validateExecutionTree(value: unknown, files: Record<string, unknown>, u
     return;
   }
   if (!["generation", "decoder-cache", "connected-cache", "attention-cache", "workspace-cache",
-    ...(ultra ? ["best-work-search", "ultra-activity-v1"] : [])].includes(item.kind)) throw new Error("Execution payload includes an unsupported state type.");
-  validateExecutionTree(item.fields, files, ultra);
+    ...(ultra || mini ? ["best-work-search"] : []), ...(ultra ? ["ultra-activity-v1"] : [])].includes(item.kind))
+    throw new Error("Execution payload includes an unsupported state type.");
+  validateExecutionTree(item.fields, files, ultra, mini);
 }
 
 export function ultraPointer(raw: unknown): Record<string, any> {
@@ -400,6 +404,50 @@ function checkedBasicCursorAssociation(value: Record<string, any>, metadata: Rec
 function sameExecutionSource(left: Record<string, any>, right: Record<string, any>): boolean {
   const source = (value: Record<string, any>) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== "status" && name !== "worker"));
   return canonical(source(left)) === canonical(source(right));
+}
+
+function miniVisibleRootCandidate(value: Record<string, any>): boolean {
+  return value.version === 2 && value.frontier?.phase === "native-text-token-boundary" && value.binding?.miniSource !== undefined;
+}
+
+function requireSelectedExecutionClock(value: Record<string, any>, metadata: Record<string, any>): void {
+  if (value.runtimeCompatibility || value.version === 3) {
+    const clock = executionMember(value.payload, "activityClock"), state = record(metadata.activity_clock);
+    if (Object.keys(state).sort().join(",") !== "elapsed,format,paused,version" ||
+        ["format", "version", "elapsed", "paused"].some(name => state[name] !== executionMember(clock, name))) {
+      throw new Error("Suspended execution does not describe the selected paused activity clock.");
+    }
+  }
+}
+
+async function requireSelectedMiniExecution(engine: string, brainId: string, value: Record<string, any>,
+  selected: { text: string; value: Record<string, any> }, options: NativeExecutionSourceOptions): Promise<void> {
+  const metadata = selected.value, binding = record(value.binding), paths = options.miniJournal ?? {
+    boundaryDirectory: dirname(engine), metadataPath: options.metadataPath ?? join(engine, "brain.json"), stateDirectory: join(engine, "state")
+  };
+  const proof = await readSavedMiniRuntimeShapeFromPaths(paths, brainId);
+  if (proof.metadataSha256 !== hash(selected.text) || proof.parameterChecksum !== binding.coreSha256 ||
+      canonical(metadata.mutable_state) !== canonical(binding.mutable) || canonical(proof.miniState) !== canonical(binding.miniSource)) {
+    throw new Error("Mini execution does not describe its actual native MSS source.");
+  }
+  // The Mini proof checked all selected role files. Match the capsule's
+  // historical neural labels to those exact roles, not legacy root aliases.
+  const pointer = record(metadata.mutable_state);
+  if (pointer.generationManifest !== `generations/${proof.stateGeneration}/manifest.json`) {
+    throw new Error("Mini execution has another selected MSS path.");
+  }
+  const generation = await jsonFile(join(paths.stateDirectory, pointer.generationManifest));
+  if (hash(generation.text) !== pointer.generationManifestSha256) throw new Error("Mini execution MSS selector changed.");
+  const neural = record(value.neuralFiles);
+  if (Object.keys(neural).sort().join(",") !== "core.safetensors,plasticity.safetensors") {
+    throw new Error("Mini suspended execution neural file seals are incomplete.");
+  }
+  for (const [role, name] of [["core", "core.safetensors"], ["plasticity", "plasticity.safetensors"]] as const) {
+    const spec = record(record(generation.value.roles)[role]);
+    if (canonical(neural[name]) !== canonical({ bytes: spec.bytes, sha256: spec.sha256 })) {
+      throw new Error("Mini capsule neural labels do not match the selected LittleBit role files.");
+    }
+  }
 }
 
 function checkedOrdinaryFinalization(value: Record<string, any>): void {
@@ -636,24 +684,31 @@ export async function nativeExecutionFiles(engine: string, brainId: string, opti
       if (!/^m-[a-f0-9]{64}\.json$/.test(component.name)) continue;
       const item = await jsonFile(filePath(`${directory}/${component.name}`)), value = item.value;
       const ultra = value.version === 3;
+      const mini = value.binding?.miniSource !== undefined;
       if (hash(item.text) !== component.name.slice(2, -5) || value.format !== "omni-native-execution-checkpoint" ||
           ![2, 3].includes(value.version) || ultra && value.ultraNative !== true ||
           value.brainId !== brainId || value.checkpointId !== entry.name || !["suspended", "completed", "stopped"].includes(value.status) ||
           !SHA.test(String(value.bindingId)) || !value.binding || hash(canonical(value.binding)) !== value.bindingId ||
           value.binding.brainId !== brainId || value.binding.turnId !== value.frontier?.turnId ||
           value.frontier?.checkpointId !== entry.name || value.frontier.exactSupportedResume !== true ||
-          !(ultra ? ["native-text-token-boundary", "native-private-search-boundary"] : ["native-text-token-boundary", "native-chat-finalization-boundary"]).includes(value.frontier.phase) || !ID.test(String(value.frontier.turnId)) ||
+          !(ultra ? ["native-text-token-boundary", "native-private-search-boundary"] : mini
+            ? ["native-text-token-boundary", "native-chat-finalization-boundary", "native-private-search-boundary"]
+            : ["native-text-token-boundary", "native-chat-finalization-boundary"]).includes(value.frontier.phase) || !ID.test(String(value.frontier.turnId)) ||
           !SHA.test(String(value.frontier.inputSha256)) || !Number.isSafeInteger(value.minimumContextTokens) || value.minimumContextTokens < 0 ||
           !value.worker || value.worker.brainId !== brainId || value.worker.turnId !== value.frontier.turnId ||
           value.worker.lastStreamSequence !== value.frontier.lastStreamSequence || value.presentation?.publishedText !== value.worker.publishedText ||
           observedChatInputHash(String(value.presentation?.input), value.presentation?.inputReceipt?.nativeAudioInput) !== value.frontier.inputSha256 ||
           canonical(value.presentation?.actions) !== canonical(value.worker.actions)) throw new Error("Native execution manifest lost its checkpoint/presentation binding.");
+      if (mini && (ultra || Object.hasOwn(value.binding, "basicSource") || Object.hasOwn(value.binding, "substrate") ||
+          typeof value.binding.miniRuntimeSha256 !== "string" || !SHA.test(value.binding.miniRuntimeSha256))) {
+        throw new Error("Mini execution lacks its own exact native source and runtime binding.");
+      }
       for (const [name, descriptor] of Object.entries(record(value.files))) {
         if (!snapshotFile(name)) throw new Error("Unsafe native execution activity path.");
         await checkedPayload(filePath(`${directory}/${name}`), descriptor, name); expected.add(name);
         result.files.set(`${directory}/${name}`, filePath(`${directory}/${name}`));
       }
-      validateExecutionTree(value.payload, value.files, ultra);
+      validateExecutionTree(value.payload, value.files, ultra, mini);
       if (!ultra && value.frontier.phase === "native-chat-finalization-boundary") checkedOrdinaryFinalization(value);
       if (ultra) {
         const rng = executionMember(value.payload, "privateRngOwner"), state = record(value.neuralState);
@@ -740,6 +795,7 @@ export async function nativeExecutionFiles(engine: string, brainId: string, opti
   // turn an unrelated plain JSON pointer into that authority.
   let selectedUltraMetadata: { text: string; value: Record<string, any> } | undefined;
   let selectedOrdinaryMetadata: { text: string; value: Record<string, any> } | undefined;
+  let checkedMiniOrdinaryRoot = false;
   if (result.unselected.length || result.passive.length) {
     const ids = new Set([...result.unselected, ...result.passive].map(item => item.value.checkpointId));
     const passiveIds = new Set(result.passive.map(item => item.value.checkpointId));
@@ -753,13 +809,36 @@ export async function nativeExecutionFiles(engine: string, brainId: string, opti
           ? "Root execution selector contradicts passive history DATA." : "Root execution selector contradicts known-unselected evidence.");
     }
   }
-  if (result.manifests.some(item => item.value.version === 2 && item.value.frontier.phase === "native-chat-finalization-boundary")) {
+  if (result.manifests.some(({ value }) => (value.version === 2 && value.frontier.phase === "native-chat-finalization-boundary") ||
+      miniVisibleRootCandidate(value))) {
     const selected = await jsonFile(options.metadataPath ?? join(engine, "brain.json"));
     if (selected.value.native_execution !== undefined) {
       const native = record(selected.value.native_execution), digest = hash(canonicalNativeJsonMember(selected.text, "native_execution"));
       const entry = result.manifests.find(item => item.name === `.execution/${native.checkpointId}/m-${digest}.json`);
-      if (native.version !== 2 || native.brainId !== brainId || native.frontier?.phase !== "native-chat-finalization-boundary" ||
-          !entry || canonical(entry.value) !== canonical(native) || selected.value.config?.hardware_tier === "ultra-workstation") throw new Error("Ordinary Root lost its exact selected finished capsule.");
+      const miniVisible = miniVisibleRootCandidate(native);
+      if (native.version !== 2 || native.brainId !== brainId ||
+          (!miniVisible && native.frontier?.phase !== "native-chat-finalization-boundary") ||
+          !entry || canonical(entry.value) !== canonical(native) || selected.value.config?.hardware_tier === "ultra-workstation") {
+        throw new Error(miniVisible ? "Ordinary Mini Root lost its exact selected visible token cursor." :
+          "Ordinary Root lost its exact selected finished capsule.");
+      }
+      if (miniVisible) {
+        const metadata = selected.value, architecture = metadata.config?.native_architecture;
+        const { lastStreamSequence, sampledTokens, publishedTokens } = native.frontier;
+        if (metadata.brain_id !== brainId || architecture?.formatVersion !== 8 || architecture.architectureChoice !== "mini" ||
+            !["single-pass", "selected-replay"].includes(native.phase) || native.backend !== "cpu" ||
+            !native.runtimeCompatibility || record(executionMember(native.payload, "cursor")).kind !== "generation" ||
+            [lastStreamSequence, sampledTokens, publishedTokens].some(count => !Number.isSafeInteger(count) || count < 0) ||
+            publishedTokens > sampledTokens ||
+            (metadata.fresh_attention_boundary?.epoch ?? 0) !== native.binding.attentionEpoch) {
+          throw new Error("Ordinary visible Root needs its exact original Mini format-8 token frontier.");
+        }
+        if (native.status === "suspended") requireSelectedExecutionClock(native, metadata);
+        // A derived terminal record must not bypass proof of its Root's
+        // original MSS. Check the Root before considering derived DATA.
+        await requireSelectedMiniExecution(engine, brainId, native, selected, options);
+        checkedMiniOrdinaryRoot = true;
+      }
       const original = { brainId, checkpointId: native.checkpointId, manifestSha256: digest };
       const derived = result.manifests.find(item => item.name === `.execution/${result.active?.checkpointId}/m-${result.active?.manifestSha256}.json`);
       // SAME source's terminal/worker DATA may advance. A completed/stopped
@@ -790,6 +869,9 @@ export async function nativeExecutionFiles(engine: string, brainId: string, opti
         (!selectedOrdinaryMetadata || !sameExecutionSource(record(metadata.native_execution), active.value))) throw new Error("Finished activity has no actual selected ordinary Root authority.");
     const binding = active.value.binding;
     const basic = binding.basicSource;
+    const mini = binding.miniSource !== undefined;
+    const miniSelected = Object.hasOwn(metadata, "mini_application_checkpoint") || metadata.config?.native_architecture?.formatVersion === 8;
+    if (mini !== miniSelected) throw new Error("Suspended execution does not describe the selected Mini source family.");
     if (basic !== undefined) {
       const native = record(metadata.basicNativeDomain), source = record(basic), mutable = record(metadata.mutable_state);
       if (Object.keys(source).sort().join(",") !== "domainSha256,format,stateGeneration,version" ||
@@ -802,19 +884,15 @@ export async function nativeExecutionFiles(engine: string, brainId: string, opti
       }
     }
     if (metadata.brain_id !== brainId || canonical(metadata.mutable_state) !== canonical(binding.mutable) ||
-        basic === undefined && canonical(metadata.substrate?.persistence) !== canonical(binding.substrate) ||
+        !mini && basic === undefined && canonical(metadata.substrate?.persistence) !== canonical(binding.substrate) ||
         (metadata.fresh_attention_boundary?.epoch ?? 0) !== binding.attentionEpoch) {
       throw new Error("Suspended execution does not describe the selected neural generation.");
     }
-    if (active.value.runtimeCompatibility || active.value.version === 3) {
-      const clock = executionMember(active.value.payload, "activityClock"), state = record(metadata.activity_clock);
-      if (Object.keys(state).sort().join(",") !== "elapsed,format,paused,version" ||
-          ["format", "version", "elapsed", "paused"].some(name => state[name] !== executionMember(clock, name))) {
-        throw new Error("Suspended execution does not describe the selected paused activity clock.");
-      }
-    }
+    requireSelectedExecutionClock(active.value, metadata);
     if (active.value.version === 3) {
       if (!selectedUltraMetadata) await checkedUltraExecutionState(engine, metadata, record(active.value.neuralState), selectedMetadata.text);
+    } else if (mini) {
+      if (!checkedMiniOrdinaryRoot) await requireSelectedMiniExecution(engine, brainId, active.value, selectedMetadata, options);
     } else {
       let basicPaths: Partial<Record<"core.safetensors" | "plasticity.safetensors", string>> = {};
       if (basic !== undefined) {
@@ -862,6 +940,9 @@ export async function snapshotNativeExecution(sourceEngine: string, targetEngine
   }
   let basicSelected: { checkpointId: string; target: Record<string, any>; transport: Record<string, any> } | undefined;
   const selected = source.manifests.find(item => item.name === `.execution/${source.active?.checkpointId}/m-${source.active?.manifestSha256}.json`);
+  if (targetId !== options.sourceBrainId && selected?.value.binding.miniSource !== undefined && selected.value.status === "suspended") {
+    throw new Error("Mini identity changes cannot transfer an active continuation. Complete it or fork from the committed native state.");
+  }
   const passiveHistory = new Map<string, { disposition: "completed" | "stopped" | "historical-not-selected"; terminal: CheckedManifest | undefined }>();
   const passiveFiles = new Map<string, { bytes: number; sha256: string }>();
   let sourceRoot: { text: string; value: Record<string, any> } | undefined, sourceActive: { text: string; value: Record<string, any> } | undefined;

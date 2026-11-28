@@ -408,6 +408,11 @@ def _basic_constructor_guard(method):
     @wraps(method)
     def initialize(self, brain_id, storage_path, config, *args, **kwargs):
         from .basic_brain_factory import selected_basic_descriptor, seal_basic_brain_birth
+        from .mini_native_architecture import is_mini_descriptor
+        if is_mini_descriptor(getattr(config, "native_architecture", None)):
+            from .mini_adaptive_application import require_mini_application_birth
+            require_mini_application_birth(config, brain_id, storage_path, brain=self,
+                                           loading_checkpoint=kwargs.get("_loading_checkpoint", False), enter=True)
         descriptor = selected_basic_descriptor(config)
         if descriptor is None:
             return method(self, brain_id, storage_path, config, *args, **kwargs)
@@ -481,6 +486,8 @@ class AdaptiveBrain:
         config.memory_injection = "working-memory"
         config.validate()
         ultra_native = config.hardware_tier == "ultra-workstation"
+        from .mini_native_architecture import is_mini_descriptor
+        mini_native = is_mini_descriptor(config.native_architecture)
         from .basic_brain_factory import selected_basic_descriptor
         basic_descriptor = selected_basic_descriptor(config)
         basic_native = basic_descriptor is not None
@@ -523,21 +530,13 @@ class AdaptiveBrain:
             self.engine_path / "state" / "live-substrate-cache" / uuid.uuid4().hex
         )
         self.config = config
-        self._connected_regions = None
-        self._regional_execution = None  # Process-local only; never restored/auto-armed.
-        self._decoder_execution = None
-        self._decoder_execution_session = uuid.uuid4().hex
-        self._cached_decoder_execution = None
-        self._cached_decoder_execution_session = uuid.uuid4().hex
-        self._native_operation_auto = None
-        self._native_operation_auto_session = uuid.uuid4().hex
-        self._connected_graph_states = copy.deepcopy(_connected_graph_states)
-        self.connected_runtime_adoption = None
-        self.connected_pending_ingestions = []
-        self.connected_executions = None
+        self._initialize_controller_execution(_connected_graph_states)
         shared_parent_policy = ((_ultra_connected_plan if _ultra_connected_plan is not None else _ultra_restore_plan).constructor_policy(
             self.brain_id, self.storage_path, config) if ultra_native and _loading_checkpoint else None)
-        if basic_connected:
+        primary_kv = getattr(self, "_mini_primary_kv_owner", None)
+        if mini_native and primary_kv is not None:
+            shared_parent_policy = primary_kv.payer
+        elif basic_connected:
             shared_parent_policy = _basic_connected_plan.constructor_policy(self, config)
         elif basic_native and _loading_checkpoint:
             shared_parent_policy = _basic_restore_plan.constructor_policy(self, config)
@@ -554,7 +553,7 @@ class AdaptiveBrain:
         )
         from .developmental_growth_allocation import uses_developmental_allocation_lock
         self.resource_policy._developmental_allocation_enabled = uses_developmental_allocation_lock(config)
-        self._cooperative_standard_owner = not basic_native and not ultra_native
+        self._cooperative_standard_owner = not basic_native and not ultra_native and not mini_native
         self._cooperative_basic_owner = basic_native
         self._cooperative_ultra_owner = ultra_native
         if shared_parent_policy is None:
@@ -575,33 +574,16 @@ class AdaptiveBrain:
             _basic_restore_plan.store if basic_native and _loading_checkpoint else MutableStateStore(
             self.engine_path / "state", self.brain_id, self.resource_policy
         ))
-        self.mutable_state_manifest: Optional[Dict[str, Any]] = None
-        self._substrate_gc_status: Dict[str, Any] = {
-            "completed": False,
-            "reason": "no committed checkpoint yet",
-            "generationsRetained": 0,
-            "generationsRemoved": 0,
-            "blobsRemoved": 0,
-            "bytesReclaimed": 0,
-        }
-        self.resource_pause: Optional[Dict[str, Any]] = None
-        # These are runtime performance bounds, never neural-state limits.
-        # Allocator pressure may lower them without rewriting the user's
-        # hardware-derived configuration or skipping any source tokens.
-        self._runtime_train_batch_size = max(1, int(config.train_batch_size))
-        self._runtime_training_max_seq_len = max(8, int(config.max_seq_len))
-        self._allocator_oom_count = 0
-        self._optimizer_offloaded = False
-        self._optimizer_scratch_pointer: Optional[Dict[str, Any]] = None
-        self._last_pressure_scratch_at = 0.0
-        self.hot_state_residency = HotStateResidencyPlanner()
+        self._initialize_controller_limits()
         # Basic's canonical activity remains CPU-owned even when its exact
         # encoded projection is sent to a qualified optional coprocessor.
         requested_device = config.device
         basic_projection_target = "cpu"
         initial_auto_placement = None
         shared_ultra_target=ultra_native and shared_parent_policy is not None
-        if shared_ultra_target:
+        if mini_native:
+            requested_device = "cpu"
+        elif shared_ultra_target:
             # The genuine private-source plan supplied THIS existing Root
             # policy. A parent's saved operational preference must not select
             # or overwrite another physical device for the same one brain.
@@ -699,7 +681,7 @@ class AdaptiveBrain:
         }
         from .standard_native_factory import selected_standard_descriptor, standard_native_initialization, construct_standard_regional
         standard_native = selected_standard_descriptor(config) is not None
-        if not ultra_native and not standard_native and not basic_native:
+        if not ultra_native and not standard_native and not basic_native and not mini_native:
             torch.manual_seed(config.seed)
         elif ultra_native and self.device.type != "cpu":
             from .ultra_fresh_device import begin_fresh_device_source
@@ -779,7 +761,23 @@ class AdaptiveBrain:
                     status,
                 )
 
-        if ultra_native:
+        if mini_native:
+            from .mini_adaptive_application import birth_mini_application_host
+            self.core_pager = NativeCorePager(
+                self._live_paging_cache_directory / "native-core",
+                cpu_hot_bytes=initial_core_budget["liveCoreHotBytes"], accelerator_hot_bytes=0,
+                reserve_disk=self.resource_policy.require_disk, resource_policy=self.resource_policy,
+                reserve_admission=reserve_core_admission, budget_provider=core_budget_provider,
+                resource_pause=lambda message, paging: NeuralStateResourcePause(message, {
+                    **self.resource_policy.status(), "nativeCoreAdmissionPressure": True,
+                    "nativeCorePaging": paging, "paused": True}),
+            )
+            self.router_state_pager = None
+            self._configure_working_attention_resources(_mini_before_install=True)
+            birth_mini_application_host(self)
+            self._native_backend_residency.update({"projectionStorage": "mini-paged-littlebit-f16",
+                "nativePackedArchitecture": "mini-littlebit", "canonicalActivityBackend": "cpu"})
+        elif ultra_native:
             from .ultra_native_brain_host import construct_brain_modules, MODULE_NAMES
             if _ultra_connected_plan is not None:
                 host, forest = _ultra_connected_plan.construct_for(self)
@@ -943,7 +941,7 @@ class AdaptiveBrain:
             from .basic_substrate import construct_basic_substrate
             self.memory = construct_basic_substrate(self._basic_native_domain, config.vsa_dim,
                 seed=config.seed, growth_guard=self._allow_substrate_growth)
-        elif not basic_native and not ultra_native:
+        elif not basic_native and not ultra_native and not mini_native:
             from .native_projection_construction import construct_native_substrate
             self.memory = construct_native_substrate(NeuralSubstrate, (config.vsa_dim,),
                 {"seed": config.seed, "growth_guard": self._allow_substrate_growth})
@@ -953,10 +951,57 @@ class AdaptiveBrain:
                     seed=config.seed,
                     growth_guard=self._allow_substrate_growth,
                 )
-        self._paged_vector_cache: Optional[Dict[str, Any]] = None
         self.liquid_state = (_basic_connected_plan.host_value("state.liquid") if basic_connected else
             _basic_restore_plan.host_value("state.liquid") if basic_native and _loading_checkpoint
             else torch.zeros(1, config.idea_dim, device=self.device))
+        self._initialize_activity_controller(loading_checkpoint=_loading_checkpoint)
+        self._sync_stability_state()
+        self._optimizer = self._new_optimizer()
+        self.events = EventLog(self.engine_path / "events.sqlite3", self.brain_id)
+        self.conversation = NeuralConversationLedger(
+            self.engine_path / "conversation.sqlite3",
+            self.brain_id,
+        )
+
+    def _initialize_controller_execution(self, connected_graph_states=None):
+        self._connected_regions = None
+        self._regional_execution = None  # Process-local only; never restored/auto-armed.
+        self._decoder_execution = None
+        self._decoder_execution_session = uuid.uuid4().hex
+        self._cached_decoder_execution = None
+        self._cached_decoder_execution_session = uuid.uuid4().hex
+        self._native_operation_auto = None
+        self._native_operation_auto_session = uuid.uuid4().hex
+        self._connected_graph_states = copy.deepcopy(connected_graph_states)
+        self.connected_runtime_adoption = None
+        self.connected_pending_ingestions = []
+        self.connected_executions = None
+
+    def _initialize_controller_limits(self):
+        self.mutable_state_manifest: Optional[Dict[str, Any]] = None
+        self._substrate_gc_status: Dict[str, Any] = {
+            "completed": False,
+            "reason": "no committed checkpoint yet",
+            "generationsRetained": 0,
+            "generationsRemoved": 0,
+            "blobsRemoved": 0,
+            "bytesReclaimed": 0,
+        }
+        self.resource_pause: Optional[Dict[str, Any]] = None
+        # These are runtime performance bounds, never neural-state limits.
+        # Allocator pressure may lower them without rewriting the user's
+        # hardware-derived configuration or skipping any source tokens.
+        self._runtime_train_batch_size = max(1, int(self.config.train_batch_size))
+        self._runtime_training_max_seq_len = max(8, int(self.config.max_seq_len))
+        self._allocator_oom_count = 0
+        self._optimizer_offloaded = False
+        self._optimizer_scratch_pointer: Optional[Dict[str, Any]] = None
+        self._last_pressure_scratch_at = 0.0
+        self.hot_state_residency = HotStateResidencyPlanner()
+
+    def _initialize_activity_controller(self, *, loading_checkpoint, replay=None, paged_working_memory=None):
+        """Common controller state; neither creates nor scans learned weights."""
+        self._paged_vector_cache: Optional[Dict[str, Any]] = None
         self.working_memory: List[torch.Tensor] = []
         self.workspace_items: List[Dict[str, Any]] = []
         self.memory_lifecycle = OrganicMemoryLifecycle()
@@ -979,11 +1024,11 @@ class AdaptiveBrain:
         # Replay is durable immediately, not a capacity-limited Python list.
         # This keeps all admitted latent examples available across RAM pressure
         # and process restarts without silently thinning older experience.
-        self.replay = DurableReplayBuffer(
+        self.replay = replay if replay is not None else DurableReplayBuffer(
             self.engine_path / "state" / "replay.sqlite3",
             self.resource_policy,
         )
-        self.paged_working_memory = PagedWorkingMemory(
+        self.paged_working_memory = paged_working_memory if paged_working_memory is not None else PagedWorkingMemory(
             self.engine_path / "state" / "working-memory.sqlite3",
             self.resource_policy,
         )
@@ -1074,7 +1119,7 @@ class AdaptiveBrain:
         self.growth_pause: Optional[Dict[str, Any]] = None
         from .activity_clock import ActivityClock
         self.activity_clock = ActivityClock()
-        if not _loading_checkpoint:
+        if not loading_checkpoint:
             from .working_activity import checkpoint_wall_time
             self.paged_working_memory.bind_activity_clock(lambda: self._owned_activity_clock().now(),
                 checkpoint_wall_at=checkpoint_wall_time(self.updated_at))
@@ -1088,13 +1133,42 @@ class AdaptiveBrain:
         self.last_idle_visible_action_at = 0.0
         self.slow_anchors: Dict[str, torch.Tensor] = {}
         self.slow_importance: Dict[str, torch.Tensor] = {}
-        self._sync_stability_state()
-        self._optimizer = self._new_optimizer()
-        self.events = EventLog(self.engine_path / "events.sqlite3", self.brain_id)
-        self.conversation = NeuralConversationLedger(
-            self.engine_path / "conversation.sqlite3",
-            self.brain_id,
-        )
+
+    def _attach_mini_connected_controller(self, config, cortex, scratch, application_stores):
+        """Adopt issued format-9 components without calling a model constructor."""
+        self.config = config
+        self._live_paging_cache_directory = scratch
+        self._initialize_controller_execution()
+        self._initialize_controller_limits()
+        self._cooperative_standard_owner = self._cooperative_basic_owner = self._cooperative_ultra_owner = False
+        self.device = self._native_preferred_device = torch.device("cpu")
+        self.device_backend = self._native_preferred_backend = "cpu"
+        self._native_backend_last_changed = 0.0
+        self._native_backend_residency = {"requestedDevice": "cpu", "actualBackend": "cpu",
+            "weightOrContextShapeChanged": False, "alternateModelLoaded": False,
+            "projectionStorage": "mini-paged-littlebit-f16", "nativePackedArchitecture": "mini-littlebit"}
+        self.tokenizer = ByteTokenizer()
+        self._mini_connected_cortex = cortex
+        self.modalities, self.memory = self.decoder.modalities, self.decoder.mini_memory
+        self.memory_bridge, self.idea_adapter = cortex.memory_bridge, cortex.idea_adapter
+        self.router, self.liquid = cortex.router, cortex.liquid
+        self.router_state_pager = None  # Original regional pagers keep their own authorities.
+        self._initialize_activity_controller(loading_checkpoint=True, replay=application_stores.replay,
+            paged_working_memory=application_stores.paged_working_memory)
+        self.fresh_attention_boundary = self._validated_fresh_attention_boundary(
+            self._mini_connected_mount.checkpoint.selected_root.get("fresh_attention_boundary"))
+        self.conversation = application_stores.conversation_ledger
+        self.events = application_stores.events
+        self.unlearningSourceFence = self._mini_connected_mount.checkpoint.selected_root.get("unlearningSourceFence")
+        from .mini_connected_replay_queue import restore_mini_connected_replay_queue
+        restore_mini_connected_replay_queue(self, application_stores)
+        from .mini_connected_controller_state import restore_mini_connected_controller_state
+        restored = restore_mini_connected_controller_state(self, application_stores)
+        from .mini_connected_app_observation import restore_mini_connected_app_observation
+        restore_mini_connected_app_observation(self, application_stores)
+        if self.fresh_attention_boundary is not None and not restored:
+            raise ValueError("Connected Mini Fresh Attention lost its selected controller state")
+        self._optimizer = None  # Generic QAT/publication has not been admitted for format 9.
 
     def _native_core_budget_for_device(
         self, paging: Mapping[str, Any], device: Optional[torch.device] = None,
@@ -1546,6 +1620,19 @@ class AdaptiveBrain:
                 return {**self._native_backend_residency, "operation": operation,
                         "migrationDeferred": "explicit-manual-regional-lease", "regionalExecution": self._regional_execution.status()}
         native = self.config.native_architecture or {}
+        if native.get("formatVersion") == 8:
+            host = getattr(self, "_mini_native_host", None)
+            if host is None or host.memory.pager is not self.core_pager or self.device.type != "cpu":
+                raise RuntimeError("Mini execution lost its original native CPU host")
+            if reviewed_target not in (None, "cpu", "cpu:0"):
+                raise ValueError("Mini has no qualified execution on that requested device yet")
+            host.owners()
+            self.core_pager.refresh_budget(force=True)
+            reply = {**self._native_backend_residency, "operation": operation}
+            if operation in {"chat", "idle_cycle"}:
+                from .mini_linear_acceleration import prepare_mini_cpu_acceleration
+                reply["miniAcceleration"] = prepare_mini_cpu_acceleration(self.decoder)
+            return reply
         if native.get("formatVersion") in (6, 7):
             from .basic_optional_execution import basic_projection_device, require_basic_native_target
             current = basic_projection_device(self.resource_policy)
@@ -1717,10 +1804,17 @@ class AdaptiveBrain:
         return dict(self._native_backend_residency)
 
     def close(self) -> None:
+        mini_connected_mount = getattr(self, "_mini_connected_mount", None)
+        if mini_connected_mount is not None:
+            mini_connected_mount.close()
+            return
         from .basic_native_factory import (basic_brain_cleanup_domain,
             basic_brain_is_closed, acknowledge_basic_brain_closed)
         if basic_brain_is_closed(self):
             return
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .root_metadata_publication import resolve_root_metadata_publications
+            resolve_root_metadata_publications(self)
         from .best_work_cleanup import retry_best_work_retirements
         retry_best_work_retirements(self)
         retire_exact_prefixes(self)
@@ -1777,6 +1871,10 @@ class AdaptiveBrain:
         router_pager = getattr(self, "router_state_pager", None)
         working_pager = getattr(self, "working_attention_pager", None)
         core_pager = getattr(self, "core_pager", None)
+        mini_host = getattr(self, "_mini_native_host", None)
+        if mini_host is not None:
+            mini_host.close()
+            working_pager = core_pager = None
         if basic_domain is not None:
             basic_domain.close()
             from .basic_host_phase import clear_basic_host_activity
@@ -1817,18 +1915,25 @@ class AdaptiveBrain:
             "mode": "unconfigured", "contextPagedToStorage": False,
         }
 
-    def _configure_working_attention_resources(self) -> None:
+    def _configure_working_attention_resources(self, *, _mini_before_install=False) -> None:
         """Partition one live envelope; spill capacity is not extra free RAM."""
 
         readings = self.resource_policy.status()
         selected = max(0, int(readings.get("systemRamBudgetBytes") or 0))
         manual = getattr(self.config, "working_memory_mode", "auto") == "manual"
         ultra = getattr(self.config, "hardware_tier", None) == "ultra-workstation"
+        mini_resident = (
+            (_mini_before_install or getattr(self, "_mini_native_host", None) is not None)
+            and getattr(self.config, "extended_working_memory", False) is True
+        )
+        primary_kv = getattr(self, "_mini_primary_kv_owner", None)
+        if primary_kv is not None:
+            primary_kv.require_brain(self)
         # The core pager and activity pager share 55/30/15 percent of the same
         # post-baseline capacity. The final share is reserved for transfers and
         # bounded training scratch, not independently promised to both pools.
         core_status = self.core_pager.status()
-        router_status = {} if ultra else self.router_state_pager.status()
+        router_status = {} if ultra or _mini_before_install or getattr(self, "_mini_native_host", None) is not None else self.router_state_pager.status()
         old = getattr(self, "working_attention_pager", None)
         old_resident = int(old.status().get("residentBytes", 0)) if old else 0
         baseline = max(
@@ -1877,7 +1982,8 @@ class AdaptiveBrain:
         device_manager = getattr(self.resource_policy, "device_resources", None)
         drive_settings = device_manager.settings if device_manager is not None else None
         retained_pools = []
-        if device_manager is not None and callable(getattr(device_manager, "topology", None)) and callable(getattr(device_manager, "budgets", None)):
+        if (not _mini_before_install and not mini_resident and device_manager is not None
+                and callable(getattr(device_manager, "topology", None)) and callable(getattr(device_manager, "budgets", None))):
             from .retained_context_capacity import retained_context_pools
             from .native_auto_placement import measured_context_topology
             topology = measured_context_topology(self.resource_policy)
@@ -1933,8 +2039,12 @@ class AdaptiveBrain:
         configured_scratch = int(self.config.training_scratch_budget_bytes or 0)
         if configured_scratch:
             scratch_capacity = min(scratch_capacity, configured_scratch)
-        if not self.config.disk_state_offload or (drive_settings and not drive_settings.get("allowStorageSpill", True)):
+        if (mini_resident and primary_kv is None or not self.config.disk_state_offload
+                or (drive_settings and not drive_settings.get("allowStorageSpill", True))):
             scratch_capacity = 0
+        if primary_kv is not None and scratch_capacity != primary_kv.capacity:
+            raise NeuralStateResourcePause("Mini primary KV Load cannot admit its exact reviewed cold page cap",
+                {**readings, "paused": True, "requiredPrimaryKvBytes": primary_kv.capacity})
         if old is None:
             self.working_attention_pager = WorkingAttentionPager(
                 self._live_paging_cache_directory / "working-attention",
@@ -1944,6 +2054,7 @@ class AdaptiveBrain:
                 resource_policy=self.resource_policy,
                 compute_device=self.device,
                 retained_context_pools=tuple(retained_pools),
+                **({"retained_kv_spill_only": True} if primary_kv is not None else {}),
             )
         else:
             old.resident_budget_bytes = activity_live
@@ -1959,9 +2070,10 @@ class AdaptiveBrain:
                 old._policy_snapshot = None
                 old._policy_at = 0.0
         self.working_attention_pager.reclaim_packed = self._reclaim_packed_for_context if manual else None
-        self.decoder.configure_working_attention(self.working_attention_pager)
-        from .standard_connected_runtime import require_connected_standard_application
-        require_connected_standard_application(self)
+        if not _mini_before_install:
+            self.decoder.configure_working_attention(self.working_attention_pager)
+            from .standard_connected_runtime import require_connected_standard_application
+            require_connected_standard_application(self)
         self._working_attention_envelope = {
             "selectedRamBytes": selected, "measuredBaselineBytes": baseline,
             "residualRamBytes": residual, "activityCapacityBytes": activity_capacity,
@@ -2720,11 +2832,17 @@ class AdaptiveBrain:
         return modules
 
     def _slow_parameter_checksum(self) -> str:
+        mount = getattr(self, "_mini_connected_mount", None)
+        if mount is not None:
+            mount.require_owner()
+            return self._mini_connected_cortex.learned_checksum(cortical_only=True)
         return self._module_parameter_checksum(self._slow_transaction_modules().values())
 
     def _cortical_parameter_checksum(self) -> str:
         """Hash the trainable cortical modules."""
 
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            return self._slow_parameter_checksum()
         return self._module_parameter_checksum(self._slow_transaction_modules().values())
 
     def _snapshot_slow_transaction_state(
@@ -2813,8 +2931,16 @@ class AdaptiveBrain:
             "optimizer_scratch_pointer": optimizer_scratch_pointer,
             "checksum": self._module_parameter_checksum(slow_modules.values()),
         }
-        return SlowStateSnapshot(slow_modules, controls, metadata,
+        snapshot = SlowStateSnapshot(slow_modules, controls, metadata,
             directory=self._live_paging_cache_directory / "slow-integrity", policy=self.resource_policy)
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import capture_mini_scoped_publications
+            try:
+                snapshot._mini_publications = capture_mini_scoped_publications(self, slow_modules.values())
+            except BaseException:
+                snapshot.close()
+                raise
+        return snapshot
 
 
 
@@ -2833,15 +2959,27 @@ class AdaptiveBrain:
         expected_experts = int(snapshot["expert_count"])
         if getattr(self, "_connected_regions", None) is not None:
             self.decoder.restore_layout(snapshot["connected_layout"])
-        while self.decoder.expert_count < expected_experts:
-            self.decoder.grow_expert()
-        if self.decoder.expert_count > expected_experts:
-            self.decoder.experts = nn.ModuleList(
-                list(self.decoder.experts)[:expected_experts]
-            )
-            self.decoder.expert_prototypes = nn.ModuleList(
-                list(self.decoder.expert_prototypes)[:expected_experts]
-            )
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_decoder_growth import retire_mini_expert_suffix
+            try:
+                if expected_experts != self.decoder.expert_count:
+                    if (not isinstance(snapshot, SlowStateSnapshot) or not hasattr(snapshot, "_mini_publications")
+                            or "decoder" not in snapshot.get("module_scope", ())):
+                        raise RuntimeError("Mini slow expert rollback needs its original decoder before-image")
+                    retire_mini_expert_suffix(self.decoder, expected_experts)
+            except BaseException:
+                self._native_execution_restore_required = True
+                raise
+        else:
+            while self.decoder.expert_count < expected_experts:
+                self.decoder.grow_expert()
+            if self.decoder.expert_count > expected_experts:
+                self.decoder.experts = nn.ModuleList(
+                    list(self.decoder.experts)[:expected_experts]
+                )
+                self.decoder.expert_prototypes = nn.ModuleList(
+                    list(self.decoder.expert_prototypes)[:expected_experts]
+                )
         self._configure_packed_stability()
 
         roots = self._ternary_export_roots()
@@ -2849,7 +2987,14 @@ class AdaptiveBrain:
         if not names or len(set(names)) != len(names) or any(name not in roots for name in names):
             raise RuntimeError("slow rollback module scope is invalid")
         slow_modules = {name: roots[name] for name in names}
-        if isinstance(snapshot, SlowStateSnapshot):
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import restore_mini_scoped_beforeimage
+            try:
+                restore_mini_scoped_beforeimage(self, slow_modules, snapshot)
+            except BaseException:
+                self._native_execution_restore_required = True
+                raise
+        elif isinstance(snapshot, SlowStateSnapshot):
             snapshot.restore_modules(slow_modules)
         else:
             module_states = snapshot["modules"]
@@ -2920,9 +3065,15 @@ class AdaptiveBrain:
             )
 
     def _modality_parameter_checksum(self) -> str:
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_core_namespace_checksum
+            return mini_core_namespace_checksum(self, "modalities.")
         return self._module_parameter_checksum((self.modalities,))
 
     def _imagination_selector_checksum(self) -> str:
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_core_namespace_checksum
+            return mini_core_namespace_checksum(self, "modalities.imagination_selector")
         return self._module_parameter_checksum((self.modalities.imagination_selector,))
 
     def _validate_ground_up_v3_training_manifest(
@@ -2949,6 +3100,11 @@ class AdaptiveBrain:
         basic_birth = basic_birth_metadata(self).get("basicBirth")
         if basic_birth is not None:
             initialized_core_parameters = basic_birth["logicalParameters"]
+        mini_native = getattr(self, "_mini_native_host", None) is not None
+        if mini_native:
+            from .mini_adaptive_application import MINI_INITIALIZATION
+            from .mini_application_checkpoint import mini_core_stream_checksums
+            initialized_core_parameters = self.config.native_architecture["sizing"]["logicalWeightCount"]
         # A fresh sparse router has zero allocated recurrent contacts. The
         # curriculum may allocate blocks (and repeat layers) before this
         # receipt is sealed. They are real learned connections, but were not
@@ -2984,7 +3140,9 @@ class AdaptiveBrain:
             "assemblies": len(self.memory.assemblies),
             "synapses": len(self.memory.synapses),
         }
-        native_names = set(self._named_native_core_tensors())
+        native_names = set(mini_core_stream_checksums(self) if mini_native else self._named_native_core_tensors())
+        initialization_algorithm = (MINI_INITIALIZATION if mini_native else BASIC_INITIALIZATION
+                                    if basic_birth is not None else "torch-seeded-module-initialization-v1")
         changed_names = receipt.get("changedNativeCoreTensorNames")
         try:
             time.strptime(
@@ -2998,7 +3156,7 @@ class AdaptiveBrain:
         if (
             not isinstance(initialization, Mapping)
             or initialization.get("algorithm")
-            != (BASIC_INITIALIZATION if basic_birth is not None else "torch-seeded-module-initialization-v1")
+            != initialization_algorithm
             or basic_birth is not None and initialization.get("parameterChecksum") != basic_birth["parameterChecksum"]
             or initialization.get("seed") != int(self.config.seed)
             or initialization.get("exactParameterCount")
@@ -3145,6 +3303,9 @@ class AdaptiveBrain:
             path.unlink()
 
     def _ground_up_origin_is_complete(self, origin: Path) -> bool:
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_creation_origin import mini_origin_complete
+            return mini_origin_complete(self, origin)
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_origin import basic_origin_complete
@@ -3219,6 +3380,9 @@ class AdaptiveBrain:
     def _materialize_ground_up_origin(self) -> Path:
         """Atomically finish or recover the immutable new-build origin."""
 
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_creation_origin import materialize_mini_ground_up_origin
+            return materialize_mini_ground_up_origin(self)
         origin = self.engine_path / "origin"
         from .basic_learning import basic_domain_for_brain
         basic_native = basic_domain_for_brain(self) is not None
@@ -3359,6 +3523,9 @@ class AdaptiveBrain:
             Callable[[str, float, str, Dict[str, Any]], None]
         ] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, bool]]:
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_creation_origin import finalize_mini_ground_up_creation
+            return finalize_mini_ground_up_creation(self, progress=progress)
         self._validate_ground_up_training_manifest()
         if progress is not None:
             progress(
@@ -3411,6 +3578,12 @@ class AdaptiveBrain:
             raise RuntimeError(
                 "durable ground-up creation cannot disable native initial curriculum"
             )
+        from .mini_native_architecture import is_mini_descriptor
+        if is_mini_descriptor(config.native_architecture):
+            from .mini_adaptive_application import create_mini_trained_application
+            if cls is not AdaptiveBrain:
+                raise TypeError("Mini creation requires its actual AdaptiveBrain class")
+            return create_mini_trained_application(brain_id, storage_path, config, progress=progress)
         if (engine_path / "brain.json").exists():
             brain = cls.load(storage_path, expected_brain_id=brain_id)
             brain.prepare_native_execution(operation="ground-up-create-resume", quiescent=True)
@@ -3460,18 +3633,23 @@ class AdaptiveBrain:
         )
         return brain
 
-    def _build_progress_metrics(self) -> Dict[str, Any]:
+    def _build_progress_metrics(self, *, include_checkpoint_metrics: bool = True) -> Dict[str, Any]:
         records_total = (
             len(GROUND_UP_ACTION_EXAMPLES)
             + len(GROUND_UP_TOOL_TRAJECTORIES)
             + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
         )
-        return {
+        metrics = {
             "recordsVisited": int(self._starter_records_visited),
             "recordsTotal": records_total,
             "neuronDelta": len(self.memory.neurons),
             "assemblyDelta": len(self.memory.assemblies),
             "synapseDelta": len(self.memory.synapses),
+        }
+        if not include_checkpoint_metrics:
+            return metrics
+        return {
+            **metrics,
             "parameterChecksum": self.parameter_checksum(),
             "substrateContentSha256": str(
                 (self.memory.persistence_manifest or {}).get(
@@ -3492,6 +3670,7 @@ class AdaptiveBrain:
             Mapping[str, Any]
         ] = GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
         files_tool_id: str = "windows.files",
+        on_record: Optional[Callable[[int], None]] = None,
     ) -> Dict[str, Any]:
         """Encode typed capability semantics into durable neural assemblies.
 
@@ -3529,6 +3708,8 @@ class AdaptiveBrain:
                 importance=0.84,
             )
             visited += 1
+            if on_record is not None:
+                on_record(visited)
         for negative in negative_examples:
             self.memory.learn(
                 json.dumps(
@@ -3544,6 +3725,8 @@ class AdaptiveBrain:
                 importance=0.76,
             )
             visited += 1
+            if on_record is not None:
+                on_record(visited)
         # One whole-curriculum slow update binds the complete tool/action and
         # outcome space into cortical parameters without turning initialization
         # into one expensive gradient transaction per trajectory.
@@ -3642,6 +3825,10 @@ class AdaptiveBrain:
         online: bool = False,
     ) -> Dict[str, Any]:
         """Supervise typed routes on the deployed active-neural-state channel."""
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_curriculum_heads import train_mini_tool_route_head
+            return train_mini_tool_route_head(self, trajectories, negative_examples=negative_examples,
+                maximum_steps=maximum_steps, online=online)
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_tool_learning import train_basic_tool_route_head
@@ -3771,6 +3958,9 @@ class AdaptiveBrain:
         simulated curriculum success enables autonomous execution by itself.
         """
 
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_argument_learning import train_mini_action_argument_head
+            return train_mini_action_argument_head(self, trajectories, grounded=grounded, schemas=schemas)
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_tool_learning import train_basic_action_argument_head
@@ -4282,6 +4472,9 @@ class AdaptiveBrain:
     def _verify_ground_up_action_origin(self) -> bool:
         """Authenticate action rehearsal against the immutable local origin."""
 
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_creation_origin import verify_mini_ground_up_action_origin
+            return verify_mini_ground_up_action_origin(self)
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_origin import basic_origin_complete
@@ -4540,6 +4733,10 @@ class AdaptiveBrain:
         than a phrase/regular-expression command path.
         """
 
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_curriculum_heads import calibrate_mini_action_policy
+            return calibrate_mini_action_policy(self, max_steps=max_steps, minimum_steps=minimum_steps,
+                strict=strict, feature_batch=_feature_batch)
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_action_calibration import calibrate_basic_action_policy
@@ -4821,6 +5018,12 @@ class AdaptiveBrain:
         features.
         """
 
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_argument_learning import retain_mini_action_policy
+            return retain_mini_action_policy(self, pre_language_logits=pre_language_logits,
+                pre_internal_logits=pre_internal_logits, pre_action_emitted=pre_action_emitted,
+                post_language_feature=post_language_feature, post_internal_feature=post_internal_feature,
+                exact_route_decoder_forwards=exact_route_decoder_forwards, max_steps=max_steps)
         if not self._can_retain_native_action_policy():
             return None
         if getattr(self, "_connected_regions", None) is None:
@@ -5188,10 +5391,14 @@ class AdaptiveBrain:
             raise RuntimeError("Basic initial curriculum must begin at its actual captured factory birth")
         modality_checksum_before = self._modality_parameter_checksum()
         selector_checksum_before = self._imagination_selector_checksum()
-        parameter_checksums_before = {
-            name: tensor_checksum([parameter])
-            for name, parameter in self._named_native_core_tensors().items()
-        }
+        mini_native = getattr(self, "_mini_native_host", None) is not None
+        if mini_native:
+            from .mini_adaptive_application import MINI_INITIALIZATION
+            from .mini_application_checkpoint import mini_core_stream_checksums
+            parameter_checksums_before = mini_core_stream_checksums(self)
+        else:
+            parameter_checksums_before = {name: tensor_checksum([parameter])
+                for name, parameter in self._named_native_core_tensors().items()}
         substrate_before = {
             "neurons": len(self.memory.neurons),
             "assemblies": len(self.memory.assemblies),
@@ -5204,6 +5411,17 @@ class AdaptiveBrain:
                 "Training the random native core on local tool/action examples",
                 self._build_progress_metrics(),
             )
+        mini_progress = {}
+        if mini_native and progress is not None:
+            tool_records = len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
+
+            def report_mini_tool_record(visited: int) -> None:
+                self._starter_records_visited = visited
+                progress("capability-curriculum", 0.18 + 0.26 * visited / tool_records,
+                         "Recording local tool and action examples",
+                         self._build_progress_metrics(include_checkpoint_metrics=False))
+
+            mini_progress["on_record"] = report_mini_tool_record
         tool_curriculum = self._train_starter_tool_curriculum(
             source="built-in-tool-curriculum",
             source_label=str(curriculum["id"]),
@@ -5211,6 +5429,7 @@ class AdaptiveBrain:
             trajectories=GROUND_UP_TOOL_TRAJECTORIES,
             negative_examples=GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
             files_tool_id="system.files",
+            **mini_progress,
         )
         self._starter_records_visited = int(tool_curriculum["recordsVisited"])
         action_training = self._train_starter_action_policy()
@@ -5239,10 +5458,8 @@ class AdaptiveBrain:
             "rlhf": False,
         }
         transient_reset = self._clear_ground_up_transient_state()
-        parameter_checksums_after = {
-            name: tensor_checksum([parameter])
-            for name, parameter in self._named_native_core_tensors().items()
-        }
+        parameter_checksums_after = (mini_core_stream_checksums(self) if mini_native else
+            {name: tensor_checksum([parameter]) for name, parameter in self._named_native_core_tensors().items()})
         changed_tensors = sorted(
             name
             for name, checksum in parameter_checksums_after.items()
@@ -5326,7 +5543,8 @@ class AdaptiveBrain:
             "originKind": "ground-up",
             "trainedAt": _iso_now(),
             "randomInitialization": {
-                "algorithm": BASIC_INITIALIZATION if basic_birth is not None else "torch-seeded-module-initialization-v1",
+                "algorithm": (MINI_INITIALIZATION if mini_native else BASIC_INITIALIZATION
+                              if basic_birth is not None else "torch-seeded-module-initialization-v1"),
                 "seed": int(self.config.seed),
                 "parameterChecksum": initial_checksum,
                 "exactParameterCount": int(
@@ -5378,6 +5596,8 @@ class AdaptiveBrain:
         engine_path = candidate_dir.parent.parent
         from .unlearning_fence import require_snapshot_source_fence
         stable_metadata = read_json(stable / "brain.json")
+        from .mini_native_architecture import reject_unavailable_mini_config
+        reject_unavailable_mini_config(stable_metadata.get("config"))
         require_snapshot_source_fence(str(stable_metadata["brain_id"]), stable_metadata, stable)
         from .basic_evolution_checkpoint import is_basic_checkpoint, install_basic_checkpoint
         if (stable / "brain.json").is_file() and is_basic_checkpoint(stable):
@@ -5463,7 +5683,8 @@ class AdaptiveBrain:
 
     @classmethod
     def load(
-        cls, storage_path: Path, expected_brain_id: Optional[str] = None, *, runtime_config: Optional[Mapping[str, Any]] = None
+        cls, storage_path: Path, expected_brain_id: Optional[str] = None, *, runtime_config: Optional[Mapping[str, Any]] = None,
+        _mini_connected_request=None,
     ) -> "AdaptiveBrain":
         constructed: List["AdaptiveBrain"] = []
         try:
@@ -5472,13 +5693,21 @@ class AdaptiveBrain:
                 expected_brain_id=expected_brain_id,
                 constructed=constructed,
                 runtime_config=runtime_config,
+                _mini_connected_request=_mini_connected_request,
             )
-        except BaseException:
+        except BaseException as error:
             # A failed integrity or compatibility check must not leave the
             # SQLite event journal open. Windows will otherwise refuse to
             # clean up, replace, or restore the containing brain directory.
             if constructed:
-                constructed[0].close()
+                brain = constructed[0]
+                try:
+                    brain.close()
+                except BaseException as cleanup:
+                    if getattr(brain, "_mini_primary_kv_owner", None) is None:
+                        raise
+                    error.retirement_owner = brain
+                    raise error from cleanup
             raise
 
     @staticmethod
@@ -5560,10 +5789,15 @@ class AdaptiveBrain:
         expected_brain_id: Optional[str] = None,
         constructed: Optional[List["AdaptiveBrain"]] = None,
         runtime_config: Optional[Mapping[str, Any]] = None,
+        _mini_connected_request=None,
     ) -> "AdaptiveBrain":
         engine_path = Path(storage_path).resolve() / "engine"
+        mini_saved = False
         def require_native_metadata(candidate: Mapping[str, Any]) -> None:
             saved_config = candidate.get("config")
+            from .mini_native_architecture import reject_unavailable_mini_config
+            if not mini_saved:
+                reject_unavailable_mini_config(saved_config)
             if not isinstance(saved_config, Mapping) or (
                 saved_config.get("origin_kind") != "ground-up"
                 or "foundation_model_id" in saved_config
@@ -5584,9 +5818,18 @@ class AdaptiveBrain:
 
         # Reject incompatible identities before recovery has an opportunity
         # to write anything into their app-managed directories.
+        if _mini_connected_request is not None:
+            from .mini_connected_adoption import load_leased_mini_connected
+            return load_leased_mini_connected(cls, storage_path, expected_brain_id, runtime_config, _mini_connected_request)
         metadata = read_json(engine_path / "brain.json")
+        if metadata.get("format") == "omni-mini-connected-engine":
+            raise ValueError("Connected Mini Load requires its original Worker lease and an admitted CPU plan")
         from .unlearning_fence import require_snapshot_source_fence
+        from .mini_native_architecture import is_mini_descriptor
         require_snapshot_source_fence(str(metadata.get("brain_id", "")), metadata, engine_path)
+        saved_config = metadata.get("config")
+        mini_saved = (isinstance(saved_config, Mapping) and is_mini_descriptor(saved_config.get("native_architecture"))
+                      and "mini_application_checkpoint" in metadata)
         require_native_metadata(metadata)
         if isinstance(metadata.get("config"), Mapping) and metadata["config"].get("hardware_tier") == "ultra-workstation":
             from .ultra_complete_state import load_complete_brain
@@ -5600,8 +5843,9 @@ class AdaptiveBrain:
         # No older legacy/source candidate is reinterpreted as Basic authority.
         if basic_saved and expected_brain_id is not None and str(metadata.get("brain_id")) != str(expected_brain_id):
             raise ValueError("brain id does not match the requested storage path")
-        recovered_candidates = cls._recover_interrupted_candidates(engine_path, basic_only=True) if basic_saved else cls._recover_interrupted_candidates(engine_path)
-        if not basic_saved or recovered_candidates:
+        recovered_candidates = ([] if mini_saved else cls._recover_interrupted_candidates(engine_path, basic_only=True)
+            if basic_saved else cls._recover_interrupted_candidates(engine_path))
+        if not mini_saved and (not basic_saved or recovered_candidates):
             metadata = read_json(engine_path / "brain.json")
         require_native_metadata(metadata)
         if int(metadata.get("schema_version", 0)) != ENGINE_SCHEMA_VERSION:
@@ -5616,11 +5860,20 @@ class AdaptiveBrain:
             raise ValueError("brain id does not match the requested storage path")
         from .app_observation_audit import app_observation_audit_snapshot_files
         app_observation_audit_snapshot_files(engine_path, metadata)
-        config = OmniConfig.from_dict(metadata["config"])
+        mini_core_path = None
+        if mini_saved:
+            from .mini_application_checkpoint import prepare_mini_application_restore
+            if metadata.get("connected_regions") is not None:
+                raise ValueError("Mini checkpoint has no qualified connected restore yet")
+            if metadata.get("nap_memory") is not None or (engine_path / ".connected-working-publication.json").exists():
+                raise ValueError("Mini checkpoint cannot adopt a legacy connected or Nap publication")
+            config, mini_core_path = prepare_mini_application_restore(engine_path.parent, metadata, runtime_config=runtime_config)
+        else:
+            config = OmniConfig.from_dict(metadata["config"])
         if metadata.get("connected_regions") is not None and not basic_connected_saved:
             from .full_merge import require_public_connected_standard_execution
             require_public_connected_standard_execution(Path(storage_path), metadata["connected_regions"])
-        if runtime_config is not None:
+        if runtime_config is not None and not mini_saved:
             from .runtime_load_config import apply_runtime_load_config
             from .execution_checkpoint import ExecutionCheckpointStore
             from .connected_execution import validated_connected_executions
@@ -5651,7 +5904,13 @@ class AdaptiveBrain:
             from .basic_brain_restore import prepare_basic_brain_restore
             basic_restore_source = prepare_basic_brain_restore(storage_path, metadata, config)
         try:
-            brain = cls(brain_id, storage_path, config, _loading_checkpoint=True,
+            if mini_saved:
+                from .mini_adaptive_application import _construct_mini_application
+                if cls is not AdaptiveBrain:
+                    raise TypeError("Mini checkpoint requires its actual AdaptiveBrain class")
+                brain = _construct_mini_application(brain_id, storage_path, config, core_path=mini_core_path)
+            else:
+                brain = cls(brain_id, storage_path, config, _loading_checkpoint=True,
                 _connected_descriptor=None if basic_connected_saved else metadata.get("connected_regions"),
                 _connected_graph_states=None if basic_connected_saved else metadata.get("connected_graph_states"),
                 _basic_restore_plan=None if basic_connected_saved else basic_restore_source,
@@ -5679,7 +5938,10 @@ class AdaptiveBrain:
                     stored_working_pages
                 )
             )
-        if basic_restore_source is not None:
+        if mini_saved:
+            if type(metadata.get("expert_count")) is not int or metadata["expert_count"] != brain.decoder.expert_count:
+                raise ValueError("Mini checkpoint expert layout differs from its actual native host")
+        elif basic_restore_source is not None:
             if type(metadata.get("expert_count")) is not int or metadata["expert_count"] != brain.decoder.expert_count:
                 raise ValueError("Basic saved expert layout differs from the actual born six-root recipe")
             if basic_connected_saved and brain.decoder.layout() != metadata.get("connected_layout"):
@@ -5703,7 +5965,7 @@ class AdaptiveBrain:
                 mutable_pointer,
                 engine_path,
                 brain.replay,
-                **({"materialize_role_files": False} if basic_connected_saved else {}),
+                **({"materialize_role_files": False} if basic_connected_saved or mini_saved else {}),
             )
             recovered_pointer = recovered_mutable.get("pointer")
             brain.mutable_state_manifest = dict(
@@ -5711,7 +5973,26 @@ class AdaptiveBrain:
                 if isinstance(recovered_pointer, Mapping)
                 else mutable_pointer
             )
-        if basic_restore_source is not None:
+        if mini_saved:
+            selected = recovered_mutable["generation"]["roles"]
+            core_reader = BoundedTensorFile(mini_core_path)
+            plastic_reader = BoundedTensorFile(brain.state_store.path / selected["plasticity"]["path"])
+            afterimage_key = "memory_lifecycle.afterimage_vectors"
+            if any(name != afterimage_key and (not name.startswith("state.") or name.startswith("state.rng_"))
+                    for name in plastic_reader.specs):
+                raise ValueError("Mini application journal has an unknown plasticity owner")
+            afterimage_spec = plastic_reader.specs.get(afterimage_key)
+            if afterimage_spec is not None and (afterimage_spec.dtype != torch.float32
+                    or len(afterimage_spec.shape) != 2 or afterimage_spec.shape[1] != brain.config.d_model):
+                raise ValueError("Mini application journal afterimage geometry differs from its native host")
+            plastic = AdmittedTensorMapping(plastic_reader, reserve=lambda size, _name:
+                brain.core_pager.reserve_admission(size, torch.device("cpu")))
+            core_recovery_sources, corrupt_controls, repaired_core_masks, core_recovery_records = [], {}, {}, []
+            router_migration = {"legacyDenseMigration": False, "unitStrengthMigration": False}
+            brain._native_core_load_status = {"mode": "verified-mini-selected-host+application-journal",
+                "fullCoreTensorMapMaterialized": False, "fullPlasticityTensorMapMaterialized": False,
+                "checkpointWritableMapped": False}
+        elif basic_restore_source is not None:
             basic_restore_source.require()
             core_reader, plastic_reader = basic_restore_source.core_reader, basic_restore_source.plastic_reader
             plastic = basic_restore_source.plastic
@@ -5902,7 +6183,15 @@ class AdaptiveBrain:
             brain.side_chat_merge_sha256 = side_merge
         from .teach_fact import validated_teach_receipts
         brain.teach_fact_receipts = validated_teach_receipts(metadata.get("teach_fact_receipts"), brain.brain_id)
-        if basic_restore_source is not None:
+        if mini_saved:
+            if brain.memory.metadata(include_records=False) != metadata.get("substrate"):
+                raise ValueError("Mini checkpoint memory data differs from its selected host")
+            substrate_migration_required = False
+            substrate_source_binding = {"representation": "mini-native-host",
+                "activeGeneration": brain.mutable_state_manifest["activeGeneration"],
+                "contentSha256": recovered_mutable["generation"]["roles"]["core"]["sha256"]}
+            brain._native_core_load_status["substrateSourceBinding"] = substrate_source_binding
+        elif basic_restore_source is not None:
             basic_restore_source.require()
             if (recovered_mutable is None or recovered_mutable.get("generation") != basic_restore_source.generation
                     or brain.mutable_state_manifest != basic_restore_source.pointer):
@@ -6295,7 +6584,7 @@ class AdaptiveBrain:
             brain._starter_action_language_cache = None
             brain._starter_action_internal_cache = None
             brain._starter_action_target_cache = None
-        elif brain._ground_up_action_origin_verified and basic_restore_source is None:
+        elif brain._ground_up_action_origin_verified and basic_restore_source is None and not mini_saved:
             origin_plastic_reader = BoundedTensorFile(engine_path / "origin" / "plasticity.safetensors")
             origin_plastic = AdmittedTensorMapping(
                 origin_plastic_reader,
@@ -6347,14 +6636,14 @@ class AdaptiveBrain:
         generation = (recovered_mutable or {}).get("generation", {})
         generation_metadata = generation.get("metadata", {}) if isinstance(generation, Mapping) else {}
         saved_parameter_checksum = generation_metadata.get("parameterChecksum") if isinstance(generation_metadata, Mapping) else None
-        if basic_restore_source is not None:
+        if mini_saved or basic_restore_source is not None:
             if not cls._sha256_identifier(saved_parameter_checksum) or saved_parameter_checksum != current_loaded_parameter_checksum:
-                raise ValueError("Basic actual restored canonical/plain-memory checksum differs from selected MSS")
+                raise ValueError("Restored native learned checksum differs from the selected generation")
             representation_migration = {
                 "required": False,
                 "sourceParameterChecksum": current_loaded_parameter_checksum,
                 "destinationParameterChecksum": current_loaded_parameter_checksum,
-                "validation": "verified-basic-unified-mss-and-actual-loaded-raw-checksum",
+                "validation": "verified-mini-host-and-application-checksum" if mini_saved else "verified-basic-unified-mss-and-actual-loaded-raw-checksum",
             }
         elif (saved_parameter_checksum == current_loaded_parameter_checksum
                 and not router_migration.get("legacyDenseMigration")
@@ -6607,7 +6896,7 @@ class AdaptiveBrain:
             ):
                 packed_refresh_required = True
         from .basic_learning import restore_basic_saved_learning_state
-        basic_owned_rng = basic_restore_source is not None or restore_basic_saved_learning_state(brain, plastic, metadata)
+        basic_owned_rng = mini_saved or basic_restore_source is not None or restore_basic_saved_learning_state(brain, plastic, metadata)
         stored_cpu_rng = None if basic_owned_rng else plastic.get("state.rng_cpu")
         if stored_cpu_rng is not None:
             torch.set_rng_state(stored_cpu_rng.detach().cpu().to(torch.uint8))
@@ -6816,6 +7105,13 @@ class AdaptiveBrain:
         The number of packed *bytes*, optimizer
         moments, scales, and transient activity are not extra parameters.
         """
+        mount = getattr(self, "_mini_connected_mount", None)
+        if mount is not None:
+            mount.require_owner()
+            return self._mini_connected_cortex.parameter_accounting()
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_application_accounting
+            return mini_application_accounting(self)
         from .basic_parameter_accounting import basic_parameter_accounting
         basic = basic_parameter_accounting(self)
         if basic is not None:
@@ -7886,7 +8182,9 @@ class AdaptiveBrain:
         # A just-admitted episode already has an exact structural ID. Use the
         # authoritative index (SQLite-backed for paged brains), not a scan of
         # every assembly in the foreground chat commit.
-        assembly = self.memory.assembly_by_id.get(assembly_id, {})
+        mount = getattr(self, "_mini_connected_mount", None)
+        rehearsals = (self.memory._chat_rehearsals(assembly_id) if mount is not None
+            else max(1, int(self.memory.assembly_by_id.get(assembly_id, {}).get("rehearsals", 1))))
         retention_assessment = self.memory_lifecycle.assess_retention_candidate(
             novelty=float(experience.get("novelty", 0.0)),
             reuse=float(signals.get("reuse", 0.0)),
@@ -7894,13 +8192,13 @@ class AdaptiveBrain:
             prediction_error=float(
                 experience.get("retention_prediction_error", 0.0)
             ),
-            rehearsals=max(1, int(assembly.get("rehearsals", 1))),
+            rehearsals=rehearsals,
             stability=float(signals.get("stability", 0.0)),
             related_coactivation=float(signals.get("recurrence", 0.0)),
             interference=float(signals.get("interference", 0.0)),
             recurrence=float(signals.get("recurrence", 0.0)),
             activation=float(signals.get("activation", 0.0)),
-            observations=max(1, int(assembly.get("rehearsals", 1))),
+            observations=rehearsals,
         )
         retention = float(retention_assessment["retentionScore"])
         priority = float(retention_assessment["slowReplayPriority"])
@@ -7988,6 +8286,9 @@ class AdaptiveBrain:
     ) -> Dict[str, Any]:
         """Promote one queued replay as an atomic, retry-safe slow update."""
 
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_replay_queue import consolidate_mini_connected_replay
+            return consolidate_mini_connected_replay(self, job_id, cancel_check)
         requested = str(job_id or "").strip()
         candidates = [
             item
@@ -8043,6 +8344,7 @@ class AdaptiveBrain:
         ):
             raise RuntimeError("queued chat replay evidence is unavailable")
         text = str(message["content"])
+        mini_native = getattr(self, "_mini_native_host", None) is not None
         full_neural_before = self.parameter_checksum()
         replay_strength = max(0.02, min(1.0, float(record.get("replayStrength", 1.0))))
         from .basic_slow_learning import borrow_basic_slow_beforeimage
@@ -8106,7 +8408,7 @@ class AdaptiveBrain:
                     with standard_replay_scope(self, record, message, ids, cue, replay_strength) as standard_replay:
                         training = self._optimize_experience(text, cue, steps=1, window_source=lambda: iter((ids,)))
                     training["standardObservedReplay"] = standard_replay.description()
-                elif basic_phase_snapshot is not None:
+                elif basic_phase_snapshot is not None or mini_native:
                     training = self._optimize_experience(text, cue, steps=1,
                         learning_rate=self.config.learning_rate * replay_strength,
                         window_source=lambda: iter((ids,)))
@@ -8130,10 +8432,11 @@ class AdaptiveBrain:
             job_complete = passes >= max(1, int(record.get("onlineSteps", 1)))
             progressed = {**record, "replayCursor": initial_replay_cursor() if pass_complete else next_cursor,
                           "completedReplayPasses": passes, "lastProgressAt": _iso_now()}
-            grew = self._maybe_grow(
-                float(record.get("novelty", 0.0)) * replay_strength,
-                self._idea_model_vector(cue)[0],
-            ) if job_complete else False
+            grew = False
+            if job_complete:
+                with torch.no_grad() if mini_native else nullcontext():
+                    prototype = self._idea_model_vector(cue)[0]
+                grew = self._maybe_grow(float(record.get("novelty", 0.0)) * replay_strength, prototype)
             calibration = None
             if job_complete and self._can_retain_native_action_policy():
                 calibration = self._calibrate_starter_action_policy(
@@ -8238,6 +8541,11 @@ class AdaptiveBrain:
                 # The SAME original Root owns queue/SQL/fast/slow recovery.
                 # Its actual pointer/fate reconciliation preserves a real
                 # commit; a public JSON flag or slow-only rewind cannot.
+                raise
+            if mini_native and getattr(self, "_native_execution_restore_required", False):
+                # An unresolved root keeps this exact candidate owned until
+                # Unload can settle the file witness. Replaying or rewinding
+                # here could contradict an already selected checkpoint.
                 raise
             # brain.json is the authoritative commit record. Finalization
             # (publishing the convenience pointer or pruning old blobs) may
@@ -8903,6 +9211,9 @@ class AdaptiveBrain:
     @outer_learning_phase("checkpoint-publication")
     def save(self, *, reuse_substrate_generation: bool = False) -> None:
         """Keep staged convenience pointers distinct from a durable commit."""
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_adoption import MOUNT_ONLY
+            raise ValueError(MOUNT_ONLY)
         from .chat_finalization import require_finalization_save_boundary
         from .root_metadata_publication import (begin_root_metadata_save_attempt, end_root_metadata_save_attempt,
             notify_root_metadata_publication, root_metadata_publication_fate, resolve_root_metadata_publications,
@@ -8972,6 +9283,8 @@ class AdaptiveBrain:
                 elif outcome == "unknown":
                     unknown_metadata = True
                     attach_root_metadata_rollback(metadata_attempt, restore_previous)
+                    if getattr(self, "_mini_native_host", None) is not None:
+                        self._native_execution_restore_required = True
             from .basic_learning import basic_domain_for_brain, reconcile_basic_publication
             if basic_domain_for_brain(self) is not None:
                 # Actual selected brain.json+MSS inspection, not an error's
@@ -9019,6 +9332,10 @@ class AdaptiveBrain:
         from .chat_finalization import require_finalization_save_boundary
         from .basic_learning import basic_learning_metadata, basic_domain_for_brain
         require_finalization_save_boundary(self)
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import save_mini_application_checkpoint
+            save_mini_application_checkpoint(self, commit_callback=commit_callback)
+            return
         if self.config.hardware_tier == "ultra-workstation":
             from .ultra_complete_state import owned_complete_state
             owned_complete_state(self).save_checkpoint(
@@ -9798,12 +10115,13 @@ class AdaptiveBrain:
             "packedExecution": self.packed_runtime_audit(),
         }
 
-    def _organic_state(self) -> Dict[str, Any]:
+    def _organic_state(self, *, cancel_check=None) -> Dict[str, Any]:
         from .paged_neuron_metadata import PagedNeuronMetadata
 
         estimated_activity = False
         sampled_neurons = 0
-        if isinstance(self.memory.neurons, PagedNeuronMetadata):
+        connected_mini = getattr(self, "_mini_connected_mount", None)
+        if connected_mini is None and isinstance(self.memory.neurons, PagedNeuronMetadata):
             measured = self.memory.neurons.activity_metrics(
                 active_ids=self.memory.attention_active_neuron_ids,
                 legacy_raw_active=self.memory.attention_legacy_raw_active,
@@ -9818,24 +10136,37 @@ class AdaptiveBrain:
             count = 0
             uncertainty_total = 0.0
             active_count = 0
-            for item in self.memory.neurons.values():
-                count += 1
-                uncertainty_total += float(item.get("uncertainty", 0.5))
-                active_count += int(
-                    self.memory.effective_activation(item) >= 0.1
-                )
+            if connected_mini is None:
+                memories = (self.memory,)
+            else:
+                connected_mini.require_owner()
+                if connected_mini.retiring:
+                    raise RuntimeError("Connected Mini is still in retirement")
+                memories = (memory for _, memory in self.memory.iter_memories())
+            for memory in memories:
+                for item in memory.neurons.values():
+                    if cancel_check is not None and cancel_check():
+                        raise InterruptedError("idle organic state was preempted")
+                    count += 1
+                    uncertainty_total += float(item.get("uncertainty", 0.5))
+                    active_count += int(memory.effective_activation(item) >= 0.1)
             uncertainty = uncertainty_total / count if count else 0.5
             active = active_count / count if count else 0.0
             sampled_neurons = count
         attention_epoch = self._attention_epoch()
-        attention_traces = [
-            trace
-            for trace in self.traces
-            if (
-                trace.get("attention_epoch", trace.get("attentionEpoch", 0))
-                == attention_epoch
-            )
-        ]
+        if cancel_check is None:
+            attention_traces = [trace for trace in self.traces
+                if trace.get("attention_epoch", trace.get("attentionEpoch", 0)) == attention_epoch]
+        else:
+            attention_traces = []
+            for trace in reversed(self.traces):
+                if cancel_check():
+                    raise InterruptedError("idle organic state was preempted")
+                if trace.get("attention_epoch", trace.get("attentionEpoch", 0)) == attention_epoch:
+                    attention_traces.append(trace)
+                    if len(attention_traces) == 2:
+                        break
+            attention_traces.reverse()
         recent_losses = [
             float(trace.get("train_loss", 0.0))
             for trace in attention_traces[-2:]
@@ -9896,10 +10227,24 @@ class AdaptiveBrain:
         # A summary may supply its own synchronous measurement. Never retain
         # this inventory across calls/generations or expose the caller's dict.
         accounting = dict(self.parameter_accounting() if parameter_accounting is None else parameter_accounting)
+        mount = getattr(self, "_mini_connected_mount", None)
+        if mount is not None:
+            cortex = self._mini_connected_cortex
+            return {"architecture": "OmniCortex", "architectureChoice": "mini", "origin_kind": "merged-native",
+                "connectedMini": mount.summary()["connectedMini"], "device": str(self.device),
+                "device_backend": self.device_backend, "weight_forward": "LittleBit binary factors with FP16 scales",
+                "tokenizer_boundary": "UTF-8 bytes", "parameterAccounting": accounting, "ternary_audit": None,
+                "working_tokens": self.config.max_seq_len, "working_memory_vectors": len(self.working_memory),
+                "hardware_tier": self.config.hardware_tier, "expert_count": self.decoder.expert_count,
+                "scale": {"dimensions": self.config.d_model, "regionalDimensions": list(cortex.widths),
+                          "contextTokens": self.config.max_seq_len, "recurrentPagedMemoryItems": self.config.working_memory_slots},
+                "intrinsic_dynamics": self._organic_state(), "hidden_behavioral_prompt": False,
+                "textual_long_term_memory_injected": False}
         # Allocation review/status must be able to clear a satisfied lock
         # without first starting neural work that the UI correctly disables.
         self._check_developmental_allocation(operation="status", raise_pause=False)
         from .derived_inference_sidecar import current_sidecar_descriptor, sidecar_status
+        mini_native = getattr(self, "_mini_native_host", None) is not None
         card: Dict[str, Any] = {
             "architecture": "OmniCortex",
             "pretrained": False,
@@ -9937,9 +10282,10 @@ class AdaptiveBrain:
                 }
             ),
             "tokenizer_boundary": "UTF-8 bytes",
-            "weight_forward": "scaled ternary {-1,0,+1}",
+            "weight_forward": ("LittleBit binary factors with FP16 scales" if mini_native
+                               else "scaled ternary {-1,0,+1}"),
             "parameterAccounting": accounting,
-            "ternary_audit": self._ternary_audit(),
+            "ternary_audit": None if mini_native else self._ternary_audit(),
             "device": str(self.device),
             "device_backend": self.device_backend,
             "working_tokens": self.config.max_seq_len,
@@ -9968,7 +10314,8 @@ class AdaptiveBrain:
                 "videoFrames": self.config.video_frames,
             },
             "active_modules": {
-                "ternary": True,
+                "ternary": not mini_native,
+                **({"littleBit": True} if mini_native else {}),
                 "dense": False,
                 "spiking": self.config.spiking_dynamics,
                 "stdp": self.config.spiking_dynamics
@@ -10063,6 +10410,9 @@ class AdaptiveBrain:
 
     def _module_parameter_checksum(self, modules, *, reserve=None) -> str:
         roots = tuple(modules)
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_scoped_parameter_checksum
+            return mini_scoped_parameter_checksum(self, roots)
         from .basic_parameter_accounting import basic_parameter_checksum
         basic = basic_parameter_checksum(roots, reserve=reserve)
         if basic is not None:
@@ -10077,6 +10427,15 @@ class AdaptiveBrain:
         )
 
     def parameter_checksum(self) -> str:
+        connected_mini = getattr(self, "_mini_connected_mount", None)
+        if connected_mini is not None:
+            connected_mini.require_owner()
+            if connected_mini.retiring or connected_mini.checkpoint.decoder is not self.decoder:
+                raise RuntimeError("Connected Mini cannot fingerprint a retired or replaced decoder")
+            return self._mini_connected_cortex.learned_checksum()
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_application_checksum
+            return mini_application_checksum(self)
         from .basic_parameter_accounting import basic_parameter_checksum
         basic = basic_parameter_checksum(self._trainable_modules(), include_memory=True,
             reserve=self._reserve_core_diagnostic_state)
@@ -10389,6 +10748,9 @@ class AdaptiveBrain:
                 "diagnosticScope": self._parameter_diagnostic_scope(), "sourceRecordsSkipped": False})
 
     def _parameter_diagnostic_scope(self):
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_parameter_diagnostics import SCOPE
+            return SCOPE
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             from .basic_parameter_diagnostics import SCOPE
@@ -10732,21 +11094,23 @@ class AdaptiveBrain:
         Ponder, talk, imagination, or tool action is warranted.
         """
 
-        result = self.memory_lifecycle.settle(
-            memory=self.memory,
-            router=self.router,
-            vector=vector,
-            assembly_id=str(assembly_id),
-            source=str(source),
-            salience=float(salience),
-            novelty=float(novelty),
-            prediction_error=float(prediction_error),
-            importance=float(importance),
-            spike_rate=float(spike_rate),
-            forgetting_rate=self.config.forgetting_rate,
-            long_term_threshold=self.config.long_term_threshold,
-            resting=resting,
-        )
+        mini_memory = getattr(self, "_mini_native_host", None) is not None
+        with self.memory.learning() if mini_memory else nullcontext():
+            result = self.memory_lifecycle.settle(
+                memory=self.memory,
+                router=self.router,
+                vector=vector,
+                assembly_id=str(assembly_id),
+                source=str(source),
+                salience=float(salience),
+                novelty=float(novelty),
+                prediction_error=float(prediction_error),
+                importance=float(importance),
+                spike_rate=float(spike_rate),
+                forgetting_rate=self.config.forgetting_rate,
+                long_term_threshold=self.config.long_term_threshold,
+                resting=resting,
+            )
         reinforcement_drive = float(result.get("reinforcementDrive", 0.0))
         if reinforcement_drive > 0.0:
             # Current slow weights were already changed by ordinary corpus or
@@ -11986,6 +12350,11 @@ class AdaptiveBrain:
     ) -> Dict[str, float]:
         from .unlearning_fence import reject_source
         reject_source(self, hashes=(hashlib.sha256(text.encode("utf-8")).hexdigest(),))
+        from .mini_native_architecture import is_mini_descriptor
+        if is_mini_descriptor(self.config.native_architecture):
+            from .mini_adaptive_application import optimize_mini_application_experience
+            return optimize_mini_application_experience(self, text, vsa_vector, steps,
+                                                         learning_rate=learning_rate, window_source=window_source)
         if "_ultra_native_registry_domain" in self.decoder.__dict__:
             from .ultra_native_training import optimize_experience
             return optimize_experience(self, text, vsa_vector, steps, learning_rate=learning_rate,
@@ -12321,6 +12690,12 @@ class AdaptiveBrain:
         exact_training_sequence_tokens: Optional[int] = None,
         exact_target_window_policy: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_dialogue_learning import optimize_dialogue_pair
+            return optimize_dialogue_pair(self, human, brain, vsa_vector, steps=steps,
+                commit_stability=commit_stability, exact_response_windows=exact_response_windows,
+                exact_training_sequence_tokens=exact_training_sequence_tokens,
+                exact_target_window_policy=exact_target_window_policy)
         from .basic_brain_factory import selected_basic_descriptor
         from .basic_learning import basic_domain_for_brain
         if selected_basic_descriptor(self.config) is not None or basic_domain_for_brain(self) is not None:
@@ -13585,6 +13960,13 @@ class AdaptiveBrain:
         if next_streak < self.config.growth_patience:
             self.novelty_streak = next_streak
             return False
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_decoder_growth import grow_mini_decoder_expert
+            if not grow_mini_decoder_expert(self, prototype):
+                return False
+            self.novelty_streak = 0
+            self.growth_pause = None
+            return True
         expert_parameters = (
             self.config.d_model * max(16, self.config.d_ff // 2) * 3
         )
@@ -14097,6 +14479,11 @@ class AdaptiveBrain:
     ) -> Dict[str, Any]:
         """Compute generation features without committing the candidate turn."""
 
+        mini_cortex = getattr(self, "_mini_connected_cortex", None)
+        if mini_cortex is not None:
+            self._mini_connected_mount.require_owner()
+            if self._mini_connected_mount.retiring:
+                raise RuntimeError("Connected Mini is still in retirement")
         labels = self.memory.extract_concepts(text)
         if not labels:
             labels = ["empty-experience"]
@@ -14106,6 +14493,8 @@ class AdaptiveBrain:
             ).hexdigest()[:24]
             for label in labels
         ]
+        if mini_cortex is not None:
+            concept_ids = [f"{region}/{identifier}" for region in mini_cortex.region_ids for identifier in concept_ids]
         fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
         assembly_id = hashlib.sha256(
             ("assembly:" + fingerprint).encode("ascii")
@@ -14116,7 +14505,8 @@ class AdaptiveBrain:
         )
         novelty = max(0.0, min(1.0, 1.0 - max(0.0, nearest)))
         from .basic_learning import basic_domain_for_brain
-        basic_preview = basic_domain_for_brain(self) is not None
+        basic_preview = mini_cortex is None and basic_domain_for_brain(self) is not None
+        already_private = basic_preview or mini_cortex is not None
         if basic_preview:
             from .basic_preview import basic_preview_activity
         with (basic_preview_activity(self) if basic_preview else nullcontext()), torch.no_grad():
@@ -14124,7 +14514,7 @@ class AdaptiveBrain:
             if self.config.liquid_dynamics:
                 _next_liquid_state, controls = self.liquid(
                     idea,
-                    state=self.liquid_state.detach(),
+                    state=(self.liquid_state if mini_cortex is None else self._controller_liquid_activity(mini_cortex)).detach(),
                     elapsed=1.0,
                 )
             else:
@@ -14137,10 +14527,12 @@ class AdaptiveBrain:
             threshold = float(
                 controls["threshold_offset"].detach().mean().item()
             )
+            if mini_cortex is not None and self.config.liquid_dynamics:
+                threshold = tuple(float(offset) for offset in controls["threshold_offset"][0])
             if self.config.spiking_dynamics:
-                membrane = None if basic_preview else self.router.population.membrane.detach().clone()
+                membrane = None if already_private else self.router.population.membrane.detach().clone()
                 spike_count = (
-                    None if basic_preview else self.router.population.spike_count.detach().clone()
+                    None if already_private else self.router.population.spike_count.detach().clone()
                 )
                 try:
                     routed, spike_metrics = self.router.route(
@@ -14159,7 +14551,7 @@ class AdaptiveBrain:
                         threshold_offset=threshold,
                     )
                 finally:
-                    if not basic_preview:
+                    if not already_private:
                         self.router.population.membrane.copy_(membrane)
                         self.router.population.spike_count.copy_(spike_count)
             else:
@@ -14244,7 +14636,8 @@ class AdaptiveBrain:
         if self.__dict__.get("_ultra_connected_source_transaction") is not None:
             raise RuntimeError("native source callbacks cannot inherit an enclosing mutation permission")
         from .connected_transaction import ConnectedExperienceTransaction
-        with ConnectedExperienceTransaction(self) if connected is not None else nullcontext():
+        with (ConnectedExperienceTransaction(self) if connected is not None else nullcontext()), (
+                torch.no_grad() if getattr(self, "_mini_native_host", None) is not None else nullcontext()):
             return self._learn_experience_impl(
                 text,
                 kind=kind,
@@ -14995,28 +15388,25 @@ class AdaptiveBrain:
             return None
         return str(steps[0]["kind"])
 
-    def _tool_schema_vector(
-        self, schemas: Sequence[Mapping[str, Any]]
-    ) -> Optional[torch.Tensor]:
-        """Encode tool capability structure without producing prompt tokens."""
-
+    @staticmethod
+    def _bundle_tool_schema_symbols(space, schemas: Sequence[Mapping[str, Any]]) -> torch.Tensor:
         vectors = []
         for schema in schemas:
             tool_id = str(schema["id"])
-            identity = self.memory.space.symbol("tool-id:" + tool_id)
+            identity = space.symbol("tool-id:" + tool_id)
             parts = [
-                self.memory.space.bind(
+                space.bind(
                     identity,
-                    self.memory.space.symbol(
+                    space.symbol(
                         "tool-grant:" + str(schema.get("grant", "ask"))
                     ),
                 )
             ]
             for action in schema.get("actions", []):
                 parts.append(
-                    self.memory.space.bind(
+                    space.bind(
                         identity,
-                        self.memory.space.symbol(
+                        space.symbol(
                             "tool-action:" + str(action)
                         ),
                     )
@@ -15035,18 +15425,35 @@ class AdaptiveBrain:
                         else "unknown"
                     )
                     parts.append(
-                        self.memory.space.bind(
+                        space.bind(
                             identity,
-                            self.memory.space.symbol(
+                            space.symbol(
                                 "tool-field:%s:%s" % (str(name), value_type)
                             ),
                         )
                     )
-            vectors.append(self.memory.space.bundle(parts))
-        if not vectors:
+            vectors.append(space.bundle(parts))
+        return space.bundle(vectors)
+
+    def _tool_schema_vector(self, schemas: Sequence[Mapping[str, Any]]) -> Optional[torch.Tensor]:
+        """Encode tool capability structure without producing prompt tokens."""
+        if not schemas:
             return None
-        bundled = self.memory.space.bundle(vectors)
-        return self._idea_model_vector(bundled)
+        if getattr(self, "_mini_connected_mount", None) is None:
+            return self._idea_model_vector(self._bundle_tool_schema_symbols(self.memory.space, schemas))
+        # Each original language region keeps its own semantic seed, bundle
+        # geometry, and learned bridge. Only the resulting cues are joined.
+        self._mini_connected_mount.require_owner()
+        columns = self.memory.dimensions
+        parts = len(schemas)
+        for schema in schemas:
+            rule = schema.get("inputSchema", {})
+            properties = rule.get("properties", {}) if isinstance(rule, Mapping) else {}
+            parts += 1 + len(schema.get("actions", [])) + (len(properties) if isinstance(properties, Mapping) else 0)
+        with self.resource_policy.reserve_ram(65536 + 24 * columns * parts, "Connected Mini tool capability cues"):
+            bundled = torch.cat([self._bundle_tool_schema_symbols(memory.space, schemas)
+                                 for _, memory in self.memory.iter_memories()])
+            return self._idea_model_vector(bundled)
 
     @staticmethod
     def _explicit_https_urls(text: str) -> List[str]:
@@ -16009,9 +16416,12 @@ class AdaptiveBrain:
                 # MCP inputSchema describes the complete remote argument object.
                 # Neural routing metadata is local action context, not a tool
                 # argument; built-in tools still receive that context as before.
+                exact_mini_media = (getattr(self, "_mini_connected_mount", None) is not None
+                    and (selected_tool["toolId"], selected_tool["action"]) in (
+                        ("task.attachments", "inspect"), ("web.fetch", "inspect-image")))
                 tool_arguments = (
                     dict(selected_tool["arguments"])
-                    if selected_tool["toolId"].startswith("mcp.") or selected_tool["toolId"] == "brain.weights"
+                    if exact_mini_media or selected_tool["toolId"].startswith("mcp.") or selected_tool["toolId"] == "brain.weights"
                     else {**base_arguments, **selected_tool["arguments"]}
                 )
                 actions.append(
@@ -16052,10 +16462,19 @@ class AdaptiveBrain:
             # that research baseline; an organic action must not present it as
             # meaningful learned imagination or silently route to an unavailable
             # region. Only this brain's recorded media learning establishes readiness.
-            route_modalities = [
-                name for name in enabled_modalities
-                if int(self.modality_training.get(name, 0)) > 0
-            ]
+            mini_cortex = getattr(self, "_mini_connected_cortex", None)
+            if mini_cortex is not None:
+                from .mini_connected_imagination import selected_mini_media_training
+                try:
+                    witnessed = selected_mini_media_training(self)
+                except NeuralStateResourcePause:
+                    return scores, actions  # Reading optional media evidence is not a Chat effect.
+                regions = mini_cortex._require()
+                route_modalities = [name for name in enabled_modalities if name in witnessed
+                    and all(getattr(region.config, name + "_enabled") for region in regions)]
+                self.modality_training.update({name: witnessed[name] for name in route_modalities})
+            else:
+                route_modalities = [name for name in enabled_modalities if int(self.modality_training.get(name, 0)) > 0]
             if not route_modalities:
                 return scores, actions
             if _inherited_imagination_selection is not None:
@@ -16065,9 +16484,14 @@ class AdaptiveBrain:
                 actions.append(_inherited_imagination_selection.select(
                     base_arguments, assembly_ids, route_modalities, confidence))
                 return scores, actions
-            route_idea = self._modality_idea("", assembly_ids)
+            try:
+                route_idea = self._modality_idea("", assembly_ids)
+            except ValueError:
+                if mini_cortex is None:
+                    raise
+                return scores, actions  # Do not invent a cue for a lost regional reference.
             route_idea = torch.tanh(
-                0.78 * route_idea + 0.22 * self.liquid_state.detach()
+                0.78 * route_idea + 0.22 * self._controller_liquid_activity(mini_cortex).detach()
             )
             modality, modality_scores = self.modalities.select_imagination(
                 route_idea, enabled=route_modalities
@@ -16083,7 +16507,7 @@ class AdaptiveBrain:
                            if "assemblyIdView" in base_arguments else {"conceptIds": base_arguments["assemblyIds"]}),
                         "modality": modality,
                         "neuralRoute": {
-                            "kind": "exact-ternary-same-brain-head",
+                            "kind": "exact-littlebit-same-brain-head" if mini_cortex is not None else "exact-ternary-same-brain-head",
                             "scores": modality_scores,
                             "hiddenPrompt": False,
                         },
@@ -16282,11 +16706,21 @@ class AdaptiveBrain:
     @torch.no_grad()
     def _generation_observation_callback(self, provider, episode_assembly_id="", *, sensory_boundary=None):
         """Current external evidence enters shared native vectors, not prose."""
-        from .chat_tool_observation import ChatToolObservationInbox
+        from .chat_tool_observation import ChatToolObservationInbox, _RetainedObservation
         from .reply_execution_planner import _WorldCallback
         source = provider.callback if type(provider) is _WorldCallback else provider
+        mini_cortex = getattr(self, "_mini_connected_cortex", None)
         tool_binding_fields = ("observationId", "payloadSha256", "neuralActionId",
             "actionEventId", "executionId", "toolId", "action", "completedAt")
+
+        def retention_for(controls, recurrent):
+            value = controls["retention"]
+            if mini_cortex is None:
+                return value.reshape(-1, 1).clamp(0, 1)
+            widths = mini_cortex.widths
+            if tuple(value.shape) != (recurrent.shape[0], len(widths)) or recurrent.shape[-1] != sum(widths):
+                raise ValueError("Selected Mini tool observation has another original regional retention shape")
+            return torch.cat([value[:, i:i + 1].expand(-1, width) for i, width in enumerate(widths)], dim=-1).clamp(0, 1)
 
         def integrate_native(current, observations, step):
             bindings, refined = [], current
@@ -16310,16 +16744,25 @@ class AdaptiveBrain:
                         # Every byte enters one bounded window. CfC keeps the
                         # accumulated world state across windows; one huge
                         # result never creates a whole-value label/tensor list.
-                        recurrent = self.liquid_state.detach() if self.config.liquid_dynamics else None
+                        recurrent = (self._controller_liquid_activity(mini_cortex) if mini_cortex is not None else
+                            self.liquid_state).detach() if self.config.liquid_dynamics else None
                         candidate = refined
                         from .web_image_observation import selected_tool_output, encode_web_image
                         from .ultra_inherited_imagination_observation import actual_artifact_observation, perceive_artifact
                         native_imagination = actual_artifact_observation(observation)
                         selected_image = selected_tool_output(observation)
+                        if (mini_cortex is not None and observation.get("toolId") == "web.fetch"
+                                and observation.get("action") == "inspect-image"):
+                            if selected_image is None:
+                                continue
+                            if type(observation) is not _RetainedObservation:
+                                raise ValueError("Connected Mini web pixels require their actual retained Main observation")
                         selected_media = None
                         if observation.get("toolId") == "task.attachments" and observation.get("action") == "inspect":
                             from .native_task_media import selected_task_media_output, encode_task_media
                             selected_media = selected_task_media_output(observation)
+                            if selected_media is None and mini_cortex is not None:
+                                continue  # Failed inspect never embeds its raw descriptor as text.
                         if selected_image is not None or selected_media is not None or native_imagination:
                             cancelled = lambda: bool(getattr(provider, "cancelled", lambda: False)())
                             perception = (perceive_artifact(self, observation, cancelled=cancelled) if native_imagination else
@@ -16332,7 +16775,7 @@ class AdaptiveBrain:
                                     # cycles are internal work, not seconds.
                                     recurrent, controls = self.liquid(cue, state=recurrent, elapsed=1.0)
                                     internal_encoding_steps += 1
-                                    retention = controls["retention"].reshape(-1, 1).clamp(0, 1)
+                                    retention = retention_for(controls, recurrent)
                                     merged = recurrent if candidate is None else (1 - retention) * candidate + retention * recurrent
                                 else:
                                     merged = cue if candidate is None else F.normalize(candidate + cue, dim=-1)
@@ -16345,7 +16788,7 @@ class AdaptiveBrain:
                                 if self.config.liquid_dynamics:
                                     recurrent, controls = self.liquid(cue, state=recurrent, elapsed=1.0)
                                     internal_encoding_steps += 1
-                                    retention = controls["retention"].reshape(-1, 1).clamp(0, 1)
+                                    retention = retention_for(controls, recurrent)
                                     merged = recurrent if candidate is None else (1 - retention) * candidate + retention * recurrent
                                 else:
                                     merged = cue if candidate is None else F.normalize(candidate + cue, dim=-1)
@@ -17393,6 +17836,98 @@ class AdaptiveBrain:
             raise RuntimeError("accepted input has no matching observed human message")
         return dict(receipt)
 
+    def _admit_connected_mini_text_input(self, text, turn_id, *, cancel_check=None, defer_slow_learning=False,
+                                         input_provenance=None):
+        """Select one observed human input before emitting the normal input ACK."""
+        mount = getattr(self, "_mini_connected_mount", None)
+        if mount is None or not isinstance(text, str) or not text or text != text.strip() or "\x00" in text:
+            raise ValueError("Connected Mini needs normalized human text and its live controller")
+        turn_id = self._validated_chat_turn_id(turn_id)
+        if not turn_id:
+            raise ValueError("Connected Mini needs an identified transactional chat turn")
+        worker = mount.request.worker
+        operation = hashlib.sha256((self.brain_id + "\0" + turn_id + "\0accepted-input-v1").encode()).hexdigest()
+        mount.require_checkpoint_authority(worker, self, operation)
+
+        def stopped():
+            return worker._cooperative_cancel.is_set() or (cancel_check is not None and cancel_check())
+
+        if stopped():
+            raise InterruptedError("Connected Mini chat stopped before accepting input")
+        raw = text.encode("utf-8")
+        if len(raw) + 3 > int(self.config.max_seq_len):
+            raise NeuralStateResourcePause("Connected Mini input exceeds the selected context without truncation",
+                {"paused": True, "recoverable": True, "inputTruncated": False,
+                 "requiredTokens": len(raw) + 3, "selectedContextTokens": int(self.config.max_seq_len)})
+        digest = hashlib.sha256(raw).hexdigest()
+        from .unlearning_fence import reject_source
+        reject_source(self, turn_ids=(turn_id,), hashes=(digest,))
+        prior = self._accepted_input_receipt(turn_id, digest)
+
+        def preview(accepted):
+            cue = self.memory.vector_for_text(text)
+            recalled_vector, hits = self.memory.recall_vector(cue, workspace_slots=self.config.working_memory_slots,
+                record_activity=False, cancelled=stopped) if self.config.vector_symbolic_memory else (cue, ())
+            observed = self._preview_chat_experience(text, cue, hits)
+            admissions = accepted.get("miniRegionalAdmissions")
+            if admissions:
+                identifiers = self.memory._observed_chat_neuron_ids(admissions)
+                observed.update(assembly_id=admissions[0]["assemblyId"], idea_id=admissions[0]["assemblyId"],
+                    concept_ids=identifiers, neuron_ids=identifiers)
+            observed["connectedReplyInputs"] = cue, recalled_vector, hits, dict(self.memory._last_recall_audit)
+            return observed
+
+        if prior is not None:
+            if prior.get("inputProvenance") != input_provenance:
+                raise ValueError("Connected Mini accepted input has a different source")
+            if input_provenance is not None:
+                from .mini_connected_app_observation import require_mini_app_source
+                require_mini_app_source(self, turn_id, digest, input_provenance)
+                if prior["attentionEpoch"] != self._attention_epoch():
+                    raise ValueError("Connected Mini App retry has a different attention epoch")
+            experience = preview(prior)
+            experience["memory_settling"] = {"afterimageId": str(prior.get("afterimageId", "")), "previouslyAdmittedInput": True}
+            return prior, self.conversation.payload_by_id("message", prior["humanMessageId"]), experience
+        if stopped():
+            raise InterruptedError("Connected Mini chat stopped before regional learning")
+        app_admissions = None
+        if input_provenance is not None:
+            from .mini_connected_app_observation import selected_mini_app_admissions
+            app_admissions = selected_mini_app_admissions(self, turn_id, digest, input_provenance)
+        try:
+            learned = () if app_admissions is not None else self.memory._learn_admitted_chat_text(text, cancelled=stopped)
+            admissions = app_admissions if app_admissions is not None else [
+                {"regionId": row["regionId"], "assemblyId": row["assembly_id"]} for row in learned]
+            now, epoch = _iso_now(), self._attention_epoch()
+            message = {"id": uuid.uuid4().hex, "role": "human", "content": text, "created_at": now,
+                "attention_epoch": epoch, "turn_id": turn_id, "input_accepted_before_reply": True,
+                **({"input_provenance": input_provenance} if input_provenance is not None else {})}
+            receipt = {"turnId": turn_id, "inputSha256": digest, "humanMessageId": message["id"],
+                "afterimageId": "", "createdAt": now, "attentionEpoch": epoch, "committed": True,
+                "miniRegionalAdmissions": admissions,
+                **({"inputProvenance": input_provenance} if input_provenance is not None else {})}
+            experience = preview(receipt)
+            experience.update(assemblies_created=sum(row["assemblies_created"] for row in learned),
+                preview=app_admissions is not None, memory_settling={"previouslyAdmittedAppObservation": True}
+                if app_admissions is not None else {})
+            if defer_slow_learning:
+                job = self._enqueue_chat_slow_learning(turn_id=turn_id, input_sha256=digest,
+                    human_message_id=message["id"], experience=experience,
+                    evidence_role="mcp-app" if input_provenance is not None else "human", input_provenance=input_provenance)
+                if job is not None:
+                    receipt["slowJobId"] = job["jobId"]
+            self.messages.append(message)
+            self.traces.append({"id": operation, "created_at": now, "attention_epoch": epoch,
+                "kind": "chat-input-accepted", "inputAccepted": receipt})
+            mount.commit_checkpoint(worker, self, operation, cancelled=stopped)
+            self.accepted_chat_inputs = [receipt]
+        except BaseException:
+            # Regional owners may already have learned in this private mount.
+            # Never serve a warm retry until the exact selected Root reopens.
+            mount.retiring = True
+            raise
+        return receipt, message, experience
+
     def _save_observed_neural_boundary(self, before: str, source_id: str) -> None:
         """Keep a paused data cursor while an independently observed act learns."""
         previous = copy.deepcopy(self.ingestion_checkpoints)
@@ -17583,32 +18118,37 @@ class AdaptiveBrain:
     def _completed_chat_result(
         self, receipt: Mapping[str, Any]
     ) -> Dict[str, Any]:
-        human_message = next(
-            (
-                dict(message)
-                for message in self.messages
-                if message.get("id") == receipt["humanMessageId"]
-                and message.get("role") == "human"
-            ),
-            None,
-        )
-        brain_message = next(
-            (
-                dict(message)
-                for message in self.messages
-                if message.get("id") == receipt["brainMessageId"]
-                and message.get("role") == "brain"
-            ),
-            None,
-        )
-        trace = next(
-            (
-                dict(value)
-                for value in self.traces
-                if value.get("id") == receipt["traceId"]
-            ),
-            None,
-        )
+        mini_mount = getattr(self, "_mini_connected_mount", None)
+        if mini_mount is not None:
+            from .mini_connected_application_state import mini_connected_completed_turn_rows
+            human_message, brain_message, trace = mini_connected_completed_turn_rows(self, receipt)
+        else:
+            human_message = next(
+                (
+                    dict(message)
+                    for message in self.messages
+                    if message.get("id") == receipt["humanMessageId"]
+                    and message.get("role") == "human"
+                ),
+                None,
+            )
+            brain_message = next(
+                (
+                    dict(message)
+                    for message in self.messages
+                    if message.get("id") == receipt["brainMessageId"]
+                    and message.get("role") == "brain"
+                ),
+                None,
+            )
+            trace = next(
+                (
+                    dict(value)
+                    for value in self.traces
+                    if value.get("id") == receipt["traceId"]
+                ),
+                None,
+            )
         if human_message is None or brain_message is None or trace is None:
             raise RuntimeError("committed chat receipt references missing state")
         validate_no_reply_turn(human_message, brain_message, trace, receipt)
@@ -17622,13 +18162,18 @@ class AdaptiveBrain:
             or trace.get("input_sha256") != receipt["inputSha256"]
             or trace.get("parameter_checksum_after")
             != receipt["parameterChecksumAfter"]
-            or int(receipt["inferenceCount"])
-            > int(self.counters.get("inference_count", 0))
+            or (mini_mount is None and int(receipt["inferenceCount"])
+                > int(self.counters.get("inference_count", 0)))
             or human_message.get("input_provenance") != receipt.get("inputProvenance")
             or human_message.get("native_audio_input") != receipt.get("nativeAudioInput")
         ):
             raise RuntimeError("committed chat receipt binding diverged")
-        runtime_card = self.runtime_card()
+        if mini_mount is None:
+            runtime_card = self.runtime_card()
+        else:
+            # The selected receipt certifies this historical turn, not the
+            # current process's fresh counters or an unqualified runtime card.
+            runtime_card = {"connectedMini": mini_mount.summary()["connectedMini"]}
         runtime_card["available_tool_ids"] = list(
             trace.get("available_tool_ids", [])
         )
@@ -17641,7 +18186,8 @@ class AdaptiveBrain:
             "humanMessage": human_message,
             "message": brain_message,
             "trace": trace,
-            "metrics": self.metrics(),
+            "metrics": self.metrics() if mini_mount is None else {
+                "scope": "selected-completed-turn", "counters": {"inference_count": receipt["inferenceCount"]}},
             "runtimeCard": runtime_card,
             "availableToolIds": list(trace.get("available_tool_ids", [])),
             # Never replay a tool/action side effect after an acknowledgement
@@ -17729,6 +18275,9 @@ class AdaptiveBrain:
 
         cancellation_boundary()
         turn_id = self._validated_chat_turn_id(turn_id)
+        connected_mini = getattr(self, "_mini_connected_mount", None) is not None
+        if connected_mini and not turn_id:
+            raise ValueError("Connected Mini needs an identified native turn")
         from .unlearning_fence import reject_source
         reject_source(self, turn_ids=(turn_id,))
         audio_identity = None
@@ -17737,11 +18286,15 @@ class AdaptiveBrain:
             if not turn_id or cancel_check is None:
                 raise ValueError("native audio requires an owned ordinary transactional turn")
             audio_identity = validate_native_audio_input(native_audio_input, brain_id=self.brain_id, turn_id=turn_id)
+            if connected_mini:
+                if isinstance(temporary_steering_context, Mapping) and temporary_steering_context.get("audioInputs"):
+                    raise ValueError("Connected Mini cannot attach other captured clips to the same exact audio input receipt")
+                reject_source(self, hashes=(audio_identity["inputSha256"], audio_identity["attachment"]["contentSha256"]))
         input_sha256 = audio_identity["inputSha256"] if audio_identity is not None else ""
         if turn_id:
-            candidates = [receipt for receipt in reversed(self.completed_chat_turns)
-                          if receipt.get("turnId") == turn_id]
-            if candidates:
+            candidates = [] if connected_mini else [receipt for receipt in reversed(self.completed_chat_turns)
+                                                    if receipt.get("turnId") == turn_id]
+            if candidates or connected_mini:
                 # A completed receipt remains idempotent even if the user
                 # reduced context since that turn. Hash in bounded chunks;
                 # this is identity verification, not another neural input.
@@ -17750,8 +18303,12 @@ class AdaptiveBrain:
                     for offset in range(0, len(clean), 16_384):
                         digest.update(clean[offset:offset + 16_384].encode("utf-8"))
                     input_sha256 = digest.hexdigest()
-                existing_receipt = next((receipt for receipt in candidates
-                                         if receipt.get("inputSha256") == input_sha256), None)
+                if connected_mini:
+                    from .mini_connected_application_state import lookup_mini_connected_completed_turn
+                    existing_receipt = lookup_mini_connected_completed_turn(self, turn_id, input_sha256)
+                else:
+                    existing_receipt = next((receipt for receipt in candidates
+                                             if receipt.get("inputSha256") == input_sha256), None)
                 if existing_receipt is not None:
                     prior_audio = existing_receipt.get("nativeAudioInput")
                     if (audio_identity is None) != (prior_audio is None) or prior_audio is not None and prior_audio["input"] != audio_identity:
@@ -17784,7 +18341,7 @@ class AdaptiveBrain:
         # Basic never admits an unowned fast prefix merely because a direct
         # library caller omitted the optional cancellation callback. Without
         # a durable input ID, admission happens in the reply's actual phase.
-        transactional_generation = cancel_check is not None or basic_domain_for_brain(self) is not None
+        transactional_generation = connected_mini or cancel_check is not None or basic_domain_for_brain(self) is not None
         source_admitted_input = self._accepted_input_receipt(turn_id, input_sha256) if transactional_generation and turn_id else None
         native_audio_receipt = None
         if source_admitted_input is not None:
@@ -17800,6 +18357,11 @@ class AdaptiveBrain:
                 raise ValueError("App follow-up cannot replace a previously accepted human source")
             from .app_chat_input import validate_native_app_chat_input
             input_provenance = validate_native_app_chat_input(self, app_input, clean, prior_provenance=prior_provenance)
+            if connected_mini:
+                from .mini_connected_app_observation import require_mini_app_source
+                require_mini_app_source(self, turn_id, input_sha256, input_provenance)
+                if source_admitted_input is not None and source_admitted_input["attentionEpoch"] != self._attention_epoch():
+                    raise ValueError("Connected Mini App retry has a different attention epoch")
         elif source_admitted_input is not None and source_admitted_input.get("inputProvenance") is not None:
             raise ValueError("App retry requires its original internal source proof")
         # One exact, checkpointed window gives existing experience a fair
@@ -17822,7 +18384,10 @@ class AdaptiveBrain:
             else None
         )
         before_checksum = self.parameter_checksum()
-        before_parameters = self._parameter_copy()
+        # Connected Mini fast admission touches associative factors only;
+        # the response diagnostic scope excludes those. Open its baseline
+        # after the ACK so a Stop cannot create an unused journal.
+        before_parameters = None if connected_mini else self._parameter_copy()
         normalized_tools = self._normalize_tool_schemas(tool_schemas)
         ponder_activity_vector = None
         ponder_activity_passes = 0
@@ -17917,7 +18482,21 @@ class AdaptiveBrain:
         admitted_input = source_admitted_input
         admitted_human_message = None
         if transactional_generation and turn_id:
-            if admitted_input is None:
+            if connected_mini:
+                try:
+                    if audio_identity is not None:
+                        from .mini_connected_chat_audio import admit_mini_connected_audio_input
+                        admitted_input, admitted_human_message, experience = admit_mini_connected_audio_input(
+                            self, turn_id, audio_identity, cue, decoded_audio, source_admitted_input, cancel_check=cancel_check)
+                        native_audio_receipt = admitted_input["nativeAudioInput"]
+                    else:
+                        admitted_input, admitted_human_message, experience = self._admit_connected_mini_text_input(
+                            clean, turn_id, cancel_check=cancel_check, defer_slow_learning=defer_slow_learning,
+                            input_provenance=input_provenance)
+                    cue, recalled_vector, recalled, recall_audit = experience.pop("connectedReplyInputs")
+                except InterruptedError as error:
+                    raise ChatGenerationCancelled("Connected Mini input admission was cancelled") from error
+            elif admitted_input is None:
                 from .connected_transaction import ConnectedExperienceTransaction
                 audio_transaction = ConnectedExperienceTransaction(self) if audio_identity is not None and getattr(self, "_connected_regions", None) is not None else None
                 with basic_operation_scope(self), (audio_transaction if audio_transaction is not None else nullcontext()):
@@ -17965,26 +18544,30 @@ class AdaptiveBrain:
             # Preserve the original organic path for mutable/associative chat:
             # valid fast activity participates in its own action decision.
             experience = commit_fast_experience()
+        if connected_mini:
+            cancellation_boundary()
+            before_parameters = self._parameter_copy()
         response_boundary_checksum = self.parameter_checksum() if admitted_input is not None else before_checksum
-        recall_model = self._idea_model_vector(recalled_vector)
-        tool_model = self._tool_schema_vector(normalized_tools)
-        working_model = self._working_memory_vector()
-        working_memory_used = (
-            len(self.working_memory) if working_model is not None else 0
-        )
-        components = [
-            (0.58 if working_model is not None else 0.65, experience["idea"]),
-            (0.25 if working_model is not None else 0.35, recall_model),
-        ]
-        if working_model is not None:
-            components.append((0.17, working_model))
-        if tool_model is not None:
-            components = [(weight * 0.88, value) for weight, value in components]
-            components.append((0.12, tool_model))
-        combined_memory = sum(
-            weight * value for weight, value in components
-        )
-        internal_memory = self.idea_adapter(combined_memory)
+        # The recall mixture is inference, not a Mini training forward.
+        mini_inference = getattr(self, "_mini_native_host", None) is not None
+        with torch.no_grad() if mini_inference else nullcontext():
+            recall_model = self._idea_model_vector(recalled_vector)
+            tool_model = self._tool_schema_vector(normalized_tools)
+            working_model = self._working_memory_vector()
+            working_memory_used = (
+                len(self.working_memory) if working_model is not None else 0
+            )
+            components = [
+                (0.58 if working_model is not None else 0.65, experience["idea"]),
+                (0.25 if working_model is not None else 0.35, recall_model),
+            ]
+            if working_model is not None:
+                components.append((0.17, working_model))
+            if tool_model is not None:
+                components = [(weight * 0.88, value) for weight, value in components]
+                components.append((0.12, tool_model))
+            combined_memory = sum(weight * value for weight, value in components)
+            internal_memory = self.idea_adapter(combined_memory)
         if self.__dict__.get("_pending_best_work_end_feedback") is True:
             cancellation_boundary()
             from .best_work_feedback import take_pending_best_work_feedback
@@ -18340,6 +18923,15 @@ class AdaptiveBrain:
                 allow_best_work_ponder=True,
                 initial_best_work_wait=ponder_best_work_wait,
             )
+            single_pass_conditioner = self._generation_observation_callback(tool_observation_provider,
+                experience.get("assembly_id", experience.get("idea_id", "")), sensory_boundary=sensory_boundary) \
+                if tool_observation_provider is not None else None
+            take_neural_visual = getattr(tool_observation_provider, "take_connected_mini_neural_frame", None)
+            if connected_mini is not None and single_pass_conditioner is not None and callable(take_neural_visual):
+                single_pass_conditioner.take_connected_mini_neural_frame = take_neural_visual
+            service_working_snapshot = getattr(tool_observation_provider, "service_connected_mini_working_snapshot", None)
+            if connected_mini is not None and single_pass_conditioner is not None and callable(service_working_snapshot):
+                single_pass_conditioner.service_connected_mini_working_snapshot = service_working_snapshot
             try:
                 candidate, branch_entropies = self.decoder.generate(
                     prompt_ids,
@@ -18354,8 +18946,7 @@ class AdaptiveBrain:
                     steer_check=steer_check,
                     activity_callback=branch_activity,
                     token_callback=stream_token if stream_callback is not None else None,
-                    conditioning_callback=self._generation_observation_callback(tool_observation_provider, experience.get("assembly_id", experience.get("idea_id", "")), sensory_boundary=sensory_boundary)
-                        if tool_observation_provider is not None else None,
+                    conditioning_callback=single_pass_conditioner,
                     suspension_check=suspension_check,
                     allow_cached_execution=acceleration_enabled(),
                     cached_cancelled=lambda: bool(original_cancel_check is not None and original_cancel_check())
@@ -18578,6 +19169,38 @@ class AdaptiveBrain:
                     and not getattr(activity, "best_work_end_feedback_delivered", lambda: False)()):
                 from .best_work_feedback import defer_best_work_feedback
                 defer_best_work_feedback(self)
+
+        def current_continuation():
+            return {**continuation, "ledger": ledger.suspension_state(), "activity": activity.suspension_state(),
+                "generationElapsedSeconds": max(0., time.perf_counter() - context["generation_started_at"]),
+                "streamedTokens": streamed, "firstStreamTokens": first_tokens,
+                "streamElapsedSeconds": continuation["streamElapsedSeconds"] + max(0., time.perf_counter() - started)}
+
+        conditioner = (self._generation_observation_callback(tool_observation_provider,
+            context["experience"].get("assembly_id", context["experience"].get("idea_id", "")), sensory_boundary=sensory_boundary)
+            if tool_observation_provider is not None else None)
+        if (conditioner is not None and suspend_callback is not None and continuation["phase"] == "single-pass"
+                and getattr(self, "_mini_connected_mount", None) is not None):
+            take_neural_capture = getattr(tool_observation_provider, "take_connected_mini_neural_frame", None)
+            if callable(take_neural_capture):
+                conditioner.take_connected_mini_neural_frame = take_neural_capture
+                conditioner.connected_mini_capture_resume = True
+        if conditioner is not None and suspend_callback is not None:
+            from .mini_live_resume_boundary import current_mini_resume_boundary
+            capture = current_mini_resume_boundary(self)
+            if capture is not None:
+                def checkpoint_mini_sensory(saved_cursor):
+                    try:
+                        capture.select(context, saved_cursor, current_continuation(), suspend_callback)
+                    except InterruptedError as error:
+                        if (original_cancel is not None and original_cancel()
+                                and getattr(error, "mini_live_packet_root_fate", None) in {"old", "not-attempted"}):
+                            raise ChatGenerationCancelled("chat generation was cancelled before live packet selection") from error
+                        raise
+                    if original_cancel is not None and original_cancel():
+                        raise ChatGenerationCancelled("chat generation was cancelled after the selected live packet")
+                conditioner.mini_resume_capture = capture
+                conditioner.checkpoint_mini_sensory = checkpoint_mini_sensory
         try:
             generated, entropies = self.decoder.generate(context["prompt_ids"],
                 memory_bias=cursor.memory_bias, max_new_tokens=cursor.token_budget,
@@ -18585,8 +19208,7 @@ class AdaptiveBrain:
                 seed=cursor.options["seed"], printable_only=cursor.options["printable_only"], use_cache=cursor.options["use_cache"],
                 cancelled=cancel_check, steer_check=steer_check, activity_callback=activity,
                 token_callback=stream_token if stream_callback is not None else None,
-                conditioning_callback=self._generation_observation_callback(tool_observation_provider,
-                    context["experience"].get("assembly_id", context["experience"].get("idea_id", "")), sensory_boundary=sensory_boundary) if tool_observation_provider is not None else None,
+                conditioning_callback=conditioner,
                 suspension_check=suspension_check, resume_cursor=cursor,
                 **ultra_generation_options,
                 **({"layer_loop": cursor.options["layer_loop"]} if cursor.options.get("layer_loop") is not None else {}))
@@ -18596,12 +19218,8 @@ class AdaptiveBrain:
             if suspend_callback is None:
                 suspended.cursor.close()
                 raise RuntimeError("native re-suspension has no durable checkpoint owner")
-            continuation = {**continuation, "ledger": ledger.suspension_state(), "activity": activity.suspension_state(),
-                "generationElapsedSeconds": max(0., time.perf_counter() - context["generation_started_at"]),
-                "streamedTokens": streamed, "firstStreamTokens": first_tokens,
-                "streamElapsedSeconds": continuation["streamElapsedSeconds"] + max(0., time.perf_counter() - started)}
             try:
-                return suspend_callback(context, suspended.cursor, continuation)
+                return suspend_callback(context, suspended.cursor, current_continuation())
             finally:
                 suspended.cursor.close()
                 self.decoder.train(context["decoder_training_before_generation"])
@@ -18701,9 +19319,17 @@ class AdaptiveBrain:
             has_output = (context["generated"].shape[1] > context["prompt_ids"].shape[1]
                 or getattr(self.decoder, "last_generation_stop_reason", None) == "self-wait")
             with cursor.finishing(self, context):
-                with (basic_operation_scope(self) if has_output else nullcontext()):
-                    result = AdaptiveBrain._finish_chat_admitted(self, context, stream_callback=stream_callback, cancel_check=cancel_check,
-                        _ultra_source_participant=_ultra_source_participant)
+                try:
+                    with (basic_operation_scope(self) if has_output else nullcontext()):
+                        result = AdaptiveBrain._finish_chat_admitted(self, context, stream_callback=stream_callback, cancel_check=cancel_check,
+                            _ultra_source_participant=_ultra_source_participant)
+                except BaseException:
+                    mount = getattr(self, "_mini_connected_mount", None)
+                    if mount is not None:
+                        # A selected human turn survives, but any subsequent
+                        # partial reply effects can't be reused warm.
+                        mount.retiring = True
+                    raise
                 if result.get("turnCommitted") is True:
                     from .execution_checkpoint import ordinary_completion_owner
                     ordinary_completion = ordinary_completion_owner(cursor)
@@ -18773,6 +19399,7 @@ class AdaptiveBrain:
         turn_id = context['turn_id']
         working_memory_used = context['working_memory_used']
         working_model = context['working_model']
+        connected_mini = getattr(self, "_mini_connected_mount", None)
 
         if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
             from .ultra_action_outcome import publish_prediction
@@ -18885,15 +19512,22 @@ class AdaptiveBrain:
             self.config.learn_from_own_messages
             and generated_response_supervision_eligible
         ):
-            own_training = self.learn_experience(
-                response,
-                kind="experience",
-                source="self",
-                source_label="self-response",
-                steps=0,
-                importance=0.35,
-                **({"_ultra_source_participant": _ultra_source_participant} if _ultra_source_participant is not None else {}),
-            )
+            if connected_mini is not None:
+                from .unlearning_fence import reject_source
+                reject_source(self, hashes=(hashlib.sha256(response.encode("utf-8")).hexdigest(),))
+                learned = self.memory._learn_admitted_chat_text(response, self_response=True, cancelled=cancel_check)
+                own_training = {"grew_expert": False, "assembly_id": learned[0]["assembly_id"],
+                    "novelty": sum(row["novelty"] for row in learned) / len(learned), "memory_settling": {}}
+            else:
+                own_training = self.learn_experience(
+                    response,
+                    kind="experience",
+                    source="self",
+                    source_label="self-response",
+                    steps=0,
+                    importance=0.35,
+                    **({"_ultra_source_participant": _ultra_source_participant} if _ultra_source_participant is not None else {}),
+                )
         own_ponder_training = None
         if ponder_activity_vector is not None and ponder_activity_passes > 0:
             fingerprint = hashlib.sha256(
@@ -19197,6 +19831,9 @@ class AdaptiveBrain:
             {
                 "stage": "recurrent-recall",
                 "detail": (
+                    "Settled signed recurrent activation across the original "
+                    "LittleBit regions; no remembered source text entered the token stream."
+                    if connected_mini is not None else
                     "Settled signed recurrent activation using exact ternary "
                     "synapse contributions; inhibitory pathways competed "
                     "without using latent master magnitude, and no remembered "
@@ -19278,8 +19915,9 @@ class AdaptiveBrain:
                 {
                     "stage": "connection-learning",
                     "detail": (
-                        "Measured local spike-timing-dependent synaptic "
-                        "activity for this turn."
+                        "Measured local spiking without a synaptic update."
+                        if connected_mini is not None and stdp_update == 0.0 else
+                        "Measured local spike-timing-dependent synaptic activity for this turn."
                     ),
                     "value": "%.6f L1 update" % stdp_update,
                 }
@@ -19293,7 +19931,9 @@ class AdaptiveBrain:
                         "connections and committed the validated transaction."
                         if slow_mutation_applied
                         else (
-                            "Queued this fast episode for priority-driven "
+                            "Retained the replay job while background learning is paused."
+                            if slow_mutation_stage == "queued-background" and connected_mini is not None and not self.config.online_learning
+                            else "Queued this fast episode for priority-driven "
                             "cortical replay; the atomic candidate update "
                             "runs in preemptible background work."
                             if slow_mutation_stage == "queued-background"
@@ -19463,7 +20103,8 @@ class AdaptiveBrain:
             "core_parameter_delta_norm": delta_norm,
             "substrate_parameter_delta_norm": None,
             "substrate_parameter_delta_measured": False,
-            "parameter_checksum_scope": "module-registered-learned-tensors; excludes VSA neuron vectors and sparse substrate edges",
+            "parameter_checksum_scope": ("native LittleBit learned streams, including regional associations and links"
+                if connected_mini is not None else "module-registered-learned-tensors; excludes VSA neuron vectors and sparse substrate edges"),
             "stdp_update": float(experience["spiking"]["stdp_update"]),
             "spike_rate": float(experience["spiking"]["spike_rate"]),
             "memory_settling": dict(experience["memory_settling"]),
@@ -19668,6 +20309,11 @@ class AdaptiveBrain:
             ordinary_completion = stage_ordinary_completion_result(self, context, result)
             if _ultra_source_participant is not None:
                 _ultra_source_participant.save_observed(self, response_boundary_checksum, turn_id or str(user_message["id"]))
+            elif connected_mini is not None:
+                from .mini_connected_application_state import mini_connected_completed_turn_trace
+                completed_trace = mini_connected_completed_turn_trace(self.brain_id, turn_receipt, attention_epoch=self._attention_epoch())
+                self.traces.append(completed_trace)
+                connected_mini.commit_completed_turn(connected_mini.request.worker, self, completed_trace, turn_receipt, cancelled=cancel_check)
             else:
                 self._save_observed_neural_boundary(response_boundary_checksum, turn_id or str(user_message["id"]))
         except Exception:
@@ -20581,6 +21227,9 @@ class AdaptiveBrain:
         return owner
 
     def _owned_live_video_windows(self):
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_live_visual import mini_connected_live_frames
+            return mini_connected_live_frames(self)
         if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
             return self._owned_ultra_live_video_windows()
         # The encoded-frame queue is architecture-neutral. Ordinary brains
@@ -20588,18 +21237,29 @@ class AdaptiveBrain:
         # never the Ultra-only resource adapter or another neural model.
         from .ultra_live_video import UltraLiveVideoWindows
         from .ultra_temporal import ResourceHooks
-        owner = getattr(self, "_live_video_windows", None)
+        slot = "_live_video_windows"
+        mini_live = None
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_live_packet_learning import current_mini_neural_video
+            mini_live = current_mini_neural_video(self)
+            if mini_live is not None:
+                # A working-only capture must never supply a past frame to
+                # the native neural packet's actual temporal objective.
+                slot = "_mini_neural_live_video_windows"
+        owner = getattr(self, slot, None)
         if owner is None:
             owner = UltraLiveVideoWindows.__new__(UltraLiveVideoWindows)
-            self._live_video_windows = owner
+            setattr(self, slot, owner)
             owner.__init__(self.brain_id + ":live-video", max_frames=self.config.video_frames,
                 resources=ResourceHooks(self.resource_policy.reserve_ram))
         if type(owner) is not UltraLiveVideoWindows:
             raise TypeError("live-video window has another ownership protocol")
+        if mini_live is not None:
+            mini_live.bind_video_owner(owner)
         return owner
 
     def _close_live_video_windows(self):
-        for slot in ("_ultra_live_video_windows", "_live_video_windows"):
+        for slot in ("_ultra_live_video_windows", "_live_video_windows", "_mini_neural_live_video_windows"):
             owner = getattr(self, slot, None)
             if owner is not None:
                 owner.close()
@@ -20730,6 +21390,11 @@ class AdaptiveBrain:
                 }
             )
         bound_tiles: List[torch.Tensor] = []
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_live_visual import mini_connected_live_symbol
+            tile_symbol = lambda label: mini_connected_live_symbol(self, label)
+        else:
+            tile_symbol = self.memory.space.symbol
         for linear_index in selected_indices:
             row = linear_index // columns
             column = linear_index % columns
@@ -20739,7 +21404,7 @@ class AdaptiveBrain:
             bottom = min(source_height, top + target_size)
             tile_tensor = as_tensor(source.crop((left, top, right, bottom)))
             tile_embedding = self.modalities.image.encode(tile_tensor)
-            position_symbol = self.memory.space.symbol(
+            position_symbol = tile_symbol(
                 "visual-tile:%d:%d:%d:%d"
                 % (row, column, rows, columns)
             )
@@ -20769,7 +21434,9 @@ class AdaptiveBrain:
             "tileGridColumns": columns,
             "tileSelection": "uniform-resource-scaled",
             "tileBinding": "ternary-position-vsa",
-            "spatialTileEncoder": "same-brain-ternary-image-region",
+            "spatialTileEncoder": ("same-brain-mini-littlebit-image-region" if (getattr(self, "_mini_native_host", None) is not None
+                                   or getattr(self, "_mini_connected_mount", None) is not None)
+                                   else "same-brain-ternary-image-region"),
             "temporalFrames": (
                 len(_ultra_frame_view.frames) if live_video else 1
             ),
@@ -20969,6 +21636,10 @@ class AdaptiveBrain:
             raise InterruptedError("live capture retired before admission")
         if episode_assembly_id and episode_assembly_id not in self.memory.assembly_by_id:
             raise ValueError("live sensory episode does not belong to the current brain")
+        mini_live = None
+        if retention == "neural" and getattr(self, "_mini_native_host", None) is not None:
+            from .mini_live_packet_learning import begin_mini_live_admission
+            mini_live = begin_mini_live_admission(self, payload, content_hash)
         if retention == "neural" and not episode_assembly_id and seed_episode:
             admitted = self._admit_sensory_embedding(
                 embedding,
@@ -21078,14 +21749,11 @@ class AdaptiveBrain:
                 else None
             ),
         }
-        self.events.append(
-            "live-observation",
-            {
-                key: value
-                for key, value in result.items()
-                if key not in {"brainId"}
-            },
-        )
+        event = {key: value for key, value in result.items() if key != "brainId"}
+        if mini_live is None:
+            self.events.append("live-observation", event)
+        else:
+            mini_live.publish(result, event)
         return result, conditioning
 
     def _attention_epoch(self) -> int:
@@ -21287,7 +21955,8 @@ class AdaptiveBrain:
             "neuronIds": list(learned["neuron_ids"]),
             "novelty": float(learned["novelty"]),
             "spikeRate": float(spike_metrics["spike_rate"]),
-            "forwardProjection": "exact-ternary-memory-bridge-transpose",
+            "forwardProjection": ("exact-littlebit-memory-bridge-transpose" if getattr(self, "_mini_native_host", None) is not None
+                                  else "exact-ternary-memory-bridge-transpose"),
             "rawSourceTextInjected": False,
             "memorySettling": memory_settling,
             "vector": substrate_vector,
@@ -21356,22 +22025,29 @@ class AdaptiveBrain:
         return values.reshape(1, 1, -1).to(self.device), actual_samples
 
     def _iter_audio_windows(
-        self, path: str
+        self, path: str, *, _stock_input=None
     ) -> Iterator[Tuple[torch.Tensor, int]]:
         """Traverse the whole source at the same native 16 kHz as listening/output."""
 
+        if _stock_input is not None:
+            from .mini_connected_stock_media import require_stock_media_input
+            require_stock_media_input(self, path, "audio", _stock_input)
         window_samples = self.config.audio_samples
         from .native_live_audio import _resampled_windows
         def normalized(blocks, rate, channels):
             receipt = {"modelSamples": 0, "decodedWindows": 0}
             cancelled = getattr(self, "_learning_cancel_check", lambda: False)
+            if _stock_input is not None:
+                def cancelled():
+                    _stock_input.boundary()
+                    return False
             with self.resource_policy.reserve_ram(window_samples * (channels * 32 + 192) + 65536,
                     "native audio source/resampling window"):
                 for target, duration in _resampled_windows(self, blocks, rate, receipt, cancelled):
                     yield target, int(round(duration * 16000))
         suffix = Path(path).suffix.lower()
         yielded = False
-        if suffix == ".wav":
+        if _stock_input is None and suffix == ".wav":
             try:
                 with wave.open(path, "rb") as handle:
                     channels = handle.getnchannels()
@@ -21405,13 +22081,16 @@ class AdaptiveBrain:
             soundfile = None
         handle = None
         if soundfile is not None:
+            opened_source = path if _stock_input is None else _stock_input.soundfile_input()
             try:
-                handle = soundfile.SoundFile(path, mode="r")
+                handle = soundfile.SoundFile(opened_source, mode="r")
             except (OSError, RuntimeError) as error:
                 if is_allocator_oom_error(error):
                     raise
         if handle is not None:
             with handle:
+                if _stock_input is not None:
+                    _stock_input.require_soundfile_format(handle)
                 def blocks():
                     frames = 0
                     while True:
@@ -21429,18 +22108,21 @@ class AdaptiveBrain:
                     yielded = True
                     yield target
             if yielded:
+                if _stock_input is not None:
+                    _stock_input.close_eof()
                 return
 
         process: Optional[subprocess.Popen[bytes]] = None
         codec_stack = ExitStack()
         try:
+            input_args, input_options = (["-i", str(Path(path).resolve())], {}) if _stock_input is None else _stock_input.ffmpeg_input()
             process = subprocess.Popen(
                 [
                     codec_stack.enter_context(self._video_runtime_executable("decode-audio")),
                     "-v",
                     "error",
-                    "-i",
-                    str(Path(path).resolve()),
+                    *input_args,
+                    *(["-vn", "-sn", "-dn"] if _stock_input is not None else ()),
                     "-f",
                     "f32le",
                     "-ac",
@@ -21451,6 +22133,7 @@ class AdaptiveBrain:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                **input_options,
             )
             if process.stdout is None:
                 raise RuntimeError("FFmpeg audio decoder did not open a stream")
@@ -21458,10 +22141,13 @@ class AdaptiveBrain:
             pending = bytearray()
             yielded = False
             while True:
-                block = process.stdout.read(bytes_per_window - len(pending))
+                wanted = bytes_per_window - len(pending)
+                block = process.stdout.read(wanted) if _stock_input is None else _stock_input.read(process.stdout, wanted)
                 if block:
                     pending.extend(block)
                 if len(pending) == bytes_per_window or (not block and pending):
+                    if _stock_input is not None and len(pending) % 4:
+                        raise MediaDecodeError("FFmpeg returned an incomplete stock audio sample")
                     usable = len(pending) - len(pending) % 4
                     samples = array.array("f")
                     samples.frombytes(bytes(pending[:usable]))
@@ -21474,10 +22160,12 @@ class AdaptiveBrain:
                     pending.clear()
                 if not block:
                     break
-            return_code = process.wait()
+            return_code = process.wait() if _stock_input is None else _stock_input.wait(process)
             if return_code != 0 or not yielded:
                 raise MediaDecodeError("FFmpeg could not decode the audio stream")
         except (ImportError, OSError, subprocess.SubprocessError) as error:
+            if _stock_input is not None and isinstance(error, InterruptedError):
+                raise
             raise RuntimeError(
                 "audio format needs soundfile or a configured external FFmpeg decoder"
             ) from error
@@ -21495,6 +22183,8 @@ class AdaptiveBrain:
                             process.wait()
             finally:
                 codec_stack.close()
+        if _stock_input is not None:
+            _stock_input.close_eof()
 
     def _decode_wav(self, path: str) -> torch.Tensor:
         """Compatibility helper returning the first bounded audio window."""
@@ -21524,10 +22214,13 @@ class AdaptiveBrain:
         return tensor.unsqueeze(0).to(self.device) / 127.5 - 1.0, actual_frames
 
     def _iter_video_windows(
-        self, path: str
+        self, path: str, *, _stock_input=None
     ) -> Iterator[Tuple[torch.Tensor, int]]:
         """Stream every decoded frame through bounded temporal windows."""
 
+        if _stock_input is not None:
+            from .mini_connected_stock_media import require_stock_media_input
+            require_stock_media_input(self, path, "video", _stock_input)
         try:
             from PIL import Image
             import numpy as np
@@ -21537,7 +22230,7 @@ class AdaptiveBrain:
         pending: List[Any] = []
         suffix = Path(path).suffix.lower()
         from .web_image_observation import is_pillow_image_source
-        if suffix in {".gif", ".webp"} or is_pillow_image_source(path):
+        if _stock_input is None and (suffix in {".gif", ".webp"} or is_pillow_image_source(path)):
             try:
                 with Image.open(path) as opened:
                     from .video_frame_preparation import pillow_video_windows
@@ -21551,13 +22244,13 @@ class AdaptiveBrain:
             process: Optional[subprocess.Popen[bytes]] = None
             codec_stack = ExitStack()
             try:
+                input_args, input_options = (["-i", str(Path(path).resolve())], {}) if _stock_input is None else _stock_input.ffmpeg_input()
                 process = subprocess.Popen(
                     [
                         codec_stack.enter_context(self._video_runtime_executable("decode-video")),
                         "-v",
                         "error",
-                        "-i",
-                        str(Path(path).resolve()),
+                        *input_args,
                         "-an",
                         "-sn",
                         "-vf",
@@ -21573,6 +22266,7 @@ class AdaptiveBrain:
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    **input_options,
                 )
                 if process.stdout is None:
                     raise RuntimeError("FFmpeg video decoder did not open a stream")
@@ -21580,7 +22274,8 @@ class AdaptiveBrain:
                 raw_pending = bytearray()
                 decoded_frames = 0
                 while True:
-                    block = process.stdout.read(frame_bytes - len(raw_pending))
+                    wanted = frame_bytes - len(raw_pending)
+                    block = process.stdout.read(wanted) if _stock_input is None else _stock_input.read(process.stdout, wanted)
                     if block:
                         raw_pending.extend(block)
                     if len(raw_pending) == frame_bytes:
@@ -21601,10 +22296,12 @@ class AdaptiveBrain:
                         break
                 if raw_pending:
                     raise MediaDecodeError("FFmpeg returned an incomplete video frame")
-                return_code = process.wait()
+                return_code = process.wait() if _stock_input is None else _stock_input.wait(process)
                 if return_code != 0 or decoded_frames == 0:
                     raise MediaDecodeError("FFmpeg could not decode the video stream")
             except (ImportError, OSError) as error:
+                if _stock_input is not None and isinstance(error, InterruptedError):
+                    raise
                 raise RuntimeError(
                     "MP4/WebM/MOV video needs a configured external FFmpeg decoder; GIF works with Pillow"
                 ) from error
@@ -21624,6 +22321,8 @@ class AdaptiveBrain:
                     codec_stack.close()
         if pending:
             yield self._video_window_tensor(pending)
+        if _stock_input is not None:
+            _stock_input.close_eof()
 
     def _decode_video(self, path: str) -> torch.Tensor:
         """Compatibility helper returning the first bounded video window."""
@@ -21704,6 +22403,8 @@ class AdaptiveBrain:
                     progress=progress, content_sha=content_sha256, conditioning_text=conditioning_text, include_embedded=_include_embedded_audio)
         from .basic_media_learning import basic_media_domain, basic_media_training
         basic_domain = basic_media_domain(self)
+        mini_media = getattr(self, "_mini_native_host", None) is not None
+        mini_file_source = None
         warnings: List[str] = []
         paired_speech = kind == "audio" and bool(speech_text)
         if paired_speech and (not isinstance(speech_text, str) or not speech_text.strip() or "\x00" in speech_text):
@@ -21712,12 +22413,16 @@ class AdaptiveBrain:
             raise ValueError("teacher media conditioning must be literal verified lesson text")
         # Teacher descriptions condition actual native media losses; they do
         # not claim to be an audio transcript or replace the sensory target.
-        with torch.no_grad() if basic_domain is not None else nullcontext():
+        with torch.no_grad() if basic_domain is not None or mini_media else nullcontext():
             idea = (inherited.original_cue(self, content_sha256) if inherited is not None else
                 self._modality_idea(speech_text or conditioning_text).detach() if paired_speech or conditioning_text else self._media_idea(source_name))
         window_size = 1
         unit = "images"
         image_source = image_cohort = None
+        if mini_media and kind in {"audio", "video"}:
+            mini_file_source = verified_image_source(path, content_sha256, self.resource_policy,
+                lambda: self._check_neural_learning_boundary("mini-media-source-identity"))
+            path = str(mini_file_source["path"])
         if kind == "image":
             if not (self.config.image_enabled or self.config.vision_enabled):
                 raise RuntimeError("Native image and vision regions are unavailable in this saved configuration.")
@@ -21767,7 +22472,7 @@ class AdaptiveBrain:
                 },
             }
         parameters.extend(self.modalities.imagination_selector.parameters())
-        optimizer = (None if basic_domain is not None else adamw_for_remaining_parameters(
+        optimizer = (None if basic_domain is not None or mini_media else adamw_for_remaining_parameters(
             parameters, lr=self.config.learning_rate, weight_decay=1e-5
         ))
         steps_per_window = max(1, int(steps))
@@ -21783,6 +22488,15 @@ class AdaptiveBrain:
         if basic_domain is not None:
             media_step_scope = lambda: basic_media_training(self, target,
                 fingerprint=fingerprint_base, kind=kind, window=windows, step=index)
+        elif mini_media:
+            from .mini_native_modalities import mini_media_training_step, mini_media_view_noise
+
+            def require_mini_media_source():
+                self._check_neural_learning_boundary("mini-media-before-publication")
+                require_image_source(image_source if image_source is not None else mini_file_source)
+
+            media_step_scope = lambda: mini_media_training_step(self, target, fingerprint=fingerprint_base,
+                kind=kind, window=windows, step=index, require_source=require_mini_media_source)
         elif getattr(self.config, "hardware_tier", None) == "ultra-workstation":
             from .ultra_native_regional import native_media_training
             media_step_scope = lambda: native_media_training(self)
@@ -21798,7 +22512,8 @@ class AdaptiveBrain:
         sensory_sum = (torch.tensor(resumed_media["sensorySum"], dtype=torch.float32) if resumed_media is not None
             else torch.zeros(self.config.vsa_dim, dtype=torch.float32))
         sensory_assemblies: List[str] = list(resumed_media["sensoryAssemblyIds"]) if resumed_media is not None else []
-        fingerprint_base = (image_source["sha256"] if image_source is not None else content_sha256) or hashlib.sha256(
+        exact_source = image_source if image_source is not None else mini_file_source
+        fingerprint_base = (exact_source["sha256"] if exact_source is not None else content_sha256) or hashlib.sha256(
             ("%s:%s:%s" % (kind, source_name, Path(path).name)).encode("utf-8")
         ).hexdigest()
         for target, actual_units in window_stream:
@@ -21849,7 +22564,9 @@ class AdaptiveBrain:
                             )
                             if image_cohort is not None and image_cohort.count:
                                 from .training_randomness import learning_randn_like
-                                positive = self.modalities.vision(mild_image_view(target, learning_randn_like(target)))
+                                perturbation = (mini_media_view_noise(self.modalities, target)
+                                                if mini_media else learning_randn_like(target))
+                                positive = self.modalities.vision(mild_image_view(target, perturbation))
                                 contrastive = image_contrastive_loss(embedding, positive, image_cohort.negatives)
                                 if contrastive is None:
                                     raise RuntimeError("admitted image negatives disappeared before learning")
@@ -21894,7 +22611,7 @@ class AdaptiveBrain:
                         route_target,
                     )
                     loss = loss + 0.08 * route_loss
-                    if basic_domain is None:
+                    if basic_domain is None and not mini_media:
                         stability_loss = self._stability_penalty(parameters)
                         loss = loss + stability_loss
                     if not bool(torch.isfinite(loss)):
@@ -21902,6 +22619,8 @@ class AdaptiveBrain:
                     loss.backward()
                     if basic_domain is not None:
                         media_batch.clip_grad_norm(self.config.grad_clip)
+                        window_embedding = window_embedding.detach()
+                    elif mini_media:
                         window_embedding = window_embedding.detach()
                     else:
                         self._accumulate_slow_importance(parameters)
@@ -21936,7 +22655,9 @@ class AdaptiveBrain:
                         ),
                         "Training %s modality window %d" % (kind, windows),
                     )
-            with torch.no_grad() if basic_domain is not None else nullcontext():
+            if mini_media:
+                require_mini_media_source()
+            with torch.no_grad() if basic_domain is not None or mini_media else nullcontext():
                 sensory = self._admit_sensory_embedding(
                     window_embedding,
                     kind=kind,
@@ -21961,7 +22682,7 @@ class AdaptiveBrain:
         if media_record is not None: media_record.require_decoded_prefix(media_key)
         if windows == 0:
             raise MediaDecodeError("%s contained no decodable %s" % (kind, unit))
-        if basic_domain is None:
+        if basic_domain is None and not mini_media:
             self._commit_slow_anchors(rate=0.12)
         if kind == "image":
             if self.config.image_enabled:
@@ -21972,7 +22693,9 @@ class AdaptiveBrain:
             self.modality_training[kind] += loss_count
         if paired_speech:
             self.modality_training["audio_speech_pairs"] = int(self.modality_training.get("audio_speech_pairs", 0)) + 1
-        with torch.no_grad() if basic_domain is not None else nullcontext():
+        if mini_media:
+            require_mini_media_source()
+        with torch.no_grad() if basic_domain is not None or mini_media else nullcontext():
             record_sensory = self._admit_sensory_embedding(
                 sensory_sum / float(max(1, windows)),
                 kind=kind,
@@ -24918,12 +25641,31 @@ class AdaptiveBrain:
             handle.writeframes(samples.tobytes())
         return buffer.getvalue()
 
+    def _modality_idea_cortex(self, concept_ids):
+        cortex = getattr(self, "_mini_connected_cortex", None)
+        if cortex is not None:
+            if self._mini_connected_mount.retiring:
+                raise RuntimeError("Connected Mini is still in retirement")
+            self._mini_connected_mount.require_owner()
+        return cortex
+
+    def _controller_liquid_activity(self, cortex=None):
+        if cortex is None:
+            return self.liquid_state
+        # A detached aggregate is a readout, not another recurrent owner.
+        with self.resource_policy.reserve_ram(65536 + self.config.idea_dim * 8, "Connected Mini liquid idea readout"):
+            return torch.cat([row["liquidState"] for row in cortex.temporal_activity()], dim=-1)
+
     def _modality_idea(
         self, prompt: str = "", concept_ids: Optional[Sequence[str]] = None
     ) -> torch.Tensor:
         from .concept_id_views import unique_ids
+        cortex = self._modality_idea_cortex(concept_ids)
         vector_sum = None
-        for identifier in unique_ids(concept_ids or (), self.engine_path / "state" / "concept-id-views", reserve=self.resource_policy.require_disk):
+        references = unique_ids(concept_ids or (), self.engine_path / "state" / "concept-id-views", reserve=self.resource_policy.require_disk)
+        if cortex is not None and concept_ids:
+            vector_sum, _count = self.memory._media_reference_cues(references)
+        for identifier in references if cortex is None else ():
             # Runtime action proposals carry active assembly ids. Early builds
             # looked only in the legacy concept alias and silently fell back to
             # an unrelated unprompted symbol. Resolve every neural inspection
@@ -24948,6 +25690,8 @@ class AdaptiveBrain:
         projected: Optional[torch.Tensor] = None
         if vector_sum is not None:
             cue = torch.where(vector_sum >= 0.0, torch.ones_like(vector_sum), -torch.ones_like(vector_sum))
+            if cortex is not None:
+                cue = torch.where(vector_sum == 0.0, torch.zeros_like(cue), cue)
             if self.config.vector_symbolic_memory:
                 recalled, _ = self.memory.recall_vector(
                     cue, workspace_slots=self.config.working_memory_slots
@@ -24966,7 +25710,7 @@ class AdaptiveBrain:
             working = self._active_working_memory_vector()
             if working is not None:
                 active_vectors.append(working.detach())
-            liquid = self.liquid_state.detach().to(
+            liquid = self._controller_liquid_activity(cortex).detach().to(
                 self.device, dtype=torch.float32
             )
             if bool(torch.isfinite(liquid).all()) and bool(
@@ -24982,6 +25726,12 @@ class AdaptiveBrain:
                 )
         if projected is not None:
             return projected
+        if cortex is not None:
+            with self.resource_policy.reserve_ram(65536 + self.config.vsa_dim * 8,
+                    "Connected Mini intrinsic regional idea symbols"):
+                intrinsic = torch.cat([memory.space.symbol("unprompted-imagination")
+                    for _, memory in self.memory.iter_memories()])
+                return self.idea_adapter(self._idea_model_vector(intrinsic))
         cold_start = self.memory.space.symbol("unprompted-imagination")
         return self.idea_adapter(self._idea_model_vector(cold_start))
 
@@ -24989,8 +25739,12 @@ class AdaptiveBrain:
         self, prompt: str, concept_ids: Optional[Sequence[str]]
     ) -> Dict[str, Any]:
         from .concept_id_views import unique_ids
+        cortex = self._modality_idea_cortex(concept_ids)
         resolved = 0
-        for identifier in unique_ids(concept_ids or (), self.engine_path / "state" / "concept-id-views", reserve=self.resource_policy.require_disk):
+        references = unique_ids(concept_ids or (), self.engine_path / "state" / "concept-id-views", reserve=self.resource_policy.require_disk)
+        if cortex is not None and concept_ids:
+            _cue, resolved = self.memory._media_reference_cues(references)
+        for identifier in references if cortex is None else ():
             if (
                 identifier in self.memory.assembly_vectors
                 or identifier in self.memory.idea_vectors
@@ -25006,7 +25760,7 @@ class AdaptiveBrain:
             source = "active-assemblies"
         elif self.working_memory:
             source = "active-working-memory"
-        elif bool(torch.count_nonzero(self.liquid_state.detach()).item()):
+        elif bool(torch.count_nonzero(self._controller_liquid_activity(cortex).detach()).item()):
             source = "active-liquid-state"
         else:
             source = "intrinsic-neural-cold-start"
@@ -25885,6 +26639,19 @@ class AdaptiveBrain:
         operation_id = str(operation_id).strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", operation_id):
             raise ValueError("checkpoint operation_id is invalid")
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_execution_source, require_saved_mini_execution_source
+
+            self.save()
+            checksum = self.parameter_checksum()
+            source = mini_execution_source(self, checksum)
+            metadata = (self.engine_path / "brain.json").read_bytes()
+            require_saved_mini_execution_source(json.loads(metadata), {"brainId": self.brain_id,
+                "mutable": self.mutable_state_manifest, "miniSource": source})
+            return {"format": "omni-neural-checkpoint", "formatVersion": 4, "brainId": self.brain_id,
+                "operationId": operation_id, "committed": True, "createdAt": _iso_now(),
+                "snapshotCreated": False, "parameterChecksum": checksum,
+                "metadataSha256": hashlib.sha256(metadata).hexdigest(), "miniState": source}
         from .basic_learning import basic_domain_for_brain
         if basic_domain_for_brain(self) is not None:
             self.save()
@@ -25948,12 +26715,17 @@ class AdaptiveBrain:
     def snapshot(self, label: str = "snapshot") -> Dict[str, Any]:
         self.counters["snapshots"] += 1
         self.save()
-        from .basic_learning import basic_domain_for_brain
-        basic = basic_domain_for_brain(self) is not None
-        packed = None if basic else self.export_packed_ternary()
         clean_label = SAFE_NAME.sub("-", label.strip()).strip(".-")[:48] or "snapshot"
         snapshot_id = "%s-%s" % (clean_label, uuid.uuid4().hex[:12])
         destination = self.engine_path / "snapshots" / snapshot_id
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_snapshot_transport import publish_mini_snapshot
+            result = publish_mini_snapshot(self, destination, snapshot_id=snapshot_id, label=label, created_at=_iso_now())
+            self.events.append("snapshot", result)
+            return result
+        from .basic_learning import basic_domain_for_brain
+        basic = basic_domain_for_brain(self) is not None
+        packed = None if basic else self.export_packed_ternary()
         snapshot_files(self.engine_path, destination, resource_policy=self.resource_policy)
         if not basic:
             shutil.copytree(
@@ -25999,19 +26771,16 @@ class AdaptiveBrain:
                         files_bytes += path.stat().st_size
                     except OSError:
                         pass
+        mount = getattr(self, "_mini_connected_mount", None)
+        memories = (self.memory,) if mount is None else tuple(memory for _, memory in self.memory.iter_memories())
+        routers = (self.router,) if mount is None else tuple(region.router for region in self.decoder.regions)
+        active_synapses = sum(int(router.synapses.active_synapse_count()) for router in routers)
         return {
-            "concepts": len(self.memory.concepts),
-            "ideas": len(self.memory.ideas),
-            "synapses": len(self.memory.relations)
-            + int(
-                self.router.synapses.active_synapse_count()
-            ),
-            "activeSynapses": int(
-                self.router.synapses.active_synapse_count()
-            ),
-            "plasticityEvents": int(
-                self.router.synapses.plasticity_events.item()
-            ),
+            "concepts": sum(len(memory.concepts) for memory in memories),
+            "ideas": sum(len(memory.ideas) for memory in memories),
+            "synapses": sum(len(memory.relations) for memory in memories) + active_synapses,
+            "activeSynapses": active_synapses,
+            "plasticityEvents": sum(int(router.synapses.plasticity_events.item()) for router in routers),
             "messages": int(self.conversation.summary()["messageCount"]),
             "trainingSources": len(self.training_sources),
             "replayExamples": len(self.replay),
@@ -26019,11 +26788,11 @@ class AdaptiveBrain:
             "experts": self.decoder.expert_count,
             "substrateGrowth": {
                 "cardinalityLimit": None,
-                "neurons": len(self.memory.neurons),
-                "assemblies": len(self.memory.assemblies),
-                "synapses": len(self.memory.synapses),
-                "growthEvents": self.memory.growth_events,
-                "growthPauses": self.memory.growth_pauses,
+                "neurons": sum(len(memory.neurons) for memory in memories),
+                "assemblies": sum(len(memory.assemblies) for memory in memories),
+                "synapses": sum(len(memory.synapses) for memory in memories),
+                "growthEvents": sum(memory.growth_events for memory in memories),
+                "growthPauses": sum(memory.growth_pauses for memory in memories),
                 "paused": self.growth_pause is not None,
             },
             "modalityTraining": dict(self.modality_training),
@@ -26034,6 +26803,9 @@ class AdaptiveBrain:
         }
 
     def summary(self) -> Dict[str, Any]:
+        mini_connected_mount = getattr(self, "_mini_connected_mount", None)
+        if mini_connected_mount is not None:
+            return mini_connected_mount.summary()
         checksum = self.parameter_checksum()
         accounting = self.parameter_accounting()
         return {
@@ -26066,12 +26838,76 @@ class AdaptiveBrain:
         return result
 
     def update_config(self, raw: Dict[str, Any], *, persist_if_unchanged: bool = True, include_summary: bool = True) -> Dict[str, Any]:
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_adoption import MOUNT_ONLY
+            raise ValueError(MOUNT_ONLY)
+        mini_resize = getattr(self, "_mini_native_host", None) is not None and (
+            raw.get("contextWindowTokens", self.config.max_seq_len) != self.config.max_seq_len
+            or raw.get("workingMemoryMode", self.config.working_memory_mode) != self.config.working_memory_mode)
+        if not mini_resize:
+            return self._update_runtime_config(raw, persist_if_unchanged=persist_if_unchanged, include_summary=include_summary)
+
+        from .mini_adaptive_application import configure_mini_decoder_context
+        from .root_metadata_publication import observe_root_metadata_publication
+        previous = vars(self.config).copy()
+        previous_training_limit = self._runtime_training_max_seq_len
+        previous_storage_rate = self.resource_policy.storage_bytes_per_second
+        with observe_root_metadata_publication(self, lambda _proof: None) as commit:
+            try:
+                return self._update_runtime_config(raw, persist_if_unchanged=persist_if_unchanged,
+                                                   include_summary=include_summary)
+            except BaseException:
+                if commit.fate() not in {"selected", "unknown"} and (
+                        vars(self.config) != previous or self.decoder.config.max_seq_len != previous["max_seq_len"]):
+                    try:
+                        vars(self.config).update(previous)
+                        self._runtime_training_max_seq_len = previous_training_limit
+                        self.resource_policy.storage_bytes_per_second = previous_storage_rate
+                        configure_mini_decoder_context(self.decoder, previous["max_seq_len"])
+                        self._configure_working_attention_resources()
+                        self.core_pager.refresh_budget(force=True)
+                    except BaseException:
+                        self._native_execution_restore_required = True
+                        raise
+                raise
+
+    def _update_runtime_config(self, raw: Dict[str, Any], *, persist_if_unchanged: bool,
+                               include_summary: bool) -> Dict[str, Any]:
         """Apply runtime context/RAM/storage without altering learned shape.
 
         Device Auto/Extended item estimates are advisory; the persisted latent
         table and original/current native descriptor hashes remain unchanged.
         Learned growth must use an isolated validated architecture operation.
         """
+
+        mini_native = getattr(self, "_mini_native_host", None) is not None
+        if mini_native:
+            from .mini_application_checkpoint import mini_context_occupancy
+            from .mini_native_architecture import require_mini_working_memory_selection
+            from .mini_primary_kv_load_authority import requests_primary_kv
+
+            mode = raw.get("workingMemoryMode", self.config.working_memory_mode)
+            extended = raw.get("extendedWorkingMemory", self.config.extended_working_memory)
+            spill = raw.get("contextOffloadBudgetBytes", self.config.working_attention_scratch_budget_bytes)
+            primary_kv = getattr(self, "_mini_primary_kv_owner", None)
+            if primary_kv is not None:
+                primary_kv.require_settings(self, raw)
+            elif requests_primary_kv(raw):
+                raise ValueError("Mini spill settings require Unload and a reviewed primary KV Load")
+            require_mini_working_memory_selection(mode, extended,
+                memory_offload_bytes=raw.get("memoryOffloadBytes", self.config.memory_offload_bytes),
+                context_offload_bytes=spill, device_resources=raw.get("deviceResources", self.config.device_resource_settings),
+                allow_primary_kv=primary_kv is not None)
+            if extended and spill is None:
+                raw = {**raw, "contextOffloadBudgetBytes": 0}
+            if "workingMemorySlots" in raw and (type(raw["workingMemorySlots"]) is not int
+                    or raw["workingMemorySlots"] != self.config.working_memory_slots):
+                raise ValueError("Mini runtime settings cannot resize learned working memory")
+            if "contextWindowTokens" in raw:
+                tokens = raw["contextWindowTokens"]
+                minimum = max(8, mini_context_occupancy(self.recent_token_context, self.current_context))
+                if type(tokens) is not int or not minimum <= tokens <= (1 << 53) - 1:
+                    raise ValueError("Mini context capacity is invalid or below retained context occupancy")
 
         policy_fields = {"workingMemoryMode": "working_memory_mode", "contextWindowTokens": "max_seq_len",
             "deviceResources": "device_resource_settings", "storagePoolBytes": "storage_pool_bytes",
@@ -26082,6 +26918,11 @@ class AdaptiveBrain:
             requested_share = float(raw.get("systemRamSharePercent", self.config.system_ram_share_percent)) if raw.get(
                 "systemRamMode", "manual" if self.config.system_ram_share_percent else "auto") == "manual" else 0.0
             policy_change = policy_change or requested_share != self.config.system_ram_share_percent
+            if mini_native and requested_share != self.config.system_ram_share_percent:
+                raise ValueError("Mini RAM changes require a reviewed cold Load")
+        if mini_native and any(key in raw and raw[key] != getattr(self.config, policy_fields[key])
+                               for key in ("deviceResources", "storagePoolBytes")):
+            raise ValueError("Mini resource ownership changes require a reviewed cold Load")
         activity = getattr(self, "working_attention_pager", None)
         if policy_change and (activity is not None and activity.status().get("livePages", 0)
                               or self.core_pager.status().get("pinnedOwners", 0)):
@@ -26166,13 +27007,14 @@ class AdaptiveBrain:
                 # be rebuilt without changing any learned parameter or
                 # optimizer moment. They grow lazily from actual tokens rather
                 # than allocating the selected maximum window here.
-                try:
+                if mini_native:
+                    from .mini_adaptive_application import configure_mini_decoder_context
+                    configure_mini_decoder_context(self.decoder, next_context_tokens)
+                else:
                     for block in self.decoder.blocks:
                         block.attention.rotary.configure_max_seq_len(
                             next_context_tokens
                         )
-                except Exception:
-                    raise
                 self.config.max_seq_len = next_context_tokens
                 if (
                     self._runtime_training_max_seq_len
@@ -26188,18 +27030,19 @@ class AdaptiveBrain:
                         max(2, self._runtime_training_max_seq_len),
                         next_context_tokens,
                     )
-                before_tokens = len(self.recent_token_context)
-                self.recent_token_context = self._recent_token_activity().fit_capacity(
-                    self.recent_token_context,
-                    next_context_tokens,
-                    human_id=self.tokenizer.human_id,
-                    brain_id=self.tokenizer.brain_id,
-                    eos_id=self.tokenizer.eos_id,
-                )
-                self.counters["context_token_evictions"] += (
-                    before_tokens - len(self.recent_token_context)
-                )
-                self._sync_recent_dialogue_counts()
+                if not mini_native:
+                    before_tokens = len(self.recent_token_context)
+                    self.recent_token_context = self._recent_token_activity().fit_capacity(
+                        self.recent_token_context,
+                        next_context_tokens,
+                        human_id=self.tokenizer.human_id,
+                        brain_id=self.tokenizer.brain_id,
+                        eos_id=self.tokenizer.eos_id,
+                    )
+                    self.counters["context_token_evictions"] += (
+                        before_tokens - len(self.recent_token_context)
+                    )
+                    self._sync_recent_dialogue_counts()
                 changed.append("max_seq_len")
         for attribute, key in (
             ("online_learning", "onlineLearning"),
@@ -26302,8 +27145,15 @@ class AdaptiveBrain:
         self.config.liquid_dynamics = True
         self.config.vector_symbolic_memory = True
         self.config.memory_injection = "working-memory"
-        self.config.validate()
-        if any(
+        if mini_native:
+            self.config._validate_contents(_selected_mini_build=True)
+        else:
+            self.config.validate()
+        if mini_native:
+            # The exact owner remains attached to its original ResourcePolicy.
+            # Measurements and activity sizing are not new quota authority.
+            self.resource_policy.storage_bytes_per_second = self.config.storage_bytes_per_second
+        elif any(
             value in changed
             for value in {
                 "system_ram_share_percent",

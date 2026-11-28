@@ -115,6 +115,8 @@ class WorkerMcpSampling:
                     elif live:
                         raise ValueError("busy chat sampling requires its trusted originating turn")
                 with self._mcp_sampling_lock:
+                    if getattr(brain, "_mini_connected_mount", None) is not None and self.brains.get(approved.brain_id) is not brain:
+                        raise ValueError("Connected Mini released this native sampling owner before admission")
                     prior = self._mcp_sampling_records.get((approved.brain_id, approved.request_id))
                     if prior is not None:
                         if prior.input_sha256 != approved.input_sha256:

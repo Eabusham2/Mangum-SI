@@ -5,13 +5,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { IPC } from "../shared/ipc";
-import type { DesktopUpdateCandidate, DesktopUpdateMode, DesktopUpdateService, PreparedDesktopUpdate } from "./desktopUpdates";
+import { isPortableWorkspaceUpdateMode, type DesktopUpdateCandidate, type DesktopUpdateMode, type DesktopUpdateService, type PreparedDesktopUpdate } from "./desktopUpdates";
 import { prepareWindowsPortableUpdate } from "./desktopUpdateWindowsPortable";
 import { preparePosixDesktopUpdate } from "./desktopUpdatePosix";
 
 export function desktopUpdateMode(input: { packaged: boolean; platform: string; executable: string; portableWorkspace: boolean; appImage?: string }): DesktopUpdateMode | undefined {
   if (!input.packaged) return;
-  if (input.platform === "darwin") return "mac";
+  // Marked POSIX workspaces use a separate sealed-runtime transaction.
+  if (input.platform === "darwin") return input.portableWorkspace ? "mac-portable-workspace" : "mac";
   if (input.platform === "win32") {
     if (input.portableWorkspace) return "windows-portable";
     // The same Electron binary ships in the ZIP and NSIS. Only the installer
@@ -23,6 +24,7 @@ export function desktopUpdateMode(input: { packaged: boolean; platform: string; 
     return "windows-portable";
   }
   if (input.platform === "linux") {
+    if (input.portableWorkspace) return "linux-portable-workspace";
     if (input.appImage && isAbsolute(input.appImage)) return "linux-appimage";
     if (input.executable.startsWith(`${sep}opt${sep}Omni AGI Studio${sep}`)) return "linux-managed";
     if (input.executable.startsWith(`${sep}run${sep}media${sep}`)) return "linux-portable";
@@ -65,8 +67,16 @@ export async function assertDesktopUpdateKeepsSavedData(mode: DesktopUpdateMode,
 export async function prepareDesktopUpdateInstall(candidate: DesktopUpdateCandidate, archive: string, host: {
   executable: string; resources: string; parentPid: number; appImage?: string;
   protectedRoots?: readonly string[];
+  sealedPortableWorkspace?: boolean;
+  prepareSealedRuntime?(candidate: DesktopUpdateCandidate, archive: string): Promise<PreparedDesktopUpdate>;
   openPackage(path: string): Promise<string>;
 }): Promise<PreparedDesktopUpdate> {
+  if (host.sealedPortableWorkspace && isPortableWorkspaceUpdateMode(candidate.mode) && host.prepareSealedRuntime) {
+    return host.prepareSealedRuntime(candidate, archive);
+  }
+  if (host.sealedPortableWorkspace || isPortableWorkspaceUpdateMode(candidate.mode)) {
+    throw new Error("A sealed portable workspace cannot use this update method.");
+  }
   const helpers = join(host.resources, "tools");
   const input = { archive, executable: host.executable, version: candidate.version, arch: candidate.arch, parentPid: host.parentPid };
   if (host.protectedRoots?.length) await assertDesktopUpdateKeepsSavedData(candidate.mode, host.executable, host.protectedRoots);
@@ -108,9 +118,10 @@ export function registerDesktopUpdatesIpc(input: { ipc: Pick<IpcMain, "handle" |
     [channels.get]: () => input.service.get(),
     [channels.check]: () => input.service.check(),
     [channels.download]: () => input.service.download(),
+    [channels.savePackage]: () => input.service.savePackage(),
     [channels.install]: async () => {
       const state = input.service.get();
-      if (state.phase !== "ready" || !await input.confirmInstall(state)) return input.service.get();
+      if (state.phase !== "ready" || state.portablePackage && !state.portableInPlace || !await input.confirmInstall(state)) return input.service.get();
       return input.service.install();
     },
     [channels.setAutomatic]: (enabled: unknown) => {

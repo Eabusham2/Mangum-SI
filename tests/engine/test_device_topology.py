@@ -63,6 +63,20 @@ class DeviceTopologyTests(unittest.TestCase):
         self.assertFalse(npu["nativeComputeSupported"])
         self.assertIn("unverified", npu["unavailableReason"])
 
+    def test_rocm_projection_marks_only_a_measured_stable_gpu_and_preserves_shared_ram(self):
+        module = fake_torch(mps=False)
+        module.version = SimpleNamespace(hip="7.2", cuda=None)
+        module.cuda.get_device_properties.side_effect = [
+            SimpleNamespace(pci_bus_id="0000:39:00.0", name="AMD APU", is_integrated=True),
+            SimpleNamespace(name="Unidentified AMD GPU", is_integrated=False),
+        ]
+        value = self.collect(module)
+        entries = {entry["id"]: entry for entry in value["devices"]}
+        self.assertTrue(entries["cuda:0000:39:00.0"]["miniRocmProjection"])
+        self.assertEqual(entries["cuda:0000:39:00.0"]["memoryGroupId"], "ram:system")
+        self.assertNotIn("miniRocmProjection", entries["cuda:1"])
+        module.empty.assert_not_called()
+
     def test_probe_payload_follows_budget_and_every_gpu_copy_rechecks_free_memory(self):
         module = fake_torch(mps=False)
         ticks = itertools.count(step=1000)

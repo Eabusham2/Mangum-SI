@@ -1,8 +1,20 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { chatInputCapacity, cleanChatInput, utf8InputTokenCount } from "../src/shared/chatInput";
+import { chatInputHash, receivedChatInput } from "../src/main/chatInputReceipt";
 
 describe("user chat input admission", () => {
+  it("accepts the complete originally selected Mini regional receipt, never a generic empty afterimage", () => {
+    const expected = { turnId: "joined-turn", input: "hi", miniRegionIds: ["mini-region-0", "mini-region-1"] };
+    const admissions = expected.miniRegionIds.map(regionId => ({ regionId, assemblyId: `${regionId}/${"a".repeat(24)}` }));
+    const receipt = { committed: true, turnId: expected.turnId, inputSha256: chatInputHash(expected.input),
+      humanMessageId: "observed-human", afterimageId: "", createdAt: "2026-11-26T12:00:00Z", attentionEpoch: 0,
+      miniRegionalAdmissions: admissions };
+    expect(receivedChatInput(receipt, expected).inputReceipt.miniRegionalAdmissions).toEqual(admissions);
+    expect(() => receivedChatInput(receipt, { turnId: expected.turnId, input: expected.input })).toThrow(/durable task\/turn binding/);
+    expect(() => receivedChatInput({ ...receipt, miniRegionalAdmissions: [admissions[0]] }, expected)).toThrow(/durable task\/turn binding/);
+    expect(() => receivedChatInput({ ...receipt, miniRegionalAdmissions: [...admissions].reverse() }, expected)).toThrow(/durable task\/turn binding/);
+  });
   it("preserves full Unicode text above the removed 100,000-character ceiling", () => {
     const text = "ordinary experience مرحبا ".repeat(6_000);
     expect(text.length).toBeGreaterThan(100_000);

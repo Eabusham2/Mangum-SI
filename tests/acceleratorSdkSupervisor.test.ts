@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EngineSupervisor, type EngineSupervisorOptions } from "../src/main/engineSupervisor";
 import { EngineSupervisorPool } from "../src/main/engineSupervisorPool";
 import type { AcceleratorSdkBackend, PreparedAcceleratorSdk } from "../src/main/acceleratorSdkProvisioner";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 type InertLaunch = {
   spawnCandidate(candidate: { command: string; prefix: string[] }, worker: string | undefined, direct: boolean): Promise<void>;
@@ -31,6 +34,28 @@ describe("explicit unloaded accelerator SDK launch", () => {
     expect(await engine.start()).toBe(true);
     expect(prepare).not.toHaveBeenCalled();
     expect(launch).toHaveBeenCalledWith({ command: "/fixture/normal-python", prefix: [] }, expect.stringMatching(/engine\/worker\.py$/), false);
+  });
+
+  it.each(["rocm", "xpu", "lpu", "graphnpu"])("uses configured %s Python before the bundled CPU worker, outside packaged verification", async backend => {
+    vi.stubEnv("OMNI_TORCH_ACCELERATOR_BACKEND", backend);
+    const resourcesPath = mkdtempSync(join(tmpdir(), "omni-runtime-candidate-"));
+    try {
+      const root = join(resourcesPath, "engine-runtime");
+      const executable = join(root, process.platform === "win32" ? "omni-engine.exe" : "omni-engine");
+      mkdirSync(root);
+      writeFileSync(executable, "inert runtime fixture");
+      const { engine, launch } = inert({ resourcesPath });
+      expect(await engine.start()).toBe(true);
+      expect(launch.mock.calls[0]).toEqual([{ command: "/fixture/normal-python", prefix: [] }, expect.stringMatching(/engine[\\/]worker\.py$/), false]);
+
+      vi.stubEnv("OMNI_PACKAGED_ENGINE_REQUIRED", "1");
+      const check = inert({ resourcesPath });
+      expect(await check.engine.start()).toBe(true);
+      expect(check.launch.mock.calls[0]?.[0]).toEqual({ command: executable, prefix: [] });
+      expect(check.launch.mock.calls[0]?.[2]).toBe(true);
+    } finally {
+      rmSync(resourcesPath, { recursive: true, force: true });
+    }
   });
 
   it("launches exactly the selected dependency-qualified NPU worker with the same engine source", async () => {
