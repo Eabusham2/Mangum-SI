@@ -26,8 +26,11 @@ describe("ToolExecutor unified optional-review authority", () => {
     level = "full"; revision = 1; ownerConfiguration = reviewTestConfiguration(); permissionsChanged = undefined;
     service = { repository: { brainDirectory: () => directory },
       listToolPermissions: vi.fn(async () => [{ toolId: "fixture.tool", label: "Fixture", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
+        { toolId: "user.vault", label: "Vault", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
+        { toolId: "system.files", label: "Files", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
         { toolId: "brain.weights", label: "Weight editing", level, revision, updatedAt: "2026-10-13T12:00:00Z" },
-        { toolId: "plugin.fixture.inspect", label: "Fixture plugin", level: "full", revision: 1, updatedAt: "2026-10-13T12:00:00Z" }]),
+        { toolId: "plugin.fixture.inspect", label: "Fixture plugin", level: "full", revision: 1, updatedAt: "2026-10-13T12:00:00Z" },
+        { toolId: "utility.calculate", label: "Offline calculator", level, revision, updatedAt: "2026-10-13T12:00:00Z" }]),
       authorizeInlineImagination: vi.fn(async () => undefined), queueCompletedToolExecution: vi.fn(async () => undefined),
       onToolPermissionChanged: (listener: typeof permissionsChanged) => { permissionsChanged = listener; }
     } as unknown as BrainService;
@@ -120,6 +123,89 @@ describe("ToolExecutor unified optional-review authority", () => {
     expect(pending.actionReview).toMatchObject({ verdict: "ask", proposedInvocation: outer, resolvedInvocation: nested });
     expect((await executor.execute({ ...outer, approvalToken: pending.approvalToken })).state).toBe("complete");
     expect(dispatch.mock.calls[0]?.[0]).toEqual(nested);
+  });
+
+  it("fails a stale companion approval instead of falling through to newly Full policy", async () => {
+    const nested: ToolInvocation = { brainId, toolId: "utility.calculate", action: "evaluate", arguments: { expression: "2 * 3" } };
+    const outer: ToolInvocation = { brainId, toolId: "plugin.fixture.inspect", action: "run", arguments: { input: 2 } };
+    const resolved: PluginResolvedInvocation = { pluginId: "fixture", pluginName: "Fixture", contentSha256: "a".repeat(64),
+      catalogRevision: 1, instanceRevision: 1, outerToolId: outer.toolId, outerAction: outer.action, nested,
+      nestedArgumentsSha256: createHash("sha256").update(JSON.stringify(nested.arguments)).digest("hex"), capability: { toolId: nested.toolId, action: nested.action } };
+    executor = makeExecutor({ resolve: async () => resolved });
+    const origin = { revision: "paired-test", signal: new AbortController().signal, assertCurrent: async () => undefined };
+    const context = { actionEventId: "event-one", chatTurnId: "turn-one" };
+    level = "ask";
+    const original = await executor.execute(outer, undefined, "turn-one", undefined, context);
+    expect(original.state).toBe("approval-required");
+    const approved = await executor.execute({ ...outer, approvalToken: original.approvalToken }, undefined, "turn-one", undefined,
+      { ...context, originAuthority: origin, exactCompanionApproval: "offline-plugin" });
+    expect(approved.state).toBe("complete");
+    expect(dispatch).toHaveBeenCalledOnce();
+    dispatch.mockClear();
+    const second = await executor.execute(outer, undefined, "turn-one", undefined, context);
+    level = "full"; revision += 1;
+    const rejected = await executor.execute({ ...outer, approvalToken: second.approvalToken }, undefined, "turn-one", undefined,
+      { ...context, originAuthority: origin, exactCompanionApproval: "offline-plugin" });
+    expect(rejected.state).toBe("failed");
+    expect(rejected.error).toMatch(/approval.*changed/i);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch an ordinary companion approval after permission changed", async () => {
+    executor = makeExecutor();
+    const origin = { revision: "paired-direct-test", signal: new AbortController().signal, assertCurrent: async () => undefined };
+    const context = { actionEventId: "event-one", chatTurnId: "turn-one" };
+    level = "ask";
+    const pending = await executor.execute(proposal, undefined, "turn-one", undefined, context);
+    expect(pending.state).toBe("approval-required");
+    level = "full"; revision += 1;
+    const rejected = await executor.execute({ ...proposal, approvalToken: pending.approvalToken }, undefined, "turn-one", undefined,
+      { ...context, originAuthority: origin, exactCompanionApproval: "direct" });
+    expect(rejected).toMatchObject({ state: "failed", error: expect.stringMatching(/approval.*changed/i) });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("retains an ordinary companion pairing across an asynchronous tool handoff", async () => {
+    const lifetime = new AbortController();
+    let current = true;
+    const origin = { revision: "paired-handoff-test", signal: lifetime.signal, assertCurrent: async () => {
+      if (!current) throw new Error("The original pairing was retired.");
+    } };
+    const context = { actionEventId: "event-one", chatTurnId: "turn-one" };
+    level = "ask";
+    const approve = (approvalToken: string) => executor.execute({ ...proposal, approvalToken }, undefined, "turn-one", undefined,
+      { ...context, originAuthority: origin, exactCompanionApproval: "direct" });
+    const ordinary = await executor.execute(proposal, undefined, "turn-one", undefined, context);
+    expect((await approve(ordinary.approvalToken!)).state).toBe("complete");
+    expect(dispatch).toHaveBeenCalledOnce();
+    dispatch.mockClear();
+    const pending = await executor.execute(proposal, undefined, "turn-one", undefined, context);
+    vi.mocked(service.authorizeInlineImagination).mockImplementationOnce(async () => { current = false; });
+    expect(await approve(pending.approvalToken!)).toMatchObject({ state: "failed", error: expect.stringMatching(/pairing.*retired/i) });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("rechecks both current capabilities and only dispatches the reviewed connected read", async () => {
+    const read = { ...proposal, toolId: "user.vault", action: "read", arguments: { path: "fixture.md" } };
+    const context = { actionEventId: "event-one", chatTurnId: "turn-one" };
+    const origin = { revision: "paired-connected-read", signal: new AbortController().signal, assertCurrent: async () => undefined };
+    const approve = (action: ToolInvocation, approvalToken: string) => executor.execute({ ...action, approvalToken }, undefined, "turn-one", undefined,
+      { ...context, originAuthority: origin, exactCompanionApproval: "connected-read" });
+    level = "ask";
+    const pending = await executor.execute(read, undefined, "turn-one", undefined, context);
+    expect(pending.output).toMatchObject({ kind: "connected-app-access" });
+    expect((await approve(read, pending.approvalToken!)).state).toBe("complete");
+    expect(dispatch).toHaveBeenCalledOnce();
+    dispatch.mockClear();
+    const stale = await executor.execute(read, undefined, "turn-one", undefined, context);
+    const list = vi.mocked(service.listToolPermissions), original = list.getMockImplementation()!;
+    list.mockImplementation(async (...args) => (await original(...args)).map(permission =>
+      permission.toolId === "system.files" ? { ...permission, revision: (permission.revision ?? 0) + 1 } : permission));
+    expect((await approve(read, stale.approvalToken!)).state).toBe("failed");
+    expect(dispatch).not.toHaveBeenCalled();
+    const pendingWrite = await executor.execute({ ...read, action: "write" }, undefined, "turn-one", undefined, context);
+    expect((await approve({ ...read, action: "write" }, pendingWrite.approvalToken!)).state).toBe("failed");
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("bounds Stop during review and retires a pending review token without dispatch", async () => {

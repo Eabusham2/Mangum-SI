@@ -85,15 +85,13 @@ describe("autonomous whole-task practice protocol without an engine", () => {
 
 describe("model-chosen practice keeps the existing detached native service", () => {
   it("routes an organic evolve action to permissioned native tools, not a nested direct writer", async () => {
-    const controller = Object.create(ChatActionController.prototype) as ChatActionController;
     const execute = vi.fn(async (invocation: ToolInvocation) => ({ id: "tool-result", state: "complete", invocation,
       output: { format: "omni-native-candidate-tool-job", state: "queued" } }) as unknown as ToolExecutionResult);
     const direct = vi.fn(async () => { throw new Error("Nested synchronous evolution is forbidden"); });
-    const privateController = controller as unknown as { service: object; tools: { execute: typeof execute }; evolution: { start: typeof direct };
-      actionChatTurns: WeakMap<ActionEvent, string>; rememberPendingApprovedAction(): void;
+    type Dependencies = ConstructorParameters<typeof ChatActionController>;
+    const controller = new ChatActionController({} as Dependencies[0], { execute, cancel: () => 0 }, { start: direct });
+    const privateController = controller as unknown as { actionChatTurns: WeakMap<ActionEvent, string>;
       executeAction(event: ActionEvent, update: (event: ActionEvent) => void, requestId?: string): Promise<unknown> };
-    Object.assign(privateController, { service: {}, tools: { execute }, evolution: { start: direct },
-      actionChatTurns: new WeakMap(), rememberPendingApprovedAction: () => undefined });
     const event = { id: "event", brainId: base.brainId, neuralActionId: "native-action", state: "queued",
       action: { kind: "evolve", source: "organic", arguments: { objective: base.objective, candidateKind: "neural", practice: true, assemblyIds: [1] } } } as unknown as ActionEvent;
     privateController.actionChatTurns.set(event, "exact-turn");

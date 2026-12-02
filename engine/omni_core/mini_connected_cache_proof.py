@@ -6,7 +6,7 @@ from math import prod
 import torch
 
 from .working_attention_paging import (PagedTensorSequence, SavedActivityTensor, WorkingAttentionPager,
-    _ActivityPage, attention_tile_bytes)
+    _ActivityPage, _ActivitySpill, attention_tile_bytes)
 
 
 _MAX_PAGES = 4096
@@ -74,15 +74,32 @@ def _append_page_cost(attention, root, heads, width, page_count, limit, tail):
     return phase, page_count, next_pages, q, k, key_tiles, min(next_pages * limit, key_tiles * k)
 
 
-def _owned_page(pager, identifier, seen, *, retained):
+def _owned_page(pager, identifier, seen, *, retained, allow_cold):
     page = pager._pages.get(identifier) if type(identifier) is str else None
-    if (type(page) is not _ActivityPage or identifier in seen or identifier not in pager._hot
+    if (type(page) is not _ActivityPage or identifier in seen
             or page.identifier != identifier or page.references != 1 or page.retiring or page.retire_unreturned
-            or page.unlink_confirmed or page.path is not None or page.backing is not None or page.quota_lease is not None
+            or page.unlink_confirmed
             or page.capacity is not None or page.split_predecessor is not None or page.retained_context is not retained
             or page.dtype is not torch.float32 or page.size != 4 * prod(page.shape)):
-        raise ValueError("Connected Mini append needs mutually exclusive resident CPU cache pages")
-    _tensor(page.tensor, page.shape)
+        raise ValueError("Connected Mini append needs mutually exclusive ordinary CPU cache pages")
+    if page.tensor is not None:
+        if identifier not in pager._hot or page.path is not None or page.backing is not None or page.quota_lease is not None:
+            raise ValueError("Connected Mini hot page has competing spill ownership")
+        _tensor(page.tensor, page.shape)
+    else:
+        from .drive_pool import PlacedSpillLease
+        from .shared_resource_ledger import SharedAllocationLease
+        backing, lease = page.backing, page.quota_lease
+        if (not retained or not allow_cold or identifier in pager._hot or type(backing) is not _ActivitySpill
+                or type(lease) is not PlacedSpillLease or backing.quota is not lease or not backing.finished or not backing.held
+                or backing.descriptor is not None or not lease.allocated or not lease._held
+                or type(lease.quota) is not SharedAllocationLease or backing.native_lease is not lease.quota
+                or lease.quota.ledger is not pager.resource_policy._shared_ledger_instance
+                or lease.quota.kind != "spill" or not lease.quota.allocated or not lease.quota._held or lease.quota._path != page.path
+                or page.path != lease.path or page.path != backing.receipt.path or backing.receipt.size != page.size
+                or backing.receipt.unlinked or type(page.digest) is not str or len(page.digest) != 64
+                or type(page.allocated_size) is not int or page.allocated_size < page.size):
+            raise ValueError("Connected Mini cold page needs its original committed drive lease")
     seen.add(identifier)
     return page
 
@@ -91,7 +108,8 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
     """Return (bounded demand class, optional exact bytes receipt), retaining no pages.
 
     The original decoder's root or the originating leaf pager may own each
-    view. Competing owners, cold or placed data and unsettled cleanup refuse.
+    view. Only committed cold KV on its original selected leaf drive qualifies.
+    Competing owners, unreturned files and other placed data still refuse.
     The caller separately owns its cursor, cue, source signature and sampler.
     """
     from .connected_regions import _ConnectedInferenceCache
@@ -113,22 +131,25 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
     reserve = (policy.reserve_ram(65536 + 768 * (page_cap + view_count),
         "Connected Mini private exact append page proof", _optional_coalesced=True) if contents else nullcontext())
     with reserve, ExitStack() as locks:
-        # A coherent cohort census, not a sequence of independent, racy
-        # per-pager snapshots. No allocator callback while these locks hold.
+        # A coherent cohort census, not a sequence of independent snapshots.
+        # Cold proofs check existing leases without making new reservations.
         for pager in sorted(pagers, key=id):
             locks.enter_context(pager._state_lock)
         if (sum(len(pager._pages) for pager in pagers) > page_cap or any(
                 pager._closed or pager._closing or pager._pressure_migration_active or pager._cold_reclaim_active
                 or pager._migration_pins or pager._fixed_read_pins or pager._fixed_write_pins
                 or pager._deferred_activity_readers is not None or pager._cold_unreturned_pages
-                or pager._allocated_spill_bytes or pager._spill_bytes or pager._owned_spill_leases
+                or pager._owned_spill_leases
                 or pager._device_resident_bytes or pager._retained_context_pools for pager in pagers)):
-            raise ValueError("Connected Mini append cannot borrow spilled, competing or unsettled pager state")
-        if contents and sum(pager._resident_bytes for pager in pagers) > _MAX_PROOF_BYTES:
+            raise ValueError("Connected Mini append cannot borrow competing or unsettled pager state")
+        if contents and sum(pager._resident_bytes + pager._spill_bytes for pager in pagers) > _MAX_PROOF_BYTES:
             raise ValueError("Connected Mini cache exceeds the bounded exact byte proof")
         root, slots = pagers[0], {pager: index for index, pager in enumerate(pagers)}
         seen = [set() for _ in pagers]
         headroom = [0] * len(pagers)
+        max_append = [0] * len(pagers)
+        placed = tuple(index > 0 and pager.retained_kv_storage_placement == "selected-drives"
+            and getattr(policy, "_retained_kv_drive_placement", False) is True for index, pager in enumerate(pagers))
 
         def inventory(value, leaf, *, retained):
             pager = value.pager
@@ -138,8 +159,20 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
                     or not 1 <= len(value.pages) <= page_cap):
                 raise ValueError("Connected Mini cache view has changed its exact root or leaf owner")
             slot = slots[pager]
-            pages = tuple(_owned_page(pager, identifier, seen[slot], retained=retained) for identifier in value.pages)
-            bits = tuple(page[1:] for page in pager.content_signatures(value.pages)) if contents else None
+            pages = tuple(_owned_page(pager, identifier, seen[slot], retained=retained,
+                allow_cold=pager is leaf and placed[slot]) for identifier in value.pages)
+            bits = None
+            if contents:
+                cold = tuple(page for page in pages if page.tensor is None)
+                for page in cold:
+                    pager._activity_file_binding(page)
+                    if not page.backing.receipt.current():
+                        raise ValueError("Connected Mini cold page lost its original file")
+                bits = tuple(page[1:] for page in pager.content_signatures(value.pages))
+                for page in cold:
+                    pager._activity_file_binding(page)
+                    if not page.backing.receipt.current():
+                        raise ValueError("Connected Mini cold page changed during proof")
             return slot, pages, bits
 
         classes, proofs = [], []
@@ -180,7 +213,7 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
                 row_shape = (1, heads, head_dim)
                 row_bytes = 4 * prod(row_shape)
                 shape = (1, heads, cache.length, head_dim)
-                geometry = None
+                geometry, placement = None, []
                 for value in (pair.key, pair.value):
                     if (value._has_split_layout or value._fixed_writer or type(value._fixed_tail) is not bool
                             or getattr(value, "_split_readers", 0) or getattr(value, "_unretired_staged", None)
@@ -209,8 +242,10 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
                         raise ValueError("Connected Mini K/V do not share their exact resident append class")
                     geometry = cost
                     headroom[slot] += limit * row_bytes
+                    max_append[slot] = max(max_append[slot], limit * row_bytes)
+                    placement.append(tuple(page.tensor is None for page in pages))
                     if contents: pair_bits.append((shape, tuple(value.ends), bits))
-                pair_shapes.append(geometry)
+                pair_shapes.append((geometry, tuple(placement)))
             temporal = cache.temporal[index]
             if type(temporal) is not tuple or len(temporal) != 3:
                 raise ValueError("Connected Mini cache lost its exact regional recurrence")
@@ -222,9 +257,24 @@ def connected_cached_receipt(decoder, cache, *, contents=False):
             else:
                 for value, shape in zip(activities, shapes, strict=True): _tensor(value, shape)
             classes.append((tuple(chunk_shapes), tuple(pair_shapes), shapes))
-        if any(len(owned) != len(pager._pages) or len(owned) != len(pager._hot) for owned, pager in zip(seen, pagers, strict=True)):
-            raise ValueError("Connected Mini append cannot borrow unrelated live cache pages")
-        appendable = (cache.length < decoder.config.max_seq_len and all(
-            pager.resident_budget_bytes - pager._resident_bytes >= extra for pager, extra in zip(pagers, headroom, strict=True)))
+        def fits_append(slot, pager):
+            if len(seen[slot]) != len(pager._pages):
+                raise ValueError("Connected Mini append cannot borrow unrelated cache pages")
+            cold = tuple(page for page in pager._pages.values() if page.tensor is None)
+            if (len(pager._hot) + len(cold) != len(seen[slot])
+                    or sum(page.size for page in cold) != pager._spill_bytes
+                    or sum(page.allocated_size for page in cold) != pager._allocated_spill_bytes):
+                raise ValueError("Connected Mini append lost its exact resident and cold page accounting")
+            if pager.resident_budget_bytes - pager._resident_bytes >= headroom[slot]:
+                return True
+            # Only a hint: the decoder still sizes, allocates and verifies each
+            # authorized extent. Projection neither creates nor borrows it.
+            protected_hot = sum(page.size for page in pager._pages.values()
+                if page.tensor is not None and not page.retained_context)
+            return (placed[slot] and pager.resident_budget_bytes - protected_hot >= max_append[slot]
+                and pager.scratch_budget_bytes - pager._allocated_spill_bytes >= max_append[slot])
+
+        fit = tuple(fits_append(slot, pager) for slot, pager in enumerate(pagers))
+        appendable = cache.length < decoder.config.max_seq_len and all(fit)
         demand = (tuple(len(owned) for owned in seen), tuple(headroom), tuple(classes)) if appendable else None
         return demand, (cache.length, tuple(proofs)) if contents else None

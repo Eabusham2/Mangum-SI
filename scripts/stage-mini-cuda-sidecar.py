@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import sys
+import sysconfig
 import tarfile
 import tempfile
 from urllib.request import urlopen
@@ -54,6 +55,20 @@ WINDOWS_ARM64_SPARK_ARTIFACTS = (
     ("cuda_cudart-windows-x86_64-13.4.92-archive.zip", 2737397,
      "621a70c4778287b1abf8c27c61b841d797fda2aeff01033374dd19624bcfa249"),
 )
+# NVIDIA's CUDA 13.4.3 native Windows ARM64 redistributable metadata.
+# These are build-only inputs, separate from the existing emulated x64 path.
+WINDOWS_ARM64_NATIVE_SPARK_ARTIFACTS = (
+    ("cuda_nvcc-windows-arm64-13.4.92-archive.zip", 30382921,
+     "8ca6e46052dba9e1a3e72d071ce83079e7edf70020f94eac54de55689b0d2141"),
+    ("cuda_crt-windows-arm64-13.4.92-archive.zip", 167814,
+     "3fa09349f4af5a39ffb806ce48db9c406f81fcd3366e066fdca6eba97927764a"),
+    ("libnvvm-windows-arm64-13.4.92-archive.zip", 55595465,
+     "3bd0c42bca5f16a6055b32a10535e48c23e8701eb9c9fbb7e6eff655841cfe9d"),
+    ("cccl-windows-arm64-13.3.4.3.1-archive.zip", 3970221,
+     "e298fc4546a889a4d8329657eac567d93a082c0480d7c9b23690d28d8753d21d"),
+    ("cuda_cudart-windows-arm64-13.4.92-archive.zip", 2772086,
+     "d3cec2717ba3c2c714c5869a5374365d087c698d87c0ddd3bd41715447112891"),
+)
 
 
 def _download(target, artifact, directory):
@@ -76,9 +91,14 @@ def _download(target, artifact, directory):
 
 def _stage_toolkit(target, directory, *, spark=False):
     toolkit = directory / "toolkit"
-    if spark and target != "windows-x86_64":
-        raise ValueError("The Windows on Arm RTX Spark toolkit is staged on native Windows x64")
-    for artifact in WINDOWS_ARM64_SPARK_ARTIFACTS if spark else ARTIFACTS[target]:
+    if spark:
+        closure = {"windows-x86_64": WINDOWS_ARM64_SPARK_ARTIFACTS,
+                   "windows-arm64": WINDOWS_ARM64_NATIVE_SPARK_ARTIFACTS}.get(target)
+        if closure is None:
+            raise ValueError("RTX Spark requires its exact Windows toolchain architecture")
+    else:
+        closure = ARTIFACTS[target]
+    for artifact in closure:
         path = _download(target, artifact, directory)
         extracted = directory / "extracted"
         extracted.mkdir()
@@ -103,18 +123,22 @@ def _stage_toolkit(target, directory, *, spark=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-directory", type=Path, required=True)
-    parser.add_argument("--profile", choices=("standard", "windows-arm64-spark"), default="standard")
+    parser.add_argument("--profile", choices=("standard", "windows-arm64-spark", "windows-arm64-native-spark"), default="standard")
     args = parser.parse_args()
     machine = platform.machine().lower()
     target = None
-    if machine in {"x86_64", "amd64"}:
+    if args.profile == "windows-arm64-native-spark":
+        if sys.platform != "win32" or sysconfig.get_platform().lower() != "win-arm64":
+            parser.error("The native RTX Spark sidecar requires native Windows ARM64 Python.")
+        target = "windows-arm64"
+    elif machine in {"x86_64", "amd64"}:
         target = {"linux": "linux-x86_64", "win32": "windows-x86_64"}.get(sys.platform)
     elif sys.platform == "linux" and machine in {"aarch64", "arm64"}:
         target = "linux-sbsa"
     if target is None:
         parser.error("The standard Mini CUDA sidecar builds only on native Linux x64/ARM64 or Windows x64")
-    spark = args.profile == "windows-arm64-spark"
-    if spark and target != "windows-x86_64":
+    spark = args.profile != "standard"
+    if args.profile == "windows-arm64-spark" and target != "windows-x86_64":
         parser.error("The RTX Spark package's x64 worker sidecar must be built on native Windows x64")
     output = args.output_directory.absolute()
     if output.exists() or output.is_symlink() or not output.parent.is_dir():

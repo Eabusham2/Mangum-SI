@@ -172,6 +172,19 @@ def _reject(brain, hashes):
         reject_source(brain, hashes=hashes)
 
 
+def _literal_policy(brain, cancelled):
+    if brain is None:
+        return None
+    from .unlearning_fence import require_brain_source_fence
+    from .unlearning_replay import literal_span_matcher
+    return literal_span_matcher(brain, require_brain_source_fence(brain), cancelled=cancelled)
+
+
+def _require_literal_text(allows, text):
+    if allows is not None and not allows(text):
+        raise ValueError("Nap development material is excluded by an active forgetting request")
+
+
 @contextmanager
 def _protected(engine, policy, cancelled, *, registered_geometry=None):
     from .registered_geometry_holdouts import load_registered_geometry_holdouts, _registered_file
@@ -256,6 +269,7 @@ def _verified_texts(engine, entry, policy, protected, excluded, brain, cancelled
     if entry["sha256"] in protected:
         raise ValueError("Nap development source overlaps final promotion holdouts")
     _reject(brain, (entry["sha256"],))
+    allows = _literal_policy(brain, cancelled)
     observed = 0
     with _open_regular(index) as (hashes, _):
         rows = _rows(path, policy, cancelled)
@@ -271,6 +285,7 @@ def _verified_texts(engine, entry, policy, protected, excluded, brain, cancelled
                 if digest in excluded:
                     raise ValueError("Nap development text overlaps training or generated practice")
                 _reject(brain, (digest,))
+                _require_literal_text(allows, text)
                 yield text
             if observed != entry["records"] or hashes.read(1):
                 raise ValueError("Nap exact record count/index changed")
@@ -355,7 +370,7 @@ def _write_development_registration(brain, declarations, *, excluded_text_sha256
         raise ValueError("private Nap development registration needs its own fresh selected holdout cohort")
     excluded = _excluded(excluded_text_sha256)
     from .unlearning_fence import require_brain_source_fence
-    require_brain_source_fence(brain)
+    allows = _literal_policy(brain, cancelled)
     evaluation = engine / "evaluation"
     for directory in (evaluation, evaluation / "nap-data"):
         if directory.is_symlink():
@@ -398,7 +413,7 @@ def _write_development_registration(brain, declarations, *, excluded_text_sha256
                     rows = _rows(target, policy, cancelled)
                     try:
                         for row in rows:
-                            _, text_digest = _record(row)
+                            text, text_digest = _record(row)
                             count += 1
                             if count > declaration["records"]:
                                 raise ValueError("Nap declared record count differs from its complete source")
@@ -407,6 +422,7 @@ def _write_development_registration(brain, declarations, *, excluded_text_sha256
                             if text_digest in excluded:
                                 raise ValueError("Nap development text overlaps training or generated practice")
                             _reject(brain, (text_digest,))
+                            _require_literal_text(allows, text)
                             line = (text_digest + "\n").encode("ascii")
                             output.write(line)
                             index_digest.update(line)

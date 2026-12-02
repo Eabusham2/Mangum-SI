@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../src/shared/types";
-import { FullBrainMergeCoordinator, fullMergeTargetDirectory, type FullMergeAssemblyInput, type FullMergeHooks,
+import { FullBrainMergeCoordinator, fullMergeTargetDirectory, miniMergeSealedSqlitePath, type FullMergeAssemblyInput, type FullMergeHooks,
   type FullMergeRequest } from "../src/main/fullBrainMerge";
 
 const cleanup: string[] = [];
@@ -58,22 +58,61 @@ describe("complete native merge transaction", () => {
   });
 
   it("preserves exact sealed connected-parent SQLite images while routing to a private Mini assembly", async () => {
+    const historyDirectory = "merge/nested-application-inputs";
+    const olderPrefix = "merge/parents/previous-graph/merge/parents/older_graph/";
+    const archivePath = `${historyDirectory}/source.graph/replay.sqlite3`;
+    expect(miniMergeSealedSqlitePath(archivePath), archivePath).toBe(true);
+    expect(miniMergeSealedSqlitePath(olderPrefix + archivePath)).toBe(true);
+    expect(miniMergeSealedSqlitePath(`merge/parents/not.a.coordinator.id/${archivePath}`)).toBe(false);
+    expect(miniMergeSealedSqlitePath(`${archivePath}\n`)).toBe(false);
+    expect(miniMergeSealedSqlitePath(`${archivePath}-wal`)).toBe(false);
+    expect(miniMergeSealedSqlitePath(`${historyDirectory}/source.graph/activity.sqlite3`)).toBe(false);
+    expect(miniMergeSealedSqlitePath(`${olderPrefix}engine/state/replay.sqlite3`)).toBe(false);
     const root = await mkdtemp(join(tmpdir(), "omni-nested-mini-coordinator-"));
     cleanup.push(root);
-    const originals = new Map<string, Buffer>();
-    const relative = `engine/mini-connected-state/${"a".repeat(32)}/conversation.sqlite3`;
+    const originals = new Map<string, Map<string, Buffer>>();
+    const roles = ["conversation", "replay", "working"] as const;
+    const stateDirectory = `engine/mini-connected-state/${"a".repeat(32)}`;
     for (const parent of ["a", "b"]) {
-      const engine = join(root, parent, "engine"), path = join(root, parent, relative);
-      await mkdir(join(engine, "mini-connected-state", "a".repeat(32)), { recursive: true });
-      const database = new DatabaseSync(path);
-      try { database.exec("PRAGMA journal_mode=DELETE; PRAGMA application_id=112233; CREATE TABLE selected(payload TEXT)");
-        database.prepare("INSERT INTO selected VALUES (?)").run(`fixture for ${parent}`);
-      } finally { database.close(); }
-      const bytes = await readFile(path);
-      originals.set(parent, bytes);
-      await writeFile(join(engine, "brain.json"), JSON.stringify({ format: "omni-mini-connected-engine", formatVersion: 1,
-        brain_id: parent, architectureSha256: sha(parent), applicationState: { conversation: { path: relative.slice(7),
-          bytes: bytes.length, sha256: sha(bytes) } } }));
+      const directory = join(root, parent), expected = new Map<string, Buffer>();
+      originals.set(parent, expected);
+      const writeExact = async (relative: string, data: Buffer) => {
+        const path = join(directory, relative);
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, data);
+        expected.set(relative, data);
+      };
+      const state = [], historical = [];
+      for (const role of roles) {
+        const relative = `${stateDirectory}/${role}.sqlite3`, path = join(directory, relative);
+        await mkdir(dirname(path), { recursive: true });
+        const database = new DatabaseSync(path);
+        try { database.exec("PRAGMA journal_mode=DELETE; PRAGMA application_id=112233; CREATE TABLE selected(payload TEXT)");
+          database.prepare("INSERT INTO selected VALUES (?)").run(`fixture for ${parent} ${role}`);
+        } finally { database.close(); }
+        const data = await readFile(path), receipt = { bytes: data.length, sha256: sha(data) };
+        expected.set(relative, data);
+        await writeExact(olderPrefix + relative, data);
+        state.push([role, { ...receipt, path: relative.slice(7) }] as const);
+        const history = `source-graph/${role}.sqlite3`;
+        for (const prefix of ["", olderPrefix]) await writeExact(`${prefix}${historyDirectory}/${history}`, data);
+        historical.push([role, { ...receipt, path: history }] as const);
+      }
+      const applicationState = Object.fromEntries(state);
+      const selected = { format: "omni-mini-connected-engine", formatVersion: 1, brain_id: parent,
+        architectureSha256: sha(parent), applicationState };
+      await writeFile(join(directory, "engine", "brain.json"), JSON.stringify(selected));
+      const architectureSha256 = sha("source-graph");
+      const historyRoot = Buffer.from(JSON.stringify({ ...selected, brain_id: "source-graph", architectureSha256 }));
+      const sourceRootSha256 = sha(historyRoot);
+      const manifest = Buffer.from(JSON.stringify({ format: "omni-mini-nested-application-inputs", version: 1,
+        targetGraphSha256: selected.architectureSha256, authority: "dormant-original-images", sources: [{ brainId: "source-graph",
+          architectureSha256, sourceRootSha256, historicalRoot: { path: "source-graph/brain.json", bytes: historyRoot.length,
+            sha256: sourceRootSha256 }, sourceApplicationState: applicationState, historicalImages: Object.fromEntries(historical) }] }));
+      for (const prefix of ["", olderPrefix]) {
+        await writeExact(`${prefix}${historyDirectory}/source-graph/brain.json`, historyRoot);
+        await writeExact(`${prefix}${historyDirectory}/manifest.json`, manifest);
+      }
     }
     const rejected = new Error("Stopped fixture before any native brain is created");
     const hooks: FullMergeHooks = { withParentsFrozen: async (_ids, action) => action(),
@@ -81,16 +120,22 @@ describe("complete native merge transaction", () => {
       validateSettings: async () => undefined, reserve: async () => undefined, verify: async () => { throw new Error("No reopen in this fixture"); },
       assemble: async input => {
         for (const parent of input.parents) {
-          const selected = [...input.files(parent.brainId)].find(file => file.path === relative)!;
-          expect(selected.sha256).toBe(sha(originals.get(parent.brainId)!));
-          expect(await readFile(join(await input.materializeParent(parent.brainId), relative))).toEqual(originals.get(parent.brainId));
+          const files = new Map([...input.files(parent.brainId)].map(file => [file.path, file]));
+          const materialized = await input.materializeParent(parent.brainId);
+          for (const [relative, data] of originals.get(parent.brainId)!) {
+            const selected = files.get(relative)!;
+            expect(selected.sha256, relative).toBe(sha(data));
+            expect(await readFile(input.blobPath(selected.sha256)), relative).toEqual(data);
+            expect(await readFile(join(materialized, relative)), relative).toEqual(data);
+          }
         }
         throw rejected;
       }
     };
     const coordinator = new FullBrainMergeCoordinator(root, hooks);
     await expect(coordinator.start({ ...request(), config: { ...request().config, architectureChoice: "mini" } })).rejects.toBe(rejected);
-    for (const [parent, bytes] of originals) expect(await readFile(join(root, parent, relative))).toEqual(bytes);
+    for (const [parent, files] of originals) for (const [relative, data] of files)
+      expect(await readFile(join(root, parent, relative)), relative).toEqual(data);
   });
   it("publishes a new instance, preserves parents, and deduplicates only exact bytes", async () => {
     const { root, hooks, observations } = await fixture();

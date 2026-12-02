@@ -21,7 +21,7 @@ export interface ConnectedMiniEvolutionOutcome {
   readonly originalRootSha256: string; readonly architectureSha256: string;
   readonly originalParameterSha256: string; readonly candidateParameterSha256: string;
   readonly source: Readonly<{ sha256: string; examples: number; epochs: number; optimizerSteps: number;
-    mode?: "retained-latent-replay"; depthLayers?: number; expertCount?: number; routerNeurons?: number }>;
+    mode?: "retained-latent-replay" | "whole-task-practice"; depthLayers?: number; expertCount?: number; routerNeurons?: number }>;
   readonly evaluation: Readonly<{ sha256: string; benchmarkSha256: string; passed: boolean }>;
   readonly candidate: Readonly<{ candidateId: string; manifestSha256: string; prospectiveRootSha256: string }> | null;
   readonly status: "candidate-staged" | "holdouts-rejected"; readonly promotionAuthorized: false;
@@ -36,6 +36,7 @@ export function checkedConnectedMiniEvolution(value: unknown, brainId: string, o
   const count = (item: unknown): item is number => typeof item === "number" && Number.isSafeInteger(item) && item > 0;
   const row = object(value), source = object(row.source), evaluation = object(row.evaluation);
   const latent = source.mode === "retained-latent-replay";
+  const practice = source.mode === "whole-task-practice";
   const depth = Object.hasOwn(source, "depthLayers"), experts = Object.hasOwn(source, "expertCount");
   const router = Object.hasOwn(source, "routerNeurons");
   if (!exact(row, ["format", "version", "brainId", "operationId", "candidateKind", "originalRootSha256", "architectureSha256",
@@ -43,13 +44,15 @@ export function checkedConnectedMiniEvolution(value: unknown, brainId: string, o
       row.format !== "omni-mini-connected-evolution" || row.version !== 1 || row.brainId !== brainId || row.operationId !== operationId ||
       !isConnectedMiniEvolutionKind(candidateKind) || row.candidateKind !== candidateKind || row.promotionAuthorized !== false ||
       ![row.originalRootSha256, row.architectureSha256, row.originalParameterSha256, row.candidateParameterSha256].every(sha) ||
-      !exact(source, ["sha256", "examples", "epochs", "optimizerSteps", ...(latent ? ["mode"] : []),
+      !exact(source, ["sha256", "examples", "epochs", "optimizerSteps", ...(latent || practice ? ["mode"] : []),
         ...(depth ? ["depthLayers"] : []), ...(experts ? ["expertCount"] : []), ...(router ? ["routerNeurons"] : [])]) ||
       Number(depth) + Number(experts) + Number(router) !== Number(candidateKind === "architecture") ||
       depth && !count(source.depthLayers) || experts && !count(source.expertCount) || router && !count(source.routerNeurons) ||
       !sha(source.sha256) || !count(source.examples) ||
-      !count(source.epochs) || !count(source.optimizerSteps) || (latent ? source.optimizerSteps !== source.epochs
-        : BigInt(source.optimizerSteps) < BigInt(source.examples) * BigInt(source.epochs)) ||
+      !count(source.epochs) || (practice ? candidateKind !== "neural" || source.epochs !== 1 ||
+        (source.optimizerSteps !== 0 && source.optimizerSteps !== 1) || (row.status === "candidate-staged" && source.optimizerSteps !== 1)
+        : !count(source.optimizerSteps) || (latent ? source.optimizerSteps !== source.epochs
+          : BigInt(source.optimizerSteps) < BigInt(source.examples) * BigInt(source.epochs))) ||
       !exact(evaluation, ["sha256", "benchmarkSha256", "passed"]) || !sha(evaluation.sha256) || !sha(evaluation.benchmarkSha256) ||
       (row.status !== "candidate-staged" && row.status !== "holdouts-rejected") || evaluation.passed !== (row.status === "candidate-staged"))
     return refuse();

@@ -8,6 +8,8 @@ from .whole_path_execution import digest
 
 
 class MiniBestWorkHost(NativeDecoderExecutionOps):
+    cuda_lanes = None
+
     def _budgets(self):
         selected = _selected_ram_epoch(self.brain.decoder)
         reading = self.brain.resource_policy.status()
@@ -16,15 +18,16 @@ class MiniBestWorkHost(NativeDecoderExecutionOps):
                 or type(limit) is not int or not 0 < limit <= selected[4]):
             raise ValueError("Mini Best Work needs its current reviewed CPU RAM envelope")
         return [{"deviceId": "ram:system", "memoryGroupId": "ram:system", "kind": "ram", "enabled": True,
-            "ceilingBytes": limit, "selection": selected, "autoIncrease": False}]
+            "ceilingBytes": limit, "selection": selected, "autoIncrease": False},
+            *(self.cuda_lanes.budgets() if self.cuda_lanes is not None else ())]
 
     def topology_sha(self):
-        # This CPU-only route never enumerates or credits a GPU allocator.
-        return digest(["mini-format-9-owned-cpu", self._budgets()[0]["selection"], torch.get_num_threads()])
+        return digest(["mini-format-9-owned-cpu", self._budgets()[0]["selection"], torch.get_num_threads(),
+                       None if self.cuda_lanes is None else self.cuda_lanes.identity])
 
     def _observed_device_budget(self, name, reading):
         if name != "cpu":
-            return None
+            return None if self.cuda_lanes is None else self.cuda_lanes.observe(name, reading)
         return {"deviceId": "ram:system", "enabled": True,
             "capacityMeasured": reading.get("ramAdmissionVerified") is True,
             "allocatedBytes": reading.get("admissionResidentMemoryBytes")}

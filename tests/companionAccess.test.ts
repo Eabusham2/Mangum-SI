@@ -1,16 +1,303 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chromium } from "@playwright/test";
 import { expect, it } from "vitest";
+import { AppSettingsStore } from "../src/main/appSettingsStore";
 import { BrainRepository } from "../src/main/brainRepository";
 import { BrainService } from "../src/main/brainService";
+import { CompanionAccess } from "../src/main/companionAccess";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 import { MobileGateway } from "../src/main/mobileGateway";
 import { PluginCatalog } from "../src/main/pluginCatalog";
 import { PluginService } from "../src/main/pluginService";
+import { ExternalAdviceService } from "../src/main/externalAdviceService";
+import { SecureSecretStore } from "../src/main/secureSecretStore";
 import type { OmniPluginPackage } from "../src/shared/plugins";
 import { DEFAULT_CONFIG } from "../src/shared/types";
+
+it("reviews local server and CLI model changes without sending host paths or replacing local authority", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-companion-local-model-"));
+  const noNetwork = async (): Promise<never> => { throw new Error("Settings must not call a provider or launch a CLI."); };
+  const advice = new ExternalAdviceService({ stream: noNetwork }, new SecureSecretStore(join(root, "keys.json"), {
+    available: () => true, encrypt: value => Buffer.from(value), decrypt: value => value.toString("utf8")
+  }), { deviceDirectory: root, brainRoot: () => root, authority: noNetwork, selectContext: noNetwork,
+    admitDeviceWrite: async () => undefined });
+  const reviews: string[] = [];
+  let approve = false;
+  const access = new CompanionAccess({
+    brain: { toolPermissionPresentation: async () => ({ revision: 1, records: [] }), setToolPermission: noNetwork },
+    plugins: { list: async () => [], package: noNetwork, instance: noNetwork, activate: noNetwork,
+      setEnabled: noNetwork, setInstanceAccess: noNetwork, installReviewedDraft: noNetwork },
+    modelConnections: advice, approve: async review => { reviews.push(review.detail); return approve; }
+  });
+  const brain = { id: "inert-owner", name: "Inert owner" };
+  const change = (payload: Record<string, unknown>, id = "paired") =>
+    access.change(brain, { id, name: "Fixture phone" }, payload, () => undefined, new AbortController().signal);
+  try {
+    const initial = await advice.globalSettings();
+    const local = { ...initial.assistant, provider: "lm-studio" as const, endpoint: "http://127.0.0.1:17654/v1",
+      model: "owner/original", localResidentBytes: 512 * 1024 ** 2, enabled: true };
+    const selected = await advice.configureGlobal({ channel: "assistant", expectedRevision: initial.revision, configuration: local });
+    const cli = { ...selected.reviewer, provider: "codex-cli" as const, model: "fixture-model",
+      cliExecutable: "/private/fixture/bin/codex", localResidentBytes: 1024 ** 3, enabled: false };
+    const settings = await advice.configureGlobal({ channel: "reviewer", expectedRevision: selected.revision, configuration: cli });
+    const snapshot = await access.inspect(brain.id);
+    expect(snapshot.modelConnections?.channels).toEqual(expect.arrayContaining([
+      expect.objectContaining({ channel: "assistant", provider: "lm-studio", endpoint: null, model: "owner/original" }),
+      expect.objectContaining({ channel: "reviewer", provider: "codex-cli", endpoint: null, model: "fixture-model" })
+    ]));
+    expect(JSON.stringify(snapshot)).not.toMatch(/17654|\/private\/fixture|localResidentBytes/);
+    const edit = { kind: "model-connection", channel: "assistant", provider: "lm-studio", endpoint: null,
+      model: "owner/new", enabled: true, maxOutputTokens: 800, revision: settings.revision };
+    await expect(change({ ...edit, endpoint: "http://127.0.0.1:6777/v1" })).rejects.toMatchObject({ status: 400 });
+    await expect(change({ ...edit, model: "/private/hidden/weights" })).rejects.toMatchObject({ status: 400 });
+    await expect(change({ ...edit, provider: "ollama" })).rejects.toMatchObject({ status: 400 });
+    expect(reviews).toHaveLength(0);
+    await expect(change(edit)).resolves.toMatchObject({ state: "declined" });
+    expect((await advice.globalSettings()).assistant.model).toBe("owner/original");
+    approve = true;
+    await expect(change(edit, "paired-2")).resolves.toMatchObject({ state: "applied" });
+    const saved = await advice.globalSettings();
+    expect(saved.assistant).toEqual({ ...local, model: "owner/new", maxOutputTokens: 800 });
+    expect(reviews.at(-1)).toContain(local.endpoint);
+    await expect(change({ ...edit, revision: saved.revision, channel: "reviewer", provider: "codex-cli",
+      model: "next-model", enabled: false, cliExecutable: "/some/other/path" }, "paired-2")).rejects.toMatchObject({ status: 400 });
+    await expect(change({ ...edit, revision: saved.revision, channel: "reviewer", provider: "codex-cli",
+      model: "next-model", enabled: false }, "paired-2")).resolves.toMatchObject({ state: "applied" });
+    const updated = await advice.globalSettings();
+    expect(updated.reviewer).toEqual({ ...cli, model: "next-model", maxOutputTokens: 800 });
+    await expect(change({ ...edit, provider: "ollama", model: "fixture", enabled: false, revision: updated.revision }, "paired-2"))
+      .resolves.toMatchObject({ state: "applied" });
+    const staged = await advice.globalSettings();
+    expect(staged.assistant).toMatchObject({ provider: "ollama", enabled: false, endpoint: "http://127.0.0.1:11434/v1" });
+    expect(staged.assistant.localResidentBytes).toBeUndefined();
+    await expect(change({ ...edit, provider: "ollama", model: "fixture", revision: staged.revision }, "paired-2"))
+      .rejects.toMatchObject({ status: 409 });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it("changes the real Studio acceleration switch only after exact companion approval", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-companion-acceleration-"));
+  const repository = new BrainRepository(join(root, "brains"));
+  const service = new BrainService(repository, {} as EngineSupervisor);
+  const plugins = new PluginService(new PluginCatalog(join(root, "plugins")), service);
+  const settings = new AppSettingsStore(join(root, "interface-settings.json"));
+  const gateway = new MobileGateway(repository, service, Object.assign(new EventEmitter(), { cancel: () => 0,
+    sendMobileTurn: async () => { throw new Error("Acceleration review must not run a brain."); } }));
+  try {
+    await repository.initialize(); await plugins.initialize();
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Acceleration fixture" });
+    const initial = await settings.get();
+    await settings.initializeLegacy({ appearance: initial.appearance, workspace: initial.workspace });
+    const pairing = await gateway.startPairing({ allowLan: false });
+    const base = "http://127.0.0.1:" + pairing.port;
+    const token = (await (await fetch(base + "/v1/pair", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: pairing.code, deviceName: "Acceleration fixture" }) })).json()).token;
+    const access = (body?: unknown) => fetch(base + "/v1/brains/" + brain.id + "/access", {
+      method: body === undefined ? "GET" : "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const payload = (revision: number, enabled: boolean) => ({ kind: "acceleration", revision, enabled });
+    let reviewed = "", concurrentEdit = false, approve = true;
+    gateway.attachCompanionAccess({ brain: service, plugins, interfaceSettings: settings, approve: async review => {
+      reviewed = review.detail;
+      if (concurrentEdit) {
+        const current = await settings.get();
+        await settings.update({ expectedRevision: current.revision, requestId: "local-settings", patch: {
+          workspace: { notificationsEnabled: !current.workspace.notificationsEnabled }
+        } });
+      }
+      return approve;
+    } });
+    expect((await (await access()).json()).acceleration).toEqual({ revision: 1, enabled: true });
+    expect((await access({ ...payload(1, false), appearance: {} })).status).toBe(400);
+    expect(reviewed).toBe("");
+    concurrentEdit = true;
+    expect((await access(payload(1, false))).status).toBe(409);
+    expect(reviewed).toContain("Scope: entire Studio installation");
+    expect(reviewed).toContain("Acceleration: On → Off");
+    expect(await settings.accelerationEnabled()).toBe(true);
+    concurrentEdit = false;
+    expect(await (await access(payload(2, false))).json()).toMatchObject({ state: "applied" });
+    expect(await settings.accelerationEnabled()).toBe(false);
+    expect((await (await access()).json()).acceleration).toEqual({ revision: 3, enabled: false });
+    approve = false;
+    expect(await (await access(payload(3, true))).json()).toMatchObject({ state: "declined" });
+    expect(await settings.accelerationEnabled()).toBe(false);
+
+    if (process.env.OMNI_BROWSER_TEST_CHROME) {
+      approve = true;
+      const fresh = await gateway.startPairing({ allowLan: false });
+      const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(4000);
+        await page.goto(base + "/companion/");
+        await page.getByLabel("One-time code").fill(fresh.code);
+        await page.getByRole("button", { name: "Pair", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Connected to Studio." }).waitFor();
+        await page.locator("summary").filter({ hasText: /^Plugins and tool permissions$/ }).click();
+        await page.getByRole("button", { name: "Review plugins and tool permissions" }).click();
+        await page.getByRole("button", { name: "Turn acceleration on in Studio" }).click();
+        await page.getByRole("button", { name: "Turn acceleration off in Studio" }).waitFor();
+        expect(await settings.accelerationEnabled()).toBe(true);
+        expect(reviewed).toContain("Acceleration: Off → On");
+      } finally { await browser.close(); }
+    }
+  } finally {
+    await gateway.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, process.env.OMNI_BROWSER_TEST_CHROME ? 15_000 : 5_000);
+
+it("saves and removes a reviewed provider key without exposing secrets or overwriting newer Studio settings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-companion-credential-"));
+  const repository = new BrainRepository(join(root, "brains"));
+  const service = new BrainService(repository, {} as EngineSupervisor);
+  const plugins = new PluginService(new PluginCatalog(join(root, "plugins")), service);
+  const noNetwork = async (): Promise<never> => { throw new Error("Credential enrollment must not call providers."); };
+  const secretsPath = join(root, "encrypted.json");
+  const secrets = new SecureSecretStore(secretsPath, {
+    available: () => true, encrypt: value => Buffer.from(value, "utf8"), decrypt: value => value.toString("utf8")
+  });
+  const advice = new ExternalAdviceService({ stream: noNetwork }, secrets, { deviceDirectory: root,
+    brainRoot: id => repository.brainDirectory(id), authority: noNetwork, selectContext: noNetwork, admitDeviceWrite: async () => undefined });
+  const gateway = new MobileGateway(repository, service, Object.assign(new EventEmitter(), { sendMobileTurn: noNetwork, cancel: () => 0 }));
+  const first = "throwaway-fixture-companion-key", newer = "throwaway-fixture-local-key";
+  try {
+    await repository.initialize();
+    await plugins.initialize();
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Credential fixture" });
+    const pairing = await gateway.startPairing({ allowLan: false });
+    const base = `http://127.0.0.1:${pairing.port}`, route = `/v1/brains/${brain.id}/access`;
+    const pair = async () => (await (await fetch(base + "/v1/pair", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ code: pairing.code, deviceName: "Fixture device" }) })).json()).token;
+    const token = await pair();
+    const access = (body?: unknown) => fetch(base + route, { method: body === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    let reviews = 0, afterReview: (() => Promise<void>) | undefined, approve = true;
+    gateway.attachCompanionAccess({ brain: service, plugins, modelCredentials: advice, modelConnections: advice, approve: async review => {
+      reviews++;
+      expect(review.detail).toMatch(/OpenAI|Ollama/);
+      expect(review.detail).not.toContain("throwaway-fixture");
+      await afterReview?.();
+      return approve;
+    } });
+    expect((await (await access()).json()).modelCredentials).toContainEqual({
+      provider: "openai", label: "OpenAI", configured: false, revision: 0, canRemove: false
+    });
+    expect((await access({ kind: "model-credential", provider: "openai-compatible-remote", revision: 0, credential: first })).status).toBe(400);
+    expect((await access({ kind: "model-credential", provider: "openai", revision: 0, credential: first, endpoint: "https://elsewhere.test" })).status).toBe(400);
+    expect(reviews).toBe(0);
+    const saved = await access({ kind: "model-credential", provider: "openai", revision: 0, credential: first });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ state: "applied" });
+    const status = await (await access()).text();
+    expect(status).not.toContain(first);
+    expect(JSON.parse(status).modelCredentials).toContainEqual({ provider: "openai", label: "OpenAI", configured: true, revision: 1, canRemove: true });
+    afterReview = async () => { await advice.saveCredential({ provider: "openai", credential: newer }); };
+    expect((await access({ kind: "model-credential", provider: "openai", revision: 1, credential: first })).status).toBe(409);
+    const stored = await readFile(secretsPath, "utf8");
+    expect(stored).toContain(Buffer.from(newer).toString("base64"));
+    expect(stored).not.toContain(Buffer.from(first).toString("base64"));
+    expect(reviews).toBe(2);
+    afterReview = undefined;
+    const settings = (await (await access()).json()).modelConnections;
+    expect(settings).toMatchObject({ revision: 1, channels: expect.arrayContaining([
+      expect.objectContaining({ channel: "assistant", provider: "openai", enabled: false })
+    ]) });
+    const model = { kind: "model-connection", channel: "assistant", revision: settings.revision,
+      provider: "openai", endpoint: null, model: "fixture-model", enabled: true, maxOutputTokens: 256 };
+    expect((await access({ ...model, provider: "openai-compatible-remote", endpoint: "https://example.test/v1" })).status).toBe(400);
+    expect((await access({ ...model, endpoint: "https://example.test/v1" })).status).toBe(400);
+    const modelSaved = await access(model);
+    expect(modelSaved.status).toBe(200);
+    expect(await advice.globalSettings()).toMatchObject({ revision: 2, assistant: { enabled: true, model: "fixture-model",
+      provider: "openai", maxOutputTokens: 256, context: { includeTask: true, includeActivity: false, maxCharacters: 32_000 } } });
+    expect((await access({ ...model, model: "stale-model" })).status).toBe(409);
+    afterReview = async () => {
+      const local = await advice.globalSettings();
+      await advice.configureGlobal({ channel: "assistant", expectedRevision: local.revision,
+        configuration: { ...local.assistant, model: "studio-newer-model" } });
+    };
+    expect((await access({ ...model, revision: 2, model: "outdated-companion-model" })).status).toBe(409);
+    expect((await advice.globalSettings()).assistant.model).toBe("studio-newer-model");
+    if (process.env.OMNI_BROWSER_TEST_CHROME) {
+      afterReview = undefined;
+      const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME });
+      try {
+        const fresh = await gateway.startPairing({ allowLan: false });
+        const page = await browser.newPage();
+        page.setDefaultTimeout(4000);
+        await page.goto(base + "/companion/");
+        await page.getByLabel("One-time code").fill(fresh.code);
+        await page.getByRole("button", { name: "Pair", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Connected to Studio." }).waitFor();
+        await page.locator("summary").filter({ hasText: /^Plugins and tool permissions$/ }).click();
+        await page.getByRole("button", { name: "Review plugins and tool permissions" }).click();
+        await page.getByRole("button", { name: "OpenAI · Replace key", exact: true }).click();
+        const keyField = page.getByLabel("API key", { exact: true });
+        expect(await keyField.getAttribute("type")).toBe("password");
+        expect(await keyField.inputValue()).toBe("");
+        await keyField.fill("throwaway-fixture-browser-key");
+        await page.getByRole("button", { name: "Request save in Studio", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Studio saved the provider key." }).waitFor();
+        expect((await advice.credentialStatus()).find(row => row.provider === "openai")?.revision).toBe(3);
+        await keyField.waitFor({ state: "detached" });
+        await page.getByRole("button", { name: "OpenAI · Replace key", exact: true }).click();
+        await page.getByRole("button", { name: "Request key removal in Studio", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Studio removed the provider key." }).waitFor();
+        await page.getByRole("button", { name: "OpenAI · Save key", exact: true }).waitFor();
+        await page.getByRole("button", { name: "Assistant · OpenAI", exact: true }).click();
+        const modelField = page.getByLabel("Model ID", { exact: true });
+        expect(await modelField.inputValue()).toBe("studio-newer-model");
+        await page.getByLabel("Provider", { exact: true }).selectOption("openai-compatible-remote");
+        expect(await page.getByLabel("Enabled", { exact: true }).isDisabled()).toBe(true);
+        await page.getByLabel("API base URL", { exact: true }).fill("https://unused.example.test/v1");
+        await modelField.fill("browser-fixture-model");
+        await page.getByRole("button", { name: "Request save in Studio", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Studio saved the model connection." }).waitFor();
+        expect(await advice.globalSettings()).toMatchObject({ revision: 4, assistant: { enabled: false,
+          provider: "openai-compatible-remote", endpoint: "https://unused.example.test/v1", model: "browser-fixture-model" } });
+        await page.getByRole("button", { name: "Assistant · Custom HTTPS compatible API", exact: true }).click();
+        await page.getByLabel("Provider", { exact: true }).selectOption("ollama");
+        expect(await page.getByLabel("Enabled", { exact: true }).isDisabled()).toBe(true);
+        expect(await page.getByLabel("API base URL", { exact: true }).isVisible()).toBe(false);
+        await page.getByLabel("Model ID", { exact: true }).fill("browser-local-model");
+        await page.getByRole("button", { name: "Request save in Studio", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Studio saved the model connection." }).waitFor();
+        expect(await advice.globalSettings()).toMatchObject({ revision: 5, assistant: { enabled: false,
+          provider: "ollama", endpoint: "http://127.0.0.1:11434/v1", model: "browser-local-model" } });
+      } finally { await browser.close(); }
+    }
+    await advice.saveCredential({ provider: "openai", credential: first });
+    const keyStatus = async () => (await advice.credentialStatus(true)).find(row => row.provider === "openai")!;
+    const before = await keyStatus();
+    const removal = { kind: "model-credential-remove", provider: "openai", revision: before.revision };
+    expect((await access({ ...removal, credential: first })).status).toBe(400);
+    expect((await access({ ...removal, provider: "openai-compatible-remote" })).status).toBe(400);
+    afterReview = async () => { await advice.saveCredential({ provider: "openai", credential: newer }); };
+    expect((await access(removal)).status).toBe(409);
+    expect(await keyStatus()).toMatchObject({ configured: true, revision: before.revision + 1 });
+    expect(await readFile(secretsPath, "utf8")).toContain(Buffer.from(newer).toString("base64"));
+    afterReview = undefined;
+    const accepted = { ...removal, revision: before.revision + 1 };
+    expect(await (await access(accepted)).json()).toMatchObject({ state: "applied" });
+    expect(await keyStatus()).toMatchObject({ configured: false, revision: before.revision + 2 });
+    expect(await readFile(secretsPath, "utf8")).not.toContain(Buffer.from(newer).toString("base64"));
+    expect((await access(accepted)).status).toBe(409);
+    await advice.saveCredential({ provider: "openai", credential: first });
+    const latest = await keyStatus();
+    approve = false;
+    expect(await (await access({ ...removal, revision: latest.revision })).json()).toMatchObject({ state: "declined" });
+    expect(await keyStatus()).toEqual(latest);
+  } finally {
+    await gateway.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, process.env.OMNI_BROWSER_TEST_CHROME ? 13_000 : 5_000);
 
 it("uses real host policy and plugin custody only after an exact Studio decision", async () => {
   const root = await mkdtemp(join(tmpdir(), "omni-companion-access-"));
@@ -113,3 +400,155 @@ it("uses real host policy and plugin custody only after an exact Studio decision
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("saves companion-authored code inactive only after Studio reviews its exact source", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-companion-plugin-draft-"));
+  const repository = new BrainRepository(join(root, "brains"));
+  const service = new BrainService(repository, {} as EngineSupervisor);
+  const plugins = new PluginService(new PluginCatalog(join(root, "plugins")), service);
+  const actions = Object.assign(new EventEmitter(), { sendMobileTurn: async () => { throw new Error("No engine in settings test."); }, cancel: () => 0 });
+  const gateway = new MobileGateway(repository, service, actions);
+  try {
+    await repository.initialize();
+    await plugins.initialize();
+    const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Companion authoring fixture" });
+    const pairing = await gateway.startPairing({ allowLan: false });
+    const base = `http://127.0.0.1:${pairing.port}`;
+    const route = `/v1/brains/${brain.id}/access`;
+    const send = (path: string, token?: string, body?: unknown, browser = false) => fetch(`${base}${browser ? "/companion/api" : ""}${path}`, {
+      method: body === undefined ? "GET" : "POST", body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { connection: "close", ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(browser ? { "x-omni-browser": "1", "sec-fetch-site": "same-origin", origin: base } : {}) }
+    });
+    const paired = await (await send("/v1/pair", undefined, { code: pairing.code, deviceName: "Native author" })).json();
+    const browserCode = (await gateway.startPairing({ allowLan: false })).code;
+    const browser = await (await send("/v1/pair", undefined, { code: browserCode, deviceName: "Browser author" }, true)).json();
+    let decide = async (_detail: string) => false;
+    const reviews: string[] = [];
+    gateway.attachCompanionAccess({ brain: service, plugins, approve: async review => {
+      reviews.push(review.detail);
+      return decide(review.detail);
+    } });
+    const packageValue: OmniPluginPackage = { format: "omni-plugin-package", formatVersion: 1,
+      manifest: { id: "author.fixture", version: "1.0.0", name: "Author fixture", description: "Dormant panel and runtime",
+        author: "Fixture", license: "MIT", documentation: "Private authoring text", capabilities: [], tools: [], panels: [], themes: [], trainingFormats: [],
+        runtimeModules: [{ id: "fixture", title: "Runtime", description: "Remain dormant", script: "// exact source marker",
+          events: [], ui: { kinds: [], slots: [] }, dynamicTools: false }] } };
+    const draft = { kind: "plugin-draft", source: JSON.stringify(packageValue), target: null };
+    expect((await send(route, undefined, draft)).status).toBe(401);
+    const declined = await send(route, paired.token, draft);
+    expect({ status: declined.status, body: await declined.json() }).toMatchObject({ status: 200, body: { state: "declined" } });
+    expect(await plugins.list()).toEqual([]);
+    expect(reviews[0]).toContain("// exact source marker");
+    expect(reviews[0]).toContain("Private authoring text");
+
+    const badSource = { ...draft, source: "NOT JSON PRIVATE ERROR" };
+    const rejected = await send(route, browser.token, badSource, true);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.text()).not.toContain("PRIVATE ERROR");
+    expect((await send(route, browser.token, { ...draft, approved: true }, true)).status).toBe(400);
+    const tooLarge = { ...draft, source: JSON.stringify({ ...packageValue, manifest: { ...packageValue.manifest, documentation: "x".repeat(4_000) } }) };
+    expect((await send(route, browser.token, tooLarge, true)).status).toBe(409);
+    const native = { ...draft, source: JSON.stringify({ ...packageValue, manifest: { ...packageValue.manifest, applicationModules: [{ source: "private" }] } }) };
+    expect((await send(route, browser.token, native, true)).status).toBe(409);
+    expect(reviews).toHaveLength(1);
+
+    decide = async () => true;
+    const saved = await send(route, browser.token, draft, true);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ schemaVersion: 1, brainId: brain.id, state: "applied" });
+    const [entry] = await plugins.list();
+    if (!entry) throw new Error("Studio did not register the approved draft.");
+    expect(entry).toMatchObject({ pluginId: "author.fixture", enabled: false, activeVersion: "1.0.0" });
+    expect(reviews.at(-1)).toContain(entry.activeContentSha256);
+    expect(await plugins.instance(brain.id, entry.pluginId)).toBeNull();
+    const snapshot = await (await send(route, browser.token, undefined, true)).text();
+    expect(snapshot).not.toContain("Private authoring text");
+    expect(JSON.parse(snapshot).pluginDraftTemplate).toContain("omni-plugin-package");
+    expect((await send(route, browser.token, draft, true)).status).toBe(409);
+
+    const target = { pluginId: entry.pluginId, contentSha256: entry.activeContentSha256, catalogRevision: entry.revision };
+    const version = (version: string): OmniPluginPackage => ({ ...packageValue, manifest: { ...packageValue.manifest, version } });
+    const update = { ...draft, target, source: JSON.stringify(version("2.0.0")) };
+    expect((await send(route, browser.token, { ...update, target: { ...target, catalogRevision: entry.revision + 1 } }, true)).status).toBe(409);
+    // A Studio-side catalog change after the local dialog is already open must invalidate the edit.
+    decide = async () => { await plugins.setEnabled(entry.pluginId, true, entry.activeContentSha256, entry.revision); return true; };
+    expect((await send(route, browser.token, update, true)).status).toBe(409);
+    const [current] = await plugins.list();
+    if (!current) throw new Error("The installed package disappeared during review.");
+    expect(current).toMatchObject({ enabled: true, activeVersion: "1.0.0", versions: [{ version: "1.0.0" }] });
+    decide = async () => true;
+    const currentTarget = { ...target, catalogRevision: current.revision };
+    const edited = await send(route, browser.token, { ...update, target: currentTarget }, true);
+    expect(edited.status).toBe(200);
+    const [editedEntry] = await plugins.list();
+    expect(editedEntry).toMatchObject({ enabled: true, activeVersion: "1.0.0", versions: [
+      { version: "1.0.0" }, { version: "2.0.0", parentSha256: entry.activeContentSha256 }
+    ] });
+    expect(await plugins.instance(brain.id, entry.pluginId)).toBeNull();
+
+    const revokedCode = (await gateway.startPairing({ allowLan: false })).code;
+    const revoked = await (await send("/v1/pair", undefined, { code: revokedCode, deviceName: "Revoked author" })).json();
+    decide = async () => { await gateway.revoke(revoked.device.id); return true; };
+    expect((await send(route, revoked.token, { ...update, target: currentTarget, source: JSON.stringify(version("3.0.0")) })).status).toBe(409);
+    expect((await plugins.list())[0]?.versions.map(row => row.version)).toEqual(["1.0.0", "2.0.0"]);
+  } finally {
+    await gateway.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it.skipIf(!process.env.OMNI_BROWSER_TEST_CHROME)("authors a plugin in the paired browser and saves only after the local Studio decision", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-browser-plugin-draft-"));
+  const repository = new BrainRepository(join(root, "brains"));
+  const service = new BrainService(repository, {} as EngineSupervisor);
+  const plugins = new PluginService(new PluginCatalog(join(root, "plugins")), service);
+  const actions = Object.assign(new EventEmitter(), { sendMobileTurn: async () => { throw new Error("No engine in settings test."); }, cancel: () => 0 });
+  const gateway = new MobileGateway(repository, service, actions);
+  let approve!: (allowed: boolean) => void;
+  const decision = new Promise<boolean>(resolve => { approve = resolve; });
+  let reviewDetail = "";
+  gateway.attachCompanionAccess({ brain: service, plugins, approve: async review => { reviewDetail = review.detail; return decision; } });
+  const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME, timeout: 8000 });
+  try {
+    await repository.initialize();
+    await plugins.initialize();
+    await repository.create({ ...DEFAULT_CONFIG, name: "Authoring browser fixture" });
+    const pairing = await gateway.startPairing({ allowLan: false }), page = await browser.newPage();
+    page.setDefaultTimeout(2000);
+    await page.goto(`http://127.0.0.1:${pairing.port}/companion/`);
+    await page.getByLabel("One-time code").fill(pairing.code);
+    await page.getByRole("button", { name: "Pair", exact: true }).click();
+    await page.getByRole("status").filter({ hasText: "Connected to Studio." }).waitFor();
+    await page.locator("summary").filter({ hasText: /^Plugins and tool permissions$/ }).click();
+    await page.getByRole("button", { name: "Review plugins and tool permissions" }).click();
+    await page.getByRole("button", { name: "Draft a plugin" }).click();
+    const editor = page.getByRole("textbox", { name: "Plugin package JSON" });
+    const starter = JSON.parse(await editor.inputValue());
+    expect(starter.manifest.id).toBe("my.plugin");
+    await editor.fill(JSON.stringify({ ...starter, manifest: { ...starter.manifest, id: "browser.fixture", name: "Browser fixture",
+      documentation: "Inert browser-authored test" } }));
+    expect(await plugins.list()).toEqual([]);
+    await page.getByRole("button", { name: "Request save in Studio" }).click();
+    await expect.poll(() => reviewDetail).toContain("Inert browser-authored test");
+    expect(await plugins.list()).toEqual([]);
+    approve(true);
+    await page.getByRole("button", { name: "Browser fixture · 1.0.0 · Disabled" }).click();
+    expect((await plugins.list())[0]).toMatchObject({ pluginId: "browser.fixture", enabled: false });
+    await page.getByRole("button", { name: "Draft a new version" }).click();
+    const editTemplate = JSON.parse(await editor.inputValue());
+    expect(editTemplate.manifest).toMatchObject({ id: "browser.fixture", version: "" });
+    expect(await editor.inputValue()).not.toContain("Inert browser-authored test");
+    await editor.fill(JSON.stringify({ ...editTemplate, manifest: { ...editTemplate.manifest, version: "2.0.0" } }));
+    await page.getByRole("button", { name: "Request save in Studio" }).click();
+    await page.getByLabel("Installed version").waitFor();
+    expect((await plugins.list())[0]).toMatchObject({ activeVersion: "1.0.0", enabled: false,
+      versions: [{ version: "1.0.0" }, { version: "2.0.0" }] });
+  } finally {
+    approve(false);
+    await browser.close();
+    await gateway.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);

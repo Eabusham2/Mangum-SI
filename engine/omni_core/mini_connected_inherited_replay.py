@@ -4,6 +4,7 @@ from datetime import datetime
 from hashlib import sha256
 import math
 
+from .app_chat_input import validate_app_input_provenance
 from .mini_connected_layout import is_mini_connected_digest, is_mini_connected_id
 from .unlearning_fence import read_source_fence
 
@@ -12,6 +13,7 @@ FIELD = "inheritedReplay"
 _SAFE = (1 << 53) - 1
 _ORIGIN = {"sourceGraphId", "sourceRootSha256", "sourceJobId"}
 _EVIDENCE = {"evidenceParentId", "sourceSequence", "sourcePayloadSha256", "sourceRowSha256"}
+_TEXT_ROLES = ("human", "brain", "mcp-app")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +111,32 @@ def empty_inherited_replay():
     return {"streaks": {}, "completed": {}}
 
 
+def _replay_completion_group(key, origins):
+    origin = origins.get(key)
+    return None if origin is None else origin["sourceGraphId"]
+
+
+def require_mini_replay_completion_capacity(completed, origins, *, per_scope):
+    """The local owner and each checked inherited group have independent limits."""
+    counts = {}
+    for key in completed:
+        group = _replay_completion_group(key, origins)
+        counts[group] = counts.get(group, 0) + 1
+        if counts[group] > per_scope:
+            raise ValueError("Connected Mini completed replay history exceeds its original scope limit")
+
+
+def append_mini_replay_completion(completed, origins, key, origin, *, per_scope):
+    """Apply the existing FIFO budget within one scope without evicting another."""
+    group = None if origin is None else origin["sourceGraphId"]
+    scoped = [item for item in completed if _replay_completion_group(item, origins) == group]
+    evicted = set(scoped[:max(0, len(scoped) + 1 - per_scope)])
+    retained = {item: value for item, value in origins.items() if item not in evicted}
+    if origin is not None:
+        retained[key] = origin
+    return [*(item for item in completed if item not in evicted), key], retained
+
+
 def checked_inherited_queue(value, descriptor, owner):
     """Separate original local queue authority from the inherited job namespace."""
     if type(value) is not dict or type(value.get("version")) is not int:
@@ -125,9 +153,12 @@ def checked_inherited_queue(value, descriptor, owner):
         _group(descriptor, group)
         if not _count(streak):
             raise ValueError("Connected Mini replay has an invalid inherited novelty streak")
+    if not all(is_mini_connected_digest(key) for key in value["completed"]):
+        raise ValueError("Connected Mini replay has an invalid completed job ID")
+    completed = set(value["completed"])
     for key, origin in scopes["completed"].items():
         _origin_group(origin, descriptor, pending=False)
-        if key != inherited_job_id(owner, origin) or key not in value["completed"] or origin["sourceGraphId"] not in scopes["streaks"]:
+        if key != inherited_job_id(owner, origin) or key not in completed or origin["sourceGraphId"] not in scopes["streaks"]:
             raise ValueError("Connected Mini replay inherited tombstone lost its exact owner")
     return scopes
 
@@ -135,12 +166,24 @@ def checked_inherited_queue(value, descriptor, owner):
 def require_inherited_job_identity(job, scopes, descriptor, owner):
     origin = job.get(FIELD)
     _origin_group(origin, descriptor, pending=True)
-    if (origin["sourceGraphId"] not in scopes["streaks"] or job.get("evidenceRole") not in ("human", "brain")
-            or "inputProvenance" in job or job.get("afterimageId") != "" or job.get("candidateCheckpoint") != "last-atomic-neural-generation"
+    if (origin["sourceGraphId"] not in scopes["streaks"] or job.get("evidenceRole") not in _TEXT_ROLES
+            or (job["evidenceRole"] == "mcp-app") != ("inputProvenance" in job)
+            or job.get("afterimageId") != "" or job.get("candidateCheckpoint") != "last-atomic-neural-generation"
             or origin["sourceJobId"] != _hash(origin["sourceGraphId"], job["turnId"], job["inputSha256"], "chat-slow-learning-v1")
             or job["jobId"] != inherited_job_id(owner, origin)):
         raise ValueError("Connected Mini inherited replay job lost its original scope or exact native checkpoint")
     return origin
+
+
+def checked_mini_replay_app_source(job):
+    if job["evidenceRole"] not in _TEXT_ROLES or (job["evidenceRole"] == "mcp-app") != ("inputProvenance" in job):
+        raise ValueError("Connected Mini inherited replay lost its original text attribution")
+    if job["evidenceRole"] != "mcp-app":
+        return None
+    source = validate_app_input_provenance(job["inputProvenance"], input_sha256=job["inputSha256"])
+    if job["turnId"] != "app-" + source["observationId"] or not is_mini_connected_id(source["sourceBrainId"]):
+        raise ValueError("Connected Mini inherited replay lost its original App text attribution")
+    return source
 
 
 def require_inherited_replay_message(ledger, descriptor, job, origin, *, policy):
@@ -151,6 +194,10 @@ def require_inherited_replay_message(ledger, descriptor, job, origin, *, policy)
     owners.update(leaf["sourceId"] for leaf in descriptor["regions"][start:end])
     owners.update(group["sourceGraphId"] for group in descriptor.get("inheritedModalitySelectors", ())
                   if group["firstRegion"] < end and start < group["firstRegion"] + group["regionCount"])
+    app_source = checked_mini_replay_app_source(job)
+    if app_source is not None:
+        # A re-key can change the immediate graph owner, not the historical App source.
+        owners.add(app_source["sourceBrainId"])
     if any(read_source_fence(identity, policy=policy) is not None for identity in owners):
         raise ValueError("Connected Mini inherited replay is blocked by an original source exclusion")
     if ledger.connection.execute("SELECT type FROM sqlite_schema WHERE name='mini_connected_conversation_sources'").fetchone() != ("table",):
@@ -170,11 +217,13 @@ def require_inherited_text_job(message, job):
     from .online_replay import replay_window
     from .tokenizer import ByteTokenizer
 
+    source = checked_mini_replay_app_source(job)
+    role = "human" if source is not None else job["evidenceRole"]
     turn = message.get("turn_id") if message is not None else None
     if (type(turn) is not str or not 0 < len(turn) <= 128 or turn != turn.strip() or any(c in turn for c in "\0\r\n")
-            or job["evidenceRole"] not in ("human", "brain") or "inputProvenance" in job
-            or job["turnId"] != (turn + ":self" if job["evidenceRole"] == "brain" else turn)
-            or message.get("role") != job["evidenceRole"] or "input_provenance" in message or "native_audio_input" in message
+            or job["turnId"] != (turn + ":self" if role == "brain" else turn) or message.get("role") != role
+            or ("input_provenance" in message) != (source is not None) or message.get("input_provenance") != source
+            or any(field in message for field in ("native_audio_input", "nativeAudioInput", "inputProvenance"))
             or type(message.get("content")) is not str or not message["content"] or observed_input_sha256(message) != job["inputSha256"]):
         raise ValueError("Connected Mini inherited replay needs its exact observed original text message")
     for name in ("queuedAt", "lastProgressAt"):

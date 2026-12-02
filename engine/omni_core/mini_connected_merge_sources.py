@@ -542,12 +542,14 @@ def stage_mini_connected_nested_application_inputs(private, plan, parents, *, po
 
 
 def require_nested_mini_empty_application(engine, root, *, policy, cancelled=None, allow_owned_latent_replay=False,
-        allow_owned_working=False, allow_owned_dialogue=False, allow_owned_pending=False):
+        allow_owned_working=False, allow_owned_dialogue=False, allow_owned_pending=False, allow_owned_app_observations=False):
     """Check application boundaries and price the selected training count."""
     from .mini_connected_application_rebind import _held_image, _role, _stream
     from .mini_connected_application_state import validate_application_state
+    from .mini_connected_app_observation import APP_HISTORY_TABLE, APP_STATE_TABLE
     from .mini_connected_controller_state import capture_mini_connected_controller_state
     from .mini_connected_replay_rekey import _queue, _request_jobs
+    from .mini_connected_resident_working import _schema as _resident_working_schema
 
     engine = Path(engine)
     _directory(engine)
@@ -566,12 +568,14 @@ def require_nested_mini_empty_application(engine, root, *, policy, cancelled=Non
                 db.executescript("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
                 if role == "replay" and allow_owned_latent_replay is not True and db.execute("SELECT 1 FROM replay LIMIT 1").fetchone() is not None:
                     raise ValueError("Connected Mini nested Merge cannot yet adopt active replay tensors")
-                if role == "working" and allow_owned_working is not True and db.execute("SELECT 1 FROM working_pages LIMIT 1").fetchone() is not None:
-                    raise ValueError("Connected Mini nested Merge cannot yet adopt active working-memory pages")
+                if role == "working" and allow_owned_working is not True and (_resident_working_schema(db)
+                        or db.execute("SELECT 1 FROM working_pages LIMIT 1").fetchone() is not None):
+                    raise ValueError("Connected Mini nested Merge cannot yet adopt active working-memory pages or resident activity")
                 if role != "conversation":
                     continue
-                if db.execute("SELECT 1 FROM sqlite_schema WHERE lower(name)='mini_connected_app_observation'").fetchone():
-                    raise ValueError("Connected Mini nested Merge cannot yet adopt an active App observation frontier")
+                if allow_owned_app_observations is not True and db.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE lower(name) IN (?,?)", (APP_STATE_TABLE, APP_HISTORY_TABLE)).fetchone():
+                    raise ValueError("Connected Mini nested Merge requires an exact passive App observation adoption plan")
                 selected = None if allow_owned_dialogue is True else capture_mini_connected_controller_state(db, owner, policy, receipt["bytes"])
                 if selected is not None:
                     _, _, _, tokens, activity, context = selected.row
@@ -605,4 +609,5 @@ def require_nested_mini_parent_application(source, engine, *, policy, cancelled=
             raise ValueError("Mixed Mini Merge changed its selected exact solo SQLite images")
         return source.selected_root["counters"]["training_steps"]
     return require_nested_mini_empty_application(engine, source.selected_root, policy=policy, cancelled=cancelled,
-        allow_owned_latent_replay=True, allow_owned_working=True, allow_owned_dialogue=True, allow_owned_pending=True)
+        allow_owned_latent_replay=True, allow_owned_working=True, allow_owned_dialogue=True, allow_owned_pending=True,
+        allow_owned_app_observations=True)

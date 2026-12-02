@@ -27,6 +27,26 @@ export function miniBpwForArchitecture(value: unknown): MiniBpwPreset | undefine
   }
 }
 
-export function miniArchitectureLabel(preset: MiniBpwPreset | undefined): string {
-  return preset === undefined ? "Mini" : `Mini · ${preset} BPW`;
+/** List the verified birth presets, not the BPW of the combined graph. */
+export function miniBpwPresetsForRegions(regions: readonly unknown[]): readonly MiniBpwPreset[] | undefined {
+  if (regions.length < 2) return undefined;
+  const known = new Set<MiniBpwPreset>();
+  for (const region of regions) {
+    const preset = miniBpwForArchitecture(region);
+    if (preset === undefined) return undefined;
+    known.add(preset);
+  }
+  return MINI_BPW_PRESETS.filter(preset => known.has(preset));
+}
+
+export function commonMiniBpwForRegions(regions: readonly unknown[]): MiniBpwPreset | undefined {
+  const presets = miniBpwPresetsForRegions(regions);
+  return presets?.length === 1 ? presets[0] : undefined;
+}
+
+export function miniArchitectureLabel(preset: MiniBpwPreset | undefined, retainedPresets?: readonly MiniBpwPreset[]): string {
+  if (isMiniBpwPreset(preset)) return `Mini · ${preset} BPW`;
+  if (!Array.isArray(retainedPresets) || !retainedPresets.every(isMiniBpwPreset)) return "Mini";
+  const known = MINI_BPW_PRESETS.filter(value => retainedPresets.includes(value));
+  return known.length > 1 ? `Mini · ${known.join(" / ")} BPW` : "Mini";
 }

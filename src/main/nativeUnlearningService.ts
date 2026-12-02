@@ -346,14 +346,17 @@ export class NativeUnlearningService {
     const clear = async (phase: NativeContextClearReceipt["phase"]) => {
       const requestId = requestPart(live.job.requestId, phase);
       await this.loaded(live, true);
-      return checkedClear(await this.dependencies.clearContext(brainId, requestId, phase, signal,
+      const result = checkedClear(await this.dependencies.clearContext(brainId, requestId, phase, signal,
         () => this.loaded(live, true), live.sourceAuthority), brainId, requestId, phase);
+      await this.loaded(live, true);
+      return result;
     };
     this.update(live, { state: "clearing-before-check" });
-    const before = await clear("before_check");
-    this.update(live, { contextClearBefore: before, verification: this.inconclusive() });
+    let before: NativeContextClearReceipt | undefined;
     let verification = this.inconclusive();
     try {
+      before = await clear("before_check");
+      this.update(live, { contextClearBefore: before, verification });
       if (expectedInstalledParameter && before.parameterChecksumAfter !== expectedInstalledParameter)
         throw new Error("The private recall check cannot use a different installed factor generation.");
       this.update(live, { state: "checking" });
@@ -368,10 +371,10 @@ export class NativeUnlearningService {
     } finally {
       this.update(live, { state: "clearing-after-check" });
       const after = await clear("after_check");
-      if (after.parameterChecksumBefore !== before.parameterChecksumAfter ||
-          Number(after.freshAttentionEpoch) <= Number(before.freshAttentionEpoch))
+      if (before && (after.parameterChecksumBefore !== before.parameterChecksumAfter ||
+          Number(after.freshAttentionEpoch) <= Number(before.freshAttentionEpoch)))
         throw new Error("The final Mini context boundary did not preserve its verified learned state.");
-      this.update(live, { contextClearAfter: after, verification });
+      this.update(live, { contextClearAfter: after, verification: live.controller.signal.aborted ? this.inconclusive() : verification });
     }
   }
 
@@ -520,11 +523,16 @@ export class NativeUnlearningService {
       } catch {
         // The separately verified source/attention cleanup stays committed.
         // No evaluator, approval or recall outcome is inferred on failure.
+        if (live.job.state === "clearing-after-check" && (!live.job.contextClearBefore || !live.job.contextClearAfter)) {
+          this.update(live, { state: "uncertain", verification: this.inconclusive(),
+            error: "Source cleanup is committed, but Studio could not confirm both private context clears. No erasure is proven." });
+          return;
+        }
         this.update(live, { promotionState: live.job.promotionState ?? "unconfirmed", verification: this.inconclusive(),
           error: live.job.promotionState === "no-edit-proposed" ? "Source cleanup is committed; the private recall check was inconclusive."
             : "Source cleanup is committed, but no final weight-edit result was confirmed." });
       }
-      this.update(live, { state: "complete" });
+      this.update(live, { state: live.controller.signal.aborted ? "cancelled" : "complete" });
       return;
     }
     try {

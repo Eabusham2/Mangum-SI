@@ -11,7 +11,8 @@ import { agentForkPolicy, requireAgentForkSettingsUpdate } from "./agentForkPoli
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { assertResourceConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { withBrainWrite } from "./brainWriteCoordinator";
-import type { MobileBrainSettingChange, MobileBrainSettingsSnapshot } from "./mobileBrainSettings";
+import { reviewedAgentFamilySettings, type MobileAgentFamilyChange, type MobileAgentFamilySnapshot, type MobileAgentFamilySource,
+  type MobileBrainSettingChange, type MobileBrainSettingsSnapshot } from "./mobileBrainSettings";
 import type { ChatResourceOperation } from "../shared/chatWorkspaceControls";
 import { isSideChatForkId } from "../shared/sideChat";
 
@@ -57,6 +58,34 @@ function ownedId(value: unknown): string { if (typeof value !== "string" || !ID.
 export class BrainSettingsBridge {
   constructor(private readonly dependencies: BrainSettingsBridgeDependencies) {}
 
+  /** Project the document the gateway already read. Never refresh a live family from GET. */
+  inspectCompanionAgentFamily(brain: MobileAgentFamilySource): MobileAgentFamilySnapshot | undefined {
+    if (!brain.config || brain.readiness?.state !== "ready" || brain.lineage?.rootId !== brain.id ||
+        brain.lineage.parentId || isSideChatForkId(brain.id) || this.dependencies.agentForks?.rootFor(brain.id) !== brain.id) return;
+    const { revision, settings } = agentForkPolicy(brain.config);
+    return { policyRevision: revision, configSha256: resourceConfigurationHash(brain.config), enabled: settings.agentForkEnabled,
+      maximum: settings.agentMaxConcurrent, branchOverrideEnabled: settings.agentBranchOverrideEnabled };
+  }
+
+  async applyCompanionAgentFamily(brainId: string, change: MobileAgentFamilyChange, authority: HostActionOriginAuthority): Promise<void> {
+    ownedId(brainId);
+    const { repository, workspaceControls, agentForks } = this.dependencies;
+    const assertCurrent = async () => {
+      authority.signal.throwIfAborted(); await authority.assertCurrent(); authority.signal.throwIfAborted();
+      if (agentForks?.rootFor(brainId) !== brainId) throw new Error("The main agent family owner changed.");
+    };
+    await assertCurrent();
+    const brain = await repository.get(brainId, false);
+    const settings = brain.id === brainId && reviewedAgentFamilySettings(this.inspectCompanionAgentFamily(brain), change);
+    if (!settings) throw new Error("The exact agent policy or main brain changed.");
+    const receipt = await this.execute(brainId, "brain.agents", { expectedConfigSha256: change.configSha256,
+      expectedRevision: change.policyRevision, settings }, authority.revision, authority.signal, { ...authority, assertCurrent }) as ChatResourceOperation;
+    const saved = await workspaceControls.settleSettingsOperation(brainId, receipt.id);
+    await assertCurrent();
+    if (saved.state !== "applied" || saved.error || saved.appliedConfigSha256 !== saved.reviewedConfigSha256)
+      throw new Error("Studio did not confirm the exact agent policy change.");
+  }
+
   async inspectCompanion(brainId: string): Promise<MobileBrainSettingsSnapshot> {
     ownedId(brainId);
     if (isSideChatForkId(brainId)) throw new Error("A temporary side chat has no companion settings.");
@@ -65,7 +94,7 @@ export class BrainSettingsBridge {
     if (brain.id !== brainId || brain.readiness.state !== "ready") throw new Error("No ready selected brain.");
     const { config } = brain, autoLoad = await service.instanceAutoLoadPreferences(brainId);
     if (autoLoad.brainId !== brainId) throw new Error("The Auto-load preference has a different owner.");
-    return { schemaVersion: 1, brainId, configSha256: resourceConfigurationHash(config), onlineLearning: config.onlineLearning,
+    return { schemaVersion: 1, brainId, configSha256: resourceConfigurationHash(config), onlineLearning: true,
       activeMode: config.idleCognition, bestWorkEnabled: config.bestWorkEnabled ?? false,
       bestWorkExplorationBranches: config.bestWorkExplorationBranches ?? 16, autoLoad: autoLoad.enabled, autoLoadRevision: autoLoad.revision };
   }
@@ -83,6 +112,7 @@ export class BrainSettingsBridge {
     if (before.configSha256 !== expectedConfigSha256 || change.setting === "autoLoad" && before.autoLoadRevision !== change.autoLoadRevision)
       throw new Error("The selected settings changed. Review them again.");
     const { setting, value } = change;
+    if (setting === "onlineLearning" && value === false) throw new Error("Chat learning is always on for saved brains.");
     let receipt: ChatResourceOperation;
     if (change.setting === "bestWorkEnabled" || change.setting === "bestWorkExplorationBranches") {
       const brain = await repository.get(brainId, false);

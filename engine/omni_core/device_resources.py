@@ -188,12 +188,19 @@ class DeviceResourceManager:
             return retire_optional_tensor_storage_owner(self)
         return 0
 
-    def allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None):
+    def _spill_manager(self):
         from .drive_pool import DrivePoolManager
         with self._lock:
             if self._drive_pool is None:
                 self._drive_pool = DrivePoolManager(self.policy, self.settings)
-        return self._drive_pool.allocate(byte_count, operation, suffix, cancelled=cancelled)
+            return self._drive_pool
+
+    def require_selected_spill_drives(self):
+        self._spill_manager().require_selected()
+
+    def allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None, prefer_external=False):
+        return self._spill_manager().allocate(byte_count, operation, suffix, cancelled=cancelled,
+            **({"prefer_external": True} if prefer_external else {}))
 
     def topology(self, *, fresh=False):
         with self._lock:

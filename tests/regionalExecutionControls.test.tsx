@@ -15,6 +15,7 @@ vi.mock("react", async importOriginal => {
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { RegionalExecutionControls, regionalExecutionDeviceChoices, regionalExecutionStatusLabel,
   setRegionalExecutionRoute } from "../src/renderer/src/RegionalExecutionControls";
+import { MiniRegionalProjectionControls } from "../src/renderer/src/MiniRegionalProjectionControls";
 import type { DeviceResourceSettings, DeviceResourceTopology, RegionalExecutionRegion, RegionalExecutionStatus, ResourceDevice } from "../src/shared/deviceResources";
 import type { RegionalExecutionApi, RegionalExecutionPrepared } from "../src/shared/regionalExecution";
 
@@ -81,6 +82,76 @@ function text(node: ReactNode): string { if (typeof node === "string" || typeof 
 function button(node: ReactNode, label: string): ReactElement { const found = elements(node).find(value => value.type === "button" && text(value).trim() === label); if (!found) throw new Error(`Missing button ${label}`); return found; }
 function routeSelect(node: ReactNode): ReactElement { const found = elements(node).find(value => value.type === "select"); if (!found) throw new Error("Missing regional route selector"); return found; }
 const click = (value: ReactElement) => (value.props as { onClick(): void }).onClick();
+
+it("drafts a selected Mini region without arming the whole-block regional control", () => {
+  const settings: DeviceResourceSettings = { version: 1, allowStorageSpill: false, autoIncreaseStorage: false, storageDirectories: [],
+    allocations: [{ deviceId: "mps:0", enabled: true, mode: "manual", percent: 63, autoIncrease: false }],
+    regionalExecution: { version: 1, mode: "manual", enabled: true, routes: [] } };
+  const onChange = vi.fn();
+  const props = { settings, regionCount: 2, loaded: false, onChange };
+  const view = MiniRegionalProjectionControls(props);
+  expect(text(view)).toContain("learned factors");
+  expect(text(view)).not.toContain("Activate reviewed routes");
+  const entry = elements(view).find(el => el.type === "label" && text(el).trim() === "mini-region-1")!;
+  const control = elements(entry).find(el => el.type === "input")!.props as {
+    checked: boolean; onChange(event: { currentTarget: { checked: boolean } }): void;
+  };
+  expect(control.checked).toBe(false);
+  control.onChange({ currentTarget: { checked: true } });
+  expect(onChange).toHaveBeenCalledWith({ ...settings, regionalExecution: { version: 1, mode: "manual", enabled: true,
+    routes: [{ regionId: "mini-region-1", deviceId: "mps:0", executionMode: "native" }] } });
+  expect(MiniRegionalProjectionControls({ ...props, loaded: true }).props.disabled).toBe(true);
+});
+
+it("lets a cold Mini select an observed accelerator and keeps every region on CPU until assigned", () => {
+  const vulkanId = "vulkan:" + "a".repeat(32), npuId = "npu:vendor-device";
+  const settings: DeviceResourceSettings = { ...SETTINGS, storageDirectories: ["/selected-cold-store"],
+    allocations: [...SETTINGS.allocations, { deviceId: npuId, enabled: false, mode: "manual", percent: 47, autoIncrease: false }],
+    regionalExecution: undefined };
+  const topology: DeviceResourceTopology = { ...TOPOLOGY, platform: "Linux", measurementRequested: false, devices: [
+    { ...device(vulkanId, "vulkan", "Qualified Vulkan transport", false), executionDevice: vulkanId,
+      memoryGroupId: vulkanId, miniVulkanDirect: true },
+    { ...device(npuId, "npu", "Registered NPU transport", false), tensorStorageSupported: true },
+    { ...device("cuda:0000:39:00.0", "cuda", "ROCm without its allocator API", false),
+      miniRocmProjection: true, tensorStorageSupported: true, allocatorLimitSupported: false },
+    device("gpu:directml", "directml", "Unsupported DirectML", true)
+  ] };
+  const onChange = vi.fn(), props = { settings, topology, regionCount: 3, loaded: false, onChange };
+  const view = MiniRegionalProjectionControls(props);
+  const picker = elements(view).find(el => el.type === "select" &&
+    (el.props as { "aria-label"?: string })["aria-label"] === "Mini regional accelerator");
+  expect(picker).toBeDefined();
+  const options = elements(picker).filter(el => el.type === "option").map(el => (el.props as { value: string }).value);
+  expect(new Set(options)).toEqual(new Set(["", vulkanId, npuId]));
+  const choose = (picker!.props as { onChange(event: { currentTarget: { value: string } }): void }).onChange;
+  choose({ currentTarget: { value: "gpu:directml" } });
+  expect(onChange).not.toHaveBeenCalled();
+  choose({ currentTarget: { value: npuId } });
+  expect(onChange).toHaveBeenCalledWith({ ...settings, allocations: settings.allocations.map(row =>
+    row.deviceId === npuId ? { ...row, enabled: true } : row),
+  regionalExecution: { version: 1, enabled: true, mode: "manual", routes: [] } });
+  expect(elements(MiniRegionalProjectionControls({ ...props, loaded: true })).some(el => el.type === "select")).toBe(false);
+});
+
+it("assigns disjoint Mini regions to explicitly enabled dedicated CUDA devices", () => {
+  const left = "cuda:GPU-00112233-0123-4567-89ab-fedcba098765", right = "cuda:GPU-01234567-0123-4567-89ab-fedcba098765";
+  const settings: DeviceResourceSettings = { ...SETTINGS, allocations: [left, right].map(deviceId => ({ deviceId,
+    enabled: true, mode: "manual", percent: 51, autoIncrease: false })), regionalExecution: { version: 1, mode: "manual", enabled: true,
+      routes: [{ regionId: "mini-region-0", deviceId: left, executionMode: "native" }] } };
+  const topology: DeviceResourceTopology = { ...TOPOLOGY, platform: "Linux", measurementRequested: false,
+    devices: [left, right].map((id, index) => ({ ...device(id, "cuda", `NVIDIA ${index}`, false),
+      executionDevice: `cuda:${index}`, memoryGroupId: id, tensorStorageSupported: true, allocatorLimitSupported: true })) };
+  const onChange = vi.fn();
+  const view = MiniRegionalProjectionControls({ ...{ settings, topology, onChange }, regionCount: 3, loaded: false });
+  const selects = elements(view).filter(el => el.type === "select");
+  expect(selects).toHaveLength(3);
+  const { onChange: change } = selects[1]!.props as { onChange(event: { currentTarget: { value: string } }): void };
+  change({ currentTarget: { value: right } });
+  expect(onChange).toHaveBeenCalledWith({ ...settings, regionalExecution: { ...settings.regionalExecution, routes: [
+    { regionId: "mini-region-0", deviceId: left, executionMode: "native" },
+    { regionId: "mini-region-1", deviceId: right, executionMode: "native" }
+  ] } });
+});
 
 describe("manual regional execution controls", () => {
   it("offers only CPU/Metal native and explicit CUDA fallback while enabling the allocation without changing its percentage", () => {

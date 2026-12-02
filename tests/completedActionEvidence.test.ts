@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompletedActionEvidenceStore, actionEvidenceFileHash, actionEvidenceJsonChunks,
   savedActionEvidenceFiles, rekeyActionEvidenceJobs, validateActionEvidenceReceipt } from "../src/main/completedActionEvidence";
 import { BrainService } from "../src/main/brainService";
+import { EngineRequestError } from "../src/main/engineSupervisor";
 import { issueBestWorkDeferredEffect, requireBestWorkDeferredEffect, retireBestWorkDeferredEffect } from "../src/main/bestWorkDeferredEffect";
 import { persistAuthorizedToolIntent, nativeToolInvocationSha256 } from "../src/main/toolIntentJournal";
 import type { ActionEvent } from "../src/shared/types";
@@ -185,6 +186,31 @@ function methodService(store: CompletedActionEvidenceStore, request: ReturnType<
   return { value, done: () => privateState.actionEvidenceDrains.get("brain") ?? Promise.resolve() };
 }
 describe("constructor-free durable host learning drain", () => {
+  it.each(["excluded-span", "scan-unverified"])("leaves a %s result saved but continues later eligible learning jobs", async reason => {
+    vi.useFakeTimers();
+    const { store } = await setup();
+    const request = vi.fn();
+    const service = methodService(store, request);
+    for (const value of ["first fixture", "second fixture"]) {
+      const event = actual({ value });
+      await service.value.queueCompletedActionEvidence("brain", event, event.execution!.output);
+    }
+    const [first, second] = await store.pending();
+    expect(first).toBeDefined(); expect(second).toBeDefined();
+    request.mockImplementation(async (_method: string, params: Record<string, unknown>) => {
+      if (params.evidenceId === first!.evidenceId) throw new EngineRequestError("Automatic tool evidence was withheld.", -32062, {
+        automaticActionResultRefused: true, reason, evidenceId: params.evidenceId
+      });
+      return { brainId: "brain", evidenceId: params.evidenceId, executionId: params.executionId, evidenceSha256: params.evidenceSha256,
+        committed: true, processed: true, duplicate: false };
+    });
+    service.value.selectCompletedActionLearningOwner("brain"); await service.done();
+    expect(await store.read(first!.evidenceId)).toMatchObject({ state: "pending", error: "Automatic tool evidence was withheld." });
+    expect(await store.read(second!.evidenceId)).toMatchObject({ state: "complete" });
+    await vi.advanceTimersByTimeAsync(15_001); await service.done();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it("retains the selected Spawn under identical dispatch operands without starting learning", async () => {
     const { engine, store, admit } = await setup();
     const output = { state: "queued", forkId: "child", jobId: "job" }, event = actual(output);

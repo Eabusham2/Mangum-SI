@@ -232,7 +232,7 @@ def _observed_commit(engine, payer, proposed_sha, previous_sha):
 
 def _commit_checkpoint(storage, architecture, links, decoder, expected_root_sha256, cancelled, application_stores,
                        stage_execution=None, growth_operation_id=None, replace_execution=None, fresh_attention_boundary=None,
-                       source_cleanup=None):
+                       source_cleanup=None, verify_genesis_application=None):
     from .mini_connected_expert_growth_state import FIELD as _GROWTH, mini_connected_expert_growth_witness_bytes
     from .mini_connected_growth import (confirm_mini_connected_growth_selection,
                                         has_pending_mini_connected_expert_selection,
@@ -250,6 +250,9 @@ def _commit_checkpoint(storage, architecture, links, decoder, expected_root_sha2
     with binding.pager._lock, ExitStack() as custody:
         _require_link_bank_graph(links, binding)
         previous, stamp = _current(engine, payer)
+        if verify_genesis_application is not None and (not callable(verify_genesis_application) or previous is not None
+                or decoder is not None or application_stores is None or not application_stores.genesis):
+            raise ValueError("Connected Mini initial application verifier requires an unpublished genesis")
         if previous is None and descriptor.get("inheritedModalitySelectors"):
             raise ValueError("Connected Mini grouped birth needs its dedicated inherited-state publication; ordinary genesis cannot replace it")
         if expected_root_sha256 is not None and stamp != expected_root_sha256:
@@ -325,6 +328,8 @@ def _commit_checkpoint(storage, architecture, links, decoder, expected_root_sha2
             selected[_NAP_EVALUATION] = previous[_NAP_EVALUATION]
         if application_stores is not None:
             selected["applicationState"] = save_application_state(engine, application_stores, payer, cancelled)
+            if verify_genesis_application is not None:
+                verify_genesis_application(selected["applicationState"])
         elif previous is not None and "applicationState" in previous:
             verify_application_state(engine, previous["applicationState"], payer, cancelled)
             selected["applicationState"] = previous["applicationState"]
@@ -361,9 +366,11 @@ def _commit_checkpoint(storage, architecture, links, decoder, expected_root_sha2
         return observed
 
 
-def save_mini_connected_checkpoint(storage, architecture, links, *, decoder=None, cancelled=None, application_stores=None):
+def save_mini_connected_checkpoint(storage, architecture, links, *, decoder=None, cancelled=None, application_stores=None,
+                                   _verify_genesis_application=None):
     """Select a new issued link bank without replacing an earlier selected file."""
-    return _commit_checkpoint(storage, architecture, links, decoder, None, cancelled, application_stores).root
+    return _commit_checkpoint(storage, architecture, links, decoder, None, cancelled, application_stores,
+                              verify_genesis_application=_verify_genesis_application).root
 
 
 def commit_mini_connected_checkpoint(storage, architecture, links, decoder, *, expected_root_sha256, cancelled=None,
@@ -385,7 +392,8 @@ class MiniConnectedCheckpoint:
 
 
 @contextmanager
-def open_mini_connected_checkpoint(storage, weights, working, scratch_directory, *, cancelled=None, _resume_checkpoint=None):
+def open_mini_connected_checkpoint(storage, weights, working, scratch_directory, *, cancelled=None, _resume_checkpoint=None,
+                                   _region_scratch_bytes=()):
     """Open only the retained sources and bank selected by this actual Root."""
     if (type(weights) is not NativeCorePager or type(working) is not WorkingAttentionPager
             or type(weights.shared_resource_policy) is not ResourcePolicy
@@ -428,7 +436,7 @@ def open_mini_connected_checkpoint(storage, weights, working, scratch_directory,
                 expected_sha256=receipt["sha256"], cancelled=cancelled)
             decoder = load_mini_connected_decoder(stage, descriptor, links, working, scratch_directory,
                 cancelled=cancelled, _overlays=overlays, _expert_growth=root.get("expertGrowth"), _depth_growth=root.get(_DEPTH),
-                _router_growth=root.get(_ROUTER))
+                _router_growth=root.get(_ROUTER), _region_scratch_bytes=_region_scratch_bytes)
             lifetime.callback(decoder.close)
             if _current(engine, payer)[1] != root_sha:
                 raise ValueError("Connected Mini Root changed while opening its native generation")

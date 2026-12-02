@@ -10,7 +10,7 @@ from .device_resources import DeviceResourceManager
 from .mini_connected_load_authority import _ledger_identity, _open_ledger
 from .mini_metal_direct import DirectMiniMetalResources, intel_metal_device_id, intel_metal_host, native_intel_metal_observation
 from .mini_metal_packed_runtime import shader_present
-from .mini_projection_preferences import mini_cpu_policy_can_borrow_projection
+from .mini_projection_preferences import mini_cpu_policy_can_borrow_projection, mini_regional_projection_grant_matches
 from .offload import ResourcePolicy
 from .shared_resource_ledger import SharedResourceLedger
 
@@ -43,6 +43,8 @@ def _selected_grant(payer):
             if len(grants) != 1 or not ledger._valid_device_grant(grants[0]):
                 return None
             grant = grants[0]
+            if not mini_regional_projection_grant_matches(payer, db, grant):
+                return None
             if (grant["pid"], grant["session"], grant["execution_device"]) != (main_pid, session, "mps"):
                 return None
             physical = grant["device_id"]

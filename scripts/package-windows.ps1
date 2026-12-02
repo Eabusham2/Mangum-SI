@@ -17,6 +17,31 @@ if ($HostArch -ne $Arch) {
 if ($env:OMNI_ENGINE_BUILD_PROFILE -ceq "cuda128" -and ($Arch -ne "x64" -or $SkipBuild.IsPresent)) {
   throw "Packaging the cuda128 profile requires a fresh worker build on native Windows x64."
 }
+$NativeCandidate = $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT -or $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256
+$NativeSignedQualification = -not [string]::IsNullOrEmpty($env:OMNI_NATIVE_ARM64_SIGNED_COMMIT)
+if (($env:OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE -or $NativeSignedQualification) -and -not $NativeCandidate) {
+  throw "Native ARM64 signing or CUDA staging requires the exact native worker qualification inputs."
+}
+if ($NativeCandidate) {
+  if ($Arch -ne "arm64" -or $SkipBuild.IsPresent -or $env:GITHUB_ACTIONS -ceq "true" -or $env:OMNI_RELEASE_COMMIT -or
+      $env:OMNI_MINI_CUDA_SIDECAR_STAGE -or
+      ($env:OMNI_ENGINE_BUILD_PROFILE -and $env:OMNI_ENGINE_BUILD_PROFILE -cne "default")) {
+    throw "The native ARM64 worker candidate requires a fresh local ARM64 desktop package without hosted release or x64 CUDA stages."
+  }
+  if (-not $NativeSignedQualification -and ($env:WIN_CSC_LINK -or $env:WIN_CSC_KEY_PASSWORD -or $env:CSC_LINK -or $env:CSC_KEY_PASSWORD)) {
+    throw "Unsigned native ARM64 qualification cannot use signing credentials."
+  }
+  if (-not $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT -or $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256 -cnotmatch '^[a-f0-9]{64}$') {
+    throw "Select both the native ARM64 worker qualification receipt and its exact SHA-256."
+  }
+  if ((Get-FileHash -LiteralPath $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256) {
+    throw "The selected native ARM64 worker receipt differs from its original SHA-256."
+  }
+  if ($NativeSignedQualification) {
+    & node (Join-Path $PSScriptRoot "windows-arm64-signed-qualification.cjs") package | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Signed native ARM64 preflight failed." }
+  }
+}
 
 Push-Location $RepoRoot
 try {
@@ -25,9 +50,11 @@ try {
     if ($LASTEXITCODE -ne 0) {
       throw "Desktop build failed with exit code $LASTEXITCODE."
     }
-    & npm.cmd run build:engine:win
-    if ($LASTEXITCODE -ne 0) {
-      throw "Engine build failed with exit code $LASTEXITCODE."
+    if (-not $NativeCandidate) {
+      & npm.cmd run build:engine:win
+      if ($LASTEXITCODE -ne 0) {
+        throw "Engine build failed with exit code $LASTEXITCODE."
+      }
     }
   } else {
     $EngineExecutable = Join-Path $RepoRoot "engine-dist\\omni-engine\\omni-engine.exe"
@@ -69,9 +96,13 @@ try {
     "zip",
     "--$Arch",
     "--publish",
-    "never",
-    "--config.forceCodeSigning=$ForceCodeSigning"
+    "never"
   )
+  if ($NativeCandidate) {
+    $BuilderArguments += @("--config", (Join-Path $PSScriptRoot "windows-arm64-qualification-builder.cjs"))
+  } else {
+    $BuilderArguments += "--config.forceCodeSigning=$ForceCodeSigning"
+  }
   & npx.cmd @BuilderArguments
   if ($LASTEXITCODE -ne 0) {
     throw "Windows packaging failed with exit code $LASTEXITCODE."

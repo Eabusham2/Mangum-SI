@@ -9,6 +9,7 @@ export interface MiniFactorInstallExpectation {
   operation: "promote" | "rollback";
   evaluationSha256: string;
   baselineSha256: string;
+  practiceTrainingProofSha256?: string;
   before: Omit<Lineage, "rootSha256">;
   after: Omit<Lineage, "rootSha256">;
 }
@@ -21,7 +22,7 @@ export interface MiniFactorInstallSelection extends Omit<MiniFactorInstallExpect
   selectionSha256: string;
   recordSha256: string;
   evaluationFileSha256: string;
-  factorJournalSha256: string;
+  factorJournalSha256?: string;
 }
 export interface MiniFactorInstallAttempt {
   selection: MiniFactorInstallSelection;
@@ -40,12 +41,14 @@ const exact = (value: Record<string, unknown>, fields: readonly string[]) =>
 
 export function checkedMiniFactorSelection(raw: unknown, expected: MiniFactorInstallExpectation, operationId: string): MiniFactorInstallSelection {
   const selected = row(raw), { selectionSha256, ...body } = selected;
+  const evidence = expected.practiceTrainingProofSha256 === undefined ? "factorJournalSha256" : "practiceTrainingProofSha256";
   if (!exact(selected, ["format", "version", "brainId", "candidateId", "operationId", "operation", "before", "after", "baselineSha256",
-    "recordSha256", "evaluationFileSha256", "evaluationSha256", "factorJournalSha256", "selectionSha256"]) ||
+    "recordSha256", "evaluationFileSha256", "evaluationSha256", evidence, "selectionSha256"]) ||
     selected.format !== "omni-mini-factor-install-selection" || selected.version !== 1 || selected.brainId !== expected.brainId ||
     selected.candidateId !== expected.candidateId || selected.operation !== expected.operation || selected.operationId !== operationId ||
     selected.evaluationSha256 !== expected.evaluationSha256 || selected.baselineSha256 !== expected.baselineSha256 ||
-    ["baselineSha256", "recordSha256", "evaluationFileSha256", "evaluationSha256", "factorJournalSha256", "selectionSha256"].some(key => !sha(selected[key])))
+    selected.practiceTrainingProofSha256 !== expected.practiceTrainingProofSha256 ||
+    ["baselineSha256", "recordSha256", "evaluationFileSha256", "evaluationSha256", evidence, "selectionSha256"].some(key => !sha(selected[key])))
     throw new Error("Mini selection differs from its original evaluated candidate or operation.");
   const sides = (["before", "after"] as const).map(key => {
     const side = row(selected[key]);
@@ -75,6 +78,7 @@ export function checkedMiniFactorInstallation(raw: unknown, selected: MiniFactor
     selectionSha256: selected.selectionSha256, evaluationSha256: selected.evaluationSha256, intentSha256, committed: true,
     before: selected.before, after: selected.after }) || seal(body) !== receiptSha256 ||
     result.brainId !== selected.brainId || result.operationId !== selected.operationId || result.candidateId !== selected.candidateId ||
+    selected.practiceTrainingProofSha256 !== undefined && result.candidateType !== "neural" ||
     result[promote ? "promoted" : "rolledBack"] !== true || result.installed !== true || result.reloadRequired !== true ||
     result.rollbackAvailable !== promote || result.stateChecksumBefore !== selected.before.stateChecksum ||
     result.stateChecksumAfter !== selected.after.stateChecksum || result.parameterChecksumBefore !== selected.before.parameterChecksum)

@@ -55,6 +55,14 @@ function explicitNativeLearning(request?: Pick<EvolutionStartRequest, "nap" | "p
 function nativeLearningFlags(request?: Pick<EvolutionStartRequest, "nap" | "practice">): Record<string, true> {
   return { ...(request?.nap === true ? { nap: true as const } : {}), ...(request?.practice === true ? { practice: true as const } : {}) };
 }
+function soloMiniPracticeCandidate(candidate: EvolutionCandidateRecord): boolean {
+  return candidate.candidateKind === "neural" && candidate.continuationRequest?.practice === true &&
+    candidate.workerSnapshot?.nativeFormat === "mini-littlebit" && candidate.workerSnapshot?.practiceRequested === true &&
+    isSha256(outputString(recordValue(candidate.workerSnapshot), "practiceTrainingProofSha256"));
+}
+function soloMiniColdCandidate(candidate: EvolutionCandidateRecord): boolean {
+  return candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch" || soloMiniPracticeCandidate(candidate);
+}
 function connectedMiniPairedCandidate(format: unknown): boolean {
   return format === "mini-connected-nap" || format === "mini-connected-factor" || format === "mini-connected-evolution";
 }
@@ -632,7 +640,8 @@ export class EvolutionController {
   private nativeEvolutionInstaller?: (selection: VerifiedNativeEvolutionSelection, operationId: string,
     context: { signal: AbortSignal; authority?: HostActionOriginAuthority; assertCurrent(): Promise<void> }) => Promise<Record<string, unknown>>;
   private miniFactorInstaller?: (selection: MiniFactorInstallExpectation,
-    context: { signal: AbortSignal; assertCurrent(): Promise<void>; remember(attempt: MiniFactorInstallAttempt): Promise<void> }) => Promise<Record<string, unknown>>;
+    context: { signal: AbortSignal; authority?: HostActionOriginAuthority; assertCurrent(): Promise<void>;
+      remember(attempt: MiniFactorInstallAttempt): Promise<void> }) => Promise<Record<string, unknown>>;
   private miniFactorRecovery?: (attempt: MiniFactorInstallAttempt) => Promise<MiniFactorRecovery | undefined>;
   private miniNapInstaller?: (selection: MiniNapInstallExpectation,
     context: { signal: AbortSignal; authority?: HostActionOriginAuthority; assertCurrent(): Promise<void>;
@@ -1538,11 +1547,12 @@ export class EvolutionController {
       (kind !== "architecture" || compatibleGrowth) ? kind : undefined;
     const explicitTexts = connectedEvolution ? [...new Set(texts)] : [];
     const connectedLatent = connectedEvolution !== undefined && latentReplay && explicitTexts.length === 0 && sourceIds.length === 0;
+    const connectedPractice = connectedEvolution === "neural" && request.practice === true;
     if (nativeFormat === 9 && !connectedNap && !connectedFactor && (!connectedEvolution ||
-        (connectedLatent ? request.learningRate !== undefined : explicitTexts.length === 0 && sourceIds.length === 0 || latentReplay) ||
-        request.practice || request.recursive || request.parentCandidateId || request.weightPatch || request.architectureChange && !compatibleGrowth ||
+        (!connectedPractice && (connectedLatent ? request.learningRate !== undefined : explicitTexts.length === 0 && sourceIds.length === 0 || latentReplay)) ||
+        request.recursive || request.parentCandidateId || request.weightPatch || request.architectureChange && !compatibleGrowth ||
         request.napDevelopment || request.geometryHoldouts || objectives?.length))
-      throw new Error("Connected Mini non-Nap Evolution needs explicit or retained text, or exact latent replay; compatible layout changes can only append layers, experts, or one packed router population.");
+      throw new Error("Connected Mini non-Nap Evolution needs explicit or retained text, whole-task practice, or exact latent replay; compatible layout changes can only append layers, experts, or one packed router population.");
     if (kind === "data" && texts.length === 0 && sourceIds.length === 0 && !latentReplay) {
       throw new Error(
         "A data evolution candidate requires texts, retained sourceIds, or latentReplay."
@@ -1727,6 +1737,7 @@ export class EvolutionController {
           const result = checkedConnectedMiniEvolution(await this.workerRequest("connected_mini_evolution", request.brainId,
             { jobId: ids.run, candidateKind: connectedEvolution, texts: retained.texts, epochs,
               ...(connectedLatent ? { latentReplay: true } : {}),
+              ...(connectedPractice ? { practice: true } : {}),
               ...(depthLayers !== undefined ? { depthLayers } : {}),
               ...(expertCount !== undefined ? { expertCount } : {}),
               ...(routerNeurons !== undefined ? { routerNeurons } : {}),
@@ -1739,7 +1750,8 @@ export class EvolutionController {
             } : undefined), request.brainId, ids.run, connectedEvolution);
           const after = await this.repository.readConnectedMiniLifecycleSource(request.brainId);
           if (result.originalRootSha256 !== saved.selectedRootSha256 || result.architectureSha256 !== saved.descriptor.sha256 ||
-              (connectedLatent ? result.source.mode !== "retained-latent-replay" : result.source.mode !== undefined ||
+              (connectedPractice ? result.source.mode !== "whole-task-practice" :
+                connectedLatent ? result.source.mode !== "retained-latent-replay" : result.source.mode !== undefined ||
                 result.source.sha256 !== connectedMiniEvolutionSourceSha256(connectedEvolution, epochs, retained.texts, retained.sources,
                   depthLayers, expertCount, routerNeurons) ||
                 result.source.examples !== retained.texts.length) || result.source.epochs !== epochs || result.source.depthLayers !== depthLayers ||
@@ -1790,7 +1802,8 @@ export class EvolutionController {
         ? await withBrainWrite(this.repository, request.brainId, propose, writeSignal)
         : await propose();
       if (request.nap === true && !connectedNapOutcome) requireNapCompletionEvidence(proposal.nap, proposal.status === "rejected");
-      if (request.practice === true) requireAutonomousPracticeCompletionEvidence(proposal.practice, proposal.status === "rejected", proposal.practiceTrainingProofSha256);
+      if (request.practice === true && !connectedEvolutionOutcome)
+        requireAutonomousPracticeCompletionEvidence(proposal.practice, proposal.status === "rejected", proposal.practiceTrainingProofSha256);
     } catch (error) {
       const message = errorMessage(error);
       return this.mutateArchive(request.brainId, (archive) => {
@@ -1815,7 +1828,23 @@ export class EvolutionController {
     }
 
     if (connectedNapOutcome) return this.recordConnectedMiniNapOutcome(request.brainId, ids.run, ids.candidate, connectedNapOutcome);
-    if (connectedEvolutionOutcome) return this.recordConnectedMiniEvolutionOutcome(request.brainId, ids.run, ids.candidate, connectedEvolutionOutcome);
+    if (connectedEvolutionOutcome) {
+      const run = await this.recordConnectedMiniEvolutionOutcome(request.brainId, ids.run, ids.candidate, connectedEvolutionOutcome);
+      if (connectedPractice && run.state === "awaiting-review" && this.miniNapInstaller && operation?.deferInstallation &&
+          allowAutomaticPromotion && (policy === "auto" || policy === "full")) {
+        const candidate = (await this.loadArchive(request.brainId)).candidates.find(value => value.id === ids.candidate);
+        if (!candidate) throw new Error("The exact Connected Mini practice candidate disappeared.");
+        const { authority } = operation;
+        let consumed = false;
+        await operation.deferInstallation(async () => {
+          if (consumed) throw new Error("The authorized practice installation was already consumed.");
+          consumed = true;
+          await authority.assertCurrent();
+          return this.installReviewedMiniNap(candidate, "promote", authority);
+        });
+      }
+      return run;
+    }
     if (connectedFactorOutcome) {
       const run = await this.recordConnectedMiniFactorOutcome(request.brainId, ids.run, ids.candidate, connectedFactorOutcome);
       if (run.state === "awaiting-review" && connectedFactorOutcome.unlearningRecall && operation?.privateMiniRecall &&
@@ -1865,7 +1894,9 @@ export class EvolutionController {
           recordValue(proposal.practice).finalParameterSha256 === candidateParameterChecksum) &&
         (kind !== "architecture" || candidateType === "architecture") &&
         (kind !== "weights" || candidateType === "weights" && proposal.directPatchCompleted === true) &&
-        (!miniFactor || proposal.nativeFormat === "mini-littlebit" && proposal.promotionAvailable === false);
+        (!miniFactor || proposal.nativeFormat === "mini-littlebit" && proposal.promotionAvailable === false) &&
+        (!(nativeFormat === 8 && request.practice === true) || proposal.nativeFormat === "mini-littlebit" &&
+          proposal.practiceRequested === true && proposal.promotionAvailable === false);
       if (!validIdentity || !["ready", "rejected"].includes(workerStatus ?? "")) {
         const error =
           "The worker evolution proposal did not return a complete candidate, baseline, benchmark, and state-checksum identity.";
@@ -1887,9 +1918,10 @@ export class EvolutionController {
       candidate.workerSourceIds = outputStringArray(proposal, "sourceIds");
       candidate.workerObjectives = outputStringArray(proposal, "objectives");
       candidate.workerSnapshot = clone(proposal);
-      if (miniFactor) {
+      if (miniFactor || (nativeFormat === 8 && request.practice === true)) {
         candidate.promotionAvailable = false;
-        candidate.benchmarkDomains = WORKER_BENCHMARK_DOMAINS.map(domain => domain === "ternary-integrity" ? "littlebit-integrity" : domain);
+        candidate.benchmarkDomains = (request.practice === true ? AUTONOMOUS_PRACTICE_BENCHMARK_DOMAINS : WORKER_BENCHMARK_DOMAINS)
+          .map(domain => domain === "ternary-integrity" ? "littlebit-integrity" : domain);
       }
       candidate.evaluatorSha256 = benchmarkSha256;
       candidate.promotionPolicy = policy;
@@ -1973,7 +2005,8 @@ export class EvolutionController {
       candidate.promotionApprovalRequired = passed;
       candidate.evaluations.push({ id: randomUUID(), createdAt: now, passed, boundaryPassed: passed,
         evaluatorVersion: candidate.evaluatorVersion, evaluatorSha256: outcome.evaluation.benchmarkSha256,
-        benchmarkDomains: candidate.benchmarkDomains, checks: [{ name: "registeredTokenMediaTool", passed }],
+        benchmarkDomains: candidate.benchmarkDomains, checks: [{ name: "registeredTokenMediaTool", passed },
+          ...(outcome.source.mode === "whole-task-practice" ? [{ name: "independentWholeTaskPractice", passed }] : [])],
         baselineChecks: [], regressions: [], resources: {}, workerEvaluationSha256: outcome.evaluation.sha256,
         workerMetrics: { ...outcome.source },
         ...(passed ? {} : { rejectionReason: "The protected paired evaluation did not improve; nothing was installed." }) });
@@ -2044,7 +2077,7 @@ export class EvolutionController {
     }
     const workerCandidates = archive.candidates.filter(
       (candidate) => candidate.candidateKind !== "source" && candidate.workerCandidateId &&
-        candidate.continuationRequest?.weightPatch?.format !== "omni-mini-factor-patch" && !connectedMiniPairedCandidate(candidate.workerSnapshot?.nativeFormat)
+        !soloMiniColdCandidate(candidate) && !connectedMiniPairedCandidate(candidate.workerSnapshot?.nativeFormat)
     );
     if (!this.engine || workerCandidates.length === 0) return;
     let listed: Record<string, unknown>;
@@ -2059,7 +2092,7 @@ export class EvolutionController {
         const message = errorMessage(error);
         for (const candidate of current.candidates) {
           if (candidate.candidateKind !== "source" && candidate.workerCandidateId &&
-              candidate.continuationRequest?.weightPatch?.format !== "omni-mini-factor-patch" && !connectedMiniPairedCandidate(candidate.workerSnapshot?.nativeFormat)) {
+              !soloMiniColdCandidate(candidate) && !connectedMiniPairedCandidate(candidate.workerSnapshot?.nativeFormat)) {
             candidate.workerSyncError = message;
           }
         }
@@ -2082,7 +2115,7 @@ export class EvolutionController {
     await this.mutateArchive(brainId, (current) => {
       for (const candidate of current.candidates) {
         if (candidate.candidateKind === "source" || !candidate.workerCandidateId || connectedMiniPairedCandidate(candidate.workerSnapshot?.nativeFormat) ||
-            candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch") continue;
+            soloMiniColdCandidate(candidate)) continue;
         const snapshot = byId.get(candidate.workerCandidateId);
         if (!snapshot) {
           candidate.workerSyncError =
@@ -2329,7 +2362,7 @@ export class EvolutionController {
                   isSha256(outputString(candidate.workerSnapshot, "prospectiveRootSha256"))) &&
                 candidate.state === "awaiting-review" && candidate.workerStatus === "candidate-staged" && candidate.evaluations.at(-1)?.passed === true };
           }
-          if (candidate.continuationRequest?.weightPatch?.format !== "omni-mini-factor-patch") return candidate;
+          if (!soloMiniColdCandidate(candidate)) return candidate;
           const { miniFactorInstallAttempt, ...publicRecord } = candidate;
           return { ...publicRecord, ...(miniFactorInstallAttempt ? { installationReceiptPending: true } : {}),
             promotionAvailable: !miniFactorInstallAttempt && candidate.workerSnapshot?.nativeInstallationCommitted !== true &&
@@ -2607,10 +2640,24 @@ export class EvolutionController {
     await this.assertWorkerPermission(request.brainId, "promote", candidate.candidateKind);
     const miniFactor = candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch" &&
       candidate.workerSnapshot?.nativeFormat === "mini-littlebit";
-    if (miniFactor && candidate.workerSnapshot?.nativeInstallationCommitted === true)
+    const miniCold = miniFactor || soloMiniPracticeCandidate(candidate);
+    if (miniCold && candidate.workerSnapshot?.nativeInstallationCommitted === true)
       throw new Error("The committed Mini change still needs its original installation receipt recovered.");
-    if (miniFactor && candidate.workerStatus === "evaluated" && candidate.evaluations.at(-1)?.passed)
-      return !authority && this.miniFactorInstaller ? this.promoteEvaluatedMiniFactor(candidate) : candidate;
+    const deferMiniPractice = async (evaluatedCandidate: EvolutionCandidateRecord): Promise<EvolutionCandidateRecord> => {
+      if (!authority || !deferInstallation || !this.miniFactorInstaller || !soloMiniPracticeCandidate(evaluatedCandidate)) return evaluatedCandidate;
+      const permission = await this.assertWorkerPermission(request.brainId, "promote", "neural");
+      if (permission !== "auto" && permission !== "full") return evaluatedCandidate;
+      let consumed = false;
+      await deferInstallation(async () => {
+        if (consumed) throw new Error("The Mini practice replacement continuation was already consumed.");
+        consumed = true;
+        await authority.assertCurrent();
+        return this.promoteEvaluatedMiniFactor(evaluatedCandidate, authority);
+      });
+      return evaluatedCandidate;
+    };
+    if (miniCold && candidate.workerStatus === "evaluated" && candidate.evaluations.at(-1)?.passed)
+      return !authority && this.miniFactorInstaller ? this.promoteEvaluatedMiniFactor(candidate) : deferMiniPractice(candidate);
     const timeout =
       typeof request.timeoutMs === "number" &&
       Number.isFinite(request.timeoutMs) &&
@@ -2651,13 +2698,14 @@ export class EvolutionController {
     const failures = outputStringArray(evaluated, "failures");
     const practice = candidate.continuationRequest?.practice === true;
     const completeChecks = (practice ? AUTONOMOUS_PRACTICE_REQUIRED_CHECKS : REQUIRED_WORKER_CHECKS).every(
-      (name) => checksByName.get(miniFactor && name === "ternaryCoverage" ? "miniPackedIntegrity" : name) === true
-    ) && (!miniFactor || checksByName.get("directPatchCompleted") === true && evaluated.promotionAvailable === false);
+      (name) => checksByName.get(miniCold && name === "ternaryCoverage" ? "miniPackedIntegrity" : name) === true
+    ) && (!miniFactor || checksByName.get("directPatchCompleted") === true) &&
+      (!miniCold || evaluated.promotionAvailable === false);
     const boundaryPassed =
       checksByName.get("integrity") === true &&
       checksByName.get("architectureCompatible") === true &&
       checksByName.get("resources") === true &&
-      checksByName.get(miniFactor ? "miniPackedIntegrity" : "ternaryCoverage") === true;
+      checksByName.get(miniCold ? "miniPackedIntegrity" : "ternaryCoverage") === true;
     const rejectionReasons = [
       evaluationError,
       evaluatedCandidateId !== candidate.workerCandidateId
@@ -2688,7 +2736,7 @@ export class EvolutionController {
       evaluatorSha256: benchmarkSha256,
       boundaryPassed,
       benchmarkDomains: (practice ? AUTONOMOUS_PRACTICE_BENCHMARK_DOMAINS : WORKER_BENCHMARK_DOMAINS)
-        .map(domain => miniFactor && domain === "ternary-integrity" ? "littlebit-integrity" : domain),
+        .map(domain => miniCold && domain === "ternary-integrity" ? "littlebit-integrity" : domain),
       checks,
       baselineChecks: [],
       regressions: failures,
@@ -2704,7 +2752,7 @@ export class EvolutionController {
       if (!current || !run) throw new Error("The evolution archive changed unexpectedly.");
       current.evaluations.push(evaluation);
       current.workerStatus = outputString(evaluated, "status") ?? "evaluation-failed";
-      if (miniFactor) current.promotionAvailable = evaluation.passed && this.miniFactorInstaller !== undefined;
+      if (miniCold) current.promotionAvailable = evaluation.passed && this.miniFactorInstaller !== undefined;
       current.processMeasurement = clone(recordValue(evaluated.processMeasurement));
       current.updatedAt = evaluation.createdAt;
       current.state = evaluation.passed ? "awaiting-review" : "rejected";
@@ -2740,7 +2788,7 @@ export class EvolutionController {
       );
     }
 
-    if (miniFactor) return evaluatedCandidate;
+    if (miniCold) return deferMiniPractice(evaluatedCandidate);
 
     const completePromotion = async (): Promise<EvolutionCandidateRecord> => {
     let promoted: Record<string, unknown>;
@@ -2919,17 +2967,21 @@ export class EvolutionController {
     } finally { if (this.nativeInstallations.get(key) === control) this.nativeInstallations.delete(key); }
   }
 
-  private async installEvaluatedMiniFactor(candidate: EvolutionCandidateRecord, operation: "promote" | "rollback"): Promise<Record<string, unknown>> {
+  private async installEvaluatedMiniFactor(candidate: EvolutionCandidateRecord, operation: "promote" | "rollback",
+    authority?: HostActionOriginAuthority): Promise<Record<string, unknown>> {
     const installer = this.miniFactorInstaller;
     if (!installer) throw new Error("The Mini cold installer is unavailable.");
     if (candidate.miniFactorInstallAttempt) throw new Error("Recover the previous Mini operation before applying another change.");
     const expected = this.miniFactorExpectation(candidate, operation), { brainId, candidateId, evaluationSha256 } = expected;
+    if (authority && (!expected.practiceTrainingProofSha256 || operation !== "promote"))
+      throw new Error("Automatic Mini installation requires an evaluated native practice candidate.");
     const key = `${brainId}\0${candidate.runId}`;
     if (this.nativeInstallations.has(key)) throw new Error("This Mini candidate already has a cold installation in progress.");
-    const control = new AbortController(), signal = control.signal;
+    const control = new AbortController(), signal = authority ? AbortSignal.any([control.signal, authority.signal]) : control.signal;
     const assertCurrent = async () => {
       signal.throwIfAborted();
-      await this.assertWorkerPermission(brainId, operation, "weights");
+      const level = await this.assertWorkerPermission(brainId, operation, expected.practiceTrainingProofSha256 ? "neural" : "weights");
+      if (authority && level !== "auto" && level !== "full") throw new Error("Automatic Mini practice installation is no longer authorized.");
       const archive = await this.loadArchive(brainId), current = archive.candidates.find(value => value.id === candidate.id),
         run = archive.runs.find(value => value.id === candidate.runId);
       const requiredState = operation === "promote" ? "awaiting-review" : "promoted";
@@ -2940,7 +2992,8 @@ export class EvolutionController {
     };
     this.nativeInstallations.set(key, control);
     try {
-      return await installer(expected, { signal, assertCurrent, remember: async attempt => {
+      await assertCurrent();
+      return await installer(expected, { signal, authority, assertCurrent, remember: async attempt => {
         await assertCurrent();
         const exact = checkedMiniFactorAttempt(attempt, expected);
         await this.mutateArchive(brainId, archive => {
@@ -2972,18 +3025,21 @@ export class EvolutionController {
     const evaluation = candidate.evaluations.at(-1), evaluationSha256 = evaluation?.workerEvaluationSha256;
     const { workerBaselineManifestSha256: baselineSha256, workerParentParameterChecksum: parentParameters,
       workerCandidateParameterChecksum: candidateParameters, workerParentStateChecksum: parentState, workerCandidateStateChecksum: candidateState } = candidate;
-    if (candidate.continuationRequest?.weightPatch?.format !== "omni-mini-factor-patch" || !candidateId || !evaluation?.passed ||
+    const practiceTrainingProofSha256 = soloMiniPracticeCandidate(candidate)
+      ? outputString(recordValue(candidate.workerSnapshot), "practiceTrainingProofSha256") : undefined;
+    if ((!practiceTrainingProofSha256 && candidate.continuationRequest?.weightPatch?.format !== "omni-mini-factor-patch") || !candidateId || !evaluation?.passed ||
         !isSha256(evaluationSha256) || !isSha256(baselineSha256) ||
         !isSha256(parentParameters) || !isSha256(candidateParameters) || !isSha256(parentState) || !isSha256(candidateState))
-      throw new Error("Mini installation requires its actual passing factor evaluation and complete native lineage.");
+      throw new Error("Mini installation requires its actual passing native evaluation and complete lineage.");
     const baseline = { stateChecksum: parentState, parameterChecksum: parentParameters };
     const change = { stateChecksum: candidateState, parameterChecksum: candidateParameters };
     return { brainId, candidateId, operation, evaluationSha256, baselineSha256,
+      ...(practiceTrainingProofSha256 ? { practiceTrainingProofSha256 } : {}),
       before: operation === "promote" ? baseline : change, after: operation === "promote" ? change : baseline };
   }
 
-  private async promoteEvaluatedMiniFactor(candidate: EvolutionCandidateRecord): Promise<EvolutionCandidateRecord> {
-    const result = await this.installEvaluatedMiniFactor(candidate, "promote");
+  private async promoteEvaluatedMiniFactor(candidate: EvolutionCandidateRecord, authority?: HostActionOriginAuthority): Promise<EvolutionCandidateRecord> {
+    const result = await this.installEvaluatedMiniFactor(candidate, "promote", authority);
     return this.recordMiniFactorPromotion(candidate, result);
   }
 
@@ -3002,7 +3058,8 @@ export class EvolutionController {
       current.neuralPromotion = { id: randomUUID(), candidateId: current.id, createdAt: now,
         parameterChecksumBefore: candidate.workerParentParameterChecksum, stateChecksumBefore: candidate.workerParentStateChecksum!,
         stateChecksumAfter: candidate.workerCandidateStateChecksum!, candidateDiffSha256: candidate.workerCandidateDiffSha256!,
-        benchmarkSha256: candidate.workerBenchmarkSha256!, approvalRequired: true,
+        benchmarkSha256: candidate.workerBenchmarkSha256!,
+        approvalRequired: !soloMiniPracticeCandidate(candidate) || candidate.promotionApprovalRequired === true,
         reason: "Passed its saved LittleBit evaluation and installed while the original runtime was unloaded.", rollbackAvailable: true };
       current.promotionApprovalRequired = false;
       this.clearMiniFactorAttempt(current);
@@ -3056,15 +3113,18 @@ export class EvolutionController {
     if (snapshot?.nativeFormat === "mini-connected-evolution") {
       if (!isConnectedMiniEvolutionKind(candidate.candidateKind)) throw new Error("Unknown Connected Mini Evolution candidate route.");
       const result = checkedConnectedMiniEvolution(snapshot.evolution, candidate.brainId, candidate.runId, candidate.candidateKind);
+      const practice = result.source.mode === "whole-task-practice";
       if (result.status !== "candidate-staged" || !result.candidate || candidate.workerCandidateId !== result.candidate.candidateId ||
           candidate.evaluations.at(-1)?.passed !== true || candidate.evaluations.at(-1)?.workerEvaluationSha256 !== result.evaluation.sha256 ||
+          practice !== (candidate.continuationRequest?.practice === true) ||
           operation === "rollback" && !candidate.miniNapPromotionOperationId)
         throw new Error("Connected Mini Evolution requires the exact passing saved cohort and its original promotion.");
       return { brainId: result.brainId, candidateId: result.candidate.candidateId, candidateOperationId: result.operationId,
         operation, promotionOperationId: operation === "promote" ? null : candidate.miniNapPromotionOperationId!,
         manifestSha256: result.candidate.manifestSha256, evaluationSha256: result.evaluation.sha256,
         originalRootSha256: result.originalRootSha256, prospectiveRootSha256: result.candidate.prospectiveRootSha256,
-        learnedParameterSha256: result.candidateParameterSha256, originalParameterSha256: result.originalParameterSha256 };
+        learnedParameterSha256: result.candidateParameterSha256, originalParameterSha256: result.originalParameterSha256,
+        ...(practice ? { practiceManifestSha256: result.source.sha256 } : {}) };
     }
     if (snapshot?.nativeFormat === "mini-connected-factor") {
       const patch = candidate.continuationRequest?.weightPatch;
@@ -3125,8 +3185,8 @@ export class EvolutionController {
     if (!install || candidate.state !== required || candidate.miniNapInstallAttempt)
       throw new Error("Connected Mini needs an evaluated candidate with no other installation pending.");
     const expected = this.miniNapExpectation(candidate, operation), { brainId } = expected, key = `${brainId}\0${candidate.runId}`;
-    if (authority && (operation !== "promote" || !expected.factor || !candidate.workerSnapshot?.unlearningRecall))
-      throw new Error("Only a live forgetting job with a target recall proof can install Connected Mini automatically.");
+    if (authority && (operation !== "promote" || (!expected.practiceManifestSha256 && (!expected.factor || !candidate.workerSnapshot?.unlearningRecall))))
+      throw new Error("Automatic Connected Mini installation requires exact practice evidence or forgetting recall proof.");
     if (this.nativeInstallations.has(key)) throw new Error("This Connected Mini Nap already has a cold operation.");
     const live = authority ?? reviewed;
     const control = new AbortController(), signal = live ? AbortSignal.any([control.signal, live.signal]) : control.signal;
@@ -3135,7 +3195,7 @@ export class EvolutionController {
       await reviewed?.assertCurrent();
       const permission = await this.assertWorkerPermission(brainId, operation, expected.factor ? "weights" : "neural");
       if (authority && permission !== "auto" && permission !== "full")
-        throw new Error("The live permission no longer allows automatic Connected Mini forgetting installation.");
+        throw new Error("The live permission no longer allows automatic Connected Mini installation.");
       const archive = await this.loadArchive(brainId), current = archive.candidates.find(value => value.id === candidate.id),
         run = archive.runs.find(value => value.id === candidate.runId);
       if (current?.state !== required || run?.state !== required || current.workerCandidateId !== expected.candidateId ||
@@ -3145,6 +3205,7 @@ export class EvolutionController {
     };
     this.nativeInstallations.set(key, control);
     const pending = (async () => {
+      await requireCurrent();
       const result = await install(expected, { signal, authority, assertCurrent: requireCurrent, remember: async raw => {
         await requireCurrent(); const attempt = checkedMiniNapAttempt(raw, expected);
         await this.mutateArchive(brainId, archive => {
@@ -3289,7 +3350,7 @@ export class EvolutionController {
     }
     if (candidate.state === "rolled-back") return candidate;
     await this.assertWorkerPermission(request.brainId, "rollback", candidate.candidateKind);
-    const result = candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch"
+    const result = soloMiniColdCandidate(candidate)
       ? await this.installEvaluatedMiniFactor(candidate, "rollback")
       : candidate.workerSnapshot?.nativeFormat === "ultra26"
       ? await this.installNativeCandidate(request.brainId, candidate,
@@ -3323,7 +3384,7 @@ export class EvolutionController {
       if (!current?.neuralPromotion || !run) {
         throw new Error("The evolution archive changed unexpectedly.");
       }
-      if (candidate.continuationRequest?.weightPatch?.format === "omni-mini-factor-patch") {
+      if (soloMiniColdCandidate(candidate)) {
         if (current.miniFactorInstallAttempt?.selection.operationId !== result.operationId) {
           if (current.state === "rolled-back" && current.neuralPromotion.restoredStateChecksum === stateAfter) return current;
           throw new Error("The committed rollback does not match the original pending Mini attempt.");

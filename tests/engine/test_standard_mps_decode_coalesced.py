@@ -346,6 +346,204 @@ class StandardMpsCoalescedDecodeCases(unittest.TestCase):
                 and D.initialize_at_worker_startup() and M._metal_decode_dispatch_is_stock()):
             raise unittest.SkipTest("qualified Standard M1 Metal owner profile unavailable")
 
+    def test_exclusive_metal_worker_candidate_is_selected_before_an_observer_or_peer_attaches(self):
+        root = Path(__file__).resolve().parents[2]
+        program = '''
+import gc
+from threading import Event, Thread
+import signal
+import sys
+from unittest.mock import patch
+import torch
+from omni_core import jsonl_span_runtime as D, model as M, packed_native_kernel as K
+from omni_core.acceleration import acceleration_scope
+from tests.engine.test_standard_mps_decode_coalesced import bits, owned
+try:
+    from omni_core.standard_metal_decode_boundary import initialize_at_worker_startup
+except ImportError:
+    initialize_at_worker_startup = lambda: False
+
+D.initialize_at_worker_startup()
+initialize_at_worker_startup()
+gc.disable()
+with torch.no_grad(), owned(672, 2016, bias=False) as (layer, inputs):
+    with patch.object(M, "_METAL_DECODE_GEOMETRIES", frozenset()):
+        expected = bits(layer(inputs))
+    model_before = tuple(bits(value) for value in layer.state_dict().values())
+    rng_before = bits(torch.get_rng_state()), bits(torch.mps.get_rng_state())
+    selected, original = [], M._try_single_launch_metal_decode
+    def observe(*args):
+        result = original(*args)
+        if result is not None: selected.append(tuple(result.shape))
+        return result
+    with patch.object(M, "_try_single_launch_metal_decode", observe):
+        assert bits(layer(inputs)) == expected
+        assert selected == [(1, 2016)], selected
+        selected.clear()
+        gc.enable()
+        try:
+            assert bits(layer(inputs)) == expected
+            assert selected == [], selected
+        finally: gc.disable()
+        with acceleration_scope(False):
+            assert bits(layer(inputs)) == expected
+        assert selected == [], selected
+        prior = signal.signal(signal.SIGUSR1, lambda *_: None)
+        try:
+            assert bits(layer(inputs)) == expected
+            assert selected == [], selected
+        finally: signal.signal(signal.SIGUSR1, prior)
+        start, finish = Event(), Event()
+        def hold():
+            start.set()
+            finish.wait(5)
+        peer = Thread(target=hold)
+        peer.start()
+        try:
+            assert start.wait(2)
+            assert bits(layer(inputs)) == expected
+            assert selected == [], selected
+        finally:
+            finish.set()
+            peer.join(timeout=2)
+        library_id, seen = id(K._metal_library()), []
+        stop = InterruptedError("live row-level Metal audit Stop")
+        def audit(event, args):
+            if event == "builtins.id" and args == (library_id,):
+                seen.append(True)
+                if len(seen) == 15: raise stop
+        sys.addaudithook(audit)
+        try: layer(inputs)
+        except InterruptedError as error: assert error is stop and len(seen) == 15
+        else: raise AssertionError("grouping skipped the original late audit Stop")
+    assert selected == []
+    assert tuple(bits(value) for value in layer.state_dict().values()) == model_before
+    assert (bits(torch.get_rng_state()), bits(torch.mps.get_rng_state())) == rng_before
+    assert layer._native_core_pager._owners[layer].pins == 0
+'''
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_live_stdio_control_thread_is_not_an_exclusive_interpreter(self):
+        root = Path(__file__).resolve().parents[2]
+        program = '''
+import gc, os, threading
+from worker_transport import ProtocolLineReader, serve_worker_stdio
+from omni_core.standard_metal_decode_boundary import initialize_at_worker_startup, single_launch_allowed
+
+gc.disable()
+assert initialize_at_worker_startup() and single_launch_allowed()
+observed = []
+class IdleOwner:
+    running = True
+    def dispatch(self, request):
+        observed.append((request["method"], single_launch_allowed()))
+        self.running = False
+
+read, write = os.pipe()
+try:
+    os.write(write, b'{"jsonrpc":"2.0","id":"probe","method":"fixture","params":{}}\\n')
+    serve_worker_stdio(IdleOwner(), ProtocolLineReader(read), lambda *_: None, lambda: None, ValueError)
+finally:
+    os.close(write)
+    for thread in threading.enumerate():
+        if thread.name == "omni-stdio-control": thread.join(timeout=2)
+    os.close(read)
+assert observed == [("fixture", False)], observed
+assert single_launch_allowed()
+'''
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_desktop_qkv_uses_guarded_inline_descriptors_without_removing_stock_rows(self):
+        root = Path(__file__).resolve().parents[2]
+        program = '''
+import gc, os, threading
+from unittest.mock import patch
+import torch
+from worker_transport import ProtocolLineReader, serve_worker_stdio
+from omni_core import jsonl_span_runtime as D, model as M, packed_native_kernel as K
+from omni_core.acceleration import acceleration_scope
+from omni_core.standard_metal_decode_boundary import initialize_at_worker_startup, single_launch_allowed
+from tests.engine.test_standard_mps_decode_coalesced import bits, owned
+
+assert D.initialize_at_worker_startup() and initialize_at_worker_startup() and gc.isenabled()
+with torch.no_grad(), owned(672, 2016, bias=False) as (layer, inputs):
+    with patch.object(K, "_MPS_INLINE_SHAPE_OWNERS", frozenset()):
+        expected = bits(layer(inputs))
+    before = tuple(bits(value) for value in layer.state_dict().values())
+    rng = bits(torch.get_rng_state()), bits(torch.mps.get_rng_state())
+    selected, results = [], []
+    original = K._inline_metal_shape
+    def witness(*args):
+        kernel = original(*args)
+        selected.append((args[-1], kernel is not None))
+        return kernel
+    class ReaderFixture:
+        running = True
+        def dispatch(self, request):
+            assert request["method"] == "fixture"
+            assert gc.isenabled() and not single_launch_allowed()
+            policy = layer._native_core_pager.shared_resource_policy
+            with policy.active_operation("fixture"), patch.object(K, "_inline_metal_shape", witness):
+                gc.collect()
+                result = bits(layer(inputs))
+                results.append((result, tuple(selected)))
+                selected.clear()
+                with acceleration_scope(False):
+                    results.append((bits(layer(inputs)), tuple(selected)))
+                ceiling = gc.get_threshold()
+                try:
+                    gc.set_threshold(1, ceiling[1], ceiling[2])
+                    result = bits(layer(inputs))
+                    results.append((result, tuple(selected)))
+                finally: gc.set_threshold(*ceiling)
+            self.running = False
+    read, write = os.pipe()
+    try:
+        os.write(write, b'{"jsonrpc":"2.0","id":"probe","method":"fixture","params":{}}\\n')
+        serve_worker_stdio(ReaderFixture(), ProtocolLineReader(read), lambda *_: None, lambda: None, RuntimeError)
+    finally:
+        os.close(write)
+        for thread in threading.enumerate():
+            if thread.name == "omni-stdio-control": thread.join(timeout=2)
+        os.close(read)
+    assert [output for output, _ in results] == [expected] * 3
+    on, off, pressured = (selections for _, selections in results)
+    assert [rows for rows, _ in on] == [64] * 31 + [32], on
+    assert any(chosen for _, chosen in on), on
+    assert off == () and pressured and not any(chosen for _, chosen in pressured), (off, pressured)
+    assert tuple(bits(value) for value in layer.state_dict().values()) == before
+    assert (bits(torch.get_rng_state()), bits(torch.mps.get_rng_state())) == rng
+    assert layer._native_core_pager._owners[layer].pins == 0
+'''
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_native_audit_registration_refuses_launch_without_delivering_a_probe_event(self):
+        root = Path(__file__).resolve().parents[2]
+        program = '''
+import ctypes, gc, os
+from omni_core.standard_metal_decode_boundary import initialize_at_worker_startup, single_launch_allowed
+
+gc.disable()
+assert initialize_at_worker_startup() and single_launch_allowed()
+seen = []
+callback_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)
+@callback_type
+def hook(event, args, data):
+    seen.append(event)
+    return 0
+add = ctypes.pythonapi["PySys_AddAuditHook"]
+add.argtypes, add.restype = (callback_type, ctypes.c_void_p), ctypes.c_int
+assert add(hook, None) == 0
+assert not single_launch_allowed()
+assert seen == [], seen
+os._exit(0)  # The C trampoline must not outlive the Python module.
+'''
+        result = subprocess.run([sys.executable, "-B", "-c", program], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     @torch.no_grad()
     def test_simdquad_native_dot_remains_exact_for_already_owned_buffers(self):
         from omni_core import packed_native_kernel as K

@@ -108,6 +108,9 @@ def _checked(selection):
     factor = type(selection) is dict and selection.get("format") == _FACTOR_SELECTION
     keys = (_KEYS - {"learnerSha256"}) | {"patchSha256"} if factor else _KEYS
     digests = (_DIGEST_KEYS - {"learnerSha256"}) | {"patchSha256"} if factor else _DIGEST_KEYS
+    if type(selection) is dict and not factor and "practiceManifestSha256" in selection:
+        keys = keys | {"practiceManifestSha256"}
+        digests = digests | {"practiceManifestSha256"}
     if (type(selection) is not dict or set(selection) != keys or selection["format"] not in (_SELECTION, _FACTOR_SELECTION)
             or type(selection["version"]) is not int or selection["version"] != 1 or not is_mini_connected_id(selection["brainId"])
             or not _valid(_ID, selection["candidateId"]) or not _valid(_OPERATION, selection["operationId"])
@@ -204,6 +207,8 @@ def _seal_selection(manifest, original, original_sha, proposed_sha, manifest_sha
             and ("expertAdditions" not in manifest or key != "expertGrowth")
             and ("routerAdditions" not in manifest or key != "routerGrowth")}),
         "before": old if operation == "promote" else new, "after": new if operation == "promote" else old}
+    if not factor and "practiceManifestSha256" in manifest:
+        body["practiceManifestSha256"] = manifest["practiceManifestSha256"]
     return _checked({**body, "selectionSha256": _hash(body)})
 
 
@@ -226,16 +231,19 @@ def _review(storage, brain_id, candidate_id, manifest_sha, operation_id, operati
             original, original_sha, original_path = current, current_sha, (engine, "brain.json")
         verify_mini_connected_sources(engine / _STAGE, architecture["sha256"], policy=policy, cancelled=cancelled)
         _selected_roles(engine, current, architecture, policy, cancelled)
-        if factor:
-            from .mini_connected_factor_candidate import _read_mini_connected_factor_candidate
-            manifest, _proposed, proposed_sha = _read_mini_connected_factor_candidate(
-                engine, original, original_sha, architecture, artifact, manifest_sha, policy, cancelled=cancelled)
-        else:
-            manifest, proposed_sha = _read_nap_candidate(engine, original, architecture, artifact, manifest_sha, policy, cancelled)
-        if manifest["rootSha256" if factor else "originalRootSha256"] != original_sha or current_sha not in (original_sha, proposed_sha):
-            raise ValueError("Connected Mini Nap preparation is stale or its independent original Root is missing")
         with _open_nap_evidence(storage, brain_id, policy, expected_root_sha256=current_sha, cancelled=cancelled) as evidence:
-            if (evidence is None or manifest["benchmarkSha256"] != evidence.geometry["benchmarkSha256"]
+            if evidence is None:
+                raise ValueError("Connected Mini installation needs its registered evaluation")
+            if factor:
+                from .mini_connected_factor_candidate import _read_mini_connected_factor_candidate
+                manifest, _proposed, proposed_sha = _read_mini_connected_factor_candidate(
+                    engine, original, original_sha, architecture, artifact, manifest_sha, policy, cancelled=cancelled)
+            else:
+                manifest, proposed_sha = _read_nap_candidate(engine, original, architecture, artifact, manifest_sha,
+                    policy, cancelled, registered_geometry=evidence.geometry, rollback=operation == "rollback")
+            if manifest["rootSha256" if factor else "originalRootSha256"] != original_sha or current_sha not in (original_sha, proposed_sha):
+                raise ValueError("Connected Mini Nap preparation is stale or its independent original Root is missing")
+            if (manifest["benchmarkSha256"] != evidence.geometry["benchmarkSha256"]
                     or manifest["developmentSha256"] != evidence.development["developmentSha256"]):
                 raise ValueError("Connected Mini Nap cannot substitute its final/development registration")
             promoted_by = None

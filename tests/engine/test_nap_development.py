@@ -120,6 +120,23 @@ class NapDevelopmentTests(unittest.TestCase):
         self.assertEqual(set(files), {M.MANIFEST_PATH, entry["path"], entry["recordIndexPath"]})
         self.assertTrue(all(path.is_file() for path in files.values()))
 
+    def test_registration_and_reopen_refuse_an_embedded_forgotten_span(self):
+        omitted = "forgotten exact record 🌿"
+        text = f"Earlier notes said **{omitted}** with more context."
+        registration = self.register((text,))
+        fence = {"selected": [{"id": "older", "logicalId": "older", "sha256": digest(omitted),
+            "spans": [{"start": 0, "end": len(omitted), "textSha256": digest(omitted)}]}]}
+        manifest = self.engine / M.MANIFEST_PATH
+        stable = manifest.read_bytes()
+        with patch.object(U, "require_brain_source_fence", return_value=fence):
+            with self.assertRaisesRegex(ValueError, "forgetting request"):
+                self.loaded()
+            with self.assertRaisesRegex(ValueError, "forgetting request"):
+                self.register((text,))
+        self.assertEqual(manifest.read_bytes(), stable)
+        self.assertEqual(self.loaded(), registration)
+        self.assert_no_pending()
+
     def test_absent_registration_has_empty_snapshot_but_no_learning_fallback(self):
         self.assertEqual(M.nap_development_snapshot_files(self.engine), {})
         with self.assertRaisesRegex(ValueError, "registration"):

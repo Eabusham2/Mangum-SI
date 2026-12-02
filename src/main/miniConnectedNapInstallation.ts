@@ -8,6 +8,7 @@ export interface MiniNapInstallExpectation {
   manifestSha256: string; evaluationSha256: string; promotionOperationId: string | null;
   originalRootSha256: string; prospectiveRootSha256: string; learnedParameterSha256: string;
   originalParameterSha256?: string;
+  practiceManifestSha256?: string;
   factor?: { originalParameterSha256: string; patchSha256: string };
 }
 export type MiniNapInstallSelection = Readonly<Pick<MiniNapInstallExpectation,
@@ -15,7 +16,7 @@ export type MiniNapInstallSelection = Readonly<Pick<MiniNapInstallExpectation,
   version: 1; operationId: string; architectureSha256: string; sharedStateSha256: string;
   selectionSha256: string; before: Readonly<Lineage>; after: Readonly<Lineage>;
 } & (
-  { format: "omni-mini-connected-nap-install-selection"; learnerSha256: string } |
+  { format: "omni-mini-connected-nap-install-selection"; learnerSha256: string; practiceManifestSha256?: string } |
   { format: "omni-mini-connected-factor-install-selection"; patchSha256: string }
 )>;
 export interface MiniNapInstallAttempt { selection: MiniNapInstallSelection; intentSha256: string }
@@ -31,7 +32,8 @@ const row = (value: unknown): Record<string, unknown> => value && typeof value =
 export function checkedMiniNapInstallSelection(raw: unknown, expected: MiniNapInstallExpectation, operationId: string): MiniNapInstallSelection {
   const value = row(raw), { selectionSha256, ...body } = value, before = row(value.before), after = row(value.after);
   const factor = expected.factor;
-  const commitments = ["manifestSha256", "architectureSha256", "evaluationSha256", factor ? "patchSha256" : "learnerSha256", "sharedStateSha256", "selectionSha256"] as const;
+  const commitments = ["manifestSha256", "architectureSha256", "evaluationSha256", factor ? "patchSha256" : "learnerSha256", "sharedStateSha256", "selectionSha256",
+    ...(expected.practiceManifestSha256 === undefined ? [] : ["practiceManifestSha256"])];
   const promotes = expected.operation === "promote";
   if (!exact(value, ["format", "version", "brainId", "candidateId", "operationId", "operation", "candidateOperationId",
       "promotionOperationId", "before", "after", ...commitments]) ||
@@ -39,6 +41,7 @@ export function checkedMiniNapInstallSelection(raw: unknown, expected: MiniNapIn
       value.version !== 1 || !uuid(operationId) || value.operationId !== operationId ||
       !( ["brainId", "candidateId", "operation", "candidateOperationId", "manifestSha256", "evaluationSha256", "promotionOperationId"] as const )
         .every(key => value[key] === expected[key]) || !commitments.every(key => sha(value[key])) ||
+      value.practiceManifestSha256 !== expected.practiceManifestSha256 ||
       ![before, after].every(side => exact(side, ["rootSha256", "parameterSha256"]) && Object.values(side).every(sha)) ||
       before.rootSha256 !== (promotes ? expected.originalRootSha256 : expected.prospectiveRootSha256) ||
       after.rootSha256 !== (promotes ? expected.prospectiveRootSha256 : expected.originalRootSha256) ||

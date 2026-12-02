@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import struct
 from types import SimpleNamespace
@@ -18,12 +17,9 @@ from .mini_connected_merge_sources import MiniConnectedFlattenedPlan, nested_ori
 from .mini_connected_sources import _check, _record, _unique_json
 from .offload import ResourcePolicy
 from .recent_token_activity import RecentTokenActivity, token_hash
-from .side_chat import _owned_rows as _checked_side_turns
+from .side_chat import rebind_mini_retained_side_spans
 from .tokenizer import ByteTokenizer
 from .unlearning_fence import require_snapshot_source_fence
-
-
-_SIDE = re.compile(r"side:([a-f0-9]{64})\Z")
 
 
 def nested_mini_dialogue_capacities(plan, parents, *, policy, cancelled=None):
@@ -87,20 +83,8 @@ def _read_ring(db, owner, extent, capacity, epoch, policy):
         stock = SimpleNamespace(config=SimpleNamespace(max_seq_len=capacity, vocab_size=ByteTokenizer.vocab_size, working_memory_slots=0),
             tokenizer=ByteTokenizer, _attention_epoch=lambda: epoch)
         fitted = _validate_state(stock, tokens, activity, context, count)
-        start = 0
-        side = []
-        for span in fitted.spans:
-            stop, identifier = start + span["tokenCount"], span["afterimageId"]
-            if identifier:
-                matched = _SIDE.fullmatch(identifier)
-                if matched is None or span.get("retainUntilCapacity") is not True:
-                    raise ValueError("Connected Mini nested Merge cannot adopt a live ring with owner-bound afterimage activity")
-                # A returned side turn is already detached from an afterimage;
-                # carry its native role boundaries, original ID and lifetime.
-                side.append({"id": matched[1], "tokens": tokens[start:stop]})
-            start = stop
-        _checked_side_turns(ByteTokenizer, side, capacity)
-        return tokens, fitted.spans, context["updatedAt"], count, recorded.row
+        rebound = rebind_mini_retained_side_spans(ByteTokenizer, tokens, fitted.spans, capacity, allow_connected_ids=True)
+        return tokens, rebound, context["updatedAt"], count, recorded.row
 
 
 def _proof(row):
@@ -114,6 +98,8 @@ def _proof(row):
 
 @contextmanager
 def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=None):
+    from .mini_connected_merge_solo import selected_solo_mini_dialogue
+
     if (type(plan) is not MiniConnectedFlattenedPlan or type(policy) is not ResourcePolicy or type(parents) is not dict
             or set(parents) != {group.brain_id for group in plan.parents} or type(capacities) is not tuple
             or len(capacities) != len(plan.parents) or any(type(item) is not tuple or len(item) != 2 or item[0] != group.brain_id
@@ -125,6 +111,13 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
     with policy.reserve_ram(65536 + 1024 * capacity, "Connected Mini combined bounded text windows"):
         total = count = 0
         windows, excluded, side_ids = [], False, set()
+
+        def keep_side_ids(spans):
+            incoming = {span["afterimageId"] for span in spans if span["afterimageId"]}
+            if side_ids & incoming:
+                raise ValueError("Connected Mini nested Merge found ambiguous retained side-context identities")
+            side_ids.update(incoming)
+
         for parent, (_, parent_capacity) in zip(plan.parents, capacities, strict=True):
             _check(cancelled)
             engine = Path(parents[parent.brain_id])
@@ -137,19 +130,26 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
                     raise ValueError("Connected Mini nested dialogue source changed its quiet selected Root")
                 require_snapshot_source_fence(parent.brain_id, root, engine, policy=policy)
                 if parent.solo is not None:
-                    # The solo controller was proved entirely quiet. Its
-                    # audit timestamp/count and existing passive history can
-                    # carry over without rebuilding anything from text.
-                    stamp, inference = root["updated_at"], root["counters"]["inference_count"]
-                    count += inference
+                    # Only the already saved ring is admissible, never a reconstructed prompt.
+                    recent = root.get("recent_token_context")
+                    if type(recent) is list and recent:
+                        if len(recent) + total > capacity:
+                            raise ValueError("Connected Mini merged live text tokens exceed the original shared context window; no tokens were dropped")
+                        with _controller_image(engine, parent.brain_id, receipt, policy, cancelled) as db:
+                            excluded |= _has_exclusion(db)
+                        if excluded or not allowed:
+                            raise ValueError("Connected Mini nested Merge requires grouped dialogue exclusions before adopting live text")
+                    tokens, spans, stamp = selected_solo_mini_dialogue(root, expected_capacity=parent_capacity)
+                    keep_side_ids(spans)
+                    total += len(tokens)
+                    count += root["counters"]["inference_count"]
                     if count > _SAFE:
                         raise ValueError("Connected Mini merged inference count exceeds the exact native range")
-                    windows.append((datetime.fromisoformat(stamp.replace("Z", "+00:00")), parent.brain_id, stamp, [], []))
+                    windows.append((datetime.fromisoformat(stamp.replace("Z", "+00:00")), parent.brain_id, stamp, tokens, spans))
+                    require_snapshot_source_fence(parent.brain_id, root, engine, policy=policy)
                     continue
                 epoch = (root.get("fresh_attention_boundary") or {}).get("epoch", 0)
                 with _controller_image(engine, parent.brain_id, receipt, policy, cancelled) as db:
-                    if db.execute("SELECT 1 FROM sqlite_schema WHERE lower(name)='mini_connected_app_observation'").fetchone():
-                        raise ValueError("Connected Mini nested Merge cannot adopt an active App observation frontier")
                     excluded |= _has_exclusion(db)
                     if _schema(db) and (excluded or not allowed) and db.execute(
                             "SELECT 1 FROM mini_connected_controller_state WHERE length(tokens)>0 LIMIT 1").fetchone():
@@ -158,10 +158,7 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
                     if ring is None:
                         continue
                     tokens, spans, stamp, inference, _ = ring
-                    incoming_side = {span["afterimageId"] for span in spans if span["afterimageId"]}
-                    if side_ids & incoming_side:
-                        raise ValueError("Connected Mini nested Merge found ambiguous retained side-context identities")
-                    side_ids |= incoming_side
+                    keep_side_ids(spans)
                     total += len(tokens)
                     count += inference
                     if total > capacity:

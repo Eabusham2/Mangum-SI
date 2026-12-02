@@ -6,12 +6,15 @@ import { lstat, mkdir, open, opendir, realpath, rename, rm, type FileHandle } fr
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasMiniWorkingMemoryPolicy } from "../shared/brainArchitecture";
-import type { DeviceResourceSettings } from "../shared/deviceResources";
+import type { AuthorizedSpillStorageSnapshot, DeviceResourceSettings } from "../shared/deviceResources";
+import { miniBpwPresetsForRegions, type MiniBpwPreset } from "../shared/miniBpw";
+import type { MiniRegionalProjection } from "../shared/miniRegionalProjection";
 import type { StandardHardwareTier, WorkingMemoryResourcePlan } from "../shared/types";
 import { canonicalBasicData } from "./basicNativeArchitecture";
 import type { NativeContextGeometry } from "./connectedResourceProfile";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { hasInvalidMiniProjectionPreferences } from "./miniConnectedCudaChat";
+import { decodeMiniRegionalCudaProjectionCohort, selectMiniRegionalCudaProjectionCohort, selectMiniRegionalProjection } from "./miniRegionalProjection";
 import { calculateDiskSpaceReport } from "./diskSpace";
 import { checkedMiniExpertInventory } from "./miniExpertGrowth";
 import { checkedMiniConnectedBestWork } from "./miniConnectedBestWork";
@@ -28,6 +31,8 @@ import { normalizedMiniLearnedPayload, type NormalizedMiniLearnedPayload } from 
 import { readSavedMiniArchiveJournal } from "./miniOmniArchive";
 import { canonicalNativeJsonMember, omitNativeJsonObjectMember, rewriteNativeJsonValues } from "./nativeJsonValues";
 import { planWorkingMemory, type ResourceSnapshot, type StorageBenchmark } from "./resourcePlanner";
+import { demandAllocationIncrease } from "./demandAllocation";
+import { authorizedSpillCapacity, minimumPrimarySpillBytes } from "./authorizedSpillCapacity";
 import type { SavedMiniRuntimeShape } from "./savedRuntimeShape";
 import { sqliteFilename } from "./sqliteFilename";
 import { admitWholeBrainCatalogMemory, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
@@ -875,6 +880,15 @@ export interface MiniConnectedRccSelection {
   readonly storagePoolMode?: "auto" | "manual";
   readonly storagePoolBytes?: number;
 }
+export interface MiniConnectedRamPreference {
+  readonly mode: "auto" | "manual";
+  readonly startPercent: number;
+  readonly automaticIncrease: true;
+}
+export interface MiniConnectedKvPlacement {
+  readonly storageSettings: DeviceResourceSettings;
+  readonly regions: readonly Readonly<{ regionId: string; scratchBytes: number }>[];
+}
 export interface MiniConnectedRccMeasurementTarget {
   readonly brainId: string; readonly storageDirectory: string; readonly engineDirectory: string; readonly filesystemDeviceId: string;
 }
@@ -882,6 +896,10 @@ export interface MiniConnectedRccMeasurementTarget {
  * engine volume. This verifier never launches a writing disk benchmark. */
 export interface MiniConnectedRccMeasurement {
   readonly filesystemDeviceId: string; readonly resources: ResourceSnapshot; readonly benchmark: StorageBenchmark;
+  readonly selectedStorage?: {
+    readonly snapshot: AuthorizedSpillStorageSnapshot;
+    requireCurrent(): Promise<AuthorizedSpillStorageSnapshot>;
+  };
 }
 interface RegionDemand extends Payload {
   sourceId: string; source: "retained" | "overlay"; width: number; feedForward: number; layers: number; workingMemoryItems: number;
@@ -914,16 +932,48 @@ export interface SavedMiniConnectedRuntimePlan {
   readonly packedLearnedStateBytes: number;
   readonly trainingMasterBytes: number;
   readonly nonpackedControlBytes: number;
-  /** Existing no-spill mount minima; data only, not a Worker allocation. */
+  /** Existing CPU mount minima; data only, not a Worker allocation. */
   readonly pagerFloor: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number }>;
   readonly minimumSplitPagerReservationBytes: number;
   readonly requiredCurrentRamBytes: number;
+  readonly ramPreference?: MiniConnectedRamPreference;
+  readonly kvPlacement?: MiniConnectedKvPlacement;
+  readonly regionalProjection?: MiniRegionalProjection;
+  /** CPU Load records intended regional routes only; Chat prices and qualifies them separately. */
+  readonly cudaProjectionCohort?: readonly MiniRegionalProjection[];
   readonly linkBank: Readonly<Payload>;
   readonly regions: readonly Readonly<RegionDemand>[];
   readonly geometry: NativeContextGeometry;
   readonly rcc: WorkingMemoryResourcePlan;
 }
-const issued = new WeakMap<SavedMiniConnectedRuntimePlan, JournalFiles>();
+const issued = new WeakMap<SavedMiniConnectedRuntimePlan, { files: JournalFiles; requireStorage?: () => Promise<void> }>();
+
+/** The root owns no disk KV. Each actual region receives a distinct cap
+ * sized from its kept activity and its own allocation-rounded K/V files. */
+export function priceMiniConnectedRegionalKv(regions: readonly Readonly<Pick<RegionDemand, "width" | "layers" | "workspaceSlots">>[],
+  tokens: number, pageTokens: number, allocationUnit: number, selectedContextResidentBytes: number) {
+  if (regions.length < 2 || regions.length > 256 || ![tokens, pageTokens].every(value => count(value, 1)) ||
+      !count(allocationUnit, 4096) || allocationUnit % 4096 || !count(selectedContextResidentBytes) ||
+      regions.some(region => ![region.width, region.layers, region.workspaceSlots].every(value => count(value, 1))))
+    throw new Error("Connected Mini regional KV pricing needs exact original geometry and drive rounding.");
+  const activity = regions.map(region => plus(
+    times(tokens, plus(96, Math.ceil(times(4096, region.layers) / pageTokens))),
+    times(4, region.workspaceSlots, plus(times(2, region.width), 1))));
+  const perRegion = Math.max(...activity, Math.ceil(selectedContextResidentBytes / regions.length));
+  let largestColdPageBytes = 0;
+  const map = regions.map((region, index) => {
+    const kv = times(tokens, 8, region.width, region.layers);
+    const cold = Math.max(0, kv - (perRegion - activity[index]!));
+    const payloadPageBytes = times(4, region.width, pageTokens);
+    const allocatedPageBytes = times(Math.ceil(payloadPageBytes / allocationUnit), allocationUnit);
+    const layerFiles = times(2, region.layers);
+    const scratchBytes = times(Math.ceil(cold / times(layerFiles, payloadPageBytes)), layerFiles, allocatedPageBytes);
+    if (scratchBytes > 0) largestColdPageBytes = Math.max(largestColdPageBytes, allocatedPageBytes);
+    return { regionId: `mini-region-${index}`, scratchBytes };
+  });
+  return { residentBytes: times(perRegion, regions.length), scratchBytes: plus(...map.map(region => region.scratchBytes)),
+    largestColdPageBytes, regions: map };
+}
 
 function freezeData<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
@@ -942,10 +992,9 @@ function selectPolicy(input: MiniConnectedRccSelection) {
   }
   const settings = input.deviceResources === undefined ? undefined : validateDeviceResourceSettings(input.deviceResources);
   const ram = settings?.allocations.find(item => item.deviceId === "ram:system");
-  if (ram?.enabled === false || ram?.autoIncrease || settings?.allowStorageSpill || settings?.autoIncreaseStorage ||
-      settings?.storageDirectories.length || settings?.regionalExecution?.enabled || settings?.regionalExecution?.routes.length ||
-      hasInvalidMiniProjectionPreferences(settings)) {
-    throw new Error("Saved Connected Mini requires CPU RAM and primary storage. It supports at most one fixed compatible accelerator preference for Chat, without external spill or regional placement.");
+  const cudaProjectionCohort = selectMiniRegionalCudaProjectionCohort(settings);
+  if (ram?.enabled === false || hasInvalidMiniProjectionPreferences(settings) && !cudaProjectionCohort) {
+    throw new Error("Saved Connected Mini requires CPU RAM, primary checkpoints, and fixed compatible projection preferences.");
   }
   const systemRamMode = ram?.mode ?? input.systemRamMode ?? "auto", storagePoolMode = input.storagePoolMode ?? "auto";
   const systemRamSharePercent = systemRamMode === "manual" ? ram?.percent ?? input.systemRamSharePercent : undefined;
@@ -954,7 +1003,13 @@ function selectPolicy(input: MiniConnectedRccSelection) {
         systemRamSharePercent < 30 || systemRamSharePercent > 100) ||
       storagePoolMode === "manual" && !count(input.storagePoolBytes, 1) ||
       input.storagePoolBytes !== undefined && !count(input.storagePoolBytes, 1)) throw new Error("Saved Connected Mini needs exact reviewed allocation ceilings.");
-  return { systemRamMode, systemRamSharePercent, storagePoolMode, minimumStoragePoolBytes: input.storagePoolBytes,
+  const ramPreference = ram?.autoIncrease === true ? {
+    mode: systemRamMode, startPercent: systemRamMode === "manual" ? systemRamSharePercent! : 0, automaticIncrease: true as const
+  } satisfies MiniConnectedRamPreference : undefined;
+  const configuredStorage = settings?.allowStorageSpill && settings.storageDirectories.length ? { version: 1 as const,
+    allowStorageSpill: true, autoIncreaseStorage: settings.autoIncreaseStorage, storageDirectories: settings.storageDirectories,
+    allocations: settings.allocations.filter(row => row.deviceId.startsWith("storage:")) } : undefined;
+  return { settings, cudaProjectionCohort, systemRamMode, systemRamSharePercent, ramPreference, configuredStorage, storagePoolMode, minimumStoragePoolBytes: input.storagePoolBytes,
     storagePoolBytes: storagePoolMode === "manual" ? String(input.storagePoolBytes) : undefined };
 }
 
@@ -1039,7 +1094,7 @@ async function inspectSavedMiniConnectedFiles(brainDirectory: string, brainId: s
     throw new Error("Connected Mini retained region namespace differs from its exact descriptor.");
   }
   const links = await linkBank(files, bank, descriptor, normalizeLearned), regions: RegionDemand[] = [], retainedExpertCounts: number[] = [];
-  const retainedDepths: number[] = [];
+  const retainedDepths: number[] = [], retainedArchitectures: MiniNativeArchitectureDescriptor[] = [];
   const depthByRegion = new Map(miniDepthEntries(depthGrowth).map(entry => [entry.regionIndex, entry]));
   const learnedRegions: SavedMiniConnectedLearnedSelection["regions"][number][] | undefined = normalizeLearned ? [] : undefined;
   let pcmWavWindowSamples: number | undefined, animatedGifWindowFrames: number | undefined, audioCodecsEnabled = true, videoCodecsEnabled = true;
@@ -1048,6 +1103,7 @@ async function inspectSavedMiniConnectedFiles(brainDirectory: string, brainId: s
     const retainedBytes = await retainedTree(files, prefix, region, agentFork !== undefined);
     await requireRetainedSqlite(files, prefix);
     const role = overlays[i], inherited = await retainedParent(files, region, prefix, region.rootSha256, normalizeLearned && !role), original = inherited.source;
+    retainedArchitectures.push(original.descriptor);
     // Native assembly inherits the first retained config for its exact file
     // media windows. This is a read-only fact, not sizing or resource policy.
     if (i === 0) {
@@ -1090,10 +1146,13 @@ async function inspectSavedMiniConnectedFiles(brainDirectory: string, brainId: s
   if (depthGrowth?.version === 1 && depthGrowth.regionIndex !== deepest)
     throw new Error("Connected Mini depth growth did not append to its deepest retained region.");
 
+  const retainedPresets = miniBpwPresetsForRegions(retainedArchitectures);
   return { root, files, engine, filesystemDeviceId, selected, manifest, descriptor, bank, applicationState, applicationStateRestoreBytes, links, regions,
     resume: execution && { checkpointId: execution.checkpointId, manifestSha256: execution.manifestSha256,
       minimumContextTokens: execution.minimumContextTokens, manifestBytes: execution.manifestBytes },
     learnedRegions, overlays, expertGrowth, depthGrowth, routerGrowth, retainedExpertCounts, napEvaluation, forkRoot: execution?.forkRoot,
+    retainedMiniBpw: retainedPresets?.length === 1 ? retainedPresets[0] : undefined,
+    retainedMiniBpwPresets: retainedPresets && retainedPresets.length > 1 ? retainedPresets : undefined,
     pcmWavWindowSamples: audioCodecsEnabled ? pcmWavWindowSamples : undefined,
     animatedGifWindowFrames: videoCodecsEnabled ? animatedGifWindowFrames : undefined };
 }
@@ -1160,6 +1219,8 @@ export interface SavedMiniConnectedSource {
   readonly selectedRootSha256: string;
   readonly workingMemorySlots: number;
   readonly contextWindowTokens: number;
+  readonly retainedMiniBpw?: MiniBpwPreset;
+  readonly retainedMiniBpwPresets?: readonly MiniBpwPreset[];
   readonly pcmWavWindowSamples?: number;
   readonly animatedGifWindowFrames?: number;
   readonly suspendedCheckpointId?: string;
@@ -2021,12 +2082,15 @@ export async function stageSavedMiniConnectedLearnedReturn(parentDirectory: stri
 /** Authenticates saved files only; no RCC measurement, Load or grant. */
 export async function readSavedMiniConnectedSource(brainDirectory: string, brainId: string,
   options: WholeBrainCatalogReadOptions & { inspectSuspended?: true } = {}): Promise<SavedMiniConnectedSource> {
-  const { files, descriptor, selected, regions, pcmWavWindowSamples, animatedGifWindowFrames, resume, napEvaluation } = await inspectSavedMiniConnectedFiles(
+  const { files, descriptor, selected, regions, pcmWavWindowSamples, animatedGifWindowFrames, resume, napEvaluation,
+    retainedMiniBpw, retainedMiniBpwPresets } = await inspectSavedMiniConnectedFiles(
     brainDirectory, brainId, options, undefined, ROOT_FILE, false, options.inspectSuspended);
   await files.current();
   return freezeData({ brainId, descriptor: descriptor.wire, selectedRootSha256: selected.sha256,
     workingMemorySlots: plus(...regions.map(region => region.workingMemoryItems)),
     contextWindowTokens: Math.min(...regions.map(region => region.contextTokens)),
+    ...(retainedMiniBpw === undefined ? {} : { retainedMiniBpw }),
+    ...(retainedMiniBpwPresets === undefined ? {} : { retainedMiniBpwPresets }),
     ...(pcmWavWindowSamples === undefined ? {} : { pcmWavWindowSamples }),
     ...(animatedGifWindowFrames === undefined ? {} : { animatedGifWindowFrames }),
     ...(napEvaluation ? { napEvaluationRegistered: true as const } : {}),
@@ -2095,6 +2159,8 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
   const { root, files, engine, filesystemDeviceId, selected, manifest, descriptor, bank, applicationState,
     applicationStateRestoreBytes, links, regions, resume, routerGrowth } = await inspectSavedMiniConnectedFiles(brainDirectory, brainId, options,
       undefined, ROOT_FILE, false, options.resumeCheckpointId);
+  const cudaProjectionCohort = policy.cudaProjectionCohort && decodeMiniRegionalCudaProjectionCohort(policy.cudaProjectionCohort, regions.length);
+  const regionalProjection = cudaProjectionCohort ? undefined : selectMiniRegionalProjection(policy.settings, regions.length);
   const contextTokens = Math.min(...regions.map(region => region.contextTokens));
   const minimumContextTokens = Math.max(resume?.minimumContextTokens ?? 0, ...regions.map(region => region.minimumContextTokens));
   const workingMemoryItems = plus(...regions.map(region => region.workingMemoryItems));
@@ -2116,7 +2182,10 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
       times(128, extraRouterNeurons))
   };
   const measurementTarget = Object.freeze({ brainId, storageDirectory: root, engineDirectory: engine.path, filesystemDeviceId });
-  const { resources, benchmark, filesystemDeviceId: measuredDevice } = await measure(measurementTarget);
+  const { resources, benchmark, filesystemDeviceId: measuredDevice, selectedStorage } = await measure(measurementTarget);
+  if (Boolean(policy.configuredStorage) !== Boolean(selectedStorage))
+    throw new Error("Connected Mini configured spill needs its actual Main-authorized saved owner and measured volume.");
+  const storage = selectedStorage?.snapshot, allocationUnit = Math.max(4096, ...(storage?.groups.map(group => group.allocationUnitBytes) ?? []));
   if (measuredDevice !== filesystemDeviceId || benchmark.volumeId !== filesystemDeviceId) {
     throw new Error("Connected Mini RCC measurements must describe the selected primary engine volume.");
   }
@@ -2127,7 +2196,8 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
       !Number.isFinite(benchmark.storageBytesPerSecond) || benchmark.storageBytesPerSecond <= 0) {
     throw new Error("Connected Mini RCC requires actual well-formed Main resource measurements.");
   }
-  const rcc = planWorkingMemory({ request: { mode: "auto", systemRamMode: policy.systemRamMode, systemRamSharePercent: policy.systemRamSharePercent,
+  const price = (effectiveSystemRamBudgetBytes?: number) => planWorkingMemory({ request: {
+    mode: "auto", systemRamMode: policy.systemRamMode, systemRamSharePercent: policy.systemRamSharePercent,
     storagePoolMode: policy.storagePoolMode, storagePoolBytes: policy.storagePoolBytes }, resources, benchmark, hardwareTier: descriptor.hardwareTier,
     modelBytes: plus(packedLearnedStateBytes, nonpackedControlBytes), nonpackedControlBytes,
     runtimeMetadataReserveBytes: plus(times(12, selected.bytes), times(12, manifest.bytes), resume ? plus(times(12, resume.manifestBytes), 2 * WINDOW) : 0,
@@ -2136,15 +2206,70 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     savedMini: { selectedRoleBytes, trainingMasterBytes, contextTokens, contextFloorTokens: contextTokens },
     modelContextGeometry: geometry, modelContextLimitTokens: contextTokens, modelHiddenSize: descriptor.width,
     modelWorkspaceSlots: plus(...regions.map(region => region.workspaceSlots)), fixedWorkingMemoryItems: workingMemoryItems,
+    effectiveSystemRamBudgetBytes, miniPrimaryKvSpill: Boolean(storage), spillStorage: storage,
     minimumStoragePoolBytes: policy.minimumStoragePoolBytes, acceleratorAvailable: false, allowStorageSpill: false, admissionScope: "existing-runtime" });
+  const evaluate = (budget?: number) => {
+    const rcc = price(budget);
+    const memory = rcc.context.evidence;
+    const ordinaryDemand = plus(rcc.resources.residentFoundationBytes, memory.selectedContextResidentBytes,
+      times(workingMemoryItems, memory.estimatedResidentMemoryItemBytes), memory.reservedTrainingTransferBytes);
+    const pageTokens = memory.pageTokens;
+    if (!count(pageTokens, 1)) throw new Error("Connected Mini RCC must measure the existing paging geometry.");
+    // The Worker divides its second set of budgets across the regional
+    // owners and separately owns its root pagers.
+    const hotFloor = Math.max(plus(links.packedLearnedStateBytes, links.trainingMasterBytes), times(regions.length,
+      Math.max(...regions.map(region => plus(region.packedLearnedStateBytes, region.trainingMasterBytes)))));
+    const ordinaryResidentFloor = Math.max(memory.selectedContextResidentBytes, times(regions.length, Math.max(...regions.map(region => plus(
+      times(contextTokens, plus(times(8, region.width, region.layers), 96, Math.ceil(times(4096, region.layers) / pageTokens))),
+      times(4, region.workspaceSlots, plus(times(2, region.width), 1)))))));
+    const mapped = storage ? priceMiniConnectedRegionalKv(regions, contextTokens, pageTokens, allocationUnit, memory.selectedContextResidentBytes) : undefined;
+    const residentFloor = mapped?.scratchBytes ? Math.min(ordinaryResidentFloor, mapped.residentBytes) : ordinaryResidentFloor;
+    // The full prompt has real per-region logits/hidden and a joined row.
+    const fullOutputBytesPerToken = plus(times(48, descriptor.width), ...regions.map(region => times(4, plus(
+      times(32, region.width), times(8, region.feedForward), times(2, descriptor.wire.shape.vocabSize),
+      times(8, Math.max(1, Math.min(256, region.workspaceSlots)), region.width)))));
+    const tileFloor = Math.max(WINDOW, times(16, pageTokens, Math.max(...regions.map(region => region.width))),
+      times(contextTokens, fullOutputBytesPerToken));
+    const minimumSplitPagerReservationBytes = plus(times(2, plus(hotFloor, residentFloor)), tileFloor);
+    const requiredCurrentRamBytes = Math.max(ordinaryDemand, plus(rcc.resources.runtimeOverheadBytes, minimumSplitPagerReservationBytes));
+    return { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, minimumSplitPagerReservationBytes, requiredCurrentRamBytes };
+  };
+  let selectedRam = evaluate();
+  const startingBudget = selectedRam.rcc.resources.systemRamBudgetBytes, safeBudget = selectedRam.rcc.resources.safeRamPoolBytes;
+  const capacityFits = (value: ReturnType<typeof evaluate>) => value.rcc.allowed &&
+    value.rcc.resources.systemRamBudgetBytes >= value.requiredCurrentRamBytes;
+  if (policy.ramPreference && safeBudget > startingBudget && !capacityFits(selectedRam) && capacityFits(evaluate(safeBudget))) {
+    let lower = startingBudget, upper = safeBudget;
+    for (let step = 0; step < 32 && upper - lower > 1024 ** 2; step++) {
+      const middle = lower + Math.floor((upper - lower) / 2);
+      if (capacityFits(evaluate(middle))) upper = middle; else lower = middle;
+    }
+    const increase = demandAllocationIncrease({ currentCeilingBytes: startingBudget, capacityBytes: safeBudget,
+      authorizedMaximumBytes: safeBudget, requiredBytes: upper, enabled: true, autoIncrease: true });
+    const candidate = evaluate(increase.ceilingBytes);
+    if (increase.fitsSelectedMargin && capacityFits(candidate)) {
+      selectedRam = candidate;
+      candidate.rcc.resources = { ...candidate.rcc.resources, systemRamBaselineBudgetBytes: startingBudget,
+        systemRamEffectivePercent: increase.effectivePercent ?? undefined, systemRamPlannedDemandBytes: upper };
+      candidate.rcc.warnings = [...candidate.rcc.warnings,
+        "RAM auto-increase raised the allocation for the same saved Connected Mini geometry; the current Main grant still gates Load."];
+    }
+  }
+  const { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, minimumSplitPagerReservationBytes, requiredCurrentRamBytes } = selectedRam;
   const blockers = [...rcc.blockers];
   // Existing immutable images already occupy measured disk. Charge only the
   // new mutable copies in addition to the normal saved-runtime write demand.
-  const diskSpace = applicationStateRestoreBytes ? calculateDiskSpaceReport({
+  const coldBytes = mapped?.scratchBytes ?? 0;
+  const storagePool = rcc.resources.sharedStoragePoolBytes;
+  const operationWriteBytes = plus(rcc.diskSpace.operationWriteBytes, applicationStateRestoreBytes);
+  const primaryRequiredBytes = plus(rcc.diskSpace.modelBytes, rcc.diskSpace.checkpointBytes, rcc.diskSpace.futureGrowthBytes, operationWriteBytes);
+  const diskReport = (snapshot?: AuthorizedSpillStorageSnapshot) => calculateDiskSpaceReport({
     measuredAt: rcc.diskSpace.measuredAt, diskTotalBytes: rcc.diskSpace.diskTotalBytes, diskFreeBytes: rcc.diskSpace.diskFreeBytes,
     mandatoryReserveBytes: rcc.diskSpace.mandatoryReserveBytes,
-    components: { ...rcc.diskSpace, operationWriteBytes: plus(rcc.diskSpace.operationWriteBytes, applicationStateRestoreBytes) }
-  }) : rcc.diskSpace;
+    components: { ...rcc.diskSpace, maximumWorkingMemorySpillBytes: minimumPrimarySpillBytes(snapshot,
+      { selectedPoolBytes: storagePool, primaryRequiredBytes }, coldBytes), operationWriteBytes }
+  });
+  const diskSpace = applicationStateRestoreBytes || storage ? diskReport(storage) : rcc.diskSpace;
   if (applicationStateRestoreBytes) {
     const simultaneousBytes = plus(diskSpace.modelBytes, diskSpace.checkpointBytes, diskSpace.maximumWorkingMemorySpillBytes,
       diskSpace.futureGrowthBytes, diskSpace.operationWriteBytes);
@@ -2152,48 +2277,36 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
       blockers.push("The writable application SQLite restore does not fit alongside the existing Connected Mini disk requirements.");
     }
   }
-  const memory = rcc.context.evidence;
-  const ordinaryDemand = plus(rcc.resources.residentFoundationBytes, memory.selectedContextResidentBytes,
-    times(workingMemoryItems, memory.estimatedResidentMemoryItemBytes), memory.reservedTrainingTransferBytes);
-  const pageTokens = memory.pageTokens;
-  if (!count(pageTokens, 1)) throw new Error("Connected Mini RCC must measure the existing paging geometry.");
-  // A future Worker mount divides the regional native/attention pagers
-  // evenly and separately owns root pagers. A sum-only estimate would let
-  // a wider region spill even when the combined bytes fit. Model the Worker
-  // reserve's 2*(hot+resident)+tile floor, but do not issue those settings.
-  const hotFloor = Math.max(plus(links.packedLearnedStateBytes, links.trainingMasterBytes), times(regions.length,
-    Math.max(...regions.map(region => plus(region.packedLearnedStateBytes, region.trainingMasterBytes)))));
-  const residentFloor = Math.max(memory.selectedContextResidentBytes, times(regions.length, Math.max(...regions.map(region => plus(
-    times(contextTokens, plus(times(8, region.width, region.layers), 96, Math.ceil(times(4096, region.layers) / pageTokens))),
-    times(4, region.workspaceSlots, plus(times(2, region.width), 1)))))));
-  // Ordinary routing first materializes full logits/hidden; its bound is
-  // not the one-page KV traversal bound used by incremental generation.
-  // Price stock OmniDecoder._forward_window_bytes for each original region
-  // plus the ConnectedOmniDecoder joined row. Its workspace chunk can only
-  // decrease from min(256, slots) when the actual tile is attached.
-  const fullOutputBytesPerToken = plus(times(48, descriptor.width), ...regions.map(region => times(4, plus(
-    times(32, region.width), times(8, region.feedForward), times(2, descriptor.wire.shape.vocabSize),
-    times(8, Math.max(1, Math.min(256, region.workspaceSlots)), region.width)))));
-  const tileFloor = Math.max(WINDOW, times(16, pageTokens, Math.max(...regions.map(region => region.width))),
-    times(contextTokens, fullOutputBytesPerToken));
-  const minimumSplitPagerReservationBytes = plus(times(2, plus(hotFloor, residentFloor)), tileFloor);
-  const requiredCurrentRamBytes = Math.max(ordinaryDemand, plus(rcc.resources.runtimeOverheadBytes, minimumSplitPagerReservationBytes));
   if (rcc.resources.currentOmniAvailableBytes < requiredCurrentRamBytes) blockers.push("The currently available CPU RAM cannot keep the saved Connected Mini selection resident. The saved geometry remains locked.");
   if (minimumContextTokens > contextTokens) blockers.push(resume && resume.minimumContextTokens > contextTokens
     ? "The retained Connected Mini turn exceeds the selected joined context window; nothing was discarded."
     : "The original Mini sources retain more context than this selected joined window supports; nothing was discarded.");
   if (policy.storagePoolMode === "manual" && Number(policy.storagePoolBytes) > rcc.resources.maximumStoragePoolBytes) {
-    blockers.push("The specified Connected Mini primary storage allocation exceeds measured free capacity.");
+    blockers.push("The specified Connected Mini storage allocation exceeds measured free capacity.");
   }
+  const drivesFit = (snapshot: AuthorizedSpillStorageSnapshot) => {
+    if (!coldBytes) return true;
+    const capacity = authorizedSpillCapacity(snapshot, { selectedPoolBytes: storagePool, primaryRequiredBytes });
+    return !diskReport(snapshot).paused && plus(primaryRequiredBytes, coldBytes) <= storagePool &&
+      capacity.currentlyAvailableBytes >= coldBytes && capacity.largestSingleAllocationBytes >= mapped!.largestColdPageBytes;
+  };
+  if (storage && !drivesFit(storage)) blockers.push("The selected drives cannot hold the exact regional KV caps alongside the primary checkpoint.");
+  const kvPlacement = policy.configuredStorage && mapped?.scratchBytes ? {
+    storageSettings: policy.configuredStorage, regions: mapped.regions
+  } satisfies MiniConnectedKvPlacement : undefined;
   const eligible = blockers.length === 0;
   const selectableItems = rcc.sliderMaximumItems >= workingMemoryItems ? workingMemoryItems : 0;
   // The stock envelope is only arithmetic. Do not republish its candidate
   // resizes or a weaker positive status for this fixed saved graph.
   const lockedRcc = { ...rcc, allowed: eligible, blockers, diskSpace,
+    warnings: regionalProjection || cudaProjectionCohort ? [...rcc.warnings,
+      "Regional preferences constrain eligible Chat projection tiles only; factors, context ownership and learning stay on CPU.",
+      ...(kvPlacement ? ["Drive-backed attention stays on CPU; eligible fresh Chat can still use regional projection acceleration."] : [])] : rcc.warnings,
     sliderMaximumItems: selectableItems, sliderMaximumItemsText: String(selectableItems),
     suitableRange: { minimumItems: workingMemoryItems, autoItems: workingMemoryItems, maximumItems: workingMemoryItems, extendedItems: workingMemoryItems },
     context: { ...rcc.context, autoTokens: contextTokens, extendedTokens: contextTokens,
-      suitableMinimumTokens: contextTokens, suitableMaximumTokens: contextTokens } } satisfies WorkingMemoryResourcePlan;
+      suitableMinimumTokens: contextTokens, suitableMaximumTokens: contextTokens,
+      evidence: { ...rcc.context.evidence, contextOffloadBudgetBytes: coldBytes } } } satisfies WorkingMemoryResourcePlan;
   await files.current();
   const result = freezeData({ format: "omni-saved-mini-connected-rcc", version: 1, brainId, storageDirectory: root, filesystemDeviceId,
     architectureSha256: descriptor.sha256, eligibilityScope: "cpu-rcc-only", installationSourceFencesVerified: false,
@@ -2203,8 +2316,18 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     selectedRoleBytes, packedLearnedStateBytes, trainingMasterBytes, nonpackedControlBytes,
     pagerFloor: { cpuHotBytes: hotFloor, residentBytes: residentFloor, tileBytes: tileFloor, pageTokens },
     minimumSplitPagerReservationBytes, requiredCurrentRamBytes,
+    ...(policy.ramPreference ? { ramPreference: policy.ramPreference } : {}),
+    ...(kvPlacement ? { kvPlacement } : {}),
+    ...(regionalProjection ? { regionalProjection } : {}),
+    ...(cudaProjectionCohort ? { cudaProjectionCohort } : {}),
     linkBank: links, regions, geometry, rcc: lockedRcc } satisfies SavedMiniConnectedRuntimePlan);
-  issued.set(result, files);
+  const physicalGroups = (snapshot: AuthorizedSpillStorageSnapshot) => JSON.stringify(snapshot.groups.map(group =>
+    [group.physicalGroup, group.primaryVolume, group.allocationUnitBytes]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+  issued.set(result, { files, ...(kvPlacement && selectedStorage ? { requireStorage: async () => {
+    const current = await selectedStorage.requireCurrent();
+    if (physicalGroups(current) !== physicalGroups(selectedStorage.snapshot) || !drivesFit(current))
+      throw new Error("Connected Mini retained KV volume or available capacity changed after review.");
+  } } : {}) });
   return result;
 }
 
@@ -2212,5 +2335,6 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
 export async function assertSavedMiniConnectedRuntimePlanCurrent(plan: unknown): Promise<void> {
   const witness = typeof plan === "object" && plan !== null ? issued.get(plan as SavedMiniConnectedRuntimePlan) : undefined;
   if (!witness) throw new Error("Connected Mini needs the original Main review, not a copied plan.");
-  await witness.current();
+  await witness.requireStorage?.();
+  await witness.files.current();
 }

@@ -158,6 +158,12 @@ def _protected_subtrees(roots, selected):
 
 def _protected_checksum(brain, roots, selected, family):
     """Retain learned source bytes; exclude incidental activity/RNG epochs."""
+    if family == "mini":
+        from .mini_practice_credit import mini_practice_stream_sha256
+        # The six module roots omit the separately owned associative memory.
+        # Use the issued host's complete census, including that substrate.
+        return mini_practice_stream_sha256(brain, tuple(owner for owner in brain._mini_native_host.owners()
+            if owner not in selected), include_revisions=True)
     reserve = getattr(brain, "_reserve_core_diagnostic_state", None)
     if family == "ultra":
         from .ultra_evolution_random import actual_native_host
@@ -207,6 +213,26 @@ def _selected_page_layouts(path, projection):
     return result
 
 
+def audit_mini_practice_packed_owners(brain):
+    """Validate actual changed representation, not a ternary/substrate proxy."""
+    from .chat_finalization import _ReadOnlyOriginals
+    from .mini_paged_owner import _bytes_view, _verify_pair
+    from .mini_practice_credit import mini_practice_inventory
+
+    inventory = mini_practice_inventory(brain)
+    pager = brain.core_pager
+    with pager._lock, brain.resource_policy.reserve_ram(262144, "Mini practice decision packed/master audit"):
+        for _path, _view, owner in inventory:
+            with owner._scope(pager) as pin:
+                buffers = dict(pin.buffers)
+                with _ReadOnlyOriginals(buffers.values()):
+                    owner._verify_digests(buffers, owner._publication)
+                    _verify_pair(owner.layout, {name: _bytes_view(value) for name, value in buffers.items()})
+                    pin.require()
+    return {"format": "omni-mini-packed-practice-audit", "coverage": 1.0, "violations": [],
+        "ownerPaths": [path for path, _view, _owner in inventory], "originalMastersMatchPacked": True}
+
+
 def _live_state(brain):
     """Derive decision owners and protected geometry from the actual brain."""
     from .autonomous_practice_policy import select_practice_targets, practice_target_geometry
@@ -220,13 +246,24 @@ def _live_state(brain):
     targets = select_practice_targets(brain)
     count = sum(1 for root in roots for _ in root.modules())
     with brain.resource_policy.reserve_ram(65536 + count * 8192, "Practice native ownership and geometry proof"):
-        _, _, family, entries, _, _ = _inventory(brain, tuple(module for _, module in targets))
-        selected = tuple(owner for _name, owner, *_ in entries)
-        # This uses the common native learner's byte encoding, not any Nap
-        # method receipt or model operation. It binds the actual issued update.
-        selected_digest = _selected_sha256(brain, family, entries, None)
-        owners = sorted(({"name": name, "shape": [rows, columns], "bias": bias, "family": family}
-            for name, _owner, rows, columns, bias in entries), key=lambda row: row["name"])
+        if brain.__dict__.get("_mini_native_host") is not None:
+            from .mini_practice_credit import (mini_practice_inventory, mini_practice_owner_descriptors,
+                mini_practice_stream_sha256)
+            family = "mini"
+            inventory = mini_practice_inventory(brain)
+            if targets != tuple((path, view) for path, view, _owner in inventory):
+                raise ValueError("Practice Mini native owners differ from the actual policy heads")
+            selected = tuple(owner for _name, _view, owner in inventory)
+            selected_digest = mini_practice_stream_sha256(brain, selected)
+            owners = list(mini_practice_owner_descriptors(inventory))
+        else:
+            _, _, family, entries, _, _ = _inventory(brain, tuple(module for _, module in targets))
+            selected = tuple(owner for _name, owner, *_ in entries)
+            # The common native byte encoding binds the actual issued update,
+            # without accepting any Nap method receipt or model operation.
+            selected_digest = _selected_sha256(brain, family, entries, None)
+            owners = sorted(({"name": name, "shape": [rows, columns], "bias": bias, "family": family}
+                for name, _owner, rows, columns, bias in entries), key=lambda row: row["name"])
         pool_ids = {id(owner.parallel_connections.pages) for owner in selected if family == "standard"}
         mutable_prefixes, paths, graph, tensors, pages = set(), {}, [], {}, {}
         for root_name, root in zip(_ROOT_NAMES, roots):
@@ -286,6 +323,11 @@ def _live_state(brain):
                 native.append({"name": encoded_identity(scope, owner), "paths": sorted(paths.get(id(owner), [])),
                     "shape": list(owner.matrix.shape), "biasShape": None if owner.bias_matrix is None else list(owner.bias_matrix.shape),
                     "format": owner.activity_state_format})
+        elif family == "mini":
+            for owner in brain._mini_native_host.owners():
+                native.append({"name": owner._name, "paths": sorted(paths.get(id(owner), [])),
+                    "class": type(owner).__module__ + "." + type(owner).__qualname__,
+                    "streamBytes": dict(owner._sizes)})
         else:
             seen = set()
             for root in roots:
@@ -312,7 +354,7 @@ _STATE_FIELDS = {"family", "targets", "selectedOwners", "targetAliases", "select
 
 
 def _state(value):
-    if type(value) is not dict or set(value) != _STATE_FIELDS or value["family"] not in ("basic", "standard", "ultra"):
+    if type(value) is not dict or set(value) != _STATE_FIELDS or value["family"] not in ("basic", "standard", "ultra", "mini"):
         raise ValueError("Practice native state has another closed schema")
     for key in ("selectedParameterSha256", "protectedParameterSha256"):
         _hash(value[key], key)
@@ -346,6 +388,12 @@ def _state(value):
         names.append(owner["name"])
     if names != sorted(set(names)):
         raise ValueError("Practice selected owner identities are not unique and canonical")
+    if value["family"] == "mini":
+        from .mini_practice_credit import MINI_PRACTICE_TARGET_PATHS
+        if (tuple(paths) != MINI_PRACTICE_TARGET_PATHS or names != paths or aliases != paths
+                or any(owner["shape"] != [target["rows"], target["columns"]] or owner["bias"] is not target["bias"]
+                       for owner, target in zip(owners, targets))):
+            raise ValueError("Practice Mini requires the exact original standalone decision-head owners")
     if any(type(value[key]) is not list for key in ("modelGraph", "nativeOwners")) or any(
             type(value[key]) is not dict for key in ("tensorLayout", "selectedContactPages")):
         raise ValueError("Practice omitted original model closure")
@@ -471,19 +519,23 @@ def verify_practice_evaluation_files(prepared, evaluation, *, evidence_directory
     return True
 
 
-def _decision_terms(record, ordinal, receipt, task, mode, reward, recipe):
+def _decision_terms(record, ordinal, receipt, task, mode, reward, recipe, *, joined=False):
     """Bind exact native sampled support to the real executed file action."""
     from .autonomous_practice_policy import _ArgumentGrammar
-    from .autonomous_practice_tasks import create_practice_contract, practice_routes
+    from .autonomous_practice_tasks import practice_contract_for_task, practice_routes
     fields = {"format", "turnId", "ordinal", "publicTokens", "guideSha256", "guideTokenCount", "actualPrefixSha256",
         "featureSha256", "publicFeatureSha256", "schemaFeatureSha256", "routeIndex", "routeMask", "routeLogProbability",
         "argumentTokens", "argumentMasks", "argumentLogProbabilities", "temperature", "action", "valid", "reason", "routesSha256",
         "policySha256", "decisionSha256"}
+    if joined:
+        fields.add("connectedActivitySha256")
     if (type(record) is not dict or set(record) != fields or record["format"] != "omni-native-practice-decision-v1"
             or record["turnId"] != str(ordinal) or type(record["ordinal"]) is not int or record["ordinal"] != ordinal
             or record["policySha256"] != receipt["policySha256"] or record["temperature"] != recipe["temperature"]
             or type(record["valid"]) is not bool or type(record["reason"]) is not str):
         raise ValueError("Practice credit lost its actual native sampled decision identity")
+    if joined:
+        _hash(record["connectedActivitySha256"], "sampled joined regional activity")
     digest = proof_sha256({key: value for key, value in record.items() if key not in {"policySha256", "decisionSha256"}})
     if record["decisionSha256"] != digest or receipt["decisionSha256s"][ordinal] != digest:
         raise ValueError("Practice credited decision differs from the exact host-executed policy chain")
@@ -502,7 +554,7 @@ def _decision_terms(record, ordinal, receipt, task, mode, reward, recipe):
             or record["actualPrefixSha256"] != proof_sha256(record["publicTokens"])
             or record["featureSha256"] != record["publicFeatureSha256"]):
         raise ValueError("Practice unassisted decision changed its public-only feature source")
-    routes = practice_routes(create_practice_contract(task["seed"], task["family"]))
+    routes = practice_routes(practice_contract_for_task(task))
     if record["routesSha256"] != proof_sha256(routes) or record["routeMask"] != list(range(len(routes) + 1)):
         raise ValueError("Practice sampled routes differ from the independently fixed task capabilities")
     route = _int(record["routeIndex"], "sampled route")
@@ -652,7 +704,8 @@ def _training(training, baseline, evidence_directory, resource_policy):
         if any(type(rows) is not list or len(rows) != count for rows in (counts, sampled_counts, decisions)):
             raise ValueError("Practice native term accounting lost an actual decision")
         for index, (number, sampled, decision) in enumerate(zip(counts, sampled_counts, decisions)):
-            expected_terms, expected_decisions = _decision_terms(decision, index, receipt, task, mode, expected_returns[index], prepared["recipe"])
+            expected_terms, expected_decisions = _decision_terms(decision, index, receipt, task, mode, expected_returns[index],
+                prepared["recipe"], joined=state["family"] == "mini-connected")
             if (_int(number, "actual decision objective terms") != expected_terms
                     or _int(sampled, "actual sampled decision count", 1) != expected_decisions):
                 raise ValueError("Practice objective term counts differ from its actual sampled native decisions")

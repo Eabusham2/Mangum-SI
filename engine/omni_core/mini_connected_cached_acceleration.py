@@ -60,6 +60,7 @@ def compare_cached_device(decoder, source, kernel, window, ids, cue, cancelled, 
     """Price the real two-step cached loop, including transfer and cleanup."""
     from .mini_connected_cache_proof import connected_cached_receipt
     from .mini_connected_metal_acceleration import _private_comparison, _refused
+    tiles = getattr(getattr(window, "__self__", None), "cached_tiles", _tiles)
 
     def run(compiled, *, device=False, shapes=None, prove=False):
         steps, calls = [], {}
@@ -85,7 +86,7 @@ def compare_cached_device(decoder, source, kernel, window, ids, cue, cancelled, 
                 keys = None if shapes is None else shapes.get(demand)
                 if shapes is not None and keys is None:
                     raise ValueError("Mini cached comparison changed its admitted page work")
-                result, observed = _tiles(decoder, source, kernel, frozenset(compiled.tested), window, projection,
+                result, observed = tiles(decoder, source, kernel, frozenset(compiled.tested), window, projection,
                     forward, cancelled, history.shape[1] if cache is None else 1,
                     keys=keys)
                 valid, selected, count = observed
@@ -187,7 +188,8 @@ class OwnedCachedDevice:
             if not _optional(error):
                 raise
         if keys:
-            output, stamp = _tiles(decoder, source, route.kernel, self.plan.cpu_keys, self._window, route.projection,
+            tiles = getattr(route, "cached_tiles", _tiles)
+            output, stamp = tiles(decoder, source, route.kernel, self.plan.cpu_keys, self._window, route.projection,
                 forward, route.cancelled, window.shape[1] if first else 1, keys)
             if stamp[0] and stamp[2]:
                 route.report["cachedDecodeLiveBatches"] = route.report.get("cachedDecodeLiveBatches", 0) + stamp[2]
@@ -241,9 +243,10 @@ def prepare_mini_connected_cached_resume(brain, manifest, *, cancelled):
     """Collect matching warm plans after Root validation, before any restored page."""
     from .mini_connected_cpu_acceleration import _source
     from .mini_connected_cuda_acceleration import _CudaChatForward, cuda_chat_forward_type
+    from .mini_connected_cuda_cohort import _CohortForward
     from .mini_connected_metal_acceleration import (_ChatForward, _OPTIONAL, _ROUTING_FORWARD, _measured_source,
-        _optional, _qualification_grant_key, _selected_grant)
-    from .mini_cuda_chat_authority import selected_mini_cuda_chat_grant
+        _optional, _selected_grant)
+    from .mini_cuda_chat_authority import selected_mini_cuda_chat_cohort, selected_mini_cuda_chat_grant
     from .mini_native_kernel import _MiniCpuKernel, installed_mini_cpu_kernel
     from .mini_optional_acceleration import _ConnectedOptionalForward, selected_optional_grant
     from .mini_vulkan_acceleration import ConnectedVulkanForward, selected_vulkan_grant
@@ -252,9 +255,11 @@ def prepare_mini_connected_cached_resume(brain, manifest, *, cancelled):
     if (not acceleration_enabled() or cancelled() or not connected_mini_resume_manifest_eligible(manifest)
             or _ROUTING_FORWARD.get() is not None or current_generation_invocation() is not None
             or decoder in _ChatForward.runners or decoder in _CudaChatForward.runners
-            or decoder in _ConnectedOptionalForward.runners or decoder in ConnectedVulkanForward.runners):
+            or decoder in _ConnectedOptionalForward.runners or decoder in ConnectedVulkanForward.runners
+            or decoder in _CohortForward.runners):
         return None
-    for factory, selected in ((_ChatForward, _selected_grant), (cuda_chat_forward_type(), selected_mini_cuda_chat_grant),
+    for factory, selected in ((_CohortForward, selected_mini_cuda_chat_cohort),
+                              (_ChatForward, _selected_grant), (cuda_chat_forward_type(), selected_mini_cuda_chat_grant),
                               (_ConnectedOptionalForward, selected_optional_grant), (ConnectedVulkanForward, selected_vulkan_grant)):
         history = factory.histories.get(decoder)
         if history is None or history.program is None:
@@ -274,7 +279,7 @@ def prepare_mini_connected_cached_resume(brain, manifest, *, cancelled):
             if not route._program_current(program, stamp):
                 return None
             program_id, signature = route._program_id(program), _measured_source(source)
-            grant_key = _qualification_grant_key(decoder, grant)
+            grant_key = route._grant_key()
             plans = {(width, cue_shape): choice.result for (cached, capacity, artifact, width, cue_shape), choice in history.choices.items()
                 if cached is True and capacity == grant_key and artifact == stamp and choice.signature == signature
                 and choice.program_identity == program_id and type(choice.result) is CachedDeviceChoice

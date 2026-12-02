@@ -5,7 +5,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { PortableFile } from "../shared/portableWorkspace";
 import type { DiskSpaceTelemetry } from "../shared/types";
 
-export interface PortableIoHooks { signal?: AbortSignal; checkDisk(path: string, bytes: number): Promise<DiskSpaceTelemetry>; admit(bytes: number): void; checkpoint?(): Promise<void>; progress?(file: PortableFile): Promise<void> }
+export interface PortableIoHooks { signal?: AbortSignal; checkDisk(path: string, bytes: number): Promise<DiskSpaceTelemetry>; admit(bytes: number): void; checkpoint?(): Promise<void>; progress?(file: PortableFile): Promise<void>;
+  beforePublicationCommit?(destination: string): Promise<void> }
 const PAGE = 64 * 1024;
 export const portableSha256 = (value: string | Buffer): string => createHash("sha256").update(value).digest("hex");
 export function portableRelative(value: string): string {
@@ -132,6 +133,13 @@ export async function publishPortableDirectory(stage: string, destination: strin
   for (const name of remaining) {
     hooks.signal?.throwIfAborted(); await hooks.checkpoint?.();
     if (!await portableOwnsDirectory(destination, owner)) throw new Error("Portable publication directory changed during transfer.");
+    if (name === commitFile && hooks.beforePublicationCommit) {
+      // The engine files are already at destination even when publication
+      // was interrupted and the commit marker is still in staging.
+      await hooks.beforePublicationCommit(destination);
+      hooks.signal?.throwIfAborted();
+      if (!await portableOwnsDirectory(destination, owner)) throw new Error("Portable publication directory changed during commit review.");
+    }
     if (await portableExists(join(destination, name))) throw new Error("Portable publication refuses to replace an existing file.");
     await rename(join(stage, name), join(destination, name));
   }

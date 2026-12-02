@@ -161,13 +161,16 @@ class MeasuredCooperativeSearch:
 
     def execute_cpu_sliced(self, *, key, binding, axis, extent, variants, run_live, run_trial, matches,
                            matches_live, begin_qualification, cancelled, validate, extra_budget_ns=50_000_000,
-                           joint_binding=None):
+                           joint_binding=None, reuse_only=False):
         """One live result and at most one current-input CPU bracket per call.
 
         Only completed timing triples survive. The live serial result is the
         left A; B and the right A use private admitted buffers. A winner is
         only used on later requests. The deadline is soft between atomic
         native calls, not a cancellation or output budget.
+
+        Reuse-only callers can consume a current, completed worker plan
+        without advancing the search. None leaves the stock call to them.
         """
         if (axis not in ("rows", "samples") or type(extent) is not int or extent < 1
                 or type(variants) is not tuple or not 1 <= len(variants) <= 2
@@ -213,10 +216,11 @@ class MeasuredCooperativeSearch:
                 "deferrals": 0, "cooldown": 0, "brackets": 0}
             return state["cpuSlice"]
 
-        def paired_cost(state):
+        def paired_cost(state, *, remember=True):
             if joint_binding is None or not state["complete"] or state["cpuSlice"]["baseNs"] is None:
                 return None
-            self._cpu_joint_keys[axis] = joint_binding, key
+            if remember:
+                self._cpu_joint_keys[axis] = joint_binding, key
             other = "samples" if axis == "rows" else "rows"
             record = self._cpu_joint_keys.get(other)
             sibling = None if record is None or record[0] != joint_binding else self.states.get(record[1])
@@ -259,6 +263,22 @@ class MeasuredCooperativeSearch:
                 raise RuntimeError("measured cooperative search is closed")
             current()
             state = self.states.get(key)
+            if reuse_only:
+                if (state is None or state["binding"] != stamp or not state["complete"]
+                        or state["uses"] >= state["cadence"] or state["plan"] not in plans):
+                    return None
+                joint = paired_cost(state, remember=False)
+                if joint is not None and not joint["adopted"]:
+                    return None
+                current()
+                try:
+                    result = run_live(state["plan"], axis, cancelled)
+                except LiveCpuUnavailable as decline:
+                    decline.__traceback__ = None
+                    current()
+                    return None
+                current()
+                return result
             if state is not None and state["binding"] != stamp:
                 self._retire(key)
                 current()

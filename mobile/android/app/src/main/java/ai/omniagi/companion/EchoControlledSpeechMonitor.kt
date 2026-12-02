@@ -14,8 +14,10 @@ import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
+internal data class EchoPcmConsumer(val frame: (ShortArray, Double) -> Unit, val routeLost: () -> Unit)
+
 /** Owns a positively enabled AEC recording session for a built-in communication route.
- * Capture stays entirely in this level meter and never reaches the recognizer or Studio.
+ * A qualified frame may also go directly to the on-device recognizer. No PCM goes to Studio.
  */
 @TargetApi(31)
 internal class EchoControlledSpeechMonitor private constructor(
@@ -25,19 +27,25 @@ internal class EchoControlledSpeechMonitor private constructor(
     private val previousMode: Int,
 ) {
     private val closed = AtomicBoolean()
+    private val rearm = AtomicBoolean()
+    @Volatile private var frameSink: EchoPcmConsumer? = null
     private var worker: Thread? = null
 
-    fun start(availability: (Boolean) -> Unit, activity: () -> Unit): Boolean {
+    fun streamFrames(sink: EchoPcmConsumer?) { frameSink = sink }
+
+    fun rearmLevelCueAfterSilence() { rearm.set(true) }
+
+    fun start(availability: (Boolean) -> Unit, activity: () -> Unit, retryRecognition: () -> Unit): Boolean {
         if (closed.get() || worker != null) return false
         try { recorder.startRecording() } catch (_: Exception) { return false }
         if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) return false
-        worker = Thread({ measure(availability, activity) }, "omni-voice-level").also { it.start() }
+        worker = Thread({ measure(availability, activity, retryRecognition) }, "omni-voice-level").also { it.start() }
         return true
     }
 
-    private fun measure(availability: (Boolean) -> Unit, activity: () -> Unit) {
-        val samples = ShortArray(SAMPLE_RATE / 50)
-        val gate = CompanionSpeechLevelGate()
+    private fun measure(availability: (Boolean) -> Unit, activity: () -> Unit, retryRecognition: () -> Unit) {
+        val samples = ShortArray(FRAME_SAMPLES)
+        val gate = CompanionPlaybackCueGate()
         val started = SystemClock.elapsedRealtime()
         val routeDeadline = started + 350
         // A broken TTS engine must not keep the microphone open indefinitely.
@@ -49,7 +57,7 @@ internal class EchoControlledSpeechMonitor private constructor(
                 val count = recorder.read(samples, filled, samples.size - filled, AudioRecord.READ_NON_BLOCKING)
                 if (count < 0) break
                 filled += count
-                val valid = validRoute()
+                val valid = isQualified()
                 if (!valid) {
                     filled = 0 // Never measure an unqualified input route.
                     if (qualified || SystemClock.elapsedRealtime() >= routeDeadline) break
@@ -62,9 +70,16 @@ internal class EchoControlledSpeechMonitor private constructor(
                             sum += normalized * normalized
                         }
                         filled = 0
-                        if (gate.observe(sqrt(sum / samples.size), samples.size.toDouble() / SAMPLE_RATE)) {
-                            if (!closed.get() && validRoute()) activity()
-                            return
+                        val rms = sqrt(sum / samples.size)
+                        if (closed.get()) break
+                        frameSink?.let { sink ->
+                            if (isQualified(requireActiveEffect = true)) sink.frame(samples, rms) else sink.routeLost()
+                        }
+                        if (rearm.getAndSet(false)) gate.rearmAfterRejectedEcho()
+                        when (gate.observe(rms, samples.size.toDouble() / SAMPLE_RATE)) {
+                            CompanionPlaybackCueGate.Decision.Speech -> if (isQualified()) activity()
+                            CompanionPlaybackCueGate.Decision.RetryRecognition -> if (isQualified(requireActiveEffect = true)) retryRecognition()
+                            CompanionPlaybackCueGate.Decision.Wait -> Unit
                         }
                     }
                 }
@@ -73,17 +88,27 @@ internal class EchoControlledSpeechMonitor private constructor(
         } catch (_: Exception) {
             // The built-in route can disappear during playback. Revert to manual interruption.
         } finally {
+            if (!closed.get()) frameSink?.routeLost?.invoke()
+            samples.fill(0)
             releaseRecording()
             if (!closed.get()) availability(false)
         }
     }
 
-    private fun validRoute(): Boolean = manager.mode == AudioManager.MODE_IN_COMMUNICATION && builtInOutput(manager) &&
-        recorder.routedDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC &&
-        recorder.activeRecordingConfiguration?.isClientSilenced == false && echo.hasControl() && echo.enabled
+    fun isQualified(requireActiveEffect: Boolean = false): Boolean = !closed.get() && runCatching {
+        val capture = recorder.activeRecordingConfiguration ?: return@runCatching false
+        manager.mode == AudioManager.MODE_IN_COMMUNICATION && builtInOutput(manager) &&
+            recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING &&
+            recorder.routedDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC &&
+            capture.clientAudioSessionId == recorder.audioSessionId && !capture.isClientSilenced &&
+            echo.hasControl() && echo.enabled && (!requireActiveEffect ||
+                capture.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION &&
+                capture.effects.any { it.type == AudioEffect.EFFECT_TYPE_AEC })
+    }.getOrDefault(false)
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        frameSink = null
         // Stop the microphone now. The worker releases the recording objects after its current read returns.
         runCatching { recorder.stop() }
         if (worker == null) releaseRecording()
@@ -97,7 +122,8 @@ internal class EchoControlledSpeechMonitor private constructor(
     }
 
     companion object {
-        private const val SAMPLE_RATE = 16_000
+        const val SAMPLE_RATE = 16_000
+        const val FRAME_SAMPLES = SAMPLE_RATE / 50
 
         fun open(context: Context): EchoControlledSpeechMonitor? {
             if (Build.VERSION.SDK_INT < 31 || !AcousticEchoCanceler.isAvailable()) return null
@@ -113,6 +139,7 @@ internal class EchoControlledSpeechMonitor private constructor(
                 val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 if (minimum <= 0) return null
                 recorder = AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    .setPrivacySensitive(true)
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_IN_MONO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                     .setBufferSizeInBytes(maxOf(minimum, SAMPLE_RATE / 5)).build()

@@ -217,11 +217,16 @@ def _release_preserving_stop(window, operation_error):
         raise operation_error from cleanup
 
 
-def try_basic_cpu_weight(controller, source, activity, output, cpu_targets, binding, cancelled, working_set):
+def try_basic_cpu_weight(controller, source, activity, output, cpu_targets, binding, cancelled, working_set, *, warm_binding=None):
     geometry = _eligible(source, activity)
     if geometry is None:
         return False
-    image = _image(controller, source, working_set, cancelled)
+    if warm_binding is not None:
+        image = controller.cpu_worker_image
+        if type(image) is not _CpuImage:
+            return False  # Best Work does not load a new companion or map its source.
+    else:
+        image = _image(controller, source, working_set, cancelled)
     if image is None or image.current_fenv()[2].control != 0:
         return False
     from .basic_packed_owner import _BasicOutputStorage, _tensor_binding
@@ -246,7 +251,8 @@ def try_basic_cpu_weight(controller, source, activity, output, cpu_targets, bind
     def source_current():
         # A changed control/identity is a hard refusal, not permission to
         # replay a partially published operation or use an old timing hint.
-        return (controller.active_source is source and owner.mutation_epoch == epoch and controller.identity()[0] == binding
+        return (controller.active_source is source and owner.mutation_epoch == epoch
+            and (controller.identity()[0] if warm_binding is None else warm_binding()) == binding
             and _tensor_binding(output) == output_receipt
             and torch.get_num_threads() == geometry[5])
 
@@ -357,12 +363,14 @@ def try_basic_cpu_weight(controller, source, activity, output, cpu_targets, bind
         result = controller.search.execute_cpu_sliced(key=key, binding=tuning_binding, axis=axis, extent=extent,
             variants=plans, run_live=run_live, run_trial=run_trial, matches=_matches, matches_live=_matches_live,
             cancelled=cancelled, validate=source_current, begin_qualification=begin_qualification,
-            joint_binding=joint_binding)
+            joint_binding=joint_binding, **({"reuse_only": True} if warm_binding is not None else {}))
+        if warm_binding is not None:
+            return result is not None
         controller.last = {**controller.search.status(key), "timingScope": "basic-cpu-weight-projection",
             "cpuWeightWorkers": result.workers}
         return True
     except _StockPath:
-        if key in controller.search.states:
+        if warm_binding is None and key in controller.search.states:
             controller.search._retire(key)
         _check(cancelled)
         source.require()

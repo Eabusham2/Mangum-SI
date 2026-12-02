@@ -1,12 +1,90 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { setImmediate as yieldHost } from "node:timers/promises";
 import type { NativeUnlearningSourceCutoffs, NativeUnlearningSourceSelection, UnlearningSourceFenceSnapshot } from "../shared/unlearningSources";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SHA = /^[a-f0-9]{64}$/;
 const STORES = new Set(["host-message", "host-trace", "host-action", "host-evidence", "activity-journal", "native-message", "native-trace", "native-action"]);
 const tails = new Map<string, Promise<unknown>>();
+export type AutomaticTextSourceMatcher = (contentSha256: string, text?: string, signal?: AbortSignal) => boolean | Promise<boolean>;
+type SourceMatcher = (store: NativeUnlearningSourceSelection["store"], logicalId: string, payloadSha256: string, turnId?: string) => boolean;
+type ModelSource = { store: NativeUnlearningSourceSelection["store"]; logicalId: string; payloadSha256: string; turnId?: string; projection?: unknown };
+type TextScanBudget = { windows: number; hashBytes: number };
+type ProjectionScanBudget = { values: number; codeUnits: number };
+const MAX_EMBEDDED_WINDOWS = 1_000_000, MAX_EMBEDDED_HASH_BYTES = 64 * 1024 * 1024;
+const MAX_PROJECTED_VALUES = 32_768, MAX_PROJECTED_CODE_UNITS = 4 * 1024 * 1024;
+const nextCodePoint = (value: string, offset: number) => offset + (value.codePointAt(offset)! > 0xffff ? 2 : 1);
+
+/** The fence knows exact span hashes and code-point widths, never plaintext.
+ * Scan with two cursors, yielding to the host and refusing excessive work
+ * rather than admitting a note that was only partially checked. */
+async function allowsEmbeddedSpans(value: string, groups: ReadonlyMap<number, ReadonlySet<string>>, signal?: AbortSignal, budget?: TextScanBudget) {
+  if (!groups.size || !value.length) return true;
+  let count = 0, bytesPerPoint = 1;
+  for (const point of value) {
+    const code = point.codePointAt(0)!;
+    bytesPerPoint = Math.max(bytesPerPoint, code > 0xffff ? 4 : code > 0x7ff ? 3 : code > 0x7f ? 2 : 1);
+    if (++count % 4096 === 0) await yieldHost(undefined, { signal });
+  }
+  let windows = 0, hashBytes = 0;
+  for (const width of groups.keys()) {
+    if (width > count) continue;
+    const candidates = count - width + 1;
+    windows += candidates;
+    hashBytes += candidates * width * bytesPerPoint;
+    if (windows + (budget?.windows ?? 0) > MAX_EMBEDDED_WINDOWS || hashBytes + (budget?.hashBytes ?? 0) > MAX_EMBEDDED_HASH_BYTES) return false;
+  }
+  if (budget) { budget.windows += windows; budget.hashBytes += hashBytes; }
+  let batchWindows = 0, batchBytes = 0;
+  for (const [width, digests] of groups) {
+    if (width > count) continue;
+    let start = 0, end = 0;
+    for (let point = 0; point < width; point++) {
+      end = nextCodePoint(value, end);
+      if (point % 4096 === 4095) await yieldHost(undefined, { signal });
+    }
+    for (;;) {
+      signal?.throwIfAborted();
+      if (digests.has(createHash("sha256").update(value.slice(start, end), "utf8").digest("hex"))) return false;
+      batchBytes += width * bytesPerPoint;
+      if (++batchWindows >= 1024 || batchBytes >= 256 * 1024) {
+        batchWindows = batchBytes = 0;
+        await yieldHost(undefined, { signal });
+      }
+      if (end === value.length) break;
+      start = nextCodePoint(value, start); end = nextCodePoint(value, end);
+    }
+  }
+  return true;
+}
+
+/** Inspect decoded ledger data rather than its escaped JSON. Keys in a
+ * tool's user-controlled record are evidence too. Keep the work bounded. */
+async function allowsModelProjection(projection: unknown, allows: AutomaticTextSourceMatcher, budget: ProjectionScanBudget): Promise<boolean> {
+  const pending = [projection];
+  while (pending.length) {
+    if (budget.values <= 0) return false;
+    budget.values--;
+    const value = pending.pop();
+    if (typeof value === "string") {
+      if (value.length > budget.codeUnits) return false;
+      budget.codeUnits -= value.length;
+      if (!await allows(createHash("sha256").update(value, "utf8").digest("hex"), value)) return false;
+    } else if (value !== null && typeof value === "object") {
+      const array = Array.isArray(value), record = value as Record<string, unknown>;
+      for (const key in record) {
+        if (!Object.hasOwn(record, key)) continue;
+        if (pending.length + (array ? 1 : 2) > budget.values) return false;
+        pending.push(record[key]);
+        if (!array) pending.push(key);
+      }
+    } else if (value !== null && value !== undefined && typeof value !== "boolean" && typeof value !== "number") return false;
+  }
+  return true;
+}
+
 function identity(value: unknown): string {
   if (typeof value !== "string" || !ID.test(value)) throw new Error("Invalid forgetting fence owner or operation.");
   return value;
@@ -85,6 +163,25 @@ function cutoffs(value: NativeUnlearningSourceCutoffs): NativeUnlearningSourceCu
   }
   return result;
 }
+function mergeReplayCutoffs(older: NativeUnlearningSourceCutoffs, newer: NativeUnlearningSourceCutoffs): NativeUnlearningSourceCutoffs {
+  type ReplayCutoff = NonNullable<NativeUnlearningSourceCutoffs["nativeReplay"]>;
+  const requireExtension = (prior: ReplayCutoff | undefined, next: ReplayCutoff) => {
+    if (prior && (next.maxSequence < prior.maxSequence || next.count < prior.count ||
+        next.maxSequence === prior.maxSequence &&
+          (next.count !== prior.count || next.checkpointSha256 !== prior.checkpointSha256)))
+      throw new Error("A forgetting replay boundary cannot move backwards or replace an existing prefix.");
+  };
+  const prior = older.nativeReplay, next = newer.nativeReplay;
+  if (next) requireExtension(prior, next);
+  const parents = new Map((older.nativeReplaySources ?? []).map(row => [row.sourceId, row]));
+  for (const row of newer.nativeReplaySources ?? []) {
+    requireExtension(parents.get(row.sourceId), row);
+    parents.set(row.sourceId, row);
+  }
+  const selectedReplay = next ?? prior;
+  return { ...(selectedReplay ? { nativeReplay: selectedReplay } : {}),
+    ...(parents.size ? { nativeReplaySources: [...parents.values()] } : {}) };
+}
 function validated(value: unknown, brainId: string): UnlearningSourceFenceSnapshot {
   const row = value as UnlearningSourceFenceSnapshot;
   if (!row || Object.keys(row).some(key => !["format", "version", "brainId", "revision", "statusRevision", "operationId", "state", "chatConsent", "selected", "cutoffs", "selectionSha256", "hostClean", "nativeClean", "unknownReplayState", "createdAt", "updatedAt"].includes(key)) ||
@@ -160,10 +257,12 @@ export class UnlearningSourceFenceStore {
       const prior = await this.read(brainId);
       if (prior && prior.operationId === operationId) return prior;
       if (prior && prior.state !== "complete") throw new Error("An interrupted forgetting source cleanup must be resolved first.");
+      const retainedCutoffs = { ...(frozenCutoffs ?? prior?.cutoffs ?? {}),
+        ...mergeReplayCutoffs(prior?.cutoffs ?? {}, frozenCutoffs ?? {}) };
       const now = new Date().toISOString();
       const value: UnlearningSourceFenceSnapshot = { format: "omni-unlearning-source-fence", version: 1, brainId,
         revision: (prior?.revision ?? 0) + 1, statusRevision: (prior?.statusRevision ?? 0) + 1, operationId, state: "selecting", chatConsent: "pending",
-        selected: prior?.selected ?? [], cutoffs: frozenCutoffs ?? prior?.cutoffs ?? {}, selectionSha256: "", hostClean: false, nativeClean: false,
+        selected: prior?.selected ?? [], cutoffs: retainedCutoffs, selectionSha256: "", hostClean: false, nativeClean: false,
         unknownReplayState: frozenCutoffs?.nativeReplay?.count || frozenCutoffs?.nativeReplaySources?.some(row => row.count > 0)
           ? "unresolved" : prior?.unknownReplayState ?? "none", createdAt: prior?.createdAt ?? now, updatedAt: now };
       value.selectionSha256 = unlearningSelectionSha256(value); return this.write(value);
@@ -207,12 +306,8 @@ export class UnlearningSourceFenceStore {
         throw new Error("Forgetting selection was already committed.");
       const cumulative = [...current.selected];
       for (const row of additions) if (!cumulative.some(old => JSON.stringify(old) === JSON.stringify(row))) cumulative.push(row);
-      const parentCutoffs = new Map((current.cutoffs.nativeReplaySources ?? []).map(row => [row.sourceId, row]));
-      for (const row of copiedCutoffs.nativeReplaySources ?? []) parentCutoffs.set(row.sourceId, row);
       const mergedCutoffs = { ...current.cutoffs, ...copiedCutoffs,
-        ...(parentCutoffs.size ? { nativeReplaySources: [...parentCutoffs.values()] } : {}) };
-      if (current.cutoffs.nativeReplay && mergedCutoffs.nativeReplay && mergedCutoffs.nativeReplay.maxSequence < current.cutoffs.nativeReplay.maxSequence)
-        throw new Error("A forgetting replay boundary cannot move backwards.");
+        ...mergeReplayCutoffs(current.cutoffs, copiedCutoffs) };
       const value: UnlearningSourceFenceSnapshot = { ...current, revision: current.revision + 1, statusRevision: current.statusRevision + 1,
         selected: cumulative, cutoffs: mergedCutoffs, chatConsent: options.chatConsent, unknownReplayState: options.unknownReplayState,
         state: "committing", hostClean: false, nativeClean: false, updatedAt: new Date().toISOString() };
@@ -239,14 +334,62 @@ export class UnlearningSourceFenceStore {
   async allowsSource(brainId: string, store: NativeUnlearningSourceSelection["store"], logicalId: string, payloadSha256: string, turnId?: string): Promise<boolean> {
     return (await this.sourceMatcher(brainId, "model"))(store, logicalId, payloadSha256, turnId);
   }
-  async sourceMatcher(brainId: string, purpose: "storage" | "model" = "storage"): Promise<
-    (store: NativeUnlearningSourceSelection["store"], logicalId: string, payloadSha256: string, turnId?: string) => boolean> {
-    const fence = await this.read(brainId);
+  /** A copied text source has a new storage identity, but the same text digest. */
+  async automaticTextSourceMatcher(brainId: string): Promise<AutomaticTextSourceMatcher> {
+    return this.textMatcher(brainId, await this.read(brainId));
+  }
+  private async textMatcher(brainId: string, fence: UnlearningSourceFenceSnapshot | undefined,
+    budget?: TextScanBudget): Promise<AutomaticTextSourceMatcher> {
+    if (!fence) return () => true;
+    if (fence.state !== "complete" || !fence.hostClean || !fence.nativeClean)
+      throw new Error("Automatic text learning waits for Forgetting cleanup to finish.");
+    const count = fence.selected.reduce((total, row) => total + 1 + (row.spans?.length ?? 0), 0);
+    if (!count) return () => true;
+    await this.admit?.(brainId, count * 256 + 4096, "Forgetting automatic text exclusion index");
+    const excluded = new Set<string>();
+    const spansByWidth = new Map<number, Set<string>>();
+    for (const row of fence.selected) {
+      excluded.add(row.sha256);
+      for (const span of row.spans ?? []) {
+        excluded.add(span.textSha256);
+        const width = span.end - span.start;
+        let group = spansByWidth.get(width);
+        if (!group) { group = new Set(); spansByWidth.set(width, group); }
+        group.add(span.textSha256);
+      }
+    }
+    const matches = (value: string) => value.length > 0 && excluded.has(createHash("sha256").update(value, "utf8").digest("hex"));
+    const matchesLine = (line: string) => {
+      const clean = line.trim();
+      return matches(line) || clean !== line && matches(clean);
+    };
+    return (contentSha256, text, signal) => {
+      signal?.throwIfAborted();
+      if (excluded.has(sha(contentSha256))) return false;
+      if (text === undefined) return true;
+      const trimmed = text.trim();
+      if (trimmed !== text && matches(trimmed)) return false;
+      // Compare exact copied lines without materializing a note-sized split
+      // array or persisting any forgotten or newly encountered plaintext.
+      let start = 0;
+      for (const end of text.matchAll(/\r\n?|\n/g)) {
+        if (matchesLine(text.slice(start, end.index))) return false;
+        start = end.index + end[0].length;
+      }
+      if (start !== 0 && matchesLine(text.slice(start))) return false;
+      return allowsEmbeddedSpans(text, spansByWidth, signal, budget);
+    };
+  }
+  async sourceMatcher(brainId: string, purpose: "storage" | "model" = "storage"): Promise<SourceMatcher> {
+    return this.matchSources(await this.read(brainId), purpose);
+  }
+  private matchSources(fence: UnlearningSourceFenceSnapshot | undefined, purpose: "storage" | "model"): SourceMatcher {
     if (!fence) return () => true;
     if (purpose === "model" && fence.state !== "complete") return () => false;
     const latest = new Map<string, NativeUnlearningSourceSelection>(), turns = new Set<string>();
-    const heldSources = new Set<string>(), heldTurns = new Set<string>();
+    const heldSources = new Set<string>(), heldTurns = new Set<string>(), excludedPayloads = new Set<string>();
     for (const row of fence.selected) {
+      if (purpose === "model") excludedPayloads.add(row.sha256);
       const key = `${row.store}\0${row.logicalId}`;
       if (row.eligibilityOnly) {
         if (purpose === "model") { heldSources.add(key); if (row.turnId) heldTurns.add(row.turnId); }
@@ -256,11 +399,32 @@ export class UnlearningSourceFenceStore {
     }
     return (store, logicalId, payloadSha256, turnId) => {
       const key = `${store}\0${logicalId}`;
-      if (heldSources.has(key) || turnId && heldTurns.has(turnId)) return false;
+      if (excludedPayloads.has(payloadSha256) || heldSources.has(key) || turnId && heldTurns.has(turnId)) return false;
       const row = latest.get(key);
       if (row) return row.replacementSha256 === payloadSha256;
       return !turnId || !turns.has(turnId);
     };
+  }
+  /** A single checked fence governs the whole model read. The embedded-text
+   * budget is shared across the page; visible storage is never modified. */
+  async filterModelSources<T>(brainId: string, entries: T[], describe: (entry: T) => ModelSource | undefined): Promise<T[]> {
+    const fence = await this.read(brainId);
+    if (!fence) return entries;
+    if (fence.state !== "complete") return [];
+    const permits = this.matchSources(fence, "model");
+    const permitsText = fence.selected.length ? await this.textMatcher(brainId, fence, { windows: 0, hashBytes: 0 }) : undefined;
+    const projectionBudget = { values: MAX_PROJECTED_VALUES, codeUnits: MAX_PROJECTED_CODE_UNITS };
+    if (permitsText) await this.admit?.(brainId, MAX_PROJECTED_VALUES * 16, "Forgetting model evidence scan");
+    const eligible: T[] = [];
+    for (const entry of entries) {
+      const selected = describe(entry);
+      if (!selected || !permits(selected.store, selected.logicalId, selected.payloadSha256, selected.turnId)) continue;
+      if (permitsText && selected.projection !== undefined &&
+          !await allowsModelProjection(selected.projection, permitsText, projectionBudget)) continue;
+      eligible.push(entry);
+    }
+    await this.assertCurrent(fence);
+    return eligible;
   }
   async assertSnapshotAllowed(brainId: string, marker: unknown): Promise<void> {
     const fence = await this.read(brainId); if (!fence) return;

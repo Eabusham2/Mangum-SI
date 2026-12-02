@@ -1074,6 +1074,14 @@ def _inherited_outcome_entries(root, provenance):
             for alias in row.get("ultraNativeResume", {}).get("actionAliases", ()))]
 
 
+class InheritedArtifactLearningPreflightFailed(RuntimeError):
+    """Admission failed before there was an original-child learner to recover."""
+
+    def __init__(self, original):
+        super().__init__("inherited artifact evidence admission failed before custody")
+        self.original = original
+
+
 @contextmanager
 def inherited_artifact_learning_scope(worker, root, params, request_id):
     from .ultra_connected_host import UltraConnectedBrainHost
@@ -1085,9 +1093,22 @@ def inherited_artifact_learning_scope(worker, root, params, request_id):
         yield None; return
     if _LEARNING.get() is not None: raise RuntimeError("inherited artifact learners cannot overlap")
     key = root.brain_id, params["evidenceId"]
-    owners = worker.__dict__.setdefault("_native_imagination_learning", {})
+    owners = worker.__dict__.get("_native_imagination_learning", {})
     owner = owners.get(key)
     if owner is None:
+        from .unlearning_action_result import AutomaticActionResultRefused, admit_completed_action_evidence
+        # A policy refusal on a new request owns neither original-child DATA
+        # nor a Root beforeimage. Existing owners must still settle that fate
+        # (or retry only their original returned result's ACK) unchanged.
+        try:
+            admit_completed_action_evidence(root, params["evidenceId"], params["executionId"], params.get("evidencePath"),
+                params["evidenceSha256"], provenance, cancelled=getattr(root, "_learning_cancel_check", None))
+        except AutomaticActionResultRefused:
+            raise
+        except Exception as error:
+            raise InheritedArtifactLearningPreflightFailed(error) from error
+        owners = worker.__dict__.setdefault("_native_imagination_learning", owners)
+        if key in owners: raise RuntimeError("inherited artifact learner appeared during its first admission")
         owner = _InheritedArtifactLearning(_KEY, worker, root, params, request_id)
         owners[key] = owner  # BEFORE first evidence/file/neural admission.
     else:

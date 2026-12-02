@@ -1516,6 +1516,12 @@ class SharedResourceLedger:
             groups = [row[0] for row in db.execute("SELECT DISTINCT p.physical_group FROM drive_pools p JOIN drive_access a USING(pool_id) WHERE a.owner=? ORDER BY p.physical_group", (owner,))]
             return [self._drive_status(db, group) for group in groups]
 
+    def spill_physical_group(self, device):
+        """Read Main's measured identity for a mounted filesystem device."""
+        with self._transaction() as db:
+            row = db.execute("SELECT physical_group FROM spill_volumes WHERE device=?", (str(device),)).fetchone()
+            return None if row is None else row[0]
+
     def reserve_drive(self, owner, pool_id, byte_count, *, proposed_ceiling, selection_signature,
                       auto_increase, free_bytes, reserve_bytes):
         for value in (byte_count, proposed_ceiling, free_bytes, reserve_bytes):

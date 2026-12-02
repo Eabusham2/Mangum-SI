@@ -42,6 +42,8 @@ export interface InstanceResumeAttachment {
   priorActions: StructuredAction[];
   /** Only the authenticated connected queue can supply this routing identity. */
   inheritedExecutionId?: string;
+  /** Worker-owned re-suspension proof. Never supplied by a companion client. */
+  companionResuspensionSha256?: string;
   nativeAudioInput?: import("./nativeAudioChat").NativeAudioMessageInfo;
 }
 
@@ -49,6 +51,7 @@ export interface NativeInheritedPresentation {
   brainId: string; executionId: string; parentId: string; originalTurnId: string; rootHumanMessageId: string;
   frontier: InstanceResumeFrontier;
   presentation: { input: string; publishedText: string; actions: unknown[]; inputReceipt?: unknown };
+  companionResuspensionSha256?: string;
 }
 
 export interface InstanceLifecycleApi extends InheritedTaskFilesApi {

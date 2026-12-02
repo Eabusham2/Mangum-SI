@@ -53,7 +53,9 @@ export function planMiniOptionalProjection(observation: DeviceResourceTopology, 
     const graph = device.projectionOnly === true && device.id === device.executionDevice && GRAPH.test(device.id);
     if (!device.executionDevice || (!graph && !deviceTensorTransportSupported(device)) ||
         !Number.isSafeInteger(device.availableBytes) || device.availableBytes! < 1 ||
+        // The existing HIP projection worker uses Torch's CUDA allocator API.
         isMiniRocmProjectionDevice(device.id) && (device.miniRocmProjection !== true || device.backend !== "cuda" ||
+          device.allocatorLimitSupported !== true ||
           !["linux", "windows"].includes(topology.platform.toLowerCase())) ||
         topology.devices.filter(row => row.executionDevice === device.executionDevice).length !== 1) continue;
     // Graph projections aren't ordinary device allocations. Borrow only a

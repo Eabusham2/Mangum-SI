@@ -1,4 +1,4 @@
-"""Cold, same-owner installation of an independently evaluated Mini edit.
+"""Cold, same-owner installation of independently evaluated Mini factor changes.
 
 The Root alone selects the new immutable MSS/catalog. The live SQL owners
 are never copied, exchanged or deleted. This module does not construct a
@@ -7,6 +7,7 @@ brain, and the generic warm promotion/rollback RPC remains disabled.
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,8 @@ import torch
 from .basic_evolution_checkpoint import _copy_immutable
 from .bounded_tensor_io import BoundedTensorFile
 from .brain_lease import BrainOwnerLease
-from .evolution import EVALUATOR_VERSION, _architecture_signature, _benchmark_payload, _geometry_holdout_checks, _json_sha256
+from .evolution import (EVALUATOR_VERSION, PRACTICE_CHECKS, _architecture_signature, _benchmark_payload,
+    _geometry_holdout_checks, _json_sha256, _practice_candidate, _practice_evaluation_checks)
 from .execution_checkpoint import ExecutionCheckpointStore
 from .joint_generation import _fsync_directory
 from .mini_evolution_checkpoint import is_mini_evolution_checkpoint, selected_mini_evolution_state
@@ -41,6 +43,8 @@ _RESULT = "omni-mini-factor-installation"
 _CHECKS = {"integrity", "architectureCompatible", "resources", "miniPackedIntegrity", "objectiveNonRegression",
     "capabilityRetention", "neuralRetention", "changed", "directPatchCompleted", "heldOutToken", "heldOutModality",
     "heldOutTool", "heldOutResources", "statisticallySupportedImprovement"}
+_PRACTICE_CHECKS = (_CHECKS - {"directPatchCompleted", "heldOutToken", "heldOutModality", "heldOutTool", "heldOutResources",
+    "statisticallySupportedImprovement"}) | set(PRACTICE_CHECKS)
 _DATABASES = ("conversation.sqlite3", "state/replay.sqlite3", "state/working-memory.sqlite3")
 _STREAMS = ("_mini_packed_weights", "_mini_fp32_masters", "_mini_packed_bias")
 
@@ -142,10 +146,10 @@ def _header(path, policy):
     return policy.reserve_ram(8 * size + 4 * 65536, "Mini factor installation native tensor indexes")
 
 
-def _native_core(path, target, policy, cancelled):
+def _native_core_rows(path, policy, cancelled, *, selected_layouts=None):
+    """Authenticate actual saved owner streams and the entire control census."""
     learned = sha256(b"omni-mini-application-learned-factors-1\0")
-    non_target = sha256(b"omni-mini-untouched-owners-v1\0")
-    target_stamps = None
+    rows = {}
     with _header(path, policy):
         reader = BoundedTensorFile(path, chunk_bytes=65536)
         header = reader.metadata
@@ -187,37 +191,170 @@ def _native_core(path, target, policy, cancelled):
             stamps = list(zip(keys, owner[1], strict=True))
             for key, expected in stamps:
                 verify(prefix + key, expected)
+            if selected_layouts is not None and name in selected_layouts:
+                from .mini_paged_owner import _bytes_view, _stream_sizes, _verify_pair
+
+                layout, bias = selected_layouts[name]
+                sizes = _stream_sizes(layout, bias)
+                if tuple(sizes) != keys or any(reader.specs[prefix + key].dtype is not torch.uint8
+                        or reader.specs[prefix + key].shape != (size,) for key, size in sizes.items()):
+                    raise ValueError("Mini practice saved factor has another exact original geometry")
+                with policy.reserve_ram(sum(sizes.values()) * 2 + 262144, "Mini practice saved packed/master audit"):
+                    streams = {key: _bytes_view(reader.tensor(prefix + key)) for key in keys}
+                    _verify_pair(layout, streams)
+                    del streams
             learned.update(json.dumps([name, owner[1]], separators=(",", ":")).encode("utf-8"))
-            if "mini." + name == target and packed:
-                target_stamps = {"revision": owner[0], "streams": dict(stamps)}
-            else:
-                non_target.update(_hash([name, owner[0], stamps]).encode("ascii"))
+            rows[name] = (owner[0], stamps)
         for name, expected in controls.items():
             verify(name, expected)
-        if covered != set(reader.specs) or target_stamps is None:
+        if covered != set(reader.specs) or selected_layouts is not None and not selected_layouts.keys() <= rows.keys():
             raise ValueError("Mini factor installation cannot omit/substitute a learned stream")
-    return learned.hexdigest(), non_target.hexdigest(), target_stamps, (header["plan"], controls)
+    return learned.hexdigest(), rows, (header["plan"], controls)
 
 
-def _proof(engine, directory, brain_id, candidate_id, policy, cancelled):
+def _native_core(path, target, policy, cancelled):
+    learned, rows, controls = _native_core_rows(path, policy, cancelled)
+    non_target = sha256(b"omni-mini-untouched-owners-v1\0")
+    target_stamps = None
+    for name, (revision, streams) in rows.items():
+        if "mini." + name == target and streams[0][0] == _STREAMS[0]:
+            target_stamps = {"revision": revision, "streams": dict(streams)}
+        else:
+            non_target.update(_hash([name, revision, streams]).encode("ascii"))
+    if target_stamps is None:
+        raise ValueError("Mini factor installation lost its selected learned stream")
+    return learned, non_target.hexdigest(), target_stamps, controls
+
+
+def _practice_native_rows(before, after, baseline_state, candidate_state):
+    from .mini_practice_credit import MINI_PRACTICE_TARGET_PATHS, mini_practice_stream_digest
+
+    selected = set(MINI_PRACTICE_TARGET_PATHS)
+    if before.keys() != after.keys() or not selected <= before.keys() or not before.keys() - selected:
+        raise ValueError("Mini practice installation lost its original complete native owner census")
+    packed_change = False
+    for name, (old_revision, old_streams) in before.items():
+        if name not in selected:
+            if (old_revision, old_streams) != after[name]:
+                raise ValueError("Mini practice installation found an unrelated native owner change")
+            continue
+        new_revision, new_streams = after[name]
+        bias = next(row["bias"] for row in baseline_state["selectedOwners"] if row["name"] == name)
+        old_bytes, new_bytes = dict(old_streams), dict(new_streams)
+        if (tuple(old_bytes) != (_STREAMS if bias else _STREAMS[:2]) or old_bytes.keys() != new_bytes.keys()
+                or not old_revision <= new_revision <= old_revision + 1
+                or old_bytes != new_bytes and new_revision != old_revision + 1):
+            raise ValueError("Mini practice installation found an invalid native decision publication")
+        packed_change |= any(old_bytes.get(key) != new_bytes.get(key) for key in (_STREAMS[0], _STREAMS[2]))
+    for rows, state in ((before, baseline_state), (after, candidate_state)):
+        picked = [(name, *row) for name, row in rows.items() if name in selected]
+        protected = [(name, *row) for name, row in rows.items() if name not in selected]
+        if (mini_practice_stream_digest(picked) != state["selectedParameterSha256"]
+                or mini_practice_stream_digest(protected, include_revisions=True) != state["protectedParameterSha256"]):
+            raise ValueError("Mini practice saved native bytes differ from the sealed practice proof")
+    if not packed_change:
+        raise ValueError("Mini practice installation found no changed packed decision factor")
+
+
+def _paired_evidence(baselines, candidate_engine, candidate_id, baseline, evaluation, policy, cancelled, *, practice, installing):
+    registered = load_registered_geometry_holdouts(candidate_engine, cancelled=cancelled)
+    if registered["benchmarkSha256"] != baseline["geometryHoldouts"]["benchmarkSha256"]:
+        raise ValueError("Mini installation's protected saved holdouts changed")
+    if practice and installing:
+        from .autonomous_practice import require_practice_geometry_independence
+
+        require_practice_geometry_independence(baseline["practiceManifest"], registered, policy, cancelled=cancelled)
+    observed = paired_improvement_statistics(_file(baselines, candidate_id + ".paired-baseline.jsonl"),
+        _file(baselines, candidate_id + ".paired-candidate.jsonl"), baseline["geometryHoldouts"]["pairedScores"],
+        evaluation["geometryHoldouts"]["pairedScores"], objectives=baseline["objectives"])
+    checks = _geometry_holdout_checks(baseline["geometryHoldouts"], evaluation["geometryHoldouts"], statistics=observed)
+    if practice:
+        checks.pop("statisticallySupportedImprovement")
+        checks["practiceRegisteredHoldoutsPreserved"] = all(checks.values())
+    if (observed != evaluation.get("pairedStatistics") or not all(checks.values())
+            or any(evaluation["checks"].get(key) is not value for key, value in checks.items())):
+        raise ValueError("Mini installation lacks actual paired benefit/retention")
+
+
+def _saved_practice_proof(directory, baselines, candidate_id, baseline, evaluation, record, parent, candidate, policy, cancelled):
+    from .autonomous_practice_proof import verify_practice_evaluation_files, verify_practice_proof_bindings
+    from .mini_native_architecture import mini_factor_layouts, validate_mini_native_architecture
+    from .mini_practice_credit import MINI_PRACTICE_TARGET_PATHS
+
+    measure, measure_sha = _document(baselines, candidate_id + ".practice.json", policy, expected=record["practiceTrainingProofSha256"])
+    losses = ("candidateObjectiveLoss", "candidateCapabilityLoss", "candidateRetentionLoss")
+    native_audit = evaluation.get("miniPackedAudit")
+    if (set(measure) != {"format", "version", "candidateId", "benchmarkSha256", "proof", *losses}
+            or measure["format"] != "omni-autonomous-practice-training-measurement" or type(measure["version"]) is not int
+            or measure["version"] != 1 or measure["candidateId"] != candidate_id or measure["benchmarkSha256"] != baseline["benchmarkSha256"]
+            or any(type(measure[key]) not in (float, int) or not math.isfinite(measure[key]) for key in losses)
+            or measure_sha != evaluation.get("practiceTrainingProofSha256")
+            or native_audit != {"format": "omni-mini-packed-practice-audit", "coverage": 1.0, "violations": [],
+                "ownerPaths": list(MINI_PRACTICE_TARGET_PATHS), "originalMastersMatchPacked": True}):
+        raise ValueError("Mini installation lost the independent native practice training measurement")
+    before, training_proof = baseline["practiceBefore"], measure["proof"]
+    prepared = baseline["practiceManifest"]
+    verify_practice_proof_bindings(record["training"], before, training_proof, candidate_id=candidate_id,
+        state_checksum=candidate["stateChecksum"], metadata_sha256=candidate["rootSha256"],
+        evidence_directory=directory, resource_policy=policy)
+    if (before["prepared"] != prepared or before["brainId"] != candidate["metadata"]["brain_id"]
+            or before["parentParameterSha256"] != parent["parameterChecksum"]
+            or training_proof["candidateParameterSha256"] != candidate["parameterChecksum"]
+            or before["signature"] != baseline["architecture"] or training_proof["signature"] != evaluation["architecture"]
+            or before["nativeState"]["family"] != "mini" or training_proof["nativeState"]["family"] != "mini"
+            or baseline["practiceHoldouts"]["policySha256"] != before["policySourceSha256"]):
+        raise ValueError("Mini practice proof does not bind the exact original saved owner")
+
+    checks = _practice_evaluation_checks(prepared, baseline["practiceHoldouts"], evaluation.get("practiceHoldouts"))
+    if (checks != evaluation.get("practiceChecks") or not all(checks.values())
+            or any(evaluation["checks"].get(key) is not value for key, value in checks.items())):
+        raise ValueError("Mini practice installation needs its independent whole-task preservation/improvement")
+    for value in (baseline["practiceHoldouts"], evaluation["practiceHoldouts"]):
+        verify_practice_evaluation_files(prepared, value, evidence_directory=directory,
+            resource_policy=policy, cancelled=cancelled)
+
+    descriptor = validate_mini_native_architecture(parent["metadata"]["config"]["native_architecture"])
+    plan = descriptor["constructorPlan"]
+    layouts = mini_factor_layouts(plan, descriptor["runtimeProfile"])
+    declared = {item["qualifiedName"]: [item["rows"], item["columns"], item["bias"]] for item in plan["owners"]
+        if item["qualifiedName"] in MINI_PRACTICE_TARGET_PATHS}
+    if (any(declared.get(row["name"]) != [*row["shape"], row["bias"]] for row in before["nativeState"]["selectedOwners"])
+            or any(state["metadata"]["files"]["substrate"] != state["metadata"]["files"]["core"] for state in (parent, candidate))):
+        raise ValueError("Mini practice saved target or substrate differs from its actual original architecture")
+    selected_layouts = {key: (layouts[key], declared[key][2]) for key in MINI_PRACTICE_TARGET_PATHS}
+    original, original_rows, original_controls = _native_core_rows(parent["roles"]["core"], policy, cancelled, selected_layouts=selected_layouts)
+    updated, updated_rows, updated_controls = _native_core_rows(candidate["roles"]["core"], policy, cancelled, selected_layouts=selected_layouts)
+    if (original != parent["parameterChecksum"] or updated != candidate["parameterChecksum"]
+            or original_controls != updated_controls):
+        raise ValueError("Mini practice installation found altered protected native controls or learned source")
+    _practice_native_rows(original_rows, updated_rows, before["nativeState"], training_proof["nativeState"])
+    return measure_sha
+
+
+def _proof(engine, directory, brain_id, candidate_id, policy, cancelled, *, installing=True):
     record, record_sha = _document(directory, "candidate.json", policy)
+    practice = any(key in record for key in ("practiceRequested", "practice", "practiceTrainingProofSha256"))
     if (record.get("id") != candidate_id or record.get("kind") != "neural-evolution" or record.get("nativeFormat") != NATIVE_FORMAT
-            or record.get("candidateType") != "weights" or record.get("promotionAvailable") is not False
-            or record.get("directPatchCompleted") is not True
+            or record.get("candidateType") != ("neural" if practice else "weights") or record.get("promotionAvailable") is not False
+            or (not _valid(_DIGEST, record.get("practiceTrainingProofSha256")) if practice else record.get("directPatchCompleted") is not True)
             or any(not _valid(_DIGEST, record.get(name)) for name in ("baselineManifestSha256", "evaluationFileSha256", "benchmarkSha256"))):
-        raise ValueError("Mini installation requires one genuine completed isolated factor edit")
+        raise ValueError("Mini installation requires one genuine completed isolated native candidate")
     baselines = _directory(engine / "evolution-baselines")
     baseline, baseline_sha = _document(baselines, candidate_id + ".json", policy, expected=record["baselineManifestSha256"])
     evaluation, evaluation_sha = _document(baselines, candidate_id + ".evaluation.json", policy, expected=record["evaluationFileSha256"])
     checks = evaluation.get("checks")
-    if (baseline.get("format") != "omni-neural-evolution-baseline" or baseline.get("version") != 1
+    if (_practice_candidate(record, baseline) != practice
+            or practice and (any(key in baseline for key in ("weightPatch", "weightPatchSha256", "weightPatchAdmission", "napBefore"))
+                or any(key in record for key in ("weightPatchReceipt", "directPatchCompleted", "napRequested")))
+            or baseline.get("format") != "omni-neural-evolution-baseline" or baseline.get("version") != 1
             or baseline.get("brainId") != brain_id or baseline.get("candidateId") != candidate_id
             or baseline.get("architectureMutation") is not None or baseline.get("benchmarkSha256") != record["benchmarkSha256"]
             or _json_sha256(_benchmark_payload(baseline)) != baseline["benchmarkSha256"] or baseline.get("evaluator") != EVALUATOR_VERSION
             or _file_sha256(_file(baselines, candidate_id + ".safetensors")) != baseline.get("anchorTensorSha256")
             or evaluation != record.get("evaluation") or evaluation.get("evaluator") != EVALUATOR_VERSION
             or evaluation.get("benchmarkSha256") != baseline["benchmarkSha256"] or evaluation.get("passed") is not True
-            or evaluation.get("promotionAvailable") is not False or type(checks) is not dict or not _CHECKS <= checks.keys()
+            or evaluation.get("promotionAvailable") is not False or type(checks) is not dict
+            or not (_PRACTICE_CHECKS if practice else _CHECKS) <= checks.keys()
             or any(value is not True for value in checks.values())
             or _json_sha256({key: value for key, value in evaluation.items() if key != "evaluationSha256"}) != evaluation.get("evaluationSha256")):
         raise ValueError("Mini installation lost its immutable passing paired evaluation")
@@ -233,15 +370,17 @@ def _proof(engine, directory, brain_id, candidate_id, policy, cancelled):
             or _architecture_signature(parent_engine) != baseline["architecture"]
             or _architecture_signature(candidate_engine) != evaluation["architecture"]):
         raise ValueError("Mini installation would alter its exact existing architecture or replay")
-    registered = load_registered_geometry_holdouts(candidate_engine, cancelled=cancelled)
-    if registered["benchmarkSha256"] != baseline["geometryHoldouts"]["benchmarkSha256"]:
-        raise ValueError("Mini installation's protected saved holdouts changed")
-    observed = paired_improvement_statistics(_file(baselines, candidate_id + ".paired-baseline.jsonl"),
-        _file(baselines, candidate_id + ".paired-candidate.jsonl"), baseline["geometryHoldouts"]["pairedScores"],
-        evaluation["geometryHoldouts"]["pairedScores"], objectives=baseline["objectives"])
-    if (observed != evaluation.get("pairedStatistics") or observed["passed"] is not True
-            or not all(_geometry_holdout_checks(baseline["geometryHoldouts"], evaluation["geometryHoldouts"], statistics=observed).values())):
-        raise ValueError("Mini installation lacks actual paired benefit/retention")
+    if ("geometryHoldouts" in baseline) != ("geometryHoldouts" in evaluation) or not practice and "geometryHoldouts" not in baseline:
+        raise ValueError("Mini installation cannot omit its protected registered holdouts")
+    if "geometryHoldouts" in baseline:
+        _paired_evidence(baselines, candidate_engine, candidate_id, baseline, evaluation, policy, cancelled,
+            practice=practice, installing=installing)
+    result = {"record": record, "recordSha256": record_sha, "baselineSha256": baseline_sha, "evaluationFileSha256": evaluation_sha,
+        "evaluationSha256": evaluation["evaluationSha256"], "parent": parent, "candidate": candidate,
+        "parentEngine": parent_engine, "candidateEngine": candidate_engine}
+    if practice:
+        proof_sha = _saved_practice_proof(directory, baselines, candidate_id, baseline, evaluation, record, parent, candidate, policy, cancelled)
+        return {**result, "practiceTrainingProofSha256": proof_sha}
     patch = validate_mini_factor_patch(baseline.get("weightPatch"), brain_id)
     receipt = record.get("weightPatchReceipt", {})
     journal, journal_sha = _document(directory, JOURNAL, policy, expected=receipt.get("journalSha256"), limit=65536)
@@ -266,9 +405,7 @@ def _proof(engine, directory, brain_id, candidate_id, policy, cancelled):
             or before_target != admission.get("ownerBefore") or after_target["revision"] != before_target["revision"] + 1
             or all(before_target["streams"].get(key) == after_target["streams"].get(key) for key in (_STREAMS[0], _STREAMS[2]))):
         raise ValueError("Mini installation found changed unrelated encoded data or no real changed packed factor")
-    return {"record": record, "recordSha256": record_sha, "baselineSha256": baseline_sha, "evaluationFileSha256": evaluation_sha,
-        "evaluationSha256": evaluation["evaluationSha256"], "factorJournalSha256": journal_sha, "parent": parent, "candidate": candidate,
-        "parentEngine": parent_engine, "candidateEngine": candidate_engine}
+    return {**result, "factorJournalSha256": journal_sha}
 
 
 def _lineage(state):
@@ -277,17 +414,19 @@ def _lineage(state):
 
 def _selection(brain_id, candidate_id, operation_id, operation, proof):
     before, after = (proof["parent"], proof["candidate"]) if operation == "promote" else (proof["candidate"], proof["parent"])
+    method = "practiceTrainingProofSha256" if "practiceTrainingProofSha256" in proof else "factorJournalSha256"
     body = {"format": _SELECTION, "version": 1, "brainId": brain_id, "candidateId": candidate_id, "operationId": operation_id,
         "operation": operation, "before": _lineage(before), "after": _lineage(after),
-        **{name: proof[name] for name in ("recordSha256", "baselineSha256", "evaluationFileSha256", "evaluationSha256", "factorJournalSha256")}}
+        **{name: proof[name] for name in ("recordSha256", "baselineSha256", "evaluationFileSha256", "evaluationSha256", method)}}
     return {**body, "selectionSha256": _hash(body)}
 
 
 def _checked_selection(value):
     if type(value) is not dict:
         raise ValueError("Mini installation selection must be the exact native selection receipt")
+    method = "practiceTrainingProofSha256" if "practiceTrainingProofSha256" in value else "factorJournalSha256"
     fields = {"format", "version", "brainId", "candidateId", "operationId", "operation", "before", "after", "recordSha256",
-              "baselineSha256", "evaluationFileSha256", "evaluationSha256", "factorJournalSha256", "selectionSha256"}
+              "baselineSha256", "evaluationFileSha256", "evaluationSha256", method, "selectionSha256"}
     if (value.keys() != fields or value["format"] != _SELECTION or type(value["version"]) is not int or value["version"] != 1
             or any(not _valid(_DIGEST, value[key]) for key in fields if key.endswith("Sha256"))
             or _hash({key: item for key, item in value.items() if key != "selectionSha256"}) != value["selectionSha256"]):
@@ -342,8 +481,32 @@ def _databases(engine, before, after, policy):
         raise ValueError("Mini factor installation waits for the exact pending replay suffix")
 
 
-def _unchanged_shell(parent, candidate):
+def _unchanged_shell(parent, candidate, *, practice=False):
     left, right = parent["metadata"], candidate["metadata"]
+    if practice:
+        # Practice owns one completed learning step, not another controller,
+        # optimizer, replay queue, or working-memory change. Only the ordinary
+        # saved clocks and derived, separately authenticated pointers may vary.
+        left_count, right_count = left["counters"], right["counters"]
+        steps = left_count.get("training_steps")
+        derived_root = {"updated_at", "activity_clock", "runtime_card", "mutable_state", "whole_brain_catalog",
+            "mini_application_checkpoint", "counters", "files"}
+        lgen, rgen = parent["generation"], candidate["generation"]
+        excluded_generation = {"createdAt", "contentSha256", "roles", "metadata"}
+        new_origin = {**lgen["metadata"], "parameterChecksum": rgen["metadata"]["parameterChecksum"],
+            "trainingSteps": steps + 1 if type(steps) is int else None}
+        if (type(steps) is not int or steps < 0 or lgen["metadata"].get("trainingSteps") != steps
+                or _json_sha256(right_count) != _json_sha256({**left_count, "training_steps": steps + 1})
+                or _json_sha256({key: value for key, value in left.items() if key not in derived_root}) !=
+                   _json_sha256({key: value for key, value in right.items() if key not in derived_root})
+                or {k: v for k, v in left.get("files", {}).items() if k not in ("core", "substrate")} !=
+                   {k: v for k, v in right.get("files", {}).items() if k not in ("core", "substrate")}
+                or _json_sha256({key: value for key, value in lgen.items() if key not in excluded_generation}) !=
+                   _json_sha256({key: value for key, value in rgen.items() if key not in excluded_generation})
+                or _json_sha256(rgen["metadata"]) != _json_sha256(new_origin)
+                or any(lgen["roles"][role] != rgen["roles"][role] for role in ("plasticity", "optimizer"))):
+            raise ValueError("Mini practice candidate changed unrelated persisted state")
+        return
     protected = ("created_at", "config", "counters", "expert_count", "substrate", "attention_overlay",
         "conversation", "recent_token_context", "recent_token_activity", "current_context", "fresh_attention_boundary",
         "training_sources", "accepted_chat_inputs", "completed_chat_turns", "completed_chat_slow_learning", "pending_chat_slow_learning",
@@ -358,10 +521,10 @@ def _unchanged_shell(parent, candidate):
 def prepare_mini_factor_selection(storage, brain_id, candidate_id, operation_id, operation, *, policy, cancelled=None):
     """Pure saved-state preparation; this issues DATA, never permission."""
     engine, directory = _scope(storage, brain_id, candidate_id, operation_id, operation, policy)
-    proof = _proof(engine, directory, brain_id, candidate_id, policy, cancelled)
+    proof = _proof(engine, directory, brain_id, candidate_id, policy, cancelled, installing=operation == "promote")
     selected = _selection(brain_id, candidate_id, operation_id, operation, proof)
     _record_required(engine, directory, proof, selected, policy)
-    _unchanged_shell(proof["parent"], proof["candidate"])
+    _unchanged_shell(proof["parent"], proof["candidate"], practice="practiceTrainingProofSha256" in selected)
     current = _actual_state(engine, brain_id, policy)
     if _lineage(current) != selected["before"]:
         raise ValueError("Mini factor installation is stale; the original selected Root is no longer current")
@@ -488,12 +651,13 @@ def _original_intent(engine, selection, expected, policy):
     # The Main issuer uses this exact insertion order and the existing
     # persistAuthorizedToolIntent, after actual stock approval/revision checks.
     argument_digest = sha256(json.dumps(arguments, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    tool_id = "source.self-modify" if "practiceTrainingProofSha256" in selection else "brain.weights"
     fields = {"format", "formatVersion", "state", "id", "brainId", "requestId", "toolId", "action", "startedAt",
               "permission", "permissionRevision", "argumentKeys", "argumentSha256", "rawArgumentValuesRetained"}
     if (intent.keys() != fields or intent["format"] != "omni-authorized-tool-intent" or type(intent["formatVersion"]) is not int
             or intent["formatVersion"] != 1 or intent["state"] != "authorized-before-side-effects"
             or intent["id"] != selection["operationId"] or intent["requestId"] != selection["operationId"]
-            or intent["brainId"] != selection["brainId"] or intent["toolId"] != "brain.weights" or intent["action"] != selection["operation"]
+            or intent["brainId"] != selection["brainId"] or intent["toolId"] != tool_id or intent["action"] != selection["operation"]
             or intent["permission"] not in ("ask", "auto", "full") or type(intent["permissionRevision"]) is not str
             or not intent["permissionRevision"] or intent["argumentKeys"] != sorted(arguments)
             or intent["argumentSha256"] != argument_digest or intent["rawArgumentValuesRetained"] is not False):
@@ -600,16 +764,16 @@ def install_mini_factor_selection(lease, storage, selection, intent_sha, *, poli
             _fsync_directory(engine)
             record, record_sha = _document(directory, "candidate.json", policy)
             _record_actual(directory, record, record_sha, selected, result, policy)
-            return _ack(result, duplicate=True)
+            return _ack(result, selected, duplicate=True)
         except Exception as error:
             raise MiniFactorInstallationUncertain("Mini factor Root selected the exact install; candidate receipt reconciliation is pending") from error
     if _lineage(current) != selected["before"]:
         raise ValueError("Mini factor installation is stale; no live checkpoint was replaced")
-    proof = _proof(engine, directory, brain_id, candidate_id, policy, cancelled)
+    proof = _proof(engine, directory, brain_id, candidate_id, policy, cancelled, installing=operation == "promote")
     if _selection(brain_id, candidate_id, operation_id, operation, proof) != selected:
         raise ValueError("Mini factor installation no longer matches its prepared evaluation/baseline")
     _record_required(engine, directory, proof, selected, policy)
-    _unchanged_shell(proof["parent"], proof["candidate"])
+    _unchanged_shell(proof["parent"], proof["candidate"], practice="practiceTrainingProofSha256" in selected)
     after, source_engine = ((proof["candidate"], proof["candidateEngine"]) if operation == "promote" else (proof["parent"], proof["parentEngine"]))
     _databases(engine, current, after, policy)
     if not held:
@@ -640,7 +804,7 @@ def install_mini_factor_selection(lease, storage, selection, intent_sha, *, poli
         if _lineage(observed) != selected["after"]:
             raise MiniFactorInstallationUncertain("Mini installed Root did not verify its exact native selection")
         _record_actual(directory, proof["record"], proof["recordSha256"], selected, result, policy)
-        return _ack(result, duplicate=False)
+        return _ack(result, selected, duplicate=False)
     except BaseException as error:
         if renamed:
             raise MiniFactorInstallationUncertain("Mini factor Root may already be selected; recover the same exact operation") from error
@@ -653,10 +817,11 @@ def install_mini_factor_selection(lease, storage, selection, intent_sha, *, poli
         raise
 
 
-def _ack(receipt, *, duplicate):
+def _ack(receipt, selected, *, duplicate):
     promote = receipt["operation"] == "promote"
     return {"brainId": receipt["brainId"], "candidateId": receipt["candidateId"], "operationId": receipt["operationId"],
-        "promoted" if promote else "rolledBack": True, "candidateType": "weights", "installed": True,
+        "promoted" if promote else "rolledBack": True,
+        "candidateType": "neural" if "practiceTrainingProofSha256" in selected else "weights", "installed": True,
         "rollbackAvailable": promote, "reloadRequired": True, "duplicate": duplicate,
         "parameterChecksumBefore": receipt["before"]["parameterChecksum"], "stateChecksumBefore": receipt["before"]["stateChecksum"],
         "stateChecksumAfter": receipt["after"]["stateChecksum"], "nativeInstallation": receipt}
@@ -693,4 +858,4 @@ def reconcile_mini_factor_selection(lease, storage, selection, intent_sha, *, po
     result = _receipt(selected, intent_sha)
     _fsync_directory(engine)
     _record_actual(directory, record, record_sha, selected, result, policy)
-    return {**identity, "status": "committed", "result": _ack(result, duplicate=True)}
+    return {**identity, "status": "committed", "result": _ack(result, selected, duplicate=True)}

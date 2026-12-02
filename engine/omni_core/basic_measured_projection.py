@@ -8,7 +8,8 @@ introduced. Timings include this exact dispatch, framing, transfer and return.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from contextvars import copy_context
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path
 import os
@@ -30,10 +31,15 @@ _CONTROL_BYTES = 128 * 1024
 _LAW = "basic3-original-order-f64-accumulate-f32-bias-f32-v1"
 _KEY = object()
 _CONTROLLERS = weakref.WeakSet()
+_LIVE_BASIC_BEST_WORK = ContextVar("omni_live_basic_best_work_cpu_weights", default=None)
 
 
 def measured_basic_enabled(policy):
-    if getattr(policy, "_cooperative_basic_projection_auto", False) is not True or PRIVATE_OPERATION.get():
+    return not PRIVATE_OPERATION.get() and _measured_basic_policy_enabled(policy)
+
+
+def _measured_basic_policy_enabled(policy):
+    if getattr(policy, "_cooperative_basic_projection_auto", False) is not True:
         return False
     from .regional_execution import _ACTIVE_REGIONAL
     if _ACTIVE_REGIONAL.get() is not None:
@@ -46,6 +52,39 @@ def measured_basic_enabled(policy):
         return False
     from .trusted_backend_extensions import current_backend_fingerprint
     return current_backend_fingerprint() is None
+
+
+@contextmanager
+def warm_basic_best_work_scope(brain, domain, request, flags):
+    """Authorize reuse on this real forward only, never tuning or a new owner."""
+    from .basic_native_factory import basic_brain_binding
+    from .best_work_controls import BestWorkControlFlags
+    from .generation_forward import NativeForwardRequest
+
+    if (type(flags) is not BestWorkControlFlags or flags.brain is not brain or not flags.current()
+            or type(request) is not NativeForwardRequest or request.decoder is not brain.decoder
+            or domain.policy is not brain.resource_policy or domain._thread != threading.get_ident()
+            or basic_brain_binding(domain)[0] is not brain):
+        yield
+        return
+    token = _LIVE_BASIC_BEST_WORK.set((domain, request, flags))
+    try: yield
+    finally: _LIVE_BASIC_BEST_WORK.reset(token)
+
+
+def _warm_basic_best_work_source_current(source, owner):
+    scope = _LIVE_BASIC_BEST_WORK.get()
+    if scope is None or not PRIVATE_OPERATION.get(): return False
+    domain, request, flags = scope
+    from .basic_native_factory import basic_domain_for_module
+    from .generation_invocation import current_generation_invocation
+
+    return (request.running and not request.done and not request.closed and not flags.computation_stopped()
+        and flags.brain.decoder is request.decoder and flags.brain.resource_policy is domain.policy is owner._policy
+        and current_generation_invocation() is request.invocation and domain._thread == threading.get_ident()
+        and vars(request).get("_native_pure_delta_consumer") is None and vars(request).get("_native_staged_readout_capture") is None
+        and source._operation == "forward" and source._learning_step is None and domain._learning_step is None
+        and basic_domain_for_module(owner) is domain and _measured_basic_policy_enabled(owner._policy))
 
 
 def _selected_projection_rows(manager):
@@ -337,7 +376,7 @@ class BasicMeasuredProjection:
     def __reduce_ex__(self, protocol):
         return type(None), ()
 
-    def identity(self):
+    def identity(self, *, read_only=False):
         from .shared_resource_ledger import SharedQuotaPause
         manager = self.policy.device_resources
         explicit = {row["deviceId"] for row in manager.settings.get("allocations", ())}
@@ -362,7 +401,8 @@ class BasicMeasuredProjection:
                     continue
             if grant is not None and (grant["device_id"] != row["id"] or grant["memory_group_id"] != row["memoryGroupId"]):
                 raise RuntimeError("Basic projection Main grant no longer matches its physical device")
-            self.known.add(identifier)
+            if not read_only:
+                self.known.add(identifier)
             bindings.append((_physical(row), _optional_identity(row), None if grant is None else tuple(sorted(grant.items()))))
             candidates.append(row)
         return (1, _LAW, str(torch.__version__), tuple(bindings)), candidates
@@ -452,7 +492,7 @@ class BasicMeasuredProjection:
         _check(cancelled)
         return result
 
-    def execute(self, source, activity, output, cancelled, *, cpu_targets=None):
+    def execute(self, source, activity, output, cancelled, *, cpu_targets=None, reuse_only=False):
         with self.lock:
             from .basic_packed_owner import BasicReadSource
             if (type(source) is not BasicReadSource or source._identity() is not self.owner
@@ -461,21 +501,42 @@ class BasicMeasuredProjection:
                 raise TypeError("Basic measured routing requires its actual original read owner")
             if self.closed or self.active_source is not None:
                 raise RuntimeError("Basic measured projection cannot replace an active/closed owner")
+            if reuse_only and (cpu_targets is None or self.cpu_worker_image is None or not self.search.states
+                    or self.runners or self.executor_retiring or any(not window.metadata or window.unknown for window in self.pending_ram)
+                    or not _warm_basic_best_work_source_current(source, self.owner)):
+                return False
             self.active_source = source
             stopped = None
             cpu_weight_attempt = False
             try:
                 source.require()
-                binding, rows = self.identity()
+                if reuse_only:
+                    try:
+                        binding, rows = self.identity(read_only=True)
+                    except InterruptedError:
+                        raise
+                    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                        return False  # Refused before touching any output: ordinary Basic owns the next attempt.
+                else:
+                    binding, rows = self.identity()
+                if reuse_only and rows:
+                    return False  # Never admit or choose an accelerator from a private branch.
                 if not rows:
-                    self.last = {"selectionScope": "cpu-only-no-alternative", "eligibleDevices": ["cpu"],
-                        "selectedDevices": ["cpu"], "complete": True, "numericalLaw": _LAW,
-                        "wholeBrainSpeedMeasured": False, "precisionChanged": False}
+                    if not reuse_only:
+                        self.last = {"selectionScope": "cpu-only-no-alternative", "eligibleDevices": ["cpu"],
+                            "selectedDevices": ["cpu"], "complete": True, "numericalLaw": _LAW,
+                            "wholeBrainSpeedMeasured": False, "precisionChanged": False}
                     if cpu_targets is not None:
                         from .basic_cpu_worker_projection import try_basic_cpu_weight
                         cpu_weight_attempt = True
-                        if try_basic_cpu_weight(self, source, activity, output, cpu_targets, binding,
-                                cancelled, _RamWorkingSet):
+                        if reuse_only:
+                            def worker_binding():
+                                return (self.identity(read_only=True)[0] if _warm_basic_best_work_source_current(source, self.owner) else None)
+                            handled = try_basic_cpu_weight(self, source, activity, output, cpu_targets, binding, cancelled,
+                                _RamWorkingSet, warm_binding=worker_binding)
+                        else:
+                            handled = try_basic_cpu_weight(self, source, activity, output, cpu_targets, binding, cancelled, _RamWorkingSet)
+                        if handled:
                             return "cpu-weight-only"
                     return False
                 for row in rows:
@@ -585,6 +646,13 @@ def maybe_measured_basic_projection(source, activity, output, *, cpu_targets=Non
     if not acceleration_enabled():
         return False
     owner = source._identity()
+    if PRIVATE_OPERATION.get():
+        controller = owner.__dict__.get("_basic_measured_projection")
+        if type(controller) is not BasicMeasuredProjection or cpu_targets is None or _LIVE_BASIC_BEST_WORK.get() is None:
+            return False
+        from .graph_npu_projection import _projection_cancelled
+        return controller.execute(source, activity, output, _projection_cancelled(owner._policy),
+            cpu_targets=cpu_targets, reuse_only=True)
     if not measured_basic_enabled(owner._policy):
         return False
     controller = owner.__dict__.get("_basic_measured_projection")

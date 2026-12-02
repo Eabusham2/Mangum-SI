@@ -32,6 +32,7 @@ LINUX_DIRECT_EXPORTS = (*DIRECT_EXPORTS, "omni_mini_cuda_direct_unified_uuid", "
 WINDOWS_SPARK_DIRECT_EXPORTS = (*LINUX_DIRECT_EXPORTS, "omni_mini_cuda_direct_windows_budget")
 DIRECT_GPU_TARGETS = ("60", "70", "75", "80", "86", "89", "90", "100", "120")
 LINUX_ELF_MACHINES = {"amd64": 62, "x86_64": 62, "aarch64": 183, "arm64": 183}
+WINDOWS_PE_MACHINES = {"amd64": (0x8664, "x64"), "x86_64": (0x8664, "x64"), "arm64": (0xAA64, "ARM64")}
 
 
 def source_identity(kernels=KERNELS):
@@ -95,8 +96,14 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("Choose a fresh destination for the unqualified Mini CUDA sidecar.")
     spark = required_toolkit == "13.4"
-    if spark and (sys.platform != "win32" or _runtime_architecture() != "amd64" or not direct or sm != "121"):
-        raise RuntimeError("The Windows on Arm CUDA profile needs an x64 direct SM121 build")
+    architecture = _runtime_architecture()
+    if spark and (sys.platform != "win32" or architecture not in WINDOWS_PE_MACHINES or not direct or sm != "121"):
+        raise RuntimeError("The Windows on Arm CUDA profile needs a direct SM121 x64 or native ARM64 build")
+    native_windows_arm = sys.platform == "win32" and architecture == "arm64"
+    if native_windows_arm:
+        if not spark:
+            raise RuntimeError("The native Windows ARM64 sidecar needs the pinned CUDA 13.4 direct Spark profile")
+        _file_seal(Path(compiler).absolute(), 64 * 1024 * 1024, pe_dll=False, pe_architecture=architecture)
     name = "omni_mini_littlebit_cuda_f64" + (".dll" if sys.platform == "win32" else ".so")
     environment = _windows_build_environment() if sys.platform == "win32" else os.environ.copy()
     cuda_root = Path(compiler).parent.parent
@@ -110,6 +117,9 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
         binary = Path(temporary) / name
         command = [compiler, "-O3", "--std=c++17", "--shared", "--cudart", "static" if direct else "shared",
                    "--fmad=false", "--ftz=false"]
+        if native_windows_arm:
+            # MSVC discovery already selected the process's native ARM64 target.
+            command.append("--use-local-env")
         if direct:
             # Isolated CPU-Torch host-transfer ABI; never shares Torch's stream.
             command.append("-DOMNI_MINI_DIRECT_CUDA")
@@ -124,6 +134,8 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
             command.append("--gpu-architecture=sm_" + sm)
         command += [str(KERNELS / SOURCES[1]), "-o", str(binary)]
         subprocess.run(command, cwd=temporary, check=True, timeout=90, env=environment)
+        if native_windows_arm:
+            _file_seal(binary.resolve(strict=True), 64 * 1024 * 1024, pe_dll=True, pe_architecture=architecture)
         if direct:
             _require_static_cudart(binary, environment)
         # Only inspect exports. No dispatch or qualification occurs here.
@@ -144,7 +156,7 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
         if before != source_identity():
             raise RuntimeError("Mini CUDA kernel sources changed during the build")
         manifest = {"format": "omni-mini-cuda-f64-kernel", "version": 1, "abi": 1, "backend": "cuda",
-            "platform": sys.platform, "architecture": _runtime_architecture(), "file": name, "sm": sm,
+            "platform": sys.platform, "architecture": architecture, "file": name, "sm": sm,
             "operations": ["mini-littlebit-ordered-f64"], "sourceSha256": before,
             "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "compiler": version,
             "deviceQualificationPerformed": False, "kernelDynamicDeviceAllocations": False}
@@ -163,23 +175,24 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
     return manifest
 
 
-def _require_windows_x64_pe(stream, size, *, dll):
+def _require_windows_pe(stream, size, *, dll, architecture):
+    machine, label = WINDOWS_PE_MACHINES[architecture]
     dos = stream.read(64)
     offset = int.from_bytes(dos[0x3C:0x40], "little")
-    invalid = "Mini CUDA requires matching x64 PE bytes for the DLL and frozen Windows worker"
+    invalid = f"Mini CUDA requires matching {label} PE bytes for the selected Windows artifact"
     if dos[:2] != b"MZ" or not 64 <= offset <= size - 26:
         raise ValueError(invalid)
     stream.seek(offset)
     header = stream.read(26)
     characteristics = int.from_bytes(header[22:24], "little")
     optional_size = int.from_bytes(header[20:22], "little")
-    if (header[:6] != b"PE\0\0\x64\x86" or header[24:26] != b"\x0b\x02" or not characteristics & 2
+    if (header[:6] != b"PE\0\0" + machine.to_bytes(2, "little") or header[24:26] != b"\x0b\x02" or not characteristics & 2
             or bool(characteristics & 0x2000) != dll or not 2 <= optional_size <= size - offset - 24):
         raise ValueError(invalid)
     stream.seek(0)
 
 
-def _file_seal(path, maximum, *, elf_machine=None, pe_dll=None):
+def _file_seal(path, maximum, *, elf_machine=None, pe_dll=None, pe_architecture=None):
     def stamp(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -196,7 +209,9 @@ def _file_seal(path, maximum, *, elf_machine=None, pe_dll=None):
                 raise ValueError("Mini CUDA ELF shared library does not match the package architecture")
             digest.update(header)
         if pe_dll is not None:
-            _require_windows_x64_pe(stream, before.st_size, dll=pe_dll)
+            if pe_architecture not in WINDOWS_PE_MACHINES:
+                raise ValueError("Mini CUDA Windows verification requires an explicit worker architecture")
+            _require_windows_pe(stream, before.st_size, dll=pe_dll, architecture=pe_architecture)
         for part in iter(lambda: stream.read(65536), b""):
             digest.update(part)
         if stamp(os.fstat(stream.fileno())) != stamp(before) or stamp(path.lstat()) != stamp(before):
@@ -233,7 +248,8 @@ def _compiler_pair(core, staged_directory, required_toolkit, *, desktop=False):
         raise ValueError("Mini CUDA compiler stage must be its original directory")
     name = LIBRARIES[1] if sys.platform == "win32" else LIBRARIES[0]
     architecture = _runtime_architecture()
-    allowed_architectures = LINUX_ELF_MACHINES if sys.platform == "linux" else ("amd64", "x86_64")
+    allowed_architectures = LINUX_ELF_MACHINES if sys.platform == "linux" else (
+        WINDOWS_PE_MACHINES if required_toolkit == "13.4" else ("amd64", "x86_64"))
     license_name = NVIDIA_SPARK_LICENSE if required_toolkit == "13.4" else NVIDIA_LICENSE
     staged_names = {name, MANIFEST, license_name} if desktop else {name, MANIFEST}
     if sys.platform not in ("linux", "win32") or set(os.listdir(stage)) != staged_names:
@@ -245,7 +261,8 @@ def _compiler_pair(core, staged_directory, required_toolkit, *, desktop=False):
     # ELF machine to the native packaging host before copying the payload.
     elf_machine = LINUX_ELF_MACHINES.get(architecture) if desktop and sys.platform == "linux" else None
     expected_binary = _file_seal(stage / name, 64 * 1024 * 1024, elf_machine=elf_machine,
-                                 pe_dll=True if desktop and sys.platform == "win32" else None)
+                                 pe_dll=True if desktop and sys.platform == "win32" else None,
+                                 pe_architecture=architecture)
     manifest = json.loads((stage / MANIFEST).read_bytes())
     if (_file_seal(stage / MANIFEST, 16 * 1024) != expected_manifest or manifest.get("file") != name
             or manifest.get("platform") != sys.platform or manifest.get("architecture") != architecture
@@ -276,7 +293,8 @@ def _verify_pair(core, staged_directory, required_toolkit, *, desktop=False):
     if (_file_seal(native / MANIFEST, 16 * 1024) != expected_manifest or
             _file_seal(native / name, 64 * 1024 * 1024) != expected_binary):
         raise ValueError("Packaged Mini CUDA changed the selected artifact bytes")
-    return {"built": True, "verified": True, "manifest": manifest, "deviceQualificationPerformed": False}
+    return {"built": True, "verified": True, "manifest": manifest, "manifestSha256": expected_manifest,
+            "deviceQualificationPerformed": False}
 
 
 def verify_worker(worker_root, staged_directory, *, required_toolkit=None, expect_absent=False):
@@ -304,15 +322,18 @@ def _desktop_package_roots(resources):
 
 
 def _desktop_profile(resources, desktop_arch):
-    worker = _runtime_architecture()
+    architecture = _runtime_architecture()
+    worker = architecture
     worker = "arm64" if worker in {"aarch64", "arm64"} else "x64" if worker in {"amd64", "x86_64"} else None
     shell = worker if desktop_arch is None else desktop_arch
-    if sys.platform == "win32" and worker == "x64" and shell in {"x64", "arm64"}:
-        _file_seal(Path(resources).resolve(strict=True) / "engine-runtime/omni-engine.exe", 64 * 1024 * 1024, pe_dll=False)
+    if sys.platform == "win32" and architecture in WINDOWS_PE_MACHINES and (
+            worker == "x64" and shell in {"x64", "arm64"} or worker == shell == "arm64"):
+        _file_seal(Path(resources).resolve(strict=True) / "engine-runtime/omni-engine.exe", 64 * 1024 * 1024,
+                   pe_dll=False, pe_architecture=architecture)
         if shell == "arm64":
             return shell, worker, "13.4", NVIDIA_SPARK_LICENSE
     elif sys.platform != "linux" or worker is None or shell != worker:
-        raise ValueError("Mini CUDA requires a matching Linux worker or the verified x64 Windows worker")
+        raise ValueError("Mini CUDA requires a matching Linux worker or an exact Windows shell/worker pair")
     return shell, worker, "12.8", NVIDIA_LICENSE
 
 

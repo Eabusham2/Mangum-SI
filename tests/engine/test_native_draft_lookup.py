@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from omni_core import native_draft_lookup as draft_lookup
+from omni_core.acceleration import acceleration_scope
 from omni_core.native_draft_lookup import _walk_text_lookup, lookup_competitors, text_lookup_frontier
 from omni_core.utf8_text_boundary import Utf8TextBoundary
 
@@ -37,6 +38,36 @@ def oracle(tokens, depth, eos):
 
 
 class NativeDraftLookupTests(unittest.TestCase):
+    def test_off_uses_the_reference_without_touching_a_loaded_native_drafter(self):
+        tokens = (3, 4, 5, 6, 11, 3, 4, 5, 6, 13, 3, 4, 5, 6)
+        expected = oracle(tokens, 4, 2)
+        batch = tuple(oracle(tokens, depth, 2) for depth in range(1, 5))
+        with patch.object(draft_lookup, "_PACKED_READY", True), \
+                patch.object(draft_lookup, "_PACKED_COPY", return_value=expected) as native, \
+                patch.object(draft_lookup, "_PACKED_DEPTHS", return_value=batch) as depths, \
+                patch.object(draft_lookup, "_COPY_OBSERVERS_QUALIFIED", return_value=True):
+            with acceleration_scope(False):
+                self.assertEqual(lookup_competitors(tokens, vocabulary=261, depth=4), expected)
+                self.assertEqual(draft_lookup.lookup_competitors_by_depth(tokens, vocabulary=261, max_depth=4), batch)
+                native.assert_not_called()
+                depths.assert_not_called()
+            self.assertEqual(lookup_competitors(tokens, vocabulary=261, depth=4), expected)
+            self.assertEqual(draft_lookup.lookup_competitors_by_depth(tokens, vocabulary=261, max_depth=4), batch)
+            native.assert_called_once_with(tokens, 4, 2)
+            depths.assert_called_once_with(tokens, 4, 2)
+
+    def test_optional_copy_extension_is_probed_only_on_a_qualified_enabled_lookup(self):
+        tokens = (3, 4, 5, 11, 3, 4, 5)
+        with patch.object(draft_lookup, "_PACKED_READY", False), patch.object(draft_lookup, "_PACKED_COPY", None), \
+                patch.object(draft_lookup, "_PACKED_DEPTHS", None), \
+                patch.object(draft_lookup, "_packed_copy_lookup", return_value=None) as probe:
+            with acceleration_scope(False):
+                self.assertEqual(lookup_competitors(tokens, vocabulary=261, depth=2), oracle(tokens, 2, 2))
+                probe.assert_not_called()
+            lookup_competitors(tokens, vocabulary=261, depth=2)
+            draft_lookup.lookup_competitors_by_depth(tokens, vocabulary=261, max_depth=4)
+            probe.assert_called_once_with()
+
     def test_depth_batch_preserves_each_cutoff_and_rechecks_the_source(self):
         # The near copy is ineligible at larger depths. Then correct one
         # token near the old copy while leaving the suffix and width intact.
@@ -58,6 +89,7 @@ class NativeDraftLookupTests(unittest.TestCase):
                 sys.setprofile(profile)
 
     def test_installed_copy_port_matches_oracle_without_bypassing_observers(self):
+        draft_lookup._initialize_packed_copy()
         port = draft_lookup._PACKED_COPY
         if port is None:
             self.skipTest("qualified native copy extension is unavailable")

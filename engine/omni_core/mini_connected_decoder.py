@@ -25,7 +25,7 @@ from .mini_connected_sources import _record, _retained_expert_count, verify_mini
 from .mini_native_host_checkpoint import load_mini_host
 from .native_core_paging import NativeCorePager, current_native_core_pager
 from .offload import ResourcePolicy
-from .working_attention_paging import WorkingAttentionPager
+from .working_attention_paging import PagedTensorSequence, WorkingAttentionPager
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +176,24 @@ class MiniConnectedDecoder(ConnectedOmniDecoder):
                 return route(self, input_ids, memory_bias, lambda: forward(input_ids, memory_bias, None, True, None))
         return forward(input_ids, memory_bias, labels, use_global_workspace, attention_mask)
 
+    def _forward_cached_region(self, index, depth, hidden, cache):
+        root = self._working_pager()
+        if root is None or getattr(root.resource_policy, "_retained_kv_drive_placement", False) is not True:
+            return super()._forward_cached_region(index, depth, hidden, cache)
+        leaf = self.regions[index].decoder.working_attention_pager
+        if type(leaf) is not WorkingAttentionPager or leaf.compute_device.type != "cpu" or leaf.resource_policy is not root.resource_policy:
+            raise ValueError("Connected Mini retained KV lost its original regional pager")
+        if cache is not None:
+            if (type(cache.key) is not PagedTensorSequence or type(cache.value) is not PagedTensorSequence
+                    or cache.key.pager is not cache.value.pager or cache.key.pager not in (root, leaf)):
+                raise ValueError("Connected Mini cannot move a retained attention pair to a different owner")
+            if cache.key.pager is root:
+                # Older paused turns may retain root-owned pages. Continue
+                # under that owner instead of rebinding a saved cursor.
+                return super()._forward_cached_region(index, depth, hidden, cache)
+        with root.activate_owned_child(leaf):
+            return super()._forward_cached_region(index, depth, hidden, cache)
+
     def grow_expert(self, prototype=None):
         raise RuntimeError("Connected Mini expert growth needs its original regional lease and publication witness")
 
@@ -210,8 +228,28 @@ class MiniConnectedDecoder(ConnectedOmniDecoder):
         self._regional_lifetime.close()
 
 
+def _make_regional_working_pager(location, working, count, index, region_scratch_bytes):
+    if region_scratch_bytes and (len(region_scratch_bytes) != count or working.scratch_budget_bytes != 0
+            or not working.resource_policy._retained_kv_drive_placement):
+        raise ValueError("Connected Mini KV scratch cannot cross the original regional owner map")
+    scratch = region_scratch_bytes[index] if region_scratch_bytes else working.scratch_budget_bytes
+    return WorkingAttentionPager(location / "context", resident_budget_bytes=working.resident_budget_bytes // count,
+        scratch_budget_bytes=scratch, device_tile_budget_bytes=working.device_tile_budget_bytes,
+        page_tokens=working.page_tokens, resource_policy=working.resource_policy,
+        retained_kv_spill_only=bool(region_scratch_bytes and scratch))
+
+
+def _joined_mini_config(regions):
+    width = sum(region.config.d_model for region in regions)
+    first_mode = regions[0].config.working_memory_mode
+    return replace(regions[0].config, native_architecture=None, d_model=width, idea_dim=width,
+        vsa_dim=sum(region.config.vsa_dim for region in regions), max_seq_len=min(region.config.max_seq_len for region in regions),
+        working_memory_slots=sum(region.config.working_memory_slots for region in regions),
+        working_memory_mode="auto" if first_mode == "extended" else first_mode, extended_working_memory=False)
+
+
 def load_mini_connected_decoder(stage, architecture, links, working, scratch_directory, *, cancelled=None, _overlays=(),
-                                _expert_growth=None, _depth_growth=None, _router_growth=None):
+                                _expert_growth=None, _depth_growth=None, _router_growth=None, _region_scratch_bytes=()):
     from .mini_connected_depth_growth_state import mini_connected_depth_frontier
     from .mini_connected_expert_growth_state import checked_mini_connected_expert_growth
     from .mini_router_growth import checked_mini_connected_router_growth
@@ -277,9 +315,7 @@ def load_mini_connected_decoder(stage, architecture, links, working, scratch_dir
                 accelerator_hot_bytes=0, resource_policy=policy, reserve_disk=policy.require_disk)
             regional_working = None
             try:
-                regional_working = WorkingAttentionPager(location / "context", resident_budget_bytes=working.resident_budget_bytes // len(paths),
-                    scratch_budget_bytes=working.scratch_budget_bytes, device_tile_budget_bytes=working.device_tile_budget_bytes,
-                    page_tokens=working.page_tokens, resource_policy=policy)
+                regional_working = _make_regional_working_pager(location, working, len(paths), index, _region_scratch_bytes)
                 host = load_mini_host(mini_born_plan(config), regional_pager, regional_working,
                     _overlays[index].core if _overlays else core,
                     expected_identity=_overlays[index].core_identity if _overlays else None,
@@ -305,15 +341,9 @@ def load_mini_connected_decoder(stage, architecture, links, working, scratch_dir
             identity = RegionIdentity(f"mini-region-{index}", ownership["sourceId"], ownership["stateGeneration"])
             regions.append(_MiniConnectedRegion(identity, config, host, liquid, recall))
             hosts.append(host)
-        width = sum(region.config.d_model for region in regions)
         # Extended describes this retained format-8 owner only. It is not
         # an authority to change the joined format-9 runtime selection.
-        first_mode = regions[0].config.working_memory_mode
-        root = replace(regions[0].config, native_architecture=None, d_model=width, idea_dim=width,
-            vsa_dim=sum(region.config.vsa_dim for region in regions), max_seq_len=min(region.config.max_seq_len for region in regions),
-            working_memory_slots=sum(region.config.working_memory_slots for region in regions) if descriptor.get("inheritedModalitySelectors")
-                else regions[0].config.working_memory_slots,
-            working_memory_mode="auto" if first_mode == "extended" else first_mode, extended_working_memory=False)
+        root = _joined_mini_config(regions)
         with link_pager._lock, link_pager.construction():
             _require_link_bank_graph(links, binding)
             decoder = MiniConnectedDecoder(root, regions, _mini_links=links).eval()

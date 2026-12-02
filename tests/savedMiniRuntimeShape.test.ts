@@ -14,6 +14,7 @@ import { sqliteFilename } from "../src/main/sqliteFilename";
 import { GIB, MIB, ResourcePlanner, type ResourceSnapshot } from "../src/main/resourcePlanner";
 import { readSavedMiniRuntimeShape, savedRuntimeShape } from "../src/main/savedRuntimeShape";
 import { DEFAULT_CONFIG, type BrainConfig, type WorkingMemoryPlanRequest } from "../src/shared/types";
+import type { DeviceResourceTopology } from "../src/shared/deviceResources";
 
 const brainId = "saved-mini-geometry";
 const shape = { dModel: 32, layers: 1, feedForward: 64, nHeads: 4, vsaDimensions: 64,
@@ -487,6 +488,40 @@ it("prices explicitly enabled primary KV spill without paging Mini weights or le
   // Same numeric sizes, different observed Root. That review is not usable.
   await writeFile(rootPath, JSON.stringify({ ...JSON.parse(before.toString("utf8")), name: "replaced during review" }));
   await expect(planner.requireSavedMiniPrimaryKvReview(proposal)).rejects.toThrow(/root.*changed/i);
+});
+
+it("reviews an owner's configured volume for retained KV separately from the primary snapshot", async () => {
+  const { root, repositoryRoot, native } = await fixture(true, true, { born: 2048, ownedDirectory: true });
+  const volumeId = (await stat(join(root, "engine"), { bigint: true })).dev.toString();
+  const topology: DeviceResourceTopology = { format: "omni-device-resource-topology", version: 1, measuredAt: new Date(0).toISOString(),
+    platform: "fixture", architecture: "fixture", measurementRequested: false, neuralModelConstructed: false, devices: [], links: [], warnings: [] };
+  const path = join(repositoryRoot, "configured-drive"), group = { physicalGroup: "test:external", ceilingBytes: 8 * GIB, availableBytes: 8 * GIB,
+    allocatedBytes: 0, pendingBytes: 0, unmaterializedPromiseBytes: 0, ownerBytes: 0, primaryVolume: false, allocationUnitBytes: 4096 };
+  let present = true;
+  const readSpill = vi.fn(async (_settings, _topology, context) => {
+    if (context.brainId !== brainId) throw new Error("No local authorization for another owner.");
+    return { authorized: true as const, groups: [group], sharedUsedBytes: 0, sharedPendingBytes: 0,
+      largestSharedPoolBytes: 0, ownerBytes: 0 };
+  });
+  const planner = new ResourcePlanner(repositoryRoot, {
+    readResources: async () => ({ totalMemoryBytes: 16 * GIB, availableMemoryBytes: 12 * GIB, diskTotalBytes: 256 * GIB, diskFreeBytes: 32 * GIB }),
+    benchmark: async () => ({ measuredAt: new Date(0).toISOString(), sampleBytes: 4096, memoryBytesPerSecond: 10 * GIB,
+      storageBytesPerSecond: 300 * MIB, cacheHit: true, volumeId }),
+    deviceTopology: async () => { if (!present) throw new Error("The configured drive disappeared."); return topology; }, spillCapacity: readSpill
+  });
+  const config = { ...savedConfig, nativeArchitecture: native, contextWindowTokens: 2048, systemRamMode: "manual" as const, systemRamSharePercent: 30 };
+  const options = savedOptions(root, config), resident = await planner.plan({ brainId, mode: "auto" }, options);
+  const request = { brainId, mode: "extended" as const, requestedContextTokens: String(resident.context.maximumTokens + 4096),
+    deviceResources: { version: 1 as const, allocations: [], storageDirectories: [path], allowStorageSpill: true, autoIncreaseStorage: true } };
+  const selected = await planner.planSavedMiniPrimaryKv(request, options);
+  expect(selected.blockers).toEqual([]);
+  expect(selected).toMatchObject({ allowed: true, offload: { modelSpillBytes: 0, pagedMemoryItems: 0 },
+    diskSpace: { maximumWorkingMemorySpillBytes: 0 }, deviceResources: { appliedStorage: { groups: [{ memoryGroupId: "test:external" }] } } });
+  expect(selected.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
+  expect((await planner.requireSavedMiniPrimaryKvReview(selected)).selectedStoragePolicySha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(readSpill).toHaveBeenCalledWith(request.deviceResources, topology, { brainId });
+  present = false;
+  await expect(planner.requireSavedMiniPrimaryKvReview(selected)).rejects.toThrow(/drive disappeared/i);
 });
 
 it("blocks exact Mini edits below retained input or the normal desktop context floor", async () => {

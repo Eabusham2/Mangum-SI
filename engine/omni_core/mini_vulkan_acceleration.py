@@ -15,7 +15,7 @@ from .cooperative_projection import ProjectionRetirementPending
 from .mini_connected_load_authority import _ledger_identity, _open_ledger
 from .mini_connected_metal_acceleration import _ChatForward, _DeviceProjection, _ROUTING_FORWARD, _forward_hook, _retire_runner
 from .mini_optional_projection import MiniOptionalTileUnavailable, project_exact_digits
-from .mini_projection_preferences import _VULKAN_PROJECTION, mini_cpu_policy_can_borrow_projection
+from .mini_projection_preferences import _VULKAN_PROJECTION, mini_cpu_policy_can_borrow_projection, mini_regional_projection_grant_matches
 from .mini_vulkan_direct import WINDOW_BYTES, VulkanSession, direct_artifact
 from .offload import ResourcePolicy
 from .shared_resource_ledger import SharedQuotaPause, SharedResourceLedger
@@ -48,6 +48,8 @@ def selected_vulkan_grant(payer):
             if len(grants) != 1 or not ledger._valid_device_grant(grants[0]):
                 return None
             grant = grants[0]
+            if not mini_regional_projection_grant_matches(payer, db, grant):
+                return None
             device = grant["execution_device"]
             if (_VULKAN_PROJECTION.fullmatch(device) is None or grant["device_id"] != device
                     or grant["memory_group_id"] != ("ram:system" if grant["shared_with_ram"] else device)

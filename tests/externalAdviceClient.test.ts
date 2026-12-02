@@ -9,6 +9,71 @@ function eventStream(events: string[], init: ResponseInit = {}): Response {
 }
 
 describe("external advice provider streaming client", () => {
+  it("changes only Omni's framing for a fragmented loopback model stream", async () => {
+    const readAccelerationEnabled = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const tape = encoder.encode(': keepalive\r\n\r\ndata: {"id":"loopback",\r\ndata: "choices":[{"delta":{"content":"Déjà 🪁"},"finish_reason":"stop"}]}\r\n\r\ndata: [DONE]');
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { for (let i = 0; i < tape.length; i += 3) controller.enqueue(tape.slice(i, i + 3)); controller.close(); }
+    }), { headers: { "content-type": "text/event-stream" } }));
+    const client = new ExternalAdviceClient(fetcher, { readAccelerationEnabled });
+    const input = { provider: "ollama" as const, model: "test", text: "ask", maxOutputTokens: 42 };
+    const one = vi.fn(), two = vi.fn();
+    const off = await client.stream(input, one, new AbortController().signal);
+    expect(await client.stream(input, two, new AbortController().signal)).toEqual(off);
+    expect(off.text).toBe("Déjà 🪁");
+    expect(two.mock.calls).toEqual(one.mock.calls);
+    expect(fetcher.mock.calls[0]?.[1]?.body).toBe(fetcher.mock.calls[1]?.[1]?.body);
+    expect(readAccelerationEnabled).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("preserves the loopback event byte limit with Acceleration %s", async accelerated => {
+    const fetcher = vi.fn<typeof fetch>(async () => eventStream(["data: ", "é".repeat(300_000), "é".repeat(300_000)]));
+    const client = new ExternalAdviceClient(fetcher, { readAccelerationEnabled: async () => accelerated });
+    const delta = vi.fn();
+    await expect(client.stream({ provider: "ollama", model: "test", text: "ask", maxOutputTokens: 42 },
+      delta, new AbortController().signal)).rejects.toThrow(/event exceeded 1 MiB/);
+    expect(delta).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("stops between text parts of one loopback event with Acceleration %s", async accelerated => {
+    const stop = new AbortController(), reason = new Error("stopped after first text part"), deltas: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async () => eventStream([
+      'data: {"id":"loopback","choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null},{"index":1,"delta":{"content":"late"},"finish_reason":"stop"}]}\r\n\r\n',
+      'data: [DONE]\r\n\r\n'
+    ]));
+    const client = new ExternalAdviceClient(fetcher, { readAccelerationEnabled: async () => accelerated });
+
+    await expect(client.stream({ provider: "ollama", model: "test", text: "ask", maxOutputTokens: 42 }, delta => {
+      deltas.push(delta);
+      if (delta === "first") stop.abort(reason);
+    }, stop.signal)).rejects.toBe(reason);
+    expect(deltas).toEqual(["first"]);
+  });
+
+  it.each([false, true])("does not complete if Stop arrives during final stream cleanup with Acceleration %s", async accelerated => {
+    const stop = new AbortController(), reason = new Error("stopped during final cleanup"), deltas: string[] = [];
+    let beginCleanup!: () => void, finishCleanup!: () => void;
+    const cleanupStarted = new Promise<void>(resolve => { beginCleanup = resolve; });
+    const cleanupFinished = new Promise<void>(resolve => { finishCleanup = resolve; });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"id":"loopback","choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\r\n\r\ndata: [DONE]\r\n\r\n'));
+      },
+      cancel() { beginCleanup(); return cleanupFinished; }
+    });
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const client = new ExternalAdviceClient(fetcher, { readAccelerationEnabled: async () => accelerated });
+
+    const attempt = client.stream({ provider: "ollama", model: "test", text: "ask", maxOutputTokens: 42 },
+      delta => { deltas.push(delta); }, stop.signal);
+    await Promise.race([cleanupStarted, attempt]);
+    stop.abort(reason);
+    finishCleanup();
+    await expect(attempt).rejects.toBe(reason);
+    expect(deltas).toEqual(["final"]);
+    expect(body.locked).toBe(false);
+  });
+
   it("admits app-wide helper text without including the admission scope in the provider request", async () => {
     let admitted = false, released = false;
     const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
@@ -29,6 +94,18 @@ describe("external advice provider streaming client", () => {
     const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 500 }));
     await expect(new ExternalAdviceClient(fetcher).stream({ scope: "app-assistant", provider: "openai", model: "helper-model", text: "public catalog",
       maxOutputTokens: 256, credential: "synthetic-wire-key" }, () => undefined, new AbortController().signal)).rejects.toThrow(/resource admission/i);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not return installed CLI advice if Stop arrives during its final resource release", async () => {
+    const stop = new AbortController(), reason = new Error("stopped during CLI lease release");
+    const fetcher = vi.fn<typeof fetch>();
+    const release = vi.fn(() => stop.abort(reason));
+    const client = new ExternalAdviceClient(fetcher, { acquireResources: async () => ({ release }),
+      cliClient: { stream: async () => ({ text: "finished CLI fixture" }) } });
+    await expect(client.stream({ scope: "app-assistant", provider: "codex-cli", model: "helper-model", text: "public catalog",
+      maxOutputTokens: 256 }, () => undefined, stop.signal)).rejects.toBe(reason);
+    expect(release).toHaveBeenCalledOnce();
     expect(fetcher).not.toHaveBeenCalled();
   });
 

@@ -4,6 +4,7 @@ from hashlib import sha256
 import math
 from pathlib import Path
 import re
+import uuid
 
 import torch
 
@@ -17,6 +18,128 @@ from .mini_connected_nap_teacher import _OriginalNapBinding, _all_owner_seals
 from .mini_connected_factor_candidate import _evaluation_reports, _private_arm
 
 KINDS = ("neural", "data", "substrate", "architecture")
+
+
+def propose_mini_connected_practice(brain, operation_id, *, learning_rate=None, cancelled, progress):
+    """Practice on the unchanged joined policy of a detached format-9 copy."""
+    from .acceleration import acceleration_scope
+    from .autonomous_practice import prepare_practice, require_practice_geometry_independence, run_practice
+    from .evolution import _practice_evaluation_checks, _practice_evaluation_metrics
+    from .mini_connected_nap_candidate import _NAMESPACE, _PRACTICE_LEARNER, _directory
+    from .mini_connected_nap_evaluation import _open_nap_evidence
+    from .mini_connected_practice_credit import connected_mini_practice_scope
+    from .mini_connected_practice_proof import MiniConnectedPracticePackedUnchanged, verify_practice_owner_change
+    from .mini_connected_links import _BANKS, _require_link_bank_graph
+    from .paired_geometry_statistics import paired_improvement_statistics
+
+    if (type(operation_id) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", operation_id)
+            or not callable(cancelled) or not callable(progress)
+            or learning_rate is not None and (type(learning_rate) not in (int, float)
+                or not math.isfinite(learning_rate) or learning_rate <= 0)):
+        raise ValueError("Connected Mini practice requires its exact loaded owner and positive learning rate")
+    mount, hosts = _mounted_graph(brain)
+    worker, payer, root_sha = mount.request.worker, brain.resource_policy, mount.root_sha256
+    stopped = lambda: worker._cooperative_cancel.is_set() or cancelled()
+    worker._require_connected_mini_nap_quiet(brain.brain_id)
+    descriptor = mount.require_checkpoint_authority(worker, brain, operation_id)
+    old_sha = brain.parameter_checksum()
+    binding = _OriginalNapBinding(root_sha, old_sha, descriptor["sha256"])
+    prepared = prepare_practice(brain, cancelled=stopped)
+    source_sha = prepared["manifestSha256"]
+
+    def ledgers(candidate):
+        seals = _all_owner_seals(candidate.checkpoint, candidate.cortex)
+        bank = _BANKS[candidate.checkpoint.links]
+        with bank.pager._lock:
+            links = _require_link_bank_graph(candidate.checkpoint.links, bank)
+        scopes = {"links": links, **{scope: host.owners() for scope, host in
+            zip(candidate.cortex.region_ids, candidate.cortex._hosts, strict=True)}}
+        return {scope: {owner._name: [seals[owner].revision, list(seals[owner].digests)] for owner in owners}
+            for scope, owners in scopes.items()}
+
+    artifact = None
+    with _open_nap_evidence(mount.request.storage, brain.brain_id, payer, expected_root_sha256=root_sha,
+            cancelled=stopped, brain=brain) as evidence:
+        if evidence is None:
+            raise ValueError("Connected Mini practice requires the original registered retention evaluation")
+        geometry = evidence.geometry
+        require_practice_geometry_independence(prepared, geometry, payer, cancelled=stopped)
+        benchmark, development = geometry["benchmarkSha256"], evidence.development["developmentSha256"]
+        scores = _OwnedPairedScores(brain.engine_path, payer)
+        left, right = scores.root / "original.jsonl", scores.root / "teacher.jsonl"
+        codec = _ExistingCodec(brain.brain_id, stopped)
+        try:
+            with _private_arm(brain, mount, hosts, operation_id, binding, stopped, "evolution-candidate") as candidate:
+                checkpoint, cortex = candidate.checkpoint, candidate.cortex
+                if cortex.learned_checksum() != old_sha:
+                    raise RuntimeError("Connected Mini practice borrowed another policy source")
+                region = max(range(len(cortex._hosts)), key=lambda index: len(checkpoint.decoder.regions[index].decoder.blocks))
+                native_before = ledgers(candidate)
+                engine = mount.request.storage / "engine"
+                bucket = engine / _NAMESPACE
+                payer.require_disk(0, "Connected Mini private practice outcomes")
+                bucket.mkdir(mode=0o700, exist_ok=True)
+                device = engine.lstat().st_dev
+                _directory(bucket, device)
+                folder = bucket / uuid.uuid4().hex
+                folder.mkdir(mode=0o700)
+                _directory(folder, device)
+                arm = _Format9GeometryReadout(brain, checkpoint.decoder, cortex, candidate.training_window, stopped, codec)
+                before = _score(arm, original=brain, manifest=geometry, excluded=frozenset(), stopped=stopped,
+                    path=left, writer=scores.create)
+                with acceleration_scope(False), connected_mini_practice_scope(candidate, region, can_learn=True) as readout:
+                    original = _practice_evaluation_metrics(readout, folder, prepared, cancel_check=stopped)
+                    training = run_practice(readout, folder, prepared, learning_rate=learning_rate, progress=progress, cancelled=stopped)
+                new_sha = cortex.learned_checksum()
+                if training["promoted"] is True:
+                    try:
+                        change = verify_practice_owner_change(region, native_before, ledgers(candidate))
+                    except MiniConnectedPracticePackedUnchanged:
+                        # An FP32-only QAT update is not a usable packed-policy
+                        # improvement. No saved Root was touched.
+                        change = None
+                else:
+                    change = None
+                with acceleration_scope(False), connected_mini_practice_scope(candidate, region) as readout:
+                    evaluated = _practice_evaluation_metrics(readout, folder, prepared, cancel_check=stopped)
+                after = _score(arm, original=brain, manifest=geometry, excluded=frozenset(), stopped=stopped,
+                    path=right, writer=scores.create)
+                receipts = before.pop("pairedScores"), after.pop("pairedScores")
+                _evaluation_reports(before, after, geometry)
+                with payer.reserve_ram(4 * 1024 * 1024, "Connected Mini practice protected paired statistics"):
+                    statistics = paired_improvement_statistics(left, right, *receipts, objectives=_OBJECTIVES)
+                if cortex.learned_checksum() != new_sha:
+                    raise RuntimeError("Connected Mini practice evaluation changed the candidate's learned bytes")
+                evaluation = {"root_sha256": root_sha, "architecture_sha256": descriptor["sha256"], "benchmark_sha256": benchmark,
+                    "development_sha256": development, "original_parameter_sha256": old_sha, "teacher_parameter_sha256": new_sha,
+                    "capture_sha256": source_sha, "original": before, "teacher": after, "statistics": statistics,
+                    "original_paired_score_sha256": receipts[0]["sha256"], "teacher_paired_score_sha256": receipts[1]["sha256"],
+                    "practiceOriginal": original, "practiceCandidate": evaluated, "promotion_authorized": False}
+                evaluation_sha = sha256(_wire(evaluation)).hexdigest()
+                if change is not None and all(_practice_evaluation_checks(prepared, original, evaluated).values()):
+                    try:
+                        _require_positive_geometry(before, after, statistics)
+                    except MiniConnectedNapEvaluationNotImproved:
+                        pass
+                    else:
+                        learner = {"format": _PRACTICE_LEARNER, "version": 1, "prepared": prepared,
+                            "training": training, "ownerChange": change}
+                        artifact = stage_mini_connected_explicit_candidate(candidate, evaluation, learner,
+                            private_practice_folder=folder)
+        finally:
+            scores.close()
+    mount.require_checkpoint_authority(worker, brain, operation_id)
+    if mount.root_sha256 != root_sha or brain.parameter_checksum() != old_sha:
+        raise RuntimeError("Connected Mini practice changed its live Root or parameters")
+    return {"format": "omni-mini-connected-evolution", "version": 1, "brainId": brain.brain_id, "operationId": operation_id,
+        "candidateKind": "neural", "originalRootSha256": root_sha, "architectureSha256": descriptor["sha256"],
+        "originalParameterSha256": old_sha, "candidateParameterSha256": new_sha, "promotionAuthorized": False,
+        "source": {"mode": "whole-task-practice", "sha256": source_sha, "examples": len(prepared["trainingTasks"]),
+                   "epochs": 1, "optimizerSteps": training["steps"]},
+        "status": "candidate-staged" if artifact else "holdouts-rejected",
+        "evaluation": {"sha256": evaluation_sha, "benchmarkSha256": benchmark, "passed": artifact is not None},
+        "candidate": None if artifact is None else {"candidateId": artifact.candidate_id,
+            "manifestSha256": artifact.candidate_manifest_sha256, "prospectiveRootSha256": artifact.prospective_root_sha256}}
 
 
 def explicit_evolution_source_sha256(kind, epochs, hashes, retained=(), depth_layers=None, expert_count=None, router_neurons=None):
@@ -380,6 +503,7 @@ def propose_mini_connected_explicit_evolution(brain, operation_id, kind, texts, 
     from .nap_development import _protected
     from .paired_geometry_statistics import paired_improvement_statistics
     from .unlearning_fence import reject_source
+    from .unlearning_replay import require_eligible_evolution_texts
     from .working_attention_paging import _scoped_resident_saved_activation_hooks
 
     if (type(operation_id) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", operation_id)
@@ -407,9 +531,8 @@ def propose_mini_connected_explicit_evolution(brain, operation_id, kind, texts, 
     selection = _selected_latent_replay(brain, mount, payer, stopped) if latent_replay else nullcontext((None, None))
     with payer.reserve_ram(65536 + 24 * sum(map(len, texts)), "Connected Mini exact Evolution source"), selection as (replay, replay_receipt):
         texts = tuple(texts)
+        require_eligible_evolution_texts(brain, texts, cancelled=stopped)
         hashes = tuple(sha256(text.encode("utf-8")).hexdigest() for text in texts)
-        for fingerprint in hashes:
-            reject_source(brain, hashes=(fingerprint,))
         retained = checked_retained_evolution_sources(retained_sources, hashes) if retained_sources is not None else []
         for item in retained:
             reject_source(brain, logical_ids=(item["id"], "training-source:" + item["id"]),

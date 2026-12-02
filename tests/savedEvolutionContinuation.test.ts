@@ -90,14 +90,37 @@ describe("inert exact evolution lineage portability", () => {
     const attempt = `candidates/${id}/practice/discovery-${"d".repeat(32)}`;
     for (const file of ["contract.json", "outcome.json", "events/00000001.json", "workspace/balances.json", "workspace/totals.csv"])
       await value.put(`${attempt}/${file}`, file.endsWith(".csv") ? "fixture,value\n" : '{"fixture":true}');
+    const privateTextFiles = [
+      `${attempt}/workspace/stale-note_2.txt`,
+      `${attempt}/workspace/stale-report.tmp`,
+      `${attempt}/workspace/drafts/shift-1/retained-report.tmp`,
+      `${attempt}/workspace/drafts/candidate.json`, // Inert output, not outer candidate metadata.
+      `candidates/${id}/practice/rewrite-${"e".repeat(32)}/workspace/reports/handover.md`,
+      `candidates/${id}/practice/holdout-${"f".repeat(32)}/workspace/settings.toml`,
+      `${attempt}/workspace/${"d".repeat(32)}/${"e".repeat(32)}/${"f".repeat(47)}.${"a".repeat(12)}`
+    ];
+    for (const file of privateTextFiles) await value.put(file, "retained fixture text\n");
     const files = await savedEvolutionContinuationFiles(value.engine);
     expect(files.has(`${attempt}/events/00000001.json`)).toBe(true);
+    for (const file of privateTextFiles) {
+      expect(files.has(file), file).toBe(true);
+      expect(await readFile(files.get(file)!, "utf8")).toBe("retained fixture text\n");
+    }
+    const extraDirectory = join(value.engine, ...attempt.split("/"), "workspace", "drafts", "shift-1", "extra");
+    await mkdir(extraDirectory);
+    await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("directory is invalid");
+    await rm(extraDirectory, { recursive: true });
     const missing = new Map(files); missing.delete(`evolution-baselines/${id}.practice.json`);
     await expect(validateEvolutionContinuationFiles(missing)).rejects.toThrow("practice training measurement");
     await value.put(`evolution-baselines/${id}.practice.json`, receipt + " ");
     await expect(savedEvolutionContinuationFiles(value.engine)).rejects.toThrow("practice training measurement");
-    for (const unsafe of [`${attempt}/workspace/setup.py`, `${attempt}/workspace/../outside.json`, `${attempt}/hidden-verifier.json`,
+    for (const unsafe of [`${attempt}/workspace/drafts/setup.py`, `${attempt}/workspace/../outside.json`, `${attempt}/workspace/a/b/c/file.txt`,
+      `${attempt}/workspace/${"a".repeat(33)}/report.txt`, `${attempt}/workspace/drafts//report.txt`, `${attempt}/workspace/a\\b/file.txt`,
+      `/${attempt}/workspace/drafts/report.txt`, ...["con", "prn", "aux", "nul", "com1", "lpt9"].flatMap(name =>
+        [`${attempt}/workspace/a/${name}/file.txt`, `${attempt}/workspace/a/${name}.txt`]),
+      `${attempt}/workspace/Uppercase.txt`, `${attempt}/workspace/dotted.name.txt`, `${attempt}/hidden-verifier.json`,
       `${attempt}/events/1.json`, `candidates/${id}/practice/arbitrary/outcome.json`]) expect(safeEvolutionContinuationPath(unsafe)).toBe(false);
+    expect(safeEvolutionContinuationPath(`${attempt}/workspace/con.txt`)).toBe(true); // Retain the legacy flat-path grammar.
   });
   it("accepts exact documented continuation paths but never executable/traversal/source setup payloads", () => {
     expect(safeEvolutionContinuationPath(`candidates/${id}/model/engine/packed-ternary/shards/a.raw`)).toBe(true);

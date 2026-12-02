@@ -41,6 +41,7 @@ from .nap_core_targets import (select_nap_core_targets, resolve_nap_core_targets
     require_nap_core_targets, build_nap_parameter_groups, validate_nap_update_intervals)
 from .nap_timescales import NapObservationClock
 from .unlearning_fence import require_brain_source_fence, reject_source, source_blocked
+from .unlearning_replay import literal_span_matcher
 
 
 METHOD = "google-sleep-v2"
@@ -169,14 +170,15 @@ def prepare_nap(brain, *, texts=(), source_ids=(), development=None, cancelled=N
     attention epoch, not raw history caches or replay excluded by unlearning.
     All retained source text is admitted under actual RCC; no fixed text cap.
     """
-    require_brain_source_fence(brain)
+    allows = literal_span_matcher(brain, require_brain_source_fence(brain), cancelled=cancelled)
     sources, leases, seen = [], [], set()
     def add(text, *, logical_ids=(), turn_ids=(), required=False):
         if type(text) is not str or not text.strip() or "\0" in text:
             if required: raise ValueError("explicit Nap material must contain retained, nonempty, NUL-free literal text")
             return
         digest = _sha(text)
-        if source_blocked(brain, logical_ids=logical_ids, hashes=(digest,), turn_ids=turn_ids):
+        if (source_blocked(brain, logical_ids=logical_ids, hashes=(digest,), turn_ids=turn_ids)
+                or allows is not None and not allows(text)):
             if required: raise ValueError("Nap selected material is excluded by an active forgetting request")
             return
         if digest in seen: return
@@ -416,6 +418,9 @@ class _PracticeFence:
         _check(self.cancelled)
         digest = _sha(sample.text)
         reject_source(self.brain, hashes=(digest,))
+        allows = literal_span_matcher(self.brain, require_brain_source_fence(self.brain), cancelled=self.cancelled)
+        if allows is not None and not allows(sample.text):
+            raise ValueError("Nap generated material is excluded by an active forgetting request")
         if digest in self.protected or digest in self.development:
             raise ValueError("Nap generated practice overlaps protected development or final evaluation data")
         if digest not in self.seen:
@@ -502,7 +507,7 @@ def _run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, p
     recipe = (recipe or NapRecipe()).validate()
     rate = float(student.config.learning_rate if learning_rate is None else learning_rate)
     if not math.isfinite(rate) or rate <= 0: raise ValueError("Nap learning rate must be finite and positive")
-    require_brain_source_fence(student)
+    allows = literal_span_matcher(student, require_brain_source_fence(student), cancelled=cancelled)
     texts = prepared["texts"]
     if not texts:
         return {"mode": METHOD, "promoted": False, "steps": 0, "allRequestedWindowsCompleted": False,
@@ -510,6 +515,8 @@ def _run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, p
                 "placement": "existing-native-core", "modelTopologyPreserved": True, "addedMemoryLayerCount": 0,
                 "reason": "There are no learning-eligible contexts in the current attention session."}}
     _check(cancelled)
+    if allows is not None and any(not allows(text) for text in texts):
+        raise ValueError("Nap prepared material is excluded by an active forgetting request")
     targets = select_nap_core_targets(student)
     groups = build_nap_parameter_groups(student, recipe.update_intervals)
     paths = [path for path, _projection in targets]

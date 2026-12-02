@@ -55,6 +55,12 @@ const CREDENTIAL_CONSTANT_KEYS = new Set([
   "cookie", "setcookie"
 ]);
 
+export interface ReviewedPluginDraftInstall {
+  contentSha256: string;
+  base: { contentSha256: string; catalogRevision: number } | null;
+  assertCurrent: () => void;
+}
+
 function digest(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -801,6 +807,11 @@ export class PluginCatalog {
     return this.installOwned(value, sourceLabel);
   }
 
+  /** Main already reviewed this exact manual package; never select or enable an edited version. */
+  async installReviewedDraft(value: unknown, review: ReviewedPluginDraftInstall): Promise<PluginInstallResult> {
+    return this.installOwned(value, "Studio-approved companion draft", undefined, review);
+  }
+
   /** Only Main's approved model-tool publication path creates this marker.
    * Package JSON, imports and source labels cannot claim ownership. */
   async installModelTool(brainId: string, value: unknown, sourceLabel = "Approved model tool"): Promise<PluginInstallResult> {
@@ -840,15 +851,32 @@ export class PluginCatalog {
     });
   }
 
-  private async installOwned(value: unknown, sourceLabel: string, modelOwner?: string): Promise<PluginInstallResult> {
+  private async installOwned(value: unknown, sourceLabel: string, modelOwner?: string,
+    review?: ReviewedPluginDraftInstall): Promise<PluginInstallResult> {
     await this.initialize();
     const prepared = canonicalPluginPackage(value);
     const label = requiredString(sourceLabel, "Plugin source label", 512);
+    const { id, version } = prepared.package.manifest;
+    const checkReview = (database: DatabaseSync): void => {
+      if (!review) return;
+      review.assertCurrent();
+      if (prepared.sha256 !== review.contentSha256 || prepared.package.parentSha256 !== review.base?.contentSha256)
+        throw new Error("Plugin source no longer matches the exact reviewed draft.");
+      const current = database.prepare("SELECT active_sha256, revision FROM plugins WHERE plugin_id = ?").get(id) as
+        { active_sha256: string; revision: number } | undefined;
+      if (review.base ? current?.active_sha256 !== review.base.contentSha256 || current.revision !== review.base.catalogRevision : current)
+        throw new Error("The reviewed plugin selection changed before the draft could be saved.");
+      if (database.prepare("SELECT 1 FROM model_tool_packages WHERE plugin_id = ?").get(id) ||
+          database.prepare("SELECT 1 FROM plugin_versions WHERE plugin_id = ? AND version = ?").get(id, version))
+        throw new Error("The reviewed draft conflicts with an existing plugin package.");
+    };
+    if (review) this.database(checkReview);
     await this.storeBlob(prepared.json, prepared.sha256);
     const now = new Date().toISOString();
     return this.database((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
+        checkReview(database);
         if (modelOwner !== undefined) {
           const owner = database.prepare("SELECT brain_id,content_sha256 FROM model_tool_packages WHERE plugin_id=?")
             .get(prepared.package.manifest.id) as { brain_id: string; content_sha256: string } | undefined;

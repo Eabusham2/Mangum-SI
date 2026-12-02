@@ -277,11 +277,17 @@ def save_application_state(engine, stores, payer, cancelled):
 
 
 def _snapshot_databases(engine, cohort, stores, payer, cancelled):
+    from .mini_connected_working_clock import write_mini_connected_working_clock
+
     sources = {"conversation": stores.conversation_ledger.path, "replay": stores.replay.path,
                "working": stores.paged_working_memory.path}
     selected = {}
     for role, source in sources.items():
         _check(cancelled)
+        elapsed = None
+        if role == "working" and stores.paged_working_memory.activity_clock_bound:
+            stores.paged_working_memory.persist_activity_baseline()
+            elapsed = stores.paged_working_memory._ranking_now()
         if (source != stores.directory / f"{role}.sqlite3"
                 or _owned_file(engine, source.relative_to(engine).as_posix()) != source):
             raise ValueError("Connected Mini lost its writable application store")
@@ -300,6 +306,11 @@ def _snapshot_databases(engine, cohort, stores, payer, cancelled):
                 reader.backup(writer, pages=16, progress=lambda *_: _check(cancelled))
                 if writer.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                     raise ValueError("Connected Mini could not seal its application SQLite backup")
+                if elapsed is not None:
+                    payer.require_disk(_WINDOW, "Connected Mini selected working clock")
+                    with writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        write_mini_connected_working_clock(writer, elapsed)
                 _assert_database_role(writer, role, engine.parent.name, require_event_log=True)
         with payer.reserve_ram(2 * _WINDOW, "Connected Mini application SQLite digest"), destination.open("rb") as file:
             digest = sha256()

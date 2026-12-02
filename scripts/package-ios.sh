@@ -67,19 +67,33 @@ else
   xcodebuild "${BUILD_ARGUMENTS[@]}" archive
   APP="$ARCHIVE/Products/Applications/Omni AGI Companion.app"
   test -d "$APP"
-  if [[ "$MODE" == "signed" ]]; then
-    codesign --verify --deep --strict "$APP"
-  fi
+  STAGED_APP="$TASK_TEMP/Payload/Omni AGI Companion.app"
   mkdir -p "$TASK_TEMP/Payload"
-  ditto "$APP" "$TASK_TEMP/Payload/Omni AGI Companion.app"
+  ditto "$APP" "$STAGED_APP"
+  if [[ "$MODE" == "signed" ]]; then
+    codesign --verify --deep --strict "$STAGED_APP"
+    codesign --display --xml --entitlements - "$STAGED_APP" > "$TASK_TEMP/host-entitlements.plist"
+    codesign --display --xml --entitlements - "$STAGED_APP/PlugIns/OmniScreenBroadcast.appex" > "$TASK_TEMP/broadcast-entitlements.plist"
+  fi
   SUFFIX=$([[ "$MODE" == "signed" ]] && echo signed || echo unsigned)
   ARTIFACT="$RELEASE_DIR/Omni-AGI-Companion-${VERSION}-iOS-${SUFFIX}.ipa"
-  (cd "$TASK_TEMP" && /usr/bin/zip -qry "$ARTIFACT" Payload)
+  STAGED_IPA="$TASK_TEMP/$(basename "$ARTIFACT")"
+  (cd "$TASK_TEMP" && /usr/bin/zip -qry "$STAGED_IPA" Payload)
+  if [[ "$MODE" == "signed" ]]; then
+    python3 -I "$REPO_ROOT/scripts/inspect-ios-broadcast.py" "$STAGED_IPA" \
+      --signed-team "$OMNI_IOS_TEAM_ID" --host-entitlements "$TASK_TEMP/host-entitlements.plist" \
+      --extension-entitlements "$TASK_TEMP/broadcast-entitlements.plist"
+  else
+    python3 -I "$REPO_ROOT/scripts/inspect-ios-broadcast.py" "$STAGED_IPA"
+  fi
 fi
 
 node "$REPO_ROOT/scripts/verify-packaged-compliance.mjs" \
   --repo-root "$REPO_ROOT" \
   --platform ios \
-  --artifact "$ARTIFACT"
+  --artifact "${STAGED_IPA:-$ARTIFACT}"
+if [[ -n "${STAGED_IPA:-}" ]]; then
+  mv -- "$STAGED_IPA" "$ARTIFACT"
+fi
 shasum -a 256 "$ARTIFACT"
 echo "Created $ARTIFACT"

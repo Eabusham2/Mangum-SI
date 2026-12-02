@@ -94,8 +94,19 @@ the installed native worker, including Arrow/Parquet and audio/video paths.
 The x64 Windows-on-Arm CUDA sidecar cannot be carried into an ARM64 worker;
 the native rollout would also have to qualify an equivalent acceleration route.
 
-For the separate source-to-wheel lane that can produce and exercise a candidate
-ARM64 dependency runtime, see [Windows ARM64 native qualification](v2/windows-arm64-native-qualification.md).
+The local [Windows ARM64 native qualification](v2/windows-arm64-native-qualification.md)
+lane can feed a sealed, health-checked native worker through the usual NSIS/ZIP
+packager, optionally with a separately staged native ARM64 RTX Spark sidecar.
+Its unsigned artifacts and smoke receipt are explicitly candidate-only;
+tags without a native approval still use the x64 worker and same-run x64 CUDA sidecar.
+An explicit local signing mode can prepare the canonical native package pair
+and commit-bound smoke receipt without altering the sealed worker.
+The final release verifier can also [verify a reviewed native ARM64 promotion offline](v2/windows-arm64-native-qualification.md#stable-verifier-handoff-offline-no-publication).
+It requires independently pinned evidence for the exact signed package pair,
+installed native codec path, and physical RTX Spark CUDA results. The stable
+workflow prefers an [independently reviewed bundle](v2/windows-arm64-native-qualification.md#optional-hosted-handoff)
+when it is registered for that exact tag and commit. A manual override
+requires its own explicit run ID and reviewed receipt digest.
 
 The Intel macOS runtime remains on PyTorch 2.2.2, the last native Intel wheel.
 Transformers, Accelerate, Tokenizers, and the retired external-foundation loader

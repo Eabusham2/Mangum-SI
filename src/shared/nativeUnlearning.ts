@@ -103,6 +103,10 @@ export function nativeUnlearningStatusLabel(job: NativeUnlearningJob): string {
       ? job.sourceCleanup.selectedSourceRecords === 0 ? "No stored matches · active context cleared" : "Sources excluded · active context cleared"
       : "Source cleanup not confirmed";
     if (job.state === "queued") return "Source cleanup queued";
+    if (job.state === "uncertain" && job.sourceCleanup?.state === "complete" && job.sourceCleanup.scope && job.verification)
+      return `${job.sourceCleanup.selectedSourceRecords === 0 ? "No stored matches" : "Sources excluded"} · recall context clear not confirmed`;
+    if (job.state === "cancelled" && job.sourceCleanup?.state === "complete" && job.sourceCleanup.scope)
+      return `${job.sourceCleanup.selectedSourceRecords === 0 ? "No stored matches" : "Sources excluded"} · unlearning stopped`;
     if (job.state === "failed" || job.state === "uncertain") return "Source cleanup not confirmed";
     if (job.state === "cancelled") return "Source cleanup stopped";
   }

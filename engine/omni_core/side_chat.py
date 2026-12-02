@@ -8,6 +8,7 @@ from .recent_token_activity import RecentTokenActivity
 
 SIDE_OWNER = re.compile(r"sidechat-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 TURN_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z")
+_MINI_SIDE_SPAN = re.compile(r"side:([a-f0-9]{64})\Z")
 
 
 def require_side_owner(brain_id):
@@ -52,6 +53,37 @@ def _owned_rows(tokenizer, retained, capacity):
             raise ValueError("side chat retained source exceeds admitted context capacity")
         ids.add(row["id"])
     return size
+
+
+def mini_side_context_span_id(child_id, turn_id):
+    """One detached source identity across stock side returns and Connected Mini."""
+    require_side_owner(child_id)
+    if type(turn_id) is not str or not TURN_ID.fullmatch(turn_id):
+        raise ValueError("invalid side chat turn identity")
+    return "side:" + hashlib.sha256((child_id + "\0" + turn_id).encode("utf-8")).hexdigest()
+
+
+def rebind_mini_retained_side_spans(tokenizer, tokens, spans, capacity, *, allow_connected_ids):
+    """Rebind only complete detached side turns, never a neural afterimage."""
+    offset, retained, rewritten = 0, [], []
+    for span in spans:
+        end = offset + span["tokenCount"]
+        identity = span["afterimageId"]
+        if identity:
+            error = "Connected Mini nested Merge cannot adopt a live ring with unproved owner-bound afterimage activity"
+            if span.get("retainUntilCapacity") is not True:
+                raise ValueError(error)
+            if not (allow_connected_ids and _MINI_SIDE_SPAN.fullmatch(identity)):
+                source = identity.split(":")
+                if (len(source) != 3 or source[0] != "side" or not SIDE_OWNER.fullmatch(source[1])
+                        or not TURN_ID.fullmatch(source[2])):
+                    raise ValueError(error)
+                identity = mini_side_context_span_id(source[1], source[2])
+            retained.append({"id": identity.removeprefix("side:"), "tokens": tokens[offset:end]})
+        rewritten.append({**span, "afterimageId": identity})
+        offset = end
+    _owned_rows(tokenizer, retained, capacity)
+    return rewritten
 
 
 def plan_turn(tokenizer, retained, text, capacity, *, inherited=()):

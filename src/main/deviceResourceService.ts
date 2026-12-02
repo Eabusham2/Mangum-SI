@@ -51,10 +51,10 @@ export class DeviceResourceService {
   constructor(private readonly engine: Pick<EngineSupervisor, "request"> & Partial<Pick<EngineSupervisor, "requestLoadedRegionalExecution">>, private readonly defaultPoolDirectory: string,
     private readonly dependencies: DeviceResourceServiceDependencies = {}) {}
 
-  async selectedSpillDirectories(paths: string[], brainId?: string): Promise<SpillPoolSelection> {
+  async selectedSpillDirectories(paths: string[], brainId?: string, assertCurrent?: () => Promise<void>): Promise<SpillPoolSelection> {
     if (!this.dependencies.spillAuthority) throw new Error("Local spill-root authorization is unavailable.");
     const topology = await this.topology({ storageDirectories: paths, measure: true });
-    return this.dependencies.spillAuthority.selected(paths, topology, brainId);
+    return this.dependencies.spillAuthority.selected(paths, topology, brainId, assertCurrent);
   }
 
   claimSpillSelection(selectionId: string, brainId: string, paths: readonly string[]): void {

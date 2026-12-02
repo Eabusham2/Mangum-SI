@@ -12,6 +12,15 @@ export const PLUGIN_WASM_PARSER_ABI = "omni-wasm-record-stream-1" as const;
 export const PLUGIN_RUNTIME_PARSER_ABI = "omni-runtime-record-stream-1" as const;
 export const PLUGIN_TRAINING_PARSER_CAPABILITY = "data.training-parser" as const;
 
+/** Fresh manual authoring source; it never includes an installed package or its settings. */
+export function newPluginAuthoringPackage(): OmniPluginPackage {
+  return { format: OMNI_PLUGIN_FORMAT, formatVersion: OMNI_PLUGIN_FORMAT_VERSION, manifest: {
+    id: "my.plugin", version: "1.0.0", name: "My plugin", description: "Describe this feature package.",
+    author: "Local author", license: "All rights reserved", documentation: "# My plugin\n\nDescribe what this package adds and every permission it needs.",
+    capabilities: [], tools: [], panels: [], interactivePanels: [], runtimeModules: [], themes: [], trainingFormats: []
+  } };
+}
+
 export const PLUGIN_RUNTIME_MEDIA_TYPES = [
   "image/png", "image/jpeg", "image/gif", "image/webp",
   "audio/wav", "audio/x-wav", "audio/flac", "audio/mpeg",

@@ -7,17 +7,19 @@ import { tmpdir } from "node:os";
 import type { LocalTeacherGeneration } from "../shared/localTeacher";
 import { localTeacherCanonical, localTeacherHash } from "./localTeacherFormat";
 import { localTeacherDirectory } from "./localTeacherArtifacts";
-import { localTeacherBaseArguments, startLocalTeacherChild, type LocalTeacherCapturedFile, type LocalTeacherChild } from "./localTeacherRunner";
+import { localTeacherBaseArguments, startLocalTeacherChild, type LocalTeacherCapturedFile, type LocalTeacherChild, type LocalTeacherProcessTuning } from "./localTeacherRunner";
 import { LocalTeacherSse } from "./localTeacherSse";
 
 export type LocalTeacherEndpoint = { socketPath: string } | { hostname: "127.0.0.1"; port: number };
-export interface LocalTeacherServerOptions {
+export interface LocalTeacherServerOptions extends LocalTeacherProcessTuning {
   brainId?: string;
   root: string;
   sessionId: string;
   executable: string;
   modelPath: string;
   generation: LocalTeacherGeneration;
+  /** Session-latched app policy; does not change the teacher's wire stream. */
+  readonly acceleratedFraming: boolean;
   signal: AbortSignal;
   requireCurrent(): Promise<void>;
   checkResources(pids: readonly number[], additionalBytes?: number): Promise<void>;
@@ -91,7 +93,7 @@ export async function openLocalTeacherServer(options: LocalTeacherServerOptions)
   const endpoint: LocalTeacherEndpoint = process.platform === "win32" ? { hostname: "127.0.0.1", port: await freeLoopbackPort() }
     : { socketPath: join(privateRoot, "teacher.sock") };
   const host = "socketPath" in endpoint ? endpoint.socketPath : endpoint.hostname;
-  const args = [...localTeacherBaseArguments(options.modelPath, options.generation), "--host", host, "--port", String("port" in endpoint ? endpoint.port : 0),
+  const args = [...localTeacherBaseArguments(options.modelPath, options.generation, options), "--host", host, "--port", String("port" in endpoint ? endpoint.port : 0),
     "--api-key-file", authPath, "--parallel", "1", "--no-agent", "--no-webui", "--no-slots", "--no-cache-prompt", "--verbosity", "3"];
   let child: LocalTeacherChild | undefined, listenObserved = false, tail = "", socketIdentity: string | undefined;
   const requireCurrent = async (): Promise<void> => { options.signal.throwIfAborted(); await options.requireCurrent();
@@ -149,7 +151,7 @@ export async function openLocalTeacherServer(options: LocalTeacherServerOptions)
           if (!String(response.headers["content-type"] ?? "").startsWith("text/event-stream")) { response.destroy(); throw new Error("Selected raw completion endpoint did not return the verified SSE protocol."); }
           const parser = new LocalTeacherSse(options.generation.maxOutputBytes, maximumFrame, async bytes => {
             await contentFile.writeFile(bytes); contentHash.update(bytes); contentBytes += bytes.length;
-          });
+          }, options.acceleratedFraming);
           for await (const chunk of response) {
             signal.throwIfAborted(); await requireCurrent(); const bytes = Buffer.from(chunk);
             if (rawBytes + bytes.length > maximumRaw) { response.destroy(); throw new Error("Teacher SSE transport exceeded its admitted envelope."); }

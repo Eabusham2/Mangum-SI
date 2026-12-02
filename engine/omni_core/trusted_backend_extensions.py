@@ -22,6 +22,11 @@ import sys
 import threading
 import types
 
+if __package__:
+    from .acceleration import acceleration_enabled as _native_acceleration_enabled
+else:
+    _native_acceleration_enabled = None  # Standalone envelope fixtures have only the request snapshot.
+
 
 ENVELOPE_KEY = "trustedBackendExtensions"
 FORMAT = "omni-trusted-backend-extensions"
@@ -238,11 +243,27 @@ class BackendExtensionContext:
         self.patch(target, name, replacement)
         return replacement
 
+    def run_lossless_adapter(self, ordinary, accelerated=None, *, acknowledge_exact_output=False):
+        """Select one approved adapter callback using this exact request policy."""
+        self._scope.require_open()
+        if _ACTIVE.get() is not self._scope:
+            _reject("lossless adapter belongs to a different active request")
+        if acknowledge_exact_output is not True:
+            _reject("lossless adapter must explicitly acknowledge exact output and effects")
+        if not callable(ordinary) or accelerated is not None and not callable(accelerated):
+            _reject("lossless adapter needs an ordinary callable and an optional qualified callable")
+        enabled = self._scope.acceleration_policy and (_native_acceleration_enabled is None or _native_acceleration_enabled())
+        selected = accelerated if enabled and accelerated is not None else ordinary
+        # Qualification is the adapter's responsibility. Never retry a
+        # callback after it may have started work or produced side effects.
+        return selected()
+
 
 class _BackendRequestScope:
-    def __init__(self, worker, method, params, request_id, payload, fingerprint):
+    def __init__(self, worker, method, params, request_id, payload, fingerprint, acceleration_policy):
         self.worker, self.method, self.params, self.request_id = worker, method, params, request_id
         self.brain_id, self.fingerprint = payload["brainId"], fingerprint
+        self.acceleration_policy = acceleration_policy
         self.descriptors = payload["descriptors"]
         self.modules, self.cleanup = [], []
         self.bound_decoders = {}
@@ -423,7 +444,7 @@ def bind_trusted_backend_brain(worker, brain):
     return brain
 
 
-def run_trusted_backend_request(worker, method, params, request_id, operation):
+def run_trusted_backend_request(worker, method, params, request_id, operation, *, acceleration_policy=False):
     """Run the existing whole neural dispatch under approved request hooks."""
     if getattr(worker, "_trusted_backend_extension_cleanup_failed", False) and method not in {"health", "cancel", "shutdown"}:
         _reject("previous scoped cleanup failed; restart this worker before another operation")
@@ -436,11 +457,14 @@ def run_trusted_backend_request(worker, method, params, request_id, operation):
         return operation()
     if getattr(worker, "worker_role", None) != "neural" or method not in TRUSTED_BACKEND_NEURAL_METHODS:
         _reject("native code is forbidden on inspection, metadata or control requests")
+    if type(acceleration_policy) is not bool:
+        _reject("adapter acceleration policy must be the host's boolean snapshot")
     previous = _ACTIVE.get()
     if previous is not None and previous.worker is worker and previous.brain_id != brain_id:
         _reject("nested requests may not apply native code to another brain")
     with _SCOPE_LOCK:
-        scope = _BackendRequestScope(worker, method, params, request_id, payload, fingerprint)
+        scope = _BackendRequestScope(worker, method, params, request_id, payload, fingerprint,
+            acceleration_policy and (previous is None or previous.acceleration_policy))
         token = _ACTIVE.set(scope)
         try:
             scope.activate()

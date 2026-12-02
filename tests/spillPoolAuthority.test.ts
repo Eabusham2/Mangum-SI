@@ -41,6 +41,19 @@ it("stages native selections then grants one new owner exactly once", async () =
   for (const path of paths) expect((await readdir(path)).every((name) => name.startsWith(".omni-spill-"))).toBe(true);
 });
 
+it("does not grant a drive after the exact companion review ends", async () => {
+  const { authority, paths, topology, reader } = await fixture();
+  await authority.selected([paths[0]!], topology);
+  const stale = async () => { throw new Error("Review ended"); };
+  await expect(authority.selected([paths[0]!], topology, "paired-brain", stale)).rejects.toThrow(/review ended/i);
+  let checks = 0;
+  await expect(authority.selected([paths[1]!], topology, "paired-brain", async () => {
+    if (++checks === 2) await stale();
+  })).rejects.toThrow(/review ended/i);
+  expect(reader.prepare("SELECT * FROM drive_access").all()).toEqual([]);
+  expect(await readdir(paths[1]!)).toEqual([]);
+});
+
 it("does not accept an imported path or mismatched selection as authority", async () => {
   const { authority, paths, topology, reader } = await fixture();
   expect(() => authority.claim("made-up-selection", "imported-brain", paths)).toThrow();

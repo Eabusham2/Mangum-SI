@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { chromium } from "@playwright/test";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   BrainDocument,
@@ -23,6 +24,7 @@ import type { MobileToolReviewChoice } from "../src/shared/mobileToolReview";
 import { UserQuestionService } from "../src/main/userQuestions";
 import type { InstanceLifecycleState } from "../src/shared/instanceLifecycle";
 import type { WholeBrainInspectionPage, WholeBrainInspectionQuery } from "../src/shared/wholeBrainInspection";
+import type { CortexModule, CortexPage } from "../src/shared/cortexInspection";
 
 const temporaryDirectories: string[] = [];
 const questionStores: UserQuestionService[] = [];
@@ -253,6 +255,271 @@ afterEach(async () => {
 }, MOBILE_GATEWAY_TEST_TIMEOUT_MS);
 
 describe("mobile companion gateway", () => {
+  it("saves a confirmed companion storage budget without resizing RAM or context", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-companion-storage-"));
+    temporaryDirectories.push(root);
+    const brain = brainDocument(), bytes = 2_000_000_000;
+    brain.config = { ...brain.config, systemRamMode: "manual", systemRamSharePercent: 55, contextWindowTokens: 4096,
+      storagePoolMode: "auto", storagePoolBytes: bytes,
+      deviceResources: { version: 1, allocations: [], allowStorageSpill: true, autoIncreaseStorage: false,
+        storageDirectories: ["/private-cold-drive"] } };
+    let reshape = false, writes = 0, pickerRequests = 0, approveDrive = false;
+    const gateway = new MobileGateway({ root, list: async () => [summary()], get: async () => structuredClone(brain) }, {
+      ingestPaths: async () => [],
+      instanceStatus: async () => ({ brainId: brain.id, phase: "unloaded", minimumContextTokens: 8 } as InstanceLifecycleState),
+      updateConfig: async (_id, config, guard) => {
+        await guard!.assertCurrent();
+        const planned = reshape ? { ...config, contextWindowTokens: config.contextWindowTokens - 1 } : config;
+        guard?.assertPlanned?.(planned);
+        writes++;
+        brain.config = planned;
+        return structuredClone(brain);
+      }
+    }, new FakeActions());
+    gateway.attachCompanionSpillPicker(async (review, guard) => {
+      await guard.assertCurrent();
+      expect(review.brainId).toBe(brain.id);
+      pickerRequests++;
+      return approveDrive ? ["/another-approved-root"] : null;
+    });
+    try {
+      const pairing = await gateway.startPairing({ allowLan: false }), base = `http://127.0.0.1:${pairing.port}`;
+      const result = await fetchStage("pair storage fixture", `${base}/v1/pair`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: pairing.code, deviceName: "Storage fixture" })
+      });
+      expect(result.status).toBe(201);
+      const { token } = await result.json() as { token: string };
+      const path = `${base}/v1/brains/${brain.id}/resources`, headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const saved = await (await fetchStage("review storage fixture", path, { headers })).json();
+      expect(saved.storage).toEqual({ mode: "auto", bytes, spillEnabled: true, automaticIncrease: false });
+      expect(saved.canRequestSpillDrives).toBe(true);
+      expect(JSON.stringify(saved)).not.toContain("private-cold-drive");
+      const storage = { mode: "manual", bytes: 3_250_000_000, automaticIncrease: true };
+      const reviewed = { configSha256: saved.configSha256, confirmed: true, storage };
+      const apply = (body: object) => fetchStage("save storage fixture", path, { method: "POST", headers, body: JSON.stringify(body) });
+      const driveRequest = { configSha256: saved.configSha256, confirmed: true, requestSpillDrives: true };
+      expect((await apply({ ...driveRequest, paths: ["/not-authorized"] })).status).toBe(400);
+      expect(pickerRequests).toBe(0);
+      expect((await apply(driveRequest)).status).toBe(409);
+      expect(writes).toBe(0);
+      expect((await apply({ ...reviewed, confirmed: false })).status).toBe(400);
+      expect((await apply({ ...reviewed, storage: { ...storage, bytes: 0 } })).status).toBe(400);
+      expect((await apply({ ...reviewed, storage: { ...storage, storageDirectories: ["/not-authorized"] } })).status).toBe(400);
+      expect((await apply({ ...reviewed, storage: { ...storage, mode: "auto" } })).status).toBe(400);
+      reshape = true;
+      expect((await apply(reviewed)).status).toBe(409);
+      expect(writes).toBe(0);
+      reshape = false;
+      const savedResponse = await apply(reviewed);
+      expect(savedResponse.status).toBe(200);
+      const updated = await savedResponse.json();
+      expect(updated).toMatchObject({ storage, contextTokens: 4096, mode: "manual", percent: 55 });
+      expect(brain.config.deviceResources?.storageDirectories).toEqual(["/private-cold-drive"]);
+      expect((await apply(reviewed)).status).toBe(409);
+      expect(writes).toBe(1);
+      const auto = await apply({ configSha256: updated.configSha256, confirmed: true, storage: { mode: "auto", bytes: storage.bytes } });
+      expect(auto.status).toBe(200);
+      const savedAuto = await auto.json();
+      expect(savedAuto.storage).toMatchObject({ mode: "auto", spillEnabled: true, automaticIncrease: true });
+      const off = { configSha256: savedAuto.configSha256, confirmed: true,
+        storage: { mode: "auto", bytes: savedAuto.storage.bytes, spillEnabled: false } };
+      expect((await apply({ ...off, storage: { ...off.storage, automaticIncrease: true } })).status).toBe(400);
+      const paused = await apply(off);
+      expect(paused.status).toBe(200);
+      const receipt = await paused.json();
+      expect(receipt.storage).toMatchObject({ spillEnabled: false, automaticIncrease: false });
+      expect(brain.config.deviceResources).toMatchObject({ allowStorageSpill: false, autoIncreaseStorage: false,
+        storageDirectories: ["/private-cold-drive"] });
+      const resumed = await apply({ ...off, configSha256: receipt.configSha256, storage: { ...off.storage, spillEnabled: true } });
+      expect(resumed.status).toBe(200);
+      expect((await resumed.json()).storage).toMatchObject({ spillEnabled: true, automaticIncrease: false });
+      expect(brain.config.deviceResources?.storageDirectories).toEqual(["/private-cold-drive"]);
+      approveDrive = true;
+      expect((await apply(driveRequest)).status).toBe(409);
+      expect(pickerRequests).toBe(1);
+      const latest = await (await fetchStage("refresh storage fixture", path, { headers })).json();
+      const added = await apply({ ...driveRequest, configSha256: latest.configSha256 });
+      expect(added.status).toBe(200);
+      expect(await added.text()).not.toContain("another-approved-root");
+      expect(pickerRequests).toBe(2);
+      expect(brain.config.deviceResources?.storageDirectories).toEqual(["/private-cold-drive", "/another-approved-root"]);
+      expect(brain.config.contextWindowTokens).toBe(4096);
+    } finally { await gateway.stop(); }
+  });
+
+  it("reviews and saves exact paired Mini region assignments without changing allocations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-paired-mini-regions-"));
+    temporaryDirectories.push(root);
+    const brain = brainDocument(), deviceId = "mps:0";
+    const gpuIds = ["cuda:GPU-00112233-0123-4567-89ab-fedcba098765", "cuda:GPU-01234567-0123-4567-89ab-fedcba098765"];
+    const allocation = { deviceId, enabled: true, mode: "manual" as const, percent: 55, autoIncrease: false };
+    brain.config = { ...brain.config, architectureChoice: "mini",
+      nativeArchitecture: { formatVersion: 9, regions: [{}, {}] } as BrainDocument["config"]["nativeArchitecture"],
+      deviceResources: { version: 1, allocations: [allocation], allowStorageSpill: true, autoIncreaseStorage: false, storageDirectories: ["/private-cold-drive"] } };
+    let writes = 0, loaded = false;
+    const gateway = new MobileGateway({ root, list: async () => [summary()], get: async () => structuredClone(brain) }, {
+      ingestPaths: async () => [],
+      updateConfig: async (id, settings, guard) => {
+        await guard?.assertCurrent();
+        expect(id).toBe(brain.id);
+        if (loaded) throw new Error("Unload /private-cold-drive before saving resources.");
+        writes++;
+        brain.config = settings;
+        return structuredClone(brain);
+      }
+    }, new FakeActions(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, async () => ({
+      format: "omni-device-resource-topology", version: 1, measuredAt: new Date(0).toISOString(),
+      platform: "darwin", architecture: "arm64", measurementRequested: false, neuralModelConstructed: false,
+      devices: gpuIds.map((id, ordinal) => ({ id, label: `NVIDIA fixture ${ordinal}`, backend: "cuda" as const, kind: "gpu" as const,
+        executionDevice: `cuda:${ordinal}`, memoryGroupId: id, unifiedMemory: false, nativeComputeSupported: false,
+        tensorStorageSupported: true, allocatorLimitSupported: true, totalBytes: 1024 ** 3, availableBytes: 1024 ** 3,
+        allocatedBytes: 0, reservedBytes: 0 })), warnings: [], links: []
+    }));
+    try {
+      const pairing = await gateway.startPairing({ allowLan: false }), base = `http://127.0.0.1:${pairing.port}`;
+      const pair = await fetchStage("pair for Mini region review", `${base}/v1/pair`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: pairing.code, deviceName: "Region fixture" })
+      });
+      expect(pair.status).toBe(201);
+      const { token } = await pair.json() as { token: string };
+      const path = `${base}/v1/brains/${brain.id}/accelerators`;
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const review = await (await fetchStage("review original region preferences", path, { headers })).json();
+      expect(review.regionalProjection).toEqual({ regionIds: ["mini-region-0", "mini-region-1"], deviceIds: [deviceId],
+        candidateDeviceIds: [deviceId, ...gpuIds], enabled: false, routes: [] });
+      expect(JSON.stringify(review)).not.toContain("private-cold-drive");
+      const regionalProjection = { enabled: true, routes: [{ regionId: "mini-region-1", deviceId }] };
+      const approved = { configSha256: review.configSha256, confirmed: true, regionalProjection };
+      const apply = (body: unknown) => fetchStage("confirm Mini regions", path, { method: "POST", headers, body: JSON.stringify(body) });
+      expect((await apply({ ...approved, confirmed: false })).status).toBe(400);
+      expect((await apply({ ...approved, configSha256: "a".repeat(64) })).status).toBe(409);
+      expect((await apply({ ...approved, regionalProjection: { enabled: true, routes: [{ regionId: "mini-region-9", deviceId }] } })).status).toBe(400);
+      loaded = true;
+      const held = await apply(approved);
+      expect(held.status).toBe(409);
+      expect(await held.text()).not.toContain("private-cold-drive");
+      loaded = false;
+      expect(writes).toBe(0);
+      const saved = await apply(approved);
+      expect(saved.status).toBe(200);
+      const receipt = await saved.json();
+      expect(receipt.regionalProjection).toMatchObject(regionalProjection);
+      expect(writes).toBe(1);
+      expect(brain.config.deviceResources).toMatchObject({ allocations: [allocation], storageDirectories: ["/private-cold-drive"],
+        regionalExecution: { enabled: true, routes: [{ ...regionalProjection.routes[0], executionMode: "native" }] } });
+      expect((await apply(approved)).status).toBe(409);
+      const group = { enabled: true, deviceIds: gpuIds, routes: gpuIds.map((deviceId, ordinal) => ({
+        deviceId, regionId: `mini-region-${ordinal}`
+      })) };
+      const switched = await apply({ ...approved, configSha256: receipt.configSha256, regionalProjection: group });
+      expect(switched.status).toBe(200);
+      expect((await switched.json()).regionalProjection).toMatchObject(group);
+      expect(writes).toBe(2);
+      expect(brain.config.deviceResources?.storageDirectories).toEqual(["/private-cold-drive"]);
+    } finally { await gateway.stop(); }
+  });
+
+  it("reads only the requested saved Ultra control row through the paired Brain Map", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-mobile-saved-controls-"));
+    temporaryDirectories.push(root);
+    const brain = brainDocument();
+    brain.config = { ...brain.config, architectureChoice: "ultra" };
+    const module: CortexModule = { id: "control-a", module: "router.threshold", field: "control", role: "ultra-neural",
+      group: "router", rows: 1, columns: 64, packedColumns: 16, packedBytes: 0, logicalShape: null, logicalParameters: null,
+      layout: "neuron-control-codes", shapeEvidence: "actual-ultra-store2-owner", activationObserved: false, activation: null,
+      storageKind: "neuron-control", encoding: "signed26-neuron-control", controlFamily: "threshold", circuitRole: "router" };
+    let wrongRow = false;
+    const gateway = new MobileGateway({ root, list: async () => [summary()], get: async () => structuredClone(brain) }, {
+      ingestPaths: async () => [],
+      queryWholeBrain: async (id, query): Promise<WholeBrainInspectionPage> => {
+        const cortexQuery = query?.cortex;
+        const controlRow = cortexQuery?.entity === "elements" && cortexQuery.moduleId === "control-a" && cortexQuery.row === 0;
+        const secondPage = query?.cursor === "opaque-second-page";
+        const cursor = controlRow && !secondPage ? "opaque-second-page" : null;
+        const cortex: CortexPage | null = !cortexQuery ? null : {
+          brainId: id, revision: "saved-revision", source: "committed-ultra-store2-cortex", entity: cortexQuery.entity!,
+          total: controlRow ? 64 : 1, offset: secondPage ? 32 : 0, returned: 1, hasMore: cursor !== null, nextCursor: cursor,
+          selectedModule: controlRow ? module : null, records: controlRow ? [{
+            row: wrongRow ? 1 : 0, column: secondPage ? 32 : 0, code: -7, remainder: 123,
+            encoding: "signed26-neuron-control", controlFamily: "threshold", circuitRole: "router", activationObserved: false, activation: null
+          }] : cortexQuery.entity === "modules" ? [module] : [],
+          groups: ["router"], moduleCount: 1, packedBytes: 0, logicalParameters: 0, logicalInventoryComplete: true,
+          activity: { observed: false, reason: "Saved inspection" }, integrity: { generationManifestVerified: true,
+            selectedTernaryCodesValidated: false, selectedControlCodesValidated: controlRow, wholeRolePayloadScanned: false },
+          relationships: { kind: "computational-dependencies-not-semantic-explanation", ideaInputs: [], tokenInputs: [] }
+        };
+        return { format: "omni-whole-brain-inspection", version: 1, brainId: id,
+          snapshot: { brainId: id, metadataSha256: "a".repeat(64), coreGeneration: "saved-core", substrateGeneration: "saved-substrate",
+            attentionOverlaySha256: "b".repeat(64), connectedDescriptorSha256: null, connectedGraphStatesSha256: null, catalogSha256: null },
+          entity: cortex ? "cortex" : "catalog", scope: { id: "region-a", sourceBrainId: id, nativeRegionPath: [] },
+          catalog: { available: true, reason: "", records: 1, shards: 1 }, hasMore: cursor !== null, nextCursor: cursor, cortex, substrate: null,
+          records: query?.catalogFacet === "owner" ? [{ kind: "inspection", id: "binding-a", ownerId: "owner-a", moduleId: "control-a",
+            role: "ultra-neural", field: "control", sourceKind: "cortical-control", evidence: "actual-ultra-store2-owner" }] : [], anchors: [],
+          evidence: { topology: "registered-ownership-and-explicit-regional-bridges", semanticAxisMapping: false,
+            tokenNeuronEquivalence: false, liveActivityJoined: false, snapshotConsistent: true, unavailable: [] } };
+      }
+    }, new FakeActions());
+    try {
+      const pairing = await gateway.startPairing({ allowLan: false }), base = `http://127.0.0.1:${pairing.port}`;
+      const response = await fetchStage("pair for saved controls", `${base}/v1/pair`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: pairing.code, deviceName: "Saved control fixture" })
+      });
+      expect(response.status).toBe(201);
+      const { token } = await response.json() as { token: string };
+      const map = `${base}/v1/brains/${brain.id}/map?regionId=region-a`, headers = { authorization: `Bearer ${token}` };
+      const read = (query: string) => fetchStage("saved control Brain Map", `${map}&${query}`, { headers });
+      const row = "view=controls&moduleId=control-a&row=0";
+      expect((await fetchStage("unpaired control view", `${map}&${row}`)).status).toBe(401);
+      const first = await read(row);
+      expect(first.status).toBe(200);
+      const page = await first.json();
+      expect(page).toMatchObject({ view: "controls", regionId: "region-a", available: true, moduleId: "control-a", row: 0, moduleRows: 1,
+        records: [{ kind: "control", label: "Row 0 · column 0", detail: expect.stringContaining("Code -7 · remainder 123") }], nextCursor: "opaque-second-page" });
+      expect(page).not.toHaveProperty("graph");
+      expect(await (await read(`${row}&cursor=opaque-second-page`)).json()).toMatchObject({
+        records: [{ kind: "control", label: "Row 0 · column 32" }], nextCursor: null });
+      expect(await (await read("view=modules")).json()).toMatchObject({ records: [{ id: "control-a", kind: "control-module" }] });
+      expect(await (await read("view=owner&ownerId=owner-a")).json()).toMatchObject({ records: [{ moduleId: "control-a", kind: "control-module" }] });
+      expect((await read(`${row}&row=0`)).status).toBe(400);
+      expect((await read("view=controls&moduleId=ordinary-weight&row=0")).status).toBe(409);
+      wrongRow = true;
+      expect((await read(row)).status).toBe(409);
+    } finally { await gateway.stop(); }
+  });
+
+  it("shows both retained Mini BPW profiles without changing the single-profile label", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-mobile-mini-labels-"));
+    temporaryDirectories.push(root);
+    const single = brainDocument();
+    single.config = { ...single.config, architectureChoice: "mini", nativeArchitecture: {
+      formatVersion: 8, runtimeProfile: "native-mini-littlebit-f16-transformer-010-v1"
+    } as NonNullable<BrainConfig["nativeArchitecture"]> };
+    const mixed = { ...single, id: "brain-mixed", name: "Mixed Mini", config: { architectureChoice: "mini" } as BrainConfig };
+    const mixedSummary = { ...summary(), id: mixed.id, name: mixed.name, architectureChoice: "mini" as const,
+      miniBpwPresets: ["0.10" as const, "0.55" as const] };
+    const gateway = new MobileGateway({ root, list: async () => [summary(), mixedSummary],
+      get: async id => { if (id === single.id) return single; if (id === mixed.id) return mixed; throw new Error("Unknown fixture brain"); } },
+      { ingestPaths: async () => [] }, new FakeActions());
+    try {
+      const pairing = await gateway.startPairing({ allowLan: false }), base = `http://127.0.0.1:${pairing.port}`;
+      const response = await fetchStage("pairing for Mini labels", `${base}/v1/pair`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: pairing.code, deviceName: "Mini labels fixture" })
+      });
+      expect(response.status).toBe(201);
+      const { token } = await response.json() as { token: string };
+      const brains = await fetchStage("Mini brain labels", `${base}/v1/brains`, { headers: { authorization: `Bearer ${token}` } });
+      expect(brains.status).toBe(200);
+      expect(await brains.json()).toMatchObject({ brains: [
+        { id: single.id, architectureChoice: "mini", architectureLabel: "Mini · 0.10 BPW" },
+        { id: mixed.id, architectureChoice: "mini", architectureLabel: expect.stringMatching(/^Mini(?=.*0\.10)(?=.*0\.55)(?=.*BPW)/u) }
+      ] });
+    } finally { await gateway.stop(); }
+  });
+
   it("advertises only certificate-pinned HTTPS when LAN access is enabled", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-mobile-gateway-tls-"));
     temporaryDirectories.push(root);
@@ -337,6 +604,7 @@ describe("mobile companion gateway", () => {
     let inheritedSaved: InstanceResumeAttachment | undefined;
     let filesReviewedForInherited = true;
     let replaceInheritedOnAdmission = false;
+    let replaceCompanionProofOnAdmission = false;
     const resumed: InstanceResumeAttachment[] = [];
     const steering: BestWorkSteeringRequest[] = [];
     const pauses: { brainId: string; turnId: string }[] = [];
@@ -367,13 +635,44 @@ describe("mobile companion gateway", () => {
       {
         queryWholeBrain: async (id, query) => {
           inspectedMaps.push(query ?? {});
-          return { brainId: id, catalog: { available: true, reason: "", records: 2, shards: 1 },
+          if (query?.entity === "cortex") return { brainId: id,
+            scope: { id: "region-a", sourceBrainId: id, nativeRegionPath: [] }, nextCursor: null,
+            cortex: { entity: "links", selectedModule: { id: "module-a", rows: 8 }, offset: 0,
+              records: [{ moduleId: "module-a", sourceAxis: "tensor-column", sourceIndex: 2, targetAxis: "tensor-row",
+                targetIndex: query.cortex?.row ?? 0, value: -1, strength: 6, resistance: 4, sharedScale: 0.5,
+                effectiveContribution: -3, isRepeatedContact: true, ordinal: 1, physicalRow: 5, physicalColumn: 9, physicalLane: 0,
+                originalNativeContactId: "keep-private" }] },
+            evidence: { unavailable: [] } } as unknown as WholeBrainInspectionPage;
+          if (query?.catalogFacet === "members" || query?.catalogFacet === "owner") return { brainId: id,
+            scope: { id: "region-a", sourceBrainId: id, nativeRegionPath: [] },
+            catalog: { available: true, reason: "", records: 4, shards: 1 }, nextCursor: null,
+            records: query.catalogFacet === "members" ? [
+              { kind: "membership", id: "region-a:owner-a", regionId: "region-a", ownerId: "owner-a" }
+            ] : [
+              { kind: "owner", id: "owner-a", canonicalAlias: "visual.projection", className: "TernaryLinear",
+                packedFields: [{ field: "weight", shape: [8, 16] }], nativeOwnerId: "keep-private" },
+              { kind: "alias", id: "alias-a", alias: "visual.lookup", ownerId: "owner-a" },
+              { kind: "inspection", id: "binding-a", ownerId: "owner-a", moduleId: "module-a", field: "weight", role: "core",
+                tensorKey: "keep-private" },
+              { kind: "inspection", id: "control-a", ownerId: "owner-a", moduleId: "control-a", field: "control", role: "core" }
+            ],
+            anchors: [{ kind: "owner", id: "owner-a", canonicalAlias: "visual.projection", className: "TernaryLinear" }]
+          } as unknown as WholeBrainInspectionPage;
+          return { brainId: id, catalog: { available: true, reason: "", records: 5, shards: 1 },
             scope: { id: "root", sourceBrainId: id, nativeRegionPath: [] },
             records: [
               { kind: "region", id: "region-a", label: "Visual", parentRegionId: "root", regionKind: "registered-role",
                 lineage: { brainId: id, nativeConnectedRegionPath: ["keep-private"] }, evidence: "actual-trainable-role-reference" },
+              { kind: "region", id: "region-b", label: "Audio", parentRegionId: "region-a", regionKind: "registered-role" },
+              { kind: "bridge", id: "bridge-ab", sourceRegionId: "region-a", targetRegionId: "region-b",
+                ownerId: "keep-private", exchange: "workspace_exchange" },
+              { kind: "bridge", id: "bridge-hidden", sourceRegionId: "region-b", targetRegionId: "hidden-owner",
+                ownerId: "keep-private", endpointKind: "owner", exchange: "basic-memory-contact" },
               { kind: "owner", id: "hidden-owner", packedFields: [{ field: "factor", shape: [16] }] }
-            ], anchors: [], hasMore: false, nextCursor: null,
+            ], anchors: [
+              { kind: "region", id: "root", label: "Whole brain", parentRegionId: null, regionKind: "whole-brain" },
+              { kind: "region", id: "off-page", label: "unreferenced-private", parentRegionId: "root" }
+            ], hasMore: false, nextCursor: null,
             evidence: { unavailable: [] } } as unknown as WholeBrainInspectionPage;
         },
         instanceResumePresentation: async () => saved,
@@ -437,6 +736,8 @@ describe("mobile companion gateway", () => {
         if (replaceInheritedOnAdmission && inheritedSaved) {
           inheritedSaved = { ...inheritedSaved, frontier: { ...inheritedSaved.frontier, checkpointId: "e".repeat(32) } };
         }
+        if (replaceCompanionProofOnAdmission && inheritedSaved)
+          inheritedSaved = { ...inheritedSaved, companionResuspensionSha256: "4".repeat(64) };
         return actions.sendMobileTurn(attachment.brainId, attachment.input, signal, attachment.frontier.turnId, async () => {
           await admit();
           resumed.push(attachment);
@@ -485,7 +786,10 @@ describe("mobile companion gateway", () => {
         mergeOperations.push(`${id}:${command}`);
         return { operationId: id, targetBrainId: "future-brain", state: "complete" } as never;
       } },
-      async () => filesReviewedForInherited
+      { prepare: async () => {
+        if (!filesReviewedForInherited) throw new Error("The retained files have not been reviewed.");
+        return null;
+      }, consent: async () => undefined, approve: async () => { throw new Error("No review fixture."); } }
     );
 
     const pairing = await gateway.startPairing({ allowLan: false });
@@ -557,15 +861,68 @@ describe("mobile companion gateway", () => {
     expect((await setResources({ ...reviewed, percent: 999 })).status).toBe(400);
     expect((await setResources({ ...reviewed, configSha256: "0".repeat(64) })).status).toBe(409);
     expect(resourceWrites).toEqual([]);
-    expect(await (await setResources(reviewed)).json()).toMatchObject({ mode: "manual", percent: 55, contextTokens: 4096 });
+    const savedRcc = await (await setResources(reviewed)).json();
+    expect(savedRcc).toMatchObject({ mode: "manual", percent: 55, contextTokens: 4096 });
     expect(resourceWrites).toHaveLength(1);
     expect(resourceWrites[0]?.deviceResources?.allocations).toEqual([{ deviceId: "ram:system", enabled: true, mode: "manual", percent: 55, autoIncrease: false }]);
     expect((await setResources(reviewed)).status).toBe(409);
+    const optIn = { ...reviewed, configSha256: savedRcc.configSha256, confirmed: true, ramAutoIncrease: true };
+    expect((await setResources({ ...optIn, confirmed: false })).status).toBe(400);
+    expect((await setResources({ ...optIn, ramAutoIncrease: "true" })).status).toBe(400);
+    expect((await setResources({ ...optIn, configSha256: rcc.configSha256 })).status).toBe(409);
+    expect(savedRcc.ramAutoIncrease).toBe(false);
+    const increased = await (await setResources(optIn)).json();
+    expect(increased).toMatchObject({ mode: "manual", percent: 55, ramAutoIncrease: true });
+    expect(resourceWrites.at(-1)?.deviceResources?.allocations).toEqual([
+      { deviceId: "ram:system", enabled: true, mode: "manual", percent: 55, autoIncrease: true }
+    ]);
+    expect((await setResources(optIn)).status).toBe(409);
+    const legacy = await (await setResources({ ...reviewed, configSha256: increased.configSha256, contextTokens: 8192 })).json();
+    expect(legacy).toMatchObject({ ramAutoIncrease: true, contextTokens: 8192 });
+    const disabled = await (await setResources({ ...optIn, configSha256: legacy.configSha256, contextTokens: 8192, ramAutoIncrease: false })).json();
+    expect(disabled).toMatchObject({ ramAutoIncrease: false, contextTokens: 8192 });
+    expect(resourceWrites).toHaveLength(4);
     const mapUrl = `${base}/v1/brains/brain-1/map?regionId=region-a`;
     const map = await (await fetchStage("brain map", mapUrl, { headers: authorization })).json();
-    expect(map).toMatchObject({ available: true, regionId: "root", records: [{ id: "region-a", label: "Visual", kind: "region" }] });
-    expect(JSON.stringify(map)).not.toMatch(/keep-private|hidden-owner|packedFields/);
+    expect(map).toMatchObject({ available: true, regionId: "root",
+      graph: {
+        nodes: [{ id: "region-a", label: "Visual" }, { id: "region-b", label: "Audio" }, { id: "root", label: "Whole brain" }],
+        edges: [
+          { source: "root", target: "region-a", kind: "contains" },
+          { source: "region-a", target: "region-b", kind: "contains" },
+          { source: "region-a", target: "region-b", kind: "bridge", label: "workspace_exchange" }
+        ]
+      }
+    });
+    expect(JSON.stringify(map)).not.toMatch(/keep-private|hidden-owner|packedFields|unreferenced-private/);
     expect(inspectedMaps).toEqual([{ entity: "catalog", catalogFacet: "overview", pageSize: 32, regionId: "region-a" }]);
+    const connections = await (await fetchStage("saved connections", `${mapUrl}&view=connections&moduleId=module-a&row=3`,
+      { headers: authorization })).json();
+    expect(connections).toMatchObject({ view: "connections", moduleId: "module-a", row: 3, moduleRows: 8, available: true,
+      records: [{ kind: "connection", label: "Column 2 → row 3", detail: "Sign −1 · strength 6 · resistance 4 · scale 0.5 · contribution -3 · repeated contact 1 · physical row 5 · physical column 9 · lane 0" }],
+      graph: { kind: "cortex", nodes: [{ id: "tensor-column:2", label: "Column 2" }, { id: "tensor-row:3", label: "Row 3" }],
+        edges: [{ source: "tensor-column:2", target: "tensor-row:3", kind: "contact", recordId: "module-a:3:0" }] }
+    });
+    expect(JSON.stringify(connections)).not.toContain("keep-private");
+    expect(inspectedMaps.at(-1)).toEqual({ entity: "cortex", pageSize: 32, regionId: "region-a",
+      cortex: { entity: "links", moduleId: "module-a", row: 3 } });
+    expect((await fetchStage("invalid map row", `${mapUrl}&view=connections&moduleId=module-a&row=-1`, { headers: authorization })).status).toBe(400);
+    const owners = await (await fetchStage("saved owners", `${mapUrl}&view=owners`, { headers: authorization })).json();
+    expect(owners).toMatchObject({ view: "owners", regionId: "region-a", records: [
+      { id: "owner-a", label: "visual.projection", kind: "owner", detail: "TernaryLinear" }
+    ] });
+    const owner = await (await fetchStage("saved owner detail", `${mapUrl}&view=owner&ownerId=owner-a`, { headers: authorization })).json();
+    expect(owner).toMatchObject({ ownerId: "owner-a", view: "owner", records: [
+      { kind: "owner", id: "owner-a" },
+      { kind: "alias", label: "visual.lookup" },
+      { kind: "module", id: "binding-a", moduleId: "module-a", detail: "core · weight" }
+    ] });
+    expect(JSON.stringify(owner)).not.toMatch(/keep-private|packedFields|control-a/);
+    expect(inspectedMaps.slice(-2)).toEqual([
+      { entity: "catalog", catalogFacet: "members", pageSize: 32, regionId: "region-a" },
+      { entity: "catalog", catalogFacet: "owner", ownerId: "owner-a", pageSize: 32, regionId: "region-a" }
+    ]);
+    expect((await fetchStage("invalid map owner", `${mapUrl}&view=owners&ownerId=owner-a`, { headers: authorization })).status).toBe(400);
     const pointsUrl = `${base}/v1/brains/brain-1/recovery-points`;
     const checkpointCall = (url: string, body: object) => fetchStage("mobile recovery", url, {
       method: "POST", headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify(body)
@@ -778,9 +1135,18 @@ describe("mobile companion gateway", () => {
     expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: exact });
     expect((await requestInherited({ ...exact, executionId: "1".repeat(64) })).status).toBe(409);
     expect((await requestInherited({ turnId: inheritedTurn, checkpointId: inheritedCheckpoint })).status).toBe(409);
-    lifecycle.inheritedExecutions = { ...queue, pending: 2, entries: [entry, { ...entry, id: "1".repeat(64), turnId: "other-ancestral-turn" }] };
+    const secondEntry = { ...entry, id: "1".repeat(64), turnId: "other-ancestral-turn", publishedText: "Second retained prefix. " };
+    const secondExact = { turnId: secondEntry.turnId, executionId: secondEntry.id, checkpointId: "2".repeat(32) };
+    lifecycle.inheritedExecutions = { ...queue, pending: 2, entries: [entry, secondEntry] };
+    const multiple = await inspectInherited();
+    expect(multiple.status).toBe(200);
+    expect(await multiple.json()).toEqual({ schemaVersion: 1, resume: exact });
+    expect((await requestInherited(secondExact)).status).toBe(409);
+    lifecycle.inheritedExecutions = { ...queue, pending: 2, entries: [{ ...entry, status: "suspended" }, secondEntry] };
     expect((await inspectInherited()).status).toBe(409);
-    expect((await requestInherited(exact)).status).toBe(409);
+    expect((await requestInherited(secondExact)).status).toBe(409);
+    lifecycle.inheritedExecutions = { ...queue, pending: 1, entries: [entry, secondEntry] };
+    expect((await inspectInherited()).status).toBe(409);
     lifecycle.inheritedExecutions = { ...queue, entries: [{ ...entry, status: "suspended" }] };
     expect((await inspectInherited()).status).toBe(409);
     lifecycle.inheritedExecutions = queue;
@@ -794,6 +1160,7 @@ describe("mobile companion gateway", () => {
     expect((await inspectInherited()).status).toBe(409);
     expect((await requestInherited(exact)).status).toBe(409);
     filesReviewedForInherited = true;
+    lifecycle.inheritedExecutions = { ...queue, pending: 2, entries: [entry, secondEntry] };
     const beforeInheritedSend = actions.sent.length;
     replaceInheritedOnAdmission = true;
     const racedInherited = (await (await requestInherited(exact)).text()).trim().split("\n").map(line => JSON.parse(line));
@@ -806,6 +1173,23 @@ describe("mobile companion gateway", () => {
     expect(resumedInherited.at(-1)).toMatchObject({ type: "result", turnId: inheritedTurn });
     expect(resumed.at(-1)).toBe(inheritedSaved);
     expect(actions.sent).toHaveLength(beforeInheritedSend + 1);
+    inheritedSaved = { ...originalInherited, inheritedExecutionId: secondEntry.id, publishedText: secondEntry.publishedText,
+      frontier: { ...originalInherited.frontier, turnId: secondExact.turnId, checkpointId: secondExact.checkpointId } };
+    lifecycle.inheritedExecutions = { ...queue, entries: [{ ...entry, status: "complete" }, { ...secondEntry, status: "suspended" }] };
+    expect((await requestInherited(rechecked)).status).toBe(409);
+    expect((await inspectInherited()).status).toBe(409);
+    inheritedSaved = { ...inheritedSaved, companionResuspensionSha256: "3".repeat(64) };
+    expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: secondExact });
+    replaceCompanionProofOnAdmission = true;
+    const changedProof = (await (await requestInherited(secondExact)).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(changedProof).toEqual([expect.objectContaining({ type: "error", turnId: secondExact.turnId })]);
+    expect(actions.sent).toHaveLength(beforeInheritedSend + 1);
+    replaceCompanionProofOnAdmission = false;
+    expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: secondExact });
+    const nextInherited = (await (await requestInherited(secondExact)).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(nextInherited[0]).toMatchObject({ type: "resumed-prefix", turnId: secondExact.turnId, text: "Second retained prefix. " });
+    expect(nextInherited.at(-1)).toMatchObject({ type: "result", turnId: secondExact.turnId });
+    expect(actions.sent).toHaveLength(beforeInheritedSend + 2);
     lifecycle = previousLifecycle;
 
     let releaseReply!: () => void;
@@ -951,6 +1335,36 @@ describe("mobile companion gateway", () => {
     });
     expect(afterRevoke.status).toBe(401);
     expect(await afterRevoke.json()).toMatchObject({ error: expect.any(String) });
+    if (process.env.OMNI_BROWSER_TEST_CHROME) {
+      const browserPair = await gateway.startPairing({ allowLan: false });
+      const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(4000);
+        await page.goto(`http://127.0.0.1:${browserPair.port}/companion/`);
+        await page.getByLabel("One-time code").fill(browserPair.code);
+        await page.getByRole("button", { name: "Pair", exact: true }).click();
+        await page.getByRole("status").filter({ hasText: "Connected to Studio." }).waitFor();
+        await page.locator("summary").filter({ hasText: "Recovery points and Brain Map" }).click();
+        await page.getByRole("button", { name: "Read saved Brain Map", exact: true }).click();
+        const open = (label: string) => page.locator("#map-records li").filter({ hasText: label })
+          .getByRole("button", { name: "Open", exact: true }).click();
+        const graph = page.getByRole("group", { name: "Saved region graph" });
+        await expect.poll(() => graph.locator("svg path[marker-end]").count()).toBe(3);
+        await graph.getByRole("button", { name: "Visual", exact: true }).click();
+        await graph.waitFor({ state: "hidden" });
+        await open("visual.projection");
+        await page.locator("#map-records").getByText("visual.lookup", { exact: false }).waitFor();
+        await open("module-a");
+        await page.locator("#map-records").getByText("Column 2 → row 0", { exact: false }).waitFor();
+        await page.getByLabel("Stored row", { exact: true }).fill("6");
+        await page.getByRole("button", { name: "Go to row", exact: true }).click();
+        await page.locator("#map-records").getByText("Column 2 → row 6", { exact: false }).waitFor();
+        const contacts = page.getByRole("group", { name: "Saved connection graph" });
+        await contacts.getByRole("button", { name: "Column 2", exact: true }).click();
+        await contacts.getByRole("status").filter({ hasText: "physical row 5" }).waitFor();
+      } finally { await browser.close(); }
+    }
     await gateway.stop();
   }, MOBILE_GATEWAY_TEST_TIMEOUT_MS);
 });

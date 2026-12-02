@@ -286,7 +286,7 @@ class DrivePoolManager:
         if _directory_identity(backing) != (grant["backing_device"], grant["backing_inode"]):
             raise ValueError("owned drive backing changed; select the drive again")
 
-    def _selected(self):
+    def _selected(self, *, prefer_external=False):
         roots = self.settings["storageDirectories"]
         if not self.settings["allowStorageSpill"]:
             raise SharedQuotaPause("storage spill is disabled", {"spillDisabled": True})
@@ -306,8 +306,20 @@ class DrivePoolManager:
                           {"deviceId": identifier, "enabled": True, "mode": "auto", "percent": 90, "autoIncrease": False})
             if choice["enabled"]:
                 result.append((grant, choice))
-        # Rates are observed by main, not imported from model settings.
-        return sorted(result, key=lambda item: (-int(item[0]["rate"]), item[0]["pool_id"]))
+        # Preserve the original rate order except for retained KV, which
+        # should keep more room free on the volume containing checkpoints.
+        # The registered physical group also identifies aliases (e.g. APFS).
+        primary_device = primary_group = None
+        if prefer_external and len(result) > 1:
+            try:
+                primary_device = str(self.policy.probe_path.stat().st_dev)
+            except OSError:
+                pass  # Never make a new placement grant from a guessed root.
+            if primary_device is not None:
+                primary_group = self.policy.shared_ledger.spill_physical_group(primary_device)
+        def on_primary(grant):
+            return primary_group == grant["physical_group"] if primary_group is not None else primary_device == grant["device"]
+        return sorted(result, key=lambda item: (on_primary(item[0]), -int(item[0]["rate"]), item[0]["pool_id"]))
 
     def _proposed_ceiling(self, grant, selection, usage, reserve, additional_bytes):
         """Propose opt-in growth; the following ledger transaction admits it.
@@ -353,13 +365,19 @@ class DrivePoolManager:
         with self._lock:
             return {identifier: dict(value) for identifier, value in self._demand_proposals.items()}
 
-    def allocate(self, byte_count, operation, suffix, *, cancelled=None):
+    def require_selected(self):
+        """Verify existing enabled drive grants without issuing a lease."""
+        with self._lock:
+            if not self._selected():
+                raise SharedQuotaPause("no authorized selected drive is enabled", {"storageAuthorizationRequired": True})
+
+    def allocate(self, byte_count, operation, suffix, *, cancelled=None, prefer_external=False):
         if type(byte_count) is not int or byte_count < 0 or suffix not in {".packed-page", ".router-page", ".activity", ".saved-activation", ".packed-rollback", ".mcp-media"}:
             raise ValueError("invalid internal spill allocation")
         with self._lock:
             if self._unopened_reservations:
                 self._retry_unopened_reservations()
-            choices = self._selected()
+            choices = self._selected(prefer_external=prefer_external) if prefer_external else self._selected()
             if not self.settings["storageDirectories"]:
                 return None  # Preserve the existing single-drive path exactly.
             if not self._cleanup_done:

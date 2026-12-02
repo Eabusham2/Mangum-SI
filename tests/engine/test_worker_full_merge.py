@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
@@ -11,6 +12,33 @@ sys.path.insert(0, str((Path(__file__).resolve().parents[2] / "engine")))
 from worker import Worker, RpcFault
 from omni_core.connected_runtime import action_result_continuation
 from omni_core.brain import AdaptiveBrain
+from omni_core.config import OmniConfig
+from omni_core.full_merge import ParentRegionSnapshot, connected_descriptor
+
+
+class _InertActionOwner:
+    """Weak-referenceable, non-Ultra transport double; no neural construction."""
+
+    def __init__(self, learn_action_result):
+        self.brain_id = "merged"
+        self.config = SimpleNamespace(hardware_tier="personal")
+        self.learn_action_result = learn_action_result
+
+
+def _standard_parent_metadata(root):
+    config = OmniConfig().to_dict()
+    declarations, snapshots = [], []
+    for index, owner in enumerate(("parent-a", "parent-b")):
+        relative = f"merge/parents/{owner}/engine"
+        path = root / relative
+        path.mkdir(parents=True)
+        raw = json.dumps({"brain_id": owner, "config": config}, sort_keys=True).encode("utf-8")
+        (path / "brain.json").write_bytes(raw)
+        stamp = hashlib.sha256(raw).hexdigest()
+        declarations.append({"brainId": owner, "enginePath": relative, "generationSha256": stamp})
+        snapshots.append(ParentRegionSnapshot(owner, f"region-{index}", relative,
+            stamp, stamp, config, "a" * 64, "b" * 64, stamp))
+    return declarations, connected_descriptor(snapshots)
 
 
 class WorkerFullMergeTests(unittest.TestCase):
@@ -18,6 +46,7 @@ class WorkerFullMergeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             worker = Worker()
             try:
+                parents, _descriptor = _standard_parent_metadata(Path(directory))
                 def assemble(root, identity, parents, settings, **options):
                     self.assertEqual(identity, "new-identity")
                     self.assertEqual(root, Path(directory).resolve())
@@ -30,7 +59,7 @@ class WorkerFullMergeTests(unittest.TestCase):
                     with self.assertRaises(RpcFault) as caught:
                         worker.dispatch({"jsonrpc": "2.0", "id": "merge-1", "method": "full_merge_assemble",
                             "params": {"brainId": "new-identity", "storagePath": directory,
-                                       "parents": [], "config": {}}})
+                                       "parents": parents, "config": {}}})
                 self.assertEqual(caught.exception.code, -32800)
                 self.assertTrue(caught.exception.data["safeBoundary"])
                 self.assertFalse(worker._brain_leases)
@@ -43,6 +72,12 @@ class WorkerFullMergeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             worker = Worker()
             try:
+                _parents, descriptor = _standard_parent_metadata(Path(directory))
+                engine = Path(directory) / "engine"
+                engine.mkdir()
+                (engine / "brain.json").write_text(json.dumps({"brain_id": "new-identity", "config": OmniConfig().to_dict(),
+                    "connected_regions": descriptor}), encoding="utf-8")
+                (engine / "connected-assembly.json").write_text(json.dumps({"brainId": "new-identity"}), encoding="utf-8")
                 with patch("omni_core.full_merge.verify_full_merge", return_value={"brainId": "new-identity", "verified": True}) as verify:
                     result = worker.dispatch({"jsonrpc": "2.0", "id": 1, "method": "full_merge_verify",
                         "params": {"brainId": "new-identity", "storagePath": directory}})
@@ -70,7 +105,7 @@ class WorkerFullMergeTests(unittest.TestCase):
             self.assertEqual(arguments["merge_continuation"], selected)
             arguments["progress"](0.5, "Committed one record", {"committedRecords": 1})
             return {"committed": True}
-        brain = SimpleNamespace(brain_id="merged", learn_action_result=learned)
+        brain = _InertActionOwner(learned)
         try:
             with patch.object(worker, "_get", return_value=brain), patch.object(worker, "notify") as notify:
                 result = worker.learn_action_result({"brainId": "merged", "evidenceId": "a" * 64,
@@ -84,7 +119,7 @@ class WorkerFullMergeTests(unittest.TestCase):
 
     def test_failed_action_learning_reloads_committed_state_without_an_external_action(self):
         worker = Worker()
-        brain = SimpleNamespace(brain_id="merged", learn_action_result=Mock(side_effect=RuntimeError("mid-record failure")))
+        brain = _InertActionOwner(Mock(side_effect=RuntimeError("mid-record failure")))
         try:
             with patch.object(worker, "_get", return_value=brain), patch.object(worker, "_restore_committed_brain_after_failed_chat") as recover:
                 with self.assertRaisesRegex(RuntimeError, "mid-record"):

@@ -1,6 +1,6 @@
 import Foundation
 
-final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, MobileAccessGateway, @unchecked Sendable {
+final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, MobileAccessGateway, MobileRouterActivityGateway, @unchecked Sendable {
     let endpoint: URL
     let pairingEndpoint: URL
     private let token: String?
@@ -117,12 +117,35 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
             body: body, attachmentIDs: attachmentIDs, onFrame: onFrame)
     }
 
-    func savedTurn(brainID: String) async throws -> SavedTurnResume? {
+    func savedTurn(brainID: String) async throws -> SavedTurnInspection {
         let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume",
             method: "GET", body: nil, authorized: true)
+        return try Self.validatedSavedTurn(value)
+    }
+
+    static func validatedSavedTurn(_ value: [String: Any]) throws -> SavedTurnInspection {
+        let error = GatewayError(status: nil, message: "Studio returned an invalid saved-reply preview.")
+        guard safeInteger(value["schemaVersion"]) == 1 else { throw error }
+        if let rawReview = value["fileReview"] {
+            guard value["resume"] is NSNull, let review = rawReview as? [String: Any],
+                  let id = review["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id,
+                  let count = safeInteger(review["fileCount"]), (1...4).contains(count) else { throw error }
+            return .fileReview(SavedTurnFileReview(id: id, fileCount: count))
+        }
+        if value["resume"] is NSNull { return .none }
         guard let saved = value["resume"] as? [String: String],
-              let turnId = saved["turnId"], let checkpointId = saved["checkpointId"] else { return nil }
-        return SavedTurnResume(turnId: turnId, checkpointId: checkpointId, executionId: saved["executionId"])
+              let turnId = saved["turnId"], let checkpointId = saved["checkpointId"] else { throw error }
+        return .ready(SavedTurnResume(turnId: turnId, checkpointId: checkpointId, executionId: saved["executionId"]))
+    }
+
+    func requestSavedTurnFileReview(brainID: String, reviewID: String) async throws -> Bool {
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume/file-review",
+            method: "POST", body: ["reviewId": reviewID], authorized: true, timeout: 125)
+        guard Self.safeInteger(value["schemaVersion"]) == 1, let decision = value["status"] as? String,
+              ["approved", "declined"].contains(decision) else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the saved-file review.")
+        }
+        return decision == "approved"
     }
 
     func resumeTurn(brainID: String, saved: SavedTurnResume,
@@ -153,6 +176,9 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard !line.isEmpty, let data = line.data(using: .utf8) else { continue }
+            guard !receivedTerminal else {
+                throw GatewayError(status: nil, message: "Studio returned data after the turn's terminal frame.")
+            }
             guard let frame = try Self.correlatedChatFrame(data, brainID: brainID,
                 turnID: turnID, lastSequence: &lastSequence, allowResumePrefix: route == "resume",
                 attachmentIDs: attachmentIDs) else { continue }
@@ -395,39 +421,184 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         }
     }
 
-    func brainMap(brainID: String, regionID: String?, cursor: String?) async throws -> MobileBrainMapPage {
+    func brainMap(brainID: String, regionID: String?, cursor: String?, view: String?, moduleID: String?, row: Int?, ownerID: String?,
+                  subjectID: String?) async throws -> MobileBrainMapPage {
         var path = URLComponents()
         path.percentEncodedPath = "/v1/brains/\(Self.path(brainID))/map"
-        let items = [regionID.map { URLQueryItem(name: "regionId", value: $0) }, cursor.map { URLQueryItem(name: "cursor", value: $0) }]
+        let items = [regionID.map { URLQueryItem(name: "regionId", value: $0) }, cursor.map { URLQueryItem(name: "cursor", value: $0) },
+                     view.map { URLQueryItem(name: "view", value: $0) }, moduleID.map { URLQueryItem(name: "moduleId", value: $0) },
+                     row.map { URLQueryItem(name: "row", value: String($0)) },
+                     ownerID.map { URLQueryItem(name: "ownerId", value: $0) },
+                     subjectID.map { URLQueryItem(name: "subjectId", value: $0) }]
             .compactMap { $0 }
         if !items.isEmpty { path.queryItems = items }
         guard let route = path.string else { throw GatewayError(status: nil, message: "Invalid Brain Map request.") }
         let reply = try await requestJSON(path: route, method: "GET", authorized: true)
         let page = try JSONDecoder().decode(MobileBrainMapPage.self, from: JSONSerialization.data(withJSONObject: reply))
-        guard page.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Studio returned an incompatible Brain Map.") }
+        guard page.schemaVersion == 1, (page.view ?? "topology") == (view ?? "topology"),
+              page.ownerId == ownerID, page.subjectId == subjectID else {
+            throw GatewayError(status: nil, message: "Studio returned an incompatible Brain Map.")
+        }
         return page
     }
 
-    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?) async throws -> MobileResourceSettings {
+    func startRouterActivity(brainID: String, start: Int, count: Int, contactOffset: Int?, contactPageSize: Int?) async throws -> MobileRouterActivityPage {
+        var payload: [String: Any] = ["start": start, "count": count]
+        if let contactOffset {
+            payload["transmissions"] = true; payload["contactOffset"] = contactOffset
+            if let contactPageSize, contactPageSize != 16 { payload["contactPageSize"] = contactPageSize }
+        }
+        return try await routerActivity(brainID: brainID, captureID: nil, viewport: payload)
+    }
+
+    func readRouterActivity(brainID: String, captureID: String, direction: MobileRouterContactDirection?) async throws -> MobileRouterActivityPage {
+        try await routerActivity(brainID: brainID, captureID: captureID, viewport: direction.map { ["direction": $0.rawValue] })
+    }
+
+    func stopRouterActivity(brainID: String, captureID: String) async throws {
+        _ = try await requestJSON(path: routerActivityPath(brainID: brainID, captureID: captureID), method: "DELETE",
+            authorized: true, timeout: 8)
+    }
+
+    private func routerActivityPath(brainID: String, captureID: String?) -> String {
+        "/v1/brains/\(Self.path(brainID))/map/activity" + (captureID.map { "/\(Self.path($0))" } ?? "")
+    }
+
+    private func routerActivity(brainID: String, captureID: String?, viewport: [String: Any]? = nil) async throws -> MobileRouterActivityPage {
+        let reply = try await requestJSON(path: routerActivityPath(brainID: brainID, captureID: captureID),
+            method: viewport == nil ? "GET" : "POST", body: viewport, authorized: true, timeout: 8)
+        let page = try JSONDecoder().decode(MobileRouterActivityPage.self, from: JSONSerialization.data(withJSONObject: reply))
+        guard page.schemaVersion == 1, page.brainId == brainID, captureID == nil || captureID == page.captureId,
+              page.captureId == nil || page.captureId.flatMap(UUID.init(uuidString:)) != nil,
+              !page.active || (page.available && page.captureId != nil && page.channelCount > 0),
+              (0...64).contains(page.channelCount), page.channelStart >= 0, page.channelStart <= Int.max - page.channelCount,
+              page.droppedFrames >= 0, page.frames.count <= 64, page.frames.allSatisfy({ frame in
+                  page.available && frame.sequence > 0 && frame.observedAtUnix.isFinite &&
+                  (0..<8.64e12).contains(frame.observedAtUnix) && frame.spikes.count == page.channelCount &&
+                  frame.spikes.allSatisfy { $0 == 0 || $0 == 1 }
+              }) else {
+            throw GatewayError(status: nil, message: "Studio returned an incompatible router activity page.")
+        }
+        if let observed = page.transmissions {
+            let range = page.channelStart..<(page.channelStart + page.channelCount)
+            if let window = observed.window {
+                guard observed.available, (0...65535).contains(window.offset), (0...128).contains(window.count),
+                      window.total >= window.offset + window.count, window.hasPrevious == (window.offset > 0) else {
+                    throw GatewayError(status: nil, message: "Studio returned an incompatible contact window.")
+                }
+            }
+            guard observed.droppedRecords >= 0, observed.events.count <= 24,
+                  observed.events.allSatisfy({ event in
+                      event.sequence > 0 && event.observedAtUnix.isFinite && (0..<8.64e12).contains(event.observedAtUnix) &&
+                      range.contains(event.sourceChannel) && range.contains(event.targetChannel) && event.effectiveContribution.isFinite &&
+                      event.classification == (event.effectiveContribution > 0 ? "excitatory" : event.effectiveContribution < 0 ? "inhibitory" : "zero")
+                  }) else {
+                throw GatewayError(status: nil, message: "Studio returned an incompatible contact activity page.")
+            }
+        }
+        return page
+    }
+
+    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?,
+                          confirmedRamAutoIncrease: Bool?) async throws -> MobileResourceSettings {
         var body: [String: Any]?
         if let reviewed, let mode, let percent, let context {
-            body = ["configSha256": reviewed.configSha256, "mode": mode, "percent": percent, "contextTokens": context]
+            body = reviewed.updatePayload(mode: mode, percent: percent, context: context, confirmedRamAutoIncrease: confirmedRamAutoIncrease)
         }
-        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resources",
+        let value = try await requestResourceSettings(brainID: brainID, body: body)
+        return try Self.validatedResourceSettings(value, expectedRamAutoIncrease: body?["ramAutoIncrease"] as? Bool)
+    }
+
+    private func requestResourceSettings(brainID: String, body: [String: Any]?) async throws -> [String: Any] {
+        try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resources",
             method: body == nil ? "GET" : "POST", body: body, authorized: true)
+    }
+
+    static func validatedResourceSettings(_ value: [String: Any], expectedRamAutoIncrease: Bool? = nil,
+                                          expectedStorage: MobileStorageBudget? = nil) throws -> MobileResourceSettings {
         let result = try JSONDecoder().decode(MobileResourceSettings.self, from: JSONSerialization.data(withJSONObject: value))
         guard result.schemaVersion == 1 else { throw GatewayError(status: nil, message: "Incompatible resource settings.") }
+        if let expectedRamAutoIncrease, result.ramAutoIncrease != expectedRamAutoIncrease {
+            throw GatewayError(status: nil, message: "Studio did not confirm the RAM auto-increase change. Refresh to review saved settings.")
+        }
+        if let expectedStorage {
+            guard let storage = result.storage, storage.mode == expectedStorage.mode,
+                  expectedStorage.mode == .auto || storage.bytes == expectedStorage.bytes,
+                  expectedStorage.spillEnabled == nil || storage.spillEnabled == expectedStorage.spillEnabled,
+                  expectedStorage.automaticIncrease == nil || storage.automaticIncrease == expectedStorage.automaticIncrease else {
+                throw GatewayError(status: nil, message: "Studio did not confirm the exact storage settings. Refresh to review saved settings.")
+            }
+        }
         return result
     }
 
-    static func validatedAcceleratorSettings(_ value: [String: Any]) throws -> MobileAcceleratorSettings {
+    static func confirmedStorageBudgetUpdate(_ reviewed: MobileResourceSettings, storage: MobileStorageBudget) throws -> [String: Any] {
+        guard let current = reviewed.storage, reviewed.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw GatewayError(status: nil, message: "Review the current storage budget on Studio before applying.")
+        }
+        guard storage.valid, storage.mode == .manual || storage.bytes == current.bytes,
+              storage.automaticIncrease == nil || current.automaticIncrease != nil else {
+            throw GatewayError(status: nil, message: "Use the reviewed Auto amount or a positive whole number of bytes for Manual.")
+        }
+        guard storage.spillEnabled == nil || current.spillEnabled != nil,
+              (storage.spillEnabled ?? current.spillEnabled) != false || storage.automaticIncrease != true,
+              storage.spillEnabled != false || storage.automaticIncrease == current.automaticIncrease.map({ _ in false }) else {
+            throw GatewayError(status: nil, message: "Review spill storage on Studio. Turning spill off also turns off automatic storage increases.")
+        }
+        var budget: [String: Any] = ["mode": storage.mode.rawValue, "bytes": storage.bytes]
+        if let automaticIncrease = storage.automaticIncrease { budget["automaticIncrease"] = automaticIncrease }
+        if let spillEnabled = storage.spillEnabled { budget["spillEnabled"] = spillEnabled }
+        return ["configSha256": reviewed.configSha256, "confirmed": true, "storage": budget]
+    }
+
+    func updateStorageBudget(brainID: String, reviewed: MobileResourceSettings, storage: MobileStorageBudget) async throws -> MobileResourceSettings {
+        let body = try Self.confirmedStorageBudgetUpdate(reviewed, storage: storage)
+        let value = try await requestResourceSettings(brainID: brainID, body: body)
+        return try Self.validatedResourceSettings(value, expectedStorage: storage)
+    }
+
+    static func confirmedSpillDriveRequest(_ reviewed: MobileResourceSettings) throws -> [String: Any] {
+        guard reviewed.canRequestSpillDrives,
+              reviewed.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw GatewayError(status: nil, message: "Review the current Studio resources before requesting spill drives.")
+        }
+        return ["configSha256": reviewed.configSha256, "confirmed": true, "requestSpillDrives": true]
+    }
+
+    static func validatedSpillDriveRequestReceipt(_ value: [String: Any], reviewed: MobileResourceSettings) throws -> MobileResourceSettings {
+        let result = try Self.validatedResourceSettings(value, expectedStorage: reviewed.storage)
+        // A first drive grant can materialize previously absent device options as disabled defaults.
+        let spillPolicyUnchanged = (result.storage?.spillEnabled ?? false) == (reviewed.storage?.spillEnabled ?? false)
+            && (result.storage?.automaticIncrease ?? false) == (reviewed.storage?.automaticIncrease ?? false)
+        guard result.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              result.configSha256 != reviewed.configSha256, result.mode == reviewed.mode, result.percent == reviewed.percent,
+              result.contextTokens == reviewed.contextTokens, result.ramAutoIncrease == reviewed.ramAutoIncrease,
+              reviewed.storage == nil || spillPolicyUnchanged else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the spill-drive request. Refresh to review saved settings.")
+        }
+        return result
+    }
+
+    func requestSpillDrives(brainID: String, reviewed: MobileResourceSettings) async throws -> MobileResourceSettings {
+        let body = try Self.confirmedSpillDriveRequest(reviewed)
+        let value = try await requestResourceSettings(brainID: brainID, body: body)
+        return try Self.validatedSpillDriveRequestReceipt(value, reviewed: reviewed)
+    }
+
+    static func validatedAcceleratorSettings(_ value: [String: Any],
+                                             expectedRegionalProjection: MobileRegionalProjectionChange? = nil) throws -> MobileAcceleratorSettings {
         let result = try JSONDecoder().decode(MobileAcceleratorSettings.self, from: JSONSerialization.data(withJSONObject: value))
         guard result.schemaVersion == 1, result.configSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              result.regionalProjection?.valid != false,
               Set(result.devices.map(\.id)).count == result.devices.count,
               result.devices.allSatisfy({ device in
                   !device.id.isEmpty && device.id == device.allocation.deviceId && ["gpu", "npu", "tpu", "lpu"].contains(device.kind)
                       && ["auto", "manual"].contains(device.allocation.mode) && (1...100).contains(device.allocation.percent)
               }) else { throw GatewayError(status: nil, message: "Studio returned invalid accelerator settings.") }
+        if let expectedRegionalProjection, result.regionalProjection?.matches(expectedRegionalProjection) != true {
+            let review = expectedRegionalProjection.deviceIds == nil ? "regional projections" : "regional projections and fixed devices"
+            throw GatewayError(status: nil, message: "Studio did not confirm the exact \(review). Refresh to review the saved settings.")
+        }
         return result
     }
 
@@ -446,6 +617,27 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         return ["configSha256": reviewed.configSha256, "confirmed": true, "allocation": row]
     }
 
+    static func confirmedRegionalProjectionUpdate(_ reviewed: MobileAcceleratorSettings,
+                                                  change: MobileRegionalProjectionChange) throws -> [String: Any] {
+        guard let projection = reviewed.regionalProjection, projection.valid else {
+            throw GatewayError(status: nil, message: "Studio did not offer Mini regional projections for this brain.")
+        }
+        guard projection.allows(change) else {
+            let message = change.deviceIds == nil ? "Choose only original regions and fixed devices reviewed on Studio."
+                : "Use reviewed fixed devices. Assign each selected device a region, or keep at most one device while the restriction is off."
+            throw GatewayError(status: nil, message: message)
+        }
+        var payload: [String: Any] = ["enabled": change.enabled,
+            "routes": change.routes.map { ["regionId": $0.regionId, "deviceId": $0.deviceId] }]
+        if let deviceIds = change.deviceIds { payload["deviceIds"] = deviceIds }
+        return ["configSha256": reviewed.configSha256, "confirmed": true, "regionalProjection": payload]
+    }
+
+    private func requestAcceleratorSettings(brainID: String, body: [String: Any]?) async throws -> [String: Any] {
+        try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/accelerators",
+            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+    }
+
     func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?,
                              allocation: MobileAcceleratorAllocation?) async throws -> MobileAcceleratorSettings {
         var body: [String: Any]?
@@ -453,8 +645,7 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
             guard let reviewed else { throw GatewayError(status: nil, message: "Review the current accelerator settings first.") }
             body = try Self.confirmedAcceleratorUpdate(reviewed, allocation: allocation)
         }
-        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/accelerators",
-            method: body == nil ? "GET" : "POST", body: body, authorized: true)
+        let value = try await requestAcceleratorSettings(brainID: brainID, body: body)
         let result = try Self.validatedAcceleratorSettings(value)
         if let allocation, !result.devices.contains(where: { $0.allocation == allocation }) {
             throw GatewayError(status: nil, message: "Studio did not confirm the exact allocation. Refresh to review the saved settings.")
@@ -462,13 +653,29 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         return result
     }
 
+    func updateRegionalProjection(brainID: String, reviewed: MobileAcceleratorSettings,
+                                  change: MobileRegionalProjectionChange) async throws -> MobileAcceleratorSettings {
+        let body = try Self.confirmedRegionalProjectionUpdate(reviewed, change: change)
+        let value = try await requestAcceleratorSettings(brainID: brainID, body: body)
+        return try Self.validatedAcceleratorSettings(value, expectedRegionalProjection: change)
+    }
+
     private func accessRoute(_ brainID: String) -> String { "/v1/brains/\(Self.path(brainID))/access" }
 
     func inspectAccess(brainID: String) async throws -> MobileAccessSnapshot {
         let body = try await requestJSON(path: accessRoute(brainID), method: "GET", authorized: true)
+        return try Self.validatedAccessSnapshot(body, brainID: brainID)
+    }
+
+    static func validatedAccessSnapshot(_ body: [String: Any], brainID: String) throws -> MobileAccessSnapshot {
         let value = try JSONDecoder().decode(MobileAccessSnapshot.self, from: JSONSerialization.data(withJSONObject: body))
         guard value.schemaVersion == 1, value.brainId == brainID, value.policyRevision > 0,
+              body["agentFamily"] == nil || value.agentFamily?.valid == true,
               value.plugins.allSatisfy(\.valid) else { throw MobileAccessSnapshot.invalid }
+        if let reviewed = body["googleWorkspaceSignIn"] {
+            guard let metadata = reviewed as? [String: Any], Set(metadata.keys) == ["revision"],
+                  let signIn = value.googleWorkspaceSignIn, MobileAccessPlugin.validHash(signIn.revision) else { throw MobileAccessSnapshot.invalid }
+        }
         return value
     }
 
@@ -484,6 +691,9 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
     }
 
     func requestAccessChange(brainID: String, change: MobileAccessChange) async throws -> Bool {
+        if case let .googleWorkspaceSignIn(revision) = change, !MobileAccessPlugin.validHash(revision) {
+            throw MobileAccessSnapshot.invalid
+        }
         let value = try await requestJSON(path: accessRoute(brainID), method: "POST", body: change.body, authorized: true)
         guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
               let state = value["state"] as? String, ["applied", "declined"].contains(state) else { throw MobileAccessSnapshot.invalid }
@@ -828,9 +1038,11 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         path: String,
         method: String,
         body: [String: Any]? = nil,
-        authorized: Bool
+        authorized: Bool,
+        timeout: TimeInterval? = nil
     ) async throws -> [String: Any] {
         var request = try makeRequest(path: path, method: method, authorized: authorized)
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("application/json", forHTTPHeaderField: "accept")
         if let body {
             request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "content-type")

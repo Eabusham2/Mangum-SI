@@ -18,7 +18,8 @@ from .mini_connected_nap_final import (MiniConnectedNapEvaluationNotImproved, _e
     _require_positive_evaluation)
 from .mini_connected_nap_transfer import _issued_full_learner, prepare_mini_connected_nap_dream
 from .nap import _nap_attention_rows, _sha, _utf8_count
-from .unlearning_fence import source_blocked
+from .unlearning_fence import require_brain_source_fence, source_blocked
+from .unlearning_replay import literal_span_matcher
 
 
 @contextmanager
@@ -32,6 +33,7 @@ def _selected_contexts(brain, mount, hosts, root_sha, operation_id, stopped):
             or conversation is not None and not is_mini_connected_digest(conversation_sha)):
         raise ValueError("Connected Mini Nap source needs its actual selected attention and conversation")
     digest = sha256(b"omni-mini-connected-nap-practice-source-1\0")
+    allows = literal_span_matcher(brain, require_brain_source_fence(brain), cancelled=stopped)
     digest.update(json.dumps((brain.brain_id, root_sha, conversation_sha, epoch), separators=(",", ":")).encode("utf-8"))
     with ExitStack() as retained:
         texts, proofs, seen = [], [], set()
@@ -46,7 +48,7 @@ def _selected_contexts(brain, mount, hosts, root_sha, operation_id, stopped):
                         continue  # Stock retained human context eligibility.
                     fingerprint = _sha(text)
                     if fingerprint in seen or source_blocked(brain, logical_ids=(str(key),), hashes=(fingerprint,),
-                            turn_ids=(str(row.get("turn_id", "")),)):
+                            turn_ids=(str(row.get("turn_id", "")),)) or allows is not None and not allows(text):
                         continue
                     witness = ledger.entry_reference("message", identifier)
                     if (witness is None or witness["sourceRef"] != key or witness["attentionEpoch"] != epoch

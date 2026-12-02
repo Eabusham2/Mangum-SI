@@ -254,6 +254,13 @@ refinement pass when the first comparison isn't decisive. Best Work can use
 more time and memory and does not guarantee a correct answer. Change the
 setting between replies.
 
+With **Acceleration** on, eligible Best Work branches can run together.
+On a qualified dedicated NVIDIA CUDA or AMD ROCm device, RCC admits the
+number of private streams that fit, then starts waiting branches as streams
+free up. The ROCm path also charges the reviewed runtime's BLAS workspaces.
+Shared or unqualified devices keep their existing scheduling path. Private
+forwards still have to match the original results and win the timing comparison.
+
 An independent helper or a typed learning job can return its real submission
 receipt to the current reply. A selected asynchronous native self-fork can also
 return its queue receipt, including in an inherited reply. Omni saves the reply,
@@ -273,19 +280,27 @@ also ends it. Neither the drafts nor the control train a separate model.
 **Active mode** allows a loaded brain to work while you are not messaging it.
 It can pursue activity within its tool permissions and resource allocation.
 Each enabled brain has its own activity; an unloaded brain waits for Load.
-Connected Mini uses Active Mode to catch up on saved chat replay when Online
-Learning is on. Once the queue is empty, it can rehearse eligible memories
+Connected Mini uses Active Mode to catch up on saved chat replay. Once the
+queue is empty, it can rehearse eligible memories
 from the current attention. It can speak when its learned action policy
 chooses to speak from an already rehearsed memory. There is no hidden prompt,
 and only completed speech is added to chat. It can also propose calculator
 and offline conversion actions. The normal tool permission and approval rules
 still apply.
-With Online Learning on, Connected Mini can also learn from a successful
+Connected Mini can also learn from a successful
 calculator, offline conversion, or clock result that the original reply actually used.
 It does not run the tool again or learn a late or unpaired result.
 
 **Fresh attention** in Settings clears supported transient attention while
 preserving learned state and visible conversation history.
+
+Ordinary chat learning stays enabled for saved brains. Resource safeguards
+and Stop still apply. Basic also has a small, additive query adapter in its
+final attention layer. During a reply, short causal blocks of the existing
+key/value history train temporary query weights; the keys and values are not
+changed. Existing chat replay can update the saved low-rank adapter alongside
+the ordinary packed learning path. This does not replace Basic's learning or
+discard context.
 
 ### Answer questions and approve actions
 
@@ -312,21 +327,116 @@ and its original content checks; it does not replace previous learning receipts.
 
 ### Autonomous practice
 
-A loaded brain can choose whole-task practice during its existing autonomous
-activity. It works on private file/data jobs, checks the actual finished files,
+A loaded Basic, Standard, Ultra, or eligible Mini brain can choose
+whole-task practice during its existing autonomous activity. It works on private file/data jobs, checks the actual finished files,
 rewrites successful attempts into reusable plans, and tests those plans again
 in a fresh workspace. This needs no new button, manual grading, or task setup.
-The initial task families cover JSON ledger processing and CSV repair.
+The default tasks cover JSON ledger processing, CSV repair, and writing a
+Markdown handover from actual status files. A launch owner can also supply
+independent tasks for private text files. The verifier checks finished files;
+it never runs code produced by the brain.
+
+To use your own tasks, keep a private JSON pack outside the brain directory
+and any filesystem roots you grant the brain. Set
+`OMNI_OWNER_PRACTICE_PACK_PATH` to its absolute, non-symlink path and
+`OMNI_OWNER_PRACTICE_PACK` to `brain-id:file-sha256` in Studio's launch
+environment. For that brain the pack replaces the default task mix. The file
+uses `{"format":"omni-owner-practice-pack","version":1,"families":[...]}`.
+Each family has an `id` beginning with `owner-`, one `training` case, and
+two distinct `holdouts`. Each case contains a public `instruction`,
+an `inputs` filename-to-text map, an `expectedOutputs` filename-to-text
+map, and optionally `initialOutputs` for files the task should fix. Files
+can also come from a version 2 pack: in those maps, replace any text value
+with `{"path":"fixtures/note.txt","bytes":123,"sha256":"<exact SHA-256>"}`.
+Paths are relative to the pack's folder, and files must be small UTF-8
+documents outside the brain's writable storage. Studio checks their bytes
+and freezes a copy for practice; the brain gets no access to those paths.
+The verifier matches files exactly by default. To let a job write an output in several steps,
+list its filename in `chunkedOutputs`. The brain can append to those declared
+files in its private workspace, up to 4 KiB per file. For a cleanup task, list
+obsolete filenames in `absentOutputs` and provide their starting contents in
+`initialOutputs`. They cannot also be inputs or expected outputs. For a
+cleanup-only task, set `expectedOutputs` to `{}`. The verifier checks that the
+brain actually removed each stale fixture and that it is absent in the final
+workspace. To preserve an exact file in a new location, add a
+`copyOutputs` map from destination to declared input or obsolete fixture,
+such as `{"archive/report.txt":"incoming/report.txt"}`. Those destinations
+must be copied from the specified source and don't need entries in
+`expectedOutputs`. A task can copy an obsolete file first and then remove
+its old location. To allow equivalent written results, add an
+`outputComparisons` map from filename to one of these modes:
+
+- `json-value`: ignores JSON formatting and object key order. Array order,
+  data types, and exact numeric values still matter.
+- `toml-value`: verifies a TOML configuration without running it. Table order,
+  comments, and equivalent formatting can differ. Key names, array order,
+  value types, and exact finite numbers must match.
+- `xml-tree`: compares XML element and attribute names by namespace, ignoring
+  prefix names, attribute order, and comments. Child order, attribute values,
+  and all text including whitespace must match. This checks the tree, not a
+  schema. Use exact matching if markup details matter. Files must be UTF-8;
+  document types and processing instructions are rejected.
+- `csv-row-multiset`: keeps the header and column order; record order and
+  equivalent CSV quoting can differ. Duplicate record counts still matter.
+- `text-line-multiset`: compares unordered lines, ignoring CRLF versus LF
+  and an optional final newline. Line text and duplicate counts still matter.
+- `text-checks`: verifies literal text rules without prescribing a single
+  layout or wording. Put a JSON string with a `checks` array in
+  `expectedOutputs`. Use `contains` or `not-contains` with `text`, `ordered`
+  with `texts` in the required order, `occurrences` with `text` and inclusive
+  `min` and `max` counts, or `contains-input` with the name of a declared
+  `source` file. CRLF and LF are treated alike. These checks use literal text,
+  not executable code or a model grader.
+- `json-checks`: checks the produced JSON against a private list of rules
+  instead of one fixed answer. Put a JSON string with a `checks` array in
+  `expectedOutputs` for that file. A rule addresses a `path` (object keys or
+  zero-based array indexes; `[]` is the whole document). Supported operations
+  are `exists`, `missing`, `equals` with a `value`, `type` with a JSON type,
+  `number-between` and `length-between` with inclusive `min` and `max`,
+  `unique` for array items, and `equals-input` with a declared input
+  `source` filename and `inputPath`. Use `equals-input-reduction` when
+  the expected value is computed from an input array: provide `source`,
+  `inputPath`, `reduction` (`count`, `sum`, `min`, or `max`), and
+  `itemPath` (the number inside each row, or `[]` for whole items and for
+  `count`). Numeric results are checked exactly. All rules must pass.
+  These are data checks; they cannot run a program or access other files.
+
+  For example, `{"checks":[{"path":["recordId"],"op":"equals-input","source":"notes.json","inputPath":["id"]}]}`
+  requires the output's `recordId` to match the input's `id`.
+
+Use small files. Paths may include up to two declared folders, such as
+`reports/final/summary.txt`. The runner creates only the folders named by the
+task's input and output paths and rejects other entries. Holdouts cannot reuse
+training fixtures.
+The worker freezes the pack for the evaluation, and refuses any edit that
+doesn't match the launch pin. The isolated acting model doesn't receive the
+expected files; private verification records retain the frozen case.
 
 Verified outcomes can teach the existing decision weights across the whole
 attempt, including earlier inspection and planning choices. No critic, new
 neural component, or separate deployed model is added. Ordinary chat, learning,
 Nap, and source-code improvement keep their existing paths.
 
-Practice has no access to your files, network, shell, or accounts. It respects
-RCC and existing Self-improvement permissions. Independent held-out jobs and
+During a practice task the brain can read only that attempt's private copies
+and cannot access your original files, network, shell, or accounts. It respects
+RCC and existing Self-improvement permissions. Exact sources excluded by
+Forgetting cannot be reused through practice, including decoded JSON, TOML,
+or CSV values, TOML comments, and known deleted spans embedded in longer
+practice text. Private negative rules can still require those spans to stay
+out of the result. Practice material also cannot reuse text or decoded file
+values from the registered evaluation. If exclusions change
+while a practice run is in progress, the stale attempts cannot teach the brain.
+Independent held-out jobs and
 retention checks gate promotion; failed or interrupted attempts do not count as
-completed jobs. Existing run cards provide Stop and rollback. Passing these
+completed jobs. Standalone Mini requires its original CPU-resident decision
+projections and an unchanged saved brain. With Auto or Full permission, its
+verified candidate can install after the practice task releases the brain.
+Connected Mini practices using its full joined policy on a private copy. Each
+candidate may update decision projections in one original region, leaving other
+regions and connections unchanged. A passing candidate needs registered retention
+checks as well as better independent task outcomes. Auto or Full permission can
+install that proved candidate when the practice task releases the writer; other
+eligible candidates wait for review. Existing run cards provide Stop and rollback. Passing these
 bounded checks does not guarantee better performance on every real-world task.
 
 ### Nap
@@ -419,8 +529,27 @@ Forgotten source identities are excluded from automatic history/replay learning.
 If you answer No, the chat remains visible but identified forgotten material is
 still excluded from model-facing reuse. Uncertain records and untraceable old
 latent replay are withheld from automatic reuse rather than silently deleted;
-new post-boundary experiences can still be learned. Stale saved states cannot
-restore the old learning sources. Interrupted cleanup stays blocked instead of
+new post-boundary experiences can still be learned. An exact copy of an excluded
+latent replay vector stays out of automatic learning even if stored again under
+a newer sequence number. Queued conversation replay also excludes known literal
+forgotten spans embedded in newer messages, without deleting those messages.
+Model-facing history also withholds known exact copies in messages, tool
+evidence, and traces. Completed tool results are checked before automatic
+learning, even when they have a new ID. Refusals in the ordinary learning queue
+keep the evidence saved without replaying the tool or blocking later eligible
+jobs.
+Nap skips such saved rehearsal inputs and refuses explicitly supplied material
+or registered development data that fails the same check.
+Evolution checks direct text and selected retained training text before it
+trains a candidate. If the bounded scan cannot finish, it refuses the material.
+On the same installation, Recovery Points and `.omni` imports cannot bypass
+a known forgetting policy by restoring an older state or assigning a new ID.
+Portable preparation also rechecks any forgetting policy already known at
+its destination before publishing or resuming an import.
+Later forgetting requests preserve earlier
+inherited replay exclusions. When importing replay from a retained parent,
+Studio checks its saved cutoff before admitting newer entries.
+Interrupted cleanup stays blocked instead of
 silently reusing them and may require explicit cleanup recovery.
 
 Original files, vaults, other brains and external backups are not deleted.
@@ -524,6 +653,13 @@ active context.
 Architecture and resource allocation are separate choices:
 
 - **Mini** offers 0.10, 0.30 (default), and 0.55 BPW LittleBit presets for packed weights. BPW is not the size of the saved brain or the RAM needed to train or run it. Mini keeps its learned state on CPU and uses the primary storage pool. With Acceleration on, eligible chat work can use compatible Metal on macOS, NVIDIA CUDA on supported Windows and Linux devices (including RTX Spark on Windows ARM64), and compatible Vulkan GPUs on Windows and Linux. A compatible ROCm, XPU, NPU, TPU, or LPU runtime can also provide acceleration. Auto considers eligible devices within the existing allocations; you can also select an available device in those controls. Omni keeps CPU execution where a device is unavailable, changes the result, or is slower.
+  Supported Mini configurations can use selected spill drives for cold context pages without moving the saved brain or learning. When both primary and external drives are selected, retained pages prefer external space so checkpoints have room on the primary drive. When a merged Mini uses selected spill drives, each region's new attention cache uses its own approved paging budget. A merged Mini card lists the verified presets of its retained regions, for example **Mini · 0.10 / 0.55 BPW**. These are the original presets, not a combined BPW or a measurement of the added bridge tensors.
+
+  You can choose spill drives for a new Mini in the Merge dialog. Studio asks for a new selection; it doesn't inherit a parent's drive permissions. The merge itself still needs enough RAM and primary disk space. The selected drives are available for eligible cold context pages after loading the merged brain.
+
+  On a merged Mini, **Advanced execution → Mini regional projections** lets you choose one detected compatible accelerator and then assign specific original regions to it. Selecting a device alone keeps every region on CPU until you assign it. You can also assign distinct regions to two or more enabled, dedicated NVIDIA GPUs. Apply the assignments before loading. With Acceleration on, available GPUs can qualify for ordinary text Chat even if another selected GPU is missing or busy. Regions assigned to unavailable devices stay on CPU; Studio doesn't move them to another GPU. Parallel Best Work needs at least two qualified lanes. Each admitted branch borrows a different GPU for its assigned regions; excess branches continue through the normal scheduler. Other regions, shared connections, and saved state stay on CPU. Best Work uses these GPUs only when the device programs are already warm and the complete results match and beat the available CPU paths.
+
+  You can keep **Automatically increase RAM** and spill drives selected alongside regional projections. Accelerators use the current RAM grant and don't change those settings. Cold context pages stay on the approved drive and attention runs on CPU. Resume can reuse a matching tested projection plan in the same running worker, including plans for a CUDA group. If the worker or cache layout changed, the saved turn resumes on CPU.
 - **Basic** uses plain ternary connections with shared scales, without
   per-contact strength or resistance streams. Groups of 128 values use a
   203-bit radix-3 code and a shared FP16 scale, with padding and other state
@@ -653,8 +789,24 @@ Merging combines native state and history; it does not guarantee better answers.
 
 Original and already-merged Mini brains can be combined when they do not share
 retained regions. Studio checks that each original Mini has no pending reply,
-learning, or active attention state it cannot carry into the new brain. Saved
-conversation history is retained, and neither parent is changed.
+learning, or active attention state it cannot carry into the new brain. A mixed
+merge can carry over a finished turn's saved text context when the original
+tokens and their boundaries are intact and fit the merged window. Studio
+refuses the merge if it would drop context. Saved conversation history is
+retained separately, and neither parent is changed. Pending reviewed MCP App
+text can retain its original replay scope and source attribution when verified.
+Merge does not rerun the app action or give the merged brain permission to use it.
+Eligible detached afterimages keep their original bytes, region, and clock
+through a mixed or nested merge. They are retained as saved state, not activated
+in the merged reply. Studio still refuses active sensory state or linked
+afterimages it cannot preserve.
+Reopening a Connected Mini can restore sensory vectors saved by the current
+checkpoint format. Older saves that recorded only a slot count cannot recover
+those vectors. **Fresh Attention** clears the selected resident vectors.
+In the Mini merge review, turn on **Allow automatic RAM budget increases**
+to let Studio raise the working allowance when necessary. The saved starting
+percentage and retained geometry stay the same. Mini merge still needs enough
+measured system RAM and primary storage to finish safely.
 
 Basic merges retain and interconnect learned regions inside one brain, with
 shared chat and imagination—not a separate model for each modality. Exact

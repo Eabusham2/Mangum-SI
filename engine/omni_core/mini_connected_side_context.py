@@ -18,7 +18,7 @@ from .mini_connected_sources import _check, _record
 from .mini_creation_origin import _owned_file
 from .persistence import atomic_write_json
 from .recent_token_activity import RecentTokenActivity, token_hash
-from .side_chat import TURN_ID, _owned_rows, finished_turn, require_side_owner
+from .side_chat import TURN_ID, _owned_rows, finished_turn, mini_side_context_span_id, require_side_owner
 from .unlearning_fence import reject_source, require_snapshot_source_fence
 
 
@@ -96,7 +96,7 @@ def _plan(brain, child_id, rows):
     for row in rows:
         # The stock ID could exceed a format-9 afterimage on a long turn ID.
         # Hash the typed, exact source identity, not its text or array position.
-        identity = "side:" + sha256((child_id + "\0" + row["id"]).encode("utf-8")).hexdigest()
+        identity = mini_side_context_span_id(child_id, row["id"])
         if identity in seen:
             if seen[identity] != row["tokens"]:
                 raise ValueError("Connected Mini side-context source already has different selected tokens")

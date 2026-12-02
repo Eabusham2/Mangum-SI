@@ -274,13 +274,15 @@ class ConnectedMiniNapTeacher:
         from .nap_development import _protected, _record, _rows
         from .offload import NeuralStateResourcePause
         from .registered_geometry_holdouts import _registered_file
-        from .unlearning_fence import reject_source
+        from .unlearning_fence import reject_source, require_brain_source_fence
+        from .unlearning_replay import literal_span_matcher
 
         lifetime = self._lifetime
         if lifetime.training_hashes is None:
             raise ValueError("Registered Connected Mini evaluation needs the actual objective text capture")
         with self._read():
             brain = lifetime.brain
+            allows = literal_span_matcher(brain, require_brain_source_fence(brain), cancelled=lifetime.stopped)
             payer, request = brain.resource_policy, lifetime.mount.request
             lifetime.require_parent(verify_parameters=True)
             with _open_nap_evidence(request.storage, brain.brain_id, payer, expected_root_sha256=lifetime.root_sha256,
@@ -317,6 +319,8 @@ class ConnectedMiniNapTeacher:
                                 if fingerprint in seen or fingerprint in lifetime.training_hashes:
                                     raise ValueError("Connected Mini registered token data duplicates or overlaps its actual training")
                                 reject_source(brain, hashes=(fingerprint,))
+                                if allows is not None and not allows(text):
+                                    raise ValueError("Connected Mini registered evidence is excluded by an active forgetting request")
                                 seen.add(fingerprint)
                                 left, a_tokens = _registered_token_record(original, text, before, check)
                                 right, b_tokens = _registered_token_record(teacher, text, after, check)

@@ -64,6 +64,20 @@ def _reads(path):
     return {key: raw[start + value["data_offsets"][0]:start + value["data_offsets"][1]] for key, value in header.items()}, json.loads(meta["owners"])
 
 
+def _empty_selected_conversation(engine, owner, receipt):
+    from omni_core.conversation_ledger import NeuralConversationLedger
+
+    path = engine / receipt["path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ledger = NeuralConversationLedger(path, owner)
+    try:
+        ledger.connection.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        ledger.close()
+    raw = path.read_bytes()
+    receipt.update(bytes=len(raw), sha256=_sha(raw))
+
+
 def _fixture(tmp_path):
     left = _layout("left-graph", [("leaf-a", 16), ("leaf-b", 24)])
     right = _layout("right-graph", [("leaf-c", 20), ("leaf-d", 28)])
@@ -451,6 +465,8 @@ def test_nested_router_frontier_keeps_original_population_plan_and_current_regio
 
 
 def test_nested_empty_application_gate_checks_actual_sqlite_rows_without_reading_live_replay(tmp_path):
+    from contextlib import closing
+    import gc
     import sqlite3
     from omni_core.conversation_ledger import NeuralConversationLedger
     from omni_core.mini_connected_merge_sources import require_nested_mini_empty_application
@@ -467,24 +483,22 @@ def test_nested_empty_application_gate_checks_actual_sqlite_rows_without_reading
     DurableReplayBuffer(paths["replay"], policy); PagedWorkingMemory(paths["working"], policy)
 
     def refresh(role):
-        db = sqlite3.connect(paths[role])
-        try:
+        gc.collect()
+        with closing(sqlite3.connect(paths[role])) as db:
             db.execute("PRAGMA journal_mode=DELETE")
-        finally:
-            db.close()
         raw = paths[role].read_bytes()
         state[role].update(bytes=len(raw), sha256=_sha(raw))
 
     for role in paths:
         refresh(role)
     assert require_nested_mini_empty_application(engine, original, policy=policy) == 0
-    with sqlite3.connect(paths["conversation"]) as db:
+    with closing(sqlite3.connect(paths["conversation"])) as db, db:
         db.execute(QUEUE)
         db.execute("INSERT INTO mini_connected_replay_queue VALUES(1,?)", (json.dumps({"brainId": architecture["graphId"],
             "version": 1, "completed": [_sha("original completed job")], "pending": [], "trainingSteps": 7}, sort_keys=True, separators=(",", ":")),))
     refresh("conversation")
     assert require_nested_mini_empty_application(engine, original, policy=policy) == 7
-    with sqlite3.connect(paths["replay"]) as db:
+    with closing(sqlite3.connect(paths["replay"])) as db, db:
         db.execute("INSERT INTO replay(created_at,sha256,dtype,shape_json,payload) VALUES(?,?,?,?,?)",
             (100.0, _sha("original"), "float32", "[2]", b"unparsed"))
     refresh("replay")
@@ -516,6 +530,9 @@ def test_nested_idle_queue_preserves_training_count_without_minting_local_histor
 
 
 def _dialogue_fixture(tmp_path, case):
+    from contextlib import closing
+    import gc
+    import sqlite3
     from omni_core.conversation_ledger import NeuralConversationLedger
     from omni_core.mini_connected_controller_state import _DDL, _json
     from omni_core.mini_connected_merge_sources import plan_mini_connected_flatten
@@ -535,11 +552,18 @@ def _dialogue_fixture(tmp_path, case):
         span = {"tokenCount": len(tokens), "afterimageId": "unknown/afterimage" if case == "afterimage" and index == 0 else ""}
         if case == "duplicate-side" or case == "side" and index == 0:
             span.update(afterimageId="side:" + _sha("original side id"), retainUntilCapacity=True)
+        if index == 0 and case in ("owned-side", "unproved-side", "duplicate-owned-side"):
+            span["afterimageId"] = "side:sidechat-00000001-0002-0003-0004-000000000005:original-turn"
+            if case != "unproved-side":
+                span["retainUntilCapacity"] = True
+        if index == 1 and case == "duplicate-owned-side":
+            span.update(afterimageId="side:" + _sha("sidechat-00000001-0002-0003-0004-000000000005\0original-turn"),
+                retainUntilCapacity=True)
         activity = RecentTokenActivity([span]).metadata(tokens)
         context = {"tokenCount": 7, "tokenHash": _sha("original prompt diagnostics " + owner), "updatedAt": timestamp,
             "recentTokenCount": len(tokens), "recentTokenHash": _sha("wrong") if case == "bad-hash" and index == 1 else token_hash(tokens),
             "sensorySlots": int(case == "sensory" and index == 0)}
-        if case == "local-exclusion" and index == 1:
+        if (case == "local-exclusion" and index == 1) or (case == "excluded-opaque" and index == 0):
             book.append("message", [{"id": "blocked", "role": "human", "content": "fixture", "created_at": timestamp}])
             source, = book.connection.execute("SELECT payload_sha256 FROM entries WHERE entry_key='message:blocked'").fetchone()
             with book.connection as db:
@@ -549,11 +573,56 @@ def _dialogue_fixture(tmp_path, case):
                 db.execute(_DDL)
                 db.execute("INSERT INTO mini_connected_controller_state VALUES (1,1,?,?,?,?,?,?)",
                     (owner, capacity, index + 3, struct.pack("<5H", *tokens), _json(activity), _json(context)))
+            if case in {"app", "app-clock"} and index == 1:
+                from omni_core.app_observation import HEAD_FORMAT
+                from omni_core.mini_connected_app_observation import _DDL as APP_DDL
+
+                app_state = {"version": 1, "brainId": owner, "attentionEpoch": 0, "experienceCount": 1,
+                    "head": {"format": HEAD_FORMAT, "version": 1, "streamId": "original-app-stream", "ordinal": 1,
+                        "recordSha256": "a" * 64, "dataSha256": "b" * 64, "previousSha256": "0" * 64,
+                        "baseFrontierSha256": "0" * 64, "disposition": "observe", "state": "observed", "committedAt": timestamp,
+                        "learning": {"kind": "experience", "source": "mcp-app", "steps": 0, "sourceLabel": "reviewed-mcp-app:fixture/artifact",
+                            "experienceCountBefore": 0, "experienceCountAfter": 1, "assemblyId": "c" * 24, "afterimageId": "",
+                            "textSha256": "d" * 64, "textBytes": 8}},
+                    "regionalAdmissions": [{"regionId": f"mini-region-{i}", "assemblyId": f"mini-region-{i}/" + key * 24}
+                        for i, key in enumerate("ce")]}
+                with book.connection as db:
+                    db.execute(APP_DDL)
+                    db.execute("INSERT INTO mini_connected_app_observation VALUES(1,?)", (_json(app_state),))
             book.connection.execute("PRAGMA journal_mode=DELETE")
         finally:
             book.close()
         raw = path.read_bytes()
         state["conversation"].update(bytes=len(raw), sha256=_sha(raw))
+        if case in {"app-clock", "excluded-opaque"}:
+            from omni_core.offload import PagedWorkingMemory
+            working_path = engine / state["working"]["path"]
+            working = PagedWorkingMemory(working_path, policy)
+            if index == 1:
+                now = [40.0]
+                working.bind_activity_clock(lambda: now[0], checkpoint_wall_at=1_000.0)
+                now[0] = 12.0
+                working.append(torch.arange(48, dtype=torch.float32), {"id": "a" * 32,
+                    "assemblyId": "mini-region-1/" + "b" * 24, "source": "live-image", "salience": 0.45,
+                    "rehearsals": 2, "enteredAt": timestamp, "lastActiveAt": timestamp})
+            gc.collect()  # Release closed transactions' unreachable sqlite handles before sealing.
+            with closing(sqlite3.connect(working_path)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+            selected = working_path.read_bytes()
+            state["working"].update(bytes=len(selected), sha256=_sha(selected))
+            original[working_path] = _sha(selected)
+        if case == "excluded-opaque":
+            from omni_core.offload import DurableReplayBuffer
+            replay_path = engine / state["replay"]["path"]
+            replay = DurableReplayBuffer(replay_path, policy)
+            if index == 1:
+                replay.append(torch.arange(48, dtype=torch.float32))
+            gc.collect()
+            with closing(sqlite3.connect(replay_path)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+            selected = replay_path.read_bytes()
+            state["replay"].update(bytes=len(selected), sha256=_sha(selected))
+            original[replay_path] = _sha(selected)
         source = _approved_parent(arch, bank, str(index + 1), extra={"applicationState": state})
         (engine / "brain.json").write_bytes(source[1])
         paths[owner], original[path] = engine, _sha(raw)
@@ -564,7 +633,7 @@ def _dialogue_fixture(tmp_path, case):
     return target, policy, plan, paths, tuple(caps), original, list(reversed(values))
 
 
-@pytest.mark.parametrize("case", ["valid", "side"])
+@pytest.mark.parametrize("case", ["valid", "side", "owned-side"])
 def test_nested_dialogue_keeps_both_exact_live_token_windows_without_using_history(tmp_path, case):
     from omni_core.mini_connected_application_state import _open_application_stores, _open_mini_connected_genesis_stores, save_application_state
     from omni_core.mini_connected_merge_dialogue import adopt_nested_mini_dialogue, verify_nested_mini_dialogue
@@ -584,6 +653,9 @@ def test_nested_dialogue_keeps_both_exact_live_token_windows_without_using_histo
         expected_spans = [{"afterimageId": "", "tokenCount": 5}, {"afterimageId": "", "tokenCount": 5}]
         if case == "side":
             expected_spans[-1].update(afterimageId="side:" + _sha("original side id"), retainUntilCapacity=True)
+        if case == "owned-side":
+            expected_spans[-1].update(afterimageId="side:" + _sha("sidechat-00000001-0002-0003-0004-000000000005\0original-turn"),
+                retainUntilCapacity=True)
         assert json.loads(spans)["spans"] == expected_spans
         assert json.loads(context) == {"tokenCount": 10, "tokenHash": token_hash(first + second), "recentTokenCount": 10,
             "recentTokenHash": token_hash(first + second), "sensorySlots": 0, "updatedAt": "2026-11-25T12:03:02Z"}
@@ -599,7 +671,8 @@ def test_nested_dialogue_keeps_both_exact_live_token_windows_without_using_histo
 
 
 @pytest.mark.parametrize(("case", "error"), [("overflow", "live.*tokens|window"), ("afterimage", "afterimage"),
-    ("sensory", "sensory"), ("bad-hash", "context bindings"), ("local-exclusion", "exclusion"), ("duplicate-side", "ambiguous.*side")])
+    ("sensory", "sensory"), ("bad-hash", "context bindings"), ("local-exclusion", "exclusion"), ("duplicate-side", "ambiguous.*side"),
+    ("unproved-side", "afterimage"), ("duplicate-owned-side", "ambiguous.*side")])
 def test_nested_dialogue_refuses_lossy_or_unproved_source_windows(tmp_path, case, error):
     from omni_core.conversation_ledger import NeuralConversationLedger
     from omni_core.mini_connected_merge_dialogue import adopt_nested_mini_dialogue
@@ -615,7 +688,95 @@ def test_nested_dialogue_refuses_lossy_or_unproved_source_windows(tmp_path, case
     assert all(_sha(path.read_bytes()) == digest for path, digest in original.items())
 
 
+def test_nested_app_observation_and_clocked_working_page_survive_together_without_a_live_frontier(tmp_path):
+    from contextlib import closing
+    import gc
+    import sqlite3
+    from omni_core.conversation_ledger import NeuralConversationLedger
+    from omni_core.mini_connected_application_state import _open_application_stores, _open_mini_connected_genesis_stores, save_application_state
+    from omni_core.mini_connected_merge_dialogue import adopt_nested_mini_dialogue
+    from omni_core.mini_connected_merge_sources import plan_mini_connected_flatten
+    from omni_core.mini_connected_merge_working import adopt_nested_mini_cold_working, verify_nested_mini_cold_working
+    from omni_core.offload import PagedWorkingMemory
+
+    engine, policy, plan, paths, caps, original, _ = _dialogue_fixture(tmp_path, "app-clock")
+    right = plan.parents[1]
+    parent_book = paths[right.brain_id] / right.application_state["conversation"]["path"]
+    with closing(sqlite3.connect(parent_book.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        expected, = db.execute("SELECT payload FROM mini_connected_app_observation").fetchone()
+    scratch = engine / ".mini-assembly-fixture"
+    scratch.mkdir()
+    with _open_mini_connected_genesis_stores(engine.parent, scratch / "app", policy) as stores:
+        book = stores.conversation_ledger
+        assert adopt_nested_mini_dialogue(book, plan, paths, caps, policy=policy)["tokens"] == 10
+        from omni_core.mini_connected_merge_app import stage_nested_mini_app_observations, verify_nested_mini_app_observations
+
+        proof = stage_nested_mini_app_observations(book, plan, paths, policy=policy)
+        working_proof = adopt_nested_mini_cold_working(stores.paged_working_memory, plan, paths, 4, policy=policy)
+        assert working_proof["rows"] == 1 and working_proof["clockBound"] is True
+        assert proof["rows"] == 1
+        assert book.connection.execute("SELECT source_graph_id,source_root_sha256,payload FROM mini_connected_inherited_app_observations").fetchone() == (
+            "right-graph", right.root_sha256, expected)
+        assert book.connection.execute("SELECT 1 FROM sqlite_schema WHERE name='mini_connected_app_observation'").fetchone() is None
+        selected = save_application_state(engine, stores, policy, None)
+    verify_nested_mini_app_observations(engine, plan.architecture, selected["conversation"], proof, policy=policy)
+    verify_nested_mini_cold_working(engine, plan.architecture["graphId"], selected["working"], 88, 4, working_proof, policy=policy)
+    with _open_application_stores(engine, scratch / "reopen", policy, selected) as reopened:
+        assert reopened.conversation_ledger.connection.execute("SELECT payload FROM mini_connected_inherited_app_observations").fetchone() == (expected,)
+    with pytest.raises(ValueError, match="exact passive App observations"):
+        verify_nested_mini_app_observations(engine, plan.architecture, selected["conversation"], {**proof, "rows": 0}, policy=policy)
+
+    later = _layout("later-graph", [("leaf-e", 16), ("leaf-f", 24)])
+    new_source = tmp_path / later["graphId"] / "engine"
+    bank = _bank(new_source, later, 4, 2)
+    saved = json.loads(_approved_parent(later, bank, "4")[1])["applicationState"]
+    later_book = new_source / saved["conversation"]["path"]
+    later_book.parent.mkdir(parents=True)
+    ledger = NeuralConversationLedger(later_book, later["graphId"])
+    ledger.connection.execute("PRAGMA journal_mode=DELETE")
+    ledger.close()
+    saved["conversation"].update(bytes=later_book.stat().st_size, sha256=_sha(later_book.read_bytes()))
+    later_working = new_source / saved["working"]["path"]
+    PagedWorkingMemory(later_working, policy)
+    gc.collect()
+    with closing(sqlite3.connect(later_working)) as db:
+        db.execute("PRAGMA journal_mode=DELETE")
+    saved["working"].update(bytes=later_working.stat().st_size, sha256=_sha(later_working.read_bytes()))
+    later_input = _approved_parent(later, bank, "4", extra={"applicationState": saved})
+    (new_source / "brain.json").write_bytes(later_input[1])
+    original_bank = {**plan.parents[0].selected_bank, "descriptorSha256": plan.architecture["sha256"]}
+    merged_input = _approved_parent(plan.architecture, original_bank, "5", extra={"applicationState": selected})
+    (engine / "brain.json").write_bytes(merged_input[1])
+    remerge = plan_mini_connected_flatten("future-graph", (later_input, merged_input))
+    scope = next(group for group in remerge.architecture["inheritedModalitySelectors"] if group["sourceGraphId"] == "right-graph")
+    assert scope["firstRegion"] == 4
+    future_storage = tmp_path / "future-graph"
+    future_engine = future_storage / "engine"
+    future_scratch = future_engine / ".mini-assembly-fixture"
+    future_scratch.mkdir(parents=True)
+    with _open_mini_connected_genesis_stores(future_storage, future_scratch / "application", policy) as stores:
+        next_book = stores.conversation_ledger
+        original_sources = {"later-graph": new_source, "target-graph": engine}
+        assert stage_nested_mini_app_observations(next_book, remerge, original_sources, policy=policy) == proof
+        assert next_book.connection.execute("SELECT payload FROM mini_connected_inherited_app_observations").fetchone() == (expected,)
+        next_working = adopt_nested_mini_cold_working(stores.paged_working_memory, remerge, original_sources, 4, policy=policy)
+        assert next_working["rows"] == 1 and next_working["clockBound"] is True
+        combined = save_application_state(future_engine, stores, policy, None)
+    verify_nested_mini_app_observations(future_engine, remerge.architecture, combined["conversation"], proof, policy=policy)
+    verify_nested_mini_cold_working(future_engine, "future-graph", combined["working"], 128, 6, next_working, policy=policy)
+    with _open_application_stores(future_engine, future_engine / ".reopen", policy, combined) as reopened:
+        assert reopened.conversation_ledger.connection.execute(
+            "SELECT payload FROM mini_connected_inherited_app_observations").fetchone() == (expected,)
+        with closing(sqlite3.connect(reopened.paged_working_memory.path)) as db:
+            assembly, metadata, payload = db.execute("SELECT assembly_id,metadata_json,payload FROM working_pages").fetchone()
+        assert assembly == "mini-region-5/" + "b" * 24
+        assert json.loads(metadata)["activityUpdatedAt"] == -28.0
+        assert struct.unpack("<128f", payload) == (0.,) * 80 + tuple(map(float, range(48)))
+    assert all(_sha(path.read_bytes()) == digest for path, digest in original.items())
+
+
 def test_nested_latent_replay_embeds_only_exact_parent_features_and_keeps_original_rows(tmp_path):
+    import gc
     import sqlite3
     from omni_core.mini_connected_merge_sources import plan_mini_connected_flatten
     from omni_core import mini_connected_merge_replay as module
@@ -628,10 +789,12 @@ def test_nested_latent_replay_embeds_only_exact_parent_features_and_keeps_origin
         width = descriptor["shape"]["dModel"]
         locations[owner] = engine
         state = json.loads(_approved_parent(descriptor, bank, str(index + 1))[1])["applicationState"]
+        _empty_selected_conversation(engine, owner, state["conversation"])
         selected = engine / state["replay"]["path"]
         replay = DurableReplayBuffer(selected, policy)
         tensor = torch.arange(width, dtype=torch.float32) * float(index + 1)
         replay.append(tensor)
+        gc.collect()
         db = sqlite3.connect(selected)
         try: db.execute("PRAGMA journal_mode=DELETE")
         finally: db.close()
@@ -651,7 +814,9 @@ def test_nested_latent_replay_embeds_only_exact_parent_features_and_keeps_origin
         module.adopt_nested_mini_latent_replay(destination, plan, locations, policy=policy)
 
 
-def test_nested_cold_working_page_preserves_wall_age_and_rebinds_region_identity(tmp_path):
+@pytest.mark.parametrize("clock_bound", [False, True])
+def test_nested_cold_working_page_preserves_wall_age_and_rebinds_region_identity(tmp_path, clock_bound):
+    import gc
     import sqlite3
     from omni_core.mini_connected_merge_sources import plan_mini_connected_flatten
     from omni_core import mini_connected_merge_working as module
@@ -662,12 +827,18 @@ def test_nested_cold_working_page_preserves_wall_age_and_rebinds_region_identity
     for index, (engine, descriptor, bank) in enumerate(parents):
         owner = descriptor["graphId"]; locations[owner] = engine
         state = json.loads(_approved_parent(descriptor, bank, str(index + 1))[1])["applicationState"]
+        _empty_selected_conversation(engine, owner, state["conversation"])
         selected = engine / state["working"]["path"]
         working = PagedWorkingMemory(selected, policy)
         if index:
+            now = [40.0]
+            if clock_bound:
+                working.bind_activity_clock(lambda: now[0], checkpoint_wall_at=1000.0)
+                now[0] = 12.0
             original_page = working.append(torch.arange(48, dtype=torch.float32), {"id": "a" * 32,
                 "assemblyId": f"mini-region-1/{'b' * 24}", "source": "live-image", "salience": 0.45,
                 "rehearsals": 2, "enteredAt": "2026-10-05T11:00:00Z", "lastActiveAt": "2026-10-05T11:12:00Z"})
+        gc.collect()
         db = sqlite3.connect(selected)
         try:
             db.execute("PRAGMA journal_mode=DELETE")
@@ -689,8 +860,66 @@ def test_nested_cold_working_page_preserves_wall_age_and_rebinds_region_identity
         assert page != original_page and assembly == f"mini-region-3/{'b' * 24}" and updated == original_time
         assert json.loads(metadata)["lastActiveAt"] == "2026-10-05T11:12:00Z"
         assert list(struct.unpack("<" + "f" * 88, payload)) == [0.] * 40 + list(map(float, range(48)))
+        if clock_bound:
+            assert db.execute("SELECT activity_at,wall_at FROM working_activity_clock").fetchone() == (0.0, None)
+            assert json.loads(metadata)["activityUpdatedAt"] == -28.0
+            destination.bind_activity_clock(lambda: 4.0, checkpoint_wall_at=1_900_000_000.0)
+            assert destination._ranking_now() - destination.activity_timestamp(json.loads(metadata), updated) == 32.0
     finally:
         db.close()
+
+
+def test_nested_merge_refuses_opaque_working_and_replay_with_a_local_exclusion_in_another_parent(tmp_path):
+    from omni_core.mini_connected_merge_replay import adopt_nested_mini_latent_replay, require_nested_mini_latent_replay_inputs
+    from omni_core.mini_connected_merge_working import adopt_nested_mini_cold_working, require_nested_mini_working_inputs
+    from omni_core.offload import DurableReplayBuffer, PagedWorkingMemory
+
+    engine, policy, plan, paths, _, originals, _ = _dialogue_fixture(tmp_path, "excluded-opaque")
+    working = PagedWorkingMemory(engine / "working.sqlite3", policy)
+    replay = DurableReplayBuffer(engine / "replay.sqlite3", policy)
+    with pytest.raises(ValueError, match="working-page exclusions"):
+        require_nested_mini_working_inputs(plan, paths, 4, policy=policy)
+    with pytest.raises(ValueError, match="working-page exclusions"):
+        adopt_nested_mini_cold_working(working, plan, paths, 4, policy=policy)
+    with pytest.raises(ValueError, match="latent replay exclusions"):
+        require_nested_mini_latent_replay_inputs(plan, paths, policy=policy)
+    with pytest.raises(ValueError, match="latent replay exclusions"):
+        adopt_nested_mini_latent_replay(replay, plan, paths, policy=policy)
+    assert working.count() == 0 and len(replay) == 0
+    assert all(_sha(path.read_bytes()) == digest for path, digest in originals.items())
+
+
+def test_saved_mini_working_clock_reopens_without_advancing_during_unload(tmp_path):
+    from types import SimpleNamespace
+    from omni_core.activity_clock import ActivityClock
+    from omni_core.mini_connected_application_state import _open_application_stores, _open_mini_connected_genesis_stores, save_application_state
+    from omni_core.mini_connected_working_clock import restore_mini_connected_working_clock
+
+    engine, _, _, _, policy = _fixture(tmp_path)
+    scratch = engine / ".mini-assembly-fixture"
+    scratch.mkdir()
+    coordinate = [1.0]
+    with _open_mini_connected_genesis_stores(engine.parent, scratch / "app", policy) as stores:
+        working = stores.paged_working_memory
+        working.bind_activity_clock(lambda: coordinate[0], checkpoint_wall_at=1000.0)
+        coordinate[0] = 12.0
+        page_id = working.append(torch.ones(4, dtype=torch.float32), {"source": "fixture"})
+        coordinate[0] = 40.0
+        state = save_application_state(engine, stores, policy, None)
+    tick = [1_000_000.0]
+    clock = ActivityClock(7.0, paused=True, clock=lambda: tick[0])
+    with _open_application_stores(engine, scratch / "reopen", policy, state) as stores:
+        working = stores.paged_working_memory
+        brain = SimpleNamespace(paged_working_memory=working, _owned_activity_clock=lambda: clock)
+        restore_mini_connected_working_clock(brain)
+        _, metadata = working.read(page_id, touch=False)
+        assert working._ranking_now() == 40.0 and clock.now() == 7.0
+        assert working.activity_timestamp(metadata, metadata["pagedUpdatedAt"]) == 12.0
+        tick[0] += 86400.0
+        assert working._ranking_now() == 40.0
+        clock.resume()
+        tick[0] += 2.0
+        assert working._ranking_now() == 42.0 and clock.now() == 9.0
 
 
 def test_nested_interrupted_birth_cleans_only_proven_private_outputs(tmp_path):

@@ -87,7 +87,7 @@ async function companionFixture(f: Awaited<ReturnType<typeof fixture>>) {
   const { token, device } = await (await fetch(host + "/v1/pair", { method: "POST",
     headers: { "content-type": "application/json", connection: "close" },
     body: JSON.stringify({ code: pairing.code, deviceName: "Temporary settings fixture" }) })).json();
-  const request = (body?: unknown, brainId = "one", authorized = true) => fetch(`${host}/v1/brains/${brainId}/settings`, {
+  const request = (body?: unknown, brainId = "one", authorized = true, route = "settings") => fetch(`${host}/v1/brains/${brainId}/${route}`, {
     method: body === undefined ? "GET" : "POST", headers: { connection: "close", "content-type": "application/json",
       ...(authorized ? { authorization: `Bearer ${token}` } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) })
@@ -95,7 +95,119 @@ async function companionFixture(f: Awaited<ReturnType<typeof fixture>>) {
   return { gateway, request, device, host };
 }
 
+it("projects saved agent-family policy without refreshing the family and applies edits only after exact local approval", async () => {
+  const f = await fixture();
+  const doc = f.docs.get("one")!, peer = f.docs.get("peer")!;
+  doc.config = { ...doc.config, agentForkEnabled: true, agentMaxConcurrent: 4, agentBranchOverrideEnabled: true };
+  peer.lineage = { rootId: "one", parentId: "one", generation: 1 };
+  const { gateway, request } = await companionFixture(f);
+  const reviews: string[] = [];
+  let decision: "approve" | "decline" | "change-config" = "approve";
+  gateway.attachCompanionAccess({
+    brain: { toolPermissionPresentation: async () => ({ revision: 1, records: [] }), setToolPermission: f.forbidden },
+    plugins: { list: async () => [], package: f.forbidden, instance: f.forbidden, activate: f.forbidden,
+      setEnabled: f.forbidden, setInstanceAccess: f.forbidden, installReviewedDraft: f.forbidden },
+    agentFamily: {
+      inspectCompanionAgentFamily: brainId => f.bridge.inspectCompanionAgentFamily(brainId),
+      applyCompanionAgentFamily: (...args) => f.bridge.applyCompanionAgentFamily(...args)
+    },
+    approve: async ({ detail }) => {
+      reviews.push(detail);
+      if (decision === "change-config") doc.config = { ...doc.config, description: "Newer local change" };
+      return decision !== "decline";
+    }
+  });
+  const access = (body?: unknown, brainId = "one", authorized = true) => request(body, brainId, authorized, "access");
+  const read = async () => (await (await access()).json()).agentFamily;
+  try {
+    expect((await access(undefined, "one", false)).status).toBe(401);
+    const first = await read();
+    expect(first).toMatchObject({ policyRevision: expect.stringMatching(/^[a-f0-9]{64}$/), configSha256: f.expected(),
+      enabled: true, maximum: 4, branchOverrideEnabled: true });
+    expect((await (await access(undefined, "peer")).json()).agentFamily).toBeUndefined();
+    expect(f.forks.check).not.toHaveBeenCalled();
+    expect(f.committed).toHaveLength(0);
+    const selection = { kind: "agent-family-policy", confirmed: true, policyRevision: first.policyRevision, configSha256: first.configSha256 };
+    const lower = { ...selection, action: "lower-limit", maximum: 2 };
+    for (const bad of [{ ...lower, confirmed: false }, { ...lower, branchOverrideEnabled: false }, { ...lower, maximum: 0 },
+      { ...selection, action: "enable" }, { ...selection, action: "disable", maximum: 2 }]) {
+      expect((await access(bad)).status).toBe(400);
+    }
+    expect((await access({ ...lower, maximum: 5 })).status).toBe(409);
+    expect((await access(lower, "peer")).status).toBe(409);
+    expect(reviews).toHaveLength(0);
+
+    decision = "change-config";
+    expect((await access(lower)).status).toBe(409);
+    expect(doc.config).toMatchObject({ description: "Newer local change", agentMaxConcurrent: 4 });
+    expect(reviews[0]).toContain("Maximum concurrent agents: 4 → 2");
+    expect(f.committed).toHaveLength(0);
+    expect(f.forks.check).not.toHaveBeenCalled();
+
+    decision = "approve";
+    const reviewed = await read();
+    const other = structuredClone(peer.config), before = structuredClone(doc.config);
+    const response = await access({ ...lower, configSha256: reviewed.configSha256 });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ schemaVersion: 1, brainId: "one", state: "applied" });
+    expect(doc.config).toEqual({ ...before, agentMaxConcurrent: 2 });
+    expect(peer.config).toEqual(other);
+    expect(f.forks.check).toHaveBeenCalledExactlyOnceWith("one");
+    expect((await access({ ...lower, configSha256: f.expected(), maximum: 1 })).status).toBe(409);
+
+    const current = await read();
+    const disable = { ...selection, action: "disable", policyRevision: current.policyRevision, configSha256: current.configSha256 };
+    const disabled = await access(disable);
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).toMatchObject({ state: "applied" });
+    expect(reviews.at(-1)).toContain("Agent forking: On → Off");
+    expect(doc.config).toEqual({ ...before, agentForkEnabled: false, agentMaxConcurrent: 2 });
+    const after = await read();
+    expect(after).toMatchObject({ enabled: false, maximum: 2, branchOverrideEnabled: true });
+    const configure = { ...selection, action: "configure", configSha256: after.configSha256, policyRevision: after.policyRevision,
+      enabled: true, maximum: 6, branchOverrideEnabled: false };
+    for (const bad of [{ ...configure, branchOverrideEnabled: "false" }, { ...configure, maximum: Number.MAX_SAFE_INTEGER + 1 },
+      { ...configure, enabled: null }, { ...configure, toolPermission: "allow" }]) {
+      expect((await access(bad)).status).toBe(400);
+    }
+    const beforeConfigureReviews = reviews.length;
+    expect((await access(configure, "one", false)).status).toBe(401);
+    expect((await access(configure, "peer")).status).toBe(409);
+    expect((await access({ ...configure, enabled: false, maximum: 2, branchOverrideEnabled: true })).status).toBe(409);
+    expect(reviews).toHaveLength(beforeConfigureReviews);
+    const changed = await access(configure);
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toMatchObject({ state: "applied" });
+    expect(first.canConfigure).toBe(true);
+    expect(reviews.at(-1)).toContain("Agent forking: Off → On");
+    expect(reviews.at(-1)).toContain("Maximum concurrent agents: 2 → 6");
+    expect(reviews.at(-1)).toContain("Best Work branch override: On → Off");
+    expect(doc.config).toEqual({ ...before, agentForkEnabled: true, agentMaxConcurrent: 6, agentBranchOverrideEnabled: false });
+    expect(peer.config).toEqual(other);
+    expect((await access(configure)).status).toBe(409);
+    decision = "decline";
+    const saved = await read();
+    const declined = await access({ ...configure, configSha256: saved.configSha256, policyRevision: saved.policyRevision, maximum: 1 });
+    expect(declined.status).toBe(200);
+    expect(await declined.json()).toMatchObject({ state: "declined" });
+    expect(doc.config.agentMaxConcurrent).toBe(6);
+    expect(f.committed).toHaveLength(3);
+    expect(f.forbidden).not.toHaveBeenCalled();
+  } finally { await gateway.stop(); }
+});
+
 describe("paired one-brain settings", () => {
+  it("keeps learning on for every saved brain and refuses an old companion's off request", async () => {
+    const f = await fixture();
+    const doc = f.docs.get("one")!;
+    doc.config = { ...doc.config, architectureChoice: "basic", onlineLearning: false };
+    const view = await f.bridge.inspectCompanion("one");
+    expect(view).toMatchObject({ onlineLearning: true });
+    await expect(f.bridge.applyCompanion("one", { setting: "onlineLearning", value: false,
+      configSha256: view.configSha256 }, "old-client-disable", f.authority)).rejects.toThrow(/always on/);
+    expect(f.committed).toEqual([]);
+    await expect(f.bridge.inspectCompanion("peer")).resolves.toHaveProperty("onlineLearning", true);
+  });
   it("publishes only safe reviewed choices and rejects unconfirmed, foreign and stale mutations", async () => {
     const f = await fixture(), { gateway, request } = await companionFixture(f);
     try {
@@ -105,7 +217,7 @@ describe("paired one-brain settings", () => {
       const review = await opened.json();
       expect(review).toEqual({ schemaVersion: 1, brainId: "one", configSha256: f.expected(), onlineLearning: true,
         activeMode: false, bestWorkEnabled: false, bestWorkExplorationBranches: 16, autoLoad: false, autoLoadRevision: 0 });
-      const change = { brainId: "one", configSha256: review.configSha256, confirmed: true, setting: "onlineLearning", value: false };
+      const change = { brainId: "one", configSha256: review.configSha256, confirmed: true, setting: "activeMode", value: true };
       for (const invalid of [{ ...change, confirmed: false }, { ...change, setting: "toolPermissions" }, { ...change, patch: { idleCognition: true } },
         { ...change, setting: "deviceResources", value: "/private-drive" }, { ...change, setting: "bestWorkExplorationBranches", value: 17 }])
         expect((await request(invalid)).status).toBe(400);
@@ -113,11 +225,10 @@ describe("paired one-brain settings", () => {
       expect(f.committed).toHaveLength(0);
       const saved = await request(change);
       expect(saved.status).toBe(200);
-      expect(await saved.json()).toMatchObject({ brainId: "one", onlineLearning: false });
-      expect((await request({ ...change, value: true })).status).toBe(409);
+      expect(await saved.json()).toMatchObject({ brainId: "one", activeMode: true, onlineLearning: true });
+      expect((await request({ ...change, value: false })).status).toBe(409);
       expect(f.docs.get("peer")!.config.onlineLearning).toBe(true);
-      expect(f.docs.get("one")!.config.onlineLearning).toBe(false);
-      expect(f.service.engine.cancelBackgroundRequest).toHaveBeenCalledWith("one", "consolidate_chat_learning");
+      expect(f.docs.get("one")!.config.onlineLearning).toBe(true);
     } finally { await gateway.stop(); }
   });
 
@@ -147,14 +258,14 @@ describe("paired one-brain settings", () => {
   it("does not commit a reviewed mutation after the request loses its native pairing while waiting for the writer", async () => {
     const f = await fixture(), { gateway, request, device } = await companionFixture(f), held = await f.holdWriter();
     try {
-      const entered = deferred(), online = f.service.setOnlineLearning.bind(f.service);
-      f.service.setOnlineLearning = async (...args: Parameters<BrainService["setOnlineLearning"]>) => { entered.resolve(); return online(...args); };
-      const pending = request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting: "onlineLearning", value: false });
+      const entered = deferred(), original = f.service.setBestWorkPreference.bind(f.service);
+      f.service.setBestWorkPreference = async (...args: Parameters<BrainService["setBestWorkPreference"]>) => { entered.resolve(); return original(...args); };
+      const pending = request({ brainId: "one", configSha256: f.expected(), confirmed: true, setting: "bestWorkEnabled", value: true });
       await Promise.race([entered.promise, pending.then(response => { throw new Error(`Expected an admitted settings write, got HTTP ${response.status}`); })]);
       await gateway.revoke(device.id);
       held.release(); await held.done;
       expect((await pending).status).toBe(409);
-      expect(f.docs.get("one")!.config.onlineLearning).toBe(true);
+      expect(f.docs.get("one")!.config.bestWorkEnabled).toBe(false);
       expect(f.committed).toHaveLength(0);
     } finally { held.release(); await gateway.stop(); }
   });
@@ -192,14 +303,16 @@ describe("paired one-brain settings", () => {
       await page.locator("#brains").waitFor({ state: "visible" });
       await page.getByText("Brain settings", { exact: true }).click();
       await page.getByRole("button", { name: "Review brain settings" }).click();
-      const change = page.getByRole("button", { name: "Disable background learning" });
+      const change = page.getByRole("button", { name: "Enable Active mode" });
+      await change.waitFor();
+      expect(await page.getByRole("button", { name: /background learning/i }).count()).toBe(0);
       page.once("dialog", dialog => void dialog.dismiss());
       await change.click();
       expect(f.committed).toHaveLength(0);
       page.once("dialog", dialog => void dialog.accept());
       await change.click();
-      await page.getByRole("button", { name: "Enable background learning" }).waitFor();
-      expect(f.docs.get("one")!.config.onlineLearning).toBe(false);
+      await page.getByRole("button", { name: "Disable Active mode" }).waitFor();
+      expect(f.docs.get("one")!.config.idleCognition).toBe(true);
     } finally { await browser.close(); await gateway.stop(); }
   }, 15_000);
 });
@@ -254,13 +367,11 @@ describe("queued one-brain configuration adapters", () => {
       await expect(f.execute("brain.configure", { expectedConfigSha256: f.expected(), patch })).rejects.toThrow();
     expect(f.committed).toHaveLength(0);
   });
-  it("uses the dedicated guarded online-learning setter and its ordinary pause hooks", async () => {
-    const f = await fixture(), hold = await f.holdWriter();
-    const receipt = await f.execute("brain.online-learning", { expectedConfigSha256: f.expected(), enabled: false }) as ChatResourceOperation;
-    expect(f.docs.get("one")!.config.onlineLearning).toBe(true); hold.release(); await hold.done;
-    expect((await f.finish(receipt)).state).toBe("applied"); expect(f.docs.get("one")!.config.onlineLearning).toBe(false);
-    expect(f.service.engine.cancelBackgroundRequest).toHaveBeenCalledWith("one", "consolidate_chat_learning");
-    expect(f.docs.get("peer")!.config.onlineLearning).toBe(true);
+  it("keeps the legacy settings call from disabling learning or cancelling its work", async () => {
+    const f = await fixture();
+    await expect(f.service.setOnlineLearning("one", false)).rejects.toThrow(/always on/);
+    expect(f.docs.get("one")!.config.onlineLearning).toBe(true);
+    expect(f.service.engine.cancelBackgroundRequest).not.toHaveBeenCalled();
   });
   it("uses guarded owner-only Active mode and agent setters, not broad updateConfig", async () => {
     const f = await fixture(); f.docs.get("one")!.config.idleCognition = true;

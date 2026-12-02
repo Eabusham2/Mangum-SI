@@ -151,6 +151,7 @@ export class WebScopeExclusion extends Error {
 export interface WebIngestContext {
   /** Host-owned frontier namespace, never a generated filesystem grant. */
   cacheNamespace?: string;
+  guidedBasicMemory?: boolean;
   requestedUrl: string;
   publication: WebDateEvidence;
   fetchedAt: string;

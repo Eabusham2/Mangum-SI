@@ -8,12 +8,24 @@ import { getHeapStatistics } from "node:v8";
 const id = "[a-f0-9]{32}";
 const baseline = new RegExp(`^evolution-baselines/${id}(?:\\.json|\\.safetensors|\\.trained\\.json|\\.evaluation\\.json|\\.nap\\.json|\\.practice\\.json|\\.paired-(?:baseline|candidate)\\.jsonl)$`);
 const candidate = new RegExp(`^candidates/${id}/(?:candidate\\.json|geometry-migration\\.json|(?:stable|geometry-insertion|model/engine)/[A-Za-z0-9._/-]+|nap/private/(?:teacher|dream)-${id}/(?:original|working)/[A-Za-z0-9._/-]+)$`);
-const practiceAttempt = new RegExp(`^candidates/${id}/practice/(?:discovery|rewrite|holdout)-${id}/(?:contract\\.json|outcome\\.json|events/[0-9]{8}\\.json|workspace/[A-Za-z0-9_-]+\\.(?:json|csv))$`);
+const practiceRoot = `candidates/${id}/practice`, attemptId = `(?:discovery|rewrite|holdout)-${id}`;
+const workspaceDirectory = "[a-z][a-z0-9_-]{0,31}";
+const practiceTree = new RegExp(`^${practiceRoot}(?:/|$)`);
+const practiceDirectory = new RegExp(`^${practiceRoot}(?:/${attemptId}(?:/(?:events|workspace((?:/${workspaceDirectory}){0,2})))?)?$`);
+const practiceAttempt = new RegExp(`^${practiceRoot}/${attemptId}/(?:contract\\.json|outcome\\.json|events/[0-9]{8}\\.json|workspace/((?:${workspaceDirectory}/){0,2}[a-z][a-z0-9_-]{0,46}\\.[a-z0-9]{1,12}))$`);
+const reservedPracticePart = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/;
+
+function safePracticeDirectory(relative: string): boolean {
+  const match = practiceDirectory.exec(relative);
+  return match !== null && !match[1]?.split("/").some(part => reservedPracticePart.test(part));
+}
 
 /** Saved lineage only. No imported record authorizes execution or promotion. */
 export function safeEvolutionContinuationPath(relative: string): boolean {
+  const practice = practiceAttempt.exec(relative), workspace = practice?.[1];
   return !relative.split("/").some(part => !part || part === "." || part === "..") &&
-    (baseline.test(relative) || candidate.test(relative) || practiceAttempt.test(relative)) &&
+    (baseline.test(relative) || candidate.test(relative) || practice !== null && (workspace === undefined || workspace.length <= 128 &&
+      (!workspace.includes("/") || !workspace.split("/").some(part => reservedPracticePart.test(part))))) &&
     !/\.(?:exe|dll|com|bat|cmd|ps1|msi|scr|js|py|pyc|so|dylib)$/i.test(relative);
 }
 
@@ -59,7 +71,7 @@ export async function validateEvolutionContinuationFiles(files: ReadonlyMap<stri
     if (!safeEvolutionContinuationPath(relative)) throw new Error("Unsafe saved evolution continuation path.");
     const info = await lstat(path);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("Evolution continuation contains a filesystem link or nonfile.");
-    if (relative.endsWith("/candidate.json")) {
+    if (relative.endsWith("/candidate.json") && !practiceAttempt.test(relative)) {
       const record = await metadata(path);
       if (record.kind !== "neural-evolution" || record.id !== relative.split("/")[1]) throw new Error("Saved native candidate identity is invalid.");
       await validateNapBinding(files, record, record.id as string);
@@ -108,14 +120,15 @@ export async function savedEvolutionContinuationFiles(engineDirectory: string): 
       const relative = `${prefix}/${entry.name}`, source = join(path, entry.name);
       if (entry.isSymbolicLink()) throw new Error("Evolution continuation contains a filesystem link.");
       if (entry.isDirectory()) {
-        if (prefix === "evolution-baselines" || prefix === "candidates" && !/^[a-f0-9]{32}$/.test(entry.name)) throw new Error("Evolution continuation directory is invalid.");
+        if (prefix === "evolution-baselines" || prefix === "candidates" && !/^[a-f0-9]{32}$/.test(entry.name) ||
+            practiceTree.test(relative) && !safePracticeDirectory(relative)) throw new Error("Evolution continuation directory is invalid.");
         await visit(source, relative);
       } else if (entry.isFile()) {
         if (/(?:-wal|-shm|-journal)$/.test(entry.name)) {
           if ((await lstat(source)).size) throw new Error("Saved evolution state is not quiescent; live SQLite sidecar cannot be omitted.");
           continue;
         }
-        if (entry.name.endsWith(".tmp") || entry.name.endsWith(".omni-next")) continue;
+        if ((entry.name.endsWith(".tmp") || entry.name.endsWith(".omni-next")) && !practiceAttempt.test(relative)) continue;
         if (!safeEvolutionContinuationPath(relative)) throw new Error("Evolution continuation file is invalid.");
         files.set(relative, source);
       } else throw new Error("Evolution continuation is not a regular saved file.");

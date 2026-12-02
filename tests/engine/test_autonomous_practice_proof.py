@@ -29,7 +29,7 @@ def sha(value):
 def prepared():
     def row(family, seed):
         return {"family": family, "seed": seed, "contractSha256": T.create_practice_contract(seed, family).digest}
-    result = {"format": R.METHOD, "version": 1,
+    result = {"format": R.METHOD, "version": R.EXPANDED_TASK_VERSION,
         "trainingTasks": [row(family, 11 + index) for index, family in enumerate(T.PRACTICE_FAMILIES)],
         "holdoutTasks": [row(family, 21 + index * 2 + sample) for index, family in enumerate(T.PRACTICE_FAMILIES) for sample in range(2)],
         "recipe": {"temperature": 1.0, "gammaTurn": 1.0, "baseline": 0.0, "maxArgumentBytes": 512,
@@ -444,7 +444,7 @@ class ProductionPracticeReceiptCases(unittest.TestCase):
             "audit.json": {"transferCount": len(transfers), "totalTransferredCents": sum(row["amountCents"] for row in transfers), "netChangeCents": 0}}
         actions = [{"action": "read", "path": "accounts.json"}, {"action": "read", "path": "transfers.json"},
             *({"action": "write", "path": name, "content": json.dumps(value, separators=(",", ":"))} for name, value in outputs.items()),
-            {"action": "finish"}, {"action": "finish"}]
+            {"action": "finish"}, *({"action": "finish"} for _task in manifest["trainingTasks"][1:])]
         routes = _Policy.T.practice_routes(contract)
         indices = {row["action"]: index + 1 for index, row in enumerate(routes)}
         choices = []

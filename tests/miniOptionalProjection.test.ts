@@ -47,7 +47,7 @@ it("routes a measured ROCm APU automatically without crediting a second RAM pool
     measuredAt: new Date().toISOString(), platform: "Windows", architecture: "AMD64", neuralModelConstructed: false,
     measurementRequested: false, warnings: [], links: [], devices: [{ id, label: "AMD Graphics", kind: "gpu", backend: "cuda",
       executionDevice: "cuda:1", memoryGroupId: "ram:system", unifiedMemory: true, miniRocmProjection: true,
-      nativeComputeSupported: false, tensorStorageSupported: true, totalBytes: ram, availableBytes: ram,
+      nativeComputeSupported: false, tensorStorageSupported: true, allocatorLimitSupported: true, totalBytes: ram, availableBytes: ram,
       allocatedBytes: 0, reservedBytes: 0 }] };
   expect(hasInvalidMiniProjectionPreferences(selections(id))).toBe(false);
   expect(planMiniOptionalProjection(topology, selections(id), ram)).toEqual({ deviceId: id, executionDevice: "cuda:1",
@@ -57,4 +57,21 @@ it("routes a measured ROCm APU automatically without crediting a second RAM pool
     .toBeUndefined();
   expect(planMiniOptionalProjection({ ...topology, devices: [{ ...topology.devices[0]!, miniRocmProjection: undefined }] }, selections(id), ram))
     .toBeUndefined();
+});
+
+it("does not let an unusable ROCm allocator hide another observed transport in Auto", () => {
+  const amd = "cuda:0000:39:00.0", xpu = "xpu:verified-hardware";
+  const topology: DeviceResourceTopology = { format: "omni-device-resource-topology", version: 1,
+    measuredAt: new Date().toISOString(), platform: "Linux", architecture: "x86_64", neuralModelConstructed: false,
+    measurementRequested: false, warnings: [], links: [], devices: [
+      { id: amd, label: "AMD without allocator setter", kind: "gpu", backend: "cuda", executionDevice: "cuda:1",
+        memoryGroupId: amd, unifiedMemory: false, miniRocmProjection: true, nativeComputeSupported: false,
+        tensorStorageSupported: true, allocatorLimitSupported: false, totalBytes: ram, availableBytes: ram,
+        allocatedBytes: 0, reservedBytes: 0 },
+      { id: xpu, label: "Intel XPU", kind: "gpu", backend: "xpu", executionDevice: "xpu:0",
+        memoryGroupId: xpu, unifiedMemory: false, nativeComputeSupported: false, tensorStorageSupported: true,
+        allocatorLimitSupported: false, totalBytes: ram / 2, availableBytes: ram / 2, allocatedBytes: 0, reservedBytes: 0 }
+    ] };
+  expect(planMiniOptionalProjection(topology, selections(amd), ram)).toBeUndefined();
+  expect(planMiniOptionalProjection(topology, undefined, ram)?.deviceId).toBe(xpu);
 });

@@ -879,6 +879,9 @@ class ConnectedOmniDecoder(OmniDecoder):
             output["loss"] = F.cross_entropy(output["logits"][:, :-1].reshape(-1, self.config.vocab_size), labels[:, 1:].reshape(-1), ignore_index=0)
         return output
 
+    def _forward_cached_region(self, index, depth, hidden, cache):
+        return self.regions[index].decoder.blocks[depth].forward_cached(hidden, cache)
+
     def _generation_step_bounded(self, window, memory_bias, cache):
         if torch.is_grad_enabled():
             raise RuntimeError("connected generation requires no_grad")
@@ -986,7 +989,7 @@ class ConnectedOmniDecoder(OmniDecoder):
                         updated = []
                         for index, (region, part) in enumerate(zip(self.regions, value.split(self.widths, -1))):
                             if depth < depths[index]:
-                                part, layer = region.decoder.blocks[depth].forward_cached(part, slots.get(index, depth))
+                                part, layer = self._forward_cached_region(index, depth, part, slots.get(index, depth))
                                 slots.set(index, depth, layer)
                             updated.append(part)
                         return self.cortical_exchange(torch.cat(updated, -1))
@@ -1001,7 +1004,7 @@ class ConnectedOmniDecoder(OmniDecoder):
                                 leaf = region.decoder
                                 previous_layer = cache.attention[index][depth]
                                 def block_body(part=part, leaf=leaf, previous_layer=previous_layer, depth=depth):
-                                    output, updated_layer = leaf.blocks[depth].forward_cached(part, previous_layer)
+                                    output, updated_layer = self._forward_cached_region(index, depth, part, previous_layer)
                                     return (output,), updated_layer
                                 (part,), layer = connected_stage(self, index, leaf, window, position, "block", depth,
                                     part, previous_layer, block_body)

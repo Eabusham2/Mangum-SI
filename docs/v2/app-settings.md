@@ -6,10 +6,18 @@ In **Appearance → Performance**, **Acceleration** is an installation-wide
 switch for optional Omni runtime speedups. It applies to local Omni chat,
 native self-forks, and eligible Best Work execution. It keeps your existing
 CPU, GPU, or AI accelerator selection; an unavailable or unqualified fast
-path is never required to run the selected brain. Third-party local assistants
-still execute in their own runtimes.
+path is never required to run the selected brain. The switch also controls
+Omni's optional stream framing for local HTTP and installed CLI helpers and
+for the app-owned local GGUF teacher's structured server. Studio can also
+omit optional timing collection for that server when its executable advertises
+support, or turn off its CPU work-wait polling when Acceleration is off and the
+verified executable documents that option. The teacher keeps the same source
+validation and capture rules. A third-party runtime still owns its model,
+device, decoding and training.
+Stop prevents Studio from accepting buffered helper output or tool proposals
+from the stopped turn with either switch setting.
 
-The choice applies to new native operations. A running operation retains its
+The choice applies to new operations. A running operation retains its
 choice until its existing completion or safe pause boundary. Turning it off
 skips optional accelerated routes without disabling the model's architecture,
 learning or self-updates, device allocation, or resource and checkpoint
@@ -19,7 +27,9 @@ With Acceleration off, Ultra runs the same selected cortical work serially,
 training inputs are prepared in order without background read-ahead, and
 packed CPU and Metal operations use their baseline kernels on the selected
 device where supported. This also keeps Best Work's branches and native
-subagents available.
+subagents available. Auto placement keeps the current device instead of
+benchmarking alternatives. Explicit device choices and RCC admission still
+apply, and the app can still display detected devices and existing readings.
 
 ## Ask a brain to change settings
 

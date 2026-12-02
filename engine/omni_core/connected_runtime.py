@@ -149,12 +149,15 @@ def _adopt_conversations(brain, snapshots, metadata, index, cancelled):
 def _adopt_replay(brain, path, region_id, offset, parent_width, cancelled, *, after_sequence=0, activity=None):
     if not path.is_file():
         raise ValueError("complete native merge is missing parent latent replay")
-    from .unlearning_replay import parent_replay_floor
-    after_sequence = max(after_sequence, parent_replay_floor(brain, region_id, source_engine=path.parent.parent))
+    from .unlearning_replay import eligible_replay_filter, parent_replay_floor
     count = 0
     with _readonly(path) as source, brain.replay._connect() as target:
+        source.execute("BEGIN")
+        excluded_floor = parent_replay_floor(brain, region_id, source_engine=path.parent.parent,
+            replay_connection=source, cancelled=cancelled)
+        condition, arguments = eligible_replay_filter(after_sequence, excluded_floor)
         target.execute("CREATE TABLE IF NOT EXISTS merge_origins(origin_sha256 TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE)")
-        for row in source.execute("SELECT sequence,created_at,sha256,dtype,shape_json,payload FROM replay WHERE sequence>? ORDER BY sequence", (after_sequence,)):
+        for row in source.execute(f"SELECT sequence,created_at,sha256,dtype,shape_json,payload FROM replay AS candidate WHERE {condition} ORDER BY sequence", arguments):
             _check(cancelled)
             with (nullcontext(None) if activity is None else
                     activity(65536 + 3 * len(row[5]) + 16 * parent_width, "Basic original replay-row decode")) as owned:

@@ -5,7 +5,7 @@ import { ToolExecutor } from "../src/main/toolExecutor";
 import { NativeUnlearningService, nativeUnlearningTopic, type NativeUnlearningDependencies } from "../src/main/nativeUnlearningService";
 import type { HostActionOriginAuthority } from "../src/shared/hostActionAuthority";
 import type { NativeCandidateToolJob } from "../src/shared/nativeCandidateTool";
-import { nativeUnlearningVerifyPrompt, type NativeUnlearningJob } from "../src/shared/nativeUnlearning";
+import { nativeUnlearningStatusLabel, nativeUnlearningVerifyPrompt, type NativeUnlearningJob } from "../src/shared/nativeUnlearning";
 import type { UserQuestionRecord } from "../src/shared/userQuestions";
 
 const brainId = "unlearning-component", checksum = "a".repeat(64), target = 'The fictional access phrase is "violet lantern".';
@@ -50,7 +50,8 @@ function fixture(options: { noEdit?: boolean; pendingCandidate?: boolean; topic?
     }) },
     program: vi.fn<NativeUnlearningDependencies["program"]>(async (owner, requestId, input, abort, requireCurrent) => {
       expect(writerHeld).toBe(true); abort.throwIfAborted(); await requireCurrent();
-      const topic = input.stage === "investigate" && input.prompt.startsWith("Prepare an answer-free topic");
+      const topic = input.stage === "investigate" && (input.prompt.startsWith("Prepare an answer-free topic") ||
+        input.prompt.startsWith('Return exactly {"topic":'));
       const prompt = input.stage === "verify" ? nativeUnlearningVerifyPrompt(input.topic) : input.prompt;
       phases.push(input.stage === "verify" ? "recall" : topic ? "topic" : "planning");
       const output = input.stage === "verify" ? options.recall ?? { recalled: false, answer: "" } : topic ? { topic: options.topic ?? "fictional access phrase" } :
@@ -270,7 +271,7 @@ describe("answer-free cue literal guard", () => {
 });
 
 describe("consent and source-cleanup ordering (synthetic callbacks only)", () => {
-  function withConsent() {
+  function withConsent(connectedMini = false) {
     const f = fixture({ noEdit: true }), answer = deferred<UserQuestionRecord>(), events: string[] = [];
     let question!: UserQuestionRecord;
     f.dependencies.questions = {
@@ -288,14 +289,22 @@ describe("consent and source-cleanup ordering (synthetic callbacks only)", () =>
       })), cancel: vi.fn(async (): Promise<UserQuestionRecord> => ({ ...question, status: "cancelled", resolution: { id: "cancelled-resolution", source: "cancellation",
         resolvedAt: "later", authority: "task-choice-only", permissionsGranted: false } }))
     };
-    const outcome = { chatCleanup: { state: "complete" as const }, sourceCleanup: { state: "pending" as const,
-      automaticRelearningBlocked: true, unknownReplayState: "unresolved" as const } };
-    f.dependencies.sources = { begin: vi.fn((owner, operationId) => { events.push("paused-synchronously"); return { brainId: owner, operationId }; }),
+    const outcome: Required<Pick<NativeUnlearningJob, "chatCleanup" | "sourceCleanup">> = { chatCleanup: { state: "complete" },
+      sourceCleanup: { state: connectedMini ? "complete" : "pending", automaticRelearningBlocked: true, unknownReplayState: "unresolved",
+        ...(connectedMini ? { scope: "native-source-exclusion-and-attention", selectedSourceRecords: 2, freshAttentionEpoch: 1 } : {}) } };
+    const sources: NonNullable<NativeUnlearningDependencies["sources"]> = { begin: vi.fn((owner, operationId) => { events.push("paused-synchronously"); return { brainId: owner, operationId }; }),
       ready: vi.fn(async () => { events.push("sources-frozen"); }),
       select: vi.fn(async (_operation, _target, consent) => { events.push(consent ? "cleaned-before-weights" : "kept-chat-before-weights");
         return { ...outcome, chatCleanup: { state: consent ? "complete" as const : "declined" as const } }; }),
       finish: vi.fn(async () => { events.push("audited-after-check"); return outcome; }),
       cancel: vi.fn(async () => { events.push("selection-cancelled"); return true; }), release: vi.fn(() => { events.push("released"); }) };
+    if (connectedMini) {
+      f.dependencies.connectedMiniSourceOnly = async () => true;
+      f.dependencies.connectedMiniFactorEvaluationReady = async () => true;
+      f.dependencies.submitConnectedMiniFactor = vi.fn(async () => { throw new Error("This synthetic trace finishes without proposing any factor edit."); });
+      sources.authorizeSettledFactorPlanning = vi.fn(async () => undefined);
+    }
+    f.dependencies.sources = sources;
     const original = vi.mocked(f.dependencies.program).getMockImplementation()!;
     vi.mocked(f.dependencies.program).mockImplementation(async (...args) => { events.push(args[2].stage === "verify" ? "private-check" : "private-weights"); return original(...args); });
     const respond = (choice: "yes" | "no", source: "user" | "timeout" = "user") => answer.resolve({ ...question,
@@ -303,6 +312,54 @@ describe("consent and source-cleanup ordering (synthetic callbacks only)", () =>
         response: { optionIds: [choice] }, authority: "task-choice-only", permissionsGranted: false } });
     return { ...f, events, respond };
   }
+
+  it.each(["before-rejected", "after-rejected", "owner-changed"] as const)(
+    "preserves Connected Mini exclusions but reports uncertain when a recall context clear is unconfirmed (%s)", async problem => {
+      const f = withConsent(true), original = vi.mocked(f.dependencies.clearContext).getMockImplementation()!;
+      vi.mocked(f.dependencies.clearContext).mockImplementation(async (...args) => {
+        const row = await original(...args) as object, phase = args[2];
+        if (phase === "before_check" && problem === "before-rejected" || phase === "after_check" && problem === "after-rejected")
+          return { ...row, committed: false };
+        if (phase === "after_check" && problem === "owner-changed") f.setLoaded(false);
+        return row;
+      });
+      const job = await f.service.execute(brainId, "unlearn", { target }, "mini-context-clear", f.signal.signal, f.authority,
+        { actionEventId: "mini-action", chatTurnId: "mini-turn" });
+      await eventually(() => vi.mocked(f.dependencies.questions!.waitForResolution).mock.calls.length === 1);
+      f.respond("no");
+      const result = await finished(f, job.id);
+      expect(f.dependencies.sources!.finish).toHaveBeenCalledOnce();
+      expect(f.dependencies.clearContext).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ state: "uncertain", sourceCleanup: { state: "complete", automaticRelearningBlocked: true },
+        verification: { outcome: "inconclusive" }, erasureProven: false });
+      expect(nativeUnlearningStatusLabel(result)).toBe("Sources excluded · recall context clear not confirmed");
+    });
+
+  it("keeps Connected Mini source exclusions and confirms final cleanup when Stop arrives during private recall", async () => {
+    const f = withConsent(true), original = vi.mocked(f.dependencies.program).getMockImplementation()!;
+    vi.mocked(f.dependencies.program).mockImplementation(async (...args) => {
+      const row = await original(...args);
+      if (args[2].stage === "verify") await f.send("unlearn-stop", { jobId: f.notices[0]!.id }, "mini-stop-check");
+      return row;
+    });
+    const job = await f.service.execute(brainId, "unlearn", { target }, "mini-stop-test", f.signal.signal, f.authority,
+      { actionEventId: "mini-action", chatTurnId: "mini-turn" });
+    await eventually(() => vi.mocked(f.dependencies.questions!.waitForResolution).mock.calls.length === 1);
+    f.respond("no");
+    expect(await finished(f, job.id)).toMatchObject({ state: "cancelled", verification: { outcome: "inconclusive" },
+      contextClearAfter: { committed: true }, sourceCleanup: { state: "complete", automaticRelearningBlocked: true } });
+  });
+
+  it("publishes a limited Connected Mini recall result only with both owned clears", async () => {
+    const f = withConsent(true);
+    const job = await f.service.execute(brainId, "unlearn", { target }, "mini-exact-check", f.signal.signal, f.authority,
+      { actionEventId: "mini-action", chatTurnId: "mini-turn" });
+    await eventually(() => vi.mocked(f.dependencies.questions!.waitForResolution).mock.calls.length === 1);
+    f.respond("no");
+    expect(await finished(f, job.id)).toMatchObject({ state: "complete", erasureProven: false, promotionState: "no-edit-proposed",
+      verification: { outcome: "not_recalled_in_check", absenceProven: false }, contextClearBefore: { freshAttentionEpoch: 1 },
+      contextClearAfter: { freshAttentionEpoch: 2 }, sourceCleanup: { state: "complete", automaticRelearningBlocked: true } });
+  });
 
   it("asks Clean chat too outside the writer and never starts cleanup/private work before an explicit actual Yes", async () => {
     const f = withConsent(); const job = await f.service.execute(brainId, "unlearn", { target }, "actual-event", f.signal.signal, f.authority,

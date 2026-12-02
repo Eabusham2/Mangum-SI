@@ -19,7 +19,11 @@ private final class TestAudio: CompanionVoiceAudio {
         listenCount += 1
         heard = completion
     }
+    func listenForInterruption(began: @escaping () -> Void, completion: @escaping (Result<String, Error>) -> Void) throws {
+        try listen(completion)
+    }
     func finishListening() {}
+    func finishInterruptionSoon() {}
     func speak(_ text: String, monitor: CompanionVoicePlaybackMonitor?, completion: @escaping (Bool) -> Void) throws {
         spoken.append(text)
         self.monitor = monitor
@@ -122,6 +126,23 @@ private enum CompanionVoiceChecks {
         audio.quiet?(false)
         precondition(voice.state == .idle && audio.listenCount == listenCount + 2, "A failed speaker stop must never open recognition")
 
+        voice.start(audio: audio, allowSpokenInterrupt: true, send: send)
+        await Task.yield()
+        audio.heard?(.success("test duplex"))
+        voice.receiveReply("The weather report is sunny today", ticket: turns.last!.1)
+        let duplex = audio.monitor!, latePlayback = audio.finished
+        let beforeDuplex = turns.count
+        duplex.availability(true)
+        precondition(!duplex.transcript("weather report"), "Audio loopback must not become a new turn")
+        precondition(voice.state == .speaking && turns.count == beforeDuplex)
+        precondition(duplex.transcript("Could you check tomorrow instead"))
+        latePlayback?(true)
+        precondition(!duplex.transcript("duplicate microphone callback"))
+        precondition(voice.state == .waiting && turns.count == beforeDuplex + 1 &&
+                     turns.last?.0 == "Could you check tomorrow instead",
+                     "A final duplex transcript must submit once without waiting for a second utterance")
+        voice.stop()
+
         var gate = CompanionSpeechLevelGate()
         for _ in 0..<8 { precondition(!gate.observe(rms: 0.008, seconds: 0.05)) }
         for _ in 0..<4 { precondition(!gate.observe(rms: 0.06, seconds: 0.05)) }
@@ -129,6 +150,6 @@ private enum CompanionVoiceChecks {
         for _ in 0..<4 { precondition(!gate.observe(rms: 0.06, seconds: 0.05)) }
         precondition(gate.observe(rms: 0.06, seconds: 0.05))
         precondition(!gate.observe(rms: 0.06, seconds: 0.05), "A monitor may fire only once per playback")
-        print("PASS: native iOS voice ownership, half-duplex, foreground, manual/spoken interruption and level gate")
+        print("PASS: native iOS voice ownership, duplex, fallback, foreground, and interruption")
     }
 }

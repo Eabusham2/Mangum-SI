@@ -2,9 +2,15 @@ package ai.omniagi.companion
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.graphics.Typeface
 import android.os.Handler
+import android.text.InputType
+import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -29,8 +35,9 @@ internal data class MobileAccessTool(val toolId: String, val label: String, val 
 
 internal data class MobilePluginRow(val pluginId: String, val label: String, val version: String, val contentSha256: String,
     val enabled: Boolean, val revision: Long) {
-    fun change(kind: String, hash: String = contentSha256) = JSONObject().put("kind", kind).put("pluginId", pluginId)
+    fun target(hash: String = contentSha256) = JSONObject().put("pluginId", pluginId)
         .put("contentSha256", hash).put("catalogRevision", revision)
+    fun change(kind: String, hash: String = contentSha256) = target(hash).put("kind", kind)
 
     companion object {
         fun parse(row: JSONObject): MobilePluginRow = MobilePluginRow(row.getString("pluginId"), row.getString("label"), row.getString("version"),
@@ -40,18 +47,106 @@ internal data class MobilePluginRow(val pluginId: String, val label: String, val
     }
 }
 
-internal data class MobileAccessSnapshot(val policyRevision: Long, val permissions: List<MobileAccessTool>, val plugins: List<MobilePluginRow>) {
+internal data class MobileAccessSnapshot(val policyRevision: Long, val permissions: List<MobileAccessTool>, val plugins: List<MobilePluginRow>,
+    val pluginDraftTemplate: String?, val modelCredentials: List<MobileModelCredential>, val modelConnections: MobileModelConnections? = null,
+    val acceleration: MobileCompanionAcceleration? = null, val agentFamily: MobileAgentFamilyPolicy? = null,
+    val googleWorkspaceSignInRevision: String? = null) {
+    fun googleWorkspaceSignInRequest(): JSONObject? = googleWorkspaceSignInRevision?.takeIf(exactHash::matches)?.let {
+        JSONObject().put("kind", "google-workspace-sign-in").put("revision", it).put("confirmed", true)
+    }
+
     companion object {
         fun parse(brainId: String, value: JSONObject): MobileAccessSnapshot {
             value.requireAccessOwner(brainId)
             return MobileAccessSnapshot(value.accessRevision("policyRevision"), value.rows("permissions", MobileAccessTool::parse),
-                value.rows("plugins", MobilePluginRow::parse))
+                value.rows("plugins", MobilePluginRow::parse), value.pluginDraftTemplate(),
+                if (value.has("modelCredentials")) value.rows("modelCredentials", MobileModelCredential::parse) else emptyList(),
+                value.optJSONObject("modelConnections")?.let(MobileModelConnections::parse),
+                value.optJSONObject("acceleration")?.let { MobileCompanionAcceleration(it.accessRevision("revision"), it.accessFlag("enabled")) },
+                if (value.has("agentFamily")) MobileAgentFamilyPolicy.parse(value.getJSONObject("agentFamily")) else null,
+                (value.optJSONObject("googleWorkspaceSignIn")?.opt("revision") as? String)?.takeIf(exactHash::matches))
+        }
+    }
+}
+
+internal data class MobileCompanionAcceleration(val revision: Long, val enabled: Boolean)
+
+internal data class MobileAgentFamilyPolicy(val policyRevision: String, val configSha256: String, val enabled: Boolean,
+    val maximum: Long, val branchOverrideEnabled: Boolean, val canConfigure: Boolean = false) {
+    fun canLower(to: Long) = enabled && to in 1L until maximum
+
+    fun change(loweringTo: Long? = null): JSONObject {
+        require(enabled && (loweringTo == null || canLower(loweringTo)))
+        return JSONObject().put("kind", "agent-family-policy").put("action", if (loweringTo == null) "disable" else "lower-limit")
+            .put("confirmed", true).put("policyRevision", policyRevision).put("configSha256", configSha256).apply {
+                if (loweringTo != null) put("maximum", loweringTo)
+            }
+    }
+
+    fun configure(enabled: Boolean, maximum: Long, branchOverrideEnabled: Boolean): JSONObject? {
+        if (!canConfigure || maximum !in 1..maximumLimit ||
+            enabled == this.enabled && maximum == this.maximum && branchOverrideEnabled == this.branchOverrideEnabled) return null
+        return JSONObject().put("kind", "agent-family-policy").put("action", "configure").put("confirmed", true)
+            .put("policyRevision", policyRevision).put("configSha256", configSha256).put("enabled", enabled)
+            .put("maximum", maximum).put("branchOverrideEnabled", branchOverrideEnabled)
+    }
+
+    companion object {
+        const val maximumLimit = 9_007_199_254_740_991L
+
+        fun parse(row: JSONObject): MobileAgentFamilyPolicy {
+            val revision = row.opt("policyRevision") as? String
+            val hash = row.opt("configSha256") as? String
+            require(revision != null && exactHash.matches(revision) && hash != null && exactHash.matches(hash)) {
+                "Studio returned an incompatible agent family policy."
+            }
+            return MobileAgentFamilyPolicy(revision, hash, row.accessFlag("enabled"), row.accessRevision("maximum"),
+                row.accessFlag("branchOverrideEnabled"), row.has("canConfigure") && row.accessFlag("canConfigure"))
+        }
+    }
+}
+
+internal data class MobileModelConnections(val revision: Long, val providers: List<Provider>, val channels: List<Channel>) {
+    data class Provider(val id: String, val label: String, val custom: Boolean)
+    data class Channel(val id: String, val provider: String, val label: String, val endpoint: String?,
+        val model: String, val enabled: Boolean, val maxOutputTokens: Int)
+
+    companion object {
+        fun parse(row: JSONObject): MobileModelConnections {
+            val providers = row.rows("providers") {
+                val mode = it.getString("endpointMode")
+                require(mode == "fixed" || mode == "public-https")
+                Provider(it.getString("provider"), it.getString("label"), mode == "public-https")
+            }
+            val channels = row.rows("channels") {
+                Channel(it.getString("channel"), it.getString("provider"), it.getString("label"),
+                    if (it.isNull("endpoint")) null else it.getString("endpoint"),
+                    it.getString("model"), it.accessFlag("enabled"), it.getInt("maxOutputTokens")).also { channel ->
+                    require(channel.id in listOf("assistant", "reviewer") && channel.maxOutputTokens in 1..65536 &&
+                        providers.any { provider -> provider.id == channel.provider })
+                }
+            }
+            return MobileModelConnections(row.accessRevision("revision"), providers, channels)
+        }
+    }
+}
+
+internal data class MobileModelCredential(val provider: String, val label: String, val configured: Boolean, val revision: Long,
+    val canRemove: Boolean) {
+    companion object {
+        fun parse(row: JSONObject): MobileModelCredential {
+            val raw = row.opt("revision") as? Number ?: error("Invalid model credential revision.")
+            val revision = raw.toLong()
+            require(revision in 0..9_007_199_254_740_991L && raw.toDouble() == revision.toDouble())
+            return MobileModelCredential(row.getString("provider"), row.getString("label"), row.accessFlag("configured"), revision,
+                row.has("canRemove") && row.accessFlag("canRemove"))
         }
     }
 }
 
 internal data class MobilePluginAccess(val plugin: MobilePluginRow, val policyRevision: Long, val instanceRevision: Long?,
-    val instanceEnabled: Boolean, val canEnableGlobally: Boolean, val versions: List<Version>, val capabilities: List<Capability>, val tools: List<MobileAccessTool>) {
+    val instanceEnabled: Boolean, val canEnableGlobally: Boolean, val versions: List<Version>, val capabilities: List<Capability>,
+    val tools: List<MobileAccessTool>, val pluginDraftTemplate: String?) {
     data class Version(val version: String, val hash: String)
     data class Capability(val toolId: String, val actions: List<String>, val enabled: Boolean)
 
@@ -80,7 +175,7 @@ internal data class MobilePluginAccess(val plugin: MobilePluginRow, val policyRe
             return MobilePluginAccess(plugin, value.accessRevision("policyRevision"),
                 if (value.isNull("instanceRevision")) null else value.accessRevision("instanceRevision"),
                 value.accessFlag("instanceEnabled"), value.accessFlag("canEnableGlobally"),
-                versions, capabilities, value.rows("tools", MobileAccessTool::parse))
+                versions, capabilities, value.rows("tools", MobileAccessTool::parse), value.pluginDraftTemplate())
         }
     }
 }
@@ -96,6 +191,7 @@ private fun JSONObject.accessFlag(key: String): Boolean = opt(key) as? Boolean
     ?: throw IllegalArgumentException("Studio returned an invalid access selection.")
 private fun <T> JSONObject.rows(key: String, parse: (JSONObject) -> T): List<T> =
     getJSONArray(key).let { rows -> List(rows.length()) { parse(rows.getJSONObject(it)) } }
+private fun JSONObject.pluginDraftTemplate() = (opt("pluginDraftTemplate") as? String)?.takeIf { it.length in 1..4096 }
 
 internal class CompanionAccessControls(private val activity: Activity, private val executor: Executor, private val main: Handler,
     private val status: (String) -> Unit, private val errorMessage: (Exception) -> String,
@@ -124,12 +220,42 @@ internal class CompanionAccessControls(private val activity: Activity, private v
         }
 
         fun load(): Unit = run({ gateway.inspectAccess(brainId) }) { saved ->
-            choose("Plugins and tool permissions", listOf("Installed plugins", "This brain’s tool permissions")) { index ->
+            val accelerationOption = saved.acceleration?.let { if (it.enabled) "Acceleration · On" else "Acceleration · Off" }
+            val agentFamilyOption = saved.agentFamily?.let { "Agent family limits · ${if (it.enabled) "On" else "Off"}" }
+            val googleWorkspaceOption = saved.googleWorkspaceSignInRevision?.takeIf { writable() }
+                ?.let { "Request Google Workspace sign-in on Studio" }
+            val options = listOf("Installed plugins", "This brain’s tool permissions") +
+                listOfNotNull(saved.pluginDraftTemplate?.let { "Draft a plugin" }) +
+                (if (saved.modelCredentials.isEmpty()) emptyList() else listOf("Model provider keys")) +
+                listOfNotNull(saved.modelConnections?.takeIf { it.channels.isNotEmpty() }?.let { "Model connections" },
+                    googleWorkspaceOption, accelerationOption, agentFamilyOption)
+            choose("Plugins and tool permissions", options) { index ->
                 if (index == 0) {
                     if (saved.plugins.isEmpty()) present(dialog("Installed plugins").setMessage("No plugins are installed on Studio.")
                         .setPositiveButton("Close", null).show())
                     else choose("Installed plugins", saved.plugins.map { "${it.label} · ${it.version} · ${if (it.enabled) "Enabled" else "Disabled"}" }) {
                         openPlugin(saved.plugins[it].pluginId)
+                    }
+                } else if (options[index] == "Draft a plugin" && saved.pluginDraftTemplate != null) {
+                    editDraft(saved.pluginDraftTemplate, null)
+                } else if (options[index] == googleWorkspaceOption) {
+                    requestGoogleWorkspaceSignIn(saved)
+                } else if (options[index] == accelerationOption) {
+                    val acceleration = saved.acceleration ?: return@choose
+                    val message = if (acceleration.enabled) "Turn acceleration off for this Studio installation?"
+                        else "Turn acceleration on for this Studio installation?"
+                    confirm(message, JSONObject().put("kind", "acceleration").put("revision", acceleration.revision)
+                        .put("enabled", !acceleration.enabled)) { load() }
+                } else if (options[index] == agentFamilyOption) {
+                    saved.agentFamily?.let(::showAgentFamily)
+                } else if (options[index] == "Model connections") {
+                    val settings = saved.modelConnections ?: return@choose
+                    choose("Model connections", settings.channels.map { accessTitle(it.id) + " · " + it.label }) {
+                        editModelConnection(settings, settings.channels[it])
+                    }
+                } else if (options[index] == "Model provider keys") {
+                    choose("Model provider keys", saved.modelCredentials.map { it.label + if (it.configured) " · Replace key" else " · Save key" }) {
+                        editCredential(saved.modelCredentials[it])
                     }
                 } else choose("This brain’s tool permissions", saved.permissions.map { "${it.label} · ${accessTitle(it.level)}" }) {
                     val tool = saved.permissions[it]
@@ -144,12 +270,235 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             }
         }
 
+        private fun requestGoogleWorkspaceSignIn(saved: MobileAccessSnapshot) {
+            if (!current() || !writable()) return
+            val command = saved.googleWorkspaceSignInRequest() ?: return
+            present(dialog("Request Google Workspace sign-in on Studio?")
+                .setMessage("Signing in can replace the Google Workspace account shared by this Studio installation. Tool permissions don’t change. " +
+                    "Approve this request and finish consent on Studio. Your phone does not receive credentials or a sign-in link.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Request on Studio") { _, _ ->
+                    if (!current() || !writable()) return@setPositiveButton
+                    status("Approve opening Google Workspace consent locally on Studio.")
+                    run({ runCatching { gateway.requestAccessChange(brainId, command) }.getOrNull() }) { opened ->
+                        status(when (opened) {
+                            true -> "Studio opened Google Workspace consent. Finish signing in on Studio."
+                            false -> "Studio declined the sign-in request or the review expired."
+                            null -> "Could not confirm that Studio opened Google Workspace consent. Check Studio before trying again."
+                        })
+                    }
+                }.show())
+        }
+
+        private fun showAgentFamily(policy: MobileAgentFamilyPolicy) {
+            if (!current()) return
+            val builder = dialog("Agent family limits").setMessage(
+                "Agent forking: ${if (policy.enabled) "On" else "Off"}\n" +
+                    "Maximum simultaneous subagents: ${policy.maximum}\n" +
+                    "Best Work branch override: ${if (policy.branchOverrideEnabled) "On" else "Off"}")
+                .setNegativeButton("Close", null)
+            if (policy.enabled && writable()) {
+                builder.setNeutralButton("Disable agent forking") { _, _ ->
+                    confirm("Disable agent forking for this main brain’s entire agent family? This prevents new subagents. " +
+                        "Existing child agents may be suspended.", policy.change()) { load() }
+                }
+                if (policy.maximum > 1) builder.setPositiveButton("Lower limit") { _, _ -> editAgentFamilyLimit(policy) }
+            }
+            val editButton = if (policy.canConfigure && writable()) Button(activity).apply {
+                text = "Edit agent family policy"
+                builder.setView(this)
+            } else null
+            val review = builder.show()
+            editButton?.setOnClickListener {
+                review.dismiss()
+                editAgentFamilyPolicy(policy)
+            }
+            present(review)
+        }
+
+        private fun editAgentFamilyPolicy(policy: MobileAgentFamilyPolicy) {
+            if (!current() || !writable() || !policy.canConfigure) return
+            val form = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                val pad = (20 * resources.displayMetrics.density).toInt()
+                setPadding(pad, 0, pad, pad)
+            }
+            val forking = CheckBox(activity).apply { text = "Enable agent forking"; isChecked = policy.enabled }
+            val maximumLabel = "Maximum simultaneous subagents"
+            val maximumField = EditText(activity).apply {
+                hint = maximumLabel; contentDescription = maximumLabel; inputType = InputType.TYPE_CLASS_NUMBER
+                setSingleLine(true); setText(policy.maximum.toString())
+            }
+            val branchOverride = CheckBox(activity).apply { text = "Best Work branch override"; isChecked = policy.branchOverrideEnabled }
+            val feedback = TextView(activity).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+            form.addView(forking)
+            form.addView(TextView(activity).apply { text = maximumLabel })
+            form.addView(maximumField)
+            form.addView(branchOverride)
+            form.addView(feedback)
+            val editor = dialog("Edit agent family policy").setView(ScrollView(activity).apply { addView(form) })
+                .setNegativeButton("Cancel", null).setPositiveButton("Review agent family policy", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val maximum = maximumField.text.toString().trim().toLongOrNull()
+                if (maximum == null || maximum !in 1..MobileAgentFamilyPolicy.maximumLimit) {
+                    maximumField.error = "Enter a whole number from 1 to 9,007,199,254,740,991."
+                    return@setOnClickListener
+                }
+                val enabled = forking.isChecked
+                val overrideEnabled = branchOverride.isChecked
+                val body = policy.configure(enabled, maximum, overrideEnabled)
+                if (body == null) { feedback.text = "Change at least one setting before review."; return@setOnClickListener }
+                fun onOff(value: Boolean) = if (value) "On" else "Off"
+                val suspension = if ((policy.enabled && !enabled) || maximum < policy.maximum) " Existing child agents may be suspended." else ""
+                editor.dismiss()
+                confirm("Change the agent family policy for this main brain?\n" +
+                    "Agent forking: ${onOff(policy.enabled)} → ${onOff(enabled)}\n" +
+                    "Maximum simultaneous subagents: ${policy.maximum} → $maximum\n" +
+                    "Best Work branch override: ${onOff(policy.branchOverrideEnabled)} → ${onOff(overrideEnabled)}\n\n" +
+                    "The main brain is not counted. This does not submit a new task or bypass resource checks.$suspension", body) { load() }
+            }
+            present(editor)
+        }
+
+        private fun editAgentFamilyLimit(policy: MobileAgentFamilyPolicy) {
+            if (!current() || !writable() || !policy.enabled || policy.maximum <= 1) return
+            val range = "Enter a whole number from 1 to ${policy.maximum - 1}."
+            val input = EditText(activity).apply {
+                hint = "New maximum simultaneous subagents"
+                contentDescription = hint
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setSingleLine(true)
+            }
+            val editor = dialog("Lower agent family limit").setMessage(range).setView(input).setNegativeButton("Cancel", null)
+                .setPositiveButton("Review lower limit", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val maximum = input.text.toString().trim().toLongOrNull()
+                if (maximum == null || !policy.canLower(maximum)) { input.error = range; return@setOnClickListener }
+                editor.dismiss()
+                confirm("Lower the maximum simultaneous subagents for this main brain’s entire agent family from ${policy.maximum} to $maximum? " +
+                    "The main brain is not counted. Studio may suspend excess child agents.", policy.change(loweringTo = maximum)) { load() }
+            }
+            present(editor)
+        }
+
+        private fun editModelConnection(settings: MobileModelConnections, row: MobileModelConnections.Channel) {
+            if (!current() || !writable()) return
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            fun field(label: String, value: String, type: Int): EditText {
+                form.addView(TextView(activity).apply { text = label })
+                return EditText(activity).apply { hint = label; inputType = type; setSingleLine(true); setText(value); form.addView(this) }
+            }
+            form.addView(TextView(activity).apply { text = "A new provider or URL starts disabled. Set local server addresses, sign-in, and RAM reservations in Studio." })
+            val provider = Spinner(activity).apply {
+                contentDescription = "Provider"
+                adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, settings.providers.map { it.label })
+                    .apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+                setSelection(settings.providers.indexOfFirst { it.id == row.provider })
+            }
+            form.addView(provider)
+            val model = field("Model ID", row.model, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+            val output = field("Maximum output tokens", row.maxOutputTokens.toString(), InputType.TYPE_CLASS_NUMBER)
+            val endpoint = EditText(activity).apply {
+                hint = "API base URL"; contentDescription = hint
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                setSingleLine(true); setText(row.endpoint ?: ""); form.addView(this)
+            }
+            val enabled = CheckBox(activity).apply { text = "Enabled"; isChecked = row.enabled; form.addView(this) }
+            fun selected() = settings.providers.getOrNull(provider.selectedItemPosition)
+            fun moved(value: MobileModelConnections.Provider) =
+                value.id != row.provider || value.custom && endpoint.text.toString().trim() != row.endpoint
+            fun refresh() {
+                val value = selected() ?: return
+                endpoint.visibility = if (value.custom) View.VISIBLE else View.GONE
+                enabled.isEnabled = !moved(value)
+                if (!enabled.isEnabled) enabled.isChecked = false
+            }
+            provider.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, index: Int, itemId: Long) { refresh() }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+            endpoint.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refresh() }
+                override fun afterTextChanged(s: android.text.Editable?) = Unit
+            })
+            refresh()
+            val editor = dialog("${accessTitle(row.id)} model").setView(ScrollView(activity).apply { addView(form) })
+                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val value = selected() ?: return@setOnClickListener
+                val count = output.text.toString().toIntOrNull()
+                if (count == null || count !in 1..65536) { output.error = "Enter 1–65,536."; return@setOnClickListener }
+                val url = endpoint.text.toString().trim()
+                if (value.custom && (!url.startsWith("https://") || url.length > 2048)) {
+                    endpoint.error = "Enter the HTTPS API base URL."; return@setOnClickListener
+                }
+                val modelId = model.text.toString().trim()
+                val active = enabled.isChecked && !moved(value)
+                if (modelId.length > 200 || active && modelId.isEmpty()) { model.error = "Enter a valid model ID."; return@setOnClickListener }
+                val change = JSONObject().put("kind", "model-connection").put("channel", row.id).put("revision", settings.revision)
+                    .put("provider", value.id).put("endpoint", if (value.custom) url else JSONObject.NULL)
+                    .put("model", modelId).put("enabled", active).put("maxOutputTokens", count)
+                editor.dismiss()
+                status("Review this change in Studio within 45 seconds.")
+                run({ gateway.requestAccessChange(brainId, change) }) { saved ->
+                    status(if (saved) "Studio saved the model connection." else "Studio declined the change or the review expired.")
+                    load()
+                }
+            }
+            present(editor)
+        }
+
+        private fun editCredential(provider: MobileModelCredential) {
+            if (!current() || !writable()) return
+            val key = EditText(activity).apply {
+                hint = "API key"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+                isSaveEnabled = false
+            }
+            val builder = dialog(provider.label).setView(key)
+                .setMessage("Studio must approve saving this key. Existing keys are never sent here.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null)
+            if (provider.configured && provider.canRemove) builder.setNeutralButton("Request key removal in Studio") { _, _ ->
+                if (current() && writable()) {
+                    key.text.clear()
+                    status("Review this change in Studio within 45 seconds.")
+                    run({ gateway.requestAccessChange(brainId, JSONObject().put("kind", "model-credential-remove")
+                        .put("provider", provider.provider).put("revision", provider.revision)) }) { saved ->
+                        status(if (saved) "Studio removed the provider key." else "Studio declined the change or the review expired.")
+                        load()
+                    }
+                }
+            }
+            val editor = builder.show()
+            editor.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            editor.setOnDismissListener { key.text.clear() }
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val value = key.text.toString()
+                if (value.isBlank() || value.length > 8192) { key.error = "Enter an API key."; return@setOnClickListener }
+                key.text.clear(); editor.dismiss()
+                status("Review this change in Studio within 45 seconds.")
+                run({ gateway.requestAccessChange(brainId, JSONObject().put("kind", "model-credential")
+                    .put("provider", provider.provider).put("revision", provider.revision).put("credential", value)) }) { saved ->
+                    status(if (saved) "Studio saved the provider key. No model was enabled." else "Studio declined the change or the review expired.")
+                    load()
+                }
+            }
+            present(editor)
+        }
+
         private fun openPlugin(pluginId: String): Unit = run({ gateway.inspectPluginAccess(brainId, pluginId) }, ::showPlugin)
 
         private fun showPlugin(saved: MobilePluginAccess) {
             val plugin = saved.plugin
             val versions = saved.versions.filter { it.hash != plugin.contentSha256 }
             val options = buildList<Pair<String, () -> Unit>> {
+                saved.pluginDraftTemplate?.let { template -> add("Draft a new version" to { editDraft(template, plugin) }) }
                 if (plugin.enabled || saved.canEnableGlobally) add((if (plugin.enabled) "Disable for all brains" else "Enable on Studio") to {
                     confirm("${if (plugin.enabled) "Disable" else "Enable"} ${plugin.label} ${plugin.version} for this Studio installation?",
                         plugin.change("plugin-enabled").put("enabled", !plugin.enabled)) { openPlugin(plugin.pluginId) }
@@ -173,6 +522,56 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             if (options.isEmpty()) builder.setMessage("Enable this plugin using Studio’s local native-module controls.")
             else builder.setItems(options.map { it.first }.toTypedArray()) { _, index -> if (current()) options[index].second() }
             present(builder.show())
+        }
+
+        private fun editDraft(template: String, plugin: MobilePluginRow?) {
+            if (!current() || !writable()) return
+            val form = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                val pad = (20 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad, pad, pad)
+            }
+            val note = TextView(activity).apply {
+                text = (if (plugin == null) "Edit the starter or paste a complete package. " else
+                    "Enter a new version and the complete source; installed source is not downloaded. ") +
+                    "Use small text packages without credentials. Studio reviews the full source before saving."
+            }
+            val source = EditText(activity).apply {
+                setText(template); contentDescription = "Plugin package JSON"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                typeface = Typeface.MONOSPACE; minLines = 8; maxLines = 14
+            }
+            val feedback = TextView(activity).apply { accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
+            form.addView(note); form.addView(source); form.addView(feedback)
+            val review = dialog(if (plugin == null) "Draft a plugin" else "Draft a new version of ${plugin.label}")
+                .setView(ScrollView(activity).apply { addView(form) }).setNegativeButton("Close", null)
+                .setPositiveButton("Request save in Studio", null).show()
+            val submit = review.getButton(AlertDialog.BUTTON_POSITIVE)
+            val close = review.getButton(AlertDialog.BUTTON_NEGATIVE)
+            submit.setOnClickListener {
+                if (!current() || !writable()) return@setOnClickListener
+                val text = source.text.toString()
+                if (text.isBlank()) { source.error = "Enter the complete plugin JSON."; return@setOnClickListener }
+                val body = JSONObject().put("kind", "plugin-draft").put("source", text).put("target", plugin?.target() ?: JSONObject.NULL)
+                feedback.text = "Review this exact package in Studio within 45 seconds."
+                submit.isEnabled = false; close.isEnabled = false; source.isEnabled = false; review.setCancelable(false)
+                executor.execute {
+                    val result = runCatching { gateway.requestAccessChange(brainId, body) }
+                    main.post {
+                        if (!current() || !review.isShowing) return@post
+                        submit.isEnabled = true; close.isEnabled = true; source.isEnabled = true; review.setCancelable(true)
+                        result.onSuccess { applied ->
+                            if (applied) {
+                                review.dismiss(); status("Studio saved the draft. No code was activated.")
+                                if (plugin == null) load() else openPlugin(plugin.pluginId)
+                            } else feedback.text = "Studio declined the change or the review expired."
+                        }.onFailure { failure ->
+                            feedback.text = (failure as? Exception)?.let(errorMessage) ?: "Studio could not confirm this draft."
+                        }
+                    }
+                }
+            }
+            present(review)
         }
 
         private fun editInstance(saved: MobilePluginAccess) {

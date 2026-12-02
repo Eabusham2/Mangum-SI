@@ -3,7 +3,10 @@
 const { Arch } = require("builder-util");
 const { miniCudaDesktopStage } = require("./mini-cuda-desktop-target.cjs");
 
-module.exports = async function portableRuntimeAfterPack(context) {
+module.exports = async function portableRuntimeAfterPack(context, expectedWindowsWorker = "x64", signedNativeSourceCommit) {
+  if (signedNativeSourceCommit !== undefined && (context.electronPlatformName !== "win32" || expectedWindowsWorker !== "arm64" ||
+      !/^[a-f0-9]{40}$/u.test(signedNativeSourceCommit) || process.env.OMNI_RELEASE_COMMIT))
+    throw new Error("Invalid local signed native Windows source commitment.");
   const sidecar = miniCudaDesktopStage(context.electronPlatformName, Arch[context.arch]);
   if (sidecar) {
     const { execFileSync } = require("node:child_process");
@@ -43,7 +46,7 @@ module.exports = async function portableRuntimeAfterPack(context) {
     await finalizeAppNativeKernels(directory);
   }
   const options = { directory, architecture: Arch[context.arch], version: context.packager.appInfo.version,
-    sourceCommit: process.env.OMNI_RELEASE_COMMIT || (platform === "win32" ? null : process.env.GITHUB_SHA || null) };
-  if (platform === "win32") await writeWindowsPortableRuntimeReceipt(options);
+    sourceCommit: signedNativeSourceCommit ?? (process.env.OMNI_RELEASE_COMMIT || (platform === "win32" ? null : process.env.GITHUB_SHA || null)) };
+  if (platform === "win32") await writeWindowsPortableRuntimeReceipt({ ...options, expectedWorkerArchitecture: expectedWindowsWorker });
   else await writePosixPortableRuntimeReceipt({ ...options, platform });
 };

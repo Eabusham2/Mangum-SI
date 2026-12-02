@@ -25,7 +25,7 @@ import type {
   ToolPermissionRecord
 } from "../shared/types";
 import type { BrainService, ExternalToolSchema } from "./brainService";
-import { PluginCatalog } from "./pluginCatalog";
+import { PluginCatalog, type ReviewedPluginDraftInstall } from "./pluginCatalog";
 import { pluginSemanticLearningExperience } from "./pluginSemanticLearning";
 import {
   exportPluginPortability,
@@ -279,6 +279,14 @@ export class PluginService implements CustomToolResolver, PluginTrainingFormatRe
     const installed = await this.catalog.install(value, sourceLabel);
     await this.syncSchemas();
     if (installed.installed) this.publishCatalog(installed.entry);
+    return installed;
+  }
+
+  async installReviewedDraft(value: unknown, review: ReviewedPluginDraftInstall): Promise<PluginInstallResult> {
+    const installed = await this.catalog.installReviewedDraft(value, review);
+    // Saving a new package starts Off; saving a version preserves the current
+    // selection. Nothing from the draft enters the active tool schema registry.
+    this.publishCatalog(installed.entry);
     return installed;
   }
 

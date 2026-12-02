@@ -21,6 +21,42 @@ class CompanionProtocolTest {
         fail("Expected the invalid protocol receipt to be rejected")
     }
 
+    private fun agentFamily(canConfigure: Boolean? = null, enabled: Boolean = true): MobileAgentFamilyPolicy {
+        val family = JSONObject().put("policyRevision", "a".repeat(64)).put("configSha256", "b".repeat(64))
+            .put("enabled", enabled).put("maximum", 3).put("branchOverrideEnabled", false)
+        if (canConfigure != null) family.put("canConfigure", canConfigure)
+        val snapshot = JSONObject("""{"schemaVersion":1,"brainId":"brain","policyRevision":1,"permissions":[],"plugins":[]}""")
+            .put("agentFamily", family)
+        return requireNotNull(MobileAccessSnapshot.parse("brain", snapshot).agentFamily)
+    }
+
+    @Test fun agentFamilyConfigurationRequiresAnOptInWithoutRemovingLegacyActions() {
+        val legacy = agentFamily()
+        assertNull(legacy.configure(enabled = true, maximum = 4, branchOverrideEnabled = true))
+        assertEquals("disable", legacy.change().getString("action"))
+        assertEquals("lower-limit", legacy.change(loweringTo = 2).getString("action"))
+        assertNull(agentFamily(canConfigure = false).configure(enabled = false, maximum = 3, branchOverrideEnabled = false))
+    }
+
+    @Test fun agentFamilyConfigurationSendsTheExactReviewedSelectionAndSafeIntegerLimit() {
+        val policy = agentFamily(canConfigure = true, enabled = false)
+        val body = requireNotNull(policy.configure(enabled = true, maximum = 9_007_199_254_740_991L, branchOverrideEnabled = true))
+        assertEquals(setOf("kind", "action", "confirmed", "policyRevision", "configSha256", "enabled", "maximum", "branchOverrideEnabled"),
+            body.keys().asSequence().toSet())
+        assertEquals("agent-family-policy", body.get("kind"))
+        assertEquals("configure", body.get("action"))
+        assertEquals(true, body.get("confirmed"))
+        assertEquals("a".repeat(64), body.get("policyRevision"))
+        assertEquals("b".repeat(64), body.get("configSha256"))
+        assertEquals(true, body.get("enabled"))
+        assertEquals(9_007_199_254_740_991L, body.get("maximum"))
+        assertEquals(true, body.get("branchOverrideEnabled"))
+        assertEquals(1L, policy.configure(enabled = false, maximum = 1, branchOverrideEnabled = false)?.get("maximum"))
+        assertNull(policy.configure(enabled = true, maximum = 0, branchOverrideEnabled = false))
+        assertNull(policy.configure(enabled = true, maximum = 9_007_199_254_740_992L, branchOverrideEnabled = false))
+        assertNull(policy.configure(enabled = false, maximum = 3, branchOverrideEnabled = false))
+    }
+
     @Test fun requiresProtocolTwoAndValidPairCredentials() {
         val response = JSONObject().put("schemaVersion", 1).put("protocolVersion", 2)
             .put("token", "A".repeat(43)).put("device", JSONObject().put("id", "device-1"))

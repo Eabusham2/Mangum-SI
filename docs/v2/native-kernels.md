@@ -384,6 +384,60 @@ and [TensorFold's tiled SIMD-group projection](https://github.com/ashhart/Tensor
 This is original bounded-integer code using those execution techniques, not a
 port of a foreign model or quantization method.
 
+## Standard single-launch Metal decode
+
+The actual Standard packed forward can issue one integer projection launch
+for the warmed, bias-free, contact-free 672→2,016 single-token QKV shape on
+the pinned M1 / macOS 26.3 / CPython 3.11.9 / Torch 2.10 runtime. It requires
+Acceleration on, the original resident packed owner/kernel/dispatcher, and
+the pinned runtime. Studio's serial Chat and Resume dispatcher may use the
+launch alongside its own stdio control and device-reporting threads. Those
+threads still deliver Stop and Steer; this path does not pause them, disable GC
+or change signal delivery. A changed callback, audit observer, native add-on,
+unrecognized Python thread, or competing placement policy keeps stock rows.
+Other dimensions, learning, and Acceleration Off keep their existing paths.
+
+A real exclusive M1 projection fixture checked matching output, weights and
+RNG on both routes, including stock fallback for a peer thread and late Python
+and native audit hooks. Five warmed synchronized pairs on that fixture favored
+the single launch (4.02× median, 3.64× minimum). This is not a desktop decode or
+whole-brain throughput measurement. Focused host/transport fixtures cover the
+live admission and control paths without running a brain; desktop throughput
+on the new live route has not been measured.
+
+## Best Work on an explicit CUDA home
+
+An eligible Best Work wave on an already selected `cuda:N` NVIDIA CUDA or AMD
+ROCm device admits as many concurrent branch forwards as its available
+allocation allows, up to the existing branch limit. An explicit non-default
+owner stream keeps the existing shared-queue path. On the default stream, the
+private queues wait for its input work; the default stream is never used as a
+worker-thread launch queue. ROCm pins each private stream to one worker thread
+and budgets both BLAS workspace pools for that pair. The branch queues drain before
+private resources are released or results are delivered. This does not create
+a new placement, change the packed backend, or grant CPU-tile fallback rights.
+Automatic placement, ambiguous stream sentinels, graph capture, shared or
+unverified CUDA memory, missing physical grants, typed source fences, and
+unverified observers keep the serial path. If the reviewed grant changes
+while the wave reserves resources, Omni releases that bid before starting
+any branch on a private CUDA queue. The same-device serial reference
+must match the complete result, cache, invocation and RNG state, and the joined
+forwards must win the complete synchronized timing comparison. The offline
+checks verify scheduling and resource lifetimes, not physical CUDA kernel
+overlap or throughput.
+
+For admitted CPU forwards and private CUDA lanes, a completed forward frees
+its slot for the next ready forward while slower peers continue. The same
+resource reservation bounds the number of live forwards; sampling and action
+handling still consume results in owner order. Shared device queues still
+finish their fixed group before starting another.
+
+Basic keeps Best Work forwards on the original, serial brain owner. With
+Acceleration on, a forward can use an already-measured CPU worker plan for an
+eligible packed projection. It does not tune during Best Work, change the
+selected device, or share the branch's cache or random state. A cold, stale,
+or unaffordable plan leaves the original projection in charge.
+
 ## Ultra floating-rate grouped decoding
 
 The actual `ultra_device_projection.project` forward consumer can select

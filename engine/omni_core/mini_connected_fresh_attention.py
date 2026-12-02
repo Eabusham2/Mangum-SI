@@ -53,6 +53,7 @@ def _result(brain, boundary, *, idempotent):
 def start_mini_connected_fresh_attention(worker, brain, operation_id, expected_root_sha256, cancelled, *, _source_cleanup=None):
     from .brain import FRESH_ATTENTION_FORMAT, FRESH_ATTENTION_VERSION, _iso_now
     from .mini_connected_layout import is_mini_connected_digest
+    from .mini_connected_merge_afterimages import retire_mini_connected_saved_afterimages
 
     mount = brain._mini_connected_mount
     selected = mount.checkpoint.selected_root
@@ -113,7 +114,8 @@ def start_mini_connected_fresh_attention(worker, brain, operation_id, expected_r
         brain.liquid_state.zero_()
         brain.memory._joint_recall_audit = {}
         lifecycle = brain.memory_lifecycle.clear_attention()
-        cleared.update(lifecycleScratch=lifecycle["afterimageItems"], activeFocus=lifecycle["activeFocus"])
+        inherited = retire_mini_connected_saved_afterimages(brain.paged_working_memory)
+        cleared.update(lifecycleScratch=lifecycle["afterimageItems"] + inherited, activeFocus=lifecycle["activeFocus"])
         if brain.paged_working_memory.clear() != paged or brain.paged_working_memory.count():
             raise RuntimeError("Connected Mini Fresh Attention did not clear the actual temporary working pages")
         brain.working_memory, brain.workspace_items, brain.novelty_streak = [], [], 0

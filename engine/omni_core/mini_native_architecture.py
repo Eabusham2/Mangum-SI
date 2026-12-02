@@ -36,8 +36,7 @@ def require_mini_working_memory_selection(mode, extended, *, memory_offload_byte
     if not extended:
         if allow_primary_kv:
             raise ValueError("Mini primary KV requires its reviewed Extended configuration")
-        return
-    if allow_primary_kv:
+    elif allow_primary_kv:
         if (type(memory_offload_bytes) is not int or type(context_offload_bytes) is not int
                 or not 0 < memory_offload_bytes <= context_offload_bytes):
             raise ValueError("Mini primary KV needs its reviewed Extended spill byte selection")
@@ -48,10 +47,12 @@ def require_mini_working_memory_selection(mode, extended, *, memory_offload_byte
         from .device_resources import validate_device_resource_settings
 
         settings = validate_device_resource_settings(device_resources)
-        if (settings["storageDirectories"] or (settings.get("regionalExecution") or {}).get("enabled")
-                or any((row["deviceId"] == "ram:system" and (not row["enabled"] or row["autoIncrease"]))
-                       or (row["deviceId"] != "ram:system" and row["enabled"]) for row in settings["allocations"])):
-            raise ValueError("Mini Extended working memory requires its CPU and primary storage without alternate device grants")
+        placed = bool(settings["storageDirectories"] and allow_primary_kv and settings["allowStorageSpill"])
+        if ((settings["storageDirectories"] and not placed) or (settings.get("regionalExecution") or {}).get("enabled")
+                or any((row["deviceId"] == "ram:system" and not row["enabled"])
+                       or (row["deviceId"] != "ram:system" and row["enabled"] and
+                           not (placed and row["deviceId"].startswith("storage:"))) for row in settings["allocations"])):
+            raise ValueError("Mini working memory requires its CPU and a reviewed retained-KV handoff for configured drives")
 
 
 def reject_unavailable_mini_config(config):

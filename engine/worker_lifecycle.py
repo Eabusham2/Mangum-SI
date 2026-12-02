@@ -15,6 +15,28 @@ from omni_core.execution_checkpoint import ExecutionCheckpointStore
 from omni_core.chat_tool_observation import ChatToolObservationInbox
 
 
+def _effect_free_companion_resuspension(entry, manifest):
+    """Only an already-validated, plain text capsule with no old host effects."""
+    if (entry.get("status") != "suspended" or manifest.get("status") != "suspended"
+            or manifest.get("phase") != "single-pass"):
+        return False
+    frontier, presentation, worker = (manifest.get(key) for key in ("frontier", "presentation", "worker"))
+    if (type(frontier) is not dict or frontier.get("phase") != "native-text-token-boundary"
+            or frontier.get("exactSupportedResume") is not True or type(presentation) is not dict
+            or presentation.get("actions") != [] or type(worker) is not dict or worker.get("actions") != []):
+        return False
+    receipt, inbox = presentation.get("inputReceipt"), worker.get("inbox")
+    if (type(receipt) is not dict or receipt.get("nativeAudioInput") is not None or type(inbox) is not dict
+            or inbox.get("format") != "omni-chat-observation-frontier" or inbox.get("version") != 2
+            or not all(key in worker and inbox.get(key) == worker[key] for key in ("brainId", "turnId"))
+            or any(inbox.get(key) != empty for key, empty in (
+                ("expected", {}), ("seen", []), ("awaiting", []), ("pending", []), ("receipts", {})))):
+        return False
+    proof = entry.get("ultraNativeResume", {})
+    return type(proof) is dict and all(proof.get(key, []) == [] for key in (
+        "actionAliases", "effectOutbox", "imaginationChoices", "imaginationIntents"))
+
+
 class RootOwnedObservationInbox:
     """Root permission receipts enter only their exact borrowed native inbox."""
     def __init__(self, inbox, execution):
@@ -227,13 +249,15 @@ class WorkerLifecycle:
         source = resolve_execution_engine(root_store.engine, entry, resumed=bool(entry.get("resumeEnginePath")))
         store = ExecutionCheckpointStore(source, entry["parentId"], policy=root_store.policy)
         manifest = store.current(entry.get("resumeCheckpointId", entry["sourceCheckpointId"]))
-        if (_digest(manifest) != entry.get("resumeManifestSha256", entry["sourceManifestSha256"])
+        digest = _digest(manifest)
+        if (digest != entry.get("resumeManifestSha256", entry["sourceManifestSha256"])
                 or manifest["bindingId"] != entry["sourceBindingId"]):
             raise ValueError("The inherited published frontier lost its exact source binding")
         return {"brainId": identifier, "executionId": entry["id"], "parentId": entry["parentId"],
             "originalTurnId": entry["originalTurnId"], "rootHumanMessageId": entry["rootHumanMessageId"],
             "frontier": {**copy.deepcopy(manifest["frontier"]), "turnId": entry["rootTurnId"]},
-            "presentation": copy.deepcopy(manifest["presentation"])}
+            "presentation": copy.deepcopy(manifest["presentation"]),
+            **({"companionResuspensionSha256": digest} if _effect_free_companion_resuspension(entry, manifest) else {})}
 
     def request_chat_suspension(self, params):
         identifier, turn_id = self._brain_id(params), params.get("streamId")
@@ -715,14 +739,23 @@ class WorkerLifecycle:
         """Continue an adopted frontier via its registered regional owners."""
         self._require_pending_idle_output_settled(params)
         from worker import ChatSteeringState, RpcFault
-        from omni_core.connected_execution import ConnectedExecutionQueue
+        from omni_core.connected_execution import ConnectedExecutionQueue, _digest
         if any(key in params for key in ("input", "text", "message")):
             raise RpcFault(-32602, "Inherited resume never admits another input")
         root = self._get(params)
         execution_id = params.get("executionId")
         if not isinstance(execution_id, str) or not re.fullmatch(r"[a-f0-9]{64}", execution_id):
             raise RpcFault(-32602, "Inherited resume requires its owned execution identity")
+        companion_digest = params.get("companionResuspensionSha256")
+        if companion_digest is not None:
+            if (type(companion_digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", companion_digest)
+                    or self.inherited_execution_presentation(params).get("companionResuspensionSha256") != companion_digest):
+                raise RpcFault(-32602, "The companion's reviewed inherited checkpoint changed; review it again")
         with ConnectedExecutionQueue(root).prepare(execution_id) as execution:
+            if companion_digest is not None and (not hasattr(execution, "manifest")
+                    or not _effect_free_companion_resuspension(execution.entry, execution.manifest)
+                    or _digest(execution.manifest) != companion_digest):
+                raise RpcFault(-32602, "The companion's reviewed inherited checkpoint changed before opening")
             if not hasattr(execution, "payload"):
                 return execution.run()
             turn_id = execution.root_turn_id

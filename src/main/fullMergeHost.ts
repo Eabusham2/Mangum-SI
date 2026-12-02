@@ -24,6 +24,7 @@ import { basicCatalogDataDigest } from "./wholeBrainCatalogPortability";
 import { basicIdentityLinks } from "./basicIdentityTransport";
 import { requireSoloMiniMergeParentConfig } from "./fullMergeArchitecture";
 import { readSavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
+import { checkedMiniMergeDestinationResources } from "./miniMergeDestinationResources";
 
 export function mergeCanonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(mergeCanonical).join(",")}]`;
@@ -197,8 +198,10 @@ export function validateFullMergeReview(request: FullMergeStartRequest): void {
   const policy = request?.accessPolicy;
   if (!["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(request?.hardwareTier)) throw new Error("Review the destination hardware tier and RAM policy.");
   if (request.config.architectureChoice !== "mini") requireNoMiniRuntimeEvidence(request.config);
-  else if (Object.hasOwn(request.config, "native_architecture") || Object.hasOwn(request.config, "architecture_choice") || request.spillPoolSelectionId) {
-    throw new Error("Review the Mini destination without alternate native descriptors or external spill.");
+  else {
+    if (Object.hasOwn(request.config, "native_architecture") || Object.hasOwn(request.config, "architecture_choice"))
+      throw new Error("Review the Mini destination without alternate native descriptors.");
+    checkedMiniMergeDestinationResources(request.config, request.spillPoolSelectionId);
   }
   const architecture = brainArchitectureChoice({ ...request.config, hardwareTier: request.hardwareTier });
   if ((architecture === "ultra") !== (request.hardwareTier === "ultra-workstation")) {

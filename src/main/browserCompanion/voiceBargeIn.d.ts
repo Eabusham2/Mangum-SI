@@ -24,4 +24,5 @@ interface AcousticEnvironment {
 
 export function browserAcousticEnvironment(): AcousticEnvironment;
 export function createAcousticBargeIn(environment: AcousticEnvironment, onInterrupt: () => void,
-  onUnavailable?: () => void): { prepare(): Promise<boolean>; arm(): boolean; disarm(): void; close(): void };
+  onUnavailable?: () => void): { prepare(): Promise<boolean>; arm(keepTrackForRecognition?: boolean, waitForQuiet?: boolean): boolean;
+    disarm(): void; close(): void; liveAudioTrack(): ProbeTrack | undefined };

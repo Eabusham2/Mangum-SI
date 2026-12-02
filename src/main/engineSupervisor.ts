@@ -2839,13 +2839,13 @@ export class EngineSupervisor extends EventEmitter {
   /** Configure on the existing serial writer; live polls/stops read only the
    * already admitted byte ring on its metadata control lane. Never start,
    * Load, preempt or timeout-restart a neural worker for a graph observer. */
-  async routerActivity(brainId: string, storagePath: string, query: RouterSpikeQuery): Promise<unknown> {
+  async routerActivity(brainId: string, storagePath: string, query: RouterSpikeQuery, signal?: AbortSignal): Promise<unknown> {
     const child = this.child;
     if (this.workerRole !== "neural" || !child || child.killed || child.exitCode !== null || !child.stdin.writable || this.starting || this.terminating)
       throw new Error("Router activity requires an already explicitly loaded native worker.");
     const params = { brainId, storagePath, query };
-    if (query.epoch !== undefined) return await this.rawRequest("router_activity_control", params, 10_000, undefined, true);
-    const reservation = this.createRequestReservation("router_activity", params, "background", undefined, {
+    if (query.epoch !== undefined) return await this.rawRequest("router_activity_control", params, 10_000, signal, true);
+    const reservation = this.createRequestReservation("router_activity", params, "background", signal, {
       requestId: `router-capture-${randomUUID()}`, owner: "system", label: "Configuring exact LIF channel observation", brainId
     });
     const turn = this.reserveRequestTurn(reservation.controller.signal);
@@ -2855,10 +2855,12 @@ export class EngineSupervisor extends EventEmitter {
         throw new Error("Router capture's loaded owner changed; no replacement was started.");
       this.activeRequest = reservation; reservation.dispatched = true;
       this.transitionActivity(reservation, "running");
+      // Cancellation bounds admission while queued. Once offered to the
+      // worker, retain its exact epoch receipt so the caller can retire it.
       const value = await this.rawRequest("router_activity", params, 10_000, undefined, true);
       this.transitionActivity(reservation, "complete"); return value;
     } catch (error) {
-      this.transitionActivity(reservation, "failed"); throw error;
+      this.transitionActivity(reservation, reservation.controller.signal.aborted ? "cancelled" : "failed"); throw error;
     } finally {
       if (this.activeRequest === reservation) this.activeRequest = undefined;
       turn.release(); this.finishRequestReservation(reservation);
@@ -3708,7 +3710,9 @@ export class EngineSupervisor extends EventEmitter {
     if (this.workerRole !== "neural") throw new Error("Inherited execution status requires the neural worker.");
     if (!await this.start()) throw new Error(this.lastError || "Native inherited status is unavailable.");
     const result = await this.rawRequest("inherited_execution_presentation", { brainId, storagePath, executionId }, 30_000, undefined, true) as NativeInheritedPresentation;
-    if (!result || result.brainId !== brainId || result.executionId !== executionId || !result.frontier || !result.presentation) {
+    if (!result || result.brainId !== brainId || result.executionId !== executionId || !result.frontier || !result.presentation ||
+        result.companionResuspensionSha256 !== undefined && (typeof result.companionResuspensionSha256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(result.companionResuspensionSha256))) {
       throw new Error("Invalid native inherited execution presentation.");
     }
     return result;

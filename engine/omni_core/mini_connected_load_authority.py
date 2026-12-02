@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ from .brain_lease import BrainOwnerLease
 from .mini_connected_adoption import MiniConnectedLoadPlan, admit_mini_connected_load
 from .mini_connected_application import _validate_root
 from .mini_connected_layout import validate_mini_connected_architecture
+from .mini_projection_preferences import (checked_mini_regional_cuda_projection_cohort, checked_mini_regional_projection,
+    selected_mini_storage_policy_sha256)
 from .mini_connected_sources import _MANIFEST, _WINDOW, _record, _unique_json
 from .mini_creation_origin import _owned_file
 from .offload import ResourcePolicy
@@ -35,6 +38,8 @@ _FIELDS = {"format", "version", "operation", "executionDevice", "hardwareTier", 
     "ramEpoch", "ramBudgetBytes", "requiredRamBytes", "storagePoolBytes", "requiredStorageBytes", "pager"}
 _PAGER = {"cpuHotBytes", "residentBytes", "tileBytes", "pageTokens", "scratchBytes"}
 _RESUME = {"checkpointId", "manifestSha256"}
+_RAM = {"mode", "startPercent", "automaticIncrease"}
+_KV = {"storageSettings", "regions"}
 _HANDOFF_LIMIT = 16 * 1024
 _NO_HANDOFF = "Connected Mini Load needs its exact one-shot Main handoff"
 _WHERE = "owner=? AND main_pid=? AND main_session=? AND request_id=? AND worker_pid=?"
@@ -106,7 +111,7 @@ def _open_ledger(path, identity, mode):
 
 def _descriptor(raw, epoch, launch, storage, filesystem):
     value = _json(raw)
-    if (type(value) is not dict or set(value) not in (_FIELDS, _FIELDS | {"resume"})
+    if (type(value) is not dict or set(value).difference({"resume", "ramPreference", "kvPlacement", "regionalProjection", "cudaProjectionCohort"}) != _FIELDS
             or value["format"] != "omni-main-mini-connected-load-handoff"
             or type(value["version"]) is not int or value["version"] != 1 or value["operation"] != "load"
             or value["executionDevice"] != "cpu" or value["hardwareTier"] not in ("micro", "personal", "gpu", "workstation")
@@ -123,6 +128,35 @@ def _descriptor(raw, epoch, launch, storage, filesystem):
         if (type(resume) is not dict or set(resume) != _RESUME or not _text(resume["checkpointId"], _CHECKPOINT)
                 or not _text(resume["manifestSha256"], _HASH)):
             raise ValueError("Connected Mini Load must identify its exact Root-selected resume manifest")
+    if "ramPreference" in value:
+        ram = value["ramPreference"]
+        if (type(ram) is not dict or set(ram) != _RAM or ram["automaticIncrease"] is not True
+                or type(ram["startPercent"]) not in (int, float) or not math.isfinite(ram["startPercent"])
+                or (ram["startPercent"] != 0 if ram["mode"] == "auto" else
+                    ram["mode"] != "manual" or not 30 <= ram["startPercent"] <= 100)):
+            raise ValueError("Connected Mini Load has another RAM preference")
+    if "kvPlacement" in value:
+        kv = value["kvPlacement"]
+        if (type(kv) is not dict or set(kv) != _KV or type(kv["regions"]) is not list or not 2 <= len(kv["regions"]) <= 256):
+            raise ValueError("Connected Mini Load needs its original retained KV region map")
+        from .device_resources import validate_device_resource_settings
+
+        settings = validate_device_resource_settings(kv["storageSettings"])
+        if ("regionalExecution" in settings or not settings["allowStorageSpill"] or not settings["storageDirectories"]
+                or any(not Path(path).is_absolute() for path in settings["storageDirectories"])
+                or any(not row["deviceId"].startswith("storage:") for row in settings["allocations"])):
+            raise ValueError("Connected Mini Load retained KV storage settings cannot authorize another domain")
+        if (any(type(row) is not dict or set(row) != {"regionId", "scratchBytes"} or row["regionId"] != f"mini-region-{index}"
+                or type(row["scratchBytes"]) is not int or row["scratchBytes"] < 0 or row["scratchBytes"] % 4096
+                for index, row in enumerate(kv["regions"]))
+                or not 0 < sum(row["scratchBytes"] for row in kv["regions"]) < value["requiredStorageBytes"]):
+            raise ValueError("Connected Mini Load retained KV caps exceed or do not match their exact region map")
+    if "regionalProjection" in value:
+        checked_mini_regional_projection(value["regionalProjection"])
+    if "cudaProjectionCohort" in value:
+        if "regionalProjection" in value:
+            raise ValueError("Connected Mini cannot use a single projection scope with a CUDA cohort")
+        checked_mini_regional_cuda_projection_cohort(value["cudaProjectionCohort"])
     pager = value["pager"]
     if (type(pager) is not dict or set(pager) != _PAGER
             or any(not _int(pager[key]) for key in _PAGER - {"scratchBytes"})
@@ -140,8 +174,35 @@ def _require_current_grant(db, launch, value):
     ) FROM active_runtime_ram r JOIN owners o ON o.owner=r.owner AND o.ram=r.budget
     WHERE r.owner=? AND r.pid=? AND r.session=? AND r.epoch=?""", (*launch[:3], value["ramEpoch"])).fetchone()
     if (row is None or row[0] != value["ramBudgetBytes"] or not _int(row[1]) or row[0] > row[1]
-            or row[2] not in ("auto", "manual") or row[3] != value["storagePoolBytes"] or row[4] != 0):
+            or row[2] not in (("auto",) if "ramPreference" in value else ("auto", "manual"))
+            or row[3] != value["storagePoolBytes"] or row[4] != 0):
         raise ValueError("Connected Mini Load needs its exact current Main CPU resource grant")
+
+
+def _load_resource_policy(engine, owner, value):
+    ram = value.get("ramPreference")
+    kv = value.get("kvPlacement")
+    settings = None
+    if ram is not None or kv is not None:
+        settings = ({"version": 1, "allowStorageSpill": False, "autoIncreaseStorage": False, "storageDirectories": [], "allocations": []}
+                    if kv is None else {**kv["storageSettings"], "allocations": list(kv["storageSettings"]["allocations"])})
+        if ram is not None:
+            settings["allocations"].append({"deviceId": "ram:system", "enabled": True, "mode": ram["mode"],
+                "percent": ram["startPercent"] if ram["mode"] == "manual" else 90, "autoIncrease": True})
+    payer = ResourcePolicy(engine, shared_resource_owner_id=owner, shared_storage_pool_bytes=value["storagePoolBytes"],
+        hardware_tier=value["hardwareTier"], execution_device="cpu", include_accelerator_memory=False,
+        device_resource_settings=settings)
+    if ram is not None:
+        payer._mini_projection_reviewed_ram = (ram["mode"], ram["startPercent"] if ram["mode"] == "manual" else 90)
+    if kv is not None:
+        payer._mini_projection_reviewed_kv_drives = selected_mini_storage_policy_sha256(kv["storageSettings"])
+    if "regionalProjection" in value:
+        # It is placement intent until the live per-request device grant
+        # carries this same scope; the payer itself still owns only CPU.
+        payer._mini_regional_projection = checked_mini_regional_projection(value["regionalProjection"])
+    if "cudaProjectionCohort" in value:
+        payer._mini_regional_cuda_projection_cohort = checked_mini_regional_cuda_projection_cohort(value["cudaProjectionCohort"])
+    return payer
 
 
 @contextmanager
@@ -188,6 +249,10 @@ def _selected_storage(engine, owner, value, payer):
                 or architecture["hardwareTier"] != value["hardwareTier"]):
             raise ValueError("Connected Mini Load selected another saved native architecture")
         regions, pager = len(architecture["regions"]), value["pager"]
+        if "regionalProjection" in value:
+            checked_mini_regional_projection(value["regionalProjection"], regions)
+        if "cudaProjectionCohort" in value:
+            checked_mini_regional_cuda_projection_cohort(value["cudaProjectionCohort"], regions)
         if pager["cpuHotBytes"] < regions or pager["residentBytes"] < regions:
             raise ValueError("Connected Mini Load CPU pager cannot cover every original region")
     return restore_bytes
@@ -220,8 +285,9 @@ def admit_main_mini_connected_load(worker, storage, request_id, lease):
             _require_current_grant(db, launch, value)
         # Normal native metering, not an injected measurement provider or a
         # descriptor override of the current Main ceiling.
-        payer = ResourcePolicy(engine, shared_resource_owner_id=launch[0], shared_storage_pool_bytes=value["storagePoolBytes"],
-            hardware_tier=value["hardwareTier"], execution_device="cpu", include_accelerator_memory=False)
+        payer = _load_resource_policy(engine, launch[0], value)
+        if "kvPlacement" in value:
+            payer.require_retained_kv_drive_placement()
         restore_bytes = _selected_storage(engine, launch[0], value, payer)
         if _launch_identity(worker, storage, request_id, lease) != launch:
             raise ValueError(_NO_HANDOFF)
@@ -244,8 +310,9 @@ def admit_main_mini_connected_load(worker, storage, request_id, lease):
         payer.require_disk(restore_bytes, "Connected Mini selected mutable application restore")
     pager = value["pager"]
     resume = value.get("resume")
+    kv = tuple(row["scratchBytes"] for row in value["kvPlacement"]["regions"]) if "kvPlacement" in value else ()
     plan = MiniConnectedLoadPlan(payer, value["selectedRootSha256"], pager["cpuHotBytes"], pager["residentBytes"],
         pager["scratchBytes"], pager["tileBytes"], pager["pageTokens"],
-        (resume["checkpointId"], resume["manifestSha256"]) if resume is not None else None)
+        (resume["checkpointId"], resume["manifestSha256"]) if resume is not None else None, kv)
     with admit_mini_connected_load(worker, storage, plan):
         yield plan

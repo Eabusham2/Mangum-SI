@@ -491,8 +491,13 @@ class WorkingAttentionPager:
     def retained_kv_spill_only(self) -> bool:
         return self._retained_kv_primary is not None
 
+    @property
+    def retained_kv_storage_placement(self):
+        return None if self._retained_kv_primary is None else ("selected-drives" if self._retained_kv_primary[3] else "primary-volume")
+
     def _selected_retained_kv_primary(self):
         from .native_core_paging import _native_file_identity
+        from .mini_projection_preferences import selected_mini_storage_policy_sha256
         from .offload import ResourcePolicy
 
         policy = self.resource_policy
@@ -500,12 +505,15 @@ class WorkingAttentionPager:
                 or not 0 < self.scratch_budget_bytes <= policy.shared_storage_pool_bytes or self._retained_context_pools):
             raise ValueError("retained KV spill needs its admitted CPU and primary storage pool")
         manager = policy.device_resources
+        selected_drives = None
         if manager is not None:
             settings = manager.settings
-            if (settings["allowStorageSpill"] is not True or settings["storageDirectories"]
+            selected_drives = selected_mini_storage_policy_sha256(settings)
+            if (settings["allowStorageSpill"] is not True
                     or (settings.get("regionalExecution") or {}).get("enabled")
-                    or any(row["enabled"] and row["deviceId"] != "ram:system" for row in settings["allocations"])):
-                raise ValueError("retained KV spill cannot use alternate device or storage grants")
+                    or any(row["enabled"] and row["deviceId"] != "ram:system" and
+                           not (selected_drives and row["deviceId"].startswith("storage:")) for row in settings["allocations"])):
+                raise ValueError("retained KV spill cannot use alternate compute grants")
         root = policy.probe_path.resolve(strict=True)
         if not self.directory.is_relative_to(root) or self.directory.resolve() != self.directory:
             raise ValueError("retained KV spill needs its owned primary activity directory")
@@ -516,11 +524,11 @@ class WorkingAttentionPager:
         if (not stat.S_ISDIR(original.st_mode) or not parent.is_dir()
                 or parent.lstat().st_dev != original.st_dev):
             raise ValueError("retained KV spill cannot borrow a different filesystem")
-        return policy, root, _native_file_identity(original)
+        return policy, root, _native_file_identity(original), selected_drives
 
     @_pager_state_guard
     def configure_retained_kv_spill_only(self, enabled: bool) -> None:
-        """Select an already admitted primary scope only at an empty pager."""
+        """Select an admitted retained-page storage scope only at an empty pager."""
         if type(enabled) is not bool or self._closed or self._closing:
             raise ValueError("retained KV spill requires an open pager and a boolean selection")
         selected = self._selected_retained_kv_primary() if enabled else None
@@ -913,6 +921,13 @@ class WorkingAttentionPager:
             _ACTIVE_PAGER.reset(token)
             _ACTIVE_CANCELLATION.reset(cancellation)
 
+    def activate_owned_child(self, child: "WorkingAttentionPager"):
+        scoped = _ACTIVE_CANCELLATION.get()
+        if (type(child) is not WorkingAttentionPager or child is self or _ACTIVE_PAGER.get() is not self
+                or scoped is None or scoped[0] is not self or child.resource_policy is not self.resource_policy):
+            raise ValueError("regional attention needs its active root and the same admitted resource owner")
+        return child.activate(cancelled=scoped[1])
+
     @_pager_state_guard
     def _resource_status(self, estimated_ram_bytes: int = 0) -> Dict[str, Any]:
         if self.resource_policy is None:
@@ -1010,14 +1025,18 @@ class WorkingAttentionPager:
         return _OwnedSpillLease(self, allocated, shared)
 
     def _reserve_page_spill(self, size, operation, suffix, *, backing=None, _placed_only=False, _page=None):
+        selected_drives = self.retained_kv_storage_placement == "selected-drives"
         if self.retained_kv_spill_only:
             self._require_retained_kv_page(_page)
             self._require_retained_kv_primary()
             if (_placed_only or backing is None or backing is not _page.backing or suffix != ".activity"
                     or backing.receipt.path.parent != self.directory):
                 raise ValueError("retained KV spill needs its original primary page backing")
-        place = None if self.retained_kv_spill_only else getattr(self.resource_policy, "allocate_spill_file", None)
+        place = (getattr(self.resource_policy, "allocate_retained_kv_spill_file", None) if selected_drives else
+                 None if self.retained_kv_spill_only else getattr(self.resource_policy, "allocate_spill_file", None))
         placed = place(size, operation, suffix, cancelled=self.check_cancelled) if callable(place) else None
+        if selected_drives and placed is None:
+            self._pause("retained KV awaits its original selected drive; primary fallback is not authorized")
         if _placed_only and placed is None:
             self._pause("shared KV suffix awaits its authorized selected placement")
         if placed is not None and backing is not None:
@@ -1139,7 +1158,7 @@ class WorkingAttentionPager:
             receipt.capture(backing.descriptor)
         finally:
             backing.descriptor_identity = receipt.identity
-        if self.retained_kv_spill_only and receipt.identity[0] != self._retained_kv_primary[2][0]:
+        if self.retained_kv_storage_placement == "primary-volume" and receipt.identity[0] != self._retained_kv_primary[2][0]:
             raise ValueError("created retained KV file is not on the selected primary filesystem")
         with os.fdopen(backing.descriptor, "wb", closefd=False) as handle:
             if handle.write(payload) != len(payload):
@@ -1503,8 +1522,12 @@ class WorkingAttentionPager:
             raise ValueError("cold working activity lost its current page owner")
         if self.retained_kv_spill_only:
             self._require_retained_kv_page(page)
-            if page.path.parent != self.directory or page.backing is None or page.backing.placed_open is not None:
-                raise ValueError("cold retained KV lost its original primary page backing")
+            self._require_retained_kv_primary()
+            placed = self.retained_kv_storage_placement == "selected-drives"
+            if (page.backing is None or (page.backing.placed_open is not None) != placed
+                    or not placed and page.path.parent != self.directory):
+                raise ValueError("cold retained KV lost its original reviewed page backing")
+            page.backing.require_drive()
         binding = (page.identifier, page.path, page.shape, page.dtype, page.size, page.digest)
         if page.capacity is None:
             return binding

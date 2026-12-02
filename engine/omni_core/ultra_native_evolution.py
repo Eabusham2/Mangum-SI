@@ -383,6 +383,8 @@ def _load_record(manager, candidate_id):
 
 def propose(manager, **options):
     from . import evolution as common
+    from .unlearning_replay import require_eligible_evolution_texts
+
     _require_native(manager)
     assert_architecture_quiescent(manager.brain)
     started = time.monotonic()
@@ -395,6 +397,19 @@ def propose(manager, **options):
             texts=options.get("texts"), source_ids=options.get("source_ids"), epochs=options.get("epochs", 1),
             latent_replay=options.get("latent_replay", False), architecture_change=options.get("architecture_change"),
             weight_patch=options.get("weight_patch"), geometry_holdouts=options.get("geometry_holdouts"))
+    cancelled, progress = options.get("cancel_check"), options.get("progress")
+    _cancel(cancelled)
+    texts = list(nap_prepared["texts"]) if nap_prepared is not None else list(dict.fromkeys(
+        value.replace("\0", "") for value in options.get("texts") or () if isinstance(value, str) and value.strip()))
+    selected = list(dict.fromkeys(str(value) for value in options.get("source_ids") or () if str(value)))
+    source_lookup = {str(row.get("id")): row for row in manager.brain.training_sources if isinstance(row, dict)}
+    for source_id in (() if nap_prepared is not None else selected):
+        raw = source_lookup.get(source_id, {}).get("raw_text")
+        if isinstance(raw, str) and raw.strip(): texts.append(raw.replace("\0", ""))
+        elif not options.get("latent_replay", False): raise ValueError("selected native source has no retained literal text: " + source_id)
+    texts = list(dict.fromkeys(texts))
+    if nap_prepared is None:
+        require_eligible_evolution_texts(manager.brain, texts, cancelled=cancelled)
     mutation = normalize_architecture_change(options.get("architecture_change"))
     weight_patch = options.get("weight_patch")
     weight_admission = weight_admission_record = None
@@ -408,11 +423,6 @@ def propose(manager, **options):
     coordinate_migration = mutation is not None and mutation["mutation"] in ("resize-width", "repartition-heads")
     epochs = options.get("epochs", 1)
     if type(epochs) is not int or epochs < 1: raise ValueError("native evolution epochs must be a positive integer")
-    cancelled, progress = options.get("cancel_check"), options.get("progress")
-    _cancel(cancelled)
-    texts = list(nap_prepared["texts"]) if nap_prepared is not None else list(dict.fromkeys(
-        value.replace("\0", "") for value in options.get("texts") or () if isinstance(value, str) and value.strip()))
-    selected = list(dict.fromkeys(str(value) for value in options.get("source_ids") or () if str(value)))
     objectives = list(options.get("objectives") or ["language-prediction", "modality-reconstruction", "typed-tool-prediction", "retention", "capability"])
     provenance = common._validate_json(dict(options.get("provenance") or {}), "native provenance")
     recursive = options.get("recursive_parent_candidate_id")
@@ -422,13 +432,11 @@ def propose(manager, **options):
     if options.get("geometry_holdouts") is not None:
         register_geometry_holdouts(manager.brain, options["geometry_holdouts"], cancelled=cancelled)
     if practice_prepared is None or getattr(manager.brain, "geometry_holdout_registration", None) is not None:
-        load_registered_geometry_holdouts(manager.engine_path, cancelled=cancelled)
-    source_lookup = {str(row.get("id")): row for row in manager.brain.training_sources if isinstance(row, dict)}
-    for source_id in (() if nap_prepared is not None else selected):
-        raw = source_lookup.get(source_id, {}).get("raw_text")
-        if isinstance(raw, str) and raw.strip(): texts.append(raw.replace("\0", ""))
-        elif not options.get("latent_replay", False): raise ValueError("selected native source has no retained literal text: " + source_id)
-    texts = list(dict.fromkeys(texts))
+        geometry = load_registered_geometry_holdouts(manager.engine_path, cancelled=cancelled)
+        if practice_prepared is not None:
+            from .autonomous_practice import require_practice_geometry_independence
+
+            require_practice_geometry_independence(practice_prepared, geometry, manager.brain.resource_policy, cancelled=cancelled)
     if not texts and not options.get("latent_replay", False) and weight_patch is None and nap_prepared is None and practice_prepared is None:
         raise ValueError("native evolution needs real selected text or retained replay; insertion alone is not useful learning")
     manager.brain.save()
@@ -668,7 +676,7 @@ def evaluate(manager, candidate_id, *, cancel_check=None):
         if practice_candidate:
             practice_training = manager._load_practice_training(candidate_id, record, baseline,
                 state_checksum=record["candidateStateChecksum"], metadata_sha256=source.source.metadata_sha256,
-                candidate=candidate, signature=geometry)
+                candidate=candidate, signature=geometry, cancel_check=cancelled)
         from .ultra_native_runtime import ultra_native_runtime_audit
         audit = ultra_native_runtime_audit(actual_native_host(candidate).result.module)
         readings = candidate.resource_policy.status()

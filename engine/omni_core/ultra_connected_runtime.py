@@ -128,8 +128,11 @@ def _adopt_held_replay(brain, boundary, expected, region_id, offset, parent_widt
             or width <= 0 or offset < 0 or parent_width <= 0 or offset + parent_width > width
             or type(after_sequence) is not int or after_sequence < 0):
         raise ValueError("native replay coordinate geometry is invalid")
-    from .unlearning_replay import parent_replay_floor
-    after_sequence = max(after_sequence, parent_replay_floor(brain, region_id, source_engine=boundary.owner.path.parent.parent))
+    from .unlearning_replay import eligible_replay_filter, parent_replay_floor
+    excluded_floor = parent_replay_floor(brain, region_id, source_engine=boundary.owner.path.parent.parent,
+        replay_connection=boundary.connection, cancelled=cancelled)
+    after_sequence = max(after_sequence, excluded_floor)
+    condition, arguments = eligible_replay_filter(after_sequence, excluded_floor)
     keys = ("count", "highWaterId", "allocationSequence", "rowSha256")
     def validate():
         boundary.validate()
@@ -150,7 +153,7 @@ def _adopt_held_replay(brain, boundary, expected, region_id, offset, parent_widt
         validate()
         with brain.replay._connect() as target:
             target.execute("CREATE TABLE IF NOT EXISTS merge_origins(origin_sha256 TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE)")
-            for row in boundary.connection.execute("SELECT sequence,created_at,sha256,dtype,shape_json,payload FROM replay WHERE sequence>? ORDER BY sequence", (after_sequence,)):
+            for row in boundary.connection.execute(f"SELECT sequence,created_at,sha256,dtype,shape_json,payload FROM replay AS candidate WHERE {condition} ORDER BY sequence", arguments):
                 _check(cancelled)
                 value = DurableReplayBuffer._decode((row[0], row[2], row[3], row[4], row[5]))
                 origin = _digest([region_id, row[0], row[1], row[2], row[3], row[4]])

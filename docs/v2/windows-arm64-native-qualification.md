@@ -1,9 +1,10 @@
-# Windows ARM64 native dependency qualification
+# Windows ARM64 native worker qualification
 
 The normal Windows-on-Arm release still pairs a native Electron shell with an
-emulated x64 worker. The opt-in builder below prepares a separate **native**
-dependency candidate. It never changes a release target, installs into the
-current Python environment, freezes a worker, or publishes an artifact.
+emulated x64 worker. The opt-in steps below prepare a native dependency
+candidate, freeze a worker in private staging, and let the usual Windows
+packager use that exact worker for an unsigned qualification package. None of
+these steps change the stable release target or publish an artifact.
 
 ## Prepare the exact inputs
 
@@ -78,12 +79,202 @@ It stages the same pinned Vulkan build inputs as Windows CI, invokes the
 existing kernel/PyInstaller build there, checks that the worker, bundled
 Python, Arrow/Parquet, and libsndfile are actual ARM64 PE binaries, and runs the existing worker health
 smoke without making or loading a brain. The checkout's `engine-dist` is not
-touched. `worker-qualification.json` records the worker and Python binary
-hashes, source and dependency receipt bindings, and the health result.
+touched. The v2 `worker-qualification.json` binds the full desktop engine and
+frozen-worker file inventories, the original source inventory, and a byte-for-byte
+copy of the dependency receipt to the health result. Record the SHA-256 printed
+by the trusted freeze run; the package step needs that digest. An older receipt
+that hashes only the EXE and Python DLL cannot be used here.
 
-A frozen-worker receipt is still not an installed Electron package, production
-codec provisioning, or an ARM64 CUDA device qualification. Native release
-work also needs installed-app smoke on Windows ARM64, licensing review of the
-selected dependency versions, and a separate native CUDA build and hardware
-qualification for RTX Spark. Other platforms and the normal Windows release
-path remain unchanged.
+## Package and smoke the exact worker on Windows ARM64
+
+Use native ARM64 Node.js and the same source checkout as the freeze. Use a
+disposable test environment without an installed Studio release for the NSIS
+smoke: the normal installer identity is preserved. Supply the original receipt
+and the digest recorded from the freeze (not a digest taken from an untrusted
+replacement):
+
+```powershell
+$env:OMNI_NATIVE_ARM64_WORKER_RECEIPT = 'C:\owoa\freeze\worker-qualification.json'
+$env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256 = 'REPLACE_WITH_ORIGINAL_LOWERCASE_SHA256'
+npm run package:win:arm64
+if ($LASTEXITCODE -ne 0) { throw 'Native ARM64 package qualification failed.' }
+pwsh -NoProfile -File scripts/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
+```
+
+With both inputs set, the normal Windows wrapper builds the desktop but does
+not rebuild the worker. It packages the sealed source-engine and frozen trees,
+rechecks the copied files and native Mini Vulkan sidecar, and emits an NSIS
+installer and ZIP named `*-Windows-arm64-native-candidate.*` under the freeze
+stage's `desktop-native-arm64-candidate` directory. That output directory must
+not already exist. Invalid evidence is rejected; when neither input is supplied,
+the wrapper takes the normal worker path, which needs x64 Python. The candidate
+path rejects stable release, signing, and the normal x64 CUDA stage.
+
+To prepare a separate RTX Spark sidecar for this **unsigned** candidate, use
+native Windows ARM64 Python and the native Visual Studio ARM64 build tools.
+The profile downloads only the hash-pinned Windows ARM64 components from
+[NVIDIA's CUDA 13.4.3 manifest](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.3.json):
+
+```powershell
+python -I scripts/stage-mini-cuda-sidecar.py --profile windows-arm64-native-spark --output-directory 'C:\owoa\cuda-arm64'
+if ($LASTEXITCODE -ne 0) { throw 'Native ARM64 CUDA sidecar staging failed.' }
+$env:OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE = 'C:\owoa\cuda-arm64'
+```
+
+Set that optional stage before packaging and keep it set during smoke. The
+packager and smoke verify the DLL, worker, source and two packaged copies
+against the original stage without adding it to the sealed CPU worker.
+Clear all three candidate variables when returning to normal packaging.
+
+The smoke command verifies the exact sealed payload and Vulkan files in both
+the expanded ZIP and silent NSIS install, runs worker health without a brain,
+and checks the installed desktop shell. Its separate
+`windows-native-arm64-candidate-smoke.json` is not a release receipt. Stable
+promotion still requires reviewed dependency redistribution, signed installed-app
+and production codec evidence, and hardware qualification of the exact native
+RTX Spark CUDA bytes in the final pair. A successful candidate smoke does not establish
+neural acceptance, GPU correctness, or GPU speed.
+
+## Stable verifier handoff (offline, no publication)
+
+### Prepare the signed package pair locally
+
+Use the same frozen native worker and native CUDA stage above from a clean
+checkout of the exact release commit. In the local Windows ARM64 packaging
+shell, supply your normal Windows signing credentials, then opt in:
+
+```powershell
+$env:OMNI_NATIVE_ARM64_SIGNED_COMMIT = 'REPLACE_WITH_VERIFIED_40_HEX_COMMIT'
+$env:OMNI_EXPECT_SIGNED = '1'
+npm run package:win:arm64
+if ($LASTEXITCODE -ne 0) { throw 'Signed native ARM64 qualification packaging failed.' }
+pwsh -NoProfile -File scripts/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
+```
+
+This leaves the unsigned candidate directory untouched. It puts canonical
+package names and the commit-bound smoke receipt under
+`desktop-native-arm64-signed-qualification`. Signing covers the installer and
+desktop shell without changing the sealed worker files. Smoke checks both
+layouts and requires the same timestamped signer on all three signed files.
+The signed smoke receipt is still not promotion approval. To collect the codec evidence needed for promotion,
+set `OMNI_NATIVE_ARM64_CODEC_BUNDLE` before smoke to the full path of the
+already provisioned, reviewed native codec cache directory (the folder with
+`receipt.json`, matching sources and notices, and `ffmpeg.exe`). The installed
+worker checks every pinned file, then uses its production codec paths to
+round-trip four synthetic H.264 frames and decode synthetic AAC across the
+Win32 audio pipe. The probe neither provisions a codec nor loads a brain.
+An unpinned system FFmpeg is not a substitute.
+
+On physical RTX Spark hardware, also set `OMNI_NATIVE_ARM64_CUDA_PROBE=1`
+before signed smoke. The installed worker uses the matching SM 12.1 WDDM
+adapter, the graphics-driver identity reported by [NVIDIA NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlSystemQueries.html),
+and the original packaged CUDA DLL. It compares a bounded synthetic tile with
+the native packed CPU implementation, including host transfers and GPU
+synchronization, then closes the private context. It writes a receipt only
+when the outputs match bit for bit, CUDA wins the paired median, and retirement
+is acknowledged. This is tile evidence, not a speed measurement for a whole
+chat or proof of compatibility with unrelated NVIDIA devices.
+
+Local signed smoke needs **both** installed probe records for promotion.
+Clear the signed-mode and probe variables along with the candidate variables
+before normal packaging.
+
+### Optional hosted handoff
+
+Before review, read the local outputs without building, installing, or copying
+them. Run from the repository checkout, using the commit tested by the signed
+smoke:
+
+```sh
+node scripts/verify-native-windows-arm64-release-intake.mjs --draft \
+  /path/to/signed-packages /path/to/dependency-evidence "$VERIFIED_RELEASE_COMMIT"
+```
+
+This prints a hash-bound review draft only when both package files and the
+recorded native evidence agree. The draft marks redistribution as unreviewed,
+and stable intake rejects its format even if its hash is pinned. An independent
+reviewer must author the final receipt and provide its SHA-256 separately.
+
+Without a native approval for the exact tagged source, stable releases still
+package the x64 worker for Windows ARM64. Once the native signed package and
+physical-device evidence have been independently reviewed, stage these six
+files in the review run's same-repository Actions artifact named
+**omni-native-windows-arm64-promotion**:
+
+- In **release/**: the final stable-named Windows ARM64 NSIS installer and ZIP,
+  and **windows-package-smoke-arm64.json**.
+- In **review/**: **windows-arm64-release-promotion.json**,
+  **dependency-qualification.json**, and **windows-arm64-candidate-resolved.lock**.
+
+To make the reviewed bundle the automatic choice for that tag, a release
+maintainer records it in the repository's Actions configuration variable
+**OMNI_WINDOWS_ARM64_RELEASE_REGISTRATION** as one line:
+
+`TAG:SOURCE_COMMIT:ARTIFACT_RUN_ID:APPROVED_RECEIPT_SHA256`.
+
+Use the producing run's numeric ID and the receipt digest obtained separately
+from the trusted release reviewer, not from the downloaded archive. A
+registration for another tag is ignored; a registered tag with a different
+source commit stops. A maintainer can override the registration by manually
+dispatching **Stable release** with both **arm64_native_run_id** and
+**arm64_native_approval_sha256**. An incomplete override is refused.
+
+The intake job checks the data without running it; the normal publish job
+checks it again alongside the other platforms. A mismatched or incomplete
+bundle stops the release instead of falling back to the emulated ARM64 package.
+Both checks require the signed native smoke with its installed codec and CUDA
+probes. A generic Windows smoke is not enough even with a pinned review receipt.
+The **review/** files are not published.
+
+### Verify the reviewed promotion bundle
+
+Once independent native Windows testing and release review are complete, stage
+the **final signed** ARM64 ZIP, NSIS installer, and
+`windows-package-smoke-arm64.json` in a fresh full release artifact set, using
+the normal stable names. The unsigned `*-native-candidate` artifacts and smoke
+are not valid inputs. Keep the reviewed promotion receipt, untouched
+`dependency-qualification.json`, and `windows-arm64-candidate-resolved.lock`
+together **outside** the release artifact directory. Pass the promotion receipt
+SHA-256 from the trusted release reviewer independently of the artifact bundle:
+
+```sh
+node scripts/verify-release-artifacts.mjs --directory /path/to/assembled-release \
+  --source-commit "$VERIFIED_RELEASE_COMMIT" \
+  --windows-arm64-native-promotion /path/to/review/windows-arm64-release-promotion.json \
+  --windows-arm64-native-promotion-sha256 "$REVIEWED_PROMOTION_SHA256"
+```
+
+The v1 `omni-windows-arm64-release-promotion` receipt binds `appVersion`,
+`sourceCommit`, `packageSmokeSha256`, and the Windows `signerThumbprint` to the
+reviewed evidence below. Every SHA-256 is lowercase. The original final smoke
+must record successful silent NSIS installation, native shell launch, valid
+timestamped signatures on both desktop executables and the installer, and the
+normal package/worker health, portability, legal and Mini CUDA custody evidence.
+Both `zip.nativeWorker` and `nsis.nativeWorker` record `workerPeMachine`,
+`pythonPeMachine`, `nativeFormatLibrariesPeVerified`, and the same
+`workerExecutableSha256`, `pythonDllSha256`, and `payloadInventorySha256`.
+
+- `dependencies` records those same three payload hashes plus
+  `runtimeWheelLockSha256`, `dependencyReceiptSha256`,
+  `redistributionReviewed: true` and the `reviewReference`. The verifier reads
+  both companion files and expects the tagged source's native wheel closure
+  with its single source-built ARM64 Arrow wheel pin.
+- `codecs` records `hostArchitecture: "arm64"`, `workerExecutableSha256`,
+  `installedApplicationTested: true`, `win32EncodedAudioRoundtrip: true`,
+  `h264Mp4Roundtrip: true`, and the tested FFmpeg `runtimeId` and
+  `binarySha256` from the pinned external Windows ARM64 runtime. An APNG or WAV
+  fallback is not that evidence.
+- `cuda` records `hostArchitecture: "arm64"`, `workerExecutableSha256`,
+  `device: "rtx-spark"`, `physicalDeviceTested: true`, `driverVersion`,
+  `computeCapability: "12.1"`, `binaryPeMachine: "arm64"`, and the sealed
+  `binarySha256` and `sourceSha256` from both installed package layouts.
+  For `operation: "mini-littlebit-ordered-f64"`, record equal
+  `cpuOutputSha256` and `cudaOutputSha256`, `fallbackObserved: false`, at least
+  three measured `samples`, and positive `cpuMedianMs`/`cudaMedianMs` showing
+  faster CUDA execution with the actual packed path and its transfers.
+
+The verifier checks the records against the actual artifact hashes and the
+locally available verified Git commit; it does not perform Authenticode,
+codec, or GPU testing itself. No qualifying bundle is checked in. With no
+promotion input, release verification still requires the x64 worker and
+same-run x64 Spark sidecar. An explicit but invalid promotion is rejected.

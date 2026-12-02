@@ -13,11 +13,14 @@ import { hashLocalTeacherFile } from "../src/main/localTeacherFiles";
 import { localTeacherHash } from "../src/main/localTeacherFormat";
 import { localTeacherDirectory, writeTeacherReceipt } from "../src/main/localTeacherArtifacts";
 import { localTeacherRequiredFlags } from "../src/main/localTeacherRunner";
-const fake = vi.hoisted(() => ({ calls: [] as string[], waitSecond: false, opens: 0, closes: 0 }));
+const fake = vi.hoisted(() => ({ calls: [] as string[], acceleratedFraming: [] as boolean[], omitInternalTimings: [] as (boolean | undefined)[],
+  disableCpuWaitPolling: [] as (boolean | undefined)[], waitSecond: false, opens: 0, closes: 0 }));
 vi.mock("../src/main/localTeacherServer", async original => {
   const actual = await original<typeof import("../src/main/localTeacherServer")>();
   return { ...actual, openLocalTeacherServer: async (options: import("../src/main/localTeacherServer").LocalTeacherServerOptions) => {
-    fake.opens++; await options.requireCurrent();
+    fake.opens++; await options.requireCurrent(); fake.omitInternalTimings.push(options.omitInternalTimings);
+    fake.acceleratedFraming.push(options.acceleratedFraming);
+    fake.disableCpuWaitPolling.push(options.disableCpuWaitPolling);
     return { sessionId: options.sessionId, argvSha256: localTeacherHash("SYNTHETIC teacher argv, no process"),
       complete: async (prompt: string, attemptId: string, signal: AbortSignal) => {
         fake.calls.push(prompt);
@@ -36,10 +39,11 @@ vi.mock("../src/main/localTeacherServer", async original => {
   } };
 });
 const roots: string[] = [], services: LocalTeacherService[] = [], brainId = "55555555-5555-4555-8555-555555555555";
-beforeEach(() => { fake.calls = []; fake.opens = 0; fake.closes = 0; fake.waitSecond = false; });
+beforeEach(() => { fake.calls = []; fake.acceleratedFraming = []; fake.omitInternalTimings = []; fake.disableCpuWaitPolling = [];
+  fake.opens = 0; fake.closes = 0; fake.waitSecond = false; });
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.close())); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 const generation = { contextTokens: 32, maxOutputTokens: 8, threads: 1, temperature: .7, seed: 1, timeoutMs: 0, maxOutputBytes: 4096 };
-async function fixture() {
+async function fixture(capabilities: { omitInternalTimings?: boolean; canDisableCpuWaitPolling?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "omni-local-teacher-service-")), dependencies = await mkdtemp(join(tmpdir(), "omni-local-teacher-deps-")); roots.push(root, dependencies);
   await writeFile(join(dependencies, "llama-server"), "SYNTHETIC fixture dependency, NOT EXECUTED"); await writeFile(join(dependencies, "tiny.gguf"), "SYNTHETIC header, NO TENSORS/INFERENCE");
   const runtime = await hashLocalTeacherFile(join(dependencies, "llama-server"), new AbortController().signal, async () => undefined),
@@ -76,12 +80,40 @@ async function fixture() {
   };
   const service = new LocalTeacherService(options); services.push(service);
   const privateGrants = (service as unknown as { grants: Map<string, unknown> }).grants;
-  privateGrants.set(`${brainId}:${teacherId}`, { brainId, teacherId, runtimeSha256: runtime.sha256, modelSha256: model.sha256, permissionRevision: revision });
+  privateGrants.set(`${brainId}:${teacherId}`, { brainId, teacherId, runtimeSha256: runtime.sha256, modelSha256: model.sha256,
+    permissionRevision: revision, ...capabilities });
   const request: LocalTeacherStartRequest = { brainId, requestId: "synthetic-full-request", teacherId, prompts: ["first\nfull paragraph 🌷", "second full prompt"], generation };
-  return { root, service, request, tasks, nativeInputs, setLoaded: (value: boolean) => { loaded = value; }, revoke: () => { revision = "revoked-policy"; level = "off"; service.permissionChanged(brainId); } };
+  return { root, service, request, tasks, nativeInputs, options, setLoaded: (value: boolean) => { loaded = value; }, revoke: () => { revision = "revoked-policy"; level = "off"; service.permissionChanged(brainId); } };
 }
 
 describe("local teacher/source orchestrator", () => {
+  it.each([[true, [true, false]], [false, [false, false]]] as const)("applies the current master setting only to supported tuning for new sessions (poll support=%s)", async (canDisableCpuWaitPolling, expectedPolling) => {
+    const f = await fixture({ omitInternalTimings: true, canDisableCpuWaitPolling }); f.setLoaded(false);
+    let enabled = false;
+    f.options.readAccelerationEnabled = async () => enabled;
+    for (const [requestId, current] of [["timings-stock", false], ["timings-omitted", true]] as const) {
+      enabled = current;
+      const job = await f.service.start({ ...f.request, requestId });
+      await vi.waitFor(async () => expect((await f.service.get(brainId, job.id)).state).toBe("waiting-load"));
+      expect((await f.service.get(brainId, job.id)).generatedCount).toBe(2);
+    }
+    expect(fake.omitInternalTimings).toEqual([false, true]);
+    expect(fake.acceleratedFraming).toEqual([false, true]);
+    expect(fake.disableCpuWaitPolling).toEqual(expectedPolling);
+    expect(fake.calls).toEqual([...f.request.prompts, ...f.request.prompts]);
+    expect(f.tasks).toEqual([]);
+  });
+  it("snapshots host framing once even without the child's optional timing flag", async () => {
+    const f = await fixture(); f.setLoaded(false);
+    const read = vi.fn(async () => true); f.options.readAccelerationEnabled = read;
+    const job = await f.service.start(f.request);
+    await vi.waitFor(async () => expect((await f.service.get(brainId, job.id)).state).toBe("waiting-load"));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fake.acceleratedFraming).toEqual([true]);
+    expect(fake.omitInternalTimings).toEqual([false]);
+    expect(fake.disableCpuWaitPolling).toEqual([false]);
+    expect(fake.calls).toEqual(f.request.prompts);
+  });
   it("accepts only every requested native epoch visit, not just one file pass", async () => {
     const f = await fixture(), job = await f.service.start({ ...f.request, epochs: 3 });
     await vi.waitFor(async () => expect((await f.service.get(brainId, job.id)).state).toBe("complete"));

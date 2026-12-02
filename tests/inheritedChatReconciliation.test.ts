@@ -15,6 +15,7 @@ it("reconciles an inherited lost final ACK without another worker call or rewrit
     const repository = new BrainRepository(root), brain = await repository.create({ ...DEFAULT_CONFIG, idleCognition: false });
     const directory = repository.brainDirectory(brain.id), engine = join(directory, "engine"); await mkdir(engine);
     const turnId = "ancestral-current-turn", executionId = "e".repeat(64), input = "Hello";
+    const companionResuspensionSha256 = "a".repeat(64);
     const inputSha256 = createHash("sha256").update(input).digest("hex"), after = "a".repeat(64);
     const human = { id: "adopted-human", role: "human", content: input, turn_id: "original-parent-turn", attention_epoch: 3, created_at: "2026-10-13T12:00:00.000Z" };
     const assistant = { id: "committed-assistant", role: "brain", content: "native completed output", turn_id: turnId, attention_epoch: 9, created_at: "2026-10-13T12:00:01.000Z" };
@@ -39,7 +40,8 @@ it("reconciles an inherited lost final ACK without another worker call or rewrit
     await writeFile(join(engine, "brain.json"), JSON.stringify({ ...metadata, completed_chat_turns: [], connected_executions: { ...metadata.connected_executions, entries: [{ ...entry, status: "queued" }] } }));
     let current = brain;
     const request = vi.fn(() => { throw new Error("Reconciliation must not dispatch another worker request."); });
-    const presentation = vi.fn(async () => ({ brainId: brain.id, input, publishedText: "native", inheritedExecutionId: executionId, priorActions: [], hostAttached: false,
+    const presentation = vi.fn(async () => ({ brainId: brain.id, input, publishedText: "native", inheritedExecutionId: executionId,
+      companionResuspensionSha256, priorActions: [], hostAttached: false,
       frontier: { turnId, inputSha256, checkpointId: "1".repeat(32), lastStreamSequence: 1, sampledTokens: 1, publishedTokens: 1, phase: "native-text-token-boundary", exactSupportedResume: true } }));
     const service = Object.create(BrainService.prototype) as BrainService;
     Object.assign(service, {
@@ -48,14 +50,18 @@ it("reconciles an inherited lost final ACK without another worker call or rewrit
       instanceLifecycle: { isLoaded: () => true, canRun: () => false, status: async () => undefined, completed: vi.fn() },
       requireInstanceLoaded: () => undefined, waitUntilInstanceLoaded: async () => undefined,
       instanceInheritedResumePresentation: presentation,
-      liveChatTurns: new Map(), suspendedTurnWaiters: new Map(), suspendedObservations: new Map(),
+      liveChatTurns: new Map(), suspendedTurnWaiters: new Map(), suspendedObservations: new Map(), suspendedActionSettlements: new Map(),
+      pendingChatOutputs: new Map(), connectedMiniNeuralCaptureTurns: new WeakMap(),
       chatUnlocked: async (...args: unknown[]) => {
+        expect(args.at(-1)).toBe(companionResuspensionSha256);
         (args[6] as () => void)();
         await writeFile(join(engine, "brain.json"), JSON.stringify(metadata));
         throw new Error("One-use lost final RPC acknowledgement after committed native state");
       }
     });
-    const completed = await service.resumeInheritedTurn(brain.id, executionId);
+    await expect(service.resumeInheritedTurn(brain.id, executionId, undefined, undefined, undefined, undefined, "b".repeat(64)))
+      .rejects.toThrow(/reviewed inherited checkpoint changed/);
+    const completed = await service.resumeInheritedTurn(brain.id, executionId, undefined, undefined, undefined, undefined, companionResuspensionSha256);
     expect(completed.humanMessage).toMatchObject({ id: human.id, turnId: human.turn_id, attentionEpoch: 3 });
     expect(completed.brainMessage).toMatchObject({ id: assistant.id, turnId, attentionEpoch: 9, content: assistant.content });
     expect(current.counters.inferenceCount).toBe(1); expect(request).not.toHaveBeenCalled();

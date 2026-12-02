@@ -44,6 +44,11 @@ data class BrainItem(
 }
 
 data class SavedTurnResume(val turnId: String, val checkpointId: String, val executionId: String? = null)
+sealed interface SavedTurnInspection {
+    data object None : SavedTurnInspection
+    data class Ready(val saved: SavedTurnResume) : SavedTurnInspection
+    data class FileReview(val id: String, val fileCount: Int) : SavedTurnInspection
+}
 data class MobileTaskFile(val id: String, val displayName: String, val bytes: Long, val sha256: String)
 data class MobileBuildMaterial(val id: String, val name: String, val bytes: Long)
 enum class MobileBackupMode(val wireValue: String, val label: String) {
@@ -66,8 +71,6 @@ internal fun saveVerifiedMobileBackup(cache: File, download: (OutputStream) -> U
     }
 }
 
-data class MobileResourceSettings(val configSha256: String, val mode: String, val percent: Int, val contextTokens: Long,
-    val minimumContextTokens: Long)
 data class MobileBrainSettings(val brainId: String, val configSha256: String, val onlineLearning: Boolean,
     val activeMode: Boolean, val bestWorkEnabled: Boolean, val bestWorkExplorationBranches: Int,
     val autoLoad: Boolean, val autoLoadRevision: Long)
@@ -86,7 +89,8 @@ sealed interface MobileBrainSettingChange {
     data class Toggle(val option: MobileBrainToggle, val enabled: Boolean) : MobileBrainSettingChange
     data class Candidates(val count: Int) : MobileBrainSettingChange
 }
-data class MobileAcceleratorSettings(val configSha256: String, val allowAutomaticIncrease: Boolean, val devices: List<MobileAcceleratorDevice>)
+data class MobileAcceleratorSettings(val configSha256: String, val allowAutomaticIncrease: Boolean, val devices: List<MobileAcceleratorDevice>,
+    val regionalProjection: MobileRegionalProjectionSettings? = null)
 data class MobileAcceleratorDevice(val id: String, val label: String, val kind: String, val backend: String,
     val totalBytes: Long?, val availableBytes: Long?, val unifiedMemory: Boolean?, val unavailableReason: String?,
     val allocation: MobileAcceleratorAllocation)
@@ -157,9 +161,47 @@ data class MobileQuestionOption(val id: String, val label: String, val descripti
 data class MobileQuestion(val id: String, val requestSha256: String, val prompt: String, val detail: String?, val mode: String,
     val options: List<MobileQuestionOption>, val minSelections: Int, val maxSelections: Int, val allowOther: Boolean)
 
-data class MobileBrainMapRecord(val id: String, val kind: String, val label: String, val detail: String)
+internal data class MobileBrainMapRowTarget(val view: String, val moduleId: String)
+
+data class MobileBrainMapRecord(val id: String, val kind: String, val label: String, val detail: String, val moduleId: String? = null,
+    val targetId: String? = null) {
+    internal val storedRowTarget: MobileBrainMapRowTarget? get() = when (kind) {
+        "module" -> MobileBrainMapRowTarget("connections", moduleId ?: id)
+        "control-module" -> MobileBrainMapRowTarget("controls", moduleId ?: id)
+        else -> null
+    }
+}
+data class MobileBrainMapGraph(val kind: String?, val nodes: List<Node>, val edges: List<Edge>) {
+    data class Node(val id: String, val label: String, val action: String?, val detail: String? = null,
+        val fired: Boolean = false, val targetId: String? = null)
+    data class Edge(val source: String, val target: String, val kind: String, val recordId: String?)
+    val title: String get() = when (kind) {
+        "cortex" -> "Saved connection graph"
+        "synapses" -> "Saved synapse graph"
+        "assembly" -> "Saved assembly graph"
+        "aggregates" -> "Saved pathway graph"
+        "activation-bands" -> "Saved activation bands"
+        "combined" -> "Combined saved Brain Map"
+        "live-router" -> "Live router graph"
+        else -> "Saved region graph"
+    }
+}
 data class MobileBrainMapPage(val regionId: String, val available: Boolean, val reason: String,
-    val records: List<MobileBrainMapRecord>, val nextCursor: String?)
+    val records: List<MobileBrainMapRecord>, val nextCursor: String?, val view: String? = null,
+    val moduleId: String? = null, val row: Int? = null, val moduleRows: Int? = null, val ownerId: String? = null,
+    val subjectId: String? = null, val graph: MobileBrainMapGraph? = null) {
+    internal val storedRowView: String get() = if (view == "controls") "controls" else "connections"
+}
+
+internal data class MobileRouterActivityFrame(val sequence: Long, val observedAtUnix: Double, val firedChannels: List<Int>)
+internal data class MobileRouterTransmission(val sequence: Long, val sourceChannel: Int, val targetChannel: Int,
+    val classification: String, val contribution: Double)
+internal data class MobileRouterContactWindow(val offset: Int, val count: Int, val total: Long, val hasPrevious: Boolean, val hasNext: Boolean)
+internal data class MobileRouterTransmissions(val available: Boolean, val dropped: Long, val events: List<MobileRouterTransmission>,
+    val window: MobileRouterContactWindow?)
+internal data class MobileRouterActivityPage(val captureId: String?, val active: Boolean, val droppedFrames: Long,
+    val channelStart: Int, val channelCount: Int, val reason: String?, val frames: List<MobileRouterActivityFrame>,
+    val transmissions: MobileRouterTransmissions?)
 
 data class MobileInstanceState(val phase: String, val revision: Long, val resident: Boolean,
     val minimumContextTokens: Long?, val canResume: Boolean, val status: String?, val reconnect: List<String>) {
@@ -269,6 +311,7 @@ class OmniGatewayClient(
     val endpoint: String = endpointIdentity.endpoint
     private val certificateSha256: String? = endpointIdentity.certificateSha256
     private val activeChats = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    private val activeSavedFileReviews = ConcurrentHashMap.newKeySet<HttpURLConnection>()
 
     fun pair(code: String, deviceName: String): PairedSession {
         require(code.matches(Regex("^\\d{6}$"))) { "Enter the six-digit pairing code." }
@@ -369,13 +412,36 @@ class OmniGatewayClient(
         streamTurn(brainId, turnId, "chat", body, onFrame, attachmentIds)
     }
 
-    fun savedTurn(brainId: String): SavedTurnResume? {
+    fun savedTurn(brainId: String): SavedTurnInspection {
         val response = requestJson("/v1/brains/${encodePath(brainId)}/resume", "GET", null, true)
         requireSchema(response)
-        val saved = response.optJSONObject("resume") ?: return null
-        return SavedTurnResume(saved.getString("turnId"), saved.getString("checkpointId"),
-            saved.optString("executionId").takeIf { it.isNotBlank() })
+        if (response.has("fileReview")) {
+            val review = response.optJSONObject("fileReview") ?: throw IOException("Studio returned an invalid saved-file review.")
+            val id = review.getString("id")
+            val count = review.opt("fileCount") as? Int
+            require(response.has("resume") && response.isNull("resume") && count != null && count in 1..4 &&
+                runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) {
+                "Studio returned an invalid saved-file review."
+            }
+            return SavedTurnInspection.FileReview(id, count)
+        }
+        val saved = response.optJSONObject("resume") ?: return SavedTurnInspection.None
+        return SavedTurnInspection.Ready(SavedTurnResume(saved.getString("turnId"), saved.getString("checkpointId"),
+            saved.optString("executionId").takeIf { it.isNotBlank() }))
     }
+
+    fun requestSavedTurnFileReview(brainId: String, reviewId: String): Boolean {
+        val reply = requestJson("/v1/brains/${encodePath(brainId)}/resume/file-review", "POST",
+            JSONObject().put("reviewId", reviewId), true, readTimeoutMs = 125_000, activeRequests = activeSavedFileReviews)
+        requireSchema(reply)
+        return when (reply.optString("status")) {
+            "approved" -> true
+            "declined" -> false
+            else -> throw IOException("Studio did not confirm the saved-file review.")
+        }
+    }
+
+    fun disconnectSavedFileReviews() { activeSavedFileReviews.forEach { it.disconnect() } }
 
     fun resumeTurn(brainId: String, saved: SavedTurnResume, onFrame: (ChatFrame) -> Unit) {
         val body = JSONObject().put("turnId", saved.turnId).put("checkpointId", saved.checkpointId)
@@ -492,17 +558,121 @@ class OmniGatewayClient(
         }
     }
 
-    fun brainMap(brainId: String, regionId: String? = null, cursor: String? = null): MobileBrainMapPage {
-        val query = listOfNotNull(regionId?.let { "regionId=${encodePath(it)}" }, cursor?.let { "cursor=${encodePath(it)}" })
+    fun brainMap(brainId: String, regionId: String? = null, cursor: String? = null, view: String? = null,
+        moduleId: String? = null, row: Int? = null, ownerId: String? = null, subjectId: String? = null): MobileBrainMapPage {
+        val query = listOfNotNull(regionId?.let { "regionId=${encodePath(it)}" }, cursor?.let { "cursor=${encodePath(it)}" },
+            view?.let { "view=${encodePath(it)}" }, moduleId?.let { "moduleId=${encodePath(it)}" }, row?.let { "row=$it" },
+            ownerId?.let { "ownerId=${encodePath(it)}" }, subjectId?.let { "subjectId=${encodePath(it)}" })
         val suffix = if (query.isEmpty()) "" else query.joinToString("&", prefix = "?")
         val reply = requestJson("/v1/brains/${encodePath(brainId)}/map$suffix", "GET", null, true)
         requireSchema(reply)
+        val confirmedOwner = reply.optString("ownerId").takeIf { it.isNotEmpty() }
+        val confirmedSubject = reply.optString("subjectId").takeIf { it.isNotEmpty() }
+        val confirmedView = reply.optString("view").takeIf { it.isNotEmpty() }
+        require((confirmedView ?: "topology") == (view ?: "topology") && confirmedOwner == ownerId && confirmedSubject == subjectId) {
+            "Studio returned a different Brain Map selection."
+        }
         val records = reply.getJSONArray("records")
+        val graph = reply.optJSONObject("graph")?.let { map ->
+            val nodes = map.getJSONArray("nodes")
+            val edges = map.getJSONArray("edges")
+            MobileBrainMapGraph(map.optString("kind").takeIf { it.isNotEmpty() },
+                List(nodes.length()) { index ->
+                    val node = nodes.getJSONObject(index)
+                    MobileBrainMapGraph.Node(node.getString("id"), node.getString("label"), node.optString("action").takeIf { it.isNotEmpty() },
+                        detail = node.optString("detail").takeIf { it.isNotEmpty() }, targetId = node.optString("targetId").takeIf { it.isNotEmpty() })
+                },
+                List(edges.length()) { index ->
+                    val edge = edges.getJSONObject(index)
+                    MobileBrainMapGraph.Edge(edge.getString("source"), edge.getString("target"), edge.getString("kind"),
+                        edge.optString("recordId").takeIf { it.isNotEmpty() })
+                })
+        }
         return MobileBrainMapPage(reply.getString("regionId"), reply.getBoolean("available"), reply.getString("reason"),
             (0 until records.length()).map { index ->
                 val item = records.getJSONObject(index)
-                MobileBrainMapRecord(item.getString("id"), item.getString("kind"), item.getString("label"), item.getString("detail"))
-            }, if (reply.isNull("nextCursor")) null else reply.getString("nextCursor"))
+                MobileBrainMapRecord(item.getString("id"), item.getString("kind"), item.getString("label"), item.getString("detail"),
+                    item.optString("moduleId").takeIf { it.isNotEmpty() }, item.optString("targetId").takeIf { it.isNotEmpty() })
+            }, if (reply.isNull("nextCursor")) null else reply.getString("nextCursor"),
+            confirmedView, reply.optString("moduleId").takeIf { it.isNotEmpty() },
+            reply.optInt("row", -1).takeIf { it >= 0 }, reply.optInt("moduleRows", -1).takeIf { it >= 0 }, confirmedOwner, confirmedSubject, graph)
+    }
+
+    private fun routerActivityPath(brainId: String, captureId: String?): String =
+        "/v1/brains/${encodePath(brainId)}/map/activity" + (captureId?.let { "/${encodePath(it)}" } ?: "")
+
+    internal fun readRouterActivity(brainId: String, captureId: String?, firstChannel: Int, channelCount: Int,
+        contactOffset: Int?, contactPageSize: Int?, direction: String? = null): MobileRouterActivityPage {
+        val starting = captureId == null
+        val reply = requestJson(routerActivityPath(brainId, captureId), if (starting || direction != null) "POST" else "GET",
+            if (starting) JSONObject().put("start", firstChannel).put("count", channelCount).apply {
+                if (contactOffset != null) {
+                    put("transmissions", true); put("contactOffset", contactOffset)
+                    if (contactPageSize != null && contactPageSize != 16) put("contactPageSize", contactPageSize)
+                }
+            } else direction?.let { JSONObject().put("direction", it) }, authorized = true, readTimeoutMs = 8_000)
+        requireSchema(reply)
+        require(reply.getString("brainId") == brainId) { "Studio returned a different router activity owner." }
+        val id = if (reply.isNull("captureId")) null else reply.getString("captureId")
+        val active = reply.getBoolean("active")
+        val available = reply.getBoolean("available")
+        val start = reply.getInt("channelStart")
+        val count = reply.getInt("channelCount")
+        val dropped = reply.getLong("droppedFrames")
+        val frames = reply.getJSONArray("frames")
+        require((starting || id == captureId) && (id == null || runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) &&
+            (!active || (id != null && available && count in 1..channelCount && start == firstChannel)) &&
+            count in 0..64 && start in 0..(Int.MAX_VALUE - count) &&
+            dropped >= 0 && frames.length() <= 64) { "Studio returned an incompatible router activity page." }
+        val projected = (0 until frames.length()).map { index ->
+            val row = frames.getJSONObject(index)
+            val sequence = row.getLong("sequence")
+            val time = row.getDouble("observedAtUnix")
+            val spikes = row.getJSONArray("spikes")
+            require(available && sequence > 0 && time.isFinite() && time > 0 && time <= 8.64e12 && spikes.length() == count)
+            val channels = (0 until count).mapNotNull { offset ->
+                when (spikes.get(offset)) {
+                    0 -> null
+                    1 -> start + offset
+                    else -> error("Studio returned an invalid recorded spike.")
+                }
+            }
+            MobileRouterActivityFrame(sequence, time, channels)
+        }
+        val transmissions = reply.optJSONObject("transmissions")?.let { section ->
+            val events = section.getJSONArray("events")
+            val droppedRecords = section.getLong("droppedRecords")
+            val observed = section.getBoolean("available")
+            val window = section.optJSONObject("window")?.let { value ->
+                val offset = value.getInt("offset")
+                val size = value.getInt("count")
+                val total = value.getLong("total")
+                val previous = value.getBoolean("hasPrevious")
+                require(observed && offset in 0..65535 && size in 0..(contactPageSize ?: 16) && total >= (offset + size).toLong() && previous == (offset > 0))
+                MobileRouterContactWindow(offset, size, total, previous, value.getBoolean("hasNext"))
+            }
+            require(contactOffset != null && events.length() <= 24 && droppedRecords >= 0)
+            MobileRouterTransmissions(observed, droppedRecords, (0 until events.length()).map { index ->
+                val event = events.getJSONObject(index)
+                val sequence = event.getLong("sequence")
+                val time = event.getDouble("observedAtUnix")
+                val from = event.getInt("sourceChannel")
+                val to = event.getInt("targetChannel")
+                val kind = event.getString("classification")
+                val contribution = event.getDouble("effectiveContribution")
+                require(sequence > 0 && time.isFinite() && time > 0 && time <= 8.64e12 &&
+                    from in start until (start + count) && to in start until (start + count) && contribution.isFinite() &&
+                    kind == (if (contribution > 0) "excitatory" else if (contribution < 0) "inhibitory" else "zero"))
+                MobileRouterTransmission(sequence, from, to, kind, contribution)
+            }, window)
+        }
+        require(!active || (contactOffset != null) == (transmissions != null))
+        return MobileRouterActivityPage(id, active, dropped, start, count,
+            if (reply.isNull("reason")) null else reply.getString("reason"), projected, transmissions)
+    }
+
+    internal fun stopRouterActivity(brainId: String, captureId: String) {
+        requestJson(routerActivityPath(brainId, captureId), "DELETE", null, authorized = true, readTimeoutMs = 8_000)
     }
 
     fun recoveryPoints(brainId: String): MobileRecoveryPoints {
@@ -654,20 +824,38 @@ class OmniGatewayClient(
     }
 
     fun resourceSettings(brainId: String, reviewed: MobileResourceSettings? = null,
-        mode: String? = null, percent: Int? = null, context: Long? = null): MobileResourceSettings {
+        mode: String? = null, percent: Int? = null, context: Long? = null, confirmedRamAutoIncrease: Boolean? = null): MobileResourceSettings {
         val body = if (reviewed == null || mode == null || percent == null || context == null) null
-            else JSONObject().put("configSha256", reviewed.configSha256).put("mode", mode).put("percent", percent).put("contextTokens", context)
+            else reviewed.updatePayload(mode, percent, context, confirmedRamAutoIncrease)
         val value = requestJson("/v1/brains/${encodePath(brainId)}/resources", if (body == null) "GET" else "POST", body, true)
         requireSchema(value)
-        return MobileResourceSettings(value.getString("configSha256"), value.getString("mode"), value.getInt("percent"),
-            value.getLong("contextTokens"), value.getLong("minimumContextTokens"))
+        return MobileResourceSettings.parse(value, body?.opt("ramAutoIncrease") as? Boolean)
     }
 
-    fun acceleratorSettings(brainId: String, reviewed: MobileAcceleratorSettings?,
-        allocation: MobileAcceleratorAllocation?): MobileAcceleratorSettings {
-        val body = allocation?.let { confirmedAcceleratorUpdate(requireNotNull(reviewed), it) }
+    fun updateStorageSettings(brainId: String, reviewed: MobileResourceSettings, draft: MobileStorageBudget): MobileResourceSettings {
+        val body = reviewed.confirmedStoragePayload(draft)
+        val value = requestJson("/v1/brains/${encodePath(brainId)}/resources", "POST", body, true)
+        requireSchema(value)
+        return MobileResourceSettings.parse(value, expectedStorage = draft)
+    }
+
+    fun requestSpillDrives(brainId: String, reviewed: MobileResourceSettings): MobileResourceSettings {
+        val body = reviewed.confirmedSpillDriveRequest()
+        val value = requestJson("/v1/brains/${encodePath(brainId)}/resources", "POST", body, true)
+        requireSchema(value)
+        return MobileResourceSettings.parse(value)
+    }
+
+    fun acceleratorSettings(brainId: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?,
+        regionalProjection: MobileRegionalProjectionUpdate? = null): MobileAcceleratorSettings {
+        require(allocation == null || regionalProjection == null) { "Review one accelerator change at a time." }
+        val body = when {
+            allocation != null -> confirmedAcceleratorUpdate(requireNotNull(reviewed), allocation)
+            regionalProjection != null -> confirmedRegionalProjectionUpdate(requireNotNull(reviewed), regionalProjection)
+            else -> null
+        }
         val reply = requestJson("/v1/brains/${encodePath(brainId)}/accelerators", if (body == null) "GET" else "POST", body, true)
-        val result = validatedAcceleratorSettings(reply)
+        val result = validatedAcceleratorSettings(reply, regionalProjection)
         require(allocation == null || result.devices.any { it.allocation == allocation }) {
             "Studio did not confirm the exact allocation. Refresh to review saved settings."
         }
@@ -1002,8 +1190,10 @@ class OmniGatewayClient(
         body: JSONObject?,
         authorized: Boolean,
         readTimeoutMs: Int? = null,
+        activeRequests: MutableSet<HttpURLConnection>? = null,
     ): JSONObject {
         val connection = open(path, method, authorized)
+        activeRequests?.add(connection)
         try {
             if (readTimeoutMs != null) connection.readTimeout = readTimeoutMs
             connection.setRequestProperty("accept", "application/json")
@@ -1016,6 +1206,7 @@ class OmniGatewayClient(
             }
             return readJsonResponse(connection)
         } finally {
+            activeRequests?.remove(connection)
             connection.disconnect()
         }
     }
@@ -1213,7 +1404,8 @@ class OmniGatewayClient(
             return MobileGeneratedMediaPage(artifacts, next)
         }
 
-        internal fun validatedAcceleratorSettings(value: JSONObject): MobileAcceleratorSettings {
+        internal fun validatedAcceleratorSettings(value: JSONObject,
+            expectedRegionalProjection: MobileRegionalProjectionUpdate? = null): MobileAcceleratorSettings {
             requireSchema(value)
             val config = value.getString("configSha256")
             require(config.matches(Regex("^[a-f0-9]{64}$"))) { "Invalid accelerator review." }
@@ -1236,7 +1428,12 @@ class OmniGatewayClient(
                     if (row.isNull("unifiedMemory")) null else row.getBoolean("unifiedMemory"),
                     row.optString("unavailableReason").takeIf { it.isNotBlank() }, allocation)
             }
-            return MobileAcceleratorSettings(config, value.opt("allowAutomaticIncrease") == true, devices)
+            val regionalProjection = if (value.has("regionalProjection"))
+                MobileRegionalProjectionSettings.parse(value.getJSONObject("regionalProjection")) else null
+            require(expectedRegionalProjection == null || regionalProjection?.confirms(expectedRegionalProjection) == true) {
+                "Studio did not confirm the exact regional projection settings. Refresh to review saved settings."
+            }
+            return MobileAcceleratorSettings(config, value.opt("allowAutomaticIncrease") == true, devices, regionalProjection)
         }
 
         internal fun confirmedAcceleratorUpdate(reviewed: MobileAcceleratorSettings, allocation: MobileAcceleratorAllocation): JSONObject {
@@ -1251,6 +1448,12 @@ class OmniGatewayClient(
             val row = JSONObject().put("deviceId", allocation.deviceId).put("enabled", allocation.enabled)
                 .put("mode", allocation.mode).put("percent", percent.toInt()).put("autoIncrease", allocation.autoIncrease)
             return JSONObject().put("configSha256", reviewed.configSha256).put("confirmed", true).put("allocation", row)
+        }
+
+        internal fun confirmedRegionalProjectionUpdate(reviewed: MobileAcceleratorSettings, update: MobileRegionalProjectionUpdate): JSONObject {
+            val regionalProjection = requireNotNull(reviewed.regionalProjection) { "Studio did not offer regional projection for this brain." }
+            return JSONObject().put("configSha256", reviewed.configSha256).put("confirmed", true)
+                .put("regionalProjection", regionalProjection.confirmedPayload(update))
         }
 
         internal fun validatePairingResponse(value: JSONObject) {

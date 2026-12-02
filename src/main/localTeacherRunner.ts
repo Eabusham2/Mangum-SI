@@ -27,15 +27,33 @@ export function localTeacherRequiredFlags(kind: LocalTeacherRunnerKind): string[
   return [...commonRequired, ...(kind === "llama-server" ? ["--host", "--port", "--api-key-file", "--parallel", "--no-agent", "--no-webui", "--no-slots", "--no-cache-prompt"]
     : ["--no-conversation", "--no-display-prompt", "--simple-io", "--no-escape", "--file", "--predict", "--temp", "--seed", "--color"])];
 }
-export function localTeacherProbeFlags(help: string, kind: LocalTeacherRunnerKind): { supported: boolean; missingFlags: string[] } {
+export function localTeacherProbeFlags(help: string, kind: LocalTeacherRunnerKind): {
+  supported: boolean; missingFlags: string[]; omitInternalTimings: boolean; canDisableCpuWaitPolling: boolean;
+} {
   const missingFlags = localTeacherRequiredFlags(kind).filter(flag => !new RegExp(`(?:^|[\\s,])${flag}(?=[\\s,=]|$)`, "m").test(help));
   if (kind === "llama-server" && process.platform !== "win32" && !/UNIX socket|socket paths|\.sock/.test(help)) missingFlags.push("documented-private-unix-socket-host");
-  return { supported: !missingFlags.length, missingFlags };
+  const supported = missingFlags.length === 0;
+  // Opt in only to the documented instrumentation switch on a structured
+  // runner. Console stdout is an attributed source and must stay literal.
+  const structured = kind === "llama-server" && supported;
+  const omitInternalTimings = structured &&
+    /^[ \t]*(?:--perf[ \t]*,[ \t]*)?--no-perf\s+whether to enable internal libllama performance timings\b/im.test(help);
+  // A named flag alone is not enough: recognize llama.cpp's documented CPU
+  // work-wait knob and its explicit non-polling value, not a batch-only flag.
+  const canDisableCpuWaitPolling = structured &&
+    /^[ \t]*--poll[ \t]+<0\.\.\.100>\s+use polling level to wait for work \(0 - no polling(?:, default: \d+)?\)/im.test(help);
+  return { supported, missingFlags, omitInternalTimings, canDisableCpuWaitPolling };
 }
-export function localTeacherBaseArguments(modelPath: string, generation: LocalTeacherGeneration): string[] {
+export interface LocalTeacherProcessTuning {
+  /** Derived from current app policy and the exact child's verified help. */
+  readonly omitInternalTimings?: boolean;
+  readonly disableCpuWaitPolling?: boolean;
+}
+export function localTeacherBaseArguments(modelPath: string, generation: LocalTeacherGeneration, tuning: LocalTeacherProcessTuning = {}): string[] {
   return ["--offline", "--model", modelPath, "--ctx-size", String(generation.contextTokens), "--threads", String(generation.threads),
     "--gpu-layers", "0", "--no-op-offload", "--no-kv-offload", "--cache-type-k", "f16", "--cache-type-v", "f16",
-    "--fit", "off", "--no-warmup", "--no-context-shift"];
+    "--fit", "off", "--no-warmup", "--no-context-shift", ...(tuning.omitInternalTimings ? ["--no-perf"] : []),
+    ...(tuning.disableCpuWaitPolling ? ["--poll", "0"] : [])];
 }
 export interface LocalTeacherCapturedFile { relativePath: string; sha256: string; bytes: number; coverage: "complete" | "prefix-only" }
 export interface LocalTeacherChildOptions {

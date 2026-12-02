@@ -75,10 +75,10 @@ class FakeWorker:
         self.methods = {}
 
 
-def run(worker, source=None, *, method="chat", settings=None, operation=None, env=None):
+def run(worker, source=None, *, method="chat", settings=None, operation=None, env=None, **host_policy):
     selected = env if env is not None else envelope(source or "def activate(ctx):\n    pass\n", settings=settings)
     params = {"brainId": "test-brain", native.ENVELOPE_KEY: selected}
-    return native.run_trusted_backend_request(worker, method, params, "request-1", operation or (lambda: "original"))
+    return native.run_trusted_backend_request(worker, method, params, "request-1", operation or (lambda: "original"), **host_policy)
 
 
 class TrustedBackendEnvelopeTests(unittest.TestCase):
@@ -171,6 +171,100 @@ class TrustedBackendEnvelopeTests(unittest.TestCase):
 
 
 class TrustedBackendRuntimeTests(unittest.TestCase):
+    def test_opted_in_adapter_selects_one_exact_callback_from_the_host_policy(self):
+        source = """def around_request(ctx, call_next):
+    def literal():
+        ctx.worker.events.append('ordinary')
+        output = bytearray()
+        for value in (2, 4, 3):
+            output.extend((value,) * value)
+        return bytes(output)
+    def grouped():
+        ctx.worker.events.append('accelerated')
+        return b''.join(bytes((value,)) * value for value in (2, 4, 3))
+    return ctx.run_lossless_adapter(literal, grouped if ctx.settings['available'] else None,
+        acknowledge_exact_output=True)
+"""
+        for policy, available, expected in ((True, True, "accelerated"), (False, True, "ordinary"),
+                (True, False, "ordinary"), (None, True, "ordinary")):
+            with self.subTest(policy=policy, available=available):
+                worker = FakeWorker()
+                # Neither module settings nor JSON request operands may
+                # substitute for the actual installation policy snapshot.
+                kwargs = {} if policy is None else {"acceleration_policy": policy}
+                try:
+                    result = run(worker, source, settings={"available": available, "accelerationEnabled": True}, **kwargs)
+                except (AttributeError, TypeError) as error:
+                    self.fail(f"No runtime acceleration selector at the trusted launch boundary: {error}")
+                self.assertEqual(result, bytes((2, 2, 4, 4, 4, 4, 3, 3, 3)))
+                self.assertEqual(worker.events, [expected])
+
+    def test_lossless_adapter_respects_narrowed_native_scope(self):
+        # Load the production relative modules without the neural package initializer.
+        package = types.ModuleType("omni_trusted_adapter_scope_fixture")
+        package.__path__ = [str(ENGINE / "omni_core")]
+        with patch.dict(sys.modules, {package.__name__: package}):
+            runtime = importlib.import_module(package.__name__ + ".trusted_backend_extensions")
+            acceleration_scope = importlib.import_module(package.__name__ + ".acceleration").acceleration_scope
+            worker, output = FakeWorker(), object()
+            source = "def around_request(ctx, call_next):\n    ctx.worker.adapter = ctx.run_lossless_adapter\n    return call_next()\n"
+
+            def ordinary():
+                worker.events.append("ordinary")
+                return output
+
+            def fast():
+                worker.events.append("accelerated")
+                return output
+
+            def operation():
+                self.assertIs(worker.adapter(ordinary, fast, acknowledge_exact_output=True), output)
+                with acceleration_scope(False), acceleration_scope(True):
+                    self.assertIs(worker.adapter(ordinary, fast, acknowledge_exact_output=True), output)
+                return worker.adapter(ordinary, fast, acknowledge_exact_output=True)
+
+            self.assertIs(runtime.run_trusted_backend_request(worker, "chat", {
+                "brainId": "test-brain", runtime.ENVELOPE_KEY: envelope(source),
+            }, "request-native-scope", operation, acceleration_policy=True), output)
+            self.assertEqual(worker.events, ["accelerated", "ordinary", "accelerated"])
+
+    def test_adapter_requires_literal_opt_in_and_does_not_retry_a_selected_failure(self):
+        worker = FakeWorker()
+        source = """def around_request(ctx, call_next):
+    def ordinary():
+        ctx.worker.events.append('ordinary')
+        return 'ordinary'
+    def fast():
+        ctx.worker.events.append('accelerated')
+        raise RuntimeError('owned adapter failed')
+    return ctx.run_lossless_adapter(ordinary, fast, acknowledge_exact_output=ctx.settings['ack'])
+"""
+        for acknowledgement in (False, 1, "true"):
+            with self.subTest(acknowledgement=acknowledgement), self.assertRaisesRegex(native.TrustedBackendExtensionError, "acknowledge exact output"):
+                run(worker, source, settings={"ack": acknowledgement}, acceleration_policy=True)
+        self.assertEqual(worker.events, [])
+        with self.assertRaisesRegex(RuntimeError, "owned adapter failed"):
+            run(worker, source, settings={"ack": True}, acceleration_policy=True)
+        self.assertEqual(worker.events, ["accelerated"])
+
+    def test_nested_adapter_cannot_override_off_or_reuse_a_foreign_or_retired_context(self):
+        worker = FakeWorker()
+        outer = """def around_request(ctx, call_next):
+    ctx.worker.outer = ctx
+    return call_next()
+"""
+        inner = """def around_request(ctx, call_next):
+    return ctx.run_lossless_adapter(lambda: 'ordinary', lambda: 'accelerated', acknowledge_exact_output=True)
+"""
+        def check():
+            self.assertEqual(run(worker, inner, acceleration_policy=True), "ordinary")
+            with self.assertRaisesRegex(native.TrustedBackendExtensionError, "different active request"):
+                run(worker, operation=lambda: worker.outer.run_lossless_adapter(lambda: "stale", acknowledge_exact_output=True))
+            return "finished"
+        self.assertEqual(run(worker, outer, operation=check, acceleration_policy=False), "finished")
+        with self.assertRaisesRegex(native.TrustedBackendExtensionError, "closed"):
+            worker.outer.run_lossless_adapter(lambda: "stale", acknowledge_exact_output=True)
+
     def test_actual_worker_mutable_params_settings_and_around_order(self):
         worker = FakeWorker()
         source = """def activate(ctx):

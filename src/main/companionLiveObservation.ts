@@ -48,7 +48,7 @@ interface Observation {
   timer?: NodeJS.Timeout;
   closing?: true;
   retirement?: Promise<LiveObservationSession>;
-  broadcast?: { launch?: BroadcastCredential; transport?: BroadcastCredential };
+  broadcast?: { launch?: BroadcastCredential; transport?: BroadcastCredential; stopHandoff?: BroadcastCredential };
 }
 
 interface BroadcastCredential { readonly hash: Buffer; readonly deadline: number }
@@ -160,7 +160,10 @@ export class CompanionLiveObservations {
   claimBroadcast(brainId: string, id: string, token: string, current: (deviceId: string) => boolean) {
     const record = this.requireBroadcast(brainId, id, token, "launch", current);
     const transport = broadcastCredential(BROADCAST_SECONDS);
-    record.broadcast = { transport: transport.credential };
+    // A system Stop can cross the claim acknowledgement. Consume the launch
+    // authority now, keeping only its exact stop-only hash for one idle window.
+    record.broadcast = { transport: transport.credential,
+      stopHandoff: { hash: record.broadcast!.launch!.hash, deadline: performance.now() + SESSION_IDLE_MS } };
     this.touch(record);
     return { schemaVersion: 1, brainId, sessionId: id, broadcastToken: transport.token, broadcastTtlSeconds: BROADCAST_SECONDS };
   }
@@ -168,21 +171,24 @@ export class CompanionLiveObservations {
   async pushBroadcast(brainId: string, id: string, token: string, request: IncomingMessage,
       current: (deviceId: string) => boolean) {
     const record = this.requireBroadcast(brainId, id, token, "transport", current);
+    // The extension demonstrably received its transport token.
+    delete record.broadcast!.stopHandoff;
     return this.pushFrame(record, request, () => current(record.deviceId) &&
       (record.broadcast?.transport?.deadline ?? 0) > performance.now());
   }
 
   async stopBroadcast(brainId: string, id: string, token: string, current: (deviceId: string) => boolean) {
-    const record = this.requireBroadcast(brainId, id, token, "transport", current, true);
+    const record = this.requireBroadcast(brainId, id, token, "stop", current);
     return this.stop(record.session.brainId, record.deviceId, record.session.id);
   }
 
-  private requireBroadcast(brainId: string, id: string, token: string, kind: "launch" | "transport",
-      current: (deviceId: string) => boolean, closing = false): Observation {
-    const record = this.active.get(id), credential = record?.broadcast?.[kind];
-    if (!record || record.source !== "screen" || record.session.brainId !== brainId ||
-        !credential || !current(record.deviceId) || record.closing && !closing ||
-        performance.now() >= credential.deadline || !timingSafeEqual(credential.hash, credentialHash(token))) {
+  private requireBroadcast(brainId: string, id: string, token: string, kind: "launch" | "transport" | "stop",
+      current: (deviceId: string) => boolean): Observation {
+    const record = this.active.get(id), broadcast = record?.broadcast;
+    const credentials = kind === "stop" ? [broadcast?.transport, broadcast?.launch, broadcast?.stopHandoff] : [broadcast?.[kind]];
+    const now = performance.now(), hash = credentialHash(token);
+    if (!record || record.source !== "screen" || record.session.brainId !== brainId || !current(record.deviceId) ||
+        record.closing && kind !== "stop" || !credentials.some(candidate => candidate && now < candidate.deadline && timingSafeEqual(candidate.hash, hash))) {
       throw new CompanionObservationError(401, "This iOS screen broadcast ticket is no longer valid.");
     }
     return record;

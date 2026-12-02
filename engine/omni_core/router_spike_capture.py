@@ -27,6 +27,8 @@ _VIEWPORT_CHANNELS = 256
 _FRAME_PAGE = 32
 _SAFE_INTEGER = (1 << 53) - 1
 _EPOCH = re.compile(r"[0-9a-f]{32}\Z")
+_MAX_OBSERVER_LEASE_MS = 60_000
+_LEASED_SAMPLE_INTERVAL_NS = 50_000_000
 
 
 def _integer(value, name, default=0, *, positive=False):
@@ -62,13 +64,20 @@ def _query(raw):
         positive=True)
     if transmission_page_size > 128:
         raise ValueError("router transmission page size exceeds the exact transport envelope")
+    lease_ms = raw.get("nonReplacingLeaseMs")
+    if lease_ms is not None and (_integer(lease_ms, "lease", positive=True) > _MAX_OBSERVER_LEASE_MS
+            or not raw["enabled"] or epoch is not None or transmission_epoch is not None):
+        raise ValueError("non-replacing router lease is only allowed on initial capture")
+    leased_contacts = raw.get("leasedContactTransmissions")
+    if leased_contacts is not None and (leased_contacts is not True or lease_ms is None):
+        raise ValueError("explicit contact transmissions require a non-replacing capture lease")
     return {"enabled": raw["enabled"], "capture_id": capture_id, "epoch": epoch,
             "start": _integer(raw.get("start"), "channel start"),
             "count": _integer(raw.get("count"), "channel count", 64, positive=True),
             "after": after, "page_size": min(_FRAME_PAGE, _integer(raw.get("pageSize"), "page size", _FRAME_PAGE, positive=True)),
             "transmission_epoch": transmission_epoch,
             "after_transmission": after_transmission,
-            "transmission_page_size": transmission_page_size}
+            "transmission_page_size": transmission_page_size, "lease_ms": lease_ms, "leased_contacts": leased_contacts is True}
 
 
 def _contact_query(raw):
@@ -116,7 +125,7 @@ def _snapshot_for_query(capture, query, contact_offset, contact_page_size):
 
 class RouterSpikeCapture:
     def __init__(self, brain_id, population, capture_id, start, count, reserve_ram,
-                 contact_snapshot=None, *, synapses=None, ring_bytes=_RING_BYTES):
+                 contact_snapshot=None, *, synapses=None, ring_bytes=_RING_BYTES, leased=False):
         if contact_snapshot is None:
             contact_snapshot = RouterContactSnapshot.unavailable(
                 brain_id, start, count, "contact-snapshot-not-requested-by-direct-fixture")
@@ -146,6 +155,9 @@ class RouterSpikeCapture:
             self.epoch = uuid.uuid4().hex
             self.sequence, self.closed, self.reason = 0, False, ""
             self._lease = lease
+            self._leased = leased
+            self._deadline = None
+            self._last_sample_ns = None
             self.contact_snapshot = contact_snapshot
             try:
                 self.synapses = weakref.ref(synapses) if synapses is not None else lambda: None
@@ -162,6 +174,15 @@ class RouterSpikeCapture:
             contact_snapshot.close()
             raise
 
+    def arm_lease(self, milliseconds):
+        with self._lock:
+            if self.closed or not self._leased or self._deadline is not None:
+                raise ValueError("cannot arm an inactive or already leased router capture")
+            deadline = threading.Timer(milliseconds / 1000, self.close, args=("router-spike-capture-lease-expired",))
+            deadline.daemon = True
+            self._deadline = deadline
+            deadline.start()
+
     def close(self, reason="capture-disabled"):
         with self._lock:
             if self.closed:
@@ -170,6 +191,13 @@ class RouterSpikeCapture:
             self._buffer = bytearray()
             lease, self._lease = self._lease, None
             contacts, self.contact_snapshot = self.contact_snapshot, None
+            deadline, self._deadline = self._deadline, None
+            if deadline is not None:
+                deadline.cancel()
+            if self._leased:
+                population = self.population()
+                if population is not None and getattr(population, "_native_spike_observer", None) is self:
+                    population._native_spike_observer = None
             synapses = self.synapses() if hasattr(self, "synapses") else None
         if synapses is not None and getattr(synapses, "_native_transmission_observer", None) is self:
             synapses._native_transmission_observer = None
@@ -190,6 +218,9 @@ class RouterSpikeCapture:
             if self.closed:
                 return
             try:
+                monotonic = time.monotonic_ns() if self._leased else None
+                if monotonic is not None and self._last_sample_ns is not None and monotonic - self._last_sample_ns < _LEASED_SAMPLE_INTERVAL_NS:
+                    return
                 import torch
                 if spikes.ndim != 1 or int(spikes.numel()) != self.neurons:
                     raise ValueError("actual LIF population geometry changed")
@@ -203,9 +234,11 @@ class RouterSpikeCapture:
                     raise ValueError("router spike sequence exhausted its exact transport range")
                 sequence = self.sequence + 1
                 offset = (sequence - 1) % self.capacity * self.frame_bytes
-                _HEADER.pack_into(self._buffer, offset, sequence, time.monotonic_ns(), time.time(), self.start, self.count)
+                _HEADER.pack_into(self._buffer, offset, sequence,
+                                  time.monotonic_ns() if monotonic is None else monotonic, time.time(), self.start, self.count)
                 self._buffer[offset + _HEADER.size:offset + self.frame_bytes] = encoded
                 self.sequence = sequence
+                self._last_sample_ns = monotonic
             except Exception as error:
                 # Inspection failure must not alter learned computation or
                 # convert a successful neural step into a generation error.
@@ -298,6 +331,14 @@ def query_router_spikes(brain, brain_id: str, raw):
             contact_offset=contact_offset, contact_page_size=contact_page_size)
     capture = getattr(brain, "_router_spike_capture", None)
     same = capture is not None and capture.capture_id == query["capture_id"]
+    leased = query["lease_ms"] is not None
+    if leased and ((capture is not None and not capture.closed)
+                   or (observer := getattr(population, "_native_spike_observer", None)) is not None
+                   and not getattr(observer, "closed", False)
+                   or query["leased_contacts"] and (contact_observer := getattr(synapses, "_native_transmission_observer", None)) is not None
+                   and not getattr(contact_observer, "closed", False)):
+        return _empty_for_query(brain_id, query, reason="router-spike-capture-busy",
+                               contact_offset=contact_offset, contact_page_size=contact_page_size)
     if not query["enabled"]:
         if same:
             if query["epoch"] is not None and query["epoch"] != capture.epoch:
@@ -326,17 +367,30 @@ def query_router_spikes(brain, brain_id: str, raw):
         if query["start"] >= neurons:
             raise ValueError("router spike viewport exceeds the actual LIF population")
         policy = getattr(brain, "resource_policy", None)
-        contact_snapshot = capture_router_contacts(
+        admitted = min(query["count"], neurons-query["start"], _VIEWPORT_CHANNELS)
+        contact_snapshot = RouterContactSnapshot.unavailable(
+            brain_id, query["start"], admitted, "leased-hard-spike-only-observation") if leased and not query["leased_contacts"] else capture_router_contacts(
             brain, brain_id, query["start"],
-            min(query["count"], neurons-query["start"], _VIEWPORT_CHANNELS))
+            admitted)
+        if leased and contact_snapshot.available and contact_offset > len(contact_snapshot.records):
+            contact_snapshot.close()
+            return _empty_for_query(brain_id, query, reason="router-contact-offset-out-of-range",
+                contact_offset=contact_offset, contact_page_size=contact_page_size)
         replacement = RouterSpikeCapture(brain_id, population, query["capture_id"], query["start"], query["count"],
                                          getattr(policy, "reserve_ram", None), contact_snapshot,
-                                         synapses=synapses)
+                                         synapses=synapses, leased=leased)
         retire_router_spike_capture(brain, "capture-replaced")
         brain._router_spike_capture = replacement
         population._native_spike_observer = replacement
         if contact_snapshot.available:
             synapses._native_transmission_observer = replacement
+        if leased:
+            try:
+                replacement.arm_lease(query["lease_ms"])
+                return _snapshot_for_query(replacement, query, contact_offset, contact_page_size)
+            except BaseException:
+                retire_router_spike_capture(brain, "router-spike-capture-lease-unavailable", expected_capture=replacement)
+                raise
         capture = replacement
     return _snapshot_for_query(capture, query, contact_offset, contact_page_size)
 

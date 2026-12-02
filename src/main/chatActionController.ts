@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import { isNativeUnlearningAction, nativeUnlearningStatusLabel, type NativeUnlearningJob } from "../shared/nativeUnlearning";
 import { chatOutputCustodyFor } from "./chatOutputCustody";
 import { AgentParentOutputPending, isRetiredStoppedAgentAction, registerAgentParentActionContext } from "./agentOutputTransfer";
 import type { AgentParentOutputScope } from "./agentOutputTransfer";
 import { DesktopChatReplyCopies } from "./chatOutputDesktopSink";
 import type { MobileToolReview, MobileToolReviewChoice } from "../shared/mobileToolReview";
+import { companionConnectedReadReview } from "./companionConnectedReadReview";
+import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
+import { companionOfflinePluginReview } from "./companionOfflinePluginReview";
 import type {
   ActionEvent,
   ApprovedChatActionRequest,
@@ -92,7 +96,7 @@ export interface ActionChatService {
   instanceInheritedResumePresentation?(brainId: string, executionId: string): Promise<import("../shared/instanceLifecycleApi").InstanceResumeAttachment>;
   resumeInheritedTurn?(brainId: string, executionId: string, signal?: AbortSignal,
     onStream?: (event: NeuralChatStreamEvent) => void, toolObservationWaitMs?: number,
-    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>): Promise<ChatResult>;
+    onBestWorkEffect?: (effect: BestWorkDeferredEffect) => Promise<void>, companionResuspensionSha256?: string): Promise<ChatResult>;
   currentChatAttentionEpoch?(brainId: string): Promise<number>;
   observeChatActionResult?(brainId: string, turnId: string, event: ActionEvent,
     output: unknown): Promise<ChatToolObservationReceipt | undefined>;
@@ -362,6 +366,10 @@ interface ActiveTurn {
   pendingDrain?: Promise<void>;
   inputAccepted?: import("../shared/types").ChatInputAcceptedReceipt;
   mobileReviewScope?: { brainId: string; turnId: string; invalidated: boolean };
+}
+
+interface CompanionToolApproval extends HostActionOriginAuthority {
+  readonly reviewKind: NonNullable<ToolExecutionContext["exactCompanionApproval"]>;
 }
 
 interface ActionOutcome {
@@ -1016,12 +1024,15 @@ export class ChatActionController extends EventEmitter {
     requestId?: string,
     approvalToken?: string,
     userUtterance?: string,
-    optionalCycleSignal?: AbortSignal
+    optionalCycleSignal?: AbortSignal,
+    exactCompanionOrigin?: CompanionToolApproval
   ): Promise<unknown> {
-    optionalCycleSignal?.throwIfAborted();
+    const invocationSignal = optionalCycleSignal ?? exactCompanionOrigin?.signal;
+    invocationSignal?.throwIfAborted();
     if (this.service.waitUntilInstanceLoaded) await this.service.waitUntilInstanceLoaded(event.brainId,
-      optionalCycleSignal ?? (requestId ? this.activeTurns.get(chatTurnKey(event.brainId, requestId))?.controller.signal : undefined), requestId);
-    optionalCycleSignal?.throwIfAborted();
+      invocationSignal ?? (requestId ? this.activeTurns.get(chatTurnKey(event.brainId, requestId))?.controller.signal : undefined), requestId);
+    invocationSignal?.throwIfAborted();
+    if (exactCompanionOrigin) await exactCompanionOrigin.assertCurrent();
     event.state = "running";
     event.error = undefined;
     event.updatedAt = new Date().toISOString();
@@ -1318,11 +1329,12 @@ export class ChatActionController extends EventEmitter {
       requireBestWorkDeferredEffect(bestWorkDeferredEffect);
     }
     const learning = chatTurnId ? await this.learningContextResolver?.(event.brainId, chatTurnId) : undefined;
-    const executionContext = learning || ["data.learn", "data.fact-check"].includes(invocation.toolId) || chatTurnId ||
+    const executionContext: ToolExecutionContext | undefined = learning || ["data.learn", "data.fact-check"].includes(invocation.toolId) || chatTurnId || exactCompanionOrigin ||
       invocation.toolId === "brain.weights" && invocation.action === "unlearn"
       ? { actionEventId: event.id, ...(chatTurnId ? { chatTurnId } : {}), ...(event.neuralActionId ? { nativeActionId: event.neuralActionId } : {}),
           ...(bestWorkDeferredEffect ? { bestWorkDeferredEffect } : {}), ...(awaitNativeCandidateReplyCommit ? { awaitNativeCandidateReplyCommit } : {}),
-          ...(learning ? { learning } : {}), ...(currentVoiceTranscriptSource ? { currentVoiceTranscriptSource } : {}) } : undefined;
+          ...(learning ? { learning } : {}), ...(currentVoiceTranscriptSource ? { currentVoiceTranscriptSource } : {}),
+          ...(exactCompanionOrigin ? { originAuthority: exactCompanionOrigin, exactCompanionApproval: exactCompanionOrigin.reviewKind } : {}) } : undefined;
     if (invocation.toolId === "agent.fork" && invocation.action === "start" && invocation.arguments.backend !== "helper" && executionContext)
       registerAgentParentActionContext(this, event, executionContext);
     const execution =
@@ -1368,32 +1380,46 @@ export class ChatActionController extends EventEmitter {
     return execution.output;
   }
 
-  private mobilePendingReview(brainId: string, turnId: string, actionEventId: string):
-    { review: MobileToolReview; token: string } | undefined {
-    const turn = this.activeTurns.get(chatTurnKey(brainId, turnId)), pending = this.pendingApprovedActions.get(actionEventId);
-    const event = pending?.event, execution = event?.execution, action = event?.action;
-    const retained = event && this.mobileReviewSources?.get(event);
-    const owns = turn ? !turn.controller.signal.aborted && !turn.steerSuccessor && turn.actions.get(actionEventId) === event
+  private ownsMobileReview(brainId: string, turnId: string, event: ActionEvent): boolean {
+    const turn = this.activeTurns.get(chatTurnKey(brainId, turnId)), retained = this.mobileReviewSources?.get(event);
+    return turn ? !turn.controller.signal.aborted && !turn.steerSuccessor && turn.actions.get(event.id) === event
       : retained?.brainId === brainId && retained.turnId === turnId && !retained.invalidated;
-    if (!owns || !pending || !event || !execution || event.brainId !== brainId ||
+  }
+
+  private mobilePendingReview(brainId: string, turnId: string, actionEventId: string):
+    { review: MobileToolReview; token: string; event: ActionEvent; expiresAt: number; reviewKind: CompanionToolApproval["reviewKind"] } | undefined {
+    const pending = this.pendingApprovedActions.get(actionEventId);
+    const event = pending?.event, execution = event?.execution, action = event?.action;
+    if (!event || !this.ownsMobileReview(brainId, turnId, event) || !pending || !execution || event.brainId !== brainId ||
         (event.chatTurnId !== undefined && event.chatTurnId !== turnId) ||
         event.state !== "approval-required" || execution.state !== "approval-required" ||
         !execution.approvalToken || !Number.isFinite(pending.expiresAt) || pending.expiresAt <= Date.now() ||
         action?.kind !== "tool" || action.toolId !== execution.toolId || action.action !== execution.action) return undefined;
-    // Nested plugin actions, settings/tool authoring, and OS consent use
-    // distinct Studio reviews. Never reduce one to the outer tool arguments.
-    if (execution.output !== undefined) return undefined;
+    const delegated = companionOfflinePluginReview(execution.output, execution.toolId, execution.action);
+    const connected = companionConnectedReadReview(execution.output, execution.toolId, execution.action, action.arguments);
+    // Unrecognized structured outputs still require their own Studio review.
+    if (!delegated && !connected && (execution.output !== undefined || execution.toolId.startsWith("plugin."))) return undefined;
     const resolved = execution.actionReview?.resolvedInvocation;
-    const detail = resolved
-      ? JSON.stringify({ proposed: action.arguments, reviewed: resolved }, null, 2)
-      : JSON.stringify(action.arguments ?? {}, null, 2);
+    if (delegated && resolved && (resolved.brainId !== brainId || resolved.toolId !== delegated.resolved.toolId ||
+        resolved.action !== delegated.resolved.action || !isDeepStrictEqual(resolved.arguments, delegated.resolved.arguments))) return undefined;
+    if (connected && resolved && (resolved.brainId !== brainId || resolved.toolId !== execution.toolId ||
+        resolved.action !== execution.action || !isDeepStrictEqual(resolved.arguments, action.arguments))) return undefined;
     const advisory = execution.actionReview?.summary;
+    if (advisory !== undefined && typeof advisory !== "string") return undefined;
+    let detail: string;
+    try {
+      detail = delegated || connected ? JSON.stringify({ proposed: { toolId: execution.toolId, action: execution.action, arguments: action.arguments },
+        ...(delegated ?? connected) }, null, 2) : resolved
+        ? JSON.stringify({ proposed: action.arguments, reviewed: resolved }, null, 2)
+        : JSON.stringify(action.arguments ?? {}, null, 2);
+    } catch { return undefined; }
     // An approval must show the whole invocation. Oversize details remain
     // reviewable in Studio; no phone review can omit or truncate arguments.
     if (!detail || Buffer.byteLength(detail) + Buffer.byteLength(advisory ?? "") > 64 * 1024) return undefined;
     const reviewId = createHash("sha256").update(JSON.stringify([brainId, turnId, actionEventId,
       execution.approvalToken, execution.toolId, execution.action, detail, advisory, pending.expiresAt])).digest("hex");
-    return { token: execution.approvalToken, review: { actionEventId, reviewId,
+    return { token: execution.approvalToken, event, expiresAt: pending.expiresAt,
+      reviewKind: delegated ? "offline-plugin" : connected ? "connected-read" : "direct", review: { actionEventId, reviewId,
       toolId: execution.toolId, action: execution.action, argumentDetails: detail,
       ...(advisory ? { advisory } : {}), expiresAt: new Date(pending.expiresAt).toISOString() } };
   }
@@ -1403,13 +1429,26 @@ export class ChatActionController extends EventEmitter {
   }
 
   async resolveMobileActionReview(brainId: string, turnId: string, actionEventId: string, reviewId: string,
-    choice: MobileToolReviewChoice): Promise<ActionEvent["state"]> {
+    choice: MobileToolReviewChoice, pairing?: HostActionOriginAuthority): Promise<ActionEvent["state"]> {
     const pending = this.mobilePendingReview(brainId, turnId, actionEventId);
     if (!pending || pending.review.reviewId !== reviewId || (choice !== "approve" && choice !== "decline"))
       throw new Error("This exact tool review is unavailable, changed, or already answered.");
+    if (!pairing) throw new Error("This tool review requires the original companion pairing.");
+    pairing.signal.throwIfAborted();
+    await pairing.assertCurrent();
+    pairing.signal.throwIfAborted();
+    if (this.mobilePendingReview(brainId, turnId, actionEventId)?.review.reviewId !== reviewId)
+      throw new Error("This exact tool review is unavailable, changed, or already answered.");
     const request = { brainId, actionEventId, approvalToken: pending.token };
-    return choice === "decline" ? (await this.declineAction(request)).state
-      : (await this.approveAction(request)).actionEvent.state;
+    if (choice === "decline") return (await this.declineAction(request)).state;
+    const origin: CompanionToolApproval = { revision: pairing.revision, signal: pairing.signal,
+      reviewKind: pending.reviewKind, assertCurrent: async () => {
+      pairing.signal.throwIfAborted();
+      await pairing.assertCurrent();
+      if (pending.expiresAt <= Date.now() || pending.event.cancellationRequested || !this.ownsMobileReview(brainId, turnId, pending.event))
+        throw new Error("The originating companion review changed or expired before dispatch.");
+    } };
+    return (await this.approveAction(request, origin)).actionEvent.state;
   }
 
   /** Explicit user denial consumes only this proposal's live one-use grant. */
@@ -1435,7 +1474,8 @@ export class ChatActionController extends EventEmitter {
   }
 
   async approveAction(
-    request: ApprovedChatActionRequest
+    request: ApprovedChatActionRequest,
+    exactCompanionOrigin?: CompanionToolApproval
   ): Promise<ApprovedChatActionResult> {
     this.prunePendingApprovedActions();
     const pending = this.pendingApprovedActions.get(request.actionEventId);
@@ -1467,7 +1507,9 @@ export class ChatActionController extends EventEmitter {
           (value) => owner ? this.publishAction(owner, value) : this.publish(value),
           selected?.permit.turnId ?? event.id,
           request.approvalToken,
-          pending.userUtterance
+          pending.userUtterance,
+          undefined,
+          exactCompanionOrigin
         );
       } catch (error) {
         if (selected && isBestWorkDeferredAgent(event.action) && error instanceof AgentParentOutputPending) {
@@ -2229,7 +2271,8 @@ export class ChatActionController extends EventEmitter {
         try {
           result = resumeOutput ? await resumeOutput.continue(undefined, consumeNeuralStream) : continuation?.inheritedExecutionId
             ? await this.service.resumeInheritedTurn!(brainId, continuation.inheritedExecutionId, controller.signal, consumeNeuralStream,
-              approvalSeconds === undefined ? undefined : approvalSeconds * 1_000, runBestWorkEffect)
+              approvalSeconds === undefined ? undefined : approvalSeconds * 1_000, runBestWorkEffect,
+              admitMobileAttachment ? continuation.companionResuspensionSha256 : undefined)
             : await this.service.chat(brainId, input, controller.signal, consumeNeuralStream, turnId, undefined,
               turn.temporarySteeringContext, approvalSeconds === undefined ? undefined : approvalSeconds * 1_000,
               continuation?.frontier, undefined, appInput, nativeAudioInput, runBestWorkEffect);

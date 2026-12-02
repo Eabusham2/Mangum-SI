@@ -1,4 +1,5 @@
 import importlib
+from types import SimpleNamespace
 
 
 def test_only_plain_root_selected_connected_cache_can_request_resume_device_review():
@@ -25,3 +26,49 @@ def test_only_plain_root_selected_connected_cache_can_request_resume_device_revi
     assert not eligible({**saved, "phase": "selected-replay"})
     saved["worker"]["inbox"]["pending"].append({"actionId": "owned"})
     assert not eligible(saved)
+
+
+def test_warm_cuda_cohort_resume_reuses_only_the_exact_complete_grant(monkeypatch):
+    from omni_core import (mini_connected_cached_acceleration as cached, mini_connected_cpu_acceleration as cpu,
+        mini_connected_cuda_cohort as cohort, mini_connected_metal_acceleration as metal,
+        mini_cuda_chat_authority as cuda, mini_native_kernel as native)
+
+    class Decoder:
+        pass
+
+    decoder, payer = Decoder(), object()
+    brain = SimpleNamespace(decoder=decoder, resource_policy=payer)
+    source = SimpleNamespace(signature=("saved-regional-owner",), policy=payer)
+    kernel = object.__new__(native._MiniCpuKernel)
+    grants = ({"device_id": "cuda:one", "ceiling": 4096}, {"device_id": "cuda:two", "ceiling": 8192})
+    programs = tuple(SimpleNamespace(device_id=row["device_id"], execution_device=f"cuda:{index}",
+                                     kernel=object(), artifact=SimpleNamespace(manifest={"sha256": "a" * 64}))
+                     for index, row in enumerate(grants))
+    route = cohort._CohortForward(decoder, payer, kernel, grants, lambda: False)
+    receipt = cached.CachedDeviceChoice({"exact": True, "faster": True}, frozenset({(4, 1)}),
+        frozenset({(4, 1)}), {None: frozenset({(4, 1)}), ("owned-cold-append",): frozenset({(4, 1)})})
+    stamp = ("compiled",)
+    monkeypatch.setattr(cached, "connected_mini_resume_manifest_eligible", lambda _: True)
+    monkeypatch.setattr(cpu, "_source", lambda selected, original: source if selected is decoder and original is kernel else None)
+    monkeypatch.setattr(native, "installed_mini_cpu_kernel", lambda: kernel)
+    monkeypatch.setattr(metal, "_selected_ram_epoch", lambda _: None)
+    monkeypatch.setattr(cohort._CohortForward, "_artifact_stamp", lambda _: stamp)
+    monkeypatch.setattr(cohort._CohortForward, "_program_current", lambda _, program, selected: program is programs and selected == stamp)
+    current = [grants]
+    monkeypatch.setattr(cuda, "selected_mini_cuda_chat_cohort", lambda _: current[0])
+    choice = SimpleNamespace(signature=metal._measured_source(source), program_identity=route._program_id(programs), result=receipt)
+    history = SimpleNamespace(program=programs, choices={(True, route._grant_key(), stamp, 12, None): choice})
+    monkeypatch.setitem(cohort._CohortForward.histories, decoder, history)
+
+    prepared = cached.prepare_mini_connected_cached_resume(brain, {}, cancelled=lambda: False)
+    assert prepared is not None
+    selected, owner, plans = prepared
+    assert selected.grant == grants and selected.program is programs and owner is source
+    assert plans == {(12, None): receipt}
+    with monkeypatch.context() as pending:
+        pending.setitem(cohort._CohortForward.runners, decoder, {"unretired": object()})
+        assert cached.prepare_mini_connected_cached_resume(brain, {}, cancelled=lambda: False) is None
+    current[0] = (grants[0], {**grants[1], "ceiling": 4096})
+    assert cached.prepare_mini_connected_cached_resume(brain, {}, cancelled=lambda: False) is None
+    current[0] = None
+    assert cached.prepare_mini_connected_cached_resume(brain, {}, cancelled=lambda: False) is None

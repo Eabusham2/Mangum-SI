@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { open, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { verifyMobileCompliance } from "./verify-packaged-compliance.mjs";
+import { inspectIosBroadcastPackage } from "./ios-broadcast-release-evidence.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -191,6 +192,7 @@ if (platform === "android") {
     },
     artifact: {
       ...ipa,
+      broadcastExtension: inspectIosBroadcastPackage(option("--artifact")),
       compliance,
       variant: "release",
       installable: false,

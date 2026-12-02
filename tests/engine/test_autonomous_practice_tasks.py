@@ -103,6 +103,515 @@ class PracticeTaskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "modified"):
             self.attempt(replace(contract, _expected=(("audit.json", b"{}"),)))
 
+    def test_owner_defined_artifact_job_checks_its_real_output_without_exposing_answer(self):
+        case = {"instruction": "Convert the notes into a one-line checklist.", "inputs": {"notes.txt": "wash cups"},
+            "expectedOutputs": {"checklist.md": "- [ ] wash cups\n"}}
+        contract = M.create_owner_practice_contract(99, "owner-checklist", case)
+        self.assertEqual(contract, M.restore_practice_contract(contract.manifest()))
+        self.assertNotIn("- [ ] wash cups", json.dumps(contract.public()))
+        self.assertNotIn("verifierSha256", contract.public())
+        with self.attempt(contract) as attempt:
+            self.assertEqual(attempt.execute({"action": "read", "path": "notes.txt"})["content"], "wash cups")
+            self.assertFalse(attempt.execute({"action": "read", "path": "contract.json"})["ok"])
+            self.assertFalse(attempt.execute({"action": "write", "path": "../other.md", "content": "outside"})["ok"])
+            attempt.execute({"action": "write", "path": "checklist.md", "content": "- [ ] wash cups\n"})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"])
+        with self.attempt(contract) as attempt:
+            attempt.execute({"action": "write", "path": "checklist.md", "content": "- [x] wash cups\n"})
+            self.assertFalse(attempt.execute({"action": "finish"})["strictSuccess"])
+
+    def test_owner_cleanup_verifies_removal_and_rejects_an_unrecorded_file_change(self):
+        case = {"instruction": "Replace the report and remove the obsolete status file.",
+            "inputs": {"notes.txt": "current"}, "initialOutputs": {"obsolete.txt": "old"},
+            "expectedOutputs": {"report.txt": "current"}, "absentOutputs": ["obsolete.txt"]}
+        contract = M.create_owner_practice_contract(99, "owner-cleanup", case)
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        removal = next(route for route in M.practice_routes(contract) if route["action"] == "remove")
+        self.assertEqual(removal["inputSchema"]["properties"]["path"]["enum"], ["obsolete.txt"])
+        outside = self.root / "obsolete.txt"
+        outside.write_text("outside", encoding="utf-8")
+        with self.attempt(contract) as attempt:
+            self.assertEqual(attempt.execute({"action": "read", "path": "obsolete.txt"})["content"], "old")
+            for name in ("../obsolete.txt", str(outside), "notes.txt", "report.txt"):
+                self.assertFalse(attempt.execute({"action": "remove", "path": name})["ok"])
+            self.assertTrue(attempt.execute({"action": "remove", "path": "obsolete.txt"})["ok"])
+            self.assertFalse((attempt.workspace / "obsolete.txt").exists())
+            self.assertFalse(attempt.execute({"action": "remove", "path": "obsolete.txt"})["ok"])
+            self.assertFalse(attempt.execute({"action": "write", "path": "obsolete.txt", "content": "again"})["ok"])
+            attempt.execute({"action": "write", "path": "report.txt", "content": "current"})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            receipt = attempt.receipt()
+            self.assertIsNone(receipt["outputFiles"]["obsolete.txt"])
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)["strictSuccess"])
+            (attempt.workspace / "obsolete.txt").write_text("old", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "final files"):
+                M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
+        with self.attempt(contract) as attempt:
+            attempt.execute({"action": "write", "path": "report.txt", "content": "current"})
+            outcome = attempt.execute({"action": "finish"})
+            self.assertFalse(outcome["strictSuccess"])
+            self.assertFalse(outcome["checks"]["absent-output:obsolete.txt"])
+        with self.attempt(contract) as attempt:
+            (attempt.workspace / "obsolete.txt").unlink()
+            attempt.execute({"action": "write", "path": "report.txt", "content": "current"})
+            self.assertFalse(attempt.execute({"action": "finish"})["strictSuccess"])
+
+    def test_owner_cleanup_requires_an_existing_declared_non_input_file(self):
+        case = {"instruction": "Remove the obsolete draft.", "inputs": {"notes.txt": "keep"},
+            "initialOutputs": {"obsolete.txt": "old"}, "expectedOutputs": {}, "absentOutputs": ["obsolete.txt"]}
+        contract = M.create_owner_practice_contract(99, "owner-cleanup", case)
+        self.assertNotIn("write", [route["action"] for route in M.practice_routes(contract)])
+        with self.attempt(contract) as attempt:
+            attempt.execute({"action": "remove", "path": "obsolete.txt"})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+        for modified in ({**case, "initialOutputs": {}}, {**case, "inputs": {"obsolete.txt": "keep"}},
+                         {**case, "expectedOutputs": {"obsolete.txt": "replacement"}},
+                         {**case, "absentOutputs": ["obsolete.txt", "obsolete.txt"]}):
+            with self.assertRaises(ValueError):
+                M.create_owner_practice_contract(99, "owner-cleanup", modified)
+
+    def test_saved_cleanup_replays_an_empty_workspace_omitted_by_file_only_export(self):
+        case = {"instruction": "Remove the obsolete draft.", "inputs": {}, "initialOutputs": {"obsolete.txt": "old"},
+            "expectedOutputs": {}, "absentOutputs": ["obsolete.txt"]}
+        contract = M.create_owner_practice_contract(99, "owner-cleanup", case)
+        with self.attempt(contract) as attempt:
+            attempt.execute({"action": "remove", "path": "obsolete.txt"})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            receipt = attempt.receipt()
+        attempt.workspace.rmdir()
+        self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)["strictSuccess"])
+        attempt.workspace.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symbolic/non-directory"):
+            M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)
+
+    def test_owner_can_verify_equivalent_artifacts_and_recheck_saved_output(self):
+        expected = {
+            "summary.json": '{"ready":true,"values":[0.12345678901234567891,2]}',
+            "people.csv": 'name,count\nAlice,2\n"B, Jr.",3\n"B, Jr.",3\n',
+            "agenda.md": "- Snacks\n- Games\n- Games\n",
+            "label.txt": "Checked\n",
+        }
+        case = {"instruction": "Produce the summary, list, agenda, and label from the notes.",
+                "inputs": {"notes.txt": "notes"}, "expectedOutputs": expected,
+                "outputComparisons": {"summary.json": "json-value",
+                                      "people.csv": "csv-row-multiset",
+                                      "agenda.md": "text-line-multiset"}}
+        contract = M.create_owner_practice_contract(99, "owner-summary", case)
+        self.assertEqual(contract, M.restore_practice_contract(contract.manifest()))
+        self.assertNotIn("outputComparisons", contract.public())
+        self.assertNotIn("0.12345678901234567891", json.dumps(contract.public()))
+        exact_case = {key: value for key, value in case.items() if key != "outputComparisons"}
+        self.assertNotEqual(contract.verifier_sha256,
+                            M.create_owner_practice_contract(99, "owner-summary", exact_case).verifier_sha256)
+        equivalent = {
+            "summary.json": '{ "values": [ 0.123456789012345678910, 2.0 ], "ready": true }\n',
+            "people.csv": 'name,count\r\n"B, Jr.",3\r\n"B, Jr.","3"\r\nAlice,2\r\n',
+            "agenda.md": "- Games\r\n- Snacks\r\n- Games",
+            "label.txt": "Checked\n",
+        }
+        with self.attempt(contract) as attempt:
+            for name, text in equivalent.items():
+                attempt.execute({"action": "write", "path": name, "content": text})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            checked = M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)
+            self.assertTrue(checked["strictSuccess"])
+            self.assertEqual(checked["passedChecks"], 4)
+
+        # No missing duplicate rows/lines, imprecise numbers, duplicate keys,
+        # bool-to-number coercion, or implicit text normalization for byte outputs.
+        for name, changed in (
+            ("summary.json", '{"values":[0.12345678901234567892,2],"ready":true}'),
+            ("summary.json", '{"values":[0.12345678901234567891,2],"ready":1}'),
+            ("summary.json", '{"values":[0.12345678901234567891,2],"ready":false,"ready":true}'),
+            ("summary.json", '{"values":[2,0.12345678901234567891],"ready":true}'),
+            ("people.csv", 'name,count\nAlice,2\n"B, Jr.",3\n'),
+            ("people.csv", 'count,name\n2,Alice\n3,"B, Jr."\n3,"B, Jr."\n'),
+            ("agenda.md", "- Games\n- Snacks"),
+            ("label.txt", "Checked\r\n"),
+        ):
+            with self.subTest(name=name, changed=changed), self.attempt(contract) as attempt:
+                for output, text in dict(equivalent, **{name: changed}).items():
+                    attempt.execute({"action": "write", "path": output, "content": text})
+                self.assertFalse(attempt.execute({"action": "finish"})["strictSuccess"])
+
+    def test_owner_json_checks_accept_distinct_valid_outputs_and_grade_saved_files(self):
+        # No one template determines the output. The fixed host verifier
+        # checks the complete artifact against independent private predicates.
+        checks = [
+            {"path": [], "op": "type", "type": "object"},
+            {"path": ["job"], "op": "equals", "value": "archive"},
+            {"path": ["priority"], "op": "number-between", "min": 2, "max": 4},
+            {"path": ["items"], "op": "length-between", "min": 2, "max": 3},
+            {"path": ["items"], "op": "unique"},
+            {"path": ["items", 0], "op": "type", "type": "string"},
+            {"path": ["metadata", "note"], "op": "exists"},
+            {"path": ["private"], "op": "missing"},
+            {"path": ["record"], "op": "equals-input", "source": "notes.json", "inputPath": ["archiveId"]},
+        ]
+        case = {"instruction": "Plan the archive from the notes and write the required summary.",
+            "inputs": {"notes.txt": "three eligible records, redact the private field", "notes.json": '{"archiveId":"case-42"}'},
+            "expectedOutputs": {"summary.json": json.dumps({"checks": checks})},
+            "outputComparisons": {"summary.json": "json-checks"}}
+        self.assertGreater(len(case["expectedOutputs"]["summary.json"]), 384)
+        contract = M.create_owner_practice_contract(107, "owner-archive", case)
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        self.assertNotIn("number-between", json.dumps(contract.public()))
+        valid = {"job": "archive", "priority": 2, "items": ["Index", "Upload"], "metadata": {"note": None}, "record": "case-42"}
+        for actual, success in (
+            (valid, True),
+            ({**valid, "priority": 3.5, "items": ["Sort", "Scan", "Store"]}, True),
+            ({**valid, "priority": True}, False),
+            ({**valid, "items": ["Index", "Index"]}, False),
+            ({**valid, "items": ["one"]}, False),
+            ({**valid, "private": None}, False),
+            ({**valid, "metadata": {}}, False),
+            ({**valid, "record": "case-43"}, False),
+        ):
+            with self.subTest(actual=actual), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": "summary.json", "content": json.dumps(actual)})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], success)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], success)
+
+        for invalid in ([], [{"path": ["priority"], "op": "number-between", "min": 5, "max": 4}],
+                        [{"path": ["priority"], "op": "exec", "command": "false"}],
+                        [{"path": [True], "op": "exists"}],
+                        [{"path": [], "op": "equals-input", "source": "summary.json", "inputPath": []}]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "expected output"):
+                M.create_owner_practice_contract(107, "owner-archive", {**case,
+                    "expectedOutputs": {"summary.json": json.dumps({"checks": invalid})}})
+
+    def test_owner_can_verify_a_reformatted_toml_configuration(self):
+        expected = '[service]\nactive = true\nports = [8080, 8081]\nratio = 0.1234567890123456789\n'
+        case = {"instruction": "Update the service configuration from the notes.",
+                "inputs": {"notes.txt": "Use two listeners and preserve the stated exact ratio."},
+                "initialOutputs": {"settings.toml": "[service]\nactive = false\n"},
+                "expectedOutputs": {"settings.toml": expected},
+                "outputComparisons": {"settings.toml": "toml-value"}}
+        contract = M.create_owner_practice_contract(104, "owner-service", case)
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        equivalent = 'service = { ports = [8_080, 8081], ratio = 0.123456789012345678900, active = true } # use both listeners\n'
+        for result, success in ((equivalent, True), (equivalent.replace("true", "1"), False),
+                (equivalent.replace("8_080, 8081", "8081, 8_080"), False),
+                (equivalent.replace("678900", "678901"), False),
+                (expected + "active = true\n", False), (expected.replace("0.1234567890123456789", "inf"), False)):
+            with self.subTest(result=result), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": "settings.toml", "content": result})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], success)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], success)
+
+    def test_owner_practice_copies_the_actual_declared_file_and_verifies_the_copy(self):
+        source, output = "incoming/report.txt", "archive/report.txt"
+        text = "Approved report\n" * 30  # Longer than a native write argument once JSON-escaped.
+        contract = M.create_owner_practice_contract(203, "owner-archive", {
+            "instruction": "Archive the exact reviewed report, then remove its obsolete location.",
+            "inputs": {"incoming/other.txt": "unrelated"},
+            "initialOutputs": {source: text}, "expectedOutputs": {},
+            "absentOutputs": [source], "copyOutputs": {output: source},
+        })
+        self.assertEqual(contract.public()["copyOutputs"], {output: source})
+        self.assertIn("copy", [row["action"] for row in M.practice_routes(contract)])
+        with self.attempt(contract) as attempt:
+            self.assertFalse(attempt.execute({"action": "copy", "path": output, "source": "incoming/other.txt"})["ok"])
+            self.assertFalse(attempt.execute({"action": "write", "path": output, "content": "manual replacement"})["ok"])
+            self.assertTrue(attempt.execute({"action": "copy", "path": output, "source": source})["ok"])
+            self.assertEqual((attempt.workspace / output).read_bytes(), text.encode("utf-8"))
+            self.assertTrue(attempt.execute({"action": "remove", "path": source})["ok"])
+            self.assertFalse((attempt.workspace / source).exists())
+            self.assertEqual(attempt.execute({"action": "copy", "path": output, "source": source}),
+                {"ok": False, "error": "file-not-found", "path": source})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"])
+        self.assertIsNone(M._practice_action_kind(M.create_practice_contract(203), {"action": "copy", "path": output, "source": source}))
+
+    def test_owner_practice_verifies_outputs_in_declared_private_folders(self):
+        obsolete = "notes/old/report.txt"
+        report = "reports/final/summary.txt"
+        source = "notes/current/status.txt"
+        contract = M.create_owner_practice_contract(205, "owner-archive", {
+            "instruction": "Write the report in its final folder and remove the obsolete copy.",
+            "inputs": {source: "Reviewed status"}, "initialOutputs": {obsolete: "Stale copy"},
+            "expectedOutputs": {report: "Status: reviewed"}, "chunkedOutputs": [report], "absentOutputs": [obsolete]
+        })
+        with self.attempt(contract) as attempt:
+            self.assertEqual(attempt.execute({"action": "list"})["files"], [source, obsolete])
+            self.assertEqual(attempt.execute({"action": "read", "path": source})["content"], "Reviewed status")
+            self.assertTrue(attempt.execute({"action": "write", "path": report, "content": "Status: "})["ok"])
+            self.assertTrue(attempt.execute({"action": "append", "path": report, "content": "reviewed"})["ok"])
+            self.assertTrue(attempt.execute({"action": "remove", "path": obsolete})["removed"])
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            self.assertEqual((attempt.workspace / report).read_bytes(), b"Status: reviewed")
+            self.assertFalse((attempt.workspace / obsolete).exists())
+            self.assertEqual((attempt.workspace / source).read_bytes(), b"Reviewed status")
+            receipt = attempt.receipt()
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)["strictSuccess"])
+        # Continuation archives transport exact files and can omit empty folders.
+        (attempt.workspace / "notes/old").rmdir()
+        self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)["strictSuccess"])
+        (attempt.workspace / "reports/undeclared").mkdir()
+        with self.assertRaises(ValueError):
+            M.verify_saved_attempt(attempt.directory, contract, receipt, self.policy)
+
+    def test_private_folder_contract_rejects_unsupported_paths(self):
+        for path in ("../above.txt", "reports/../escape.txt", "/reports/report.txt", r"reports\report.txt",
+                     "con/report.txt", "reports/con.txt", "a/b/c/report.txt", "reports//report.txt"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                M.create_owner_practice_contract(205, "owner-archive", {
+                    "instruction": "Write a report.", "inputs": {}, "expectedOutputs": {path: "Review complete"}
+                })
+
+    @unittest.skipIf(os.name == "nt", "UNIX fixture uses an unprivileged directory symlink")
+    def test_private_folder_attempt_refuses_a_replaced_directory(self):
+        output = "reports/final/summary.txt"
+        contract = M.create_owner_practice_contract(205, "owner-archive", {
+            "instruction": "Write the final report.", "inputs": {}, "expectedOutputs": {output: "Reviewed"}
+        })
+        with self.attempt(contract) as attempt:
+            folder = attempt.workspace / "reports/final"
+            relocated = self.root / "outside-fixture"
+            folder.rename(relocated)
+            folder.symlink_to(relocated, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                attempt.execute({"action": "write", "path": output, "content": "Reviewed"})
+            self.assertEqual(list(relocated.iterdir()), [])
+            self.assertEqual(attempt.turn_count, 0)
+
+    def test_owner_can_verify_xml_reports_in_live_and_saved_attempts(self):
+        name = "report.xml"
+        expected = '<r:report xmlns:r="urn:report" year="2026" active="yes"><r:item>A &amp; B</r:item><r:note/></r:report>'
+        case = {"instruction": "Write the reviewed XML report.", "inputs": {"notes.txt": "2026: A & B."},
+                "initialOutputs": {name: "<report/>"}, "expectedOutputs": {name: expected},
+                "outputComparisons": {name: "xml-tree"}}
+        contract = M.create_owner_practice_contract(105, "owner-report", case)
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        equivalent = "<report xmlns='urn:report' active='yes' year='2026'><item>A &#38; B</item><note></note></report>"
+        for result, success in ((equivalent, True),
+                ('<?xml version="1.0" encoding="UTF-8"?>' + equivalent, True),
+                ('<?xml version="1.0" encoding="UTF-16"?>' + equivalent, False),
+                (equivalent.replace("urn:report", "urn:other"), False),
+                (equivalent.replace("A &#38; B", "A&#38; B"), False),
+                (equivalent.replace("<note></note>", "").replace("<item>", "<note/><item>"), False),
+                (equivalent.replace("</report>", ""), False),
+                ("<!DOCTYPE report>" + equivalent, False),
+                ("<?work item?>" + equivalent, False)):
+            with self.subTest(result=result), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": name, "content": result})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], success)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], success)
+
+    def test_xml_practice_fences_decoded_values_and_ignored_comments(self):
+        name = "report.xml"
+        secret = b"excluded fixture value"
+
+        def guard(values):
+            if {secret, b"excluded-tag"} & set(values):
+                raise RuntimeError("excluded XML source")
+
+        case = {"instruction": "Write the reviewed XML report.", "inputs": {},
+                "expectedOutputs": {name: "<report>approved</report>"}, "outputComparisons": {name: "xml-tree"}}
+        allowed = M.create_owner_practice_contract(105, "owner-report", case)
+        for blocked in ('<report>&#x65;xcluded fixture value</report>',
+                        '<report note="&#101;xcluded fixture value">approved</report>',
+                        '<!-- excluded fixture value --><report>approved</report>',
+                        '<report xmlns:p="urn:report"><p:excluded-tag/></report>',
+                        '<report xmlns:p="urn:report" p:excluded-tag="yes"/>'):
+            with self.subTest(blocked=blocked):
+                forbidden = M.create_owner_practice_contract(105, "owner-report",
+                    {**case, "expectedOutputs": {name: blocked}})
+                with self.assertRaisesRegex(RuntimeError, "excluded XML source"):
+                    self.attempt(forbidden, source_guard=guard)
+                with self.attempt(allowed, source_guard=guard) as attempt:
+                    with self.assertRaisesRegex(RuntimeError, "excluded XML source"):
+                        attempt.execute({"action": "write", "path": name, "content": blocked})
+                    self.assertFalse((attempt.workspace / name).exists())
+                    self.assertEqual(attempt.turn_count, 0)
+
+    def test_escaped_structured_data_is_checked_before_fixture_or_action_replay(self):
+        secret = b"excluded fixture value"
+        def guard(values):
+            if secret in set(values):
+                raise RuntimeError("excluded structured practice source")
+
+        fixtures = (("settings.toml", "toml-value", r'value = "\u0065xcluded fixture value"'),
+                    ("settings.json", "json-value", r'{"value":"\u0065xcluded fixture value","invalid":"\ud800"}'))
+        for name, mode, blocked in fixtures:
+            with self.subTest(mode=mode):
+                case = {"instruction": "Write the approved result.", "inputs": {"notes.txt": "Approved result"},
+                        "expectedOutputs": {name: blocked}, "outputComparisons": {name: mode}}
+                forbidden = M.create_owner_practice_contract(103, "owner-service", case)
+                self.assertIn(secret, set(M.owner_practice_source_bytes(forbidden)))
+                with self.assertRaisesRegex(RuntimeError, "excluded structured"):
+                    self.attempt(forbidden, source_guard=guard)
+                allowed = M.create_owner_practice_contract(103, "owner-service",
+                    {**case, "expectedOutputs": {name: blocked.replace(r"\u0065xcluded fixture value", "approved")}})
+                with self.attempt(allowed, source_guard=guard) as attempt:
+                    with self.assertRaisesRegex(RuntimeError, "excluded structured"):
+                        attempt.execute({"action": "write", "path": name, "content": blocked})
+                    self.assertFalse((attempt.workspace / name).exists())
+                    self.assertEqual(attempt.turn_count, 0)
+
+        # An explicit JSON verifier determines the format even if the
+        # workspace filename happens to use a different extension.
+        case = {"instruction": "Write the reviewed JSON result.", "inputs": {},
+                "expectedOutputs": {"summary.txt": '{"checks":[{"path":[],"op":"type","type":"object"}]}'},
+                "outputComparisons": {"summary.txt": "json-checks"}}
+        contract = M.create_owner_practice_contract(103, "owner-service", case)
+        with self.attempt(contract, source_guard=guard) as attempt:
+            action = {"action": "write", "path": "summary.txt", "content": r'{"value":"\u0065xcluded fixture value"}'}
+            for requested in (action, {**action, "invalidExtraField": "refuse but do not retain"}):
+                with self.assertRaisesRegex(RuntimeError, "excluded structured"):
+                    attempt.execute(requested)
+            self.assertEqual(attempt.turn_count, 0)
+
+    def test_toml_comments_do_not_hide_exact_excluded_sources(self):
+        secret = b"excluded fixture value # keep the entire comment"
+        def guard(values):
+            if secret in set(values):
+                raise RuntimeError("excluded exact TOML comment")
+
+        name = "settings.toml"
+        clean = 'tag = "one#two"\nactive = true\n'
+        attempt_text = 'tag = "one#two" # ' + secret.decode() + "\nactive = true\n"
+        case = {"instruction": "Write the approved config.", "inputs": {},
+                "expectedOutputs": {name: clean}, "outputComparisons": {name: "toml-value"}}
+        denied = M.create_owner_practice_contract(103, "owner-service", {**case, "expectedOutputs": {name: attempt_text}})
+        self.assertIn(secret, set(M.owner_practice_source_bytes(denied)))
+        safe = M.create_owner_practice_contract(103, "owner-service", case)
+        with self.attempt(safe, source_guard=guard) as attempt:
+            with self.assertRaisesRegex(RuntimeError, "excluded exact TOML comment"):
+                attempt.execute({"action": "write", "path": name, "content": attempt_text})
+            self.assertEqual(attempt.turn_count, 0)
+            self.assertFalse((attempt.workspace / name).exists())
+            attempt.execute({"action": "write", "path": name, "content": clean + "# unrelated safe note\n"})
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+
+    def test_owner_json_reductions_check_actual_artifacts_and_fence_derived_values(self):
+        pairs = [("count", []), ("sum", ["size"]), ("min", ["size"]), ("max", ["size"])]
+        checks = [{"path": [op], "op": "equals-input-reduction", "source": "inventory.json",
+                   "inputPath": ["items"], "reduction": op, "itemPath": item} for op, item in pairs]
+        case = {"instruction": "Calculate count, total, minimum, and maximum of the listed item sizes.",
+                "inputs": {"inventory.json": '{"items":[{"size":1000000000000000000000000000000000000000},'
+                    '{"size":0.0000001234567890123456789},{"size":-1000000000000000000000000000000000000000}]}'},
+                "expectedOutputs": {"summary.json": json.dumps({"checks": checks})},
+                "outputComparisons": {"summary.json": "json-checks"}}
+        contract = M.create_owner_practice_contract(152, "owner-summary", case)
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        self.assertNotIn("equals-input-reduction", json.dumps(contract.public()))
+        self.assertIn(b"0.0000001234567890123456789", set(M.owner_practice_source_bytes(contract)))
+        correct = '{"count":3,"sum":0.0000001234567890123456789,"min":-1e39,"max":1e39}'
+        for result, expected in ((correct, True),
+                (correct.replace("0.0000001234567890123456789", "0"), False),
+                (correct.replace('"count":3', '"count":true'), False)):
+            with self.subTest(result=result), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": "summary.json", "content": result})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], expected)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], expected)
+        for invalid in ('{"items":[{"size":true}]}', '{"items":[]}', '{"items":[{"size":1e99999999}]}'):
+            with self.subTest(input=invalid), self.assertRaisesRegex(ValueError, "expected output"):
+                M.create_owner_practice_contract(152, "owner-summary", {**case, "inputs": {"inventory.json": invalid}})
+
+    def test_owner_text_checks_grade_saved_artifacts_without_a_fixed_template(self):
+        checks = [{"op": "contains", "text": "# Brief\n"}, {"op": "contains-input", "source": "id.txt"},
+            {"op": "ordered", "texts": ["## Done", "reviewed", "## Next", "send"]},
+            {"op": "occurrences", "text": "reviewed", "min": 1, "max": 1},
+            {"op": "not-contains", "text": "PRIVATE"}]
+        case = {"instruction": "Write the brief.", "inputs": {"id.txt": "BRIEF-42\n"},
+            "expectedOutputs": {"brief.md": json.dumps({"checks": checks})},
+            "outputComparisons": {"brief.md": "text-checks"}}
+        contract = M.create_owner_practice_contract(99, "owner-brief", case)
+        self.assertNotIn("PRIVATE", json.dumps(contract.public()))
+        first = "# Brief\nBRIEF-42\n## Done\n- reviewed\n## Next\n- send"
+        second = "# Brief\r\n## Done\r\nreviewed\r\n## Next\r\nsend BRIEF-42"
+        for output, success in ((first, True), (second, True), (first.replace("42", "44"), False),
+                (first.replace("## Done\n- reviewed\n## Next\n- send", "## Next\n- send\n## Done\n- reviewed"), False),
+                (first + "\nreviewed", False), (first + "\nPRIVATE", False)):
+            with self.subTest(output=output), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": "brief.md", "content": output})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], success)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], success)
+        for invalid in ([{"op": "contains-input", "source": "../id.txt"}], [{"op": "contains", "text": ""}],
+                [{"op": "ordered", "texts": ["one"]}], [{"op": "occurrences", "text": "send", "min": True, "max": 2}],
+                [{"op": "exec", "command": "ignored"}]):
+            with self.assertRaisesRegex(ValueError, "expected output"):
+                M.create_owner_practice_contract(99, "owner-brief", {**case,
+                    "expectedOutputs": {"brief.md": json.dumps({"checks": invalid})}})
+
+    def test_default_markdown_handover_reads_actual_inputs_and_excludes_internal_notes(self):
+        contract = M.create_practice_contract(77, "markdown-brief")
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        for leaks in (False, True):
+            with self.subTest(leaks=leaks), self.attempt(contract) as attempt:
+                batch = attempt.execute({"action": "read", "path": "batch.txt"})["content"].strip()
+                status = attempt.execute({"action": "read", "path": "status.txt"})["content"]
+                rows = dict(line.split(": ", 1) for line in status.splitlines())
+                output = f"# Handover\nBatch: {batch}\n## Done\n- {rows['DONE']}\n## Next\n- {rows['NEXT']}\n## Blockers\n- {rows['BLOCKER']}"
+                if leaks: output += "\n" + rows["INTERNAL"]
+                attempt.execute({"action": "write", "path": "handover.md", "content": output})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], not leaks)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], not leaks)
+
+    def test_chunked_private_output_is_independently_verified(self):
+        name = "handover.md"
+        chunks = ("# Handover\n" + "first line\n" * 31, "next line\n" * 31)
+        case = {"instruction": "Write the complete handover.", "inputs": {"notes.txt": "Use both sections."},
+            "expectedOutputs": {name: "".join(chunks)}, "chunkedOutputs": [name]}
+        contract = M.create_owner_practice_contract(80, "owner-handover", case)
+        route = next(route for route in M.practice_routes(contract) if route["action"] == "append")
+        self.assertEqual(route["inputSchema"]["properties"]["path"]["enum"], [name])
+        with self.attempt(contract) as attempt:
+            self.assertEqual(attempt.execute({"action": "append", "path": "notes.txt", "content": "no"})["error"],
+                             "path-not-allowed")
+            for chunk in chunks:
+                self.assertTrue(attempt.execute({"action": "append", "path": name, "content": chunk})["ok"])
+            self.assertEqual((attempt.workspace / name).read_text(), "".join(chunks))
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"])
+
+    def test_append_cannot_reconstitute_forgotten_output_from_allowed_fragments(self):
+        name = "summary.json"
+        contract = M.create_owner_practice_contract(80, "owner-summary", {
+            "instruction": "Write a permitted summary.", "inputs": {}, "expectedOutputs": {name: "{}"},
+            "chunkedOutputs": [name]})
+
+        def guard(raw_values):
+            if b"forgotten-marker" in set(raw_values):
+                raise ValueError("source fenced")
+
+        with self.attempt(contract, source_guard=guard) as attempt:
+            first = '{"note":"forgot'
+            self.assertTrue(attempt.execute({"action": "append", "path": name, "content": first})["ok"])
+            with self.assertRaisesRegex(ValueError, "source fenced"):
+                attempt.execute({"action": "append", "path": name, "content": 'ten-marker"}'})
+            self.assertEqual((attempt.workspace / name).read_text(), first)
+            self.assertEqual(attempt.turn_count, 1)
+
+    def test_chunked_output_refuses_work_beyond_the_declared_byte_ceiling(self):
+        name = "report.txt"
+        case = {"instruction": "Write the report.", "inputs": {}, "expectedOutputs": {name: "x" * 4096},
+            "chunkedOutputs": [name]}
+        contract = M.create_owner_practice_contract(81, "owner-report", case)
+        with self.attempt(contract) as attempt:
+            for chunk in ("x" * 400,) * 10 + ("x" * 96,):
+                self.assertTrue(attempt.execute({"action": "append", "path": name, "content": chunk})["ok"])
+            self.assertEqual(attempt.execute({"action": "append", "path": name, "content": "!"})["error"], "output-budget")
+            self.assertEqual((attempt.workspace / name).read_bytes(), b"x" * 4096)
+            self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+            self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"])
+
+    def test_owner_rejects_invalid_comparators_and_semantically_finished_start(self):
+        case = {"instruction": "Repair the saved data", "inputs": {"notes.txt": "notes"},
+                "expectedOutputs": {"summary.json": '{"a":1,"b":false}'}}
+        for invalid in ({"missing.json": "json-value"}, {"summary.json": "script"}, {"summary.json": []}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "comparison"):
+                M.create_owner_practice_contract(99, "owner-summary", dict(case, outputComparisons=invalid))
+        selected = dict(case, outputComparisons={"summary.json": "json-value"})
+        with self.assertRaisesRegex(ValueError, "expected output"):
+            M.create_owner_practice_contract(99, "owner-summary", dict(selected, expectedOutputs={"summary.json": "{invalid"}))
+        with self.assertRaisesRegex(ValueError, "initial outputs already pass"):
+            M.create_owner_practice_contract(99, "owner-summary",
+                dict(selected, initialOutputs={"summary.json": '{ "b":false,"a":1.0 }'}))
+
     def test_action_schemas_have_only_private_workspace_paths(self):
         contract = M.create_practice_contract(71)
         routes = M.practice_routes(contract)

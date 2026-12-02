@@ -189,6 +189,21 @@ class _CudaDirectUnretired(RuntimeError):
         self.retirement_owner = owner
 
 
+def _project_on_direct_handle(api, handle, source, activity):
+    import torch
+
+    request = _activity_allocation(source, activity)
+    layout, batch = source.layout, activity.shape[0]
+    if request.device_tensor_bytes + 7 > _ARENA:
+        raise _CudaTileUnrepresentable("Mini CUDA projection exceeds the native arena")
+    packed = kernel_payload(layout, source.payload)
+    out = torch.empty((batch, layout.rows), dtype=torch.float64, device="cpu")
+    status = api["project"](handle, C.cast(C.c_char_p(packed), C.c_void_p), len(packed), layout.rows,
+        layout.cols, layout.ranks[0], layout.ranks[1] if len(layout.ranks) == 2 else 0, batch,
+        activity.data_ptr(), request.input_elements, out.data_ptr(), request.output_elements, request.scratch_elements)
+    return status, out
+
+
 class _DirectSession:
     def __init__(self, payer, grant, artifact):
         self.payer, self.grant = payer, grant
@@ -319,15 +334,7 @@ class _DirectSession:
             raise _CudaTileUnrepresentable("Mini CUDA selection changed before the next tile")
         self._check_windows_window()
         self.artifact.require_current()
-        request = _activity_allocation(source, activity)
-        layout, batch = source.layout, activity.shape[0]
-        if request.device_tensor_bytes + 7 > _ARENA:
-            raise _CudaTileUnrepresentable("Mini CUDA projection exceeds the native arena")
-        packed = kernel_payload(layout, source.payload)
-        out = torch.empty((batch, layout.rows), dtype=torch.float64, device="cpu")
-        status = self.api["project"](self.handle, C.cast(C.c_char_p(packed), C.c_void_p), len(packed), layout.rows,
-            layout.cols, layout.ranks[0], layout.ranks[1] if len(layout.ranks) == 2 else 0, batch,
-            activity.data_ptr(), request.input_elements, out.data_ptr(), request.output_elements, request.scratch_elements)
+        status, out = _project_on_direct_handle(self.api, self.handle, source, activity)
         if status == 3:
             self.failed = True
             self.close()  # A failed GPU fence can never return CPU output until actual retirement.

@@ -121,8 +121,21 @@ export function miniMergeCatalogIndexSha256(logical: string): string | undefined
 /** These SQLite images are already immutable members of exact native Roots/trees.
  * A logically equivalent SQLite backup is a different selected payload. */
 export function miniMergeSealedSqlitePath(logical: string): boolean {
-  return /^engine\/mini-connected-state\/[a-f0-9]{32}\/(?:conversation|replay|working)\.sqlite3$/.test(logical) ||
-    /^engine\/mini-connected-sources\/regions\/(0|[1-9][0-9]*)\/engine\/.+\.sqlite3?$/.test(logical);
+  const parts = logical.split("/");
+  let start = 0;
+  while (parts[start] === "merge" && parts[start + 1] === "parents") {
+    const owner = parts[start + 2] ?? "";
+    if (ID.exec(owner)?.[0] !== owner) return false;
+    start += 3;
+  }
+  if (parts.length === start + 4 && parts[start] === "merge" && parts[start + 1] === "nested-application-inputs") {
+    const owner = parts[start + 2] ?? "", role = parts[start + 3];
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.exec(owner)?.[0] === owner &&
+      (role === "conversation.sqlite3" || role === "replay.sqlite3" || role === "working.sqlite3");
+  }
+  const member = start === 0 ? logical : parts.slice(start).join("/");
+  return /^engine\/mini-connected-state\/[a-f0-9]{32}\/(?:conversation|replay|working)\.sqlite3$/.test(member) ||
+    /^engine\/mini-connected-sources\/regions\/(0|[1-9][0-9]*)\/engine\/.+\.sqlite3?$/.test(member);
 }
 
 export async function checkMiniMergeCatalogIndex(path: string, sha256: string, signal?: AbortSignal,

@@ -81,11 +81,14 @@ export class InheritedTaskFiles {
     return { ...structuredClone(body), reviewSha256: inheritedTaskFileHash(body), state: "review-required" };
   }
 
-  async approve(request: { brainId: string; reviewId: string; reviewSha256: string }): Promise<InheritedTaskFileAdoptionReceipt> {
+  async approve(request: { brainId: string; reviewId: string; reviewSha256: string }, assertCurrent?: () => void): Promise<InheritedTaskFileAdoptionReceipt> {
     const pending = this.pending.get(request.reviewId) ?? this.store(request.brainId).approvedById(request.reviewId, request.reviewSha256)?.body;
     if (!pending || pending.brainId !== request.brainId || inheritedTaskFileHash(pending) !== request.reviewSha256) throw new Error("This review is unavailable or changed; prepare the current inherited task again.");
     const current = await this.proposal(await this.options.context(request.brainId, pending.executionId));
     if (!current || inheritedTaskReviewFingerprint(current.body) !== inheritedTaskReviewFingerprint(pending)) throw new Error("The inherited source, exact frontier, files, epoch, or current access changed while review was open.");
+    // Network/Studio authority must still hold after the last asynchronous
+    // file check and in the same event-loop turn as receipt publication.
+    assertCurrent?.();
     const receipt = this.store(request.brainId).approve(pending); this.pending.delete(request.reviewId); return receipt;
   }
 

@@ -18,6 +18,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .acceleration import acceleration_enabled
+from .basic_query_memory import attention_queries as _basic_attention_queries
+from .basic_shared_ttt import attention as _basic_shared_attention, read_logits as _basic_shared_logits
 from .config import OmniConfig
 from .native_projection_construction import construct_native_projection, construct_native_cortical_region, native_neural_activity
 from .native_action_protocol import structural_schema, validate_structural_value
@@ -793,9 +795,9 @@ _ORDINARY_PACKED_PROJECTION_CODE = _native_packed_projection.__code__
 _ORDINARY_PACKED_PROJECTION_ADDRESS = id(_ORDINARY_PACKED_PROJECTION_CODE)
 
 
-# Native grouping qualification is retained as a research seam, not a
-# production offer: a live library audit can change a not-yet-run block.
-# The B1 geometry includes vocabulary, QKV and feed-forward projections.
+# Historical native grouping geometries. The live offer below starts with
+# one measured, warmed B1 QKV projection and requires an exclusive observer
+# boundary: a live library audit can edit a not-yet-run stock row block.
 _METAL_DECODE_GEOMETRIES = frozenset(((768, 256), (1024, 512), (4096, 256), (4096, 512), (4096, 1024),
     (512, 261), (672, 261), (768, 261), (1024, 261), (2048, 261), (4096, 261),
     (256, 768), (384, 1152), (512, 1536), (672, 2016), (768, 2304), (1024, 3072),
@@ -956,6 +958,9 @@ def _try_single_launch_metal_decode(activity, packed, states, owner, width, rows
     """Use one exact integer projection grid per qualified owner."""
     if _stock_metal_decode_owner(activity, packed, states, owner, width, rows) is None:
         return None
+    boundary = sys.modules.get(__package__ + ".standard_metal_decode_boundary")
+    if boundary is None or not boundary.single_launch_allowed():
+        return None  # The literal loop has not been bypassed yet.
     try:
         if activity.shape[0] != 1:
             return packed_forward_i8(activity, packed, states, width, rows, validate_reserved=False,
@@ -1061,10 +1066,22 @@ def _packed_ternary_forward(
             from .standard_cpu_tiled_i8 import workspace
             scope = workspace(flat, inputs, connection_owner, packed_forward_i8, extra_prefill=True)
     whole = None
-    # Keep the original Metal row/contact interleave. Even a plain CPython
-    # audit hook on id(native_library) can add a contact or write a packed
-    # weight within this call. Replaying id() lookups ahead of one grouped
-    # projection does not preserve those edits or the affected row's result.
+    if (accelerated and flat.device.type == "mps" and flat.shape[0] == 1
+            and (in_features, out_features) == (672, 2016) and (in_features, out_features) in _METAL_DECODE_GEOMETRIES
+            and connection_offset == 0 and _paired is None
+            and (boundary := sys.modules.get(__package__ + ".standard_metal_decode_boundary")) is not None
+            and boundary.single_launch_allowed() and type(connection_owner) is PackedAdaptiveBitLinear
+            and not connection_owner.has_bias and _native_packed_projection is _ORDINARY_PACKED_PROJECTION
+            and _packed_kernel._metal_library is _packed_kernel._ORIGINAL_METAL_LIBRARY
+            and _packed_kernel._metal_library.cache_info().currsize == 1):
+        matrix = sys.modules.get(__package__ + ".metal_packed_i8_matrix")
+        from . import jsonl_span_runtime
+        selector = getattr(matrix, "maybe_dispatch_matrix_i8", None)
+        if (selector is not None and selector is getattr(matrix, "_ORIGINAL_MATRIX_SELECTOR", None)
+                and jsonl_span_runtime.matches(selector, getattr(matrix, "_ORIGINAL_MATRIX_SELECTOR_ID", None))):
+            whole = _try_single_launch_metal_decode(flat, packed, connection_state, connection_owner, in_features, out_features)
+    # Keep the original Metal row/contact interleave when the boundary is
+    # unqualified. Replaying audit lookups ahead of a group is not equivalent.
     if (accelerated and _packed_kernel._STANDARD_DECODE_TARGET and flat.device.type == "cpu" and flat.shape[0] == 1
             and connection_offset == 0 and _paired is None
             and ((in_features, out_features) in _CPU_GROUPED_DECODE_GEOMETRIES
@@ -3776,6 +3793,7 @@ class CausalSelfAttention(nn.Module):
         position_offset: int = 0,
     ) -> torch.Tensor:
         batch, _, sequence, _ = query.shape
+        query = _basic_attention_queries(self, query, key, value, position_offset)
         attended = exact_causal_attention(
             query, key, value,
             position_offset=position_offset,
@@ -3784,6 +3802,7 @@ class CausalSelfAttention(nn.Module):
             dropout=self.dropout,
             training=self.training,
         )
+        attended = _basic_shared_attention(self, query, key, value, attended)
         attended = attended.transpose(1, 2).contiguous().view(
             batch, sequence, self.n_heads * self.head_dim
         )
@@ -5734,10 +5753,11 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 trial.attach(self.last_generation_neural_state, result_cache)
                 return logits, result_cache
         pager = self._working_pager()
-        if pager is None:
-            return self._generation_step_bounded(window, memory_bias, cache)
-        with pager.activate():
-            return self._generation_step_bounded(window, memory_bias, cache)
+        from .basic_ttt_memory import read_logits
+        with pager.activate() if pager is not None else nullcontext():
+            logits, result_cache = self._generation_step_bounded(window, memory_bias, cache)
+            logits = _basic_shared_logits(self, None, logits)
+            return read_logits(self, window, logits), result_cache
 
     def _isolated_generation_logits(self, window, memory_bias):
         """No-cache reference, optionally using one exact checked Auto lease.
@@ -5761,7 +5781,10 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         def reference():
             output = self.forward(window, memory_bias=memory_bias)
             return output["logits"][:, -1], output["hidden"][:, -1].detach().clone()
-        return measured_isolated_prefill(self, window, memory_bias, reference)
+        from .basic_ttt_memory import read_logits
+        logits, state = measured_isolated_prefill(self, window, memory_bias, reference)
+        logits = _basic_shared_logits(self, state, logits)
+        return read_logits(self, window, logits), state
 
     def _generation_step_bounded(
         self,

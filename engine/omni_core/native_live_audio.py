@@ -86,7 +86,19 @@ def _native_pcm24(directory=None):
             and type(decode) is BuiltinFunctionType and decode.__self__ is module else None)
 
 
-_ZIG_PCM24 = _native_pcm24()
+_ZIG_PCM24_UNCHECKED = object()
+_ZIG_PCM24 = _ZIG_PCM24_UNCHECKED
+_ZIG_PCM24_LOAD_LOCK = threading.Lock()
+
+
+def _load_zig_pcm24():
+    """Verify/map the optional image only when an accelerated decode needs it."""
+    global _ZIG_PCM24
+    if _ZIG_PCM24 is _ZIG_PCM24_UNCHECKED:
+        with _ZIG_PCM24_LOAD_LOCK:
+            if _ZIG_PCM24 is _ZIG_PCM24_UNCHECKED:
+                _ZIG_PCM24 = _native_pcm24()
+    return _ZIG_PCM24
 
 
 def _pcm24_modes_clear():
@@ -99,12 +111,13 @@ def _pcm24_modes_clear():
 
 
 def _zig_pcm24_values(raw):
-    if (_SAFE_PROFILE() is not None or _SAFE_TRACE() is not None or gc.callbacks
+    if (not acceleration_enabled() or _SAFE_PROFILE() is not None or _SAFE_TRACE() is not None or gc.callbacks
             or (_GC_ENABLED() and _GC_COUNT()[0] + 32 >= _GC_THRESHOLD()[0])
             or torch.tensor is not _FACTORY or torch.frombuffer is not _FROMBUFFER or not _pcm24_modes_clear()):
         return None
     try:
-        decoded = _ZIG_PCM24(raw)
+        decode = _load_zig_pcm24()
+        decoded = None if decode is None else decode(raw)
     except MemoryError:
         return None
     if decoded is None:
@@ -143,7 +156,7 @@ def _pcm_values(raw, width, channels, *, floating=False):
         accelerated = acceleration_enabled()
         vector_window = (type(channels) is int
             and (channels == 2 and len(raw) == 12288 or channels == 6 and len(raw) == 18432))
-        values = (_zig_pcm24_values(raw) if accelerated and _PCM24_READY and _ZIG_PCM24 is not None and not vector_window
+        values = (_zig_pcm24_values(raw) if accelerated and _PCM24_READY and not vector_window
             and type(width) is int and type(channels) is int and type(raw) is bytes
             and 768 <= len(raw) <= _IO_BYTES else None)
         expanded = None

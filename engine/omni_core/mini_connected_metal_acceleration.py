@@ -65,13 +65,18 @@ class _DeviceProjection(_Projection):
     def __init__(self, source, kernel, cpu_keys, arena, *, device_keys=None):
         super().__init__(source, kernel, cpu_keys)
         self.arena, self.device_keys = arena, device_keys
+        self.device_layer_ids = getattr(source, "device_layer_ids", None)
         self.device_seen, self.device_calls = set(), 0
         self.device_refused = False
+
+    def project_arena(self, layer, source, rows):
+        return self.arena.project(source.projection, rows)
 
     def project(self, layer, source, rows):
         n = len(rows)
         key = id(layer), n
         if (not self.device_refused and self.allows(layer) and self.minimum_rows <= n <= self.maximum_rows and key in self.tested
+                and (self.device_layer_ids is None or key[0] in self.device_layer_ids)
                 and (self.device_keys is None or key in self.device_keys)):
             _, layout, publication, _ = self.layers[layer]
             if (source.projection.layout is layout and source.revision == publication.revision
@@ -80,7 +85,7 @@ class _DeviceProjection(_Projection):
                     self.device_refused = True
                     return super().project(layer, source, rows)
                 try:
-                    projected = self.arena.project(source.projection, rows.to(torch.float64).contiguous()).tolist()
+                    projected = self.project_arena(layer, source, rows.to(torch.float64).contiguous()).tolist()
                 except self.unrepresentable:
                     # This submitted tile is already fenced. Its unchanged
                     # exact CPU operation can proceed once, not the forward.
@@ -103,8 +108,10 @@ class _MetalProjection(_DeviceProjection):
 def _routing_forward(source, kernel, cpu_keys, window, forward, cancelled, *, metal_keys=None,
                      projection=_MetalProjection):
     layouts = {id(layer): data[1] for layer, data in source.layers.items()}
+    scope = getattr(source, "device_layer_ids", None)
     geometry = tuple({(layouts[owner], n) for owner, n in (metal_keys if metal_keys is not None else cpu_keys)
-        if 2 <= n <= 32 and n * sum(layouts[owner].ranks) * (layouts[owner].rows + layouts[owner].cols) <= _MAX_PROBE_WORK})
+        if (scope is None or owner in scope) and 2 <= n <= 32
+        and n * sum(layouts[owner].ranks) * (layouts[owner].rows + layouts[owner].cols) <= _MAX_PROBE_WORK})
     entered = False
 
     def route(arena):
@@ -306,6 +313,9 @@ class _ChatForward:
     def _grant(self):
         return _selected_grant(self.payer)
 
+    def _grant_key(self):
+        return _qualification_grant_key(self.decoder, self.grant)
+
     def _runner(self):
         return _selected_runner(self.payer, self.grant)
 
@@ -352,7 +362,7 @@ class _ChatForward:
             return None
         cue_shape = tuple(cue.shape) if cue is not None else None
         stamp = self._artifact_stamp()
-        key = (cached, _qualification_grant_key(self.decoder, self.grant), stamp, ids.shape[1], cue_shape)
+        key = (cached, self._grant_key(), stamp, ids.shape[1], cue_shape)
         history = self.histories.setdefault(self.decoder, _History())
         choice = history.choices.get(key)
         report = self.report.setdefault("cachedDecode", {}) if cached else self.report

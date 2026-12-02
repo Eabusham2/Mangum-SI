@@ -10,7 +10,7 @@ import threading
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,12 +22,17 @@ PACKAGE = "inert_forward_loop_package"
 package = types.ModuleType(PACKAGE); package.__path__ = [str(CORE)]; sys.modules[PACKAGE] = package
 loop_spec = importlib.util.spec_from_file_location(PACKAGE + ".residual_loop", CORE / "residual_loop.py")
 loops = importlib.util.module_from_spec(loop_spec); sys.modules[loop_spec.name] = loops; loop_spec.loader.exec_module(loops)
+# These test decoders are not connected Standard owners. Keep the real
+# forward lifetime without importing unrelated native model dependencies.
+standard_runtime = types.ModuleType(PACKAGE + ".standard_connected_runtime")
+standard_runtime.connected_standard_routes = lambda _inert_decoder: ()
+sys.modules[standard_runtime.__name__] = standard_runtime
 spec = importlib.util.spec_from_file_location("pure_forward_invocation", CORE / "generation_invocation.py")
 frames = importlib.util.module_from_spec(spec); spec.loader.exec_module(frames)
 tree = ast.parse((CORE / "generation_forward.py").read_text())
 tree.body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
 PRIVATE = contextvars.ContextVar("inert-private-forward", default=False)
-namespace = {"torch": torch, "Lock": threading.Lock, "nullcontext": nullcontext,
+namespace = {"torch": torch, "Lock": threading.Lock, "nullcontext": nullcontext, "contextmanager": contextmanager,
     "__name__": PACKAGE + ".extracted_forward", "__package__": PACKAGE,
     "current_generation_invocation": frames.current_generation_invocation, "PRIVATE_OPERATION": PRIVATE,
     "native_parameter_read_only": nullcontext, "suppress_native_activity_observation": nullcontext,
@@ -69,6 +74,24 @@ def request(owner, value=3, *, cache=True, layer_loop=None):
 
 
 class NativeForwardTests(unittest.TestCase):
+    def test_device_work_drains_inside_private_pager_and_recall_scopes(self):
+        for failure in (None, ValueError("failed branch")):
+            with self.subTest(failure=failure):
+                owner, events = Decoder(), []
+                owner.failure = failure
+                @contextmanager
+                def scope(name):
+                    events.append("enter " + name)
+                    try: yield
+                    finally: events.append("exit " + name)
+                owner._working_pager = lambda: SimpleNamespace(activate=lambda _stop: scope("pager"))
+                wave = SimpleNamespace(worker=lambda _stop: scope("recall"))
+                _frame, work = request(owner)
+                work.run(lambda: False, recall_wave=wave, drain_before_release=lambda: events.append("device drain"))
+                self.assertEqual(events, ["enter pager", "enter recall", "device drain", "exit recall", "exit pager"])
+                self.assertIs(work.error, failure)
+                work.close()
+
     def test_loop_policy_is_immutable_and_follows_the_worker_without_context_leak(self):
         policy = {"version": 1, "method": "anchored-euler", "steps": 2,
             "width": 4, "anchor": .5, "cache": "first", "integrationTime": 1}
@@ -161,6 +184,7 @@ class NativeForwardTests(unittest.TestCase):
             events.append(("sample", threading.get_ident())); return logits.item()
         scope = {"_defer_forward": True, "NativeForwardRequest": Request, "self": owner,
             "_frontier_owner": None,
+            "window_start": 0, "exact_count": 0, "exact_context_proof": None,
             "window": torch.tensor([[3]]), "memory_bias": None, "original_cache": None,
             "use_cache": True, "step": 0, "record_forward": boundary, "sample_native_token": sample,
             "sampling": {}, "generator": object(), "layer_loop": None}

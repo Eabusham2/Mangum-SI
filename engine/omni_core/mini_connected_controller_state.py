@@ -72,6 +72,7 @@ def _require_controller(brain, stores):
     mount = brain._mini_connected_mount
     mount.require_owner()
     if (mount.retiring or stores is not mount.application_stores or brain.conversation is not stores.conversation_ledger
+            or brain.paged_working_memory is not stores.paged_working_memory
             or brain.resource_policy is not stores.policy or brain.brain_id != stores.conversation_ledger.brain_id
             or brain.brain_id != stores.engine.parent.name or brain.decoder is not mount.checkpoint.decoder
             or not _int(brain.config.max_seq_len) or brain.config.max_seq_len != brain.decoder.config.max_seq_len
@@ -114,8 +115,10 @@ def _validate_state(brain, tokens, raw_activity, current, count):
     return activity
 
 
-def write_mini_connected_controller_state(brain, stores):
+def write_mini_connected_controller_state(brain, stores, *, cancelled=None):
     """Stage the current bounded ring in the mutable image before Root selection."""
+    from .mini_connected_resident_working import stage_mini_connected_resident_working
+
     mount = _require_controller(brain, stores)
     if mount.request.worker.brains.get(brain.brain_id) is not brain or type(brain.recent_token_activity) is not RecentTokenActivity:
         raise ValueError("Connected Mini controller state staging needs the actual mounted stock activity")
@@ -137,6 +140,7 @@ def write_mini_connected_controller_state(brain, stores):
                 db.execute(_DDL)
             db.execute("INSERT OR REPLACE INTO mini_connected_controller_state VALUES (1,1,?,?,?,?,?,?)",
                 (brain.brain_id, brain.config.max_seq_len, count, data, spans, metadata))
+    stage_mini_connected_resident_working(brain, stores, cancelled=cancelled)
 
 
 def restore_mini_connected_controller_state(brain, stores):

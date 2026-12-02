@@ -47,27 +47,35 @@ import { architectureChoiceLabel, brainArchitectureChoice, isArchitectureChoice 
 import { DEFAULT_MINI_BPW, isMiniBpwPreset, miniArchitectureLabel, miniBpwForArchitecture, type MiniBpwPreset } from "../shared/miniBpw";
 import type { InstanceResumeAttachment } from "../shared/instanceLifecycleApi";
 import type { InstanceLifecycleState } from "../shared/instanceLifecycle";
+import type { InheritedTaskFileReview } from "../shared/inheritedTaskFiles";
 import type { WholeBrainInspectionPage, WholeBrainInspectionQuery } from "../shared/wholeBrainInspection";
 import { checkedBestWorkSteeringRequest, type BestWorkSteeringRequest } from "../shared/bestWorkSteering";
 import type { MobileToolReview, MobileToolReviewChoice } from "../shared/mobileToolReview";
 import type { UserQuestionRecord, UserQuestionResponse } from "../shared/userQuestions";
 import type { UserQuestionService } from "./userQuestions";
 import type { TaskAttachmentService } from "./taskAttachmentService";
+import type { InheritedTaskFiles } from "./inheritedTaskFiles";
 import type { FullMergeProgress } from "../shared/fullMerge";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import type { EvolutionController } from "./evolutionController";
 import { checkedMobileEvolutionRequest } from "./mobileEvolution";
 import { checkedMobileAgentCommand, mobileAgentJob, mobileHelper, mobileNativeAgent, mobileNativeMergeReview, recentMobileAgentRows, type MobileAgentsHost } from "./mobileAgents";
 import type { CompanionNativeMergePreview } from "./nativeAgentCoordinator";
-import { resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
+import { appendCompanionAuthorizedSpillDirectories, checkedCompanionStorageChange, companionStorageReview, requireExactCompanionStoragePlan,
+  resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { DEFAULT_DEVICE_RESOURCE_SETTINGS, defaultDeviceAllocationEnabled, isAcceleratorKind, synchronizeDeviceRam, type DeviceResourceTopology } from "../shared/deviceResources";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
+import { checkedCompanionMiniRegionalProjection, companionMiniRegionalProjection } from "./miniRegionalProjection";
 import type { BrainSettingsBridge } from "./brainSettingsBridge";
 import { checkedMobileBrainSetting } from "./mobileBrainSettings";
 import { acceptsBrowserCompanionRequest, browserCompanionOrigin, serveBrowserCompanionAsset } from "./browserCompanion";
 import { CompanionLiveObservations, CompanionObservationError, type CompanionObservationHost } from "./companionLiveObservation";
 import { CompanionMedia, CompanionMediaError, type CompanionMediaHost } from "./companionMedia";
 import { CompanionAccess, CompanionAccessError, type CompanionAccessHost } from "./companionAccess";
+import { CompanionRouterActivity, CompanionRouterActivityError, type CompanionRouterActivityHost } from "./companionRouterActivity";
+import { companionActivationBand, companionPathwayPair, companionRegionNeurons, companionSubstratePage, companionSubstrateQuery, isCompanionSubstrateView } from "./companionSavedSubstrate";
+import { companionInspectionGraph, type CompanionGraphLink } from "./companionInspectionGraph";
+import { CompanionCombinedViewports } from "./companionCombinedMap";
 import {
   loadOrCreateMobileTlsIdentity,
   type MobileTlsIdentity
@@ -85,6 +93,9 @@ const PAIRING_LIFETIME_MS = 5 * 60_000;
 const FORK_REVIEW_LIFETIME_MS = 2 * 60_000;
 const FORK_WORK_LIFETIME_MS = 4 * 60_000;
 const BROWSER_SESSION_LIFETIME_MS = 30 * 60_000;
+const INHERITED_FILE_REVIEW_LIFETIME_MS = 2 * 60_000;
+const INHERITED_FILE_DIALOG_LIMIT = 4;
+const REVIEW_TOKEN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 function ordinaryMobileQuestion(question: UserQuestionRecord): boolean {
   return question.kind === "task-choice" && !question.suspended && !question.deliveryPolicy && !question.explicitResponseRequired;
@@ -126,7 +137,7 @@ interface MobileBrainService {
 interface MobileActions extends EventEmitter {
   mobileActionReview?(brainId: string, turnId: string, actionEventId: string): MobileToolReview | undefined;
   resolveMobileActionReview?(brainId: string, turnId: string, actionEventId: string, reviewId: string,
-    choice: MobileToolReviewChoice): Promise<ActionEvent["state"]>;
+    choice: MobileToolReviewChoice, pairing?: HostActionOriginAuthority): Promise<ActionEvent["state"]>;
   sendMobileTurn(
     brainId: string,
     input: string,
@@ -157,6 +168,24 @@ interface MobileEvolutionHost {
   controller: Pick<EvolutionController, "listSavedTraining" | "startReviewedTraining" | "controlSavedTraining">;
   /** Reads Main's current admission state without inspecting or starting a worker. */
   admission?(brainId: string, requireLoaded: boolean): void;
+}
+
+interface MobileInheritedFilesHost extends Pick<InheritedTaskFiles, "prepare" | "approve"> {
+  /** Only the local Studio dialog may return authority for the exact adoption. */
+  consent(review: InheritedTaskFileReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
+}
+
+interface MobileResumeInspection {
+  attachment: InstanceResumeAttachment;
+  fileReview?: InheritedTaskFileReview;
+}
+
+function sameMobileResume(expected: InstanceResumeAttachment, current: InstanceResumeAttachment | undefined): boolean {
+  return current !== undefined && current.brainId === expected.brainId && current.inheritedExecutionId === expected.inheritedExecutionId &&
+    current.frontier.turnId === expected.frontier.turnId && current.frontier.checkpointId === expected.frontier.checkpointId &&
+    current.companionResuspensionSha256 === expected.companionResuspensionSha256 &&
+    current.frontier.inputSha256 === expected.frontier.inputSha256 && current.input === expected.input &&
+    current.frontier.lastStreamSequence === expected.frontier.lastStreamSequence && current.publishedText === expected.publishedText;
 }
 
 interface StoredMobileDevice extends MobileGatewayDevice {
@@ -388,11 +417,28 @@ export class MobileGateway {
   private liveObservations?: CompanionLiveObservations;
   private companionMedia?: CompanionMedia;
   private companionAccess?: CompanionAccess;
+  private companionRouterActivity?: CompanionRouterActivity;
   private readonly pendingAccessRequests = new Map<AbortController, string>();
+  private readonly inheritedFileReviews = new Map<string, { token: string; brainId: string; reviewId: string; reviewSha256: string; expiresAt: number }>();
+  private inheritedFileDialogOpen = false;
+  private spillDrivePicker?: (review: { brainId: string; brainName: string; deviceName: string },
+    guard: ResourceConfigurationGuard) => Promise<readonly string[] | null>;
+  private spillDriveReview?: AbortController;
+  private readonly combinedMapViewports = new CompanionCombinedViewports();
 
   attachCompanionAccess(host: CompanionAccessHost): void {
     if (this.companionAccess) throw new Error("The companion access host is already attached.");
     this.companionAccess = new CompanionAccess(host);
+  }
+
+  attachCompanionSpillPicker(picker: NonNullable<MobileGateway["spillDrivePicker"]>): void {
+    if (this.spillDrivePicker) throw new Error("The companion spill drive picker is already attached.");
+    this.spillDrivePicker = picker;
+  }
+
+  attachRouterActivity(host: CompanionRouterActivityHost): void {
+    if (this.companionRouterActivity) throw new Error("The companion router activity host is already attached.");
+    this.companionRouterActivity = new CompanionRouterActivity(host);
   }
 
   attachCompanionMedia(host: CompanionMediaHost): void {
@@ -438,7 +484,7 @@ export class MobileGateway {
     private readonly questions?: Pick<UserQuestionService, "list" | "get" | "respond">,
     private readonly taskFiles?: Pick<TaskAttachmentService, "stagePaths" | "remove">,
     private readonly archives?: MobileArchives,
-    private readonly inheritedResumeFilesReviewed?: (attachment: InstanceResumeAttachment) => Promise<boolean>,
+    private readonly inheritedResumeFiles?: MobileInheritedFilesHost,
     private readonly evolution?: MobileEvolutionHost,
     private readonly inspectDeviceTopology?: () => Promise<DeviceResourceTopology>,
     private readonly agents?: MobileAgentsHost
@@ -507,12 +553,14 @@ export class MobileGateway {
     session.responses.clear();
     this.discardUnboundTaskFiles(id);
     this.companionMedia?.revoke(id);
-    return this.liveObservations?.cancelDevice(id) ?? Promise.resolve();
+    return Promise.all([this.liveObservations?.cancelDevice(id), this.companionRouterActivity?.cancelDevice(id)]).then(() => undefined);
   }
 
   private retireAgentPairing(deviceId: string): void {
+    this.combinedMapViewports.retire(deviceId);
     this.forkReviews.delete(deviceId);
     this.nativeMergeReviews.delete(deviceId);
+    this.inheritedFileReviews.delete(deviceId);
     this.agentPairings.get(deviceId)?.abort(new Error("The companion pairing is no longer valid."));
     this.agentPairings.delete(deviceId);
   }
@@ -647,15 +695,17 @@ export class MobileGateway {
     this.tlsIdentity = undefined;
     this.lanAddresses = [];
     this.allowedHosts.clear();
+    const retiredRouter = this.companionRouterActivity?.cancelDevice();
     for (const id of this.browserSessions.keys()) void this.retireBrowserSession(id);
     for (const id of this.agentPairings.keys()) this.retireAgentPairing(id);
+    this.combinedMapViewports.retire();
     for (const request of this.pendingAccessRequests.keys()) request.abort(new Error("The companion gateway stopped."));
     this.forkReviews.clear();
     if (server) {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    await this.liveObservations?.cancelDevice();
+    await Promise.all([this.liveObservations?.cancelDevice(), retiredRouter]);
     this.companionMedia?.revoke();
     return this.status();
   }
@@ -675,7 +725,7 @@ export class MobileGateway {
     for (const [request, owner] of this.pendingAccessRequests) if (owner === deviceId)
       request.abort(new Error("The companion pairing was revoked."));
     this.companionMedia?.revoke(deviceId);
-    await Promise.all([this.saveStore(), this.liveObservations?.cancelDevice(deviceId)]);
+    await Promise.all([this.saveStore(), this.liveObservations?.cancelDevice(deviceId), this.companionRouterActivity?.cancelDevice(deviceId)]);
     return this.status();
   }
 
@@ -787,7 +837,7 @@ export class MobileGateway {
         readiness: brain.readiness.state,
         architectureChoice: architecture,
         architectureLabel: architecture === "mini"
-          ? miniArchitectureLabel(miniBpwForArchitecture(brain.config))
+          ? miniArchitectureLabel(summary.miniBpw ?? miniBpwForArchitecture(brain.config), summary.miniBpwPresets)
           : architectureChoiceLabel(architecture)
       };
     }));
@@ -806,10 +856,14 @@ export class MobileGateway {
     pluginId: string | undefined, device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
     const access = this.companionAccess;
     if (!access) throw new HttpError(404, "Plugin and tool permission controls are unavailable on this Studio host.");
-    const current = () => {
+    const pairingCurrent = () => {
       const browser = this.browserSessions.get(device.id);
-      if (!listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
+      if (!listener || listener !== this.server || !this.devices.includes(device) ||
           browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The companion pairing is no longer valid.");
+    };
+    const current = () => {
+      pairingCurrent();
+      if (response.destroyed) throw new HttpError(409, "The companion closed the access review.");
     };
     const brain = await this.requireReadyBrain(brainId);
     if (brain.id !== brainId) throw new HttpError(409, "The selected brain changed.");
@@ -819,11 +873,18 @@ export class MobileGateway {
     try {
       current();
       let result: unknown;
-      if (request.method === "GET") result = pluginId ? await access.inspectPlugin(brainId, pluginId) : await access.inspect(brainId);
+      if (request.method === "GET") result = pluginId ? await access.inspectPlugin(brainId, pluginId) : await access.inspect(brainId, brain);
       else {
         const body = await readJson(request);
+        if (this.spillDriveReview) throw new HttpError(409, "Finish the current Studio drive review first.");
         this.pendingAccessRequests.set(controller, device.id);
-        result = await access.change(brain, device, body, current, controller.signal);
+        const socket = request.socket as typeof request.socket & { encrypted?: boolean };
+        const trustedCredentialTransport = socket.encrypted === true ||
+          !this.allowLan && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socket.remoteAddress ?? "");
+        // The reviewed OAuth flow outlives this HTTP reply, not its paired device.
+        const pairing = body.kind === "google-workspace-sign-in"
+          ? { signal: this.agentPairing(device.id).signal, assertCurrent: pairingCurrent } : undefined;
+        result = await access.change(brain, device, body, current, controller.signal, trustedCredentialTransport, pairing);
       }
       current();
       jsonResponse(response, 200, result);
@@ -1063,23 +1124,23 @@ export class MobileGateway {
     }
   }
 
-  private async inspectMobileResume(brainId: string): Promise<InstanceResumeAttachment | undefined> {
+  private async inspectMobileResume(brainId: string): Promise<MobileResumeInspection | undefined> {
     const state = await this.service.instanceStatus?.(brainId);
     const queue = state?.inheritedExecutions;
     if (state && state.brainId !== brainId) throw new HttpError(409, "The saved reply changed. Review it in Studio.");
     if (queue) {
       const pending = queue.entries.filter(entry => entry.status === "queued" || entry.status === "suspended");
       if (pending.length || queue.pending || queue.rootMutationHeld || queue.activeExecutionId !== null) {
-        if (state?.resume || pending.length > 1 || queue.pending > 1) {
-          throw new HttpError(409, "Several saved replies need review. Continue them in Studio.");
+        if (state?.resume || queue.pending !== pending.length) {
+          throw new HttpError(409, "The saved reply queue needs review in Studio.");
         }
         const entry = pending[0];
-        // Only a never-admitted root queue entry. A re-suspended root owns
-        // a possible external-effect outbox; the phone never reconciles it.
-        if (queue.format !== "omni-connected-execution-queue" || queue.pending !== 1 || pending.length !== 1 ||
-            queue.rootMutationHeld !== true || queue.activeExecutionId !== null || entry?.status !== "queued" ||
+        // The engine drains in committed order. Never skip a queue head.
+        // A paused-again head requires its worker's exact effect-free proof.
+        if (queue.format !== "omni-connected-execution-queue" ||
+            queue.rootMutationHeld !== true || queue.activeExecutionId !== null || !entry ||
             !/^[a-f0-9]{64}$/.test(entry.id) || !SAFE_ID.test(entry.turnId) ||
-            !this.service.instanceInheritedResumePresentation || !this.inheritedResumeFilesReviewed) {
+            !this.service.instanceInheritedResumePresentation || !this.inheritedResumeFiles) {
           throw new HttpError(409, "This inherited reply needs review in Studio.");
         }
         if (state?.phase !== "loaded" || !state.learnedRuntimeResident || state.resumeCompatibility?.compatible !== true) {
@@ -1090,14 +1151,29 @@ export class MobileGateway {
         if (attached.brainId !== brainId || attached.inheritedExecutionId !== entry.id || attached.hostAttached ||
             frontier.turnId !== entry.turnId || frontier.phase !== "native-text-token-boundary" || frontier.exactSupportedResume !== true ||
             !/^[a-f0-9]{32}$/.test(frontier.checkpointId) || attached.publishedText !== entry.publishedText ||
-            attached.nativeAudioInput || attached.priorActions.length !== 0 || !await this.inheritedResumeFilesReviewed(attached)) {
+            (entry.status === "suspended" && (!/^[a-f0-9]{64}$/.test(attached.companionResuspensionSha256 ?? "") || state.reconnect.length > 0)) ||
+            attached.nativeAudioInput || attached.priorActions.length !== 0) {
           throw new HttpError(409, "Review this inherited reply and any retained files in Studio before continuing.");
         }
-        return attached;
+        const review = await this.inheritedResumeFiles.prepare({ brainId, executionId: entry.id }).catch(() => {
+          throw new HttpError(409, "Review the current inherited reply and retained files in Studio.");
+        });
+        if (review && (review.brainId !== brainId || review.executionId !== entry.id || review.rootTurnId !== frontier.turnId ||
+            review.frontier.checkpointId !== frontier.checkpointId || review.inputSha256 !== frontier.inputSha256)) {
+          throw new HttpError(409, "The retained files belong to a different saved reply. Review it in Studio.");
+        }
+        if (review?.state === "review-required") {
+          // Larger disclosures and reconnects need Studio's complete review UI.
+          if (!review.files.length || review.files.length > INHERITED_FILE_DIALOG_LIMIT || state.reconnect.length) {
+            throw new HttpError(409, "Open the inherited reply in Studio to review its retained files.");
+          }
+          return { attachment: attached, fileReview: review };
+        }
+        return { attachment: attached };
       }
     }
     const inspected = await this.service.instanceResumePresentation?.(brainId);
-    return inspected?.brainId === brainId && !inspected.hostAttached && !inspected.inheritedExecutionId ? inspected : undefined;
+    return inspected?.brainId === brainId && !inspected.hostAttached && !inspected.inheritedExecutionId ? { attachment: inspected } : undefined;
   }
 
   private async resumeTurn(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
@@ -1111,14 +1187,27 @@ export class MobileGateway {
         (typeof value.executionId !== "string" || !/^[a-f0-9]{64}$/.test(value.executionId)))) {
       throw new HttpError(400, "Review the exact saved turn before resuming.");
     }
-    const attachment = await this.inspectMobileResume(brainId);
+    if (!value) this.inheritedFileReviews.delete(deviceId);
+    const inspected = await this.inspectMobileResume(brainId);
+    const attachment = inspected?.fileReview ? undefined : inspected?.attachment;
     if (!this.devices.some(device => device.id === deviceId)) throw new HttpError(409, "The pairing was revoked.");
     if (request.method === "GET") {
+      if (inspected?.fileReview) {
+        const { reviewId, reviewSha256, files } = inspected.fileReview;
+        const token = randomUUID();
+        // The preview is one-use and belongs only to this device and brain.
+        // The actual task, retained names, hashes, and consent never leave Studio.
+        this.agentPairing(deviceId);
+        this.inheritedFileReviews.set(deviceId, { token, brainId, reviewId, reviewSha256, expiresAt: Date.now() + INHERITED_FILE_REVIEW_LIFETIME_MS });
+        jsonResponse(response, 200, { schemaVersion: 1, resume: null, fileReview: { id: token, fileCount: files.length } });
+        return;
+      }
       jsonResponse(response, 200, { schemaVersion: 1, resume: attachment
         ? { turnId: attachment.frontier.turnId, checkpointId: attachment.frontier.checkpointId,
           ...(attachment.inheritedExecutionId ? { executionId: attachment.inheritedExecutionId } : {}) } : null });
       return;
     }
+    if (inspected?.fileReview) throw new HttpError(409, "Studio must approve this saved reply's retained files before it can continue.");
     if (!attachment || attachment.frontier.checkpointId !== value?.checkpointId || attachment.frontier.turnId !== value.turnId ||
         attachment.inheritedExecutionId !== value.executionId) {
       throw new HttpError(409, "The saved turn changed or is already attached in Studio. Review it before resuming.");
@@ -1130,10 +1219,7 @@ export class MobileGateway {
           // resume it while the learning association was opening. Never use a
           // newly observed cursor on behalf of this previously reviewed input.
           const current = await this.inspectMobileResume(brainId);
-          if (current?.inheritedExecutionId !== attachment.inheritedExecutionId ||
-              current.frontier.turnId !== attachment.frontier.turnId || current.frontier.checkpointId !== attachment.frontier.checkpointId ||
-              current.frontier.inputSha256 !== attachment.frontier.inputSha256 || current.input !== attachment.input ||
-              current.frontier.lastStreamSequence !== attachment.frontier.lastStreamSequence || current.publishedText !== attachment.publishedText) {
+          if (current?.fileReview || !sameMobileResume(attachment, current?.attachment)) {
             throw new Error("The inherited reply changed before its host attachment. Review it again in Studio.");
           }
         }
@@ -1141,6 +1227,62 @@ export class MobileGateway {
         if (!this.devices.some(device => device.id === deviceId)) throw new Error("The pairing was revoked.");
         await admit();
       }), attachment.publishedText);
+  }
+
+  private async requestInheritedFileReview(request: IncomingMessage, response: ServerResponse, brainId: string,
+    device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
+    const host = this.inheritedResumeFiles;
+    if (!host || !this.resumeNative) throw new HttpError(404, "Companion retained-file review is unavailable.");
+    const { reviewId, ...other } = await readJson(request);
+    if (Object.keys(other).length || typeof reviewId !== "string" || !REVIEW_TOKEN.test(reviewId))
+      throw new HttpError(400, "Request the current saved-file review from Studio.");
+    const preview = this.inheritedFileReviews.get(device.id);
+    if (!preview || preview.token !== reviewId || preview.brainId !== brainId || preview.expiresAt <= Date.now())
+      throw new HttpError(409, "This saved-file review is no longer current. Check Resume again.");
+    if (this.inheritedFileDialogOpen) throw new HttpError(409, "Another inherited file review is already open in Studio.");
+    this.inheritedFileReviews.delete(device.id);
+    const disconnected = new AbortController(), abort = () => disconnected.abort();
+    const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(INHERITED_FILE_REVIEW_LIFETIME_MS)]);
+    const assertCurrent = () => {
+      const browser = this.browserSessions.get(device.id);
+      if (signal.aborted || !listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The requesting companion pairing or review ended.");
+    };
+    const inspect = async () => {
+      const current = await this.inspectMobileResume(brainId);
+      assertCurrent();
+      if (!current?.fileReview || current.fileReview.reviewId !== preview.reviewId || current.fileReview.reviewSha256 !== preview.reviewSha256)
+        throw new HttpError(409, "The exact saved-file review changed. Check Resume again.");
+      return { attachment: current.attachment, review: current.fileReview };
+    };
+    this.inheritedFileDialogOpen = true;
+    response.once("close", abort);
+    try {
+      assertCurrent();
+      const brain = await this.requireReadyBrain(brainId);
+      const { attachment, review } = await inspect();
+      if (brain.id !== brainId) throw new HttpError(409, "The selected brain changed.");
+      const assertStudioConsent = await host.consent(review, { brainName: brain.name, deviceName: device.name }, signal);
+      assertCurrent();
+      if (!assertStudioConsent) {
+        jsonResponse(response, 200, { schemaVersion: 1, status: "declined" });
+        return;
+      }
+      if (!sameMobileResume(attachment, (await inspect()).attachment)) throw new HttpError(409, "The saved reply changed. Check Resume again.");
+      const exactAuthority = () => { assertCurrent(); assertStudioConsent(); };
+      exactAuthority();
+      const receipt = await host.approve({ brainId, reviewId: review.reviewId, reviewSha256: review.reviewSha256 }, exactAuthority);
+      if (receipt.brainId !== brainId || receipt.executionId !== review.executionId || receipt.rootTurnId !== review.rootTurnId ||
+          receipt.reviewId !== review.reviewId || receipt.reviewSha256 !== review.reviewSha256)
+        throw new Error("Unexpected retained-file adoption receipt.");
+      jsonResponse(response, 200, { schemaVersion: 1, status: "approved" });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, "Studio could not confirm the exact saved-file decision. Check its status before retrying.");
+    } finally {
+      this.inheritedFileDialogOpen = false;
+      response.off("close", abort);
+    }
   }
 
   private async streamTurn(request: IncomingMessage, response: ServerResponse, brainId: string, turnId: string,
@@ -1310,26 +1452,69 @@ export class MobileGateway {
     } finally { this.lifecycleOperations.delete(brainId); }
   }
 
-  private async resources(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
+  private async resources(request: IncomingMessage, response: ServerResponse, brainId: string, device: StoredMobileDevice): Promise<void> {
     const service = this.service;
     if (!service.updateConfig || !service.instanceStatus) throw new HttpError(404, "Mobile resource controls are unavailable.");
-    await this.requireReadyBrain(brainId);
-    const brain = await this.repository.get(brainId);
+    const listener = this.server;
+    const requireCurrent = () => {
+      const browser = this.browserSessions.get(device.id);
+      if (!listener || this.server !== listener || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The companion pairing is no longer valid.");
+    };
+    const brain = await this.requireReadyBrain(brainId);
     const state = await service.instanceStatus(brainId);
+    requireCurrent();
     if (brain.id !== brainId || state.brainId !== brainId) throw new Error("Resource settings lost the selected brain.");
     const config = brain.config, configSha256 = resourceConfigurationHash(config);
     const minimum = Math.max(8, state.minimumContextTokens ?? 8);
-    const project = (value: BrainConfig) => ({ schemaVersion: 1, configSha256: resourceConfigurationHash(value),
-      mode: value.systemRamMode, percent: value.systemRamSharePercent,
-      contextTokens: value.contextWindowTokens, minimumContextTokens: minimum });
+    const systemRam = (value: BrainConfig) => value.deviceResources?.allocations.find(entry => entry.deviceId === "ram:system");
+    const project = (value: BrainConfig) => {
+      const ram = systemRam(value);
+      return { schemaVersion: 1, configSha256: resourceConfigurationHash(value),
+        mode: value.systemRamMode, percent: value.systemRamSharePercent,
+        contextTokens: value.contextWindowTokens, minimumContextTokens: minimum,
+        storage: companionStorageReview(value),
+        ...(this.spillDrivePicker ? { canRequestSpillDrives: true } : {}),
+        ...(ram?.enabled === false ? {} : { ramAutoIncrease: ram?.autoIncrease === true }) };
+    };
     if (request.method === "GET") { jsonResponse(response, 200, project(config)); return; }
-    const body = await readJson(request), { mode, percent, contextTokens } = body;
-    if (Object.keys(body).sort().join(",") !== "configSha256,contextTokens,mode,percent" ||
-        typeof body.configSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.configSha256) ||
-        (mode !== "auto" && mode !== "manual") || typeof percent !== "number" || !Number.isSafeInteger(percent) ||
-        (mode === "manual" ? percent < 30 || percent > 100 : percent !== 0) ||
-        typeof contextTokens !== "number" || !Number.isSafeInteger(contextTokens) || contextTokens < minimum) {
-      throw new HttpError(400, "Choose Auto or 30–100% RAM and a valid context above its current minimum.");
+    const body = await readJson(request), { mode, percent, contextTokens, ramAutoIncrease } = body;
+    requireCurrent();
+    const keys = Object.keys(body).sort().join(",");
+    const driveRequest = keys === "configSha256,confirmed,requestSpillDrives";
+    const storageOnly = keys === "configSha256,confirmed,storage";
+    const toggle = keys === "configSha256,confirmed,contextTokens,mode,percent,ramAutoIncrease";
+    if (typeof body.configSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.configSha256))
+      throw new HttpError(400, "Review the current resource settings before saving.");
+    let proposed: BrainConfig | undefined;
+    if (driveRequest) {
+      if (body.confirmed !== true || body.requestSpillDrives !== true)
+        throw new HttpError(400, "Confirm the request for Studio to choose and authorize spill drives.");
+      if (!this.spillDrivePicker) throw new HttpError(404, "Studio does not offer companion drive review.");
+      if (this.spillDriveReview || this.pendingAccessRequests.size)
+        throw new HttpError(409, "Finish the current Studio review before requesting spill drives.");
+    } else if (storageOnly) {
+      if (body.confirmed !== true) throw new HttpError(400, "Review and confirm the exact storage budget first.");
+      try { proposed = checkedCompanionStorageChange(config, body.storage); }
+      catch { throw new HttpError(400, "Choose the exact authorized storage budget: Auto or a positive Manual amount."); }
+    } else {
+      if ((toggle ? body.confirmed !== true || typeof ramAutoIncrease !== "boolean" : keys !== "configSha256,contextTokens,mode,percent") ||
+          (mode !== "auto" && mode !== "manual") || typeof percent !== "number" || !Number.isSafeInteger(percent) ||
+          (mode === "manual" ? percent < 30 || percent > 100 : percent !== 0) ||
+          typeof contextTokens !== "number" || !Number.isSafeInteger(contextTokens) || contextTokens < minimum) {
+        throw new HttpError(400, "Choose Auto or 30–100% RAM and a valid context above its current minimum. Review and confirm any automatic RAM increase change.");
+      }
+      let deviceResources = synchronizeDeviceRam(config.deviceResources, mode, percent);
+      const ram = systemRam(config);
+      if (toggle && ram?.enabled === false) throw new HttpError(409, "Enable the system RAM allocation in Studio before changing its automatic increase preference.");
+      if (toggle && typeof ramAutoIncrease === "boolean" && (ram || ramAutoIncrease)) {
+        const base = deviceResources ?? { ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allowStorageSpill: brainArchitectureChoice(config) !== "mini" };
+        const replacement = { deviceId: "ram:system", enabled: true, mode, percent: mode === "manual" ? percent : ram?.percent ?? 65,
+          autoIncrease: ramAutoIncrease };
+        deviceResources = validateDeviceResourceSettings({ ...base, allocations: ram
+          ? base.allocations.map(entry => entry.deviceId === "ram:system" ? replacement : entry) : [...base.allocations, replacement] });
+      }
+      proposed = { ...config, systemRamMode: mode, systemRamSharePercent: percent, contextWindowTokens: contextTokens, deviceResources };
     }
     if (body.configSha256 !== configSha256) throw new HttpError(409, "The resource settings changed. Review them again.");
     if (this.lifecycleOperations.has(brainId)) throw new HttpError(409, "There is a pending mobile operation for this brain.");
@@ -1338,18 +1523,52 @@ export class MobileGateway {
     response.once("close", abort);
     try {
       if (response.destroyed) controller.abort();
-      const result = await service.updateConfig(brainId, { ...config, systemRamMode: mode, systemRamSharePercent: percent,
-        contextWindowTokens: contextTokens, deviceResources: synchronizeDeviceRam(config.deviceResources, mode, percent) },
-      { expectedConfigSha256: configSha256, signal: controller.signal, assertCurrent: async () => {
-        if (!this.devices.some(device => device.id === deviceId)) throw new Error("The pairing was revoked.");
-      } });
+      const assertCurrent = async () => {
+        requireCurrent();
+        if (driveRequest) {
+          controller.signal.throwIfAborted();
+          const current = await this.requireReadyBrain(brainId), lifecycle = await service.instanceStatus!(brainId);
+          if (current.id !== brainId || resourceConfigurationHash(current.config) !== configSha256 ||
+              lifecycle.brainId !== brainId || lifecycle.phase !== "unloaded" || lifecycle.learnedRuntimeResident)
+            throw new HttpError(409, "Unload the same brain and review its current settings before choosing drives.");
+          requireCurrent();
+          controller.signal.throwIfAborted();
+        }
+      };
+      const guard = { expectedConfigSha256: configSha256, signal: controller.signal, assertCurrent };
+      if (driveRequest) {
+        this.spillDriveReview = controller;
+        this.pendingAccessRequests.set(controller, device.id);
+        await assertCurrent();
+        const paths = await this.spillDrivePicker!({ brainId, brainName: brain.name, deviceName: device.name }, guard);
+        if (!paths) throw new HttpError(409, "No spill drives were approved on Studio.");
+        await assertCurrent();
+        proposed = appendCompanionAuthorizedSpillDirectories(config, paths);
+      }
+      if (!proposed) throw new Error("No resource proposal was confirmed.");
+      const next = proposed;
+      const assertPlanned = storageOnly || driveRequest ? (plan: BrainConfig) => requireExactCompanionStoragePlan(config, next, plan) : undefined;
+      const result = await service.updateConfig(brainId, next, { ...guard, assertPlanned });
       if (result.id !== brainId) throw new Error("Studio applied a different brain's settings.");
+      assertPlanned?.(result.config);
       if (!response.destroyed) jsonResponse(response, 200, project(result.config));
-    } catch (error) { throw new HttpError(409, asErrorMessage(error)); }
-    finally { response.off("close", abort); this.lifecycleOperations.delete(brainId); }
+    } catch (error) {
+      if (driveRequest && error instanceof HttpError) throw error;
+      throw new HttpError(409, driveRequest ? "Studio did not save new spill drives for this review. Check Studio before trying again."
+        : storageOnly ? "Studio could not save that storage budget without changing other allocations. Review the budget and finish any held work."
+          : asErrorMessage(error));
+    } finally {
+      response.off("close", abort);
+      this.lifecycleOperations.delete(brainId);
+      if (driveRequest) {
+        this.pendingAccessRequests.delete(controller);
+        if (this.spillDriveReview === controller) this.spillDriveReview = undefined;
+      }
+    }
   }
 
-  private async acceleratorResources(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
+  private async acceleratorResources(request: IncomingMessage, response: ServerResponse, brainId: string,
+    paired: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
     const inspect = this.inspectDeviceTopology, update = this.service.updateConfig;
     if (!inspect || !update) throw new HttpError(404, "Accelerator review is unavailable.");
     const brain = await this.requireReadyBrain(brainId), config = brain.config;
@@ -1357,7 +1576,9 @@ export class MobileGateway {
     const configSha256 = resourceConfigurationHash(config);
     const observed = (await inspect()).devices.filter(device => isAcceleratorKind(device.kind));
     const requireCurrent = () => {
-      if (response.destroyed || !this.devices.some(device => device.id === deviceId))
+      const browser = this.browserSessions.get(paired.id);
+      if (!listener || this.server !== listener || response.destroyed || !this.devices.includes(paired) ||
+          browser && browser.expiresAt <= Date.now())
         throw new HttpError(409, "This companion session ended before applying the allocation.");
     };
     requireCurrent();
@@ -1365,6 +1586,7 @@ export class MobileGateway {
       schemaVersion: 1,
       configSha256: resourceConfigurationHash(current),
       allowAutomaticIncrease: !mini,
+      regionalProjection: companionMiniRegionalProjection(current, observed),
       devices: observed.map(device => ({
         id: device.id, label: device.label, kind: device.kind, backend: device.backend,
         totalBytes: device.totalBytes, availableBytes: device.availableBytes, unifiedMemory: device.unifiedMemory,
@@ -1376,21 +1598,31 @@ export class MobileGateway {
     });
     if (request.method === "GET") { jsonResponse(response, 200, project(config)); return; }
     const body = await readJson(request);
-    if (Object.keys(body).sort().join(",") !== "allocation,configSha256,confirmed" || body.confirmed !== true ||
+    const keys = Object.keys(body).sort().join(",");
+    const regional = keys === "configSha256,confirmed,regionalProjection";
+    if ((!regional && keys !== "allocation,configSha256,confirmed") || body.confirmed !== true ||
         typeof body.configSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.configSha256))
       throw new HttpError(400, "Review and confirm the exact accelerator allocation first.");
     if (body.configSha256 !== configSha256) throw new HttpError(409, "The brain settings changed. Review them again.");
     const base = config.deviceResources ?? { ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allowStorageSpill: !mini };
     let next;
     try {
-      const [allocation] = validateDeviceResourceSettings({ ...base, regionalExecution: undefined, allocations: [body.allocation] }).allocations;
-      if (!allocation || !Number.isSafeInteger(allocation.percent) || mini && allocation.autoIncrease ||
-          !observed.some(device => device.id === allocation.deviceId))
-        throw new Error("Unverified accelerator.");
-      next = validateDeviceResourceSettings({ ...base, allocations: [
-        ...base.allocations.filter(row => row.deviceId !== allocation.deviceId), allocation
-      ] });
-    } catch { throw new HttpError(400, "Choose an observed accelerator and a valid allocation. Active regional routes must remain enabled."); }
+      if (regional) {
+        // updateConfig performs the existing authoritative cold-load/RCC review.
+        next = checkedCompanionMiniRegionalProjection(config, body.regionalProjection, observed);
+      } else {
+        const [allocation] = validateDeviceResourceSettings({ ...base, regionalExecution: undefined, allocations: [body.allocation] }).allocations;
+        if (!allocation || !Number.isSafeInteger(allocation.percent) || mini && allocation.autoIncrease ||
+            !observed.some(device => device.id === allocation.deviceId))
+          throw new Error("Unverified accelerator.");
+        next = validateDeviceResourceSettings({ ...base, allocations: [
+          ...base.allocations.filter(row => row.deviceId !== allocation.deviceId), allocation
+        ] });
+      }
+    } catch {
+      throw new HttpError(400, regional ? "Use the reviewed Mini regions and fixed enabled accelerators. Route every enabled device in a CUDA group."
+        : "Choose an observed accelerator and a valid allocation. Active regional routes must remain enabled.");
+    }
     if (this.lifecycleOperations.has(brainId)) throw new HttpError(409, "There is a pending resource operation for this brain.");
     this.lifecycleOperations.add(brainId);
     const controller = new AbortController(), abort = () => controller.abort();
@@ -1402,7 +1634,11 @@ export class MobileGateway {
       });
       if (result.id !== brainId) throw new Error("The host returned a different brain's configuration.");
       if (!response.destroyed) jsonResponse(response, 200, project(result.config));
-    } catch (error) { throw new HttpError(409, asErrorMessage(error)); }
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, regional ? "Studio did not save these regional settings. Finish any held work, unload the brain, and review its allocation."
+        : asErrorMessage(error));
+    }
     finally { response.off("close", abort); this.lifecycleOperations.delete(brainId); }
   }
 
@@ -1443,34 +1679,251 @@ export class MobileGateway {
     }
   }
 
-  private async brainMap(response: ServerResponse, brainId: string, params: URLSearchParams): Promise<void> {
+  private async brainMapActivity(request: IncomingMessage, response: ServerResponse, brainId: string, captureId: string | undefined,
+    device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
+    const activity = this.companionRouterActivity;
+    if (!activity) throw new HttpError(404, "Live Brain Map activity is unavailable on this Studio host.");
+    const current = () => {
+      const browser = this.browserSessions.get(device.id);
+      return !!listener && listener === this.server && !response.destroyed && this.devices.includes(device) &&
+        (!browser || browser.expiresAt > Date.now());
+    };
+    const controller = new AbortController(), abort = () => controller.abort();
+    response.once("close", abort);
+    try {
+      if (!current()) throw new HttpError(409, "The companion pairing is no longer valid.");
+      if (request.method === "POST" && captureId === undefined) {
+        const viewport = await readJson(request);
+        await this.requireReadyBrain(brainId);
+        const result = await activity.start(brainId, device.id, current, controller.signal, viewport);
+        if (!current()) throw new HttpError(409, "The companion pairing is no longer valid.");
+        jsonResponse(response, result.active ? 201 : 200, result);
+      } else if ((request.method === "GET" || request.method === "POST") && captureId) {
+        let direction: "next" | "previous" | undefined;
+        if (request.method === "POST") {
+          const value = await readJson(request);
+          if (Object.keys(value).length !== 1 || (value.direction !== "next" && value.direction !== "previous"))
+            throw new HttpError(400, "Choose the next or previous live contact window.");
+          direction = value.direction;
+        }
+        const result = await activity.poll(brainId, device.id, captureId, current, controller.signal, direction);
+        if (!current()) throw new HttpError(409, "The companion pairing is no longer valid.");
+        jsonResponse(response, 200, result);
+      } else if (request.method === "DELETE" && captureId) {
+        const result = await activity.stop(brainId, device.id, captureId);
+        if (!current()) throw new HttpError(409, "The companion pairing is no longer valid.");
+        jsonResponse(response, 200, result);
+      } else throw new HttpError(404, "Live Brain Map activity endpoint not found.");
+    } catch (error) {
+      if (response.destroyed) return;
+      if (error instanceof HttpError) throw error;
+      if (error instanceof CompanionRouterActivityError) throw new HttpError(error.status, error.message);
+      throw new HttpError(409, "Studio could not confirm the live router observation.");
+    } finally { response.off("close", abort); }
+  }
+
+  private async brainMap(response: ServerResponse, brainId: string, params: URLSearchParams, device: StoredMobileDevice,
+    listener: HttpServer | HttpsServer | undefined): Promise<void> {
     if (!this.service.queryWholeBrain) throw new HttpError(404, "Mobile Brain Map is unavailable.");
-    await this.requireReadyBrain(brainId);
+    const assertCurrent = () => {
+      const browser = this.browserSessions.get(device.id);
+      if (!listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The companion pairing is no longer valid.");
+    };
+    const brain = await this.requireReadyBrain(brainId);
     const regionId = params.get("regionId"), cursor = params.get("cursor");
-    if ([...params.keys()].some(key => key !== "regionId" && key !== "cursor") ||
-        params.getAll("regionId").length > 1 || params.getAll("cursor").length > 1 ||
+    const view = params.get("view") ?? "topology", moduleId = params.get("moduleId"), rawRow = params.get("row"), ownerId = params.get("ownerId");
+    const subjectId = params.get("subjectId");
+    const row = rawRow === null ? 0 : Number(rawRow);
+    const rowView = view === "connections" || view === "controls";
+    const ultraControls = brainArchitectureChoice(brain.config) === "ultra";
+    const isCombinedPathway = view === "combined-pathway";
+    const mapToken = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+    const keys = [...params.keys()];
+    if (keys.some(key => !["regionId", "cursor", "view", "moduleId", "row", "ownerId", "subjectId"].includes(key)) || new Set(keys).size !== keys.length ||
+        !["topology", "combined", "combined-pathway", "modules", "connections", "controls", "owners", "owner"].includes(view) && !isCompanionSubstrateView(view) ||
+        (view === "combined" || isCombinedPathway) && regionId !== null ||
+        (view === "pathway" ? !companionPathwayPair(subjectId)
+          : isCombinedPathway ? !subjectId || !mapToken.test(subjectId) || cursor !== null && !mapToken.test(cursor)
+          : view === "activation-band" ? !companionActivationBand(subjectId)
+          : view === "region-neurons" ? !companionRegionNeurons(subjectId)
+          : view === "assembly-members" || view === "synapses" ? !subjectId || subjectId.length > 512 || /[\0\r\n]/.test(subjectId) : subjectId !== null) ||
+        (view === "owner" ? !ownerId || ownerId.length > 1024 || /[\0\r\n]/.test(ownerId) : ownerId !== null) ||
+        (rowView ? !moduleId || moduleId.length > 1024 || /[\0\r\n]/.test(moduleId)
+          || rawRow !== null && (!/^(0|[1-9][0-9]*)$/.test(rawRow) || !Number.isSafeInteger(row))
+          : moduleId !== null || rawRow !== null) ||
         regionId !== null && (regionId.length === 0 || regionId.length > 1024 || /[\0\r\n]/.test(regionId)) ||
         cursor !== null && (cursor.length === 0 || cursor.length > 16384 || /[\0\r\n]/.test(cursor))) {
       throw new HttpError(400, "Invalid Brain Map page or region.");
     }
+    if (view === "controls" && !ultraControls) throw new HttpError(404, "Saved neuron controls are only available for Ultra brains.");
     const controller = new AbortController(), abort = (): void => controller.abort();
     response.once("close", abort);
+    this.pendingAccessRequests.set(controller, device.id);
     try {
-      const page = await this.service.queryWholeBrain(brainId, { entity: "catalog", catalogFacet: "overview", pageSize: 32,
+      assertCurrent();
+      if (view === "combined") {
+        const { graph, records, nextCursor } = await this.combinedMapViewports.read(device.id, brainId,
+          brainArchitectureChoice(brain.config) === "mini", cursor,
+          query => this.service.queryWholeBrain!(brainId, query, controller.signal), assertCurrent);
+        const available = graph.nodes.length > 0 || records.length > 0;
+        if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: "root", view,
+          available, reason: available ? "" : "No saved map layers are available.", records, graph, nextCursor });
+        return;
+      }
+      if (isCombinedPathway) {
+        const { graph, records, nextCursor } = await this.combinedMapViewports.readPathway(device.id, brainId, subjectId!, cursor,
+          query => this.service.queryWholeBrain!(brainId, query, controller.signal), assertCurrent);
+        if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: "root", view,
+          subjectId, available: true, reason: "", records, graph, nextCursor });
+        return;
+      }
+      if (isCompanionSubstrateView(view) && brainArchitectureChoice(brain.config) === "mini") {
+        jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? "root", view,
+          ...(subjectId ? { subjectId } : {}), available: false, reason: "Mini publishes saved owners, not a sparse neuron and assembly catalog.",
+          records: [], nextCursor: null });
+        return;
+      }
+      const facet = isCompanionSubstrateView(view) ? { entity: "substrate" as const, substrate: companionSubstrateQuery(view, subjectId) }
+        : view === "topology" ? { entity: "catalog" as const, catalogFacet: "overview" as const }
+        : view === "owners" ? { entity: "catalog" as const, catalogFacet: regionId && regionId !== "root" ? "members" as const : "all" as const }
+        : view === "owner" ? { entity: "catalog" as const, catalogFacet: "owner" as const, ownerId: ownerId! }
+        : { entity: "cortex" as const, cortex: view === "modules" ? { entity: "modules" as const }
+          : { entity: view === "controls" ? "elements" as const : "links" as const, moduleId: moduleId!, row } };
+      const page = await this.service.queryWholeBrain(brainId, { ...facet, pageSize: 32,
         ...(regionId === null ? {} : { regionId }), ...(cursor === null ? {} : { cursor }) }, controller.signal);
+      assertCurrent();
       if (page.brainId !== brainId) throw new Error("Brain Map returned another brain.");
-      const label = new Map([...page.anchors, ...page.records].flatMap(record =>
-        record.kind === "region" ? [[record.id, record.label] as const] : []));
+      if (isCompanionSubstrateView(view)) {
+        const { records, graph } = companionSubstratePage(page, view, subjectId);
+        if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+          ...(subjectId ? { subjectId } : {}), available: true, reason: "", records, graph, nextCursor: page.nextCursor });
+        return;
+      }
+      if (view === "owners" || view === "owner") {
+        const known = new Map([...page.records, ...page.anchors].flatMap(record => record.kind === "owner" ? [[record.id, record] as const] : []));
+        const records: Array<{ kind: string; id: string; label: string; detail: string; moduleId?: string }> = [];
+        const addOwner = (id: string) => {
+          const owner = known.get(id);
+          if (!owner || records.some(record => record.id === owner.id)) return;
+          records.push({ kind: "owner", id: owner.id, label: owner.canonicalAlias, detail: owner.className });
+          if (view === "owner") for (const [index, stream] of (owner.miniStreams ?? []).entries())
+            records.push({ kind: "storage", id: `storage:${owner.id}:${index}`, label: stream.field,
+              detail: `${stream.encoding} · ${stream.byteLength} bytes` });
+        };
+        if (view === "owners") {
+          for (const record of page.records) {
+            if (record.kind === "membership" && record.regionId === regionId) addOwner(record.ownerId);
+            if (record.kind === "owner" && (!regionId || regionId === "root")) addOwner(record.id);
+          }
+        } else {
+          for (const record of page.records) {
+            if (record.kind === "owner" && record.id === ownerId) addOwner(record.id);
+            if (record.kind === "alias" && record.ownerId === ownerId)
+              records.push({ kind: "alias", id: record.id, label: record.alias, detail: "Alias of the same stored owner" });
+            if (record.kind === "inspection" && record.ownerId === ownerId) {
+              if (record.field === "control" && !(ultraControls && record.role === "ultra-neural" && record.sourceKind === "cortical-control")) continue;
+              records.push({ kind: record.field === "control" ? "control-module" : "module", id: record.id, moduleId: record.moduleId,
+                label: record.moduleId, detail: `${record.role} · ${record.field}` });
+            }
+          }
+        }
+        if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+          ...(view === "owner" ? { ownerId } : {}), available: page.catalog.available, reason: page.catalog.reason,
+          records, nextCursor: page.nextCursor });
+        return;
+      }
+      if (view !== "topology") {
+        const cortex = page.cortex;
+        if (view === "controls") {
+          const selected = cortex?.selectedModule;
+          if (!cortex || cortex.brainId !== brainId || cortex.source !== "committed-ultra-store2-cortex" || cortex.entity !== "elements" ||
+              !selected || selected.id !== moduleId || selected.field !== "control" || selected.encoding !== "signed26-neuron-control" ||
+              row >= selected.rows || !cortex.integrity.selectedControlCodesValidated)
+            throw new Error("Brain Map did not return the requested saved neuron control field.");
+          const records = cortex.records.map(entry => {
+            if (!("code" in entry) || entry.encoding !== "signed26-neuron-control" || entry.row !== row ||
+                entry.controlFamily !== selected.controlFamily || entry.circuitRole !== selected.circuitRole)
+              throw new Error("Brain Map returned a different saved neuron control row.");
+            return { id: `${selected.id}:${row}:${entry.column}`, kind: "control", label: `Row ${row} · column ${entry.column}`,
+              detail: `Code ${entry.code} · remainder ${entry.remainder} · ${entry.controlFamily} · ${entry.circuitRole}` };
+          });
+          if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+            moduleId, row, moduleRows: selected.rows, available: true, reason: "", records, nextCursor: page.nextCursor });
+          return;
+        }
+        if (view === "connections" && cortex?.selectedModule && cortex.selectedModule.id !== moduleId)
+          throw new Error("Brain Map returned another committed storage module.");
+        const links: CompanionGraphLink[] = [];
+        const records = (cortex?.records ?? []).flatMap((entry, index) => {
+          if (view === "modules" && "packedColumns" in entry) {
+            if (entry.field === "control" && !(ultraControls && cortex?.source === "committed-ultra-store2-cortex" && entry.encoding === "signed26-neuron-control")) return [];
+            return [{ id: entry.id, kind: entry.field === "control" ? "control-module" : "module", label: entry.module,
+              detail: `${entry.rows} stored rows · ${entry.field}` }];
+          }
+          if (view !== "connections" || !("sourceAxis" in entry) || entry.moduleId !== moduleId) return [];
+          const detail = [entry.value === undefined ? undefined : `Sign ${entry.value === -1 ? "−1" : entry.value}`,
+            entry.strength === undefined ? undefined : `strength ${entry.strength}`,
+            entry.resistance === undefined ? undefined : `resistance ${entry.resistance}`,
+            entry.sharedScale === undefined ? undefined : `scale ${entry.sharedScale}`,
+            entry.effectiveContribution === undefined ? undefined : `contribution ${entry.effectiveContribution}`,
+            entry.effectiveGain === undefined ? undefined : `gain ${entry.effectiveGain}`,
+            entry.isRepeatedContact ? (entry.ordinal === undefined ? "repeated contact" : `repeated contact ${entry.ordinal}`) : undefined,
+            entry.physicalRow === undefined ? undefined : `physical row ${entry.physicalRow}`,
+            entry.physicalColumn === undefined ? undefined : `physical column ${entry.physicalColumn}`,
+            entry.physicalLane === undefined ? undefined : `lane ${entry.physicalLane}`].filter(Boolean).join(" · ");
+          const id = `${entry.moduleId}:${row}:${(cortex?.offset ?? 0) + index}`;
+          const sourceLabel = entry.sourceAxis === "constant-one" ? "Constant 1" : `Column ${entry.sourceIndex}`;
+          links.push({ source: { id: `${entry.sourceAxis}:${entry.sourceIndex}`, label: sourceLabel },
+            target: { id: `${entry.targetAxis}:${entry.targetIndex}`, label: `Row ${entry.targetIndex}` }, recordId: id });
+          return [{ id, kind: "connection",
+            label: `${sourceLabel} → row ${entry.targetIndex}`,
+            detail: detail || "Stored dependency" }];
+        });
+        if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+          ...(view === "connections" ? { moduleId, row, moduleRows: cortex?.selectedModule?.rows ?? 0 } : {}),
+          available: cortex !== null, reason: cortex ? "" : "No readable stored connections are available for this scope.",
+          records, graph: companionInspectionGraph("cortex", links), nextCursor: page.nextCursor });
+        return;
+      }
+      const regions = new Map([...page.anchors, ...page.records].flatMap(record =>
+        record.kind === "region" ? [[record.id, record] as const] : []));
+      const nodes = new Map<string, { id: string; label: string }>();
+      const edges: Array<{ source: string; target: string; kind: "contains" | "bridge"; label?: string }> = [];
+      function addNode(id: string) {
+        const region = regions.get(id);
+        if (region) nodes.set(id, { id, label: region.label });
+        return region !== undefined;
+      }
+      for (const item of page.records) if (item.kind === "region") addNode(item.id);
       const records: Array<{ id: string; kind: "region" | "bridge"; label: string; detail: string }> = [];
       for (const item of page.records) {
-        if (item.kind === "region") records.push({ id: item.id, kind: "region", label: item.label, detail: item.regionKind });
-        else if (item.kind === "bridge") records.push({ id: item.id, kind: "bridge",
-          label: `${label.get(item.sourceRegionId) ?? "Source region"} → ${label.get(item.targetRegionId) ?? "Target region"}`,
-          detail: item.exchange });
+        if (item.kind === "region") {
+          records.push({ id: item.id, kind: "region", label: item.label, detail: item.regionKind });
+          if (item.parentRegionId && item.parentRegionId !== item.id && addNode(item.parentRegionId))
+            edges.push({ source: item.parentRegionId, target: item.id, kind: "contains" });
+        } else if (item.kind === "bridge") {
+          records.push({ id: item.id, kind: "bridge",
+            label: `${regions.get(item.sourceRegionId)?.label ?? "Source region"} → ${regions.get(item.targetRegionId)?.label ?? "Target region"}`,
+            detail: item.exchange });
+          if (!item.endpointKind && regions.has(item.sourceRegionId) && regions.has(item.targetRegionId)) {
+            addNode(item.sourceRegionId);
+            addNode(item.targetRegionId);
+            edges.push({ source: item.sourceRegionId, target: item.targetRegionId, kind: "bridge", label: item.exchange });
+          }
+        }
       }
       if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: page.scope.id,
-        available: page.catalog.available, reason: page.catalog.reason, records, nextCursor: page.nextCursor });
-    } finally { response.off("close", abort); }
+        available: page.catalog.available, reason: page.catalog.reason, records, nextCursor: page.nextCursor,
+        ...(page.catalog.available && nodes.size ? { graph: { nodes: [...nodes.values()], edges } } : {}) });
+    } catch (error) {
+      if (response.destroyed) return;
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, "Studio could not confirm this saved map page. Reopen the Brain Map and try again.");
+    } finally {
+      response.off("close", abort);
+      this.pendingAccessRequests.delete(controller);
+    }
   }
 
   private async recoveryPoints(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string,
@@ -1599,7 +2052,8 @@ export class MobileGateway {
   }
 
   private async reviewMobileTool(request: IncomingMessage, response: ServerResponse, brainId: string,
-    turnId: string, actionEventId: string, deviceId: string): Promise<void> {
+    turnId: string, actionEventId: string, device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
+    const deviceId = device.id;
     this.requireReviewOwner(brainId, turnId, actionEventId, deviceId);
     if (request.method === "GET") {
       const review = this.actions.mobileActionReview?.(brainId, turnId, actionEventId);
@@ -1615,12 +2069,22 @@ export class MobileGateway {
     }
     this.requireReviewOwner(brainId, turnId, actionEventId, deviceId);
     if (!this.actions.resolveMobileActionReview) throw new HttpError(409, "This review is unavailable on this phone. Check Studio.");
+    const controller = new AbortController(), abort = () => controller.abort();
+    const pairing: HostActionOriginAuthority = { revision: randomUUID(), signal: controller.signal, assertCurrent: async () => {
+      controller.signal.throwIfAborted();
+      const browser = this.browserSessions.get(deviceId);
+      if (!listener || this.server !== listener || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now()) throw new Error("The original companion pairing is no longer current.");
+    } };
+    response.once("close", abort);
     let state: ActionEvent["state"];
     try {
-      state = await this.actions.resolveMobileActionReview(brainId, turnId, actionEventId, reviewId, choice);
+      await pairing.assertCurrent();
+      this.requireReviewOwner(brainId, turnId, actionEventId, deviceId);
+      state = await this.actions.resolveMobileActionReview(brainId, turnId, actionEventId, reviewId, choice, pairing);
     } catch {
       throw new HttpError(409, "Studio could not confirm this decision. Check its status before retrying.");
-    }
+    } finally { response.off("close", abort); }
     if (state !== "approval-required") this.pendingReviewOwners.delete(`${brainId}\0${turnId}\0${actionEventId}`);
     jsonResponse(response, 200, { state });
   }
@@ -2027,12 +2491,12 @@ export class MobileGateway {
     }
     const resourcesMatch = /^\/v1\/brains\/([^/]+)\/resources$/u.exec(path);
     if ((request.method === "GET" || request.method === "POST") && resourcesMatch) {
-      await this.resources(request, response, requireId(resourcesMatch[1], "brain id"), device.id);
+      await this.resources(request, response, requireId(resourcesMatch[1], "brain id"), device);
       return;
     }
     const acceleratorMatch = /^\/v1\/brains\/([^/]+)\/accelerators$/u.exec(path);
     if (acceleratorMatch && (request.method === "GET" || request.method === "POST")) {
-      await this.acceleratorResources(request, response, requireId(acceleratorMatch[1], "brain id"), device.id);
+      await this.acceleratorResources(request, response, requireId(acceleratorMatch[1], "brain id"), device, requestServer);
       return;
     }
     const brainSettingsMatch = /^\/v1\/brains\/([^/]+)\/settings$/u.exec(path);
@@ -2079,9 +2543,16 @@ export class MobileGateway {
       await this.downloadArchive(request, response, requireId(exportMatch[1], "brain id"), device.id);
       return;
     }
+    const mapActivityMatch = /^\/v1\/brains\/([^/]+)\/map\/activity(?:\/([^/]+))?$/u.exec(path);
+    if (mapActivityMatch) {
+      if (url.searchParams.size) throw new HttpError(400, "Live Brain Map activity does not accept cursor parameters.");
+      await this.brainMapActivity(request, response, requireId(mapActivityMatch[1], "brain id"),
+        mapActivityMatch[2] ? requireId(mapActivityMatch[2], "router observation id") : undefined, device, requestServer);
+      return;
+    }
     const mapMatch = /^\/v1\/brains\/([^/]+)\/map$/u.exec(path);
     if (request.method === "GET" && mapMatch) {
-      await this.brainMap(response, requireId(mapMatch[1], "brain id"), url.searchParams);
+      await this.brainMap(response, requireId(mapMatch[1], "brain id"), url.searchParams, device, requestServer);
       return;
     }
     const pointsMatch = /^\/v1\/brains\/([^/]+)\/recovery-points$/u.exec(path);
@@ -2139,6 +2610,11 @@ export class MobileGateway {
       await this.resumeTurn(request, response, requireId(resumeMatch[1], "brain id"), device.id);
       return;
     }
+    const fileReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/file-review$/u.exec(path);
+    if (request.method === "POST" && fileReviewMatch) {
+      await this.requestInheritedFileReview(request, response, requireId(fileReviewMatch[1], "brain id"), device, requestServer);
+      return;
+    }
     const steerMatch = /^\/v1\/brains\/([^/]+)\/chat\/([^/]+)\/steer-best-work$/u.exec(path);
     if (request.method === "POST" && steerMatch) {
       await this.steerBestWork(request, response, requireId(steerMatch[1], "brain id"), requireId(steerMatch[2], "turn id"), device.id);
@@ -2147,7 +2623,7 @@ export class MobileGateway {
     const reviewMatch = /^\/v1\/brains\/([^/]+)\/chat\/([^/]+)\/tool-review\/([^/]+)$/u.exec(path);
     if ((request.method === "GET" || request.method === "POST") && reviewMatch) {
       await this.reviewMobileTool(request, response, requireId(reviewMatch[1], "brain id"), requireId(reviewMatch[2], "turn id"),
-        requireId(reviewMatch[3], "action event id"), device.id);
+        requireId(reviewMatch[3], "action event id"), device, requestServer);
       return;
     }
     const reviewsMatch = /^\/v1\/brains\/([^/]+)\/tool-reviews$/u.exec(path);

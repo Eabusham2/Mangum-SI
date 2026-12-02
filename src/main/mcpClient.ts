@@ -1465,14 +1465,53 @@ export class McpClientService {
     return this.beginGoogleWorkspace(runtime);
   }
 
-  private async beginGoogleWorkspace(runtime: McpRuntime): Promise<McpOAuthStatus> {
+  private companionGoogleWorkspaceTarget(brainId: string) {
+    if (!this.authOptions.googleWorkspace) return;
+    const server = this.document.servers.find(entry => entry.googleWorkspace &&
+      GOOGLE_WORKSPACE_PRODUCTS.some(product => product.id === entry.id && product.url === entry.url) &&
+      mcpAccess(this.document, brainId, entry).effectiveEnabled);
+    if (!server) return;
+    const runtime = this.runtimes.get(runtimeKey(brainId, server.id));
+    if (!runtime || runtime.credentialsUpdating) return;
+    return { runtime, revision: sha256(JSON.stringify([
+      "omni-companion-google-workspace-v1", brainId, this.document.settingsRevision ?? 0, server.id
+    ])) };
+  }
+
+  /** No registry attachment, credential read or network request to present availability. */
+  inspectCompanionGoogleWorkspace(brainId: string): { revision: string } | undefined {
+    if (this.googleWorkspaceLogin) return;
+    const target = this.companionGoogleWorkspaceTarget(brainId);
+    return target ? { revision: target.revision } : undefined;
+  }
+
+  /** Only the existing installed service can open the existing Studio-local consent flow. */
+  async beginCompanionGoogleWorkspace(brainId: string, revision: string, guard: {
+    signal: AbortSignal; assertRequest(): void; assertPairing(): void;
+  }): Promise<void> {
+    guard.assertRequest();
+    const target = this.companionGoogleWorkspaceTarget(brainId);
+    if (!target || target.revision !== revision) throw new Error("The reviewed Google Workspace connection changed.");
+    let handedOff = false;
+    await this.beginGoogleWorkspace(target.runtime, { signal: guard.signal, assertCurrent: () => {
+      guard.assertPairing();
+      if (!handedOff) {
+        guard.assertRequest();
+        if (this.companionGoogleWorkspaceTarget(brainId)?.revision !== revision)
+          throw new Error("The reviewed Google Workspace connection changed.");
+      }
+    } });
+    handedOff = true;
+  }
+
+  private async beginGoogleWorkspace(runtime: McpRuntime, review?: { signal: AbortSignal; assertCurrent(): void }): Promise<McpOAuthStatus> {
     const client = this.authOptions.googleWorkspace;
     if (!client) throw new Error("Google Workspace sign-in is not configured for this Omni build.");
     if (this.googleWorkspaceLogin) throw new Error("Google Workspace already has a pending sign-in.");
     this.googleWorkspaceLogin = runtime;
     try {
       return await this.oauth.begin(GOOGLE_WORKSPACE_ACCOUNT, GOOGLE_WORKSPACE_RESOURCE, client,
-        () => this.requireEnabled(runtime));
+        () => { this.requireEnabled(runtime); review?.assertCurrent(); }, review?.signal);
     } catch (error) {
       if (this.googleWorkspaceLogin === runtime) this.googleWorkspaceLogin = undefined;
       throw error;

@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { inspectIosBroadcastPackage } from "./ios-broadcast-release-evidence.mjs";
 import { supportsMiniCudaDesktopSidecar } from "./mini-cuda-desktop-target.cjs";
+import { loadWindowsArm64Promotion, parseWindowsPackageSmoke, verifyWindowsArm64Promotion } from "./windows-arm64-native-promotion.mjs";
 import {
   publicReleaseAssetName,
   releaseArtifactName
@@ -52,9 +55,9 @@ async function sha256(path) {
   return digest.digest("hex");
 }
 
-async function readJson(path, label) {
+async function readJson(path, label, bytes) {
   try {
-    return JSON.parse(await readFile(path, "utf8"));
+    return bytes === undefined ? JSON.parse(await readFile(path, "utf8")) : parseWindowsPackageSmoke(bytes);
   } catch (error) {
     throw new Error(`${label} is not valid JSON: ${error instanceof Error ? error.message : error}`);
   }
@@ -148,12 +151,11 @@ function validateWorkerSmoke(smoke, label, expectedVersion) {
   );
 }
 
-function requireMiniCudaSidecars(reports, platform, arch, label) {
+function requireMiniCudaSidecars(reports, platform, arch, label, workerArchitecture = platform === "win32" ? "x64" : arch) {
   if (!supportsMiniCudaDesktopSidecar(platform, arch)) {
     requireValue(reports.every((report) => report == null), `${label} must not carry a Mini CUDA sidecar.`);
     return;
   }
-  const workerArchitecture = platform === "win32" ? "x64" : arch;
   const workerArchitectures = workerArchitecture === "arm64" ? ["aarch64", "arm64"] : ["amd64", "x86_64"];
   const spark = platform === "win32" && arch === "arm64";
   const compiler = spark ? /^Cuda compilation tools, release 13\.4, V13\.4\.92\s*$/mu :
@@ -187,6 +189,10 @@ requireValue(
   /^[a-f0-9]{40}$/u.test(sourceCommit),
   "--source-commit must be the verified full 40-hex Git commit SHA."
 );
+const nativePromotionPath = option("--windows-arm64-native-promotion");
+const nativePromotionSha = option("--windows-arm64-native-promotion-sha256");
+const nativeWindowsPromotion = nativePromotionPath === undefined && nativePromotionSha === undefined ? null :
+  await loadWindowsArm64Promotion({ path: nativePromotionPath, receiptSha256: nativePromotionSha, sourceCommit, appVersion: version });
 const packagedExpected = requiredNames(product, version);
 const expected = packagedExpected.map((name) => publicReleaseAssetName(name));
 const generatedMetadata = new Set(["SHA256SUMS.txt", "RELEASE-MANIFEST.json"]);
@@ -234,7 +240,9 @@ for (const arch of ["x64", "arm64"]) {
   const windowsName = `windows-package-smoke-${arch}.json`;
   const macName = `mac-package-smoke-${arch}.json`;
   const linuxName = `linux-package-smoke-${arch}.json`;
-  const windows = await readJson(files.get(windowsName), windowsName);
+  const promotion = arch === "arm64" ? nativeWindowsPromotion : null;
+  const windowsEvidenceBytes = promotion ? await readFile(files.get(windowsName)) : undefined;
+  const windows = await readJson(files.get(windowsName), windowsName, windowsEvidenceBytes);
   const mac = await readJson(files.get(macName), macName);
   const linux = await readJson(files.get(linuxName), linuxName);
   validateSourceCommit(windows, sourceCommit, `Windows ${arch} evidence`);
@@ -252,8 +260,9 @@ for (const arch of ["x64", "arm64"]) {
   );
 
   requireValue(windows.architecture === arch, `Windows evidence reports the wrong ${arch} architecture.`);
+  const expectedWindowsWorker = promotion ? "arm64" : "x64";
   requireValue(
-    windows.zip?.packagedWorkerArchitecture === "x64",
+    windows.zip?.packagedWorkerArchitecture === expectedWindowsWorker,
     `Windows ${arch} ZIP reports an unsupported worker architecture.`
   );
   requireValue(
@@ -262,7 +271,7 @@ for (const arch of ["x64", "arm64"]) {
     `Windows ${arch} desktop architecture evidence is incomplete.`
   );
   requireValue(
-    windows.nsis?.packagedWorkerArchitecture === "x64",
+    windows.nsis?.packagedWorkerArchitecture === expectedWindowsWorker,
     `Windows ${arch} NSIS reports an unsupported worker architecture.`
   );
   requireValue(windows.nsis?.silentInstall === true, `Windows ${arch} NSIS was not installed.`);
@@ -273,7 +282,7 @@ for (const arch of ["x64", "arm64"]) {
   );
   validateWorkerSmoke(windows.zip?.rpcSmoke, `Windows ${arch} ZIP worker`, version);
   validateWorkerSmoke(windows.nsis?.rpcSmoke, `Windows ${arch} installed worker`, version);
-  requireMiniCudaSidecars([windows.zip?.miniCudaSidecar, windows.nsis?.miniCudaSidecar], "win32", arch, `Windows ${arch} package`);
+  requireMiniCudaSidecars([windows.zip?.miniCudaSidecar, windows.nsis?.miniCudaSidecar], "win32", arch, `Windows ${arch} package`, expectedWindowsWorker);
   for (const [kind, layout] of [["ZIP", windows.zip], ["NSIS", windows.nsis]]) {
     const portable = layout?.portableRuntime;
     requireValue(portable?.portableProtocol === 1 && portable?.runtimeReceiptVerified === true &&
@@ -306,6 +315,7 @@ for (const arch of ["x64", "arm64"]) {
   );
   const windowsExe = `${product}-${version}-Windows-${arch}.exe`;
   const windowsZip = `${product}-${version}-Windows-${arch}.zip`;
+  const nativePromotion = promotion ? await verifyWindowsArm64Promotion({ promotion, windows, smokeBytes: windowsEvidenceBytes, sourceRoot: resolve(".") }) : null;
   await validateRecordedArtifact(windows.nsis, windowsExe, files, `Windows ${arch} NSIS evidence`);
   await validateRecordedArtifact(windows.zip, windowsZip, files, `Windows ${arch} ZIP evidence`);
   platformStatus.windows[arch] = {
@@ -313,7 +323,8 @@ for (const arch of ["x64", "arm64"]) {
     workerArchitecture: windows.nsis.packagedWorkerArchitecture,
     portableProtocol: 1,
     runtimeReceiptVerified: true,
-    signing: windowsSigning.state
+    signing: windowsSigning.state,
+    ...(nativePromotion ? { nativePromotion } : {})
   };
   const validatePosixPortable = (smoke, platform, archive, label) => {
     const portable = smoke.portableRuntime;
@@ -545,9 +556,14 @@ requireValue(
 );
 const expectedIos = `Omni-AGI-Companion-${version}-iOS-unsigned.ipa`;
 await validateRecordedArtifact(ios.artifact, expectedIos, files, "iOS IPA evidence");
+const broadcastExtension = inspectIosBroadcastPackage(files.get(expectedIos));
+requireValue(isDeepStrictEqual(ios.artifact.broadcastExtension, broadcastExtension),
+  "iOS broadcast extension evidence must match the packaged ReplayKit bundle without claiming a signed-device test.");
 platformStatus.iOS = {
   simulatorTested: true,
-  signing: "unsigned-signed-ready"
+  signing: "unsigned-signed-ready",
+  broadcastExtensionEmbedded: true,
+  broadcastSignedDeviceTested: false
 };
 
 requireValue(

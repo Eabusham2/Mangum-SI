@@ -16,7 +16,8 @@ from .mini_connected_load_authority import _ledger_identity, _open_ledger
 from .mini_connected_metal_acceleration import _ChatForward, _DeviceProjection, _ROUTING_FORWARD, _forward_hook, _retire_runner
 from .mini_cuda_chat_authority import _CudaProjectionBudget
 from .mini_optional_projection import MiniOptionalTileUnavailable, graph_digit_product, project_exact_digits
-from .mini_projection_preferences import _GRAPH_PROJECTION, _OPTIONAL_PROJECTION, _ROCM_PROJECTION, mini_cpu_policy_can_borrow_projection
+from .mini_projection_preferences import (_GRAPH_PROJECTION, _OPTIONAL_PROJECTION, _ROCM_PROJECTION,
+    mini_cpu_policy_can_borrow_projection, mini_regional_projection_grant_matches)
 from .offload import ResourcePolicy
 from .optional_packed_kernels import _optional_native_dispatch, _sdk_identity
 from .shared_resource_ledger import SharedResourceLedger
@@ -54,6 +55,8 @@ def selected_optional_grant(payer):
             if len(grants) != 1 or not ledger._valid_device_grant(grants[0]):
                 return None
             grant = grants[0]
+            if not mini_regional_projection_grant_matches(payer, db, grant):
+                return None
             device = grant["execution_device"]
             graph = _GRAPH_PROJECTION.fullmatch(device) is not None
             rocm = _is_rocm(device, grant["device_id"])

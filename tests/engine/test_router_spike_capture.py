@@ -1,6 +1,7 @@
 """Tiny event-ring and source-hook contracts; no LIF/brain construction or run."""
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -119,6 +120,71 @@ class RouterSpikeCaptureTests(unittest.TestCase):
         query_router_spikes(brain, "b", {"captureId": "new", "enabled": False, "epoch": second["epoch"]})
         self.assertIsNone(population._native_spike_observer)
         self.assertEqual(leases[1].releases, 1)
+
+    def test_non_replacing_capture_does_not_allocate_or_evict_studio_owner(self):
+        population, lease = Population(), Lease()
+        brain = SimpleNamespace(brain_id="b", router=SimpleNamespace(population=population),
+                                resource_policy=SimpleNamespace(reserve_ram=lambda *_args: lease))
+        studio = query_router_spikes(brain, "b", {"captureId": "studio", "enabled": True})
+        self.addCleanup(retire_router_spike_capture, brain)
+        original = population._native_spike_observer
+        with patch("omni_core.router_spike_capture.capture_router_contacts",
+                   side_effect=AssertionError("busy admission must not snapshot contacts")), \
+                patch("omni_core.router_spike_capture.RouterSpikeCapture",
+                      side_effect=AssertionError("busy admission must not allocate a ring")):
+            declined = query_router_spikes(brain, "b", {"captureId": "mobile", "enabled": True, "nonReplacingLeaseMs": 1000})
+        self.assertFalse(declined["available"])
+        self.assertEqual(declined["reason"], "router-spike-capture-busy")
+        self.assertIsNone(declined["epoch"])
+        self.assertIs(population._native_spike_observer, original)
+        self.assertEqual(lease.releases, 0)
+        self.assertTrue(control_router_spikes(brain, "b", {"captureId": "studio", "enabled": True, "epoch": studio["epoch"]})["enabled"])
+
+    def test_companion_capture_expires_and_samples_actual_spike_bytes_without_contacts(self):
+        released = Event()
+        population = Population()
+        synapses = SimpleNamespace()
+        brain = SimpleNamespace(brain_id="b", router=SimpleNamespace(population=population, synapses=synapses),
+                                resource_policy=SimpleNamespace(reserve_ram=lambda *_args: SimpleNamespace(release=released.set)))
+        self.addCleanup(retire_router_spike_capture, brain)
+        with patch("omni_core.router_spike_capture.capture_router_contacts",
+                   side_effect=AssertionError("companion observes only actual LIF bytes")):
+            started = query_router_spikes(brain, "b", {"captureId": "mobile", "enabled": True,
+                                                      "nonReplacingLeaseMs": 150, "start": 1, "count": 2})
+        self.assertTrue(started["enabled"])
+        self.assertFalse(started["contactSnapshot"]["available"])
+        self.assertIsNone(getattr(synapses, "_native_transmission_observer", None))
+        capture = brain._router_spike_capture
+        with patch("omni_core.router_spike_capture.time.monotonic_ns", side_effect=[1_000_000_000, 1_010_000_000, 1_051_000_000]):
+            capture.record_hard_spikes(torch.tensor([0., 1., 0., 0., 0., 0., 0., 0.]))
+            capture.record_hard_spikes(torch.tensor([0., 1., 1., 0., 0., 0., 0., 0.]))
+            capture.record_hard_spikes(torch.tensor([0., 0., 1., 0., 0., 0., 0., 0.]))
+        page = control_router_spikes(brain, "b", {"captureId": "mobile", "enabled": True, "epoch": started["epoch"]})
+        self.assertEqual([frame["spikes"] for frame in page["frames"]], [[1, 0], [0, 1]])
+        self.assertTrue(released.wait(1), "the bounded worker lease must retire without a client stop")
+        self.assertIsNone(population._native_spike_observer)
+        self.assertEqual(capture.snapshot()["ringBytes"], 0)
+
+    def test_companion_contact_opt_in_keeps_its_lease_and_retires_the_exact_observer(self):
+        from omni_core.router_activity_inspection import RouterContactSnapshot
+
+        population, synapses, spike_lease, contact_lease = Population(), SimpleNamespace(), Lease(), Lease()
+        brain = SimpleNamespace(brain_id="b", router=SimpleNamespace(population=population, synapses=synapses),
+                                resource_policy=SimpleNamespace(reserve_ram=lambda *_args: spike_lease))
+        self.addCleanup(retire_router_spike_capture, brain)
+        options = {"captureId": "mobile-contact", "enabled": True, "start": 1, "count": 2,
+                   "leasedContactTransmissions": True}
+        with self.assertRaisesRegex(ValueError, "lease"):
+            query_router_spikes(brain, "b", options)
+        contact = RouterContactSnapshot("b", 1, 2, lease=contact_lease, synapses=synapses, layout_digest="a" * 64)
+        with patch("omni_core.router_spike_capture.capture_router_contacts", return_value=contact) as acquire:
+            started = query_router_spikes(brain, "b", {**options, "nonReplacingLeaseMs": 5000})
+        acquire.assert_called_once_with(brain, "b", 1, 2)
+        self.assertTrue(started["contactSnapshot"]["available"])
+        self.assertIs(synapses._native_transmission_observer, brain._router_spike_capture)
+        control_router_spikes(brain, "b", {"captureId": options["captureId"], "enabled": False, "epoch": started["epoch"]})
+        self.assertIsNone(synapses._native_transmission_observer)
+        self.assertEqual((spike_lease.releases, contact_lease.releases), (1, 1))
 
     def test_reset_growth_close_retire_observer_and_loaded_identity_is_required(self):
         capture, lease, _, population = self.capture()

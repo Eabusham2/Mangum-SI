@@ -58,8 +58,11 @@ class _CudaChatForward(_ChatForward):
 
 
 def close_joined_cuda(decoder):
+    from .mini_connected_cuda_cohort import close_cuda_cohort
+
     _retire_runner(decoder, _RUNNERS)
     _HISTORY.pop(decoder, None)
+    close_cuda_cohort(decoder)
 
 
 class _DirectCudaChatForward(DirectCudaForward, _CudaChatForward):
@@ -74,6 +77,12 @@ def cuda_chat_forward_type():
 def mini_connected_cuda_execution(decoder, source, kernel, *, cancelled=None):
     """Borrow only the actual managed request's selected CUDA grant."""
     _retire_runner(decoder, _RUNNERS)
+    if getattr(source.policy, "_mini_regional_cuda_projection_cohort", None) is not None:
+        from .mini_connected_cuda_cohort import mini_connected_cuda_cohort_execution
+
+        with mini_connected_cuda_cohort_execution(decoder, source, kernel, cancelled=cancelled) as report:
+            yield report
+        return
     grant = None if _ROUTING_FORWARD.get() is not None else selected_mini_cuda_chat_grant(source.policy)
     if grant is None:
         yield None

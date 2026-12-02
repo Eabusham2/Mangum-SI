@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import { verifyReleaseTagBinding } from "./release-tag-state.mjs";
 import { stableReleaseVersion } from "./release-version-policy.mjs";
+import { stableWindowsReleaseMode } from "./windows-arm64-release-mode.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -364,18 +365,19 @@ for (const [path, jobName] of [
   [".github/workflows/windows.yml", "test-and-package"],
   [".github/workflows/release.yml", "windows"]
 ]) {
-  requireArchitecture(path, jobName, "x64", {
-    runner: "windows-2022",
-    node_arch: "x64",
-    python_arch: "x64",
-    worker_arch: "x64"
-  });
-  requireArchitecture(path, jobName, "arm64", {
-    runner: "windows-11-arm",
-    node_arch: "arm64",
-    python_arch: "x64",
-    worker_arch: "x64"
-  });
+  const architectures = {
+    x64: { runner: "windows-2022", node_arch: "x64", python_arch: "x64", worker_arch: "x64" },
+    arm64: { runner: "windows-11-arm", node_arch: "arm64", python_arch: "x64", worker_arch: "x64" }
+  };
+  if (jobName === "windows") {
+    const entries = stableWindowsReleaseMode("push", "", "").windowsMatrix.include;
+    requireValue(entries.length === 2 && Object.entries(architectures).every(([arch, expected]) =>
+      entries.some(entry => entry.arch === arch && Object.entries(expected).every(([key, value]) => entry[key] === value))
+    ) && workflowJob(path, jobName).includes("matrix: ${{ fromJSON(needs.verify.outputs.windows_matrix) }}"),
+    "Stable tag releases must keep both Windows packages and the existing x64 worker.");
+  } else {
+    for (const [arch, expected] of Object.entries(architectures)) requireArchitecture(path, jobName, arch, expected);
+  }
   requireValue(
     workflowJob(path, jobName).includes('-ExpectedWorkerArch "${{ matrix.worker_arch }}"'),
     `${path} ${jobName} must smoke the declared Windows worker architecture.`
@@ -621,7 +623,7 @@ const commitBoundCheckouts = (
   stableRelease.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu) ?? []
 ).length;
 requireValue(
-  commitBoundCheckouts === 7 &&
+  commitBoundCheckouts === 8 &&
     !stableRelease.includes("ref: ${{ needs.verify.outputs.tag }}") &&
     stableRelease.includes("--source-commit") &&
     stableRelease.includes("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}"),
@@ -650,11 +652,39 @@ requireValue(
     ),
   "Stable iOS release must simulator-test the client and build an unsigned signing-ready IPA."
 );
+const stablePublish = workflowJob(".github/workflows/release.yml", "publish");
+const nativeIntake = workflowJob(".github/workflows/release.yml", "native-arm64-intake");
+const windowsMode = workflowStep(".github/workflows/release.yml", "verify", "Select Windows release mode");
 requireValue(
-  workflowJob(".github/workflows/release.yml", "publish").includes(
-    "needs: [verify, windows, macos, linux, android, ios]"
-  ),
+  windowsMode.includes("NATIVE_ARM64_RELEASE_REGISTRATION: ${{ vars.OMNI_WINDOWS_ARM64_RELEASE_REGISTRATION }}") &&
+    windowsMode.includes("VERIFIED_RELEASE_TAG: ${{ steps.release.outputs.tag }}") &&
+    windowsMode.includes("VERIFIED_RELEASE_COMMIT: ${{ steps.release.outputs.commit }}") &&
+    windowsMode.trimEnd().endsWith("run: node scripts/windows-arm64-release-mode.mjs"),
+  "Windows release registration must be treated as data and bound to the verified tag and commit."
+);
+requireValue(
+  stablePublish.includes("needs: [verify, windows, macos, linux, android, ios, native-arm64-intake]") &&
+    ["verify", "windows", "macos", "linux", "android", "ios"].every(job =>
+      stablePublish.includes("needs." + job + ".result == 'success'")) &&
+    stablePublish.includes("use_native_arm64 == 'true' && needs.native-arm64-intake.result == 'success'") &&
+    stablePublish.includes("use_native_arm64 == 'false' && needs.native-arm64-intake.result == 'skipped'"),
   "Stable publishing must wait for every desktop and mobile release gate."
+);
+requireValue(
+  nativeIntake.includes("if: needs.verify.outputs.use_native_arm64 == 'true'") &&
+    nativeIntake.includes("actions: read") && nativeIntake.includes("contents: read") &&
+    !nativeIntake.includes(": write") && nativeIntake.includes("persist-credentials: false") &&
+    nativeIntake.includes("repository: ${{ github.repository }}") &&
+    nativeIntake.includes("run-id: ${{ needs.verify.outputs.native_arm64_run_id }}") &&
+    nativeIntake.includes("path: ${{ runner.temp }}/omni-raw-native-arm64") &&
+    nativeIntake.includes("skip-decompress: true") && nativeIntake.includes("digest-mismatch: error") &&
+    nativeIntake.includes("extract-native-windows-arm64-release.py") &&
+    nativeIntake.includes("verify-native-windows-arm64-release-intake.mjs") &&
+    stablePublish.includes("name: omni-native-windows-arm64-reviewed-evidence") &&
+    !stablePublish.includes("run-id:") &&
+    stablePublish.includes("APPROVAL_SHA: ${{ needs.verify.outputs.native_arm64_approval_sha256 }}") &&
+    stablePublish.includes('--windows-arm64-native-promotion-sha256 "$APPROVAL_SHA"'),
+  "Only read-only intake may download cross-run native evidence; publishing must independently check the receipt pin."
 );
 
 requireValue(

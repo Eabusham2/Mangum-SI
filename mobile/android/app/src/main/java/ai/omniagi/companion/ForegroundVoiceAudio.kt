@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -28,8 +29,13 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
     private var speaking: ((Boolean) -> Unit)? = null
     private var echoMonitor: EchoControlledSpeechMonitor? = null
     private var playbackMonitor: CompanionVoicePlaybackMonitor? = null
+    private var playbackInput: EchoSegmentedSpeech? = null
+    private var monitoredReply: String? = null
     private var echoStarted = false
+    private var playbackTail: Runnable? = null
     private var drain: Runnable? = null
+    private var drainReceipts: CompanionPlaybackTerminalReceipts? = null
+    private var lastPlaybackTerminal = 0L
     private var utterancePrefix: String? = null
     private var pendingUtterances = mutableSetOf<String>()
     private val openLimit = Runnable { finishPreparation("Android speech playback did not start.") }
@@ -63,11 +69,11 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
         engine.setAudioAttributes(playbackAttributes(AudioAttributes.USAGE_ASSISTANT))
         return engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String) { main.post { echoPlaybackStarted(utteranceId) } }
-            override fun onDone(utteranceId: String) { main.post { spoken(utteranceId, true) } }
+            override fun onDone(utteranceId: String) { main.post { playbackTerminal(utteranceId, true) } }
             @Suppress("OVERRIDE_DEPRECATION") // The abstract listener still requires the legacy overload.
             override fun onError(utteranceId: String) { main.post { spoken(utteranceId, false) } }
             override fun onError(utteranceId: String, errorCode: Int) { main.post { spoken(utteranceId, false) } }
-            override fun onStop(utteranceId: String, interrupted: Boolean) { main.post { spoken(utteranceId, false) } }
+            override fun onStop(utteranceId: String, interrupted: Boolean) { main.post { playbackTerminal(utteranceId, false) } }
         }) == TextToSpeech.SUCCESS
     }
 
@@ -78,7 +84,12 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
         callback?.invoke(error)
     }
 
-    override fun listen(completion: (String?, String?) -> Unit) {
+    override fun listen(completion: (String?, String?) -> Unit) = listenLocally({}, completion)
+
+    override fun listenForInterruption(began: () -> Unit, completion: (String?, String?) -> Unit) =
+        listenLocally(began, completion)
+
+    private fun listenLocally(began: () -> Unit, completion: (String?, String?) -> Unit) {
         if (!foreground() || !isSupported(app)) {
             completion(null, "On-device speech recognition is not available in foreground chat."); return
         }
@@ -88,7 +99,7 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
             recognizer = source
             source.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
+                override fun onBeginningOfSpeech() { if (recognizer === source && foreground()) began() }
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() { if (recognizer === source) waitForFinalResult() }
@@ -126,6 +137,12 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
         catch (_: Exception) { heard(null, "Android could not finish recognizing speech.") }
     }
 
+    override fun finishInterruptionSoon() {
+        if (recognizer == null) return
+        main.removeCallbacks(listenLimit)
+        main.postDelayed(listenLimit, 2_500)
+    }
+
     private fun waitForFinalResult() {
         main.removeCallbacks(listenLimit)
         main.removeCallbacks(recognitionLimit)
@@ -156,6 +173,7 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
             if (echo != null && setPlaybackUsage(engine, AudioAttributes.USAGE_VOICE_COMMUNICATION)) {
                 echoMonitor = echo
                 playbackMonitor = monitor
+                monitoredReply = text
             } else {
                 echo?.close()
                 monitor.availability(false)
@@ -186,20 +204,75 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
         if (!foreground() || !echo.start(availability = { ready ->
             main.post {
                 if (echoMonitor === echo) {
-                    if (ready && foreground()) monitor.availability(true) else stopEchoMonitoring()
+                    if (ready && foreground() && echo.isQualified()) {
+                        monitor.availability(true)
+                        if (Build.VERSION.SDK_INT >= 33) startPlaybackInput(echo, monitor)
+                    } else echoUnavailable()
                 }
             }
         }, activity = {
-            main.post { if (echoMonitor === echo && foreground()) monitor.activity() }
+            main.post {
+                if (echoMonitor === echo && foreground() && echo.isQualified()) {
+                    val input = playbackInput
+                    if (input == null) monitor.activity() else input.speechObserved()
+                }
+            }
+        }, retryRecognition = {
+            main.post {
+                // The old segmented session and pipe are already retired.
+                // An ended reply or a changed route cannot open another.
+                if (Build.VERSION.SDK_INT >= 33 && echoMonitor === echo && playbackMonitor === monitor &&
+                    utterancePrefix == prefix && pendingUtterances.isNotEmpty() && playbackTail == null &&
+                    playbackInput == null && foreground()) startPlaybackInput(echo, monitor)
+            }
         })) stopEchoMonitoring()
+    }
+
+    @TargetApi(33)
+    private fun startPlaybackInput(echo: EchoControlledSpeechMonitor, monitor: CompanionVoicePlaybackMonitor) {
+        val reply = monitoredReply ?: return
+        if (!echo.isQualified(requireActiveEffect = true)) return
+        val input = EchoSegmentedSpeech.open(app, locale, reply, main,
+            currentRoute = { echoMonitor === echo && foreground() && echo.isQualified(requireActiveEffect = true) },
+            completed = completed@{ source, outcome ->
+                if (playbackInput !== source || echoMonitor !== echo) return@completed
+                playbackInput = null
+                echo.streamFrames(null)
+                if (!foreground() || !echo.isQualified()) { echoUnavailable(); return@completed }
+                when (outcome) {
+                    is CompanionPlaybackInputReceipt.Outcome.Transcript -> {
+                        if (!monitor.transcript(outcome.text)) rejectPlaybackTranscript(echo)
+                    }
+                    CompanionPlaybackInputReceipt.Outcome.EchoOnly -> rejectPlaybackTranscript(echo)
+                    CompanionPlaybackInputReceipt.Outcome.Unavailable -> {
+                        if (playbackTail != null) finishSpoken(true) else if (source.heardCue) monitor.activity()
+                    }
+                }
+            },
+        ) ?: return
+        playbackInput = input
+        echo.streamFrames(EchoPcmConsumer(input::frame, input::loseCapture))
+    }
+
+    private fun rejectPlaybackTranscript(echo: EchoControlledSpeechMonitor) {
+        if (playbackTail != null) finishSpoken(true) else echo.rearmLevelCueAfterSilence()
+    }
+
+    private fun echoUnavailable() {
+        if (playbackTail != null) finishSpoken(true) else stopEchoMonitoring()
     }
 
     private fun stopEchoMonitoring() {
         val echo = echoMonitor
         val monitor = playbackMonitor
+        val input = playbackInput
         echoMonitor = null
         playbackMonitor = null
+        playbackInput = null
+        monitoredReply = null
         echoStarted = false
+        echo?.streamFrames(null)
+        input?.close()
         echo?.close()
         monitor?.availability(false)
     }
@@ -210,27 +283,60 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
     private fun setPlaybackUsage(engine: TextToSpeech, usage: Int): Boolean =
         runCatching { engine.setAudioAttributes(playbackAttributes(usage)) }.getOrNull() == TextToSpeech.SUCCESS
 
+    private fun playbackTerminal(id: String, success: Boolean) {
+        if (drainReceipts?.acknowledge(id) == true) lastPlaybackTerminal = SystemClock.elapsedRealtime()
+        else spoken(id, success)
+    }
+
     private fun spoken(id: String, success: Boolean) {
         val prefix = utterancePrefix ?: return
         if (!id.startsWith(prefix) || !pendingUtterances.remove(id)) return
-        if (!success || pendingUtterances.isEmpty()) {
-            val callback = speaking
-            speaking = null
-            utterancePrefix = null
-            pendingUtterances.clear()
-            stopEchoMonitoring()
-            callback?.invoke(success)
-        }
+        if (success && pendingUtterances.isNotEmpty()) return
+        if (success && playbackInput?.heardCue == true && foreground() && echoMonitor?.isQualified() == true) {
+            // Let an interruption that began during playback finish, but never
+            // open a new uncorrelated mic or hold the route past this short tail.
+            val tail = object : Runnable {
+                override fun run() { if (playbackTail === this) finishSpoken(true) }
+            }
+            playbackTail = tail
+            main.postDelayed(tail, 2_500)
+        } else finishSpoken(success)
+    }
+
+    private fun clearPlaybackTail() {
+        playbackTail?.let { main.removeCallbacks(it) }
+        playbackTail = null
+    }
+
+    private fun finishSpoken(success: Boolean) {
+        clearPlaybackTail()
+        val callback = speaking
+        speaking = null
+        utterancePrefix = null
+        pendingUtterances.clear()
+        stopEchoMonitoring()
+        callback?.invoke(success)
     }
 
     override fun interruptPlayback(whenQuiet: (Boolean) -> Unit) {
-        stopPlayback()
+        val receipts = CompanionPlaybackTerminalReceipts(pendingUtterances)
+        if (!stopPlayback() || !foreground()) { whenQuiet(false); return }
+        drainReceipts = receipts
+        lastPlaybackTerminal = SystemClock.elapsedRealtime()
         var attempts = 0
         val settle = object : Runnable {
             override fun run() {
                 if (drain !== this) return
-                val quiet = runCatching { synthesizer?.isSpeaking == false }.getOrDefault(false)
-                if (quiet || ++attempts >= 4) { drain = null; whenQuiet(quiet) }
+                // Wait for these exact utterances to stop or finish, not just
+                // isSpeaking (which can go false before the speaker drains).
+                val active = foreground()
+                val quiet = active && receipts.complete && SystemClock.elapsedRealtime() - lastPlaybackTerminal >= 180 &&
+                    runCatching { synthesizer?.isSpeaking == false }.getOrDefault(false)
+                if (quiet || !active || ++attempts >= 4) {
+                    drain = null
+                    drainReceipts = null
+                    whenQuiet(quiet)
+                }
                 else main.postDelayed(this, 280)
             }
         }
@@ -238,14 +344,17 @@ internal class ForegroundVoiceAudio(context: Context, private val foreground: ()
         main.postDelayed(settle, 280)
     }
 
-    private fun stopPlayback() {
+    private fun stopPlayback(): Boolean {
+        clearPlaybackTail()
         drain?.let { main.removeCallbacks(it) }
         drain = null
+        drainReceipts = null
         speaking = null
         utterancePrefix = null
         pendingUtterances.clear()
-        runCatching { synthesizer?.stop() }
+        val stopped = runCatching { synthesizer?.stop() == TextToSpeech.SUCCESS }.getOrDefault(false)
         stopEchoMonitoring()
+        return stopped
     }
 
     override fun close() {

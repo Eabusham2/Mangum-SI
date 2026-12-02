@@ -154,7 +154,11 @@ def basic_chat_lifetime(method):
         if basic_domain_for_brain(brain) is None:
             return method(brain, *args, **kwargs)
         from .brain import ChatGenerationCancelled
-        with basic_operation_session(brain):
+        from .basic_query_memory import scope as query_memory_scope
+        from .basic_ttt_memory import chat_scope
+        from .basic_shared_ttt import chat_scope as shared_memory_scope
+        with basic_operation_session(brain), chat_scope(brain), shared_memory_scope(brain), (
+                query_memory_scope(brain) if brain.config.online_learning else nullcontext()):
             try:
                 result = method(brain, *args, **kwargs)
             except (ChatGenerationCancelled, InterruptedError):

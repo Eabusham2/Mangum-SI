@@ -64,8 +64,10 @@ if ($LASTEXITCODE -ne 0) { throw "Foreign Basic vision artifact staging check fa
 if ($LASTEXITCODE -ne 0) { throw "Foreign Basic CPU worker artifact staging check failed" }
 & $Python (Join-Path $RepoRoot "scripts\build-mini-native-kernels.py") --output-directory (Join-Path $RepoRoot "engine\omni_core\native")
 if ($LASTEXITCODE -ne 0) { throw "Mini LittleBit CPU kernel build failed" }
-& $Python (Join-Path $RepoRoot "scripts\build-packed-device-kernels.py") --if-available
-if ($LASTEXITCODE -ne 0) { throw "Optional packed device kernel build failed" }
+if (-not $NativeArm64DependencyReceipt) {
+  & $Python (Join-Path $RepoRoot "scripts\build-packed-device-kernels.py") --if-available
+  if ($LASTEXITCODE -ne 0) { throw "Optional packed device kernel build failed" }
+}
 $VulkanBuildArguments = if ($NativeArm64DependencyReceipt -or $env:GITHUB_ACTIONS -ceq "true") { @() } else { @("--if-available") }
 & $Python (Join-Path $RepoRoot "scripts\build-packed-vulkan-kernels.py") @VulkanBuildArguments
 if ($LASTEXITCODE -ne 0) { throw "Packed Vulkan kernel build failed" }

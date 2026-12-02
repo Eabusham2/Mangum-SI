@@ -76,6 +76,17 @@ struct SavedTurnResume: Codable, Sendable {
     var executionId: String? = nil
 }
 
+struct SavedTurnFileReview: Equatable, Sendable {
+    let id: String
+    let fileCount: Int
+}
+
+enum SavedTurnInspection: Sendable {
+    case none
+    case ready(SavedTurnResume)
+    case fileReview(SavedTurnFileReview)
+}
+
 struct BestWorkBranch: Equatable, Sendable, Identifiable {
     let index: Int
     let state: String
@@ -91,13 +102,91 @@ struct BestWorkProgress: Equatable, Sendable {
     let branches: [BestWorkBranch]?
 }
 
-struct MobileResourceSettings: Codable, Sendable {
+struct MobileResourceSettings: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let configSha256: String
     let mode: String
     let percent: Int
     let contextTokens: Int
     let minimumContextTokens: Int
+    let ramAutoIncrease: Bool?
+    let storage: MobileStorageBudget?
+    let canRequestSpillDrives: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, configSha256, mode, percent, contextTokens, minimumContextTokens, ramAutoIncrease, storage, canRequestSpillDrives
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+        configSha256 = try values.decode(String.self, forKey: .configSha256)
+        mode = try values.decode(String.self, forKey: .mode)
+        percent = try values.decode(Int.self, forKey: .percent)
+        contextTokens = try values.decode(Int.self, forKey: .contextTokens)
+        minimumContextTokens = try values.decode(Int.self, forKey: .minimumContextTokens)
+        ramAutoIncrease = try? values.decode(Bool.self, forKey: .ramAutoIncrease)
+        let budget = try? values.decode(MobileStorageBudget.self, forKey: .storage)
+        storage = budget?.valid == true ? budget : nil
+        canRequestSpillDrives = (try? values.decode(Bool.self, forKey: .canRequestSpillDrives)) == true
+    }
+
+    func updatePayload(mode: String, percent: Int, context: Int, confirmedRamAutoIncrease: Bool? = nil) -> [String: Any] {
+        var body: [String: Any] = ["configSha256": configSha256, "mode": mode, "percent": percent, "contextTokens": context]
+        if let current = ramAutoIncrease, let changed = confirmedRamAutoIncrease, changed != current {
+            body["ramAutoIncrease"] = changed
+            body["confirmed"] = true
+        }
+        return body
+    }
+}
+
+struct MobileStorageBudget: Codable, Equatable, Sendable {
+    enum Mode: String, Codable, Sendable { case auto, manual }
+    let mode: Mode
+    let bytes: Int
+    let automaticIncrease: Bool?
+    let spillEnabled: Bool?
+
+    private static let bytesPerGigabyte = 1_000_000_000
+    private static let maximumSafeBytes = 9_007_199_254_740_991
+
+    var valid: Bool { (0...Self.maximumSafeBytes).contains(bytes) && (mode == .auto || bytes > 0) }
+
+    init(mode: Mode, bytes: Int, automaticIncrease: Bool?, spillEnabled: Bool? = nil) {
+        self.mode = mode
+        self.bytes = bytes
+        self.automaticIncrease = automaticIncrease
+        self.spillEnabled = spillEnabled
+    }
+
+    func edited(mode: Mode, bytes: Int, automaticIncrease: Bool, spillEnabled: Bool) -> MobileStorageBudget {
+        let spill = self.spillEnabled.map { _ in spillEnabled }
+        let increase = self.automaticIncrease.map { _ in spill != false && automaticIncrease }
+        return MobileStorageBudget(mode: mode, bytes: bytes, automaticIncrease: increase, spillEnabled: spill)
+    }
+
+    static func bytes(fromGigabytes input: String, locale: Locale = .current) -> Int? {
+        let separator = locale.decimalSeparator ?? "."
+        let number = input.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: separator, with: ".")
+        guard number.utf8.count <= 64 else { return nil }
+        let parts = number.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let whole = Int(parts[0].isEmpty ? "0" : String(parts[0])), whole <= maximumSafeBytes / bytesPerGigabyte else { return nil }
+        let decimalPlaces = parts.count == 2 ? parts[1] : ""
+        let exactDigits = decimalPlaces.prefix(9)
+        guard decimalPlaces.dropFirst(9).allSatisfy({ $0 == "0" }),
+              let fraction = Int(String(exactDigits) + String(repeating: "0", count: 9 - exactDigits.count)) else { return nil }
+        let bytes = whole * bytesPerGigabyte + fraction
+        return (1...maximumSafeBytes).contains(bytes) ? bytes : nil
+    }
+
+    func gigabyteInput(locale: Locale = .current) -> String {
+        let whole = bytes / Self.bytesPerGigabyte, remainder = bytes % Self.bytesPerGigabyte
+        guard remainder > 0 else { return String(whole) }
+        let fraction = String(remainder + Self.bytesPerGigabyte).dropFirst().reversed().drop(while: { $0 == "0" }).reversed()
+        return "\(whole)\(locale.decimalSeparator ?? ".")\(String(fraction))"
+    }
 }
 
 struct MobileBrainSettings: Decodable, Equatable, Sendable {
@@ -227,6 +316,7 @@ struct MobileAcceleratorSettings: Decodable, Sendable {
     let configSha256: String
     let allowAutomaticIncrease: Bool?
     let devices: [MobileAcceleratorDevice]
+    let regionalProjection: MobileRegionalProjectionSettings?
 }
 
 struct MobileAcceleratorDevice: Decodable, Identifiable, Sendable {
@@ -247,6 +337,98 @@ struct MobileAcceleratorAllocation: Codable, Equatable, Sendable {
     var mode: String
     var percent: Double
     var autoIncrease: Bool
+}
+
+struct MobileRegionalProjectionRoute: Decodable, Hashable, Sendable {
+    let regionId: String
+    let deviceId: String
+}
+
+struct MobileRegionalProjectionChange: Equatable, Sendable {
+    let enabled: Bool
+    let routes: [MobileRegionalProjectionRoute]
+    let deviceIds: [String]?
+
+    init(enabled: Bool, routes: [MobileRegionalProjectionRoute], deviceIds: [String]? = nil) {
+        self.enabled = enabled
+        self.routes = enabled ? routes : []
+        self.deviceIds = deviceIds
+    }
+}
+
+struct MobileRegionalProjectionSettings: Decodable, Equatable, Sendable {
+    let regionIds: [String]
+    let deviceIds: [String]
+    let enabled: Bool
+    let routes: [MobileRegionalProjectionRoute]
+    let candidateDeviceIds: [String]?
+
+    var valid: Bool {
+        let current = Set(deviceIds)
+        guard Set(regionIds).count == regionIds.count, !regionIds.contains(""),
+              current.count == deviceIds.count, !current.contains(""),
+              enabled || routes.isEmpty, containsRoutes(routes, devices: current) else { return false }
+        guard let candidateDeviceIds else { return true }
+        let candidates = Set(candidateDeviceIds)
+        return candidates.count == candidateDeviceIds.count && !candidates.contains("") && current.isSubset(of: candidates)
+    }
+
+    private func containsRoutes(_ assignments: [MobileRegionalProjectionRoute], devices: Set<String>) -> Bool {
+        let assignedRegions = Set(assignments.map(\.regionId))
+        return assignedRegions.count == assignments.count && assignedRegions.isSubset(of: regionIds)
+            && assignments.allSatisfy { devices.contains($0.deviceId) }
+    }
+
+    func allows(_ change: MobileRegionalProjectionChange) -> Bool {
+        let desired = Set(change.deviceIds ?? deviceIds)
+        guard containsRoutes(change.routes, devices: desired),
+              !change.enabled || (!regionIds.isEmpty && !desired.isEmpty) else { return false }
+        guard let deviceIds = change.deviceIds else { return true }
+        guard let candidateDeviceIds, desired.count == deviceIds.count, desired.isSubset(of: candidateDeviceIds) else { return false }
+        return change.enabled ? Set(change.routes.map(\.deviceId)) == desired : desired.count <= 1
+    }
+
+    func matches(_ change: MobileRegionalProjectionChange) -> Bool {
+        enabled == change.enabled && Set(routes) == Set(change.routes)
+            && (change.deviceIds.map { Set($0) == Set(deviceIds) } ?? true)
+    }
+}
+
+struct MobileRegionalProjectionDraft {
+    private let projection: MobileRegionalProjectionSettings
+    private var selectedDevices: Set<String>
+    private(set) var assignments: [String: String]
+    var enabled: Bool
+
+    init(_ projection: MobileRegionalProjectionSettings) {
+        self.projection = projection
+        selectedDevices = Set(projection.deviceIds)
+        assignments = Dictionary(uniqueKeysWithValues: projection.routes.map { ($0.regionId, $0.deviceId) })
+        enabled = projection.enabled
+    }
+
+    var deviceIds: [String] { (projection.candidateDeviceIds ?? projection.deviceIds).filter(selectedDevices.contains) }
+
+    var change: MobileRegionalProjectionChange {
+        .init(enabled: enabled, routes: projection.regionIds.compactMap { regionId in
+            assignments[regionId].map { .init(regionId: regionId, deviceId: $0) }
+        }, deviceIds: projection.candidateDeviceIds.map { _ in deviceIds })
+    }
+
+    mutating func setDevice(_ deviceId: String, selected: Bool) {
+        guard projection.candidateDeviceIds?.contains(deviceId) == true else { return }
+        if selected { selectedDevices.insert(deviceId) }
+        else {
+            selectedDevices.remove(deviceId)
+            assignments = assignments.filter { $0.value != deviceId }
+        }
+    }
+
+    mutating func assign(_ regionId: String, to deviceId: String) {
+        guard projection.regionIds.contains(regionId) else { return }
+        if deviceId.isEmpty { assignments.removeValue(forKey: regionId) }
+        else if selectedDevices.contains(deviceId) { assignments[regionId] = deviceId }
+    }
 }
 
 struct MobileMergeResult: Codable, Sendable {
@@ -399,11 +581,52 @@ struct MobileRecoveryPoints: Codable, Sendable {
 }
 
 struct MobileBrainMapPage: Codable, Sendable {
+    struct Graph: Codable, Sendable {
+        struct Node: Codable, Identifiable, Sendable {
+            let id: String
+            let label: String
+            let action: String?
+            var detail: String? = nil
+            var fired: Bool? = nil
+            var targetId: String? = nil
+        }
+        struct Edge: Codable, Sendable {
+            let source: String
+            let target: String
+            let kind: String
+            let recordId: String?
+        }
+        let kind: String?
+        let nodes: [Node]
+        let edges: [Edge]
+        var title: String {
+            switch kind {
+            case "cortex": "Saved connection graph"
+            case "synapses": "Saved synapse graph"
+            case "assembly": "Saved assembly graph"
+            case "aggregates": "Saved pathway graph"
+            case "activation-bands": "Saved activation bands"
+            case "combined": "Combined saved Brain Map"
+            case "live-router": "Live router graph"
+            default: "Saved region graph"
+            }
+        }
+    }
     struct Record: Codable, Identifiable, Sendable {
         let id: String
         let kind: String
         let label: String
         let detail: String
+        let moduleId: String?
+        let targetId: String?
+
+        var storedRowTarget: (view: String, moduleId: String)? {
+            switch kind {
+            case "module": ("connections", moduleId ?? id)
+            case "control-module": ("controls", moduleId ?? id)
+            default: nil
+            }
+        }
     }
     let schemaVersion: Int
     let regionId: String
@@ -411,6 +634,97 @@ struct MobileBrainMapPage: Codable, Sendable {
     let reason: String
     let records: [Record]
     let nextCursor: String?
+    let view: String?
+    let moduleId: String?
+    let row: Int?
+    let moduleRows: Int?
+    let ownerId: String?
+    let subjectId: String?
+    var graph: Graph? = nil
+
+    var storedRowView: String { view == "controls" ? "controls" : "connections" }
+}
+
+struct MobileBrainMapViewport {
+    static let zoomRange: ClosedRange<CGFloat> = 0.4...8
+    var zoom: CGFloat = 1
+    var selectedID: String?
+    private(set) var originReset: UInt = 0
+
+    mutating func reset() {
+        zoom = 1
+        originReset &+= 1
+    }
+}
+
+/// Page and frame contents do not own viewport state; the selected brain and saved query do.
+struct MobileSavedBrainMapViewportScope: Hashable {
+    let brainID: String
+    let regionID: String
+    let view: String?
+    let ownerID: String?
+    let moduleID: String?
+    let row: Int?
+    let subjectID: String?
+    let graphKind: String?
+
+    init(brainID: String, page: MobileBrainMapPage) {
+        self.brainID = brainID
+        regionID = page.regionId
+        view = page.view
+        ownerID = page.ownerId
+        moduleID = page.moduleId
+        row = page.row
+        subjectID = page.subjectId
+        graphKind = page.graph?.kind
+    }
+}
+
+struct MobileRouterActivityPage: Decodable, Sendable {
+    struct Frame: Decodable, Identifiable, Sendable {
+        let sequence: Int
+        let observedAtUnix: Double
+        let spikes: [Int]
+        var id: Int { sequence }
+    }
+    struct Transmission: Decodable, Identifiable, Sendable {
+        let sequence: Int
+        let observedAtUnix: Double
+        let sourceChannel: Int
+        let targetChannel: Int
+        let classification: String
+        let effectiveContribution: Double
+        var id: Int { sequence }
+    }
+    struct Transmissions: Decodable, Sendable {
+        struct Window: Decodable, Sendable {
+            let offset: Int, count: Int, total: Int
+            let hasPrevious: Bool, hasNext: Bool
+        }
+        let available: Bool
+        let droppedRecords: Int
+        let events: [Transmission]
+        let window: Window?
+    }
+    let schemaVersion: Int
+    let brainId: String
+    let captureId: String?
+    let available: Bool
+    let active: Bool
+    let channelStart: Int
+    let channelCount: Int
+    let frames: [Frame]
+    let droppedFrames: Int
+    let reason: String?
+    let transmissions: Transmissions?
+}
+
+enum MobileRouterContactDirection: String, Sendable { case previous, next }
+
+protocol MobileRouterActivityGateway: Sendable {
+    func startRouterActivity(brainID: String, start: Int, count: Int, contactOffset: Int?, contactPageSize: Int?) async throws -> MobileRouterActivityPage
+    func readRouterActivity(brainID: String, captureID: String, direction: MobileRouterContactDirection?) async throws -> MobileRouterActivityPage
+    func stopRouterActivity(brainID: String, captureID: String) async throws
 }
 
 struct MobileInstanceState: Codable, Sendable {
@@ -533,7 +847,84 @@ struct MobileAccessSnapshot: Decodable, Sendable {
     let policyRevision: Int
     let permissions: [MobileAccessTool]
     let plugins: [MobileAccessPlugin]
+    let pluginDraftTemplate: String?
+    let modelCredentials: [MobileModelCredential]?
+    let modelConnections: MobileModelConnections?
+    let acceleration: MobileCompanionAcceleration?
+    let agentFamily: MobileAgentFamilyPolicy?
+    let googleWorkspaceSignIn: MobileGoogleWorkspaceSignIn?
     static let invalid = GatewayError(status: nil, message: "Studio returned incompatible access settings.")
+
+    func googleWorkspaceSignInChange(brainID: String, revision: String) -> MobileAccessChange? {
+        guard brainID == brainId, googleWorkspaceSignIn?.revision == revision, MobileAccessPlugin.validHash(revision) else { return nil }
+        return .googleWorkspaceSignIn(revision: revision)
+    }
+}
+
+struct MobileGoogleWorkspaceSignIn: Decodable, Sendable {
+    let revision: String
+}
+
+struct MobileAgentFamilyPolicy: Decodable, Sendable {
+    let policyRevision: String
+    let configSha256: String
+    let enabled: Bool
+    let maximum: Int
+    let branchOverrideEnabled: Bool
+    let canConfigure: Bool?
+
+    private static let limits = 1...9_007_199_254_740_991
+
+    var valid: Bool { Self.limits.contains(maximum) &&
+        MobileAccessPlugin.validHash(policyRevision) && MobileAccessPlugin.validHash(configSha256) }
+
+    func change(loweringTo maximum: Int? = nil) -> MobileAccessChange? {
+        guard valid, enabled else { return nil }
+        if let maximum, !(1..<self.maximum).contains(maximum) { return nil }
+        return .agentFamilyPolicy(self, loweringTo: maximum)
+    }
+
+    func configure(enabled: Bool, maximum: Int, branchOverrideEnabled: Bool) -> MobileAccessChange? {
+        guard canConfigure == true, valid, Self.limits.contains(maximum),
+              enabled != self.enabled || maximum != self.maximum || branchOverrideEnabled != self.branchOverrideEnabled else { return nil }
+        return .configureAgentFamilyPolicy(self, enabled: enabled, maximum: maximum, branchOverrideEnabled: branchOverrideEnabled)
+    }
+}
+
+struct MobileModelCredential: Decodable, Identifiable, Sendable {
+    let provider: String
+    let label: String
+    let configured: Bool
+    let revision: Int
+    let canRemove: Bool?
+    var id: String { provider }
+}
+
+struct MobileCompanionAcceleration: Decodable, Sendable {
+    let revision: Int
+    let enabled: Bool
+}
+
+struct MobileModelConnections: Decodable, Sendable {
+    struct Provider: Decodable, Identifiable, Sendable {
+        let provider: String
+        let label: String
+        let endpointMode: String
+        var id: String { provider }
+    }
+    struct Channel: Decodable, Identifiable, Sendable {
+        let channel: String
+        let provider: String
+        let label: String
+        let endpoint: String?
+        let model: String
+        let enabled: Bool
+        let maxOutputTokens: Int
+        var id: String { channel }
+    }
+    let revision: Int
+    let providers: [Provider]
+    let channels: [Channel]
 }
 
 struct MobilePluginAccess: Decodable, Sendable {
@@ -558,6 +949,7 @@ struct MobilePluginAccess: Decodable, Sendable {
     let versions: [Version]
     let capabilities: [Capability]
     let tools: [MobileAccessTool]
+    let pluginDraftTemplate: String?
 }
 
 enum MobileAccessChange: Sendable {
@@ -565,6 +957,14 @@ enum MobileAccessChange: Sendable {
     case global(MobileAccessPlugin, Bool)
     case version(MobileAccessPlugin, MobilePluginAccess.Version)
     case instance(MobilePluginAccess, enabled: Bool, capabilities: [String: Bool], tools: [String: MobileAccessLevel])
+    case pluginDraft(source: String, target: MobileAccessPlugin?)
+    case modelCredential(MobileModelCredential, String)
+    case removeModelCredential(MobileModelCredential)
+    case acceleration(revision: Int, enabled: Bool)
+    case agentFamilyPolicy(MobileAgentFamilyPolicy, loweringTo: Int?)
+    case configureAgentFamilyPolicy(MobileAgentFamilyPolicy, enabled: Bool, maximum: Int, branchOverrideEnabled: Bool)
+    case modelConnection(channel: String, revision: Int, provider: String, endpoint: String?, model: String, enabled: Bool, maxOutputTokens: Int)
+    case googleWorkspaceSignIn(revision: String)
 
     var body: [String: Any] {
         func plugin(_ kind: String, _ row: MobileAccessPlugin, _ hash: String? = nil) -> [String: Any] {
@@ -585,6 +985,30 @@ enum MobileAccessChange: Sendable {
             value["capabilities"] = reviewed.capabilities.map { ["toolId": $0.toolId, "enabled": capabilities[$0.toolId] ?? false] }
             value["tools"] = reviewed.tools.map { ["toolId": $0.toolId, "level": (tools[$0.toolId] ?? .off).rawValue] }
             return value
+        case let .pluginDraft(source, target):
+            let selection = target.map { row -> Any in
+                ["pluginId": row.pluginId, "contentSha256": row.contentSha256, "catalogRevision": row.revision] as [String: Any]
+            } ?? NSNull()
+            return ["kind": "plugin-draft", "source": source, "target": selection]
+        case let .modelCredential(row, credential):
+            return ["kind": "model-credential", "provider": row.provider, "revision": row.revision, "credential": credential]
+        case let .removeModelCredential(row):
+            return ["kind": "model-credential-remove", "provider": row.provider, "revision": row.revision]
+        case let .acceleration(revision, enabled):
+            return ["kind": "acceleration", "revision": revision, "enabled": enabled]
+        case let .agentFamilyPolicy(policy, maximum):
+            var value: [String: Any] = ["kind": "agent-family-policy", "action": maximum == nil ? "disable" : "lower-limit",
+                "confirmed": true, "policyRevision": policy.policyRevision, "configSha256": policy.configSha256]
+            if let maximum { value["maximum"] = maximum }
+            return value
+        case let .configureAgentFamilyPolicy(policy, enabled, maximum, branchOverrideEnabled):
+            return ["kind": "agent-family-policy", "action": "configure", "confirmed": true, "policyRevision": policy.policyRevision,
+                "configSha256": policy.configSha256, "enabled": enabled, "maximum": maximum, "branchOverrideEnabled": branchOverrideEnabled]
+        case let .modelConnection(channel, revision, provider, endpoint, model, enabled, maxOutputTokens):
+            return ["kind": "model-connection", "channel": channel, "revision": revision, "provider": provider,
+                    "endpoint": endpoint.map { $0 as Any } ?? NSNull(), "model": model, "enabled": enabled, "maxOutputTokens": maxOutputTokens]
+        case let .googleWorkspaceSignIn(revision):
+            return ["kind": "google-workspace-sign-in", "revision": revision, "confirmed": true]
         }
     }
 }
@@ -631,7 +1055,8 @@ protocol CompanionGateway: Sendable {
     func listMessagePage(brainID: String, beforeSequence: Int?) async throws -> MessagePage
     func streamChat(brainID: String, input: String, turnID: String, attachmentIDs: [String], replacesTurnID: String?,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) async throws
-    func savedTurn(brainID: String) async throws -> SavedTurnResume?
+    func savedTurn(brainID: String) async throws -> SavedTurnInspection
+    func requestSavedTurnFileReview(brainID: String, reviewID: String) async throws -> Bool
     func resumeTurn(brainID: String, saved: SavedTurnResume,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) async throws
     func steerBestWork(brainID: String, turnID: String, episodeID: String, branchIndex: Int?, text: String) async throws
@@ -641,12 +1066,17 @@ protocol CompanionGateway: Sendable {
     func listQuestions(brainID: String) async throws -> [MobileQuestion]
     func answerQuestion(brainID: String, question: MobileQuestion, optionIDs: [String], text: String?) async throws
     func instanceState(brainID: String, operation: String?, revision: Int?) async throws -> MobileInstanceState
-    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?) async throws -> MobileResourceSettings
+    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?,
+                          confirmedRamAutoIncrease: Bool?) async throws -> MobileResourceSettings
+    func updateStorageBudget(brainID: String, reviewed: MobileResourceSettings, storage: MobileStorageBudget) async throws -> MobileResourceSettings
+    func requestSpillDrives(brainID: String, reviewed: MobileResourceSettings) async throws -> MobileResourceSettings
     func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?) async throws -> MobileAcceleratorSettings
+    func updateRegionalProjection(brainID: String, reviewed: MobileAcceleratorSettings,
+                                  change: MobileRegionalProjectionChange) async throws -> MobileAcceleratorSettings
     func brainSettings(brainID: String, reviewed: MobileBrainSettings?, change: MobileBrainSettingChange?) async throws -> MobileBrainSettings
     func generatedMedia(brainID: String, cursor: String?) async throws -> MobileGeneratedMediaPage
     func downloadGeneratedMedia(brainID: String, artifact: MobileGeneratedArtifact) async throws -> MobileGeneratedMediaFile
-    func brainMap(brainID: String, regionID: String?, cursor: String?) async throws -> MobileBrainMapPage
+    func brainMap(brainID: String, regionID: String?, cursor: String?, view: String?, moduleID: String?, row: Int?, ownerID: String?, subjectID: String?) async throws -> MobileBrainMapPage
     func recoveryPoints(brainID: String) async throws -> MobileRecoveryPoints
     func createRecoveryPoint(brainID: String, label: String) async throws
     func restoreRecoveryPoint(brainID: String, point: MobileRecoveryPoint, revision: Int) async throws

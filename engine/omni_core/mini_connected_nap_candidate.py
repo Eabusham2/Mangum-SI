@@ -38,6 +38,7 @@ _KEYS = {"format", "formatVersion", "phase", "candidateId", "brainId", "operatio
     "captureSha256", "benchmarkSha256", "developmentSha256", "learnerSha256", "files", "ownerStreams", "promotionAuthorized"}
 _EXPLICIT_FORMAT = "omni-mini-connected-native-evolution-candidate"
 _EXPLICIT_PHASE = "native-learning-evaluated"
+_PRACTICE_LEARNER = "omni-mini-connected-private-practice-learner"
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,7 +272,7 @@ def _activity_sha(engine, descriptor, root, index, payer, cancelled):
         return _digest(activity)
 
 
-def _files_in(root, device, wanted):
+def _files_in(root, device, wanted, *, private_practice=False):
     directories = {Path(".")}
     for path in wanted:
         directories.update(path.parents)
@@ -285,6 +286,12 @@ def _files_in(root, device, wanted):
                 path = relative / entry.name
                 if path in directories:
                     continue  # Its own directory pass checks the actual identity.
+                if private_practice and path == Path("practice"):
+                    # The independent practice verifier owns the nested file
+                    # census. Do not let it participate in the install cohort.
+                    proof = _directory(root / path, device)
+                    watched[path] = (proof.st_dev, proof.st_ino, proof.st_mtime_ns, proof.st_ctime_ns)
+                    continue
                 if path not in wanted:
                     raise ValueError("Connected Mini candidate contains an undeclared private file")
                 value = Path(entry.path).lstat()
@@ -295,6 +302,8 @@ def _files_in(root, device, wanted):
                 watched[path] = (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
     if seen != wanted:
         raise ValueError("Connected Mini candidate omitted an exact owned member")
+    if private_practice and Path("practice") not in watched:
+        raise ValueError("Connected Mini candidate omitted its independent private task files")
     return watched
 
 
@@ -498,7 +507,8 @@ def _checked_candidate_router(engine, original, proposed, descriptor, additions,
     return index, (plans[index], tuple(expected["regions"][index]["populations"]))
 
 
-def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, payer, cancelled):
+def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, payer, cancelled, *,
+                        registered_geometry, rollback=False):
     from .mini_connected_application import _REGIONAL_FILE, _validate_root, _verify_regional_overlays, _regional_file
     from .mini_connected_link_checkpoint import _FORMAT as BANK
     from .mini_connected_nap_final import _require_positive_geometry
@@ -512,11 +522,14 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
     with _record(folder, _MANIFEST, payer) as (manifest, manifest_sha), _record(folder, _PROPOSED, payer) as (proposed, proposed_sha), \
             _record(folder, _EVALUATION, payer) as (evaluation, evaluation_sha), _record(folder, _LEARNER, payer) as (learner, learner_sha):
         explicit = manifest.get("format") == _EXPLICIT_FORMAT
+        practice = explicit and learner.get("format") == _PRACTICE_LEARNER
         depth_additions = manifest.get("depthAdditions") if explicit else None
         expert_additions = manifest.get("expertAdditions") if explicit else None
         router_additions = manifest.get("routerAdditions") if explicit else None
         keys = _KEYS | ({"depthAdditions"} if depth_additions is not None else set()) | (
             {"expertAdditions"} if expert_additions is not None else set()) | ({"routerAdditions"} if router_additions is not None else set())
+        if practice:
+            keys = keys | {"practiceManifestSha256"}
         if (set(manifest) != keys or manifest_sha != artifact_sha256 or manifest["format"] not in (_FORMAT, _EXPLICIT_FORMAT)
                 or type(manifest["formatVersion"]) is not int or manifest["formatVersion"] != 1
                 or manifest["phase"] != (_EXPLICIT_PHASE if explicit else _PHASE) or manifest["promotionAuthorized"] is not False
@@ -527,7 +540,20 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
                 or any(not is_mini_connected_digest(manifest[key]) for key in ("originalRootSha256", "originalParameterSha256",
                     "candidateParameterSha256", "evaluationSha256", "captureSha256", "benchmarkSha256", "developmentSha256"))):
             raise ValueError("Connected Mini candidate lost its exact evaluated private custody")
-        if explicit:
+        if practice:
+            if (set(learner) != {"format", "version", "prepared", "training", "ownerChange"}
+                    or type(learner["version"]) is not int or learner["version"] != 1
+                    or depth_additions is not None or expert_additions is not None or router_additions is not None
+                    or manifest["practiceManifestSha256"] != manifest["captureSha256"]
+                    or type(learner["prepared"]) is not dict or learner["prepared"].get("manifestSha256") != manifest["captureSha256"]
+                    or type(learner["ownerChange"]) is not dict):
+                raise ValueError("Connected Mini practice cannot borrow ordinary Evolution or change architecture")
+            if not rollback:
+                from .autonomous_practice import require_practice_geometry_independence
+
+                require_practice_geometry_independence(learner["prepared"], registered_geometry, payer, cancelled=cancelled)
+            depth, experts, router = None, {}, None
+        elif explicit:
             _verify_explicit_learner(learner, manifest, original)
             depth = _checked_candidate_depth(engine, original, proposed, descriptor, depth_additions, payer, cancelled) if depth_additions is not None else None
             experts = _checked_candidate_experts(engine, original, proposed, descriptor, learner, payer, cancelled) if expert_additions is not None else {}
@@ -559,7 +585,7 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
         if len({row["path"] for row in files}) != len(files) or files != manifest["files"]:
             raise ValueError("Connected Mini candidate missed an exact prepared model role")
         expected = {Path(_MANIFEST), Path(_PROPOSED), Path(_EVALUATION), Path(_LEARNER), *(Path(_FILES) / row["path"] for row in files)}
-        watched = _files_in(folder, device, expected)
+        watched = _files_in(folder, device, expected, private_practice=practice)
         _verify_regional_overlays(roles, descriptor, proposed["selectedRegions"], payer, cancelled)
         if _regional_file(roles, bank["path"], payer, cancelled) != {key: bank[key] for key in ("path", "bytes", "sha256")}:
             raise ValueError("Connected Mini candidate selected a changed link bank")
@@ -570,6 +596,7 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
         parameter.update(descriptor["sha256"].encode("ascii"))
         original_parameter = parameter.copy()
         order = [("links", bank, BANK), *((f"mini-region-{index}", row["core"], HOST) for index, row in enumerate(proposed["selectedRegions"]))]
+        before_seals, after_seals = {}, {}
         for slot, (group, (scope, row, format_name)) in enumerate(zip(groups, order, strict=True)):
             if (type(group) is not dict or set(group) != {"scope", "path", "planSha256", "owners"}
                     or group["scope"] != scope or group["path"] != row["path"] or type(group["owners"]) is not list
@@ -587,6 +614,8 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
             owners = _verify_streams(roles, row, group["owners"], payer, cancelled,
                 format_name=format_name, plan=plan, original_controls=controls, depth_role=depth[1] if depth_here else None,
                 expert_role=experts_here[1] if experts_here is not None else None, router_role=router[1] if router_here else None)
+            if practice:
+                before_seals[scope], after_seals[scope] = previous, owners
             if (owner_additions and (not previous.keys() < owners.keys() or len(owners.keys() - previous.keys()) != owner_additions)
                     or not owner_additions and owners.keys() != previous.keys() or explicit and scope == "links" and owners != previous):
                 raise ValueError("Connected Mini candidate cannot add or discard native learned owners")
@@ -605,7 +634,33 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
         for index in range(len(descriptor["regions"])):
             if _activity_sha(engine, descriptor, original, index, payer, cancelled) != _activity_sha(roles, descriptor, proposed, index, payer, cancelled):
                 raise ValueError("Connected Mini candidate cannot modify the original selected liquid state")
-        if _files_in(folder, device, expected) != watched:
+        if practice:
+            from .mini_connected_application import _STAGE
+            from .mini_connected_practice_proof import (retained_practice_layouts, verify_practice_checkpoint_role,
+                verify_practice_owner_change, verify_practice_task_result)
+
+            region_index = learner["ownerChange"].get("selectedRegion")
+            change = verify_practice_owner_change(region_index, before_seals, after_seals)
+            if change != learner["ownerChange"] or not {"practiceOriginal", "practiceCandidate"} <= evaluation.keys():
+                raise ValueError("Connected Mini practice lost its evaluated native decision update")
+            region = descriptor["regions"][region_index]
+            layouts = retained_practice_layouts(engine, region, payer)
+            original_path = (original["selectedRegions"][region_index]["core"]["path"] if original.get("selectedRegions")
+                else _STAGE + "/" + region["path"] + "/state/" + region["roles"]["core"]["path"])
+            plan_sha = groups[region_index + 1]["planSha256"]
+            scope = f"mini-region-{region_index}"
+            verify_practice_checkpoint_role(engine / original_path, layouts, before_seals[scope], plan_sha, payer, cancelled)
+            verify_practice_checkpoint_role(roles / proposed["selectedRegions"][region_index]["core"]["path"], layouts,
+                after_seals[scope], plan_sha, payer, cancelled)
+            _proof, attempts = verify_practice_task_result(folder, learner["prepared"], learner["training"],
+                evaluation["practiceOriginal"], evaluation["practiceCandidate"], owner_change=change, selected_layouts=layouts,
+                parent_parameter_sha256=manifest["originalParameterSha256"], candidate_parameter_sha256=manifest["candidateParameterSha256"],
+                policy=payer, cancelled=cancelled)
+            if {entry.name for entry in (folder / "practice").iterdir()} != {Path(path).name for path in attempts}:
+                raise ValueError("Connected Mini practice candidate has unreviewed private attempts")
+        elif "practiceOriginal" in evaluation or "practiceCandidate" in evaluation:
+            raise ValueError("Connected Mini non-practice candidate cannot claim unverified task results")
+        if _files_in(folder, device, expected, private_practice=practice) != watched:
             raise ValueError("Connected Mini candidate changed during its exact cold-stage verification")
         return manifest, proposed_sha
 
@@ -635,7 +690,8 @@ def read_mini_connected_nap_candidate(storage, brain_id, candidate_id, expected_
         with _open_nap_evidence(storage, brain_id, policy, expected_root_sha256=root_sha, cancelled=cancelled) as registered:
             if registered is None:
                 raise ValueError("Connected Mini candidate needs exact registered evaluation data")
-            manifest, prospective = _read_nap_candidate(engine, original, descriptor, folder, expected_manifest_sha256, policy, cancelled)
+            manifest, prospective = _read_nap_candidate(engine, original, descriptor, folder, expected_manifest_sha256,
+                policy, cancelled, registered_geometry=registered.geometry)
             if (manifest["originalRootSha256"] != root_sha or manifest["benchmarkSha256"] != registered.geometry["benchmarkSha256"]
                     or manifest["developmentSha256"] != registered.development["developmentSha256"]):
                 raise ValueError("Connected Mini candidate predates its current source Root or protected data")
@@ -726,7 +782,8 @@ def stage_mini_connected_nap_candidate(learner, evaluation):
     return candidate
 
 
-def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, depth_growth=None, expert_growth=None, router_growth=None):
+def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, depth_growth=None, expert_growth=None, router_growth=None,
+                                            private_practice_folder=None):
     """Seal an evaluated non-Nap learner in the same guarded cold Root cohort."""
     from .mini_connected_application import _BANKS_DIR, _save_regional_overlays, _validate_root
     from .mini_connected_link_checkpoint import save_mini_connected_links
@@ -737,8 +794,12 @@ def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, de
     descriptor = lifetime.require_parent(verify_parameters=True)
     brain, mount, checkpoint, cortex = lifetime.brain, lifetime.mount, lifetime.checkpoint, lifetime.cortex
     policy, stopped = brain.resource_policy, lifetime.stopped
+    practice = learner.get("format") == _PRACTICE_LEARNER
+    if practice != (private_practice_folder is not None) or practice and any(
+            role is not None for role in (depth_growth, expert_growth, router_growth)):
+        raise ValueError("Connected Mini practice needs its own unchanged private evidence cohort")
     _require_positive_geometry(evaluation["original"], evaluation["teacher"], evaluation["statistics"])
-    new_sha = learner["candidate_parameter_sha256"]
+    new_sha = learner["training"]["practice"]["finalParameterSha256"] if practice else learner["candidate_parameter_sha256"]
     if lifetime.candidate_stage_attempted or cortex.learned_checksum() != new_sha or new_sha == lifetime.before:
         raise ValueError("Connected Mini Evolution staging requires the original distinct evaluated detached owner")
     original = mount.checkpoint.selected_root
@@ -756,9 +817,19 @@ def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, de
         policy.require_disk(0, "Connected Mini explicit candidate original Primary storage")
         bucket.mkdir(mode=0o700, exist_ok=True)
         _directory(bucket, device)
-        identifier = uuid.uuid4().hex
-        folder = bucket / identifier
-        folder.mkdir(mode=0o700)
+        if practice:
+            folder = Path(private_practice_folder)
+            identifier = folder.name
+            if folder.parent != bucket or _ID.fullmatch(identifier) is None:
+                raise ValueError("Connected Mini practice cannot stage another owner's private tasks")
+            _directory(folder, device)
+            if {member.name for member in folder.iterdir()} != {"practice"}:
+                raise ValueError("Connected Mini practice stage may contain only completed private task evidence")
+            _directory(folder / "practice", device)
+        else:
+            identifier = uuid.uuid4().hex
+            folder = bucket / identifier
+            folder.mkdir(mode=0o700)
         _directory(folder, device)
         roles = folder / _FILES
         roles.mkdir(mode=0o700)
@@ -786,7 +857,8 @@ def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, de
             "brainId": brain.brain_id, "operationId": lifetime.operation_id, "architectureSha256": descriptor["sha256"],
             "learnerSha256": learner_sha, "originalRootSha256": lifetime.root_sha256, "prospectiveRootSha256": prospective,
             "originalParameterSha256": lifetime.before, "candidateParameterSha256": new_sha, "evaluationSha256": evaluation_sha,
-            "captureSha256": learner["source_sha256"], "benchmarkSha256": evaluation["benchmark_sha256"],
+            "captureSha256": learner["prepared"]["manifestSha256"] if practice else learner["source_sha256"],
+            "benchmarkSha256": evaluation["benchmark_sha256"],
             "developmentSha256": evaluation["development_sha256"], "files": _file_receipts(proposed),
             "ownerStreams": groups, "promotionAuthorized": False}
         if depth_growth is not None:
@@ -795,7 +867,10 @@ def stage_mini_connected_explicit_candidate(lifetime, evaluation, learner, *, de
             manifest["expertAdditions"] = learner["expert_additions"]
         if router_growth is not None:
             manifest["routerAdditions"] = learner["router_additions"]
-        _verify_explicit_learner(learner, manifest, original)
+        if practice:
+            manifest["practiceManifestSha256"] = manifest["captureSha256"]
+        if not practice:
+            _verify_explicit_learner(learner, manifest, original)
         _check(stopped)
         artifact_sha = _write_json(folder / _MANIFEST, manifest, policy)
         return read_mini_connected_nap_candidate(mount.request.storage, brain.brain_id, identifier, artifact_sha, policy, cancelled=stopped)

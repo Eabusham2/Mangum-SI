@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LinkedVaultSync, type LinkedVaultSyncOptions } from "../src/main/linkedVaultSync";
 import { LinkedObsidianVaultService } from "../src/main/linkedObsidianVault";
+import { UnlearningSourceFenceStore } from "../src/main/unlearningSourceFenceStore";
 import type { BrainDocument } from "../src/shared/types";
 
 const id = "inert-linked-vault-brain";
@@ -23,7 +24,7 @@ function deferred() {
   return { promise, release };
 }
 
-function fixture() {
+function fixture(textPolicy?: UnlearningSourceFenceStore) {
   const state = { loaded: true, permission: "auto", enabled: true, eligible: true, linked: true, autoSync: true,
     access: "private-link-access-epoch-1", sourceId: hash("stable-private-vault-identity"), revision: 1 };
   const notes = new Map([["Projects.md", "A saved note\n"]]);
@@ -45,12 +46,55 @@ function fixture() {
     return { source: { contentHash: hash(experience.content) } };
   });
   const admitMemory = vi.fn(async (_bytes: number, _purpose: string, _retained?: number) => undefined);
-  const options: LinkedVaultSyncOptions = { requireLoaded, authorize, status, accessRevision, read, learn, resources: { admitMemory } };
+  const options: LinkedVaultSyncOptions = { requireLoaded, authorize, status, accessRevision, read, learn, resources: { admitMemory },
+    automaticTextMatcher: async (brainId: string) => textPolicy ? textPolicy.automaticTextSourceMatcher(brainId) : () => true };
   const sync = new LinkedVaultSync(options);
   return { state, notes, requireLoaded, authorize, status, accessRevision, snapshot, read, learn, commits, admitMemory, options, sync };
 }
 
 describe("event-driven linked vault synchronization (inert services)", () => {
+  async function forget(store: UnlearningSourceFenceStore, text: string, pending?: Awaited<ReturnType<UnlearningSourceFenceStore["begin"]>>) {
+    const begun = pending ?? await store.begin(id, "forget-vault-fixture");
+    const selected = await store.commitSelection(begun, [{ store: "host-message", id: "message:fixture", logicalId: "message:fixture",
+      sha256: hash("original stored payload"), replacementSha256: hash("cleaned stored payload"),
+      spans: [{ start: 0, end: [...text].length, textSha256: hash(text) }] }], {},
+    { chatConsent: "accepted", unknownReplayState: "unresolved" });
+    await store.markHostClean(selected); await store.markNativeClean(selected);
+  }
+
+  it("skips exact forgotten notes and copied spans inside other prose without blocking unrelated updates", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-vault-forgotten-text-")); temporaryRoots.push(root);
+    const store = new UnlearningSourceFenceStore(join(root, "fence"));
+    const omitted = "Private fixture content 🌱";
+    const f = fixture(store); actualSyncs.push(f.sync);
+    f.notes.set("Renamed.md", omitted);
+    f.notes.set("Surrounded.md", `# Notebook\r\n  ${omitted}  \r\nother text\r\n`);
+    f.notes.set("Embedded.md", `🌕 An inline quotation: **${omitted}**; unrelated surrounding material.`);
+    f.notes.set("NearMatch.md", `With a different final character: **${omitted.replace("🌱", "🌿")}**.`);
+    const pending = await store.begin(id, "forget-vault-fixture");
+    f.sync.onChanged(id); await f.sync.settle(id);
+    expect(f.read).not.toHaveBeenCalled(); expect(f.sync.isPending(id)).toBe(true);
+    await forget(store, omitted, pending);
+    f.sync.onChanged(id); await f.sync.settle(id);
+    expect(f.read.mock.calls.map(call => call[1])).not.toContain("Renamed.md");
+    expect(f.commits.mock.calls.map(call => JSON.parse(call[0]).path)).toEqual(["Projects.md", "NearMatch.md"]);
+    expect(f.sync.isPending(id)).toBe(false);
+  });
+
+  it("rechecks Forgetting when a changed note actually reaches the neural writer", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-vault-forgotten-writer-")); temporaryRoots.push(root);
+    const store = new UnlearningSourceFenceStore(join(root, "fence"));
+    const f = fixture(store), entered = deferred(), release = deferred(); actualSyncs.push(f.sync);
+    f.notes.set("Another.md", "This other note is safe.");
+    const original = f.learn.getMockImplementation()!;
+    f.learn.mockImplementationOnce(async (...args) => { entered.release(); await release.promise; return original(...args); });
+    f.sync.onChanged(id); await entered.promise;
+    await forget(store, "A saved note");
+    release.release(); await f.sync.settle(id);
+    expect(f.commits.mock.calls.map(call => JSON.parse(call[0]).path)).toEqual(["Another.md"]);
+    expect(f.sync.isPending(id)).toBe(false);
+  });
+
   it("keeps per-brain access intact while global auto-sync pauses and resumes pending learning", async () => {
     const f = fixture(), entered = deferred(), gate = deferred();
     const original = f.learn.getMockImplementation()!;

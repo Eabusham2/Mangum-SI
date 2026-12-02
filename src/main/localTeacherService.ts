@@ -19,12 +19,14 @@ import { registerLocalTeacherBoundary, requireLocalTeacherMutation } from "./loc
 import { recoverLocalTeacherSeals } from "./localTeacherRecovery";
 
 interface Permission { level: ToolPermissionLevel; revision: string }
-interface Grant { brainId: string; teacherId: string; runtimeSha256: string; modelSha256: string; permissionRevision: string }
+interface Grant { brainId: string; teacherId: string; runtimeSha256: string; modelSha256: string; permissionRevision: string;
+  omitInternalTimings: boolean; canDisableCpuWaitPolling: boolean }
 interface Active { brainId: string; jobId: string; controller: AbortController; custody: AbortController; startedChild: boolean;
   desired?: "paused" | "stopped"; operation: Promise<void> }
 export interface LocalTeacherServiceOptions {
   brainDirectory(brainId: string): Promise<string>;
   currentPermission(brainId: string): Promise<Permission>;
+  readAccelerationEnabled?(): Promise<boolean>;
   /** Main-owned dialogs. Selection expressly permits a bounded --help invocation. */
   selectFiles(request: LocalTeacherSelectRequest): Promise<{ runtimePath: string; modelPath: string } | null>;
   requireLoaded(brainId: string): void | Promise<void>;
@@ -140,7 +142,8 @@ export class LocalTeacherService {
       const row: StoredLocalTeacherSelection = { selection, runtime, model, requestId, requestSha256: localTeacherHash(localTeacherCanonical({ runner: request.runner,
         runtimeSha256: runtime.sha256, modelSha256: model.sha256, licenseDeclaration: request.licenseDeclaration ?? null })) };
       if (existing) store.reapproveSelection(row); else store.putSelection(row);
-      await requireSelected(); this.grants.set(this.key(brainId, id), { brainId, teacherId: id, runtimeSha256: runtime.sha256, modelSha256: model.sha256, permissionRevision: permission.revision });
+      await requireSelected(); this.grants.set(this.key(brainId, id), { brainId, teacherId: id, runtimeSha256: runtime.sha256, modelSha256: model.sha256,
+        permissionRevision: permission.revision, omitInternalTimings: flags.omitInternalTimings, canDisableCpuWaitPolling: flags.canDisableCpuWaitPolling });
       this.publish({ brainId, requestId, phase: "complete", bytes: model.bytes, totalBytes: model.bytes }); return { ...selection, currentHostAuthorized: true };
     } catch (error) { this.publish({ brainId, requestId, phase: signal.aborted ? "cancelled" : "failed", bytes: 0, totalBytes: 0, error: failure(error) }); throw error; }
     finally { this.selectionsInFlight.delete(key); this.selectionSettled.delete(key); selectionDone(); }
@@ -213,11 +216,21 @@ export class LocalTeacherService {
             let session: Awaited<ReturnType<typeof openLocalTeacherServer>> | undefined;
             try {
               runSignal.throwIfAborted(); active.startedChild = true;
-              if (row.selection.runner === "llama-server") session = await openLocalTeacherServer({ brainId: job.brainId, root: store.root, sessionId, executable: row.runtime.path, modelPath: row.model.path,
-                generation: job.generation, signal: runSignal, requireCurrent: authority, verifyTcpOwner: verifyLocalTeacherTcpOwner,
-                reserveLogWrite: bytes => this.options.reserveWrite(store.root, bytes),
-                checkResources: async (pids, extra = 0) => { await this.resourceCheck(job.brainId, pids); if (extra) await this.options.checkMetadata(job.brainId, extra, pids); },
-                onPhase: phase => this.emit(store.update(job.id, { phase })) });
+              if (row.selection.runner === "llama-server") {
+                // Snapshot once for the session. Host stream framing does not
+                // depend on which optional flags this exact child supports.
+                const acceleratedFraming = await Promise.resolve().then(() => this.options.readAccelerationEnabled?.())
+                  .then(enabled => enabled === true, () => false);
+                runSignal.throwIfAborted();
+                const grant = this.grants.get(this.key(job.brainId, job.teacherId));
+                session = await openLocalTeacherServer({ brainId: job.brainId, root: store.root, sessionId, executable: row.runtime.path, modelPath: row.model.path,
+                  generation: job.generation, acceleratedFraming, omitInternalTimings: acceleratedFraming && grant?.omitInternalTimings === true,
+                  disableCpuWaitPolling: !acceleratedFraming && grant?.canDisableCpuWaitPolling === true,
+                  signal: runSignal, requireCurrent: authority, verifyTcpOwner: verifyLocalTeacherTcpOwner,
+                  reserveLogWrite: bytes => this.options.reserveWrite(store.root, bytes),
+                  checkResources: async (pids, extra = 0) => { await this.resourceCheck(job.brainId, pids); if (extra) await this.options.checkMetadata(job.brainId, extra, pids); },
+                  onPhase: phase => this.emit(store.update(job.id, { phase })) });
+              }
               for (let index = 0; index < job.promptCount; index++) {
                 runSignal.throwIfAborted(); const item = store.item(job.id, index);
                 if (["generated", "learning", "complete"].includes(item.state)) { if (!store.hasSealedReceipt(job.id, item)) throw new Error("Generated source lacks its dependency-custody seal."); continue; }

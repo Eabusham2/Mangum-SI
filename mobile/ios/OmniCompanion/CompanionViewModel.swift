@@ -24,6 +24,7 @@ final class CompanionViewModel: ObservableObject {
             }
             liveObservation.stop()
             voiceConversation.stop()
+            resetResumeReview()
             bestWork = nil
             bestWorkTarget = -1
             questionList = []
@@ -33,6 +34,7 @@ final class CompanionViewModel: ObservableObject {
             showingInstanceControls = false
             isCheckingInstance = false
             brainMapPage = nil
+            brainMapPageError = nil
             showingBrainMap = false
             isCheckingMap = false
             recoveryPoints = nil
@@ -47,12 +49,8 @@ final class CompanionViewModel: ObservableObject {
             agentMergeReview = nil
             agentRequestID = UUID()
             clearBackupExport()
-            resources = nil
-            isReviewingResources = false
-            resourcesError = nil
-            accelerators = nil
-            isReviewingAccelerators = false
-            acceleratorError = nil
+            clearResourceSettings()
+            clearAccelerators()
             clearBrainSettings()
             clearGeneratedGallery()
             openedToolReview = nil
@@ -69,6 +67,9 @@ final class CompanionViewModel: ObservableObject {
     @Published private(set) var status = "Pair this device to the same persistent brain in Studio."
     @Published private(set) var isChatting = false
     @Published private(set) var isCheckingResume = false
+    @Published private(set) var resumeFileReview: SavedTurnFileReview?
+    @Published private(set) var resumeFileReviewNotice: String?
+    private var resumeReviewTask: Task<Void, Never>?
     @Published private(set) var bestWork: BestWorkProgress?
     @Published var bestWorkTarget = -1
     @Published private(set) var isSteering = false
@@ -83,6 +84,7 @@ final class CompanionViewModel: ObservableObject {
     @Published var showingInstanceControls = false
     @Published private(set) var isCheckingInstance = false
     @Published private(set) var brainMapPage: MobileBrainMapPage?
+    @Published private(set) var brainMapPageError: String?
     @Published var showingBrainMap = false
     @Published private(set) var isCheckingMap = false
     @Published private(set) var draftTaskFiles: [MobileTaskFile] = []
@@ -97,10 +99,15 @@ final class CompanionViewModel: ObservableObject {
     @Published private(set) var agentStatus: String?
     @Published private(set) var resources: MobileResourceSettings?
     @Published private(set) var isReviewingResources = false
+    @Published private(set) var isRequestingSpillDrives = false
     @Published private(set) var resourcesError: String?
+    private(set) var resourcesReviewID = UUID()
+    private var resourceReviewTask: Task<Void, Never>?
     @Published private(set) var accelerators: MobileAcceleratorSettings?
     @Published private(set) var isReviewingAccelerators = false
     @Published private(set) var acceleratorError: String?
+    @Published private(set) var acceleratorReviewID = UUID()
+    private var acceleratorReviewTask: Task<Void, Never>?
     @Published private(set) var brainSettings: MobileBrainSettings?
     @Published private(set) var isReviewingBrainSettings = false
     @Published private(set) var brainSettingsError: String?
@@ -141,6 +148,48 @@ final class CompanionViewModel: ObservableObject {
         static let token = "mobile-gateway-token"
     }
 
+    private struct VoiceTurn {
+        let id: String
+        let ticket: UUID
+        var result: String?
+        var generationEnded = false
+        private var sawTerminal = false
+        private var sawNativeStop = false
+        private var blocked = false
+
+        init(id: String, ticket: UUID) { self.id = id; self.ticket = ticket }
+
+        var mayContinue: Bool { sawTerminal && !blocked && (sawNativeStop || result != nil) }
+        var mayFinishWaitingSpeech: Bool { !blocked && (!sawTerminal || mayContinue) }
+
+        mutating func observe(_ frame: ChatFrame) {
+            guard !sawTerminal else { blocked = true; return }
+            sawTerminal = frame.isTerminal
+            if sawTerminal { generationEnded = true }
+            switch frame {
+            case .result(let text): result = text
+            case .replyCommitted, .phase: generationEnded = true
+            case .state(let state, let detail):
+                switch state {
+                // Only the separate, correlated native receipt confirms Stop.
+                // The gateway can subsequently frame that unwind as an error.
+                case "stopped":
+                    generationEnded = true
+                    if detail == nil { sawNativeStop = true } else { blocked = true }
+                case "failed", "cancelled", "suspended", "detached", "steered":
+                    generationEnded = true; blocked = true
+                case "complete", "no-reply": generationEnded = true
+                default: break
+                }
+            case .toolReview(_, let pending, let label) where pending || label == "Approval needed in Studio":
+                generationEnded = true; blocked = true
+            case .activity(let label) where label == "Approval needed in Studio" || label == "Answer needed in Studio":
+                generationEnded = true; blocked = true
+            default: break
+            }
+        }
+    }
+
     private let defaults: UserDefaults
     private let usesPersistentPairing: Bool
     private var client: (any CompanionGateway)?
@@ -159,7 +208,7 @@ final class CompanionViewModel: ObservableObject {
     private var activeTurnBrainID: String?
     private var activeBrainMessageID: String?
     private var activeChatTask: Task<Void, Never>?
-    private var activeVoiceTurn: (id: String, ticket: UUID, result: String?)?
+    private var activeVoiceTurn: VoiceTurn?
     private var activeLearningTask: Task<Void, Never>?
     private var turnFailure: String?
     private var turnStatus: String?
@@ -221,10 +270,12 @@ final class CompanionViewModel: ObservableObject {
         else { checkPairing = nil }
         voiceConversation.start(audio: audio, allowSpokenInterrupt: allowSpokenInterrupt, checkPairing: checkPairing, accessLost: { [weak self] error in
             if (error as? GatewayError)?.status == 401 { self?.handle(error) }
+        }, requestSpokenStop: { [weak self] ticket in
+            self?.stopForSpokenInterruption(ticket: ticket, target: target) == true
         }) { [weak self] text, ticket in
             guard let self, self.readyVoiceTarget == target else { return false }
             self.startChat(text, voiceTicket: ticket)
-            return true
+            return self.activeVoiceTurn?.ticket == ticket
         }
     }
 
@@ -314,14 +365,13 @@ final class CompanionViewModel: ObservableObject {
         buildMaterials = []
         isPreparingBuildFiles = false
         draftTaskFiles = []
-        accelerators = nil
-        isReviewingAccelerators = false
-        acceleratorError = nil
+        clearResourceSettings()
+        clearAccelerators()
         clearBrainSettings()
         clearGeneratedGallery()
         isAttaching = false
         isChatting = false
-        isCheckingResume = false
+        resetResumeReview()
         bestWork = nil
         isSteering = false
         pendingToolReviews = []
@@ -355,7 +405,7 @@ final class CompanionViewModel: ObservableObject {
     }
 
     func sendOrQueue() {
-        guard !isAttaching else { return }
+        guard !isAttaching, !isCheckingResume else { return }
         let input = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty, !isStopping else { return }
         guard client != nil, selectedBrain?.readiness == "ready" else {
@@ -376,19 +426,68 @@ final class CompanionViewModel: ObservableObject {
         guard !isChatting, !isLearning, !isCheckingResume, let client, let brain = selectedBrain,
               brain.readiness == "ready" else { return }
         voiceConversation.stop()
+        resumeFileReview = nil
+        resumeFileReviewNotice = nil
         let revision = sessionRevision
         isCheckingResume = true
-        Task {
-            defer { if revision == sessionRevision { isCheckingResume = false } }
+        resumeReviewTask = Task {
+            defer { if revision == sessionRevision && !Task.isCancelled { isCheckingResume = false; resumeReviewTask = nil } }
             do {
                 let saved = try await client.savedTurn(brainID: brain.id)
-                guard revision == sessionRevision, selectedBrainID == brain.id, !isChatting, !isLearning else { return }
-                guard let saved else { status = "No detached saved reply is ready to resume."; return }
-                startChat("", resuming: saved)
+                guard !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id, !isChatting, !isLearning else { return }
+                switch saved {
+                case .none: showResumeReviewNotice("No detached saved reply is ready to resume.")
+                case .ready(let turn): startChat("", resuming: turn)
+                case .fileReview(let review): resumeFileReview = review
+                }
             } catch {
-                if revision == sessionRevision, selectedBrainID == brain.id { handle(error) }
+                if !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id {
+                    handle(error)
+                    if isPaired { resumeFileReviewNotice = status }
+                }
             }
         }
+    }
+
+    func dismissResumeFileReview() {
+        resumeFileReview = nil
+        showResumeReviewNotice("The saved reply is still paused.")
+    }
+
+    func requestResumeFileReview(_ review: SavedTurnFileReview) {
+        guard resumeFileReview == review, !isCheckingResume, !isChatting, !isLearning,
+              let client, let brain = selectedBrain else { return }
+        resumeFileReview = nil
+        isCheckingResume = true
+        showResumeReviewNotice("Waiting for the retained-file review in Studio…")
+        let revision = sessionRevision
+        resumeReviewTask = Task {
+            defer { if revision == sessionRevision && !Task.isCancelled { isCheckingResume = false; resumeReviewTask = nil } }
+            do {
+                let approved = try await client.requestSavedTurnFileReview(brainID: brain.id, reviewID: review.id)
+                guard !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id else { return }
+                showResumeReviewNotice(approved ? "Studio approved the retained files. Choose Resume saved reply to continue."
+                    : "Studio did not approve the retained files. The saved reply is still paused.")
+            } catch {
+                if !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id {
+                    handle(error)
+                    if isPaired { resumeFileReviewNotice = status }
+                }
+            }
+        }
+    }
+
+    private func resetResumeReview() {
+        resumeReviewTask?.cancel()
+        resumeReviewTask = nil
+        resumeFileReview = nil
+        resumeFileReviewNotice = nil
+        isCheckingResume = false
+    }
+
+    private func showResumeReviewNotice(_ message: String) {
+        resumeFileReviewNotice = message
+        status = message
     }
 
     func pauseTurn() {
@@ -411,11 +510,30 @@ final class CompanionViewModel: ObservableObject {
     func stopTurn() {
         guard !isStopping, let client, let brainID = activeTurnBrainID, let turnID = activeTurnID else { return }
         voiceConversation.stop()
-        let revision = sessionRevision, replacement = warmingTurnID
+        requestTurnStop(client: client, brainID: brainID, turnID: turnID, replacement: warmingTurnID)
+    }
+
+    private func stopForSpokenInterruption(ticket: UUID, target: CompanionCaptureTarget) -> Bool {
+        guard isPaired, isChatting, !isStopping, !stopRequested, !isPausing, !isWarmingSteer, queuedMessages.isEmpty,
+              target.sessionRevision == sessionRevision, target.brainID == selectedBrainID, target.brainID == activeTurnBrainID,
+              let client, let turn = activeVoiceTurn, turn.id == activeTurnID, turn.ticket == ticket,
+              !turn.generationEnded, voiceConversation.isWaiting(ticket: ticket) else { return false }
+        requestTurnStop(client: client, brainID: target.brainID, turnID: turn.id, voiceTicket: ticket)
+        return true
+    }
+
+    private func requestTurnStop(client: any CompanionGateway, brainID: String, turnID: String, replacement: String? = nil,
+        voiceTicket: UUID? = nil) {
+        let revision = sessionRevision
         isStopping = true
         stopRequested = true
         status = "Stopping this turn…"
         Task {
+            if let voiceTicket {
+                guard revision == sessionRevision, activeTurnID == turnID, activeTurnBrainID == brainID,
+                      activeVoiceTurn?.ticket == voiceTicket, activeVoiceTurn?.generationEnded == false,
+                      voiceConversation.isWaiting(ticket: voiceTicket) else { return }
+            }
             do {
                 if let replacement { _ = try? await client.cancel(brainID: brainID, turnID: replacement) }
                 let requested = try await client.cancel(brainID: brainID, turnID: turnID)
@@ -584,72 +702,159 @@ final class CompanionViewModel: ObservableObject {
 
     func openBrainMap() { readBrainMap(regionID: nil, cursor: nil) }
 
-    func readBrainMap(regionID: String?, cursor: String? = nil) {
+    func routerActivityGateway(brainID: String) -> (any MobileRouterActivityGateway)? {
+        guard isPaired, selectedBrainID == brainID, selectedBrain?.readiness == "ready" else { return nil }
+        return client as? any MobileRouterActivityGateway
+    }
+
+    func readBrainMap(regionID: String?, cursor: String? = nil, view: String? = nil, moduleID: String? = nil, row: Int? = nil,
+                      ownerID: String? = nil, subjectID: String? = nil) {
         guard !isCheckingMap, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
         let session = sessionRevision
         isCheckingMap = true
+        brainMapPageError = nil
         Task {
             defer { if session == sessionRevision, selectedBrainID == brain.id { isCheckingMap = false } }
             do {
-                let next = try await client.brainMap(brainID: brain.id, regionID: regionID, cursor: cursor)
+                let next = try await client.brainMap(brainID: brain.id, regionID: regionID, cursor: cursor, view: view,
+                    moduleID: moduleID, row: row, ownerID: ownerID, subjectID: subjectID)
                 guard session == sessionRevision, selectedBrainID == brain.id else { return }
-                if cursor != nil, let previous = brainMapPage, previous.regionId == next.regionId {
+                if cursor != nil, let previous = brainMapPage, previous.regionId == next.regionId,
+                   previous.view == next.view, previous.moduleId == next.moduleId, previous.row == next.row,
+                   previous.ownerId == next.ownerId, previous.subjectId == next.subjectId {
                     var ids = Set(previous.records.map(\.id))
                     brainMapPage = MobileBrainMapPage(schemaVersion: next.schemaVersion, regionId: next.regionId,
                         available: next.available, reason: next.reason,
-                        records: previous.records + next.records.filter { ids.insert($0.id).inserted }, nextCursor: next.nextCursor)
+                        records: previous.records + next.records.filter { ids.insert($0.id).inserted }, nextCursor: next.nextCursor,
+                        view: next.view, moduleId: next.moduleId, row: next.row, moduleRows: next.moduleRows, ownerId: next.ownerId,
+                        subjectId: next.subjectId, graph: next.graph)
                 } else { brainMapPage = next }
                 showingBrainMap = true
             } catch {
-                if session == sessionRevision, selectedBrainID == brain.id { showingBrainMap = false; handle(error) }
+                guard session == sessionRevision, selectedBrainID == brain.id else { return }
+                if view == "combined", cursor != nil, brainMapPage?.view == view, (error as? GatewayError)?.status != 401 {
+                    brainMapPageError = Self.friendly(error)
+                } else {
+                    showingBrainMap = false
+                    handle(error)
+                }
             }
         }
     }
 
-    func refreshResources(mode: String? = nil, percent: Int? = nil, context: Int? = nil) {
-        guard !isReviewingResources, let client, let brain = selectedBrain, brain.readiness == "ready" else { return }
-        let revision = sessionRevision, existing = resources
-        if mode != nil && existing == nil { return }
-        isReviewingResources = true
+    private func clearResourceSettings() {
+        resourcesReviewID = UUID()
+        resourceReviewTask?.cancel()
+        resourceReviewTask = nil
+        resources = nil
+        isReviewingResources = false
+        isRequestingSpillDrives = false
         resourcesError = nil
-        Task {
-            defer { if revision == sessionRevision, selectedBrainID == brain.id { isReviewingResources = false } }
+    }
+
+    func refreshResources(brainID: String, reviewedID: UUID? = nil, mode: String? = nil, percent: Int? = nil,
+                          context: Int? = nil, confirmedRamAutoIncrease: Bool? = nil, storage: MobileStorageBudget? = nil,
+                          requestSpillDrives: Bool = false) {
+        let storageOperation = storage != nil || requestSpillDrives
+        guard !isReviewingResources, let client, let brain = selectedBrain, brain.id == brainID,
+              brain.readiness == "ready" else { return }
+        if storageOperation && (mode != nil || percent != nil || context != nil || confirmedRamAutoIncrease != nil ||
+            storage != nil && requestSpillDrives) { return }
+        let revision = sessionRevision, requestID = UUID(), existing = resources
+        if (mode != nil || storageOperation) && (existing == nil || reviewedID != resourcesReviewID) {
+            resourcesError = "Refresh and review the current Studio settings before applying."
+            return
+        }
+        if storageOperation && (isChatting || isLearning || (requestSpillDrives ? existing?.canRequestSpillDrives != true : existing?.storage == nil)) {
+            resourcesError = "Finish the current work and review this brain’s storage budget again."
+            return
+        }
+        resourcesReviewID = requestID
+        isReviewingResources = true
+        isRequestingSpillDrives = requestSpillDrives
+        resourcesError = nil
+        resourceReviewTask = Task {
+            let current = { self.sessionRevision == revision && self.selectedBrainID == brainID && self.resourcesReviewID == requestID }
+            defer {
+                if current() { resourceReviewTask = nil; isReviewingResources = false; isRequestingSpillDrives = false }
+            }
             do {
-                let result = try await client.resourceSettings(brainID: brain.id, reviewed: mode == nil ? nil : existing,
-                    mode: mode, percent: percent, context: context)
-                guard revision == sessionRevision, selectedBrainID == brain.id else { return }
+                guard current() else { return }
+                let result: MobileResourceSettings
+                if requestSpillDrives {
+                    guard let existing else { return }
+                    result = try await client.requestSpillDrives(brainID: brainID, reviewed: existing)
+                } else if let storage {
+                    guard let existing else { return }
+                    result = try await client.updateStorageBudget(brainID: brainID, reviewed: existing, storage: storage)
+                } else {
+                    result = try await client.resourceSettings(brainID: brainID, reviewed: mode == nil ? nil : existing,
+                        mode: mode, percent: percent, context: context, confirmedRamAutoIncrease: confirmedRamAutoIncrease)
+                }
+                guard current() else { return }
                 resources = result
-                if mode != nil { status = "Resource settings saved on Studio." }
+                if requestSpillDrives { status = "Spill drives authorized on Studio." }
+                else if storage != nil { status = "Storage budget saved on Studio." }
+                else if mode != nil { status = "Resource settings saved on Studio." }
             } catch {
-                if revision == sessionRevision, selectedBrainID == brain.id { resourcesError = Self.friendly(error) }
+                if current() {
+                    resourcesError = Self.friendly(error)
+                    if requestSpillDrives { status = "No spill drives were confirmed." }
+                }
             }
         }
     }
 
     func inspectInstance() { refreshInstance(operation: nil, revision: nil) }
 
-    func refreshAccelerators(brainID: String, reviewedHash: String? = nil, allocation: MobileAcceleratorAllocation? = nil) {
+    private func clearAccelerators() {
+        acceleratorReviewID = UUID()
+        acceleratorReviewTask?.cancel()
+        acceleratorReviewTask = nil
+        accelerators = nil
+        isReviewingAccelerators = false
+        acceleratorError = nil
+    }
+
+    func refreshAccelerators(brainID: String, reviewedHash: String? = nil, allocation: MobileAcceleratorAllocation? = nil,
+                             reviewedID: UUID? = nil, regionalProjection: MobileRegionalProjectionChange? = nil) {
         guard !isReviewingAccelerators, let client, let brain = selectedBrain,
-              brain.id == brainID, brain.readiness == "ready" else { return }
+              brain.id == brainID, brain.readiness == "ready", allocation == nil || regionalProjection == nil else { return }
         let reviewed = accelerators
-        if allocation != nil {
-            guard !isChatting, !isLearning, let reviewed, reviewed.configSha256 == reviewedHash else {
+        if allocation != nil || regionalProjection != nil {
+            guard !isChatting, !isLearning, let reviewed, reviewed.configSha256 == reviewedHash,
+                  regionalProjection == nil || (reviewedID == acceleratorReviewID && reviewed.regionalProjection != nil) else {
                 acceleratorError = "Refresh and review the current Studio settings before applying."
                 return
             }
         }
-        let revision = sessionRevision
+        let revision = sessionRevision, requestID = UUID()
+        acceleratorReviewID = requestID
         isReviewingAccelerators = true
         acceleratorError = nil
-        Task {
-            defer { if revision == sessionRevision, selectedBrainID == brainID { isReviewingAccelerators = false } }
+        acceleratorReviewTask = Task {
+            let isCurrent = { self.sessionRevision == revision && self.selectedBrainID == brainID && self.acceleratorReviewID == requestID }
+            defer {
+                if isCurrent() {
+                    acceleratorReviewTask = nil
+                    isReviewingAccelerators = false
+                }
+            }
             do {
-                let current = try await client.acceleratorSettings(brainID: brainID, reviewed: reviewed, allocation: allocation)
-                guard revision == sessionRevision, selectedBrainID == brainID else { return }
-                accelerators = current
-                if allocation != nil { status = "Accelerator allocation saved on Studio." }
+                guard isCurrent() else { return }
+                let result: MobileAcceleratorSettings
+                if let regionalProjection {
+                    guard let reviewed else { return }
+                    result = try await client.updateRegionalProjection(brainID: brainID, reviewed: reviewed, change: regionalProjection)
+                } else {
+                    result = try await client.acceleratorSettings(brainID: brainID, reviewed: reviewed, allocation: allocation)
+                }
+                guard isCurrent() else { return }
+                accelerators = result
+                if regionalProjection != nil { status = "Mini regional projections saved on Studio." }
+                else if allocation != nil { status = "Accelerator allocation saved on Studio." }
             } catch {
-                if revision == sessionRevision, selectedBrainID == brainID { acceleratorError = Self.friendly(error) }
+                if isCurrent() { acceleratorError = Self.friendly(error) }
             }
         }
     }
@@ -709,8 +914,8 @@ final class CompanionViewModel: ObservableObject {
                 guard session == sessionRevision, request == brainSettingsRequest, selectedBrainID == brainID else { return }
                 brainSettings = saved
                 if let reviewed, saved.configSha256 != reviewed.configSha256 {
-                    resources = nil
-                    accelerators = nil
+                    clearResourceSettings()
+                    clearAccelerators()
                 }
                 if change != nil { status = "Brain setting saved on Studio." }
             } catch {
@@ -1124,7 +1329,7 @@ final class CompanionViewModel: ObservableObject {
     func reportImportError(_ error: Error) { status = Self.friendly(error) }
 
     func sendNextQueued() {
-        guard !isChatting, !queuedMessages.isEmpty, selectedBrain?.readiness == "ready", client != nil else { return }
+        guard !isChatting, !isCheckingResume, !queuedMessages.isEmpty, selectedBrain?.readiness == "ready", client != nil else { return }
         startChat(queuedMessages.removeFirst().input)
     }
 
@@ -1320,10 +1525,12 @@ final class CompanionViewModel: ObservableObject {
             status = "This brain is still completing its initial learning."
             return
         }
+        resumeFileReview = nil
+        resumeFileReviewNotice = nil
         let turnID = resuming?.turnId ?? UUID().uuidString
         let attachmentIDs = resuming == nil && voiceTicket == nil ? draftTaskFiles.map(\.id) : []
         if voiceTicket == nil { voiceConversation.stop() }
-        activeVoiceTurn = voiceTicket.map { (turnID, $0, nil) }
+        activeVoiceTurn = voiceTicket.map { VoiceTurn(id: turnID, ticket: $0) }
         let revision = sessionRevision
         let replyID = "pending-\(turnID)"
         activeTurnID = turnID
@@ -1369,6 +1576,13 @@ final class CompanionViewModel: ObservableObject {
     private func consume(_ frame: ChatFrame, replyID: String, turnID: String, revision: UUID) {
         guard revision == sessionRevision, activeTurnID == turnID else { return }
         guard let index = messages.firstIndex(where: { $0.id == replyID }) else { return }
+        if var voiceTurn = activeVoiceTurn, voiceTurn.id == turnID {
+            voiceTurn.observe(frame)
+            activeVoiceTurn = voiceTurn
+            if voiceTurn.generationEnded {
+                voiceConversation.endWaitingGeneration(ticket: voiceTurn.ticket, mayFinishSpeech: voiceTurn.mayFinishWaitingSpeech)
+            }
+        }
         switch frame {
         case .inputAccepted: break
         case .token(let delta):
@@ -1392,7 +1606,6 @@ final class CompanionViewModel: ObservableObject {
         case .result(let content):
             if !content.isEmpty { messages[index].content = content }
             messages[index].pending = false
-            if activeVoiceTurn?.id == turnID { activeVoiceTurn?.result = content }
         case .replyCommitted(let content):
             messages[index].content = content
             messages[index].pending = false
@@ -1444,6 +1657,7 @@ final class CompanionViewModel: ObservableObject {
         isChatting = false
         isStopping = false
         isPausing = false
+        let requiresToolReview = !pendingToolReviews.isEmpty
         if !pendingToolReviews.isEmpty { turnStatus = "A tool approval is still pending. Queued messages were kept." }
         pendingToolReviews = []
         openedToolReview = nil
@@ -1457,11 +1671,13 @@ final class CompanionViewModel: ObservableObject {
                 status = "Stop was requested, but the connection ended before confirmation. Check Studio. Queued messages are kept."
             } else { handle(error) }
         } else { status = turnStatus ?? turnFailure ?? (stopRequested ? "Turn finished. Queued messages are kept." : "Ready.") }
+        let drainQueue = !queuedMessages.isEmpty && error == nil && turnFailure == nil && turnStatus == nil && !stopRequested && warmingTurnID == nil
         if let voiceTurn {
             let usable = error == nil && turnFailure == nil && turnStatus == nil && !stopRequested
-            voiceConversation.receiveReply(usable ? voiceTurn.result : nil, ticket: voiceTurn.ticket)
+            voiceConversation.receiveReply(usable ? voiceTurn.result : nil, ticket: voiceTurn.ticket,
+                mayContinue: error == nil && !requiresToolReview && voiceTurn.mayContinue)
         }
-        if !queuedMessages.isEmpty, error == nil, turnFailure == nil, turnStatus == nil, !stopRequested, warmingTurnID == nil {
+        if drainQueue, !isChatting {
             startChat(queuedMessages.removeFirst().input)
         }
     }

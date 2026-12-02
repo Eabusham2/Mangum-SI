@@ -10,6 +10,7 @@ from .unlearning_fence import reject_source
 
 
 APP_STATE_TABLE = "mini_connected_app_observation"
+APP_HISTORY_TABLE = "mini_connected_inherited_app_observations"
 _DDL = "CREATE TABLE mini_connected_app_observation (slot INTEGER PRIMARY KEY CHECK(slot=1), payload TEXT NOT NULL)"
 _FIELDS = {"version", "brainId", "head", "attentionEpoch", "experienceCount", "regionalAdmissions"}
 _ASSEMBLY = re.compile(r"[a-f0-9]{24}\Z")
@@ -28,17 +29,21 @@ def _json(value):
 
 
 def _checked_state(brain, state):
-    if (type(state) is not dict or set(state) != _FIELDS or state["brainId"] != brain.brain_id
+    return _checked_state_for_owner(state, brain.brain_id, brain._attention_epoch(), brain._mini_connected_cortex.region_ids)
+
+
+def _checked_state_for_owner(state, owner, maximum_epoch, region_ids):
+    if (type(state) is not dict or set(state) != _FIELDS or state["brainId"] != owner
             or type(state["version"]) is not int or state["version"] != 1):
         raise ValueError("Connected Mini App observation state has another owner or version")
     epoch, count = _integer(state["attentionEpoch"]), _integer(state["experienceCount"])
-    if epoch > brain._attention_epoch():
+    if epoch > maximum_epoch:
         raise ValueError("Connected Mini App observation belongs to a future attention epoch")
     head = validate_frontier_head(state["head"])
     if head is None or "content" in head:
         raise ValueError("Connected Mini App observation needs its text-only native head")
     rows, learning = state["regionalAdmissions"], head["learning"]
-    expected = brain._mini_connected_cortex.region_ids if learning is not None else ()
+    expected = region_ids if learning is not None else ()
     if type(rows) is not list or len(rows) != len(expected):
         raise ValueError("Connected Mini App observation lost its original regional admissions")
     local_ids = []
@@ -55,19 +60,30 @@ def _checked_state(brain, state):
 
 
 def _read(brain, ledger, extent):
-    if ledger is None or not _schema(ledger.connection):
+    if ledger is None:
         return None
-    db = ledger.connection
+    selected = read_mini_connected_app_observation(ledger.connection, brain.brain_id, brain._attention_epoch(),
+        brain._mini_connected_cortex.region_ids, brain.resource_policy, extent)
+    return None if selected is None else selected[1]
+
+
+def read_mini_connected_app_observation(db, owner, epoch, region_ids, policy, extent):
+    if not _schema(db):
+        return None
     sizes = db.execute("SELECT slot,length(CAST(payload AS BLOB)) FROM mini_connected_app_observation LIMIT 2").fetchall()
     if (len(sizes) != 1 or sizes[0][0] != 1 or type(sizes[0][1]) is not int
-            or not 0 < sizes[0][1] <= min(extent, 65536 + len(brain._mini_connected_cortex.region_ids) * 512)):
+            or not 0 < sizes[0][1] <= min(extent, 65536 + len(region_ids) * 512)):
         raise ValueError("Connected Mini App observation selected extent differs")
-    with brain.resource_policy.reserve_ram(65536 + sizes[0][1] * 12, "Connected Mini selected App observation"):
+    with policy.reserve_ram(65536 + sizes[0][1] * 12, "Connected Mini selected App observation"):
         raw, = db.execute("SELECT payload FROM mini_connected_app_observation WHERE slot=1").fetchone()
-        state = json.loads(raw, object_pairs_hook=_unique_json)
-        if _json(state) != raw:
-            raise ValueError("Connected Mini App observation selected payload is not canonical")
-        return _checked_state(brain, state)
+        return raw, check_mini_connected_app_observation_wire(raw, owner, epoch, region_ids)
+
+
+def check_mini_connected_app_observation_wire(raw, owner, epoch, region_ids):
+    state = json.loads(raw, object_pairs_hook=_unique_json)
+    if _json(state) != raw:
+        raise ValueError("Connected Mini App observation selected payload is not canonical")
+    return _checked_state_for_owner(state, owner, epoch, region_ids)
 
 
 def restore_mini_connected_app_observation(brain, stores):

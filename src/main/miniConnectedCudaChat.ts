@@ -1,8 +1,7 @@
 import { deviceTensorTransportSupported, type DeviceResourceSettings, type DeviceResourceTopology } from "../shared/deviceResources";
 import { planDeviceResources, validateDeviceResourceSettings, validateDeviceResourceTopology } from "./deviceResourcePlan";
 import type { RuntimeDeviceDeclaration } from "./sharedResourceRegistry";
-import { isMiniOptionalProjectionDevice, isMiniRocmProjectionDevice } from "./miniOptionalProjection";
-import { isMiniVulkanProjectionDevice } from "./miniVulkanProjection";
+import { isMiniRegionalProjectionDeviceId } from "../shared/miniRegionalProjection";
 
 const PHYSICAL_CUDA = /^cuda:GPU-[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$/;
 const CUDA_EXECUTION = /^cuda:(?:0|[1-9][0-9]*)$/;
@@ -14,14 +13,16 @@ export function isMiniCudaPhysicalDevice(device: unknown): device is string {
   return typeof device === "string" && PHYSICAL_CUDA.test(device);
 }
 
+export function isMiniTransientProjectionDevice(device: unknown): device is string {
+  return isMiniRegionalProjectionDeviceId(device);
+}
+
 /** Mini still loads and prices its learned state entirely on CPU. One
  * recognized preference may be retained by Main for a later transient
  * Chat grant; an ordinal or an arbitrary enabled device is not placement. */
 export function hasInvalidMiniProjectionPreferences(settings: DeviceResourceSettings | undefined): boolean {
-  const enabled = settings?.allocations.filter(row => row.enabled && row.deviceId !== "ram:system") ?? [];
-  return enabled.length > 1 || enabled.some(row =>
-    row.autoIncrease || (row.deviceId !== "mps:0" && !isMiniCudaPhysicalDevice(row.deviceId) &&
-      !isMiniRocmProjectionDevice(row.deviceId) && !isMiniOptionalProjectionDevice(row.deviceId) && !isMiniVulkanProjectionDevice(row.deviceId)));
+  const enabled = settings?.allocations.filter(row => row.enabled && row.deviceId !== "ram:system" && !row.deviceId.startsWith("storage:")) ?? [];
+  return enabled.length > 1 || enabled.some(row => row.autoIncrease || !isMiniTransientProjectionDevice(row.deviceId));
 }
 
 /** A presence/liveness hint from only the exact startup health pipe, not

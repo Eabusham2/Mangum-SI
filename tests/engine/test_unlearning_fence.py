@@ -100,7 +100,7 @@ class RedactionFenceComponentTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2] / "engine/omni_core"
         self.assertIn("unlearningSourceFence", _FIELDS)
         self.assertIn("unlearningSourceFence", _SOURCE_FIELDS)
-        source = SimpleNamespace(unlearningSourceFence=marker)
+        source = SimpleNamespace(unlearningSourceFence=marker, decoder=SimpleNamespace())
         image = _clone(BasicHostPhase._field_values(SimpleNamespace(brain=source)))
         self.assertEqual(image["unlearningSourceFence"], marker)
         self.assertIsNot(image["unlearningSourceFence"], marker)

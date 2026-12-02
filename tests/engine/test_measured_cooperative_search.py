@@ -127,6 +127,42 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(execute(), [("live", 2), ("live", 1)])
         self.assertEqual(search.status()["selectionScope"], "cpu-sliced-live-fallback")
 
+    def test_sliced_cpu_reuse_only_reads_a_current_unexpired_winner(self):
+        search, args, execute, calls, faults, _ = self.sliced_fixture(two_plans=False)
+        args["joint_binding"] = "owner"
+
+        def reuse(**overrides):
+            calls.clear()
+            return search.execute_cpu_sliced(**{**args, **overrides, "reuse_only": True})
+
+        self.assertIsNone(reuse())
+        self.assertEqual((calls, self.leases, search.states), ([], [], {}))
+        execute()
+        self.assertIsNone(reuse())
+        self.assertEqual(calls, [])
+        for _ in range(4): execute()
+        # A different exact key was recorded more recently for this phase.
+        args["key"] = "other-shape"
+        for _ in range(5): execute()
+        args["key"] = "basic"
+        state = search.states["basic"]
+        before = dict(state, cpuSlice=dict(state["cpuSlice"]))
+        last, joint = search.status(), dict(search._cpu_joint_keys)
+        self.assertEqual(reuse().value, 10)
+        self.assertEqual(calls, [("live", 2)])
+        self.assertIsNone(reuse(binding="different-source"))
+        self.assertEqual(calls, [])
+        faults[("live", 2)] = LiveCpuUnavailable("proved no write")
+        self.assertIsNone(reuse())
+        self.assertEqual(calls, [("live", 2)])
+        self.assertEqual((state, search.status(), search._cpu_joint_keys), (before, last, joint))
+        self.assertEqual(len(self.leases), 2)
+        self.assertFalse(any(lease.released for lease in self.leases))
+        state["uses"] = state["cadence"]
+        self.assertIsNone(reuse())
+        self.assertEqual(calls, [])
+        self.assertEqual(state["uses"], state["cadence"])
+
     def test_sliced_cpu_refuses_a_gain_inside_control_noise(self):
         search, _, execute, _, _, times = self.sliced_fixture(two_plans=False)
         execute(); execute()
@@ -138,7 +174,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(execute(), [("live", 1)])
 
     def test_cpu_joint_cost_rejects_a_marginal_pair_and_separates_owner_epochs(self):
-        search, args, execute, _, _, times = self.sliced_fixture(two_plans=False, budget=400)
+        search, args, execute, calls, _, times = self.sliced_fixture(two_plans=False, budget=400)
         plan = args["variants"][0][0]
         def phase(axis, epoch):
             args.update(key=axis, axis=axis, variants=((plan, axis),), joint_binding=epoch)
@@ -154,6 +190,9 @@ class SearchTests(unittest.TestCase):
             "decodeNanoseconds": (100, 100), "adopted": False})
         times[2] = 96
         phase("samples", 1)
+        calls.clear()
+        self.assertIsNone(search.execute_cpu_sliced(**args, reuse_only=True))
+        self.assertEqual(calls, [])
         self.assertEqual(execute(), [("live", 1)])
         phase("samples", 2)
         self.assertEqual(execute(), [("live", 1)])

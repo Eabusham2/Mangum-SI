@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createPackage } from "@electron/asar";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrainRepository } from "../src/main/brainRepository";
+import { UnlearningSourceFenceStore } from "../src/main/unlearningSourceFenceStore";
 import { BrainStorageOperationSession } from "../src/main/brainStorageOperations";
 import { calculateDiskSpaceReport } from "../src/main/diskSpace";
 import { readPortableBootstrap } from "../src/main/portableBootstrap";
@@ -45,6 +46,7 @@ function fakeRepository(root: string, importCalls: { count: number }, onExport?:
   const directory = (id: string) => join(root, id);
   return {
     initialize: async () => { await mkdir(join(root, ".blobs"), { recursive: true }); }, configurePluginPortability: () => undefined, brainDirectory: directory,
+    assertUnlearningSnapshotAllowed: async () => undefined,
     get: async id => JSON.parse(await readFile(join(directory(id), "brain.json"), "utf8")) as BrainDocument,
     save: async brain => { await writeFile(join(directory(brain.id), "brain.json"), JSON.stringify(brain)); return brain; },
     exportBundle: async (id, destination, mode, hooks, guard) => {
@@ -437,6 +439,41 @@ describe("Windows portable workspace source contract (tiny fake files; no model/
     await expect(first.prepare({ requestId: "lost-ack" }, f.session("lost-ack").hooks)).rejects.toThrow("lost adoption ACK"); expect(f.imports.count).toBe(1);
     const resumed = new PortableWorkspaceService(dependencies); await resumed.initialize(); await resumed.prepare({ requestId: "recover-ack" }, f.session("recover-ack").hooks);
     expect(f.imports.count).toBe(1); expect(await resumed.status()).toMatchObject({ state: "review-required", brainId });
+  });
+  it("rechecks the known forgetting policy before resuming the exact portable identity publication", async () => {
+    const f = await fixture(); await f.create(); const dest = await f.destination();
+    const policy = new UnlearningSourceFenceStore(join(dest.boot.deviceDataRoot, ".host-policy", "unlearning-source-fences"));
+    const guarded = new BrainRepository(dest.boot.brainRoot); guarded.setUnlearningSourceFenceStore(policy);
+    const metadata = JSON.stringify({ brain_id: brainId, config: { hardware_tier: "personal" } });
+    const deps = { ...dest.deps, repository: { ...dest.repo,
+      assertUnlearningSnapshotAllowed: guarded.assertUnlearningSnapshotAllowed.bind(guarded) },
+      stagingRepository: (root: string) => {
+        const staged = dest.deps.stagingRepository(root);
+        return { ...staged, importBundle: async (...args: Parameters<typeof staged.importBundle>) => {
+          const brain = await staged.importBundle(...args), engine = join(staged.brainDirectory(brain.id), "engine");
+          await mkdir(engine); await writeFile(join(engine, "brain.json"), metadata);
+          return brain;
+        } };
+      } };
+    const first = new PortableWorkspaceService(deps), target = dest.repo.brainDirectory(brainId);
+    const session = f.session("split-before-policy"), hooks = { ...session.hooks, checkpoint: async (update?: Parameters<typeof session.hooks.checkpoint>[0]) => {
+      if (!update && await lstat(join(target, "engine", "brain.json")).then(() => true, () => false))
+        throw new Error("Synthetic interruption after engine transfer");
+      await session.hooks.checkpoint(update);
+    } };
+    await expect(first.prepare({ requestId: "split-before-policy" }, hooks)).rejects.toThrow("after engine transfer");
+    expect(await readFile(join(target, "engine", "brain.json"), "utf8")).toBe(metadata);
+    await expect(lstat(join(target, "brain.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const begun = await policy.begin(brainId, "new-forgetting-boundary");
+    const committing = await policy.commitSelection(begun, [], {}, { chatConsent: "accepted", unknownReplayState: "none" });
+    await policy.markHostClean(committing); await policy.markNativeClean(committing);
+    const resumed = new PortableWorkspaceService(deps);
+    await expect(resumed.prepare({ requestId: "resume-after-policy" }, f.session("resume-after-policy").hooks)).rejects.toThrow(/predates current forgetting/i);
+    expect(await resumed.status()).toMatchObject({ state: "preparation-required" });
+    await expect(lstat(join(target, "brain.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(target, "engine", "brain.json"), "utf8")).toBe(metadata);
+    expect(f.imports.count).toBe(1);
   });
   it("real host-only get/save stay behind the private adoption read scope and cannot bootstrap copied Full grants", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-portable-read-policy-")); roots.push(root);

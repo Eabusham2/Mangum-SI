@@ -24,21 +24,78 @@ During a reply, queue a follow-up. You can remove queued messages or send the ne
 
 **Stop** sends a request to Studio. Wait for its result before assuming the work stopped. If the connection drops, inspect the conversation and Studio's status before resending a message.
 
-Use **Resume saved reply** to continue an exact detached turn on the host without sending the original message again. This can also continue a single queued inherited text reply when the brain is already loaded and any retained files have been approved in Studio. If you need to load the brain, reconnect a device, or resolve an approval, do that in Studio first. The brain picker shows the saved architecture and, for a single-profile Mini, its BPW.
+Use **Resume saved reply** to continue an exact detached turn on the host without sending the original message again. The same button on phone and browser also continues the next inherited text reply when the brain is loaded and any retained files have been approved in Studio. A reply that was paused again can resume when its checkpoint has no prior tool or media activity and needs no reconnection. For multiple inherited replies, use **Resume saved reply** again after each finishes. The queue runs in its saved order; it does not skip a reply that needs Studio review. The brain picker shows the saved architecture and, for a Mini, its verified BPW presets.
+
+If the next eligible inherited text reply is waiting to use up to four retained files, **Resume saved reply** offers to ask Studio for review. Only Studio displays the exact file identities and can approve their use by that reply. Approval does not start the reply, restore parent permissions, or grant access to original paths. After Studio approves, choose **Resume saved reply** again. Declining leaves the reply paused.
 
 During a reply you started or resumed on this device, expand **Best Work** to see branch drafts. Select one branch or **All branches**, type a direction in the message field, and choose **Steer with draft**. **Queue** still sends a follow-up only after the current turn ends.
 
 Outside Best Work, use **Steer reply with draft** to redirect an open reply you started on this device. If that reply has already finished or Studio cannot hand it off, the draft is not sent as a new turn.
 
-When **Review tool** is available, it shows the exact request that this phone can **Approve once** or **Decline**, even if the reply finishes before the review expires. An approval does not change future permissions. Actions that require a separate consent or review, such as nested plugin or administrator actions, are reviewed in Studio.
+When **Review tool** is available, it shows the exact request that this companion can **Approve once** or **Decline**, even if the reply finishes before the review expires. Studio checks that the pairing and the exact approval are still current before the action runs. If they change, review the request again. For an already-enabled plugin delegating to the offline calculator or unit converter, the review shows the plugin version, the exact delegated arguments, and both permissions. An approval does not enable plugins or change future permissions. Other delegated plugin actions and actions that need separate consent, such as administrator access, are still reviewed in Studio.
+
+Companions can also review a read from an already-linked Obsidian vault or an Adobe Creative Cloud library or element lookup. The review shows the exact read and both required permissions. This adds no access to other files, credentials, account linking, or connector writes.
 
 Open **Questions** to answer ordinary task choices saved for the selected brain. Your answer is saved to the same brain on the host. Sensitive confirmations still open in Studio.
 
-**Brain controls** shows the current host state and lets you explicitly Load or Unload a ready brain, review RAM and context, create and restore Recovery Points, and export a backup. Studio validates resource changes against the selected brain. **Brain Map** shows the saved regions and connections without loading neural weights.
+**Brain controls** shows the current host state and lets you explicitly Load or Unload a ready brain, review RAM and context, create and restore Recovery Points, and export a backup. Studio validates resource changes against the selected brain. **Brain Map** shows saved regions and bridges. **Inspect saved modules** lists compatible committed modules. Open a connection module to read stored contacts, including sign, strength and resistance when the format supplies them. These views neither load a brain nor show live activity.
 
-Open **Brain settings** under **Brain controls** (then **More** on Android), or in the browser companion, to review background learning, Active mode, Best Work, the extra Best Work candidate count, and Auto-load. Confirm one change at a time; if Studio settings changed since your review, refresh before trying again. Changing Auto-load saves the preference without loading a brain now.
+In **RAM & context**, you can also review and change **Auto-increase RAM** on a compatible Studio host. This lets Studio raise the selected brain’s allocation only when its existing measured resource policy allows it. It does not remove resource pauses or increase the device’s physical limit.
 
-Open **Plugins and tool permissions** to review the selected brain's grants and installed plugins. You can request a tool permission, installed plugin version, or plugin access change. Studio shows the exact change on its own screen and does not apply it until approved there. Installing or editing plugin code, enabling native backend modules, and managing credentials or filesystem roots still require Studio's local controls.
+Use **Storage budget** in the same controls to choose Auto or enter an exact
+Manual amount in GB. Where offered, **Use existing spill storage** enables or
+disables spilling without revoking drive permissions. Disabling spill also
+turns off **Auto-increase storage**. This is a separate confirmed save: Studio refuses a change that
+would resize RAM or context. With the brain unloaded, **Request spill drives
+on Studio** asks for local approval. Choose the new folders in Studio's
+picker. They are added to the existing drive selection without sending folder
+paths to the companion or turning spill on.
+
+In **Accelerators**, review the host's devices and the brain's allocations. For a merged Mini, **Mini regional projections** lets you review the fixed device selection and original region assignments together. Unassigned regions stay on CPU while the restriction is enabled. Each selected device needs a region, and groups of two or more use dedicated NVIDIA GPUs. To remove the restriction, keep at most one selected device. Finish held work and unload the brain before saving. Studio still checks capacity, device availability, and acceleration eligibility; RAM and spill limits are unchanged.
+
+In **Brain Map**, use the **Saved region graph** to see the current page's regions and their recorded links. Solid lines show containment and dashed lines show saved bridges. Select a region in the graph or list to see its saved owners. A registered owner can show aliases pointing to the same stored object, inspectable modules, and recorded Mini factor-stream formats and sizes. These are committed records, not estimates of live firing. Older saves without an owner catalog can still report it as unavailable.
+
+Open a saved connection module and use **Go to row** to jump to a stored row. In **Saved connection graph**, select a column or row to see the contacts that touch it. The companion shows the stored scale, effective contribution, and physical contact coordinates when the module publishes them. These are paged, read-only views, separate from live activity.
+
+Ultra brains also list saved neuron control modules. Open one to read its exact stored code and remainder by row and column. These values are not synapses or live firing measurements.
+
+On compatible saves, **Inspect saved neurons** opens the synapses attached to a selected neuron. **Inspect saved assemblies** opens each assembly's stored members, including child assemblies, with **More** for additional pages. Select an endpoint in **Saved synapse graph** or a member in **Saved assembly graph** to inspect its contacts or open its own saved page. A synapse shows its saved sign and any strength or resistance fields that the architecture stores. Mini publishes owner and factor data instead of these sparse views.
+
+**Inspect saved pathways** shows saved region counts and directed pathways with negative, zero, and positive contact totals. Select a region to open its saved neurons or a pathway to see contacts in that direction. Counts describe the saved state, not live firing.
+
+Choose a **First router channel** and **Number of channels** (1–64), then **Watch live router activity** to see recorded firing frames on an already-loaded brain. The host may return fewer channels at the end of the router. A quiet brain may record no frames. Watching does not load a brain, start a chat, or replace a capture open in Studio. Stop watching or close the view to end the sample; captures also expire automatically. Channel numbers show native router channels, not words, ideas, or a map of meaning.
+
+The **Live router graph** highlights channels that fired in the latest recorded frame and draws directed links for recorded transmissions in the selected contact window. Select a channel to see its observation and contacts. A transmission alone does not mean its target fired, and the companion does not attach these channels to saved regions.
+
+Use **Graph zoom** to scale the current saved or live graph from 40% to 800%. Expand the graph for more room, scroll to pan, or reset it to its starting position and 100% zoom. These controls do not change the saved page, the selected channel, or the live capture.
+
+**Read combined Brain Map** shows saved layers from one consistent snapshot. Use **Next map page** to advance layers with more results; layers already at their last page stay visible. If Studio saves a new snapshot, reopen the combined map. Select an item to see its details. The live router graph stays separate.
+
+To inspect a directed pathway from the combined map, select one of its regions and choose **Open pathway** in the graph details, or select the pathway in the record list. Use **Next map page** or **More** for the rest of its saved contacts. These pages stay on the snapshot you opened; if Studio saves a new version or the map expires, reopen the combined map before trying again.
+
+Use **Inspect saved activation bands** to open a region’s saved quiet, medium, or high activity group and inspect its stored neurons. Like the saved pathway view, this reads the committed snapshot; it does not show live firing.
+
+On compatible routers, turn on **Observe contact transmissions** before starting. Set the **Contact offset** and **Number of contacts** (1–128; default 16). **Previous contacts** and **Next contacts** move through the admitted range without restarting the observation. Each window shows its own recorded transmissions; hard-spike frames keep their history. Contributions are not evidence that the receiving neuron fired. Stop watching before entering a new range, offset, or contact count.
+
+Open **Brain settings** under **Brain controls** (then **More** on Android), or in the browser companion, to review Active mode, Best Work, the extra Best Work candidate count, and Auto-load. Chat learning stays enabled for saved brains. Confirm one change at a time; if Studio settings changed since your review, refresh before trying again. Changing Auto-load saves the preference without loading a brain now.
+
+Open **Plugins and tool permissions** to review the selected brain's grants and installed plugins. You can request a tool permission, installed plugin version, or plugin access change. Studio shows the exact change on its own screen and does not apply it until approved there.
+
+For a main brain, the same panel shows its saved **Agent family** settings.
+You can turn agent forking on or off, set the simultaneous fork limit, or
+change whether agents can override the inherited Best Work preference. Approve
+the exact change in Studio. Saving does not start a task or bypass resource
+limits; excess native forks can pause without losing their work.
+
+The **Acceleration** control in the same panel shows and changes the host's master switch. The change applies to the entire Studio installation, not just the selected brain. Studio must approve it, and it does not change model weights, tools, or permissions.
+
+On a paired browser, iPhone, or Android device, use **Draft a plugin** or open an installed manual plugin and choose **Draft a new version**. Edit the starter or paste a complete small [Omni plugin package](plugins.md). A version draft uses the selected package ID and needs a new version number; the companion never retrieves its installed source. Press **Request save in Studio** and review the full source in the local Studio window. Approval saves a new package disabled or a new version inactive. It does not run code or change any grants. Use Studio's local maker for larger packages, compiled parsers, and trusted application or native backend modules. Keep credentials out of package source.
+
+Under **Model provider keys**, you can save, replace, or request removal of a key for a supported fixed-endpoint provider. Studio must approve the app-wide change; the companion never receives an existing key. Removing a key from Studio does not revoke it at the provider. These changes do not enable a model or call the provider. Custom endpoint credentials, custom OAuth and CLI sign-in, and filesystem roots still use Studio's local controls.
+
+Under **Model connections**, paired clients can request app-wide changes to Assistant and Reviewer models, including local server and CLI presets, model IDs, and output limits. Save a new provider or custom HTTPS endpoint disabled first, then request a separate enable change. Set private server addresses, executable paths, sign-in, and local RAM reservations in Studio. These details are not sent to a companion. Studio reviews each save; context sharing and brain permissions stay unchanged, and saving neither runs a CLI nor calls a provider.
+
+If an enabled Google Workspace service is already installed for the selected brain, **Request Google Workspace sign-in in Studio** asks Studio to open the shared account sign-in. After approving on Studio, finish sign-in in Studio’s browser. The companion never receives the sign-in link, credentials, or authorization code. Signing in can replace the shared account for Gmail, Drive, Docs, Sheets, Slides and Calendar; it does not enable a service or grant a tool permission. Ending that companion pairing cancels an unfinished sign-in.
 
 Open **Generated media** in the same menu on a phone to browse saved images, audio, and videos for the selected brain. Choose a file explicitly to verify and download it, then open it in a supported viewer or save a copy. Refresh the list if the file's playback access expires. Use Studio for files over 1 GiB.
 
@@ -48,7 +105,19 @@ To return learned state to a parent, select **Review merge** and confirm the exa
 
 Use **Attach** to take a photo or record a short microphone clip for your draft. For continuous input instead, open **Live observation** in chat, select **Microphone** or **Camera**, and confirm. If the device asks for camera or microphone permission, grant it and choose **Live observation** again to begin. On Android, choose **Screen** and approve the system picker. On iPhone or iPad, **App screen** shares only the Omni companion in the foreground; **Full device screen** uses Apple's broadcast picker to share across apps on a provisioned device. It can include visible notifications. Screen sharing does not include audio. Studio receives temporary working observations, not attachments or learning material. Stop with **Stop live** or the system sharing indicator; switching brains, disconnecting, or leaving chat stops the share. Only the separately approved iOS full-device broadcast can continue after switching apps.
 
-For a spoken back-and-forth, select **Voice conversation** in foreground chat. Android requires Android 12 or newer and an on-device recognizer; iPhone and iPad require on-device recognition for the selected language. The app sends the finished transcript as a normal message on Studio and reads the completed reply aloud using the platform voice. It keeps your typed draft. Tap **Interrupt** to stop playback and listen again, or opt into **spoken interruption** at the start to do that hands-free on a supported echo-controlled audio route. That option measures sound locally during playback; it does not recognize or send speech until playback stops. Leaving the foreground stops local audio. **Stop voice** also asks Studio to stop a pending reply started by that voice session.
+For a spoken back-and-forth, select **Voice conversation** in foreground chat. Android requires Android 12 or newer and an on-device recognizer; iPhone and iPad require on-device recognition for the selected language. On Android 13 or newer, **Set up on-device speech** lets you request the current speech language from Android without opening the microphone. The app sends the finished transcript as a normal message on Studio and reads the completed reply aloud using the platform voice. It keeps your typed draft. Tap **Interrupt** to stop playback and listen again. With **spoken interruption** enabled, supported iPhones, iPads, and Android 13 or newer devices can recognize your next message on-device during playback on an echo-controlled route. If the Android recognizer cannot use that audio input, a local sound cue stops playback instead; wait for **Listening** before speaking again. On other audio routes, use **Interrupt** and wait for listening to start. Raw voice audio stays on the device. Leaving the foreground stops local audio. **Stop voice** also asks Studio to stop a pending reply started by that voice session.
+
+With spoken interruption enabled, you can also speak while Studio is
+generating. If the companion captures a final transcript, it keeps it on
+the device until Studio confirms the previous turn ended. A Stop
+acknowledgment alone does not send it. If your speech already started when
+Studio finished, the companion gives the on-device recognizer a short time
+to finish before playing the old reply. Unconfirmed turns do not send the
+interruption.
+
+If a transcript is identified as playback echo, the reply keeps playing.
+On a supported audio route the companion can retry on-device recognition once
+after it hears fresh quiet.
 
 On Android and iOS, open **Brain controls → Training & Evolution** to review saved runs. On a quiet, loaded brain, you can confirm Nap, train from text you enter, or learn from retained replay if the brain supports it. These isolated runs do not install automatically. Refresh the saved runs, then review and confirm any Stop, Install, or Rollback that Studio offers. Use Studio to register protected evaluation data or inspect detailed errors; the phone never sends host file paths.
 
@@ -76,7 +145,16 @@ Training & Evolution commands. Under **Brain controls**, choose a current
 backup, original backup, or private archive with Recovery Points. Each download
 requires confirmation. A browser without streaming Save As should use Studio for large exports.
 
-Use **Start voice conversation** if your browser supports speech recognition and playback. After you confirm, the browser listens for one utterance, sends its final text to the selected brain on Studio, and speaks the saved reply on your device. Your typed draft is kept. With **Hands-free interrupt** enabled, a supported echo-cancelled microphone checks sound levels locally while the brain replies or the browser speaks. Playback stops, or the current reply settles, before recognition starts; speak your direction when **Listening** appears. If the device cannot support this, **Interrupt playback** and **Stop reply** still work. The browser's speech service may process microphone audio online; raw voice audio is not sent to Studio by this feature. This is separate from native brain audio and from **Live observation**.
+Use **Start voice conversation** if your browser supports speech recognition and playback. After you confirm, the browser listens for one utterance, sends its final text to the selected brain on Studio, and speaks the saved reply on your device. Your typed draft is kept. With **Hands-free interrupt** enabled, an echo-cancelled microphone checks sound levels while the brain replies or the browser speaks. Supported browsers with an installed on-device recognizer can recognize your next message during playback. Otherwise, wait for **Listening** after playback stops or the current reply settles. **Interrupt playback** and **Stop reply** still work manually. The browser's ordinary speech service may process microphone audio online; raw voice audio is not sent to Studio by this feature. This is separate from native brain audio and from **Live observation**.
+
+Before starting voice, choose **Set up on-device speech** if your browser offers it. The browser may download a pack for its current language. Setup does not open the microphone or start a conversation. After setup reports ready, voice uses on-device recognition in both ordinary and hands-free listening. If the language pack becomes unavailable in that session, voice stops without switching online. If you skip setup, the browser's ordinary speech service may process audio online as described in the start confirmation.
+
+With on-device recognition, a complete interruption spoken while Studio is
+still generating is kept locally until the previous turn is confirmed ended.
+If that confirmation is lost, the browser does not send the interruption.
+If it identifies playback echo, it keeps speaking and waits for fresh speech.
+**End voice conversation** stops local audio and asks Studio to stop any
+pending reply already started by that voice session. Check chat for its status.
 
 In the browser conversation, **Capture media** can record short microphone,
 camera or screen clips where the browser offers those permissions. Review the
@@ -119,8 +197,8 @@ For skills with supporting references or scripts, upload the complete ZIP or `.s
 Use the desktop workspace to:
 
 - Handle sensitive approvals or confirmations that are not available on the phone.
-- Review multiple inherited replies, resume inherited work that was paused again or has prior actions, and adjust advanced device, connection, and permission settings.
-- Inspect individual stored connections or live activity in the full Brain Map.
+- Resume inherited work that needs prior tool or live-media review, reconnection, or a file review with more than four retained files. Advanced device, connection, and permission settings are also available in Studio.
+- Use Studio's additional Brain Map inspection controls.
 
 The companion shows status when work needs attention in Studio.
 

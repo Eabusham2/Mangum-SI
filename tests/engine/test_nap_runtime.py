@@ -275,6 +275,36 @@ class NapRuntimeTests(unittest.TestCase):
             N.prepare_nap(h.brain, texts=("forgotten source",))
         self.assertEqual(h.held, [])
 
+    def test_nap_excludes_literal_copies_before_reserving_source_text(self):
+        h = RuntimeHarness(self)
+        forgotten = "forgotten snippet 🌱"
+        quote = f"An actual written quote: **{forgotten}** in a longer file."
+        good = quote.replace("🌱", "🌿")
+        h.brain.training_sources = []
+        h.brain.conversation = object()
+        h.brain._attention_epoch = lambda: 4
+        fence = {"selected": [{"sha256": N._sha(forgotten), "spans": [{
+            "start": 4, "end": 4 + len(forgotten), "textSha256": N._sha(forgotten)}]}]}
+        @contextmanager
+        def protected(*_args):
+            yield "e" * 64, set()
+        def current_rows(*_args, **_options):
+            yield "message:bad", "bad", {"content": quote}
+            yield "message:good", "good", {"content": good}
+        with (patch.object(N, "require_brain_source_fence", return_value=fence),
+              patch.object(N, "source_blocked", return_value=False), patch.object(N, "_protected", protected),
+              patch.object(N, "_nap_attention_rows", current_rows),
+              patch.object(N, "load_nap_development", return_value={"holdoutBenchmarkSha256": "e" * 64})):
+            with self.assertRaisesRegex(ValueError, "forgetting request"):
+                N.prepare_nap(h.brain, texts=(quote,))
+            self.assertEqual(h.held, [])
+            prepared = N.prepare_nap(h.brain)
+            try:
+                self.assertEqual(prepared["texts"], (good,))
+            finally:
+                N.close_prepared_nap(prepared)
+        self.assertEqual(h.held, [])
+
     def test_generated_development_or_final_text_is_refused_before_training(self):
         h = RuntimeHarness(self)
         @contextmanager

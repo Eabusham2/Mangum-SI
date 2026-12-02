@@ -1309,6 +1309,7 @@ async function bootstrap(): Promise<void> {
     status: id => linkedVault.status(id),
     accessRevision: id => linkedVault.accessRevision(id),
     read: (id, path, assertCurrent) => linkedVault.read(id, path, assertCurrent),
+    automaticTextMatcher: id => unlearningSourceFences.automaticTextSourceMatcher(id),
     learn: (id, experience, signal, beforeAdmission) => service.learnLoadedStructuredExperience(id, experience, signal, beforeAdmission, { policy: "encode" }),
     resources: userProfileResources
   });
@@ -1369,7 +1370,12 @@ async function bootstrap(): Promise<void> {
       service.requireRuntimeAdmissionOpen(); let loaded = false;
       try { service.requireInstanceLoaded(id); loaded = true; } catch { /* Unloaded is the required saved-only boundary. */ }
       if (loaded) throw new Error("Unload the selected instance before creating a portable folder. Its exact saved continuation will be exported without a model Load.");
-    }, stagingRepository: root => new BrainRepository(root, undefined, { toolPermissionRoot: join(deviceDataRoot, "portable-staging-policy"), bootstrapToolPermissions: false, catalogAdmission }),
+    }, stagingRepository: root => {
+      const staging = new BrainRepository(root, undefined, { toolPermissionRoot: join(deviceDataRoot, "portable-staging-policy"),
+        bootstrapToolPermissions: false, catalogAdmission });
+      staging.setUnlearningSourceFenceStore(unlearningSourceFences);
+      return staging;
+    },
     pluginPortability, themePackage: selection => plugins.package(selection.pluginId, selection.contentSha256),
     installTheme: async value => { await plugins.installPackage(value, "Portable immutable theme dependency"); },
     planDestination: brain => resourcePlanner.plan({ mode: "manual", requestedItems: String(brain.config.workingMemorySlots), systemRamMode: brain.config.systemRamMode,
@@ -1412,15 +1418,18 @@ async function bootstrap(): Promise<void> {
   const adviceAuthority = new ExternalAdviceAuthorityStore(join(deviceDataRoot, "external-advice-authority.json"));
   let externalAgentPool: ExternalAgentResourcePool | undefined;
   const cliModels = new CliModelClient({ workingDirectory: join(deviceDataRoot, "cli-model-workspace"),
+    readAccelerationEnabled: () => interfaceSettings.accelerationEnabled(),
     admit: async (request, signal) => { signal.throwIfAborted(); await profileAdmission(request.estimatedRamBytes); signal.throwIfAborted(); } });
   cliModelRuntime = cliModels;
-  const foreignModelClient = new ExternalAgentClient({ cli: { stream: (request, onDelta, signal) => {
+  const foreignModelClient = new ExternalAgentClient({ readAccelerationEnabled: () => interfaceSettings.accelerationEnabled(),
+    cli: { stream: (request, onDelta, signal) => {
     if (!isCliModelProvider(request.provider)) throw new Error("Choose an installed CLI connection.");
     return cliModels.stream({ provider: request.provider, model: request.model, text: request.text,
       maxOutputTokens: request.maxOutputTokens, executable: request.cliExecutable,
       localResidentBytes: request.localResidentBytes, outputSchema: request.outputSchema }, onDelta, signal);
   } } });
   const advice = new ExternalAdviceService(new ExternalAdviceClient(undefined, { cliClient: cliModels,
+    readAccelerationEnabled: () => interfaceSettings.accelerationEnabled(),
     acquireResources: async (request, signal) => {
       const kind = modelProvider(request.provider).kind;
       if (request.scope === "app-assistant") {
@@ -1496,6 +1505,10 @@ async function bootstrap(): Promise<void> {
       return selected.items.map(item => ({ id: item.id, kind: item.kind === "task" ? "task" as const : "work" as const, text: item.text }));
     }
   });
+  const adviceCredentialsChanged = (): void => {
+    adviceCredentialEpoch += 1;
+    for (const id of reviewerOwners) actionReviewer.configurationChanged(id);
+  };
   service.addInstanceSuspendBoundary(async id => { actionReviewer.configurationChanged(id); await advice.suspend(id); });
   service.addInstanceRecoveryBoundary(async id => {
     await adviceAuthority.set(id, "assistant", false);
@@ -1971,8 +1984,8 @@ async function bootstrap(): Promise<void> {
     prepare: (id, paths, signal) => service.previewDataset(id, paths, { signal }),
     selectedResources: buildSelections,
     ingest: (id, manifestId, epochs, control) => service.ingestManifest(id, manifestId, "encode", control.cancelled,
-      (progress, label, detail) => control.progress(progress, label, detail?.coverage), false, epochs, false, control.jobId, control.signal),
-    crawl: (request, control, policy) => service.crawlWeb(request, control.cancelled, control.progress, control.signal, control.jobId, policy),
+      (progress, label, detail) => control.progress(progress, label, detail?.coverage), false, epochs, false, control.jobId, control.signal, undefined, false, true),
+    crawl: (request, control, policy) => service.crawlWeb(request, control.cancelled, control.progress, control.signal, control.jobId, policy, true),
     questions,
     teachCapabilities: (brainId, pack, signal) => service.teachSupplementaryCapabilities(brainId, pack, signal),
     assess: async (workspace, claim, signal) => {
@@ -2293,6 +2306,7 @@ async function bootstrap(): Promise<void> {
   });
   const localTeacher = new LocalTeacherService({
     brainDirectory: async id => { await repository.get(id, false); return repository.brainDirectory(id); },
+    readAccelerationEnabled: () => interfaceSettings.accelerationEnabled(),
     currentPermission: async id => { const row = (await service.listToolPermissions(id)).find(value => value.toolId === "data.distill-local");
       return { level: row?.level ?? "off", revision: createHash("sha256").update(JSON.stringify({ id: "data.distill-local", level: row?.level ?? "off", revision: row?.revision ?? 0, updatedAt: row?.updatedAt ?? null })).digest("hex") }; },
     selectFiles: async request => {
@@ -3059,15 +3073,32 @@ async function bootstrap(): Promise<void> {
       controlMerge: (operationId, command) => command === "pause" ? service.pauseFullMerge(operationId)
         : command === "resume" ? service.resumeFullMerge(operationId) : service.cancelFullMerge(operationId)
     },
-    async attachment => {
-      const { brainId, inheritedExecutionId: executionId, frontier } = attachment;
-      if (!executionId) return false;
-      // This checks existing Studio-local adoption only. The phone never
-      // approves inherited files, receives their disclosure, or copies a grant.
-      const review = await inheritedTaskFiles.prepare({ brainId, executionId });
-      return review === null || review.state === "approved" && review.brainId === brainId && review.executionId === executionId &&
-        review.rootTurnId === frontier.turnId && review.frontier.checkpointId === frontier.checkpointId &&
-        review.inputSha256 === frontier.inputSha256;
+    {
+      prepare: inheritedTaskFiles.prepare.bind(inheritedTaskFiles),
+      approve: inheritedTaskFiles.approve.bind(inheritedTaskFiles),
+      consent: async (review, { brainName, deviceName }, signal) => {
+        const window = mainWindow;
+        if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return;
+        const assertStudioCurrent = () => {
+          signal.throwIfAborted();
+          if (mainWindow !== window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress)
+            throw new Error("The local Studio review ended.");
+          service.requireRuntimeAdmissionOpen();
+          portableWorkspace.assertRuntimeAllowed();
+        };
+        assertStudioCurrent();
+        const label = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
+        const files = review.files.map(file => `${label(file.displayName) || "Saved file"} (${file.bytes.toLocaleString()} bytes)\nSHA-256: ${file.contentSha256}`).join("\n");
+        const decision = await dialog.showMessageBox(window, {
+          type: "warning", title: "Omni AGI Studio — inherited task files",
+          message: "Allow this saved reply to use these exact retained files?",
+          detail: `${label(deviceName) || "A paired companion"} requested review for ${label(brainName) || "the selected brain"}.\n\n${files}\n\nThis only allows these saved copies for this reply. It does not resume the reply, grant access to original paths, or restore parent permissions.`,
+          buttons: ["Decline", "Approve retained files"], defaultId: 0, cancelId: 0, noLink: true, signal
+        });
+        if (decision.response !== 1) return;
+        assertStudioCurrent();
+        return assertStudioCurrent;
+      }
     },
     {
       controller: evolution,
@@ -3082,8 +3113,30 @@ async function bootstrap(): Promise<void> {
     { native: nativeAgents, helper: externalAgents, createFork: createCompanionFork }
   );
   mobileGateway.attachBrainSettings(brainSettings);
+  mobileGateway.attachRouterActivity({ routerActivity: service.routerActivity.bind(service) });
   mobileGateway.attachCompanionAccess({
-    brain: service, plugins,
+    brain: service, plugins, interfaceSettings, agentFamily: brainSettings, googleWorkspace: mcp,
+    modelConnections: {
+      globalSettings: () => advice.globalSettings(),
+      configureGlobal: async (input, guard) => {
+        const saved = await advice.configureGlobal(input, guard);
+        adviceCredentialsChanged();
+        return saved;
+      }
+    },
+    modelCredentials: {
+      credentialStatus: fixedOnly => advice.credentialStatus(fixedOnly),
+      saveCredential: async (input, review) => {
+        adviceCredentialsChanged();
+        try { return await advice.saveCredential(input, review); }
+        finally { adviceCredentialsChanged(); }
+      },
+      removeCredential: async (provider, endpoint, review) => {
+        const saved = await advice.removeCredential(provider, endpoint, review);
+        adviceCredentialsChanged();
+        return saved;
+      }
+    },
     assertWritable: () => { service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed(); },
     approve: async (review, signal) => {
       const window = mainWindow;
@@ -3094,6 +3147,37 @@ async function bootstrap(): Promise<void> {
       });
       return decision.response === 1 && mainWindow === window && !window.isDestroyed() && !signal.aborted && !quitCleanupInProgress;
     }
+  });
+  mobileGateway.attachCompanionSpillPicker(async (review, guard) => {
+    const window = mainWindow;
+    if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return null;
+    const assertCurrent = async () => {
+      await guard.assertCurrent();
+      guard.signal.throwIfAborted();
+      if (mainWindow !== window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress)
+        throw new Error("The local Studio review ended.");
+      service.requireRuntimeAdmissionOpen();
+      portableWorkspace.assertRuntimeAllowed();
+    };
+    await assertCurrent();
+    const name = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
+    const decision = await dialog.showMessageBox(window, {
+      type: "question", title: "Omni AGI Studio — spill storage",
+      message: "Choose additional spill folders for this brain?",
+      detail: `${name(review.deviceName) || "A paired companion"} requested this for ${name(review.brainName) || "the selected brain"}. Only folders you select here will be authorized. Existing drive grants remain unchanged.`,
+      buttons: ["Decline", "Choose folders"], defaultId: 0, cancelId: 0, noLink: true, signal: guard.signal
+    });
+    if (decision.response !== 1) return null;
+    await assertCurrent();
+    const selection = await dialog.showOpenDialog(window, {
+      title: "Choose additional spill folders", buttonLabel: "Authorize folders",
+      properties: ["openDirectory", "multiSelections", "createDirectory"]
+    });
+    if (selection.canceled || !selection.filePaths.length) return null;
+    if (selection.filePaths.length > 32) throw new Error("Choose no more than 32 spill folders.");
+    await assertCurrent();
+    const result = await deviceResources.selectedSpillDirectories(selection.filePaths, review.brainId, assertCurrent);
+    return result.directories;
   });
   idleCognition = new IdleCognitionScheduler(repository, actions, {
     intervalMs: 12_000,
@@ -3256,10 +3340,7 @@ async function bootstrap(): Promise<void> {
     advice,
     adviceAuthority,
     actionReviewer,
-    adviceCredentialsChanged: () => {
-      adviceCredentialEpoch += 1;
-      for (const id of reviewerOwners) actionReviewer.configurationChanged(id);
-    },
+    adviceCredentialsChanged,
     repository,
     service,
     jobs,

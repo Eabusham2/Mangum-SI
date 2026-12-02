@@ -69,7 +69,7 @@ def _state(value):
     return copy.deepcopy(value)
 
 
-def _candidate(value):
+def _candidate(value, *, work_kind=None):
     if (not isinstance(value, dict) or set(value) != {"planSha256", "backendMode", "asyncDevices", "supported", "fallbackAcknowledged"}
             or not _sha(value["planSha256"]) or type(value["supported"]) is not bool
             or type(value["fallbackAcknowledged"]) is not bool or not isinstance(value["asyncDevices"], list)
@@ -84,8 +84,14 @@ def _candidate(value):
     if (mode == "native-cpu" and value["fallbackAcknowledged"]
             or mode == "native-metal" and ("mps" not in devices or value["fallbackAcknowledged"])
             or mode == "explicit-cuda-cpu-tile" and (not any(device.startswith("cuda:") for device in devices) or not value["fallbackAcknowledged"])
+            or mode in {"cuda-home-owner-stream", "cuda-home-private-streams"} and (work_kind != "complete-private-connected-decoder-wave"
+                or len(devices) != 1 or not devices[0].startswith("cuda:") or value["fallbackAcknowledged"])
+            or mode == "mini-regional-cuda-wave" and (work_kind != "complete-private-connected-decoder-wave"
+                or not 2 <= len(devices) <= 8 or any(not device.startswith("cuda:") for device in devices)
+                or value["fallbackAcknowledged"])
             or mode == "native-mixed-sequential" and (not devices or value["fallbackAcknowledged"] != any(device.startswith("cuda:") for device in devices))
-            or mode not in {"native-cpu", "native-metal", "explicit-cuda-cpu-tile", "native-mixed-sequential"}):
+            or mode not in {"native-cpu", "native-metal", "explicit-cuda-cpu-tile", "cuda-home-owner-stream", "cuda-home-private-streams",
+                "mini-regional-cuda-wave", "native-mixed-sequential"}):
         raise ValueError("whole-path mode cannot invent a native CUDA/XPU/NPU backend or inherit fallback authority")
     return copy.deepcopy(value)
 
@@ -123,7 +129,8 @@ class WholePathRecorder:
         self.observer_id, self._sequence = uuid.uuid4().hex, 0
 
     def begin(self, identity, candidate, *, synchronize, counters, resources):
-        identity, candidate = _identity(identity), _candidate(candidate)
+        identity = _identity(identity)
+        candidate = _candidate(candidate, work_kind=identity["workKind"])
         # Caller has already admitted this actual operation. A pre-start drain
         # excludes earlier asynchronous work; finish includes its own completion.
         drain_start = self.clock_ns()
@@ -301,7 +308,8 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
     observed ranges are a conservative finite-sample rule, not a confidence or
     quality guarantee. No matched evidence always retains the current fallback.
     """
-    identity, current_candidate = _identity(identity), _candidate(current_candidate)
+    identity = _identity(identity)
+    current_candidate = _candidate(current_candidate, work_kind=identity["workKind"])
     if type(minimum_samples) is not int or minimum_samples < 2 or not callable(verify_receipt):
         raise ValueError("whole-path selection needs its runtime verifier and at least two matched samples")
     key, current_sha = comparison_key(identity), current_candidate["planSha256"]
@@ -324,7 +332,7 @@ def select_whole_path_candidate(receipts, *, identity, current_candidate, verify
                 calibration_invalid = calibration_invalid or calibrated
                 ignored += 1
                 continue
-            candidate = _candidate(receipt["candidate"])
+            candidate = _candidate(receipt["candidate"], work_kind=identity["workKind"])
             if not candidate["supported"]:
                 ignored += 1
                 continue

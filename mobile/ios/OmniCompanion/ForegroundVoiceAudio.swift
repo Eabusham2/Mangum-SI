@@ -7,13 +7,61 @@ private struct VoiceAudioError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// The audio callback retains only a one-bit cue, never microphone PCM.
+/// A rejected final consumes its level cue. Retry at most once per reply and
+/// only after a new quiet interval; subsequent fresh cues may stop and listen.
+struct CompanionPlaybackCueState {
+    enum Decision { case wait, retryRecognition, interrupt }
+    private enum Rearm { case armed, awaitingQuiet(Double), retryReady }
+    private var gate = CompanionSpeechLevelGate()
+    private var rearm = Rearm.armed
+    private var retried = false
+    private(set) var detected = false
+
+    mutating func observe(rms: Double, seconds: Double) {
+        switch rearm {
+        case .armed:
+            if !detected { detected = gate.observe(rms: rms, seconds: seconds) }
+        case .awaitingQuiet(let elapsed):
+            let quiet = (0..<0.035).contains(rms) && seconds > 0 && seconds <= 0.15 ? elapsed + seconds : 0
+            if quiet >= 0.30 {
+                gate = CompanionSpeechLevelGate()
+                rearm = retried ? .armed : .retryReady
+            } else {
+                rearm = .awaitingQuiet(quiet)
+            }
+        case .retryReady: break
+        }
+    }
+
+    mutating func rejectDetectedTranscript() {
+        guard detected else { return }
+        detected = false
+        rearm = .awaitingQuiet(0)
+    }
+
+    mutating func poll(recognizing: Bool) -> Decision {
+        if case .retryReady = rearm, !recognizing {
+            rearm = .armed
+            retried = true
+            return .retryRecognition
+        }
+        return detected && !recognizing ? .interrupt : .wait
+    }
+}
+
+/// The audio callback retains only a one-bit cue. With explicit voice opt-in,
+/// it also streams echo-controlled PCM directly to the on-device recognizer.
 private final class VoicePlaybackLevelTap: @unchecked Sendable {
     private let lock = NSLock()
-    private var gate = CompanionSpeechLevelGate()
-    private var activity = false
+    private var cue = CompanionPlaybackCueState()
     private var samples = 0
     private var squares = 0.0
+    private var speechInput: SFSpeechAudioBufferRecognitionRequest?
+
+    func setSpeechInput(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock(); defer { lock.unlock() }
+        speechInput = request
+    }
 
     func measure(_ buffer: AVAudioPCMBuffer) {
         guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
@@ -22,21 +70,34 @@ private final class VoicePlaybackLevelTap: @unchecked Sendable {
         let window = Int(rate / 50)
         guard lock.try() else { return }
         defer { lock.unlock() }
-        guard !activity else { return }
+        speechInput?.append(buffer)
+        guard !cue.detected else { return }
         for i in 0..<Int(buffer.frameLength) {
             let sample = Double(channel[i])
             squares += sample * sample
             samples += 1
             if samples >= window {
-                activity = gate.observe(rms: sqrt(squares / Double(samples)), seconds: Double(samples) / rate)
+                cue.observe(rms: sqrt(squares / Double(samples)), seconds: Double(samples) / rate)
                 squares = 0
                 samples = 0
-                if activity { break }
+                if cue.detected { break }
             }
         }
     }
 
-    var detected: Bool { lock.lock(); defer { lock.unlock() }; return activity }
+    var detected: Bool { lock.lock(); defer { lock.unlock() }; return cue.detected }
+
+    func rejectDetectedTranscript() {
+        lock.lock(); defer { lock.unlock() }
+        cue.rejectDetectedTranscript()
+        samples = 0
+        squares = 0
+    }
+
+    func poll(recognizing: Bool) -> CompanionPlaybackCueState.Decision {
+        lock.lock(); defer { lock.unlock() }
+        return cue.poll(recognizing: recognizing)
+    }
 }
 
 @MainActor
@@ -53,6 +114,12 @@ private final class EchoControlledPlayback {
     var tapInstalled = false
     var queued = 0
     var synthesisComplete = false
+    var recognition: SFSpeechRecognitionTask?
+    var recognitionID: UUID?
+    var speechInput: SFSpeechAudioBufferRecognitionRequest?
+    var recognitionSilence: Task<Void, Never>?
+    var lastTranscript = ""
+    var waitingForFinalTranscript = false
     var lastProgress = ProcessInfo.processInfo.systemUptime
 
     init(text: String, monitor: CompanionVoicePlaybackMonitor, completed: @escaping (Bool) -> Void) {
@@ -71,6 +138,7 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
     private var latest = ""
     private var epoch = UUID()
     private var hearing: ((Result<String, Error>) -> Void)?
+    private var hearingBegan: (() -> Void)?
     private var speech: (ObjectIdentifier, (Bool) -> Void)?
     private var echoPlayback: EchoControlledPlayback?
     private var watchPlayback: Task<Void, Never>?
@@ -106,6 +174,14 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
     }
 
     func listen(_ completion: @escaping (Result<String, Error>) -> Void) throws {
+        try listenLocally(began: nil, completion: completion)
+    }
+
+    func listenForInterruption(began: @escaping () -> Void, completion: @escaping (Result<String, Error>) -> Void) throws {
+        try listenLocally(began: began, completion: completion)
+    }
+
+    private func listenLocally(began: (() -> Void)?, completion: @escaping (Result<String, Error>) -> Void) throws {
         guard UIApplication.shared.applicationState == .active,
               let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition,
               SFSpeechRecognizer.authorizationStatus() == .authorized else {
@@ -124,6 +200,7 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
         request.taskHint = .dictation
         self.request = request
         self.hearing = completion
+        self.hearingBegan = began
         latest = ""
         let current = epoch
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
@@ -135,8 +212,19 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
         }
         engine.prepare()
         try engine.start()
+        scheduleListenLimit(nanoseconds: 30_000_000_000)
+    }
+
+    func finishInterruptionSoon() {
+        guard engine != nil, hearing != nil else { return }
+        scheduleListenLimit(nanoseconds: 2_500_000_000)
+    }
+
+    private func scheduleListenLimit(nanoseconds: UInt64) {
+        let current = epoch
+        limit?.cancel()
         limit = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: nanoseconds) } catch { return }
             if self?.epoch == current { self?.finishListening() }
         }
     }
@@ -227,6 +315,7 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
             playback.engine.attach(playback.player)
             playback.engine.connect(playback.player, to: playback.engine.mainMixerNode, format: format)
             let meter = playback.levelTap
+            startPlaybackRecognition(playback)
             input.installTap(onBus: 0, bufferSize: 1024, format: microphone) { buffer, _ in meter.measure(buffer) }
             playback.tapInstalled = true
             do { try playback.engine.start() } catch { failEchoPlayback(id); return }
@@ -255,6 +344,67 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
             [.builtInReceiver, .builtInSpeaker].contains(route.outputs[0].portType)
     }
 
+    private func startPlaybackRecognition(_ playback: EchoControlledPlayback) {
+        guard playback.recognitionID == nil, let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition,
+              SFSpeechRecognizer.authorizationStatus() == .authorized else { return }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        playback.speechInput = request
+        playback.levelTap.setSpeechInput(request)
+        let id = playback.id, attempt = UUID()
+        playback.recognitionID = attempt
+        playback.recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let text = result?.bestTranscription.formattedString
+            let final = result?.isFinal == true
+            Task { @MainActor in
+                self?.playbackRecognitionResult(id, attempt: attempt, text: text, final: final, failed: error != nil)
+            }
+        }
+    }
+
+    private func playbackRecognitionResult(_ id: UUID, attempt: UUID, text: String?, final: Bool, failed: Bool) {
+        guard let playback = echoPlayback, playback.id == id, playback.recognitionID == attempt, playback.recognition != nil else { return }
+        guard UIApplication.shared.applicationState == .active, Self.isQualifiedRoute, playback.engine.isRunning,
+              playback.engine.inputNode.isVoiceProcessingEnabled, playback.engine.outputNode.isVoiceProcessingEnabled else {
+            failEchoPlayback(id); return
+        }
+        if final || failed {
+            clearPlaybackRecognition(playback)
+            if final, let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, playback.levelTap.detected {
+                if playback.monitor.transcript(text) { return }
+                playback.levelTap.rejectDetectedTranscript()
+            }
+            if playback.waitingForFinalTranscript { completeEchoPlayback(playback) }
+            return
+        }
+        guard let text, !text.isEmpty, text != playback.lastTranscript, playback.levelTap.detected else { return }
+        playback.lastTranscript = text
+        playback.recognitionSilence?.cancel()
+        playback.recognitionSilence = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 1_350_000_000) } catch { return }
+            guard let current = self?.echoPlayback, current.id == id, current.recognitionID == attempt,
+                  let request = current.speechInput else { return }
+            current.levelTap.setSpeechInput(nil)
+            current.speechInput = nil
+            request.endAudio()
+            current.recognition?.finish()
+        }
+    }
+
+    private func clearPlaybackRecognition(_ playback: EchoControlledPlayback) {
+        playback.recognitionSilence?.cancel()
+        playback.recognitionSilence = nil
+        playback.levelTap.setSpeechInput(nil)
+        playback.speechInput = nil
+        let task = playback.recognition
+        playback.recognition = nil
+        playback.recognitionID = nil
+        playback.lastTranscript = ""
+        task?.cancel()
+    }
+
     private func startLevelCheck(_ id: UUID) {
         watchPlayback?.cancel()
         watchPlayback = Task { [weak self] in
@@ -266,7 +416,11 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
                       playback.engine.outputNode.isVoiceProcessingEnabled else { self.failEchoPlayback(id); return }
                 let idle = ProcessInfo.processInfo.systemUptime - playback.lastProgress
                 if idle > (playback.queued == 0 ? 1.5 : 8) { self.failEchoPlayback(id); return }
-                if playback.levelTap.detected { playback.monitor.activity(); return }
+                switch playback.levelTap.poll(recognizing: playback.recognition != nil) {
+                case .retryRecognition: self.startPlaybackRecognition(playback)
+                case .interrupt: playback.monitor.activity(); return
+                case .wait: break
+                }
             }
         }
     }
@@ -280,6 +434,22 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
 
     private func finishEchoPlaybackIfReady(_ playback: EchoControlledPlayback) {
         guard playback.synthesisComplete, playback.queued == 0 else { return }
+        if playback.recognition != nil && playback.levelTap.detected {
+            guard !playback.waitingForFinalTranscript else { return }
+            playback.waitingForFinalTranscript = true
+            watchPlayback?.cancel()
+            let id = playback.id
+            watchPlayback = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                guard let self, let current = self.echoPlayback, current.id == id else { return }
+                self.completeEchoPlayback(current)
+            }
+            return
+        }
+        completeEchoPlayback(playback)
+    }
+
+    private func completeEchoPlayback(_ playback: EchoControlledPlayback) {
         clearEchoPlayback()
         releaseAudio()
         playback.completed(true)
@@ -298,6 +468,7 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
     private func clearEchoPlayback() {
         guard let playback = echoPlayback else { return }
         echoPlayback = nil
+        clearPlaybackRecognition(playback)
         watchPlayback?.cancel(); watchPlayback = nil
         if playback.tapInstalled { playback.player.stop() }
         playback.engine.stop()
@@ -350,6 +521,10 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
         }
         guard engine != nil, let text, !text.isEmpty, latest != text else { return }
         latest = text
+        if let began = hearingBegan, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hearingBegan = nil
+            began()
+        }
         silence?.cancel()
         silence = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
@@ -374,6 +549,7 @@ final class ForegroundVoiceAudio: NSObject, CompanionVoiceAudio, AVSpeechSynthes
     private func clearRecognition() {
         epoch = UUID()
         hearing = nil
+        hearingBegan = nil
         limit?.cancel(); limit = nil
         silence?.cancel(); silence = nil
         endInput()

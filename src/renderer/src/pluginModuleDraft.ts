@@ -30,13 +30,7 @@ export function replacePluginStyleModuleCss(script: string, css: string): string
   return `${STYLE_HEADER}${JSON.stringify(css)}${script.slice(script.indexOf(";\nconst runtime =", STYLE_HEADER.length))}`;
 }
 
-export function newPluginAuthoringPackage(): OmniPluginPackage {
-  return { format: OMNI_PLUGIN_FORMAT, formatVersion: OMNI_PLUGIN_FORMAT_VERSION, manifest: {
-    id: "my.plugin", version: "1.0.0", name: "My plugin", description: "Describe this feature package.",
-    author: "Local author", license: "All rights reserved", documentation: "# My plugin\n\nDescribe what this package adds and every permission it needs.",
-    capabilities: [], tools: [], panels: [], interactivePanels: [], runtimeModules: [], themes: [], trainingFormats: []
-  } };
-}
+export { newPluginAuthoringPackage } from "../../shared/plugins";
 
 /** Editor shape guard only. Main's canonical validation remains authoritative. */
 export function readPluginAuthoringPackage(text: string): OmniPluginPackage {

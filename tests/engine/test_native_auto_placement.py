@@ -8,16 +8,21 @@ import ast
 import copy
 import importlib.util
 from pathlib import Path
+import sys
 import types
 import unittest
 from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("omni_native_auto_placement_data",
+PACKAGE = "_omni_native_auto_placement_data"
+package = types.ModuleType(PACKAGE); package.__path__ = [str(ROOT / "engine" / "omni_core")]
+sys.modules[PACKAGE] = package
+spec = importlib.util.spec_from_file_location(PACKAGE + ".native_auto_placement",
     ROOT / "engine" / "omni_core" / "native_auto_placement.py")
 DATA = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(DATA)
+ACC = importlib.import_module(PACKAGE + ".acceleration")
 
 
 def measurement(rate, scope="memory-copy"):
@@ -94,6 +99,40 @@ class NativeAutoPlacementDataTests(unittest.TestCase):
             self.assertEqual(result["targetDevice"], "cpu")
         self.assertEqual(DATA.select_native_auto_placement(types.SimpleNamespace(device="auto"),
             types.SimpleNamespace(device_resources=None))["targetDevice"], "cpu")
+
+    def test_acceleration_off_keeps_current_auto_and_explicit_devices_without_repricing(self):
+        value = topology()
+        policy = types.SimpleNamespace(device_resources=types.SimpleNamespace(topology=lambda: value))
+        config = types.SimpleNamespace(device="auto", native_architecture={"formatVersion": 5,
+            "inventory": {"maximumProjectionBytes": 1048576, "staticNonweightTensorBytes": 1024}})
+        with patch.object(DATA, "measure_selected_memory_tiers", return_value=value) as measure, \
+                patch.object(DATA, "_admitted", return_value=(["cpu", "mps"], {})):
+            with ACC.acceleration_scope(False):
+                self.assertEqual(DATA.select_native_auto_placement(config, policy)["targetDevice"], "cpu")
+                self.assertEqual(DATA.select_native_auto_placement(config, policy, current_device="mps")["targetDevice"], "mps")
+                explicit = types.SimpleNamespace(device="cuda:2")
+                self.assertEqual(DATA.select_native_auto_placement(explicit, policy)["targetDevice"], "cuda:2")
+                measure.assert_not_called()
+            self.assertEqual(DATA.select_native_auto_placement(config, policy)["targetDevice"], "mps")
+        basic = types.ModuleType(PACKAGE + ".basic_optional_execution")
+        def denied(*_args, **_kwargs): self.fail("Off dispatched optional Basic coprocessor trials")
+        basic.select_basic_projection_placement = denied
+        with ACC.acceleration_scope(False), patch.dict(sys.modules, {basic.__name__: basic}):
+            self.assertEqual(DATA.select_native_auto_placement(config, policy, current_device="xpu:0", basic=True)["targetDevice"], "xpu:0")
+
+    def test_acceleration_off_context_topology_is_read_only_and_retires_existing_probe(self):
+        value, released = topology(), []
+        manager = types.SimpleNamespace(topology=lambda: value, record_performance_measurements=lambda _: None)
+        policy = types.SimpleNamespace(device_resources=manager)
+        policy.__dict__[DATA._RETIRING] = [types.SimpleNamespace(release=lambda: released.append("old lease"))]
+        with patch.object(DATA, "_admitted", return_value=(["cpu", "mps"], {})), \
+                patch.object(DATA, "_probe", return_value=value) as probe:
+            with ACC.acceleration_scope(False):
+                self.assertIs(DATA.measured_context_topology(policy, torch_module=object()), value)
+                self.assertEqual(released, ["old lease"])
+                probe.assert_not_called()
+            self.assertIs(DATA.measured_context_topology(policy, torch_module=object()), value)
+        probe.assert_called_once()
 
     def test_optional_failure_is_once_per_policy_but_cancellation_is_not_swallowed(self):
         class MetadataProbe:
@@ -249,7 +288,8 @@ class NativeAutoPlacementDataTests(unittest.TestCase):
         self.assertNotIn("config.device =", constructor)
         prepare = ast.unparse(methods["prepare_native_execution"])
         self.assertLess(prepare.index("typed-native-target-change-requires-unload-reload"), prepare.index("root.to(target)"))
-        update = ast.unparse(methods["update_config"])
+        self.assertIn("self._update_runtime_config(", ast.unparse(methods["update_config"]))
+        update = ast.unparse(methods["_update_runtime_config"])
         retire = update.index("retire_native_auto_placement_probe")
         self.assertLess(retire, update.index("def assign("))
         self.assertIn("retire_native_auto_placement_probe", ast.unparse(methods["close"]))

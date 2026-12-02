@@ -12,6 +12,8 @@ import math
 import re
 import time
 
+from .acceleration import acceleration_enabled
+
 
 PROBE_PAYLOAD_BYTES = 64 * 1024
 PROBE_RAM_BYTES = PROBE_PAYLOAD_BYTES * 8
@@ -244,6 +246,10 @@ def measure_selected_memory_tiers(policy, *, minimum=PROBE_RAM_BYTES, torch_modu
     if manager is None:
         return {"devices": [], "links": []}
     retire_native_auto_placement_probe(policy)
+    if not acceleration_enabled():
+        # Keep physical discovery, configured pools, and cached telemetry.
+        # Off never allocates or times an optional copy probe.
+        return manager.topology()
     cached = policy.__dict__.get(_CACHE)
     identity = policy.__dict__.get(_CACHE_IDENTITY)
     if cached is not None and identity is None:
@@ -299,6 +305,10 @@ def select_native_auto_placement(config, policy, *, current_device="cpu", basic=
     """Actual constructor/quiescent consumer; no model execution or conversion."""
     requested = getattr(config, "device", "auto")
     settings = getattr(policy, "device_resources", None)
+    if _canonical(requested) == "auto" and not manual_regional and not acceleration_enabled():
+        retire_native_auto_placement_probe(policy)
+        result = choose_measured_native_placement(None, (), current_device=current_device, requested_device=requested, basic=basic)
+        return {**result, "reason": "acceleration-off-current-device-retained"}
     if (basic and _canonical(requested) == "auto" and not manual_regional and settings is not None
             and isinstance(getattr(config, "native_architecture", None), Mapping)):
         from .basic_optional_execution import select_basic_projection_placement

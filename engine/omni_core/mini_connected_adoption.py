@@ -40,6 +40,7 @@ class MiniConnectedLoadPlan:
     tile_bytes: int
     page_tokens: int
     resume_checkpoint: tuple[str, str] | None = None
+    region_scratch_bytes: tuple[int, ...] = ()
 
     def require(self, storage):
         if not is_mini_connected_digest(self.root_sha256):
@@ -60,12 +61,20 @@ def _require_mini_connected_cpu_plan(plan, storage):
                 plan.cpu_hot_bytes, plan.resident_bytes, plan.tile_bytes, plan.page_tokens))
             or type(plan.scratch_bytes) is not int or not 0 <= plan.scratch_bytes <= payer.shared_storage_pool_bytes):
         raise ValueError("Connected Mini needs its exact admitted CPU and primary-storage policy")
+    scratch = plan.region_scratch_bytes
+    mapped = bool(scratch)
+    if (type(scratch) is not tuple or mapped and (not 2 <= len(scratch) <= 256 or plan.scratch_bytes != 0
+            or any(type(n) is not int or n < 0 or n % 4096 for n in scratch)
+            or not 0 < sum(scratch) <= payer.shared_storage_pool_bytes)):
+        raise ValueError("Connected Mini needs exact non-overlapping retained KV region caps")
     settings = None if payer.device_resources is None else payer.device_resources.settings
-    if settings is not None and (settings["allowStorageSpill"] or settings["autoIncreaseStorage"]
-            or settings["storageDirectories"] or (settings.get("regionalExecution") or {}).get("enabled")
-            or any((row["deviceId"] != "ram:system" or row["autoIncrease"]) and row["enabled"]
-                for row in settings["allocations"])):
-        raise ValueError("Connected Mini requires an admitted CPU primary-storage policy without external spill")
+    if (mapped != payer._retained_kv_drive_placement or mapped and settings is None
+            or settings is not None and (settings["allowStorageSpill"] != mapped
+                or bool(settings["storageDirectories"]) != mapped or not mapped and settings["autoIncreaseStorage"]
+                or (settings.get("regionalExecution") or {}).get("enabled")
+                or any(row["enabled"] and row["deviceId"] != "ram:system"
+                    and not (mapped and row["deviceId"].startswith("storage:")) for row in settings["allocations"]))):
+        raise ValueError("Connected Mini requires its admitted CPU payer and exact retained KV placement")
 
 
 @dataclass
@@ -319,7 +328,7 @@ class _Mount:
             head = stores.conversation_ledger.connection.execute("SELECT entry_key FROM entries ORDER BY sequence DESC LIMIT 1").fetchone()
             if head != ("trace:" + _settled_recovery_marker["id"],):
                 raise RuntimeError("Connected Mini settled utility marker did not become the exact conversation head")
-        write_mini_connected_controller_state(brain, stores)
+        write_mini_connected_controller_state(brain, stores, cancelled=stopped)
         write_mini_connected_replay_queue(brain, stores)
         try:
             committed = commit_mini_connected_checkpoint(request.storage, architecture, checkpoint.links, checkpoint.decoder,
@@ -414,7 +423,7 @@ def load_leased_mini_connected(cls, storage, expected_brain_id, runtime_config, 
                 page_tokens=plan.page_tokens, resource_policy=payer)
             mount.retirements.append(working.close)
             opened = open_mini_connected_checkpoint(storage, weights, working, scratch / "regions", cancelled=cancelled,
-                _resume_checkpoint=plan.resume_checkpoint)
+                _resume_checkpoint=plan.resume_checkpoint, _region_scratch_bytes=plan.region_scratch_bytes)
             checkpoint = opened.__enter__()
             mount.retirements.append(lambda: opened.__exit__(None, None, None))
             with _record(engine / "mini-connected-sources", _MANIFEST, payer) as (source, _):
@@ -450,6 +459,10 @@ def load_leased_mini_connected(cls, storage, expected_brain_id, runtime_config, 
                 if minimum > brain.config.max_seq_len or epoch != brain._attention_epoch():
                     raise ValueError("Connected Mini cannot mount the cursor outside its exact context or attention boundary")
                 brain.activity_clock = ActivityClock.from_state(clock)
+            from .mini_connected_working_clock import restore_mini_connected_working_clock
+            restore_mini_connected_working_clock(brain)
+            from .mini_connected_resident_working import restore_mini_connected_resident_working
+            restore_mini_connected_resident_working(brain, stores, cancelled=cancelled)
             with _record(engine, "brain.json", payer) as (reopened, root_sha):
                 if root_sha != plan.root_sha256 or reopened != checkpoint.selected_root:
                     raise ValueError("Connected Mini selected Root changed before Worker adoption")

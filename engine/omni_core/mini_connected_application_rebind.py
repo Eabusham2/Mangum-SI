@@ -17,11 +17,11 @@ from .mini_connected_application import _storage, _validate_root
 from .mini_connected_application_state import _ROOT, _SIDECARS, _assert_database_role, validate_application_state
 from .mini_connected_layout import is_mini_connected_digest, is_mini_connected_id
 from .mini_connected_sources import _check, _record, _unique_json
+from .mini_connected_working_clock import DDL as _WORKING_CHECKPOINT_DDL, TABLE as _WORKING_CHECKPOINT_TABLE, read_mini_connected_working_clock
 from .mini_creation_origin import _owned_file
 from .offload import ResourcePolicy
 from .ultra_whole_brain_catalog import _owned_fd
 from .unlearning_fence import read_source_fence
-from .working_activity import read_activity_baseline
 
 
 _WINDOW = 65536
@@ -51,6 +51,7 @@ _WORKING = _schema(_SEQUENCE,
     ("index", "working_pages_updated", "working_pages", "CREATE INDEX working_pages_updated ON working_pages(updated_at)"))
 _CLOCK = _schema(("table", "working_activity_clock", "working_activity_clock", "CREATE TABLE working_activity_clock("
     "singleton INTEGER PRIMARY KEY CHECK(singleton=1),format TEXT NOT NULL,version INTEGER NOT NULL,activity_at REAL NOT NULL,wall_at REAL)"))
+_SELECTED_CLOCK = _schema(("table", _WORKING_CHECKPOINT_TABLE, _WORKING_CHECKPOINT_TABLE, _WORKING_CHECKPOINT_DDL))
 
 
 @dataclass(frozen=True)
@@ -113,7 +114,7 @@ def _stream(image, payer, cancelled, output=None):
 
 
 def _require_neutral_working(db, source_id, extent, payer, cancelled):
-    read_activity_baseline(db)
+    read_mini_connected_working_clock(db)
     rows = db.execute("SELECT sequence,length(CAST(assembly_id AS BLOB)),length(CAST(metadata_json AS BLOB)) FROM working_pages ORDER BY sequence")
     try:
         for sequence, key_bytes, metadata_bytes in rows:
@@ -147,6 +148,9 @@ def _require_neutral_working(db, source_id, extent, payer, cancelled):
 
 
 def _role(image, role, owner, payer, cancelled):
+    from .mini_connected_merge_afterimages import _DDL as _AFTERIMAGE_DDL, _TABLE as _AFTERIMAGE_TABLE
+    from .mini_connected_resident_working import _DDL as _RESIDENT_DDL, _TABLE as _RESIDENT_TABLE
+
     _no_sidecars(image.path)
     with payer.reserve_ram(2 * 1024 * 1024, "Connected Mini application rebind SQLite role verification"), \
             closing(sqlite3.connect(image.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
@@ -156,15 +160,24 @@ def _role(image, role, owner, payer, cancelled):
             raise ValueError("Connected Mini application rebind SQLite integrity differs")
         if role != "conversation":
             # Read bounded object declarations before allowing opaque byte copies.
-            records = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 8").fetchall()
+            records = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 11").fetchall()
             actual = _schema(*records)
-            expected = _REPLAY if role == "replay" else {**_WORKING, **(_CLOCK if "working_activity_clock" in actual else {})}
+            expected = _REPLAY if role == "replay" else {**_WORKING,
+                **(_CLOCK if "working_activity_clock" in actual else {}),
+                **(_SELECTED_CLOCK if _WORKING_CHECKPOINT_TABLE in actual else {}),
+                **(_schema(("table", _AFTERIMAGE_TABLE, _AFTERIMAGE_TABLE, _AFTERIMAGE_DDL),
+                    ("index", f"sqlite_autoindex_{_AFTERIMAGE_TABLE}_1", _AFTERIMAGE_TABLE, None))
+                    if _AFTERIMAGE_TABLE in actual else {}),
+                **(_schema(("table", _RESIDENT_TABLE, _RESIDENT_TABLE, _RESIDENT_DDL)) if _RESIDENT_TABLE in actual else {})}
             if (len(records) != len(expected) or actual != expected or db.execute("PRAGMA user_version").fetchone() != (0,)
                     or db.execute("PRAGMA application_id").fetchone() != (0,) or db.execute(
                     "SELECT 1 FROM sqlite_sequence WHERE name IS NOT ? LIMIT 1", ("replay" if role == "replay" else "working_pages",)).fetchone()):
                 raise ValueError(f"Connected Mini {role} SQLite schema is not a known owner-neutral role; explicit re-sealing is required")
             if role == "working":
                 _require_neutral_working(db, owner, image.bytes, payer, cancelled)
+                if _AFTERIMAGE_TABLE in actual and db.execute(
+                        f"SELECT 1 FROM {_AFTERIMAGE_TABLE} WHERE source_brain_id=? LIMIT 1", (owner,)).fetchone():
+                    raise ValueError("Connected Mini saved afterimage receipt cannot belong to the joint working owner")
     _no_sidecars(image.path)
 
 

@@ -89,7 +89,7 @@ Build on a native host for the target OS and architecture:
 | Linux x64 | `npm run package:linux:x64` |
 | Linux arm64 | `npm run package:linux:arm64` |
 
-Packages are written beneath `release/`. Each desktop package includes its engine worker. The Windows ARM64 shell uses an x64 worker under Windows 11 emulation.
+Standard packages are written beneath `release/`. Each desktop package includes its engine worker. The standard Windows ARM64 shell uses an x64 worker under Windows 11 emulation. A separate [native Windows ARM64 qualification package](v2/windows-arm64-native-qualification.md) can use a sealed native worker without changing the release target.
 
 See the [release procedure](RELEASE.md) for dependency locks, signing, checksums, licensing files, and verification. A local build does not publish a release.
 

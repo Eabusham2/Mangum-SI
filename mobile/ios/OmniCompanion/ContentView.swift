@@ -269,7 +269,7 @@ private struct ChatView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
-                Text("iOS recognizes speech on this device and sends finished transcripts to \(model.selectedBrainName) in Studio. The Interrupt button stops the reply. Spoken interruption also uses the mic during playback on a supported echo-controlled route; it measures sound locally without recognizing or sending it. Wait for Listening before speaking your next message.")
+                Text("iOS recognizes speech on this device and sends finished transcripts to \(model.selectedBrainName) in Studio. With spoken interruption, the microphone can stay active while Studio generates a reply. During playback it listens only on supported echo-controlled routes. On other routes use Interrupt, then speak when Listening appears.")
             }
             .onChange(of: scenePhase) { phase in
                 model.voiceConversation.foregroundChanged(active: phase == .active, background: phase == .background)
@@ -283,7 +283,8 @@ private struct ChatView: View {
             .onAppear { model.voiceConversation.foregroundChanged(active: scenePhase == .active) }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
                 .receive(on: DispatchQueue.main)) { _ in
-                if model.voiceConversation.state == .listening || model.voiceConversation.state == .speaking || model.voiceConversation.state == .interrupting {
+                if model.voiceConversation.state == .listening || model.voiceConversation.state == .speaking ||
+                    model.voiceConversation.state == .interrupting || model.voiceConversation.isWaitingMonitored {
                     model.voiceConversation.stop("Voice stopped because audio was interrupted.")
                 }
             }
@@ -416,6 +417,20 @@ private struct Composer: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if let review = model.resumeFileReview {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("This saved reply needs Studio to review \(review.fileCount) retained \(review.fileCount == 1 ? "file" : "files"). Asking won't start the reply.")
+                        .font(.footnote)
+                    HStack {
+                        Button("Ask Studio to review") { model.requestResumeFileReview(review) }
+                            .disabled(model.isChatting || model.isLearning || model.isCheckingResume)
+                        Button("Not now", action: model.dismissResumeFileReview)
+                    }.buttonStyle(.bordered)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            } else if let notice = model.resumeFileReviewNotice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let next = model.pendingToolReviews.first {
                 Button(model.pendingToolReviews.count == 1 ? "Review tool" : "Review tool (\(model.pendingToolReviews.count))") {
                     model.openToolReview(next)
@@ -540,7 +555,7 @@ private struct Composer: View {
                     Image(systemName: model.isChatting ? "text.badge.plus" : "arrow.up").frame(width: 32, height: 32)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isStopping || model.isAttaching)
+                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isStopping || model.isAttaching || model.isCheckingResume)
                 .accessibilityLabel(model.isChatting ? "Queue message" : "Send message")
                 .accessibilityIdentifier("sendButton")
             }
@@ -560,6 +575,7 @@ private struct Composer: View {
                 .frame(maxHeight: 100)
                 if !model.isChatting {
                     Button("Send next queued message", action: model.sendNextQueued).font(.caption)
+                        .disabled(model.isCheckingResume)
                         .accessibilityIdentifier("sendNextQueuedButton")
                 }
             }
@@ -606,7 +622,8 @@ private struct Composer: View {
                 Label("Listening", systemImage: "mic.fill").foregroundStyle(.red)
                 Button("Finish speaking", action: voice.finishListening)
             case .waiting:
-                Text("Waiting for Studio…").foregroundStyle(.secondary)
+                Text(voice.isWaitingMonitored ? "Waiting for Studio · listening for interruption" : "Waiting for Studio…")
+                    .foregroundStyle(.secondary)
             case .speaking:
                 Label(voice.isPlaybackMonitored ? "Reading · listening for interruption" : "Reading reply",
                       systemImage: voice.isPlaybackMonitored ? "mic.fill" : "speaker.wave.2")
@@ -626,38 +643,585 @@ private struct Composer: View {
     }
 }
 
+private struct MobileStoredRowPicker: View {
+    let row: Int
+    let rowCount: Int
+    let isControlRow: Bool
+    let busy: Bool
+    let open: (Int) -> Void
+    @State private var selection = ""
+
+    private var selectedRow: Int? {
+        guard !selection.isEmpty, selection.utf8.allSatisfy({ (48...57).contains($0) }),
+              let target = Int(selection), target >= 0, target < rowCount else { return nil }
+        return target
+    }
+
+    var body: some View {
+        HStack {
+            let rowLabel = isControlRow ? "Stored control row" : "Stored row"
+            TextField("\(rowLabel) (0–\(rowCount - 1))", text: $selection)
+                .keyboardType(.numberPad)
+                .accessibilityLabel(Text(verbatim: rowLabel))
+            Button(isControlRow ? "Go to control row" : "Go to row") {
+                if let target = selectedRow { open(target) }
+            }.disabled(busy || selectedRow == nil || selectedRow == row)
+        }
+    }
+}
+
+private struct SavedMapGraph: View {
+    let graph: MobileBrainMapPage.Graph
+    let records: [MobileBrainMapPage.Record]
+    let open: (MobileBrainMapPage.Graph.Node) -> Void
+    let openPathway: (String) -> Void
+    let expanded: Bool
+    let toggleExpansion: () -> Void
+    @Binding var viewport: MobileBrainMapViewport
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var baseRowHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .body) private var nodeFontSize: CGFloat = 15
+
+    private func actionLabel(_ action: String?) -> String? {
+        switch action {
+        case "synapses": "Open selected neuron"
+        case "assembly-members": "Open selected assembly"
+        case "activation-band": "Open selected activation band"
+        case "region-neurons": "Open saved region neurons"
+        case "owners": "Open region owners"
+        case "owner": "Open selected owner"
+        case "connections": "Open stored connections"
+        default: nil
+        }
+    }
+
+    private var zoomLabel: String { "\(Int((viewport.zoom * 100).rounded()))%" }
+    private var rowHeight: CGFloat { max(dynamicTypeSize.isAccessibilitySize ? 44 : 28, baseRowHeight * viewport.zoom) }
+    private var selectedNode: MobileBrainMapPage.Graph.Node? { graph.nodes.first { $0.id == viewport.selectedID } }
+
+    var body: some View {
+        if expanded {
+            GeometryReader { space in
+                VStack(alignment: .leading, spacing: 8) {
+                    fittedVertically { controls }.frame(maxHeight: space.size.height * 0.42)
+                    scrollGraph
+                    if let selectedNode, graph.kind != nil {
+                        fittedVertically { details(selectedNode) }.frame(maxHeight: space.size.height * 0.28)
+                    }
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                controls
+                if let selectedNode, graph.kind != nil { details(selectedNode) }
+                scrollGraph.frame(height: min(300, max(88, rowHeight * CGFloat(graph.nodes.count))))
+            }
+        }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Graph zoom").font(.caption)
+                Spacer()
+                Text(verbatim: zoomLabel).monospacedDigit().font(.caption)
+            }.accessibilityHidden(true)
+            Slider(value: $viewport.zoom, in: MobileBrainMapViewport.zoomRange, step: 0.05)
+                .accessibilityLabel("Graph zoom").accessibilityValue(zoomLabel)
+            ViewThatFits(in: .horizontal) {
+                HStack { viewportActions }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading) { viewportActions }
+            }.buttonStyle(.bordered)
+            if graph.kind == "live-router" {
+                Text("Highlighted channels fired in the latest recorded frame. Transmission does not imply firing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if graph.kind == nil {
+                Text("Solid: contains · Dashed: bridge").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var viewportActions: some View {
+        Button("Reset view", systemImage: "arrow.counterclockwise") { viewport.reset() }
+            .accessibilityHint("Restores 100 percent zoom and returns to the start of the graph.")
+        Button(expanded ? "Collapse graph" : "Expand graph",
+            systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            action: toggleExpansion)
+    }
+
+    private func fittedVertically<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ViewThatFits(in: .vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+            ScrollView { content() }
+        }
+    }
+
+    private func details(_ selected: MobileBrainMapPage.Graph.Node) -> some View {
+        let recordIDs = Set(graph.edges.filter { $0.source == selected.id || $0.target == selected.id }.compactMap(\.recordId))
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: selected.label).font(.subheadline.weight(.semibold))
+            if let detail = selected.detail { Text(verbatim: detail).font(.caption) }
+            ForEach(records.filter { recordIDs.contains($0.id) || $0.kind == "aggregate" && $0.id == selected.id }) { record in
+                Text(verbatim: "\(record.label) — \(record.detail)").font(.caption)
+                if record.kind == "pathway", let target = record.targetId {
+                    Button { openPathway(target) } label: {
+                        Text(verbatim: "Open pathway: \(record.label)")
+                    }.buttonStyle(.bordered)
+                }
+            }
+            if let label = actionLabel(selected.action), selected.action != "region-neurons" || selected.targetId != nil {
+                Button(label) { open(selected) }.buttonStyle(.bordered)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var scrollGraph: some View {
+        GeometryReader { space in
+            let gutter = 54 * viewport.zoom
+            ScrollView([.horizontal, .vertical]) {
+                if graph.nodes.isEmpty {
+                    Text(graph.kind == "live-router" ? "No channels in the latest recorded frame." : "No nodes on this saved map page.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(width: space.size.width, alignment: .leading)
+                } else {
+                    HStack(spacing: 0) {
+                        edgePaths(width: gutter)
+                        VStack(spacing: 0) {
+                            ForEach(graph.nodes) { node in
+                                Button {
+                                    if graph.kind == nil { open(node) } else { viewport.selectedID = node.id }
+                                } label: {
+                                    Text(verbatim: node.label).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                        .font(.system(size: nodeFontSize * viewport.zoom))
+                                        .fontWeight(node.fired == true ? .semibold : .regular)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityAddTraits(viewport.selectedID == node.id ? [.isSelected] : [])
+                                .frame(height: rowHeight)
+                            }
+                        }.frame(minWidth: max(0, space.size.width * max(1, viewport.zoom) - gutter))
+                    }
+                }
+            }
+            .clipped()
+            .id(viewport.originReset)
+            .accessibilityHint("Scroll horizontally or vertically to pan the graph.")
+        }
+    }
+
+    private func edgePaths(width: CGFloat) -> some View {
+        let rows = Dictionary(graph.nodes.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var solid = Path(), bridges = Path(), tips = Path()
+        for edge in graph.edges {
+            guard let from = rows[edge.source], let to = rows[edge.target] else { continue }
+            let start = rowHeight * (CGFloat(from) + 0.5), end = rowHeight * (CGFloat(to) + 0.5)
+            let bridge = edge.kind == "bridge", gutter = (bridge ? 5 : 24) * viewport.zoom
+            let loop: CGFloat = from == to ? 20 : 0
+            let arc = Path { path in
+                path.move(to: CGPoint(x: width, y: start))
+                path.addCurve(to: CGPoint(x: width, y: end),
+                    control1: CGPoint(x: gutter, y: start - loop), control2: CGPoint(x: gutter, y: end + loop))
+            }
+            if bridge { bridges.addPath(arc) } else { solid.addPath(arc) }
+            tips.move(to: CGPoint(x: width - 6, y: end - 3))
+            tips.addLine(to: CGPoint(x: width - 1, y: end))
+            tips.addLine(to: CGPoint(x: width - 6, y: end + 3))
+        }
+        return ZStack {
+            solid.stroke(.foreground, lineWidth: 1.5)
+            bridges.stroke(.foreground, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+            tips.stroke(.foreground, lineWidth: 1.5)
+        }
+        .frame(width: width, height: rowHeight * CGFloat(graph.nodes.count))
+        .accessibilityHidden(true)
+    }
+}
+
 private struct MobileBrainMapView: View {
     @EnvironmentObject private var model: CompanionViewModel
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var watchID: UUID?
+    @State private var watchTask: Task<Void, Never>?
+    @State private var activityMessage: String?
+    @State private var activityFrames: [MobileRouterActivityPage.Frame] = []
+    @State private var activityStart = 0
+    @State private var channelStartInput = "0"
+    @State private var channelCountInput = "16"
+    @State private var observeContacts = false
+    @State private var contactOffsetInput = "0"
+    @State private var contactCountInput = "16"
+    @State private var contactMessage: String?
+    @State private var contactEvents: [MobileRouterActivityPage.Transmission] = []
+    @State private var contactWindow: MobileRouterActivityPage.Transmissions.Window?
+    @State private var contactDirection: MobileRouterContactDirection?
+    @State private var switchingContactWindow = false
+    @State private var savedViewport = MobileBrainMapViewport()
+    @State private var liveViewport = MobileBrainMapViewport()
+    @State private var expandedGraph: ExpandedGraph?
+
+    private enum ExpandedGraph { case saved, live }
+
+    private var savedGraphScope: MobileSavedBrainMapViewportScope? {
+        model.brainMapPage.map { MobileSavedBrainMapViewportScope(brainID: model.selectedBrainID, page: $0) }
+    }
+
+    private var activityViewport: (start: Int, count: Int)? {
+        guard let start = Int(channelStartInput), let count = Int(channelCountInput),
+              (1...64).contains(count), (0...(Int(Int32.max) - count)).contains(start) else { return nil }
+        return (start, count)
+    }
+    private var contactOffset: Int? {
+        guard let value = Int(contactOffsetInput), (0...65535).contains(value) else { return nil }
+        return value
+    }
+    private var contactPageSize: Int? {
+        guard let value = Int(contactCountInput), (1...128).contains(value) else { return nil }
+        return value
+    }
+
+    private var liveGraph: (MobileBrainMapPage.Graph, [MobileBrainMapPage.Record])? {
+        let latest = activityFrames.first
+        let fired = Set(latest?.spikes.enumerated().compactMap { $0.element == 1 ? activityStart + $0.offset : nil } ?? [])
+        let channels = fired.union(contactEvents.flatMap { [$0.sourceChannel, $0.targetChannel] }).sorted()
+        guard !channels.isEmpty else { return nil }
+        let nodes = channels.map { channel in
+            let spike = fired.contains(channel)
+            return MobileBrainMapPage.Graph.Node(id: String(channel), label: "Channel \(channel)", action: nil,
+                detail: latest == nil ? "No firing frame recorded yet."
+                    : (spike ? "Fired" : "Did not fire") + " in the latest recorded frame.", fired: spike)
+        }
+        let edges = contactEvents.map {
+            MobileBrainMapPage.Graph.Edge(source: String($0.sourceChannel), target: String($0.targetChannel),
+                kind: "contact", recordId: String($0.sequence))
+        }
+        let records = contactEvents.map {
+            MobileBrainMapPage.Record(id: String($0.sequence), kind: "transmission",
+                label: "Channel \($0.sourceChannel) → Channel \($0.targetChannel)",
+                detail: "\($0.classification) · Contribution: \($0.effectiveContribution)", moduleId: nil, targetId: nil)
+        }
+        return (MobileBrainMapPage.Graph(kind: "live-router", nodes: nodes, edges: edges), records)
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                if let page = model.brainMapPage {
-                    if !page.available { Text(verbatim: page.reason) }
-                    ForEach(page.records) { record in
-                        if record.kind == "region" && record.id != page.regionId {
-                            Button { model.readBrainMap(regionID: record.id) } label: {
-                                Label(record.label, systemImage: "square.stack.3d.up")
-                            }.disabled(model.isCheckingMap)
-                        } else {
-                            VStack(alignment: .leading) {
-                                Text(verbatim: record.label)
-                                Text(verbatim: record.detail).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
+            mapContent
+                .navigationTitle("Brain Map")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { model.showingBrainMap = false } }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Overview") { expandedGraph = nil; model.openBrainMap() }.disabled(model.isCheckingMap)
                     }
-                    if let cursor = page.nextCursor {
-                        Button("More regions and connections") {
-                            model.readBrainMap(regionID: page.regionId == "root" ? nil : page.regionId, cursor: cursor)
+                }
+        }
+        .onDisappear(perform: stopActivity)
+        .onChange(of: scenePhase) { phase in if phase != .active { stopActivity() } }
+        .onChange(of: model.selectedBrainID) { _ in
+            stopActivity()
+            savedViewport = MobileBrainMapViewport()
+            liveViewport = MobileBrainMapViewport()
+            expandedGraph = nil
+        }
+        .onChange(of: savedGraphScope) { _ in
+            savedViewport = MobileBrainMapViewport()
+            if expandedGraph == .saved { expandedGraph = nil }
+        }
+        .onChange(of: watchID) { _ in
+            liveViewport = MobileBrainMapViewport()
+            if expandedGraph == .live { expandedGraph = nil }
+        }
+        .onChange(of: model.isPaired) { paired in if !paired { stopActivity() } }
+    }
+
+    @ViewBuilder private var mapContent: some View {
+        if expandedGraph == .live, watchID != nil {
+            let (graph, records) = liveGraph ?? (MobileBrainMapPage.Graph(kind: "live-router", nodes: [], edges: []), [])
+            liveGraphPane(graph, records: records, expanded: true).padding()
+        } else if expandedGraph == .saved, let page = model.brainMapPage, page.storedRowView != "controls", let graph = page.graph {
+            VStack(alignment: .leading) {
+                if model.isCheckingMap { ProgressView("Reading saved Brain Map…") }
+                if let error = model.brainMapPageError { Text(verbatim: error).foregroundStyle(.red) }
+                savedGraphPane(graph, page: page, expanded: true)
+            }.padding()
+        } else {
+            mapOverview
+        }
+    }
+
+    private func liveGraphPane(_ graph: MobileBrainMapPage.Graph, records: [MobileBrainMapPage.Record], expanded: Bool) -> some View {
+        SavedMapGraph(graph: graph, records: records, open: { _ in }, openPathway: { _ in }, expanded: expanded,
+            toggleExpansion: { expandedGraph = expanded ? nil : .live }, viewport: $liveViewport)
+            .id(watchID)
+            .accessibilityElement(children: .contain).accessibilityLabel("Live router graph")
+    }
+
+    private func savedGraphPane(_ graph: MobileBrainMapPage.Graph, page: MobileBrainMapPage, expanded: Bool) -> some View {
+        let scope = page.regionId == "root" ? nil : page.regionId
+        return SavedMapGraph(graph: graph, records: page.records, open: { node in
+            openSavedMapNode(node, graphKind: graph.kind, scope: scope)
+        }, openPathway: { target in
+            model.readBrainMap(regionID: scope, view: page.view == "combined" ? "combined-pathway" : "pathway", subjectID: target)
+        }, expanded: expanded, toggleExpansion: { expandedGraph = expanded ? nil : .saved }, viewport: $savedViewport)
+            .id(savedGraphScope)
+            .disabled(model.isCheckingMap)
+            .accessibilityElement(children: .contain).accessibilityLabel(graph.title)
+    }
+
+    private var mapOverview: some View {
+        List {
+            Section("Live router activity") {
+                TextField("First router channel", text: $channelStartInput).keyboardType(.numberPad).disabled(watchID != nil)
+                TextField("Number of channels", text: $channelCountInput).keyboardType(.numberPad).disabled(watchID != nil)
+                Toggle("Observe contact transmissions", isOn: $observeContacts).disabled(watchID != nil)
+                if observeContacts {
+                    TextField("Contact offset", text: $contactOffsetInput).keyboardType(.numberPad).disabled(watchID != nil)
+                    TextField("Number of contacts", text: $contactCountInput).keyboardType(.numberPad).disabled(watchID != nil)
+                }
+                if watchID != nil {
+                    Button("Stop watching", action: stopActivity)
+                } else {
+                    Button("Watch live router activity", action: watchActivity)
+                        .disabled(scenePhase != .active || activityViewport == nil || observeContacts && (contactOffset == nil || contactPageSize == nil))
+                }
+                if let activityMessage { Text(verbatim: activityMessage).font(.caption) }
+                if watchID != nil, let (graph, records) = liveGraph {
+                    liveGraphPane(graph, records: records, expanded: false)
+                }
+                ForEach(activityFrames) { frame in
+                    let fired = frame.spikes.enumerated().compactMap { $0.element == 1 ? String(activityStart + $0.offset) : nil }
+                    LabeledContent {
+                        Text(verbatim: fired.isEmpty ? "None" : fired.joined(separator: ", "))
+                    } label: {
+                        Text("Fired channels")
+                        Text(Date(timeIntervalSince1970: frame.observedAtUnix), style: .time)
+                    }
+                }
+                if let contactMessage { Text(verbatim: contactMessage).font(.caption) }
+                if watchID != nil, let window = contactWindow {
+                    Text(verbatim: window.count == 0 ? "No contacts in this window (\(window.total) total)."
+                        : "Contacts \(window.offset + 1)–\(window.offset + window.count) of \(window.total)").font(.caption)
+                    HStack {
+                        Button("Previous contacts") { contactDirection = .previous }.disabled(!window.hasPrevious || contactDirection != nil || switchingContactWindow)
+                        Button("Next contacts") { contactDirection = .next }.disabled(!window.hasNext || contactDirection != nil || switchingContactWindow)
+                    }
+                }
+                ForEach(contactEvents) { event in
+                    Text(verbatim: "\(event.sourceChannel) → \(event.targetChannel) · \(event.classification) · Contribution: \(event.effectiveContribution)")
+                }
+            }
+            if let page = model.brainMapPage {
+                let scope = page.regionId == "root" ? nil : page.regionId
+                let isControlRow = page.storedRowView == "controls"
+                if !page.available { Text(verbatim: page.reason) }
+                if isControlRow, let row = page.row { Text("Saved control row \(row)").font(.headline) }
+                if !isControlRow, let graph = page.graph, !graph.nodes.isEmpty {
+                    Section(graph.title) {
+                        savedGraphPane(graph, page: page, expanded: false)
+                    }
+                }
+                Button("Inspect saved modules") { model.readBrainMap(regionID: scope, view: "modules") }
+                    .disabled(model.isCheckingMap)
+                Button("Inspect saved owners") { model.readBrainMap(regionID: scope, view: "owners") }
+                    .disabled(model.isCheckingMap)
+                Button("Inspect saved neurons") { model.readBrainMap(regionID: nil, view: "neurons") }
+                    .disabled(model.isCheckingMap)
+                Button("Inspect saved assemblies") { model.readBrainMap(regionID: nil, view: "assemblies") }
+                    .disabled(model.isCheckingMap)
+                Button("Inspect saved pathways") { model.readBrainMap(regionID: nil, view: "aggregates") }
+                    .disabled(model.isCheckingMap)
+                Button("Inspect saved activation bands") { model.readBrainMap(regionID: nil, view: "activation-bands") }
+                    .disabled(model.isCheckingMap)
+                Button("Read combined Brain Map") { model.readBrainMap(regionID: nil, view: "combined") }
+                    .disabled(model.isCheckingMap)
+                ForEach(page.records) { record in
+                    savedMapRecord(record, page: page, scope: scope)
+                }
+                if let cursor = page.nextCursor {
+                    Button(page.view == "combined" ? "Next map page" : isControlRow ? "More controls" : "More") {
+                        model.readBrainMap(regionID: scope, cursor: cursor, view: page.view, moduleID: page.moduleId, row: page.row,
+                            ownerID: page.ownerId, subjectID: page.subjectId)
+                    }.disabled(model.isCheckingMap)
+                }
+                if page.available, page.view == "assembly-members", let subjectID = page.subjectId {
+                    Button("Inspect saved synapses for this assembly") {
+                        model.readBrainMap(regionID: scope, view: "synapses", subjectID: subjectID)
+                    }.disabled(model.isCheckingMap)
+                }
+                if let row = page.row, let moduleID = page.moduleId {
+                    let rowView = page.storedRowView
+                    if page.available, let count = page.moduleRows, count > 0, (0..<count).contains(row) {
+                        MobileStoredRowPicker(row: row, rowCount: count, isControlRow: isControlRow, busy: model.isCheckingMap) {
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: $0)
+                        }.id("\(page.regionId):\(rowView):\(moduleID):\(row)")
+                    }
+                    if row > 0 {
+                        Button(isControlRow ? "Previous control row" : "Previous stored row") {
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row - 1)
+                        }.disabled(model.isCheckingMap)
+                    }
+                    if row < (page.moduleRows ?? 0) - 1 {
+                        Button(isControlRow ? "Next control row" : "Next stored row") {
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row + 1)
                         }.disabled(model.isCheckingMap)
                     }
                 }
-                if model.isCheckingMap { ProgressView() }
             }
-            .navigationTitle("Brain Map")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { model.showingBrainMap = false } }
-                ToolbarItem(placement: .primaryAction) { Button("Overview", action: model.openBrainMap).disabled(model.isCheckingMap) }
+            if let error = model.brainMapPageError { Text(verbatim: error).foregroundStyle(.red) }
+            if model.isCheckingMap { ProgressView() }
+        }
+    }
+
+    private func openSavedMapNode(_ node: MobileBrainMapPage.Graph.Node, graphKind: String?, scope: String?) {
+        let target = node.targetId ?? node.id
+        if graphKind == nil || node.action == "owners" {
+            model.readBrainMap(regionID: target == "root" ? nil : target, view: "owners")
+            return
+        }
+        switch node.action {
+        case "owner": model.readBrainMap(regionID: scope, view: "owner", ownerID: target)
+        case "connections": model.readBrainMap(regionID: scope, view: "connections", moduleID: target, row: 0)
+        case "synapses", "assembly-members", "activation-band":
+            model.readBrainMap(regionID: scope, view: node.action, subjectID: target)
+        case "region-neurons":
+            if let region = node.targetId {
+                model.readBrainMap(regionID: scope, view: "region-neurons", subjectID: region)
+            }
+        default: break
+        }
+    }
+
+    @ViewBuilder
+    private func savedMapRecord(_ record: MobileBrainMapPage.Record, page: MobileBrainMapPage, scope: String?) -> some View {
+        if record.kind == "region" && record.id != page.regionId {
+            Button { model.readBrainMap(regionID: record.id, view: "owners") } label: {
+                Label(record.label, systemImage: "square.stack.3d.up")
+            }.disabled(model.isCheckingMap)
+        } else if let action = savedMapRecordAction(record, pageView: page.view, scope: scope) {
+            Button(action: action) { savedMapRecordLabel(record) }.disabled(model.isCheckingMap)
+        } else {
+            savedMapRecordLabel(record)
+        }
+    }
+
+    private func savedMapRecordLabel(_ record: MobileBrainMapPage.Record) -> some View {
+        VStack(alignment: .leading) {
+            Text(verbatim: record.label)
+            Text(verbatim: record.detail).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func savedMapRecordAction(_ record: MobileBrainMapPage.Record, pageView: String?, scope: String?) -> (() -> Void)? {
+        if record.kind == "owner", pageView == "owners" {
+            return { model.readBrainMap(regionID: scope, view: "owner", ownerID: record.id) }
+        }
+        if let target = record.storedRowTarget {
+            return { model.readBrainMap(regionID: scope, view: target.view, moduleID: target.moduleId, row: 0) }
+        }
+        if let target = record.targetId {
+            let view: String? = switch (record.kind, pageView) {
+            case ("pathway", "combined"): "combined-pathway"
+            case ("pathway", _): "pathway"
+            case ("aggregate", "aggregates"): "region-neurons"
+            case ("aggregate", "activation-bands"): "activation-band"
+            default: nil
+            }
+            if let view {
+                return { model.readBrainMap(regionID: scope, view: view, subjectID: target) }
+            }
+        }
+        if record.kind == "neuron" || record.kind == "assembly" {
+            let view = record.kind == "neuron" ? "synapses" : "assembly-members"
+            return { model.readBrainMap(regionID: scope, view: view, subjectID: record.targetId ?? record.id) }
+        }
+        return nil
+    }
+
+    private func stopActivity() {
+        watchID = nil
+        watchTask?.cancel()
+        watchTask = nil
+        activityMessage = nil
+        activityFrames.removeAll()
+        contactEvents.removeAll()
+        contactMessage = nil
+        contactWindow = nil
+        contactDirection = nil
+        switchingContactWindow = false
+    }
+
+    private func watchActivity() {
+        let brainID = model.selectedBrainID
+        let selectedContacts = observeContacts ? contactOffset : nil
+        let selectedSize = observeContacts ? contactPageSize : nil
+        guard watchID == nil, scenePhase == .active, let viewport = activityViewport, !observeContacts || (selectedContacts != nil && selectedSize != nil),
+              let gateway = model.routerActivityGateway(brainID: brainID) else { return }
+        let owner = UUID()
+        watchID = owner
+        activityMessage = "Waiting for Studio’s router observer…"
+        activityFrames.removeAll()
+        contactEvents.removeAll()
+        contactMessage = nil
+        contactWindow = nil
+        contactDirection = nil
+        switchingContactWindow = false
+        watchTask = Task {
+            var captureID: String?
+            defer {
+                if let captureID { Task { try? await gateway.stopRouterActivity(brainID: brainID, captureID: captureID) } }
+                if watchID == owner { watchID = nil; watchTask = nil }
+            }
+            do {
+                var page = try await gateway.startRouterActivity(brainID: brainID, start: viewport.start, count: viewport.count,
+                    contactOffset: selectedContacts, contactPageSize: selectedSize)
+                captureID = page.captureId
+                var lastSequence = 0
+                var lastContactSequence = 0
+                while watchID == owner, !Task.isCancelled {
+                    guard !page.active || (page.channelStart == viewport.start && page.channelCount <= viewport.count &&
+                            (selectedContacts != nil) == (page.transmissions != nil) &&
+                            (page.transmissions?.window?.count ?? 0) <= (selectedSize ?? 0)) else {
+                        throw GatewayError(status: nil, message: "The router observation returned a different channel range.")
+                    }
+                    activityStart = page.channelStart
+                    for frame in page.frames where frame.sequence > lastSequence {
+                        lastSequence = frame.sequence
+                        activityFrames.insert(frame, at: 0)
+                    }
+                    activityFrames = Array(activityFrames.prefix(8))
+                    if selectedContacts != nil, let observed = page.transmissions {
+                        if contactWindow?.offset != observed.window?.offset {
+                            contactEvents.removeAll(); lastContactSequence = 0
+                        }
+                        contactWindow = observed.window
+                        for event in observed.events where event.sequence > lastContactSequence {
+                            lastContactSequence = event.sequence
+                            contactEvents.insert(event, at: 0)
+                        }
+                        contactEvents = Array(contactEvents.prefix(8))
+                        contactMessage = observed.available ?
+                            (contactEvents.isEmpty ? "No contact transmissions recorded yet." : "Recorded contact contributions, not target firing.") +
+                                (observed.droppedRecords > 0 ? " Some events were dropped." : "") : "Contact observation is unavailable."
+                    }
+                    if !page.active || captureID == nil {
+                        activityMessage = page.reason ?? "Live router activity is unavailable or has ended."
+                        return
+                    }
+                    activityMessage = "Recorded LIF channels \(page.channelStart)–\(page.channelStart + page.channelCount - 1). " +
+                        (activityFrames.isEmpty ? "No frames recorded yet." : "Showing recorded LIF frames.") +
+                        (page.droppedFrames > 0 ? " Some frames were dropped." : "")
+                    guard let captureID else { return }
+                    try await Task.sleep(for: .milliseconds(1100))
+                    guard watchID == owner, !Task.isCancelled else { return }
+                    let direction = contactDirection
+                    switchingContactWindow = direction != nil
+                    contactDirection = nil
+                    page = try await gateway.readRouterActivity(brainID: brainID, captureID: captureID, direction: direction)
+                    if watchID == owner { switchingContactWindow = false }
+                }
+            } catch {
+                if watchID == owner && !Task.isCancelled {
+                    activityMessage = (error as? GatewayError)?.errorDescription ?? "Live router activity is unavailable."
+                }
             }
         }
     }
@@ -823,7 +1387,7 @@ private struct MobileInstanceControls: View {
                         .disabled(model.isChatting || model.isLearning || model.isCheckingInstance)
                     }
                 }
-                NavigationLink("RAM & context") { MobileResourceSettingsView() }
+                NavigationLink("RAM & context") { MobileResourceSettingsView(brainID: model.selectedBrainID) }
                 NavigationLink("Accelerators") { MobileAcceleratorSettingsView(brainID: model.selectedBrainID) }
                 NavigationLink("Brain settings") { MobileBrainSettingsView(brainID: model.selectedBrainID) }
                 NavigationLink("Plugins and tool permissions") { MobileAccessControlsView(brainID: model.selectedBrainID) }
@@ -1092,40 +1656,237 @@ private struct MobileEvolutionView: View {
 
 private struct MobileResourceSettingsView: View {
     @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
     @State private var mode = "auto"
     @State private var percentage = "30"
     @State private var context = ""
+    @State private var ramAutoIncrease = false
+    @State private var pending: PendingChange?
+    @State private var confirming = false
+
+    private struct PendingChange {
+        let reviewID: UUID
+        let brainName: String
+        let mode: String
+        let share: Int
+        let tokens: Int
+        let autoIncrease: Bool
+
+        var summary: String {
+            let ram = mode == "auto" ? "Auto" : "Manual, \(share)% of safe RAM"
+            let limit = autoIncrease ? "Studio may raise this brain’s RAM budget within measured limits."
+                : "Studio will no longer automatically raise this brain’s RAM budget."
+            return "\(brainName)\nSystem RAM: \(ram)\nActive context: \(tokens.formatted()) tokens\nAuto-increase RAM: \(autoIncrease ? "On" : "Off")\n\n\(limit) Resource pauses still apply."
+        }
+    }
 
     var body: some View {
         Form {
-            if let saved = model.resources {
+            if let saved = model.resources, model.selectedBrainID == brainID {
+                let reviewID = model.resourcesReviewID
                 Picker("System RAM", selection: $mode) { Text("Auto").tag("auto"); Text("Manual").tag("manual") }
                 if mode == "manual" {
                     TextField("Share of safe RAM (30–100%)", text: $percentage).keyboardType(.numberPad)
                 }
+                if saved.ramAutoIncrease != nil { Toggle("Auto-increase RAM", isOn: $ramAutoIncrease) }
                 TextField("Active context tokens", text: $context).keyboardType(.numberPad)
                 Text("Current minimum: \(saved.minimumContextTokens.formatted()) tokens").font(.caption)
-                let share = mode == "auto" ? 0 : Int(percentage)
+                let selectedMode = mode
+                let selectedAutoIncrease = ramAutoIncrease
+                let share = selectedMode == "auto" ? 0 : Int(percentage)
                 let tokens = Int(context)
-                Button("Apply on Studio") {
-                    if let share, let tokens { model.refreshResources(mode: mode, percent: share, context: tokens) }
+                let changed = saved.ramAutoIncrease.map { $0 != selectedAutoIncrease } ?? false
+                Button(changed ? "Review change" : "Apply on Studio") {
+                    guard let share, let tokens else { return }
+                    if changed {
+                        pending = PendingChange(reviewID: reviewID, brainName: model.selectedBrainName, mode: selectedMode,
+                            share: share, tokens: tokens, autoIncrease: selectedAutoIncrease)
+                        confirming = true
+                    } else {
+                        model.refreshResources(brainID: brainID, reviewedID: reviewID, mode: selectedMode, percent: share, context: tokens)
+                    }
                 }
                 .disabled(model.isReviewingResources || (mode == "manual" && !(30...100).contains(share ?? 0)) || (tokens ?? 0) < saved.minimumContextTokens)
+                if let storage = saved.storage {
+                    MobileStorageBudgetEditor(brainID: brainID, reviewID: reviewID, reviewed: storage, canRequestSpillDrives: saved.canRequestSpillDrives)
+                } else if saved.canRequestSpillDrives {
+                    Section("Storage budget") { MobileSpillDriveRequestButton(brainID: brainID, reviewID: reviewID) }
+                }
             }
-            if model.isReviewingResources { ProgressView() }
+            if model.isRequestingSpillDrives { ProgressView("Waiting for approval and folder selection in Studio…") }
+            else if model.isReviewingResources { ProgressView() }
             if let error = model.resourcesError { Text(verbatim: error).foregroundStyle(.secondary) }
         }
-        .navigationTitle("RAM & context")
-        .task { loadDraft(); model.refreshResources() }
-        .onChange(of: model.resources?.configSha256) { _ in loadDraft() }
-        .toolbar { Button("Refresh") { model.refreshResources() }.disabled(model.isReviewingResources) }
+        .navigationTitle(model.resources.map { $0.storage != nil || $0.canRequestSpillDrives } == true ? "Resources" : "RAM & context")
+        .task { loadDraft(); model.refreshResources(brainID: brainID) }
+        .onChange(of: model.resources) { _ in loadDraft() }
+        .onChange(of: model.selectedBrainID) { _ in confirming = false; pending = nil }
+        .toolbar { Button("Refresh") { model.refreshResources(brainID: brainID) }.disabled(model.isReviewingResources) }
+        .confirmationDialog("Apply these settings on Studio?", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { change in
+            Button("Apply on Studio") {
+                model.refreshResources(brainID: brainID, reviewedID: change.reviewID, mode: change.mode, percent: change.share,
+                    context: change.tokens, confirmedRamAutoIncrease: change.autoIncrease)
+                pending = nil
+            }
+            Button("Cancel", role: .cancel) { pending = nil }
+        } message: { change in
+            Text(verbatim: change.summary)
+        }
     }
 
     private func loadDraft() {
-        guard let current = model.resources else { return }
+        guard model.selectedBrainID == brainID, let current = model.resources else { return }
         mode = current.mode
         percentage = String(max(30, current.percent))
         context = String(current.contextTokens)
+        ramAutoIncrease = current.ramAutoIncrease ?? false
+    }
+}
+
+private struct MobileStorageBudgetEditor: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    let reviewID: UUID
+    let reviewed: MobileStorageBudget
+    let canRequestSpillDrives: Bool
+    @State private var mode: MobileStorageBudget.Mode
+    @State private var amount: String
+    @State private var automaticIncrease: Bool
+    @State private var spillEnabled: Bool
+    @State private var pending: PendingChange?
+    @State private var confirming = false
+
+    private struct PendingChange {
+        let reviewID: UUID
+        let brainName: String
+        let budget: MobileStorageBudget
+
+        var summary: String {
+            let amount = "\(budget.gigabyteInput()) GB (\(budget.bytes.formatted()) bytes)"
+            let mode = budget.mode == .manual ? "Manual: \(amount)" : "Auto; currently reviewed: \(amount). Studio may remeasure when applying."
+            let increase = budget.automaticIncrease.map { "\nAutomatic storage increases: \($0 ? "On" : "Off")" } ?? ""
+            let spill = budget.spillEnabled.map { "\nUse existing spill storage: \($0 ? "On" : "Off")" } ?? ""
+            let scope = budget.spillEnabled == nil ? "RAM, context, and storage locations are unchanged."
+                : "Existing drive grants, RAM, and context are unchanged."
+            return "\(brainName)\nStorage budget: \(mode)\(spill)\(increase)\n\n\(scope)"
+        }
+    }
+
+    init(brainID: String, reviewID: UUID, reviewed: MobileStorageBudget, canRequestSpillDrives: Bool) {
+        self.brainID = brainID
+        self.reviewID = reviewID
+        self.reviewed = reviewed
+        self.canRequestSpillDrives = canRequestSpillDrives
+        _mode = State(initialValue: reviewed.mode)
+        _amount = State(initialValue: reviewed.gigabyteInput())
+        _spillEnabled = State(initialValue: reviewed.spillEnabled ?? false)
+        _automaticIncrease = State(initialValue: reviewed.spillEnabled != false && reviewed.automaticIncrease == true)
+    }
+
+    private var draft: MobileStorageBudget? {
+        guard let bytes = mode == .auto ? reviewed.bytes : MobileStorageBudget.bytes(fromGigabytes: amount) else { return nil }
+        return reviewed.edited(mode: mode, bytes: bytes, automaticIncrease: automaticIncrease, spillEnabled: spillEnabled)
+    }
+
+    private var canApply: Bool {
+        model.selectedBrainID == brainID && model.resourcesReviewID == reviewID &&
+        !model.isReviewingResources && !model.isChatting && !model.isLearning
+    }
+
+    var body: some View {
+        Section("Storage budget") {
+            if reviewed.spillEnabled != nil {
+                Toggle("Use existing spill storage", isOn: Binding(get: { spillEnabled }, set: { enabled in
+                    spillEnabled = enabled
+                    if !enabled { automaticIncrease = false }
+                }))
+                Text("This only uses drives already granted in Studio. Turning spill off also turns off automatic storage increases.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Picker("Studio storage", selection: $mode) {
+                Text("Auto").tag(MobileStorageBudget.Mode.auto)
+                Text("Manual").tag(MobileStorageBudget.Mode.manual)
+            }
+            if mode == .manual {
+                TextField("Budget in decimal GB", text: $amount).keyboardType(.decimalPad)
+                Text("Enter a positive decimal GB amount. 1 GB = 1,000,000,000 bytes.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("Currently reviewed: \(reviewed.gigabyteInput()) GB").font(.caption).foregroundStyle(.secondary)
+            }
+            if reviewed.automaticIncrease != nil {
+                Toggle("Allow automatic storage increases", isOn: $automaticIncrease)
+                    .disabled(reviewed.spillEnabled != nil && !spillEnabled)
+            }
+            Button("Review storage change") {
+                guard let draft else { return }
+                pending = PendingChange(reviewID: reviewID, brainName: model.selectedBrainName, budget: draft)
+                confirming = true
+            }.disabled(!canApply || draft == nil || draft == reviewed)
+            if canRequestSpillDrives { MobileSpillDriveRequestButton(brainID: brainID, reviewID: reviewID) }
+        }
+        .onChange(of: reviewID) { _ in confirming = false; pending = nil }
+        .onChange(of: reviewed) { value in
+            mode = value.mode
+            amount = value.gigabyteInput()
+            spillEnabled = value.spillEnabled ?? false
+            automaticIncrease = value.spillEnabled != false && value.automaticIncrease == true
+        }
+        .confirmationDialog("Apply this storage budget on Studio?", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { change in
+            Button("Apply on Studio") {
+                guard canApply else { return }
+                pending = nil
+                model.refreshResources(brainID: brainID, reviewedID: change.reviewID, storage: change.budget)
+            }
+            Button("Cancel", role: .cancel) { pending = nil }
+        } message: { change in
+            Text(verbatim: change.summary)
+        }
+    }
+}
+
+private struct MobileSpillDriveRequestButton: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    let reviewID: UUID
+    @State private var pending: Review?
+
+    private struct Review: Identifiable {
+        let id: UUID
+        let brainName: String
+    }
+
+    private var canRequest: Bool {
+        model.selectedBrainID == brainID && model.resourcesReviewID == reviewID && model.resources?.canRequestSpillDrives == true &&
+        !model.isReviewingResources && !model.isChatting && !model.isLearning
+    }
+
+    var body: some View {
+        Button("Request spill drives on Studio") { pending = Review(id: reviewID, brainName: model.selectedBrainName) }
+            .disabled(!canRequest)
+            .onChange(of: reviewID) { _ in pending = nil }
+            .sheet(item: $pending) { review in
+                NavigationStack {
+                    Form {
+                        Text(verbatim: review.brainName)
+                        Text("Unload this brain before sending the request.")
+                        Text("Approve this request locally in Studio, then select folders there. The companion does not send or receive folder paths.")
+                        Text("No drives are added if you decline. This request doesn’t turn on spill or change RAM and context settings.")
+                    }
+                    .navigationTitle("Request spill drives")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pending = nil } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Send request") {
+                                guard canRequest else { return }
+                                pending = nil
+                                model.refreshResources(brainID: brainID, reviewedID: review.id, requestSpillDrives: true)
+                            }.disabled(!canRequest)
+                        }
+                    }
+                }
+            }
     }
 }
 
@@ -1145,7 +1906,7 @@ private struct MobileBrainSettingsView: View {
         Form {
             if let saved = model.brainSettings, saved.brainId == brainID {
                 Section {
-                    ForEach(MobileBrainToggle.allCases, id: \.self) { option in
+                    ForEach(MobileBrainToggle.allCases.filter { $0 != .onlineLearning }, id: \.self) { option in
                         let enabled = option.read(saved)
                         Button { review(.toggle(option, !enabled), saved: saved) } label: {
                             LabeledContent(option.label, value: enabled ? "On" : "Off")
@@ -1241,6 +2002,10 @@ private struct MobileAcceleratorSettingsView: View {
                             .id("\(saved.configSha256)/\(device.id)/\(saved.allowAutomaticIncrease == true)")
                     }
                 }
+                if let projection = saved.regionalProjection {
+                    MobileRegionalProjectionEditor(brainID: brainID, configSha256: saved.configSha256,
+                        reviewedID: model.acceleratorReviewID, projection: projection, devices: saved.devices)
+                }
             }
             if model.isReviewingAccelerators { ProgressView() }
             if let error = model.acceleratorError { Text(verbatim: error).foregroundStyle(.secondary) }
@@ -1306,6 +2071,147 @@ private struct MobileAcceleratorEditor: View {
         } message: {
             Text(verbatim: "\(device.label) · \(draft.enabled ? "Enabled" : "Disabled") · \(draft.mode.capitalized) \(percent)% · Automatic increases \(draft.autoIncrease ? "on" : "off")")
         }
+    }
+}
+
+private struct MobileRegionalProjectionEditor: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    let configSha256: String
+    let reviewedID: UUID
+    let projection: MobileRegionalProjectionSettings
+    let devices: [MobileAcceleratorDevice]
+    @State private var draft: MobileRegionalProjectionDraft
+    @State private var pending: PendingChange?
+
+    private struct PendingChange: Identifiable {
+        let id = UUID()
+        let reviewedID: UUID
+        let configSha256: String
+        let brainName: String
+        let change: MobileRegionalProjectionChange
+        let fixedDevices: [String]?
+        let regionIds: [String]
+        let targets: [String: String]
+    }
+
+    init(brainID: String, configSha256: String, reviewedID: UUID, projection: MobileRegionalProjectionSettings,
+         devices: [MobileAcceleratorDevice]) {
+        self.brainID = brainID
+        self.configSha256 = configSha256
+        self.reviewedID = reviewedID
+        self.projection = projection
+        self.devices = devices
+        _draft = State(initialValue: MobileRegionalProjectionDraft(projection))
+    }
+
+    private var hasTargets: Bool { !projection.regionIds.isEmpty && !draft.deviceIds.isEmpty }
+    private var canApply: Bool {
+        model.selectedBrainID == brainID && model.acceleratorReviewID == reviewedID &&
+        !model.isReviewingAccelerators && !model.isChatting && !model.isLearning
+    }
+
+    var body: some View {
+        Section("Mini regional projections") {
+            if let candidates = projection.candidateDeviceIds {
+                ForEach(candidates, id: \.self) { id in
+                    Toggle(isOn: Binding(get: { draft.deviceIds.contains(id) }, set: { draft.setDevice(id, selected: $0) })) {
+                        Text(verbatim: deviceName(id))
+                    }
+                }
+                if !draft.enabled && draft.deviceIds.count > 1 {
+                    Text("Turn on the regional restriction to use multiple devices, or keep at most one.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Toggle("Restrict accelerator projection by region", isOn: $draft.enabled)
+                .disabled(!hasTargets && !projection.enabled && !draft.enabled)
+            if !hasTargets {
+                Text(projection.candidateDeviceIds?.isEmpty == false ? "Choose a fixed device to assign regions."
+                    : "Studio has no eligible fixed devices or regions to assign.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if draft.enabled && hasTargets {
+                ForEach(projection.regionIds, id: \.self) { regionId in
+                    Picker(selection: target(for: regionId)) {
+                        Text("CPU").tag("")
+                        ForEach(draft.deviceIds, id: \.self) { id in Text(verbatim: deviceName(id)).tag(id) }
+                    } label: { Text(verbatim: regionId) }
+                }
+                if projection.candidateDeviceIds != nil {
+                    Text("Assign at least one original region to each selected device.").font(.caption).foregroundStyle(.secondary)
+                } else if projection.deviceIds.count > 1 {
+                    Text("Assign at least one original region to each enabled CUDA device.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text("Unload the brain before applying. These preferences take effect on the next cold load if the selected devices qualify. Unassigned regions stay on CPU when the restriction is on.")
+                .font(.caption).foregroundStyle(.secondary)
+            let change = draft.change
+            Button("Review regional changes") {
+                pending = PendingChange(reviewedID: reviewedID, configSha256: configSha256, brainName: model.selectedBrainName,
+                    change: change, fixedDevices: change.deviceIds?.map(deviceName), regionIds: projection.regionIds,
+                    targets: Dictionary(uniqueKeysWithValues: change.routes.map { ($0.regionId, deviceName($0.deviceId)) }))
+            }
+            .disabled(!canApply || !projection.allows(change) || projection.matches(change))
+        }
+        .disabled(model.isReviewingAccelerators)
+        .onChange(of: reviewedID) { _ in pending = nil }
+        .onChange(of: projection) { current in
+            draft = MobileRegionalProjectionDraft(current)
+            pending = nil
+        }
+        .sheet(item: $pending) { review in
+            NavigationStack {
+                Form {
+                    Section {
+                        Text(verbatim: review.brainName)
+                        Text(review.change.enabled ? "Regional restriction: On" : "Regional restriction: Off")
+                        if !review.change.enabled { Text("Clear all saved regional assignments.") }
+                    }
+                    if let fixedDevices = review.fixedDevices {
+                        Section("Fixed Studio devices after applying") {
+                            if fixedDevices.isEmpty { Text("None") }
+                            ForEach(fixedDevices, id: \.self) { name in Text(verbatim: name) }
+                            Text("Other saved accelerator allocations for this brain will be disabled. RAM and spill settings are unchanged.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if review.change.enabled {
+                        Section("Original region assignments") {
+                            ForEach(review.regionIds, id: \.self) { regionId in
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: regionId)
+                                    Text(verbatim: review.targets[regionId] ?? "CPU").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("Confirm regional projections")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pending = nil } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Apply on Studio") {
+                            guard canApply else { return }
+                            pending = nil
+                            model.refreshAccelerators(brainID: brainID, reviewedHash: review.configSha256,
+                                reviewedID: review.reviewedID, regionalProjection: review.change)
+                        }.disabled(!canApply)
+                    }
+                }
+            }
+        }
+    }
+
+    private func target(for regionId: String) -> Binding<String> {
+        Binding(get: { draft.assignments[regionId] ?? "" }, set: { draft.assign(regionId, to: $0) })
+    }
+
+    private func deviceName(_ id: String) -> String {
+        guard let label = devices.first(where: { $0.id == id })?.label, !label.isEmpty, label != id else { return id }
+        return "\(label) · \(id)"
     }
 }
 

@@ -228,10 +228,12 @@ def _require_issued_capture(brain, operation_id, capture, cancelled):
 
 def _text_hashes(brain, texts, cancelled=None):
     from .nap import _sha
-    from .unlearning_fence import reject_source
+    from .unlearning_fence import reject_source, require_brain_source_fence
+    from .unlearning_replay import literal_span_matcher
 
     if type(texts) is not tuple or not texts:
         raise ValueError("Connected Mini Nap needs explicit nonempty literal text targets")
+    allows = literal_span_matcher(brain, require_brain_source_fence(brain), cancelled=cancelled)
     result = []
     for text in texts:
         if cancelled is not None and cancelled():
@@ -240,6 +242,8 @@ def _text_hashes(brain, texts, cancelled=None):
             raise ValueError("Connected Mini Nap requires nonempty NUL-free native text")
         digest = _sha(text)
         reject_source(brain, hashes=(digest,))
+        if allows is not None and not allows(text):
+            raise ValueError("Connected Mini Nap material is excluded by an active forgetting request")
         result.append(digest)
     if len(set(result)) != len(result):
         raise ValueError("Connected Mini Nap literal text targets cannot be reweighted by duplication")

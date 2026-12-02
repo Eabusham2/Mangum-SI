@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { closeOwnedPackagedApplication } from "./e2e/packaged-shell-lifecycle";
+import { stableWindowsReleaseMode } from "../scripts/windows-arm64-release-mode.mjs";
 
 const read = (path: string): string => readFileSync(resolve(path), "utf8");
 
@@ -338,9 +339,10 @@ describe("native release Python compatibility", () => {
     }
 
     const windowsRelease = workflowJob(read(".github/workflows/release.yml"), "windows");
-    expect(windowsRelease).toContain("runner: windows-11-arm");
-    expect(windowsRelease).toContain("node_arch: arm64");
-    expect(windowsRelease).toContain("python_arch: x64");
-    expect(windowsRelease).toContain("worker_arch: x64");
+    expect(windowsRelease).toContain("matrix: ${{ fromJSON(needs.verify.outputs.windows_matrix) }}");
+    expect(stableWindowsReleaseMode("push", "", "").windowsMatrix.include).toContainEqual({
+      arch: "arm64", runner: "windows-11-arm", node_arch: "arm64",
+      python_arch: "x64", worker_arch: "x64", package_script: "package:win:arm64"
+    });
   });
 });

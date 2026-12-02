@@ -1,13 +1,14 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
 import type { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { createPackage, uncache } from "@electron/asar";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 const require = createRequire(import.meta.url);
@@ -25,6 +26,113 @@ async function fixture(portable: boolean) {
   return root;
 }
 describe("portable Windows build receipts (owned inert files only)", () => {
+  beforeEach(() => {
+    for (const key of ["GITHUB_ACTIONS", "OMNI_MINI_CUDA_SIDECAR_STAGE", "OMNI_RELEASE_COMMIT"]) vi.stubEnv(key, "");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+  it("refuses an unqualified ARM64 worker on the normal Windows package route", async () => {
+    const root = await fixture(true), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as (context: unknown) => Promise<void>;
+    await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe(0xaa64));
+    await expect(hook({ electronPlatformName: "win32", arch: 3, appOutDir: root, packager: { appInfo: { version: "1.1.1" } } })).rejects.toThrow("expected x64 worker");
+  });
+  it("routes the sealed engine and frozen worker through electron-builder's real resource copy", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-windows-arm64-packaging-")); roots.push(root);
+    const candidate = { engine: join(root, "approved-stage", "engine"), "engine-runtime": join(root, "approved-stage", "worker") };
+    const checkout = join(root, "checkout"), resources = join(root, "candidate-output", "resources");
+    for (const directory of [...Object.values(candidate), join(checkout, "engine"), join(checkout, "engine-dist", "omni-engine")]) await mkdir(directory, { recursive: true });
+    await writeFile(join(candidate.engine, "worker.py"), "approved source");
+    await writeFile(join(candidate["engine-runtime"], "omni-engine.exe"), pe(0xaa64));
+    await writeFile(join(checkout, "engine", "worker.py"), "unapproved source");
+    await writeFile(join(checkout, "engine-dist", "omni-engine", "omni-engine.exe"), pe(0x8664));
+    await writeFile(join(checkout, "LICENSE.md"), "base license resource");
+    const baseResources = [{ from: "engine", to: "engine", filter: ["**/*", "!**/*.pyc"] },
+      { from: "engine-dist/omni-engine", to: "engine-runtime" }, { from: "LICENSE.md", to: "licenses/LICENSE.md" }];
+    await writeFile(join(candidate.engine, "worker.pyc"), "excluded cache");
+    const overlay = require(join(process.cwd(), "scripts", "windows-arm64-qualification-builder.cjs")) as {
+      candidateResources(base: typeof baseResources, candidate: Record<string, string>): typeof baseResources
+    };
+    const extraResources = overlay.candidateResources(baseResources, candidate);
+    const builder = require("app-builder-lib/out/fileMatcher.js");
+    await builder.copyFiles(builder.getFileMatchers({ extraResources }, "extraResources", resources, {
+      defaultSrc: checkout, macroExpander: (value: string) => value, customBuildOptions: {}, globalOutDir: dirname(resources)
+    }));
+    expect(await readFile(join(resources, "engine", "worker.py"), "utf8")).toBe("approved source");
+    expect(await readFile(join(resources, "engine-runtime", "omni-engine.exe"))).toEqual(pe(0xaa64));
+    expect(await readFile(join(resources, "licenses", "LICENSE.md"), "utf8")).toBe("base license resource");
+    await expect(readFile(join(resources, "engine", "worker.pyc"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(baseResources[0]?.from).toBe("engine");
+    expect(baseResources[1]?.from).toBe("engine-dist/omni-engine");
+  });
+  it("keeps sealed worker executables out of the signed qualification copy pass", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-signed-native-worker-copy-")); roots.push(root);
+    const candidate = { engine: join(root, "stage", "engine"), "engine-runtime": join(root, "stage", "worker") };
+    const base = [{ from: "engine", to: "engine", filter: ["**/*", "!**/*.pyc"] },
+      { from: "engine-dist/omni-engine", to: "engine-runtime" }, { from: "LICENSE.md", to: "licenses/LICENSE.md" }];
+    const builder = require(join(process.cwd(), "scripts", "windows-arm64-qualification-builder.cjs")) as {
+      signedQualificationResources(resources: typeof base, candidate: Record<string, string>): {
+        normal: typeof base; sealed: typeof base
+      };
+      copySealedQualificationResources(resources: string, sealed: typeof base): Promise<void>;
+    };
+    const parts = builder.signedQualificationResources(base, candidate);
+    expect(parts.normal).toEqual([base[2]]);
+    for (const path of Object.values(candidate)) await mkdir(path, { recursive: true });
+    const worker = pe(0xaa64), extra = Buffer.from("source-selected helper PE");
+    await writeFile(join(candidate["engine-runtime"], "omni-engine.exe"), worker);
+    await writeFile(join(candidate["engine-runtime"], "helper.exe"), extra);
+    await writeFile(join(candidate.engine, "worker.py"), "# approved source");
+    await writeFile(join(candidate.engine, "worker.pyc"), "excluded scratch");
+    const resources = join(root, "candidate", "resources");
+    await mkdir(resources, { recursive: true });
+    await builder.copySealedQualificationResources(resources, parts.sealed);
+    expect(await readFile(join(resources, "engine-runtime", "omni-engine.exe"))).toEqual(worker);
+    expect(await readFile(join(resources, "engine-runtime", "helper.exe"))).toEqual(extra);
+    expect(await readFile(join(candidate["engine-runtime"], "helper.exe"))).toEqual(extra);
+    await expect(readFile(join(resources, "engine", "worker.pyc"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(builder.copySealedQualificationResources(resources, parts.sealed)).rejects.toThrow(/already exists/);
+  });
+  it("admits signed native qualification only for an exact clean Git source and an explicit CUDA stage", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-signed-native-checkout-")); roots.push(root);
+    const file = join(root, "source.txt");
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    await writeFile(file, "exact fixture source");
+    git("add", "source.txt");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
+    const sourceCommit = git("rev-parse", "HEAD");
+    const check = require(join(process.cwd(), "scripts", "windows-arm64-signed-qualification.cjs")) as {
+      checkSignedQualification({ env, root, requireCertificate }: {
+        env: Record<string, string>; root: string; requireCertificate: boolean
+      }): string
+    };
+    const cudaStage = await mkdtemp(join(tmpdir(), "omni-signed-native-checkout-cuda-")); roots.push(cudaStage);
+    const env = { OMNI_NATIVE_ARM64_SIGNED_COMMIT: sourceCommit, OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE: await realpath(cudaStage) };
+    expect(() => check.checkSignedQualification({ env, root, requireCertificate: true })).toThrow(/certificate/);
+    expect(check.checkSignedQualification({ env, root, requireCertificate: false })).toBe(sourceCommit);
+    expect(() => check.checkSignedQualification({ env: { ...env, OMNI_NATIVE_ARM64_SIGNED_COMMIT: "1".repeat(40) },
+      root, requireCertificate: false })).toThrow(/checked-out commit/);
+    expect(() => check.checkSignedQualification({ env: { ...env, OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE: "" },
+      root, requireCertificate: false })).toThrow(/CUDA stage/);
+    await writeFile(file, "changed fixture source");
+    expect(() => check.checkSignedQualification({ env, root, requireCertificate: false })).toThrow(/clean checkout/);
+    git("update-index", "--assume-unchanged", "source.txt");
+    expect(git("status", "--porcelain=v1")).toBe("");
+    expect(() => check.checkSignedQualification({ env, root, requireCertificate: false })).toThrow(/masked paths/);
+  });
+  it("records the exact local signed qualification commit for the native Windows runtime", async () => {
+    const root = await fixture(true), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as
+      (context: unknown, expectedWorker: string, commit: string) => Promise<void>;
+    await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe(0xaa64));
+    const commit = "a".repeat(40);
+    const context = { electronPlatformName: "win32", arch: 3, appOutDir: root, packager: { appInfo: { version: "1.1.1" } } };
+    await expect(hook(context, "x64", commit)).rejects.toThrow(/source commitment/);
+    await hook(context, "arm64", commit);
+    const reader = await import(pathToFileURL(join(process.cwd(), "scripts", "portable-runtime-receipt.mjs")).href) as {
+      verifyWindowsPortableRuntimeReceipt(value: { directory: string; version: string; sourceCommit: string }): Promise<unknown>
+    };
+    expect(await reader.verifyWindowsPortableRuntimeReceipt({ directory: root, version: "1.1.1", sourceCommit: commit }))
+      .toMatchObject({ sourceCommit: commit, workerArchitecture: "arm64" });
+  });
   it("afterPack uses the installed builder's real Arch enum, verifies compiled source presence and records only actual package-byte evidence", async () => {
     const root = await fixture(true), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as (context: unknown) => Promise<void>;
     await hook({ electronPlatformName: "freebsd" }); // No file lookup or receipt for unsupported platforms.

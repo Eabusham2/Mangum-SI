@@ -32,6 +32,7 @@ import { MCP_TASK_DIRECTORY, McpTaskStore } from "../src/main/mcpTaskStore";
 import { mcpTaskCustodyFiles } from "../src/main/mcpTaskCustody";
 import { pausedTeacherMediaFixture } from "./fixtures/apiTeacherMedia";
 import { API_TEACHER_MEDIA_REQUIRED_FEATURE } from "../src/main/apiTeacherMedia";
+import { UnlearningSourceFenceStore } from "../src/main/unlearningSourceFenceStore";
 
 function emptySafetensors(): Buffer {
   const header = Buffer.from(JSON.stringify({ __metadata__: { test: "true" } }).padEnd(128, " "));
@@ -3775,6 +3776,42 @@ describe("BrainRepository lifecycle", () => {
       repository.importBundleBuffer(Buffer.from(zipSync(entries)), "old-beta.omni")
     ).rejects.toThrow(/beta \.omni (?:bundle|neural release)/i);
   });
+
+  it.each(["stale current", "stale origin", "completed policy with an identity collision"] as const)(
+    "honors the local forgetting policy on ordinary .omni import: %s", async scenario => {
+      const brain = await repository.create({ ...DEFAULT_CONFIG, name: "Archived forgetting fixture" });
+      await materializeNativeEngineFixture(repository, brain);
+      const archive = join(temporaryRoot, "forgetting-source.omni");
+      if (scenario === "stale current") await repository.exportBundle(brain.id, archive);
+      const store = new UnlearningSourceFenceStore(join(temporaryRoot, "local-fences"));
+      const begun = await store.begin(brain.id, "forgetting-cleanup");
+      const committed = await store.commitSelection(begun, [], {}, { chatConsent: "declined", unknownReplayState: "none" });
+      await store.markHostClean(committed);
+      const { revision, selectionSha256 } = await store.markNativeClean(committed);
+      repository.setUnlearningSourceFenceStore(store);
+      if (scenario !== "stale current") {
+        const engine = join(repository.brainDirectory(brain.id), "engine");
+        const roots = [join(engine, "brain.json")];
+        if (scenario === "completed policy with an identity collision") roots.push(join(engine, "origin", "brain.json"));
+        for (const path of roots) {
+          const metadata = JSON.parse(await readFile(path, "utf8"));
+          await writeFile(path, JSON.stringify({ ...metadata, unlearningSourceFence: { revision, selectionSha256 } }));
+        }
+        await repository.exportBundle(brain.id, archive);
+      }
+      const before = await readFile(archive);
+      await expect(repository.importBundle(archive)).rejects.toThrow(scenario === "completed policy with an identity collision"
+        ? /forgetting.*original.*identity/i : /predates current forgetting/i);
+      expect((await repository.list()).map(row => row.id)).toEqual([brain.id]);
+      expect(await readFile(archive)).toEqual(before);
+
+      if (scenario === "stale current") {
+        const independent = new BrainRepository(join(temporaryRoot, "independent"));
+        independent.setUnlearningSourceFenceStore(new UnlearningSourceFenceStore(join(temporaryRoot, "independent-fences")));
+        expect((await independent.importBundle(archive)).id).toBe(brain.id);
+      }
+    }
+  );
 
   it("preserves credential-like text deliberately saved as user source content", async () => {
     const brain = await repository.create({

@@ -1,12 +1,12 @@
 /** Tiny owned metadata/process fixtures only; no GGUF tensor inference. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { LocalTeacherSse } from "../src/main/localTeacherSse";
 import { localTeacherHttp } from "../src/main/localTeacherServer";
-import { cleanLocalTeacherEnvironment, localTeacherProbeFlags, localTeacherRequiredFlags, startLocalTeacherChild } from "../src/main/localTeacherRunner";
+import { cleanLocalTeacherEnvironment, localTeacherBaseArguments, localTeacherProbeFlags, localTeacherRequiredFlags, startLocalTeacherChild } from "../src/main/localTeacherRunner";
 import { hashLocalTeacherFile, readLocalTeacherGguf } from "../src/main/localTeacherFiles";
 import { localTeacherHash, localTeacherRequest } from "../src/main/localTeacherFormat";
 import { validateLocalTeacherTcpOwner } from "../src/main/localTeacherTcpOwner";
@@ -18,9 +18,9 @@ const str = (value: string) => Buffer.concat([u64(Buffer.byteLength(value)), Buf
 const tinyGguf = () => Buffer.concat([Buffer.from("GGUF"), u32(3), u64(0), u64(3), str("general.architecture"), u32(8), str("llama"),
   str("llama.context_length"), u32(4), u32(128), str("tokenizer.ggml.tokens"), u32(9), u32(8), u64(2), str("first"), str("last")]);
 
-describe("local teacher raw protocol and selected source boundary", () => {
+describe.each([false, true])("local teacher raw protocol (accelerated=%s)", accelerated => {
   it("preserves full fragmented Unicode deltas and handles multiple complete frames before its pending-frame bound", async () => {
-    const chunks: Buffer[] = [], parser = new LocalTeacherSse(100, 80, async bytes => { chunks.push(bytes); });
+    const chunks: Buffer[] = [], parser = new LocalTeacherSse(100, 80, async bytes => { chunks.push(bytes); }, accelerated);
     const input = Buffer.from(event("ab🌷") + event("cd") + event("" , true));
     await parser.push(input.subarray(0, 27)); await parser.push(input.subarray(27));
     expect(parser.finish().stop).toBe(true); expect(Buffer.concat(chunks).toString()).toBe("ab🌷cd");
@@ -28,13 +28,51 @@ describe("local teacher raw protocol and selected source boundary", () => {
   it("rejects aggregate terminal content, malformed Unicode, truncation and data after the real terminal", async () => {
     for (const raw of [event("one", true), 'data: {"content":"\\ud800","stop":false}\n\n',
       'data: {"content":"x","stop":false,"truncated":true}\n\n', event("x") + event("", true) + event("y")]) {
-      const parser = new LocalTeacherSse(100, 1000, async () => undefined); await expect(parser.push(Buffer.from(raw))).rejects.toThrow();
+      const parser = new LocalTeacherSse(100, 1000, async () => undefined, accelerated); await expect(parser.push(Buffer.from(raw))).rejects.toThrow();
     }
   });
   it("fails output/pending frame/incomplete terminal explicitly rather than learning a clipped prefix", async () => {
-    const parser = new LocalTeacherSse(2, 100, async () => undefined); await expect(parser.push(Buffer.from(event("three")))).rejects.toThrow(/byte envelope/);
-    const pending = new LocalTeacherSse(100, 10, async () => undefined); await expect(pending.push(Buffer.from("data: unsupported"))).rejects.toThrow(/parse envelope/);
-    const incomplete = new LocalTeacherSse(100, 100, async () => undefined); await incomplete.push(Buffer.from(event("a"))); expect(() => incomplete.finish()).toThrow(/complete/);
+    const parser = new LocalTeacherSse(2, 100, async () => undefined, accelerated); await expect(parser.push(Buffer.from(event("three")))).rejects.toThrow(/byte envelope/);
+    const pending = new LocalTeacherSse(100, 10, async () => undefined, accelerated); await expect(pending.push(Buffer.from("data: unsupported"))).rejects.toThrow(/parse envelope/);
+    const incomplete = new LocalTeacherSse(100, 100, async () => undefined, accelerated); await incomplete.push(Buffer.from(event("a"))); expect(() => incomplete.finish()).toThrow(/complete/);
+  });
+  it("preserves mixed line endings, multiline data and the exact terminal object on byte-wise input", async () => {
+    const raw = Buffer.from('\n: ignored\r\ndata: {"content":"café🌷",\ndata: "stop":false}\r\n\n' +
+      'data: {"content":"","stop":true,"generation_settings":{"n_ctx":32}}\n\r\n \t\r\n');
+    const chunks: Buffer[] = [], parser = new LocalTeacherSse(9, 200, async bytes => { chunks.push(bytes); }, accelerated);
+    for (let i = 0; i < raw.length; i++) await parser.push(raw.subarray(i, i + 1));
+    expect(parser.finish()).toEqual({ content: "", stop: true, generation_settings: { n_ctx: 32 } });
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from("café🌷"));
+  });
+  it("counts internal CRLF and UTF-8, while distinguishing complete and pending frame limits", async () => {
+    const frame = ': é\r\ndata: {"content":"x","stop":false}', maximum = Buffer.byteLength(frame);
+    const append = async () => undefined;
+    const complete = new LocalTeacherSse(100, maximum, append, accelerated);
+    await expect(complete.push(Buffer.from(frame + "\r\n\n"))).resolves.toBeUndefined();
+    expect(complete.contentBytes).toBe(1);
+    const tooLarge = new LocalTeacherSse(100, maximum - 1, append, accelerated);
+    await expect(tooLarge.push(Buffer.from(frame + "\r\n\n"))).rejects.toThrow(/parse envelope/);
+    const pending = new LocalTeacherSse(100, maximum, append, accelerated);
+    await expect(pending.push(Buffer.from(frame + "\r\n"))).rejects.toThrow(/parse envelope/);
+  });
+});
+
+describe("local teacher raw protocol and selected source boundary", () => {
+  it("does not repeatedly byte-count retained input with accelerated framing", async () => {
+    const content = "x".repeat(1024), input = Buffer.from(event(content) + event("", true));
+    const chunks: Buffer[] = [], parser = new LocalTeacherSse(1024, 2048, async bytes => { chunks.push(bytes); }, true);
+    let measuredUnits = 0;
+    const byteLength = Buffer.byteLength;
+    const spy = vi.spyOn(Buffer, "byteLength").mockImplementation((value, encoding) => {
+      if (typeof value === "string") measuredUnits += value.length;
+      return byteLength(value, encoding);
+    });
+    try {
+      for (let i = 0; i < input.length; i++) await parser.push(input.subarray(i, i + 1));
+      parser.finish();
+    } finally { spy.mockRestore(); }
+    expect(Buffer.concat(chunks).toString()).toBe(content);
+    expect(measuredUnits).toBeLessThan(6 * input.length);
   });
   it("sends no HTTP authorization or prompt bytes when the exact endpoint ownership guard fails", async () => {
     let requests = 0; const server = createServer((_request, response) => { requests++; response.end("{}"); });
@@ -65,6 +103,39 @@ describe("local teacher raw protocol and selected source boundary", () => {
     expect(localTeacherProbeFlags("--model --chat-template", "llama-cli").supported).toBe(false);
     expect(localTeacherRequiredFlags("llama-completion")).not.toContain("--log-disable");
     expect(localTeacherRequest({ brainId: "b", requestId: "r", teacherId: "t", prompts: ["  full first\n", "last🌷"], generation }).request.prompts).toEqual(["  full first\n", "last🌷"]);
+  });
+  it("only opts a supported structured runner out of internal timings without changing generation arguments", () => {
+    const option = "  --perf, --no-perf     whether to enable internal libllama performance timings (default: true)";
+    const help = localTeacherRequiredFlags("llama-server").join("\n") + "\nUNIX socket .sock";
+    const stock = localTeacherBaseArguments("/selected/model.gguf", generation);
+    for (const [runner, description, enabled, expected] of [
+      ["llama-server", option, true, ["--no-perf"]],
+      ["llama-server", option, false, []],
+      ["llama-server", "--no-perf (unsupported description)", true, []],
+      ["llama-cli", option, true, []],
+    ] as const) {
+      const capability = localTeacherProbeFlags(`${help}\n${description}`, runner).omitInternalTimings === true;
+      expect(localTeacherBaseArguments("/selected/model.gguf", generation, { omitInternalTimings: enabled && capability })).toEqual([...stock, ...expected]);
+    }
+  });
+  it("emits a non-polling CPU wait argument only for the documented structured runtime capability", () => {
+    const waitOption = "  --poll <0...100>       use polling level to wait for work (0 - no polling, default: 50)";
+    const stock = localTeacherBaseArguments("/selected/model.gguf", generation);
+    for (const [runner, option, expected] of [
+      ["llama-server", waitOption, ["--poll", "0"]],
+      ["llama-server", waitOption.replace("       use", "\r\n    use"), ["--poll", "0"]],
+      ["llama-server", waitOption.replace("--poll ", "--poll-batch "), []],
+      ["llama-server", "  --poll <0...100>       configure sampling interval", []],
+      ["llama-server", "", []],
+      ["llama-cli", waitOption, []],
+      ["llama-completion", waitOption, []],
+    ] as const) {
+      const help = [...localTeacherRequiredFlags(runner), "UNIX socket .sock", option].join("\n");
+      const probe = localTeacherProbeFlags(help, runner);
+      expect(probe.supported).toBe(true);
+      expect(probe.canDisableCpuWaitPolling).toBe(expected.length !== 0);
+      expect(localTeacherBaseArguments("/selected/model.gguf", generation, { disableCpuWaitPolling: probe.canDisableCpuWaitPolling })).toEqual([...stock, ...expected]);
+    }
   });
   it("uses a clean child env without inherited provider keys or llama defaults", () => {
     process.env.LOCAL_TEACHER_SYNTHETIC_SECRET = "not-for-child"; process.env.LLAMA_ARG_MODEL = "foreign-model";

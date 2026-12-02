@@ -10,6 +10,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private var localID: UUID?
     private var transport: SystemScreenBroadcastTransport?
     private var credential: String?
+    private var launchStopTicket: String?
     private var request: URLSessionDataTask?
     private var health: DispatchSourceTimer?
     private var frameSize = CGSize.zero
@@ -43,6 +44,8 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
                 timer.setEventHandler { [weak self] in _ = self?.checkLifetime() }
                 health = timer
                 timer.resume()
+                // System Stop can arrive before Studio's claim acknowledgement.
+                launchStopTicket = ticket
                 request = transport.submit(.claim, credential: ticket) { [weak self] response in
                     self?.lane.async { [weak self] in self?.claimed(response) }
                 }
@@ -77,6 +80,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         }
         // Save the confirmed stop authority even if local Stop raced this receipt.
         credential = claim.broadcastToken
+        launchStopTicket = nil
         guard checkLifetime() else { return }
         deadline = now + Double(claim.broadcastTtlSeconds)
         lastReceipt = now
@@ -118,12 +122,16 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         health = nil
         if let localID { store?.mark(localID, stage: .ended, at: now) }
         if let transport {
-            if let credential { _ = transport.submit(.stop, credential: credential) { _ in } }
+            // Studio decides whether this unacknowledged claim can still be stopped.
+            if let stopTicket = credential ?? launchStopTicket {
+                _ = transport.submit(.stop, credential: stopTicket) { _ in }
+            }
             // If ReplayKit kills the extension before DELETE completes, the
             // existing Studio idle timer retires the same working lease.
             transport.finishRequests()
         }
         credential = nil
+        launchStopTicket = nil
         transport = nil
         if let reason {
             // Avoid calling ReplayKit while holding the internal serial lane.

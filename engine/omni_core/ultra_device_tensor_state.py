@@ -20,6 +20,7 @@ from gc import get_referents
 
 import torch
 
+from .acceleration import acceleration_enabled
 from .ultra_device_activity import UltraDeviceActivity, _Factories, current_device_activity, require_device_activity
 from .ultra_device_resources import _DeviceCommandWindow
 from .ultra_state_store import ByteSource
@@ -559,15 +560,20 @@ class UltraDeviceReadWorkspace:
             source = value.detach().as_strided((value.untyped_storage().nbytes() // width,), (1,), 0).view(torch.uint8)
         elements = max(1, self.chunk_bytes // width)
         total = math.prod(shape)
-        direct_extent = (_DIRECT_READBACK_RUNTIME and binding[5] in (torch.float32, torch.uint8, torch.int64)
-            and self.chunk_bytes == 65536
-            and 4 * 65536 <= total * width <= binding[1] - base * width
-            and not (base * width) & 3)
+        direct_extent = None
         for start in range(0, total, elements):
             self._check(value, binding)
+            # A generator may resume inside a narrowed request scope. Read
+            # policy before either optional qualification, not before yield.
+            accelerated = acceleration_enabled()
+            if accelerated and direct_extent is None:
+                direct_extent = (_DIRECT_READBACK_RUNTIME and binding[5] in (torch.float32, torch.uint8, torch.int64)
+                    and self.chunk_bytes == 65536
+                    and 4 * 65536 <= total * width <= binding[1] - base * width
+                    and not (base * width) & 3)
             # C partial's inner getter does not emit the new C_CALL event
             # that a profiler could otherwise observe before we decline.
-            if (direct_extent and total - start >= elements
+            if (accelerated and direct_extent and total - start >= elements
                     and sys.gettrace is _DIRECT_TRACE and sys.getprofile is _DIRECT_PROFILE
                     and _direct_trace() is None and _direct_profile() is None
                     and _contiguous_layout(shape, strides) and _direct_readback_clear(self, source, binding)):
@@ -583,7 +589,7 @@ class UltraDeviceReadWorkspace:
                 yield self.out_cpu[:byte_count].numpy().tobytes()
                 continue
             count = None
-            if (_DIRECT_READBACK_RUNTIME and sys.gettrace is _DIRECT_TRACE and sys.getprofile is _DIRECT_PROFILE
+            if (accelerated and _DIRECT_READBACK_RUNTIME and sys.gettrace is _DIRECT_TRACE and sys.getprofile is _DIRECT_PROFILE
                     and _direct_trace() is None and _direct_profile() is None
                     and sys.version_info[:3] == (3, 11, 9) and getattr(sys, "monitoring", None) is None):
                 count = _bulk_gather_offsets(self.offset_array, shape, strides, base, width, start, total, elements, binding[1])

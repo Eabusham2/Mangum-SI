@@ -40,6 +40,7 @@ class _Source:
     rotaries: tuple
     workspace_bytes: int
     cache_demand: tuple | None = None
+    device_layer_ids: frozenset[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,29 @@ class _Decision:
 def _cancel(cancelled):
     if cancelled is not None and cancelled():
         raise InterruptedError("Connected Mini CPU qualification was cancelled")
+
+
+def _regional_projection_layers(decoder, layers, scope):
+    if scope is None:
+        return None
+    _, selected = scope
+    exact = {region.identity.region_id: region.decoder for region in decoder.regions}
+    if len(exact) != len(decoder.regions) or not set(selected).issubset(exact):
+        raise ValueError("Connected Mini projection scope lost an original live region")
+    # Deliberately walk each selected region's own decoder, not the whole
+    # registered graph. The shared bridges/heads and every unrouted region
+    # keep normal CPU projection ownership.
+    owned, all_regions = set(), set()
+    for region, local in exact.items():
+        members = {id(layer) for layer in local.modules() if layer in layers}
+        if members.intersection(all_regions):
+            raise ValueError("Connected Mini projection cannot route a decoder leaf shared by multiple regions")
+        all_regions.update(members)
+        if region in selected:
+            if not members:
+                raise ValueError("Connected Mini projection scope has no original LittleBit decoder owners")
+            owned.update(members)
+    return frozenset(owned)
 
 
 def _source(decoder, kernel, *, retained_reader=None, retained_cache=None):
@@ -109,6 +133,8 @@ def _source(decoder, kernel, *, retained_reader=None, retained_cache=None):
         for _, layer in modules if type(layer) is MiniNativeLinear}
     if not layers or not {record[0] for record in layers.values()} <= set(owners):
         raise ValueError("CPU qualification found a foreign or absent Mini linear owner")
+    scope = getattr(policy, "_mini_regional_projection", None)
+    device_layer_ids = _regional_projection_layers(decoder, layers, scope)
     rotary_modules = tuple((name, module) for name, module in modules if type(module) is RotaryEmbedding)
     rotaries = tuple(module for _, module in rotary_modules)
     if len(rotaries) != sum(len(region.decoder.blocks) for region in decoder.regions):
@@ -126,13 +152,16 @@ def _source(decoder, kernel, *, retained_reader=None, retained_cache=None):
         tuple((id(layer), id(owner), id(layout), id(pager)) for layer, (owner, layout, _seal, pager) in layers.items()),
         tuple((name, id(module), getattr(getattr(type(module), "forward", None), "__code__", None)) for name, module in modules),
         tuple((id(pager), pager.cpu_hot_bytes) for pager in weights),
-        tuple((id(pager), pager.resident_budget_bytes, pager.scratch_budget_bytes, pager.device_tile_budget_bytes, pager.page_tokens)
+        tuple((id(pager), pager.resident_budget_bytes, pager.scratch_budget_bytes, pager.device_tile_budget_bytes, pager.page_tokens,
+               pager.retained_kv_storage_placement)
               for pager in working), geometry, controls,
         tuple((id(module), module.head_dim, module.max_seq_len, module.max_cached_tokens, module.base) for module in rotaries),
         type(decoder)._forward_bounded.__code__,
-        type(decoder)._generation_step_bounded.__code__, type(decoder).generate.__code__,
-        kernel.identity, id(kernel.forward), type(kernel).project.__code__, torch.get_num_threads(), torch.get_num_interop_threads())
-    return _Source(signature, policy, layers, generations, rotaries, 4 * decoder._forward_window_bytes(1, 5) + 65536, demand)
+        type(decoder)._generation_step_bounded.__code__, type(decoder)._forward_cached_region.__code__, type(decoder).generate.__code__,
+        kernel.identity, id(kernel.forward), type(kernel).project.__code__, torch.get_num_threads(), torch.get_num_interop_threads(),
+        scope, device_layer_ids, getattr(policy, "_mini_regional_cuda_projection_cohort", None),
+        getattr(policy, "_mini_projection_reviewed_kv_drives", None))
+    return _Source(signature, policy, layers, generations, rotaries, 4 * decoder._forward_window_bytes(1, 5) + 65536, demand, device_layer_ids)
 
 
 class _Projection:

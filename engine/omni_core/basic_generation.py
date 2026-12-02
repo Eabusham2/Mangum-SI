@@ -62,8 +62,16 @@ def basic_generation_signature(decoder):
                 continue
             controls.append((name, key, id(value), value.untyped_storage()._cdata, tuple(value.shape),
                 tuple(value.stride()), int(value.storage_offset()), str(value.dtype), str(value.device), int(value._version)))
+    from .basic_query_memory import generation_binding
+    adaptation = generation_binding()
     signature = ("basic-cpu-radix3-generation-v1", id(domain), id(plan), id(domain.policy), id(domain.pager),
         id(domain._learning_head), domain._learning_head[0], tuple(owners), tuple(controls))
+    if adaptation is not None:
+        signature += (adaptation,)
+    from .basic_shared_ttt import generation_binding as shared_memory_binding
+    shared_memory = shared_memory_binding(brain)
+    if shared_memory is not None:
+        signature += (shared_memory,)
     # Retained nested decoders share ONE domain/head/bank, but their caches
     # must still belong to their actual original regional decoder object.
     return signature if domain._connected_rng_bank is None else (

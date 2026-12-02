@@ -7,6 +7,10 @@ export interface RouterSpikeQuery {
   epoch?: string;
   afterSequence?: number;
   pageSize?: number;
+  /** Initial leased observation, never replaces a live owner. */
+  nonReplacingLeaseMs?: number;
+  /** Explicit initial opt-in; ordinary companion leases observe hard spikes only. */
+  leasedContactTransmissions?: true;
   /** Page through the immutable contact snapshot captured when observation begins. */
   contactOffset?: number;
   contactPageSize?: number;

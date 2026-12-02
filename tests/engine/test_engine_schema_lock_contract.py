@@ -202,6 +202,55 @@ class EngineSchemaLockContractFixtures(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "x64 PE"):
                     CUDA_BUILD.verify_desktop_package(resources, stage, desktop_arch="arm64")
 
+    def test_native_windows_arm64_sidecar_matches_both_real_pe_machine_fields(self):
+        for dll_machine, worker_machine, expected in (
+                (0xAA64, 0xAA64, True), (0x8664, 0xAA64, False), (0xAA64, 0x8664, False)):
+            with self.subTest(dll=dll_machine, worker=worker_machine), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(CUDA_BUILD.sys, "platform", "win32"), \
+                    patch.object(sysconfig, "get_platform", return_value="win-arm64"):
+                resources, cores, stage, receipt, payload = cuda_desktop_fixture(Path(directory).resolve(), "win32", "arm64",
+                    pe_fixture(dll_machine, dll=True), toolkit="13.4")
+                (resources / "engine-runtime/omni-engine.exe").write_bytes(pe_fixture(worker_machine, dll=False))
+                if not expected:
+                    with self.assertRaisesRegex(ValueError, "ARM64 PE"):
+                        CUDA_BUILD.stage_desktop_package(resources, stage, desktop_arch="arm64")
+                    self.assertTrue(all(not any((core / "native").iterdir()) for core in cores))
+                    continue
+                result = CUDA_BUILD.stage_desktop_package(resources, stage, desktop_arch="arm64")
+                self.assertEqual(result["workerArchitecture"], "arm64")
+                self.assertEqual(result["desktopArchitecture"], "arm64")
+                self.assertEqual(result["manifest"], receipt)
+                self.assertFalse(result["deviceQualificationPerformed"])
+                for core in cores:
+                    self.assertEqual((core / "native" / receipt["file"]).read_bytes(), payload)
+                self.assertEqual(CUDA_BUILD.verify_desktop_package(resources, stage, desktop_arch="arm64"), result)
+
+    def test_native_windows_arm64_sidecar_starts_at_the_pinned_native_toolkit_boundary(self):
+        class DownloadBoundary(Exception):
+            pass
+
+        def stop_at_download(target, artifact, directory):
+            self.assertEqual(target, "windows-arm64")
+            self.assertEqual(artifact, ("cuda_nvcc-windows-arm64-13.4.92-archive.zip", 30382921,
+                "8ca6e46052dba9e1a3e72d071ce83079e7edf70020f94eac54de55689b0d2141"))
+            raise DownloadBoundary
+
+        for process_arch in ("win-arm64", "win-amd64"):
+            with self.subTest(process_arch=process_arch), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(CUDA_STAGE.sys, "platform", "win32"), \
+                    patch.object(CUDA_STAGE.platform, "machine", return_value="ARM64"), \
+                    patch.object(sysconfig, "get_platform", return_value=process_arch), \
+                    patch.object(CUDA_STAGE.sys, "argv", ["stage-mini-cuda-sidecar.py", "--profile",
+                        "windows-arm64-native-spark", "--output-directory", str(Path(directory) / "out")]), \
+                    patch.object(CUDA_STAGE, "_download", side_effect=stop_at_download) as network:
+                if process_arch == "win-arm64":
+                    with self.assertRaises(DownloadBoundary):
+                        CUDA_STAGE.main()
+                else:
+                    with self.assertRaises(SystemExit):
+                        CUDA_STAGE.main()
+                    network.assert_not_called()
+
     def test_linux_arm_cuda_sidecar_download_uses_the_native_sbsa_archive(self):
         # Stop at the first network boundary: no network, toolchain, or GPU in this fixture.
         class DownloadBoundary(Exception):

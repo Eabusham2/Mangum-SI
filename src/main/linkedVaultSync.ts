@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { StructuredNeuralExperience } from "./brainService";
 import type { LinkedObsidianVaultManifest as VaultManifest, LinkedObsidianVaultNote as VaultNote } from "./linkedObsidianVault";
 import type { UserProfileResourceAdmission } from "./userProfileService";
+import type { AutomaticTextSourceMatcher } from "./unlearningSourceFenceStore";
 import { profileRecord, profileRevision, type LinkedObsidianVaultStatus } from "../shared/userProfile";
 
 type ManifestNote = VaultManifest["notes"][number];
@@ -23,6 +24,7 @@ export interface LinkedVaultSyncOptions {
   status(brainId: string): Promise<LinkedObsidianVaultStatus>;
   accessRevision(brainId: string): Promise<string>;
   read(brainId: string, path?: string, assertCurrent?: () => Promise<void>): Promise<unknown>;
+  automaticTextMatcher(brainId: string): Promise<AutomaticTextSourceMatcher>;
   /** Existing loaded-only writer, ordinary encode policy. This must resolve
    * with its real durable source receipt, not just an enqueue acknowledgement. */
   learn(brainId: string, experience: StructuredNeuralExperience, signal: AbortSignal,
@@ -33,6 +35,7 @@ export interface LinkedVaultSyncOptions {
 const HASH = /^[a-f0-9]{64}$/;
 const digest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 const invalid = () => new Error("The linked vault snapshot changed or has invalid source metadata.");
+class ExcludedVaultNote extends Error {}
 const exact = (value: number): number => {
   if (!Number.isSafeInteger(value) || value < 0) throw invalid();
   return value;
@@ -137,6 +140,7 @@ export class LinkedVaultSync {
       if (this.closed || owner.version !== version || await this.options.accessRevision(brainId) !== identity) throw invalid();
     };
     await current();
+    const permits = await this.options.automaticTextMatcher(brainId);
     const raw = await this.options.read(brainId, undefined, current);
     const metadataBytes = exact(4096 + (Array.isArray((raw as Partial<VaultManifest> | null)?.notes)
       ? (raw as VaultManifest).notes.reduce((total, value) => exact(total + 1024 + (typeof value?.path === "string" ? value.path.length * 4 : 0)), 0) : 0));
@@ -146,13 +150,14 @@ export class LinkedVaultSync {
     const present = new Set<string>();
     for (const entry of snapshot.notes) {
       await current(); present.add(entry.path);
-      if (owner.hashes.get(entry.path) === entry.sha256) continue;
+      if (owner.hashes.get(entry.path) === entry.sha256 || !await permits(entry.sha256)) continue;
       const received = await this.options.read(brainId, entry.path, current);
       const textUnits = typeof (received as Partial<VaultNote> | null)?.text === "string" ? (received as VaultNote).text.length : 0;
       const sourceRetained = exact(metadataBytes + textUnits * 2 + entry.path.length * 2);
       await this.options.resources?.admitMemory?.(exact(sourceRetained + entry.bytes + 4096),
         "verify changed linked vault source bytes", sourceRetained);
       const value = note(received, entry, snapshot.sourceId);
+      if (!await permits(value.sha256, value.text, owner.controller.signal)) continue;
       const retained = exact(metadataBytes + value.text.length * 2 + entry.path.length * 2);
       await this.options.resources?.admitMemory?.(exact(retained + value.text.length * 12 + entry.path.length * 12 + 4096),
         "encode changed linked vault note", retained);
@@ -164,8 +169,21 @@ export class LinkedVaultSync {
         sourceId: snapshot.sourceId, path: entry.path, sha256: entry.sha256, text: value.text });
       const expected = digest(content);
       await current();
-      const result = await this.options.learn(brainId, { content, name: `Linked vault note: ${entry.path}`,
-        sourceLabel: "linked-obsidian-vault", license: "User-linked local vault" }, owner.controller.signal, current);
+      const beforeAdmission = async () => {
+        await current();
+        const remainsAllowed = await this.options.automaticTextMatcher(brainId);
+        if (!await remainsAllowed(expected) || !await remainsAllowed(value.sha256, value.text, owner.controller.signal))
+          throw new ExcludedVaultNote("An exact note source was excluded by Forgetting.");
+        await current(); // The policy read must not extend an older permission grant.
+      };
+      let result: unknown;
+      try {
+        result = await this.options.learn(brainId, { content, name: `Linked vault note: ${entry.path}`,
+          sourceLabel: "linked-obsidian-vault", license: "User-linked local vault" }, owner.controller.signal, beforeAdmission);
+      } catch (error) {
+        if (error instanceof ExcludedVaultNote) continue;
+        throw error;
+      }
       if (!result || typeof result !== "object" || (result as { source?: { contentHash?: unknown } }).source?.contentHash !== expected)
         throw new Error("Linked vault update has no exact durable encoding acknowledgement.");
       // A late change/revocation cannot erase an actual committed receipt.

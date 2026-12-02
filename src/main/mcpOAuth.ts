@@ -32,6 +32,7 @@ interface Flow {
   consumed: boolean;
   completion?: Promise<void>;
   allowed: () => void;
+  removeLifetime?: () => void;
 }
 const credentialsKey = (id: string): string => `mcp:oauth:${id}`;
 const validToken = (value: unknown): value is string => typeof value === "string" &&
@@ -186,7 +187,8 @@ export class McpOAuthService {
       ...(metadata.refresh_token !== undefined ? { refreshToken: metadata.refresh_token as string } : {}),
       expiresAt: metadata.expires_in === undefined ? undefined : Date.now() + metadata.expires_in * 1000, scopes: grantedScopes };
   }
-  async begin(id: string, endpoint: string, input: McpOAuthStart, allowed: () => void): Promise<McpOAuthStatus> {
+  async begin(id: string, endpoint: string, input: McpOAuthStart, allowed: () => void, lifetime?: AbortSignal): Promise<McpOAuthStatus> {
+    lifetime?.throwIfAborted();
     allowed();
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid MCP client configuration.");
     if (this.flows.has(id)) throw new Error("This MCP server already has a pending login.");
@@ -204,6 +206,11 @@ export class McpOAuthService {
       allowed,
       timer: setTimeout(() => this.cancel(id, "The MCP login timed out."), this.options.timeoutMs ?? 10 * 60_000) };
     this.flows.set(id, flow);
+    if (lifetime) {
+      const retire = () => { if (this.flows.get(id) === flow) this.cancel(id, "The companion pairing ended."); };
+      lifetime.addEventListener("abort", retire, { once: true });
+      flow.removeLifetime = () => lifetime.removeEventListener("abort", retire);
+    }
     this.update(id, { state: "authorizing", flowId: flow.id });
     const generation = this.generations.get(id) ?? 0;
     const pkce = createMcpPKCE();
@@ -237,6 +244,11 @@ export class McpOAuthService {
         response.end("Finishing sign-in. You can return to Omni AGI Studio.");
         listener.close();
         flow.completion = (async () => {
+          const assertFlow = () => {
+            allowed(); controller.signal.throwIfAborted();
+            if ((this.generations.get(id) ?? 0) !== generation || this.flows.get(id) !== flow) throw new Error("This MCP login was replaced.");
+          };
+          assertFlow();
           const body = mcpCodeExchangeBody({ clientId: credential.clientId,
             redirectUri, resource: credential.resource, code, verifier: pkce.verifier });
           if (google) body.delete("resource");
@@ -244,10 +256,9 @@ export class McpOAuthService {
           if (google && !next.scopes?.some(scope => GOOGLE_WORKSPACE_SCOPES.includes(scope))) {
             throw new Error("No Google Workspace access was granted.");
           }
-          allowed(); controller.signal.throwIfAborted();
-          if ((this.generations.get(id) ?? 0) !== generation || this.flows.get(id) !== flow) throw new Error("This MCP login was replaced.");
-          await this.secrets.set(credentialsKey(id), JSON.stringify(next));
-          allowed(); controller.signal.throwIfAborted();
+          assertFlow();
+          await this.secrets.set(credentialsKey(id), JSON.stringify(next), assertFlow);
+          assertFlow();
           this.update(id, { state: "authorized", issuer: next.server.issuer, scopes: next.scopes, persistence: this.secrets.persistence() });
         })().catch(() => {
           if (this.flows.get(id) === flow) this.update(id, { state: "error", error: "The MCP login could not finish. Retry sign-in." });
@@ -311,6 +322,7 @@ export class McpOAuthService {
     }
   }
   private finish(id: string, flow: Flow): void {
+    flow.removeLifetime?.();
     clearTimeout(flow.timer); flow.listener?.close(); flow.controller.abort();
     if (this.flows.get(id) === flow) this.flows.delete(id);
   }

@@ -13,6 +13,385 @@ private func rejects(_ operation: () throws -> Void) throws {
     throw CheckFailure(message: "Expected a rejected contract")
 }
 
+private func resourceSettingsReply() -> [String: Any] {
+    ["schemaVersion": 1, "configSha256": String(repeating: "a", count: 64),
+     "mode": "manual", "percent": 50, "contextTokens": 1024, "minimumContextTokens": 512]
+}
+
+private func resourceSettingsCapability() throws {
+    let reply = resourceSettingsReply()
+    let stock: Set<String> = ["configSha256", "mode", "percent", "contextTokens"]
+    for capability in [nil, NSNull(), "true", 1] as [Any?] {
+        var unsupported = reply
+        unsupported["ramAutoIncrease"] = capability
+        let saved = try GatewayClient.validatedResourceSettings(unsupported)
+        try check(saved.ramAutoIncrease == nil, "Only a real Boolean can enable the form control")
+        let body = saved.updatePayload(mode: "auto", percent: 0, context: 768, confirmedRamAutoIncrease: true)
+        try check(Set(body.keys) == stock, "A legacy host received a new request key")
+    }
+    for enabled in [false, true] {
+        var supported = reply
+        supported["ramAutoIncrease"] = enabled
+        let saved = try GatewayClient.validatedResourceSettings(supported, expectedRamAutoIncrease: enabled)
+        try check(saved.ramAutoIncrease == enabled, "The reviewed host RAM capability lost its exact setting")
+        try check(Set(saved.updatePayload(mode: "auto", percent: 0, context: 768).keys) == stock,
+            "A write without confirmation carried a new request key")
+        try check(Set(saved.updatePayload(mode: "auto", percent: 0, context: 768, confirmedRamAutoIncrease: enabled).keys) == stock,
+            "The unchanged preference carried a new request key")
+        let body = saved.updatePayload(mode: "manual", percent: 75, context: 768, confirmedRamAutoIncrease: !enabled)
+        try check(Set(body.keys) == stock.union(["ramAutoIncrease", "confirmed"]) && body["confirmed"] as? Bool == true
+            && body["ramAutoIncrease"] as? Bool == !enabled && body["configSha256"] as? String == reply["configSha256"] as? String
+            && body["mode"] as? String == "manual" && body["percent"] as? Int == 75 && body["contextTokens"] as? Int == 768,
+            "The confirmed preference did not carry the exact reviewed write")
+        try rejects { _ = try GatewayClient.validatedResourceSettings(supported, expectedRamAutoIncrease: !enabled) }
+        try rejects { _ = try GatewayClient.validatedResourceSettings(reply, expectedRamAutoIncrease: enabled) }
+    }
+}
+
+private func resourceStorageReply(mode: String = "auto", bytes: Int = 8_125_000_000, automaticIncrease: Bool? = false,
+                                  spillEnabled: Bool? = nil) -> [String: Any] {
+    var reply = resourceSettingsReply()
+    var storage: [String: Any] = ["mode": mode, "bytes": bytes]
+    if let automaticIncrease { storage["automaticIncrease"] = automaticIncrease }
+    if let spillEnabled { storage["spillEnabled"] = spillEnabled }
+    reply["storage"] = storage
+    return reply
+}
+
+private func storageBudgetContract() throws {
+    let locale = Locale(identifier: "en_US_POSIX")
+    let decimalComma = Locale(identifier: "de_DE")
+    try check(MobileStorageBudget.bytes(fromGigabytes: "1.000000001", locale: locale) == 1_000_000_001
+        && MobileStorageBudget.bytes(fromGigabytes: " 0,125 ", locale: decimalComma) == 125_000_000
+        && MobileStorageBudget.bytes(fromGigabytes: "9007199.254740991", locale: locale) == 9_007_199_254_740_991,
+        "Decimal GB must convert to exact safe integer bytes")
+    for text in ["0", "-1", "NaN", "1e2", "1.1.2", "0.0000000001", "9007199.254740992"] {
+        try check(MobileStorageBudget.bytes(fromGigabytes: text, locale: locale) == nil, "Invalid storage budget was rounded or accepted")
+    }
+    let legacy = try GatewayClient.validatedResourceSettings(resourceSettingsReply())
+    let saved = try GatewayClient.validatedResourceSettings(resourceStorageReply())
+    let manual = MobileStorageBudget(mode: .manual, bytes: 1_000_000_001, automaticIncrease: true)
+    try check(legacy.storage == nil && saved.storage?.gigabyteInput(locale: decimalComma) == "8,125",
+        "Storage visibility or exact reviewed decimal prefill was lost")
+    let body = try GatewayClient.confirmedStorageBudgetUpdate(saved, storage: manual)
+    let storage = body["storage"] as? [String: Any]
+    try check(Set(body.keys) == ["configSha256", "confirmed", "storage"] && body["configSha256"] as? String == saved.configSha256
+        && body["confirmed"] as? Bool == true && Set(storage?.keys.map { $0 } ?? []) == ["mode", "bytes", "automaticIncrease"]
+        && storage?["mode"] as? String == "manual" && storage?["bytes"] as? Int == 1_000_000_001 && storage?["automaticIncrease"] as? Bool == true,
+        "Storage confirmation must send the exact isolated mode, bytes, and reviewed toggle")
+    try check(Set(saved.updatePayload(mode: "manual", percent: 50, context: 1024).keys) == ["configSha256", "mode", "percent", "contextTokens"],
+        "Saving RAM and context unexpectedly carried a storage preference")
+    _ = try GatewayClient.validatedResourceSettings(resourceStorageReply(mode: "manual", bytes: 1_000_000_001, automaticIncrease: true), expectedStorage: manual)
+    for response in [resourceStorageReply(mode: "manual", bytes: 1_000_000_000, automaticIncrease: true),
+                     resourceStorageReply(mode: "manual", bytes: 1_000_000_001, automaticIncrease: false),
+                     resourceStorageReply(mode: "manual", bytes: 1_000_000_001, automaticIncrease: nil),
+                     resourceStorageReply(mode: "auto", bytes: 1_000_000_001, automaticIncrease: true), resourceSettingsReply()] {
+        try rejects { _ = try GatewayClient.validatedResourceSettings(response, expectedStorage: manual) }
+    }
+    let auto = MobileStorageBudget(mode: .auto, bytes: 8_125_000_000, automaticIncrease: false)
+    _ = try GatewayClient.confirmedStorageBudgetUpdate(saved, storage: auto)
+    _ = try GatewayClient.validatedResourceSettings(resourceStorageReply(bytes: 3_500_000_000), expectedStorage: auto)
+    try rejects { _ = try GatewayClient.confirmedStorageBudgetUpdate(saved, storage: .init(mode: .auto, bytes: 1, automaticIncrease: false)) }
+    try rejects { _ = try GatewayClient.confirmedStorageBudgetUpdate(legacy, storage: manual) }
+    let noToggle = try GatewayClient.validatedResourceSettings(resourceStorageReply(automaticIncrease: nil))
+    try rejects { _ = try GatewayClient.confirmedStorageBudgetUpdate(noToggle, storage: manual) }
+    let withoutToggle = try GatewayClient.confirmedStorageBudgetUpdate(noToggle, storage: .init(mode: .manual, bytes: 1, automaticIncrease: nil))
+    try check(Set((withoutToggle["storage"] as? [String: Any])?.keys.map { $0 } ?? []) == ["mode", "bytes"],
+        "Studio did not advertise automatic storage increases; a write must not include that key")
+    for reply in [resourceStorageReply(mode: "manual", bytes: 0), resourceStorageReply(bytes: 9_007_199_254_740_992),
+                  resourceStorageReply(mode: "unavailable")] {
+        let invalid = try GatewayClient.validatedResourceSettings(reply)
+        try check(invalid.storage == nil && invalid.percent == 50, "An invalid optional storage field affected the old RAM panel")
+    }
+}
+
+private func resourceSpillCapability() throws {
+    let saved = try GatewayClient.validatedResourceSettings(resourceStorageReply(automaticIncrease: true, spillEnabled: true))
+    guard let review = saved.storage else { throw CheckFailure(message: "Missing reviewed spill storage budget") }
+    try check(review.spillEnabled == true, "Spill capability did not retain its exact reviewed status")
+    let off = review.edited(mode: .auto, bytes: review.bytes, automaticIncrease: true, spillEnabled: false)
+    let payload = try GatewayClient.confirmedStorageBudgetUpdate(saved, storage: off)
+    let budget = payload["storage"] as? [String: Any]
+    try check(Set(payload.keys) == ["configSha256", "confirmed", "storage"] && payload["confirmed"] as? Bool == true
+        && Set(budget?.keys.map { $0 } ?? []) == ["mode", "bytes", "automaticIncrease", "spillEnabled"]
+        && budget?["spillEnabled"] as? Bool == false && budget?["automaticIncrease"] as? Bool == false,
+        "Turning spill off must clear the reviewed automatic-increase flag without touching paths or unrelated resources")
+    _ = try GatewayClient.validatedResourceSettings(resourceStorageReply(bytes: 3_500_000_000, spillEnabled: false), expectedStorage: off)
+    for response in [resourceStorageReply(spillEnabled: true), resourceStorageReply(),
+                     resourceStorageReply(automaticIncrease: true, spillEnabled: false)] {
+        try rejects { _ = try GatewayClient.validatedResourceSettings(response, expectedStorage: off) }
+    }
+    try rejects { _ = try GatewayClient.confirmedStorageBudgetUpdate(saved,
+        storage: .init(mode: .auto, bytes: review.bytes, automaticIncrease: true, spillEnabled: false)) }
+
+    let withoutIncrease = try GatewayClient.validatedResourceSettings(resourceStorageReply(automaticIncrease: nil, spillEnabled: true))
+    guard let limited = withoutIncrease.storage else { throw CheckFailure(message: "Spill-only capability was not decoded") }
+    let limitedOff = limited.edited(mode: .auto, bytes: limited.bytes, automaticIncrease: true, spillEnabled: false)
+    let limitedPayload = try GatewayClient.confirmedStorageBudgetUpdate(withoutIncrease, storage: limitedOff)["storage"] as? [String: Any]
+    try check(limitedPayload?["spillEnabled"] as? Bool == false && limitedPayload?["automaticIncrease"] == nil,
+        "Turning spill off added an unadvertised automatic-increase field")
+
+    let legacy = try GatewayClient.validatedResourceSettings(resourceStorageReply())
+    guard let oldBudget = legacy.storage else { throw CheckFailure(message: "Legacy storage budget was not decoded") }
+    let oldChange = oldBudget.edited(mode: .auto, bytes: oldBudget.bytes, automaticIncrease: true, spillEnabled: false)
+    let oldPayload = try GatewayClient.confirmedStorageBudgetUpdate(legacy, storage: oldChange)["storage"] as? [String: Any]
+    try check(oldBudget.spillEnabled == nil && oldPayload?["spillEnabled"] == nil && oldPayload?["automaticIncrease"] as? Bool == true,
+        "A host without the spill capability must retain its original storage write")
+    try rejects { _ = try GatewayClient.confirmedStorageBudgetUpdate(legacy, storage: off) }
+}
+
+private func spillDriveRequestReply() -> [String: Any] {
+    var reply = resourceStorageReply(spillEnabled: true)
+    reply["canRequestSpillDrives"] = true
+    return reply
+}
+
+private func spillDriveRequestContract() throws {
+    let value = spillDriveRequestReply()
+    let review = try GatewayClient.validatedResourceSettings(value)
+    let body = try GatewayClient.confirmedSpillDriveRequest(review)
+    try check(Set(body.keys) == ["configSha256", "confirmed", "requestSpillDrives"]
+        && body["configSha256"] as? String == review.configSha256 && body["confirmed"] as? Bool == true
+        && body["requestSpillDrives"] as? Bool == true, "A spill-drive request may send only the exact path-free confirmation")
+    for capability in [nil, NSNull(), false, 1, "true"] as [Any?] {
+        var invalid = value
+        invalid["canRequestSpillDrives"] = capability
+        let legacy = try GatewayClient.validatedResourceSettings(invalid)
+        try check(!legacy.canRequestSpillDrives && legacy.storage != nil, "Only a literal true enables spill-drive requests")
+        try rejects { _ = try GatewayClient.confirmedSpillDriveRequest(legacy) }
+    }
+    var saved = value
+    saved["configSha256"] = String(repeating: "b", count: 64)
+    saved["storage"] = resourceStorageReply(bytes: 20_000_000_000, spillEnabled: true)["storage"]
+    let receipt = try GatewayClient.validatedSpillDriveRequestReceipt(saved, reviewed: review)
+    try check(receipt.configSha256 != review.configSha256 && receipt.contextTokens == review.contextTokens,
+        "The stored spill-drive receipt must show a new revision without writing context")
+    try rejects { _ = try GatewayClient.validatedSpillDriveRequestReceipt(value, reviewed: review) }
+    var receiptWithSpillOff = saved
+    receiptWithSpillOff["storage"] = resourceStorageReply(spillEnabled: false)["storage"]
+    try rejects { _ = try GatewayClient.validatedSpillDriveRequestReceipt(receiptWithSpillOff, reviewed: review) }
+    var noPriorFlags = value
+    noPriorFlags["storage"] = resourceStorageReply(automaticIncrease: nil)["storage"]
+    let firstGrant = try GatewayClient.validatedResourceSettings(noPriorFlags)
+    _ = try GatewayClient.validatedSpillDriveRequestReceipt(receiptWithSpillOff, reviewed: firstGrant)
+    try rejects { _ = try GatewayClient.validatedSpillDriveRequestReceipt(saved, reviewed: firstGrant) }
+    saved["contextTokens"] = 2048
+    try rejects { _ = try GatewayClient.validatedSpillDriveRequestReceipt(saved, reviewed: review) }
+}
+
+private func googleWorkspaceSignInReview() throws {
+    let revision = String(repeating: "a", count: 64)
+    let legacy: [String: Any] = ["schemaVersion": 1, "brainId": "brain-1", "policyRevision": 1, "permissions": [], "plugins": []]
+    let old = try GatewayClient.validatedAccessSnapshot(legacy, brainID: "brain-1")
+    try check(old.googleWorkspaceSignInChange(brainID: "brain-1", revision: revision) == nil,
+        "A host without a sign-in review must not open a consent request")
+    var supported = legacy
+    supported["googleWorkspaceSignIn"] = ["revision": revision]
+    let current = try GatewayClient.validatedAccessSnapshot(supported, brainID: "brain-1")
+    guard let change = current.googleWorkspaceSignInChange(brainID: "brain-1", revision: revision) else {
+        throw CheckFailure(message: "A valid current Google Workspace review did not produce a request")
+    }
+    try check(Set(change.body.keys) == ["kind", "revision", "confirmed"] && change.body["kind"] as? String == "google-workspace-sign-in"
+        && change.body["revision"] as? String == revision && change.body["confirmed"] as? Bool == true,
+        "The sign-in request must contain only its exact revision and confirmation, with no credentials or links")
+    try check(current.googleWorkspaceSignInChange(brainID: "brain-2", revision: revision) == nil
+        && current.googleWorkspaceSignInChange(brainID: "brain-1", revision: String(repeating: "b", count: 64)) == nil,
+        "The sign-in approval escaped its brain or reviewed revision")
+    try rejects { _ = try GatewayClient.validatedAccessSnapshot(supported, brainID: "brain-2") }
+    for malformed in [["revision": "short"], ["revision": revision.uppercased()], ["revision": revision, "extra": "unreviewed"]] {
+        var invalid = legacy
+        invalid["googleWorkspaceSignIn"] = malformed
+        try rejects { _ = try GatewayClient.validatedAccessSnapshot(invalid, brainID: "brain-1") }
+    }
+}
+
+private func malformedRegionalAcceleratorReview() throws {
+    let reply: [String: Any] = ["schemaVersion": 1, "configSha256": String(repeating: "b", count: 64), "devices": []]
+    _ = try GatewayClient.validatedAcceleratorSettings(reply)
+    let validRoute = ["regionId": "mini-region-1", "deviceId": "mps:0"]
+    for routes in [
+        [validRoute, validRoute],
+        [["regionId": "mini-region-2", "deviceId": "mps:0"]],
+        [["regionId": "mini-region-0", "deviceId": "cuda:unreviewed"]]
+    ] {
+        var invalid = reply
+        invalid["regionalProjection"] = ["regionIds": ["mini-region-0", "mini-region-1"],
+            "deviceIds": ["mps:0"], "enabled": true, "routes": routes] as [String: Any]
+        try rejects { _ = try GatewayClient.validatedAcceleratorSettings(invalid) }
+    }
+}
+
+private let regionalCudaA = "cuda:GPU-12345678-1234-1234-1234-123456789abc"
+private let regionalCudaB = "cuda:GPU-23456789-2345-2345-2345-23456789abcd"
+private let regionalSavedRoutes = [["regionId": "mini-region-0", "deviceId": regionalCudaA],
+                                  ["regionId": "mini-region-1", "deviceId": regionalCudaB]]
+
+private func regionalAcceleratorReview(routes: [[String: String]], enabled: Bool = true,
+                                       deviceIds: [String] = [regionalCudaA, regionalCudaB], candidateDeviceIds: [String]? = nil) -> [String: Any] {
+    var projection: [String: Any] = ["regionIds": ["mini-region-0", "mini-region-1", "mini-region-2"],
+        "deviceIds": deviceIds, "enabled": enabled, "routes": routes]
+    if let candidateDeviceIds { projection["candidateDeviceIds"] = candidateDeviceIds }
+    return ["schemaVersion": 1, "configSha256": String(repeating: "b", count: 64), "allowAutomaticIncrease": false,
+        "devices": [], "regionalProjection": projection]
+}
+
+private func rejectedRegionalCandidateReview() throws {
+    let reply = regionalAcceleratorReview(routes: regionalSavedRoutes)
+    for candidates in [[regionalCudaA], [regionalCudaA, regionalCudaB, regionalCudaB], [regionalCudaA, regionalCudaB, ""]] {
+        var invalid = reply
+        var projection = invalid["regionalProjection"] as? [String: Any] ?? [:]
+        projection["candidateDeviceIds"] = candidates
+        invalid["regionalProjection"] = projection
+        try rejects { _ = try GatewayClient.validatedAcceleratorSettings(invalid) }
+    }
+}
+
+private func confirmedRegionalAcceleratorUpdate() throws {
+    let reply = regionalAcceleratorReview(routes: regionalSavedRoutes)
+    let saved = try GatewayClient.validatedAcceleratorSettings(reply)
+    try check(saved.regionalProjection?.deviceIds == [regionalCudaA, regionalCudaB] && saved.devices.isEmpty,
+        "A fixed reviewed choice may have no observed accelerator row but must keep its stable ID")
+    let region0 = MobileRegionalProjectionRoute(regionId: "mini-region-0", deviceId: regionalCudaB)
+    let region1 = MobileRegionalProjectionRoute(regionId: "mini-region-1", deviceId: regionalCudaA)
+    let change = MobileRegionalProjectionChange(enabled: true, routes: [region0, region1])
+    let body = try GatewayClient.confirmedRegionalProjectionUpdate(saved, change: change)
+    let payload = body["regionalProjection"] as? [String: Any]
+    let expectedWire = [["regionId": "mini-region-0", "deviceId": regionalCudaB], ["regionId": "mini-region-1", "deviceId": regionalCudaA]]
+    try check(Set(body.keys) == ["configSha256", "confirmed", "regionalProjection"] && body["configSha256"] as? String == String(repeating: "b", count: 64)
+        && body["confirmed"] as? Bool == true && Set(payload?.keys.map { $0 } ?? []) == ["enabled", "routes"]
+        && payload?["enabled"] as? Bool == true && payload?["routes"] as? [[String: String]] == expectedWire,
+        "Regional confirmation may submit only exact original-region assignments, without allocating devices, RAM, or spill")
+    _ = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: Array(expectedWire.reversed())), expectedRegionalProjection: change)
+    try rejects { _ = try GatewayClient.validatedAcceleratorSettings(reply, expectedRegionalProjection: change) }
+    var legacyReply = reply
+    legacyReply.removeValue(forKey: "regionalProjection")
+    let legacy = try GatewayClient.validatedAcceleratorSettings(legacyReply)
+    try check(legacy.regionalProjection == nil, "A legacy host must not get the regional editor")
+    try rejects { _ = try GatewayClient.validatedAcceleratorSettings(legacyReply, expectedRegionalProjection: change) }
+    try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(legacy, change: change) }
+    for routes in [[region0, region0], [.init(regionId: "mini-region-3", deviceId: regionalCudaA)],
+        [.init(regionId: "mini-region-0", deviceId: "cuda:unreviewed")]] {
+        try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(saved, change: .init(enabled: true, routes: routes)) }
+    }
+    let off = MobileRegionalProjectionChange(enabled: false, routes: [region0, region1])
+    let offBody = try GatewayClient.confirmedRegionalProjectionUpdate(saved, change: off)["regionalProjection"] as? [String: Any]
+    try check(offBody?["enabled"] as? Bool == false && offBody?["routes"] as? [[String: String]] == [],
+        "Disabling regional projection must clear all routes, including unsaved selections")
+    _ = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: [], enabled: false), expectedRegionalProjection: off)
+    try rejects { _ = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: regionalSavedRoutes, enabled: false), expectedRegionalProjection: off) }
+}
+
+private func regionalCohortDeviceDraft() throws {
+    let candidates = [regionalCudaA, regionalCudaB]
+    let initial = try GatewayClient.validatedAcceleratorSettings(
+        regionalAcceleratorReview(routes: [], enabled: false, deviceIds: [], candidateDeviceIds: candidates))
+    guard let projection = initial.regionalProjection else { throw CheckFailure(message: "Missing cohort review") }
+    var draft = MobileRegionalProjectionDraft(projection)
+    try check(draft.deviceIds.isEmpty, "A candidate device was selected without an explicit choice")
+    draft.setDevice("cuda:unreviewed", selected: true)
+    try check(draft.deviceIds.isEmpty, "An unreviewed candidate became a fixed device")
+    draft.setDevice(regionalCudaA, selected: true)
+    draft.setDevice(regionalCudaB, selected: true)
+    try check(draft.deviceIds == candidates, "The draft lost explicitly chosen fixed devices")
+    try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(initial, change: draft.change) }
+    draft.enabled = true
+    draft.assign("mini-region-0", to: regionalCudaA)
+    try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(initial, change: draft.change) }
+    draft.assign("mini-region-1", to: regionalCudaB)
+    let body = try GatewayClient.confirmedRegionalProjectionUpdate(initial, change: draft.change)
+    let wire = body["regionalProjection"] as? [String: Any]
+    try check(Set(body.keys) == ["configSha256", "confirmed", "regionalProjection"] && body["confirmed"] as? Bool == true
+        && Set(wire?.keys.map { $0 } ?? []) == ["deviceIds", "enabled", "routes"] && wire?["deviceIds"] as? [String] == candidates
+        && wire?["routes"] as? [[String: String]] == regionalSavedRoutes,
+        "The confirmed cohort did not contain exactly chosen devices and routes")
+    let configured = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: regionalSavedRoutes,
+        deviceIds: Array(candidates.reversed()), candidateDeviceIds: candidates), expectedRegionalProjection: draft.change)
+    guard let configuredProjection = configured.regionalProjection else { throw CheckFailure(message: "Missing cohort receipt") }
+    draft = MobileRegionalProjectionDraft(configuredProjection)
+    draft.setDevice(regionalCudaB, selected: false)
+    try check(draft.deviceIds == [regionalCudaA] && draft.assignments["mini-region-1"] == nil,
+        "Removing a fixed device left its regions assigned")
+    draft.assign("mini-region-1", to: regionalCudaB)
+    draft.setDevice(regionalCudaB, selected: true)
+    try check(draft.assignments["mini-region-1"] == nil, "Reselecting a device restored routes the user removed")
+    draft.setDevice(regionalCudaB, selected: false)
+    draft.enabled = false
+    let off = draft.change
+    let offWire = try GatewayClient.confirmedRegionalProjectionUpdate(configured, change: off)["regionalProjection"] as? [String: Any]
+    try check(offWire?["enabled"] as? Bool == false && offWire?["deviceIds"] as? [String] == [regionalCudaA]
+        && offWire?["routes"] as? [[String: String]] == [], "Disabling must clear routes and preserve the exact remaining device")
+    let single = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: [], enabled: false,
+        deviceIds: [regionalCudaA], candidateDeviceIds: candidates), expectedRegionalProjection: off)
+    try rejects { _ = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: [], enabled: false,
+        deviceIds: [regionalCudaB], candidateDeviceIds: candidates), expectedRegionalProjection: off) }
+    let legacy = try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: regionalSavedRoutes))
+    try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(legacy, change: off) }
+    for selected in [[regionalCudaA, regionalCudaA], ["cuda:unreviewed"]] {
+        try rejects { _ = try GatewayClient.confirmedRegionalProjectionUpdate(configured,
+            change: .init(enabled: false, routes: [], deviceIds: selected)) }
+    }
+    guard let singleProjection = single.regionalProjection else { throw CheckFailure(message: "Missing single-device review") }
+    draft = MobileRegionalProjectionDraft(singleProjection)
+    draft.setDevice(regionalCudaA, selected: false)
+    try check(!singleProjection.matches(draft.change), "Removing the last saved device was treated as a no-op")
+    let emptyWire = try GatewayClient.confirmedRegionalProjectionUpdate(single, change: draft.change)["regionalProjection"] as? [String: Any]
+    try check(emptyWire?["deviceIds"] as? [String] == [], "Removing every fixed device must send an explicit empty device set")
+}
+
+private func brainMapViewportScope() throws {
+    var viewport = MobileBrainMapViewport()
+    try check(MobileBrainMapViewport.zoomRange == 0.4...8 && viewport.zoom == 1,
+        "The Brain Map must support 40–800% and open at 100%")
+    viewport.zoom = 8
+    viewport.selectedID = "test-region"
+    let originalOrigin = viewport.originReset
+    viewport.reset()
+    try check(viewport.zoom == 1 && viewport.originReset != originalOrigin && viewport.selectedID == "test-region",
+        "Reset must restore zoom and scroll origin without changing the selected node")
+    let first = try JSONDecoder().decode(MobileBrainMapPage.self, from: Data("""
+        {"schemaVersion":1,"regionId":"mini-region-0","view":"owners","available":true,"reason":"","records":[],
+         "nextCursor":"one","graph":{"kind":"saved-owners","nodes":[],"edges":[]}}
+        """.utf8))
+    let next = try JSONDecoder().decode(MobileBrainMapPage.self, from: Data("""
+        {"schemaVersion":1,"regionId":"mini-region-0","view":"owners","available":true,"reason":"","records":[],
+         "nextCursor":"two","graph":{"kind":"saved-owners","nodes":[{"id":"a","label":"A"}],"edges":[]}}
+        """.utf8))
+    let firstScope = MobileSavedBrainMapViewportScope(brainID: "brain-1", page: first)
+    try check(firstScope == MobileSavedBrainMapViewportScope(brainID: "brain-1", page: next),
+        "New graph data within the same saved scope must not reset its viewport")
+    try check(firstScope != MobileSavedBrainMapViewportScope(brainID: "brain-2", page: first),
+        "A different brain must not reuse the old viewport")
+}
+
+private func savedBrainMapControlRows() throws {
+    let modules = try JSONDecoder().decode(MobileBrainMapPage.self, from: Data("""
+        {"schemaVersion":1,"regionId":"region-a","view":"modules","available":true,"reason":"","nextCursor":null,
+         "records":[
+           {"id":"controls-a","kind":"control-module","label":"Control module","detail":"Saved controls"},
+           {"id":"links-a","kind":"module","label":"Connection module","detail":"Saved connections"}]}
+        """.utf8))
+    try check(modules.records[0].storedRowTarget?.view == "controls"
+        && modules.records[0].storedRowTarget?.moduleId == "controls-a", "Control module did not open its own read")
+    try check(modules.records[1].storedRowTarget?.view == "connections"
+        && modules.records[1].storedRowTarget?.moduleId == "links-a", "Stock module routing changed")
+    let owner = try JSONDecoder().decode(MobileBrainMapPage.Record.self, from: Data("""
+        {"id":"inspection-a","kind":"control-module","moduleId":"controls-a","label":"Control module","detail":"Saved controls"}
+        """.utf8))
+    try check(owner.storedRowTarget?.moduleId == "controls-a" && owner.storedRowTarget?.view == "controls",
+        "Owner inspection used its record ID instead of the saved module ID")
+    let row = try JSONDecoder().decode(MobileBrainMapPage.self, from: Data("""
+        {"schemaVersion":1,"regionId":"region-a","view":"controls","moduleId":"controls-a","row":1,"moduleRows":3,
+         "available":true,"reason":"","nextCursor":"more-controls",
+         "records":[{"id":"slot-a","kind":"control","label":"Retain gain","detail":"Stored value 0.25"}]}
+        """.utf8))
+    try check(row.storedRowView == "controls" && row.regionId == "region-a" && row.moduleId == "controls-a"
+        && row.row == 1 && row.moduleRows == 3 && row.nextCursor == "more-controls",
+        "The saved control row lost its view or navigation scope")
+    try check(row.graph == nil && row.records[0].storedRowTarget == nil
+        && row.records[0].label == "Retain gain" && row.records[0].detail == "Stored value 0.25",
+        "Stored control evidence must remain a read-only label and detail")
+}
+
 private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     private var values: [String: Any] = [:]
     override func string(forKey key: String) -> String? { values[key] as? String }
@@ -23,13 +402,21 @@ private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
 @MainActor
 private final class VoiceContractAudio: CompanionVoiceAudio {
     var transcription: ((Result<String, Error>) -> Void)?
+    var began: (() -> Void)?
     var played = [String]()
+    var listenCount = 0
+    var waitingTailCount = 0
     func authorize() async throws {}
-    func listen(_ completion: @escaping (Result<String, Error>) -> Void) throws { transcription = completion }
+    func listen(_ completion: @escaping (Result<String, Error>) -> Void) throws { listenCount += 1; transcription = completion }
+    func listenForInterruption(began: @escaping () -> Void, completion: @escaping (Result<String, Error>) -> Void) throws {
+        self.began = began
+        try listen(completion)
+    }
     func finishListening() {}
+    func finishInterruptionSoon() { waitingTailCount += 1 }
     func speak(_ text: String, monitor: CompanionVoicePlaybackMonitor?, completion: @escaping (Bool) -> Void) throws { played.append(text) }
     func interruptPlayback(whenQuiet: @escaping (Bool) -> Void) { whenQuiet(true) }
-    func stop() { transcription = nil }
+    func stop() { transcription = nil; began = nil }
 }
 
 private actor FakeGateway: CompanionGateway {
@@ -50,6 +437,13 @@ private actor FakeGateway: CompanionGateway {
     var deferredHistory: CheckedContinuation<MessagePage, Error>?
     var holdHistory = false
     var retainedBuildMaterials: [MobileBuildMaterial] = []
+    var resourceReply: MobileResourceSettings?
+    var resourceWrites: [(String, Bool?)] = []
+    var storageWrites: [(String, MobileStorageBudget)] = []
+    var spillDriveRequests: [(String, String)] = []
+    var spillDriveRequestError: GatewayError?
+    var acceleratorReply: MobileAcceleratorSettings?
+    var regionalWrites: [(String, MobileRegionalProjectionChange)] = []
 
     private func unexpected(_ route: String = #function) -> CheckFailure {
         CheckFailure(message: "Inert fixture must not call \(route)")
@@ -72,7 +466,8 @@ private actor FakeGateway: CompanionGateway {
         callbacks[turnID] = onFrame
         try await withCheckedThrowingContinuation { completions[turnID] = $0 }
     }
-    func savedTurn(brainID: String) throws -> SavedTurnResume? { throw unexpected() }
+    func savedTurn(brainID: String) throws -> SavedTurnInspection { throw unexpected() }
+    func requestSavedTurnFileReview(brainID: String, reviewID: String) throws -> Bool { throw unexpected() }
     func resumeTurn(brainID: String, saved: SavedTurnResume,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) throws { throw unexpected() }
     func steerBestWork(brainID: String, turnID: String, episodeID: String, branchIndex: Int?, text: String) throws { throw unexpected() }
@@ -82,12 +477,37 @@ private actor FakeGateway: CompanionGateway {
     func listQuestions(brainID: String) throws -> [MobileQuestion] { throw unexpected() }
     func answerQuestion(brainID: String, question: MobileQuestion, optionIDs: [String], text: String?) throws { throw unexpected() }
     func instanceState(brainID: String, operation: String?, revision: Int?) throws -> MobileInstanceState { throw unexpected() }
-    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?) throws -> MobileResourceSettings { throw unexpected() }
-    func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?) throws -> MobileAcceleratorSettings { throw unexpected() }
+    func resourceSettings(brainID: String, reviewed: MobileResourceSettings?, mode: String?, percent: Int?, context: Int?,
+                          confirmedRamAutoIncrease: Bool?) throws -> MobileResourceSettings {
+        guard let resourceReply else { throw unexpected() }
+        if reviewed != nil { resourceWrites.append((brainID, confirmedRamAutoIncrease)) }
+        return resourceReply
+    }
+    func updateStorageBudget(brainID: String, reviewed: MobileResourceSettings, storage: MobileStorageBudget) throws -> MobileResourceSettings {
+        guard reviewed.storage != nil, let resourceReply else { throw unexpected() }
+        storageWrites.append((brainID, storage))
+        return resourceReply
+    }
+    func requestSpillDrives(brainID: String, reviewed: MobileResourceSettings) throws -> MobileResourceSettings {
+        guard reviewed.canRequestSpillDrives, let resourceReply else { throw unexpected() }
+        spillDriveRequests.append((brainID, reviewed.configSha256))
+        if let spillDriveRequestError { throw spillDriveRequestError }
+        return resourceReply
+    }
+    func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?) throws -> MobileAcceleratorSettings {
+        guard allocation == nil, let acceleratorReply else { throw unexpected() }
+        return acceleratorReply
+    }
+    func updateRegionalProjection(brainID: String, reviewed: MobileAcceleratorSettings,
+                                  change: MobileRegionalProjectionChange) throws -> MobileAcceleratorSettings {
+        guard let acceleratorReply else { throw unexpected() }
+        regionalWrites.append((brainID, change))
+        return acceleratorReply
+    }
     func brainSettings(brainID: String, reviewed: MobileBrainSettings?, change: MobileBrainSettingChange?) throws -> MobileBrainSettings { throw unexpected() }
     func generatedMedia(brainID: String, cursor: String?) throws -> MobileGeneratedMediaPage { throw unexpected() }
     func downloadGeneratedMedia(brainID: String, artifact: MobileGeneratedArtifact) throws -> MobileGeneratedMediaFile { throw unexpected() }
-    func brainMap(brainID: String, regionID: String?, cursor: String?) throws -> MobileBrainMapPage { throw unexpected() }
+    func brainMap(brainID: String, regionID: String?, cursor: String?, view: String?, moduleID: String?, row: Int?, ownerID: String?, subjectID: String?) throws -> MobileBrainMapPage { throw unexpected() }
     func recoveryPoints(brainID: String) throws -> MobileRecoveryPoints { throw unexpected() }
     func createRecoveryPoint(brainID: String, label: String) throws { throw unexpected() }
     func restoreRecoveryPoint(brainID: String, point: MobileRecoveryPoint, revision: Int) throws { throw unexpected() }
@@ -121,9 +541,16 @@ private actor FakeGateway: CompanionGateway {
     func mergeOperations() throws -> [MobileMergeOperation] { throw unexpected() }
     func controlMerge(id: String, command: String) throws -> MobileMergeOperation { throw unexpected() }
     func emit(_ frame: ChatFrame, turnID: String) async { await callbacks[turnID]?(frame) }
-    func finish(_ turnID: String) { completions.removeValue(forKey: turnID)?.resume(); callbacks[turnID] = nil }
+    func finish(_ turnID: String, error: Error? = nil) {
+        if let error { completions.removeValue(forKey: turnID)?.resume(throwing: error) }
+        else { completions.removeValue(forKey: turnID)?.resume() }
+        callbacks[turnID] = nil
+    }
     func configurePages(_ values: [Int: MessagePage]) { pages = values }
     func configureBuildMaterials(_ values: [MobileBuildMaterial]) { retainedBuildMaterials = values }
+    func configureResources(_ reply: MobileResourceSettings) { resourceReply = reply }
+    func declineSpillDriveRequest() { spillDriveRequestError = GatewayError(status: 409, message: "Studio did not approve the request.") }
+    func configureAccelerators(_ reply: MobileAcceleratorSettings) { acceleratorReply = reply }
     func configureCancel(_ count: Int) { cancelCount = count }
     func deferHistory() { holdHistory = true }
     func releaseHistory(_ page: MessagePage) { deferredHistory?.resume(returning: page); deferredHistory = nil }
@@ -155,7 +582,300 @@ struct CompanionContractChecks {
 
     static func mark(_ name: String) { passed += 1; print("PASS \(name)") }
 
+    static func resourceSettingsReviewOwnership() async throws {
+        let gateway = FakeGateway(), viewModel = model(gateway)
+        var reply = resourceSettingsReply()
+        reply["ramAutoIncrease"] = false
+        await gateway.configureResources(try GatewayClient.validatedResourceSettings(reply))
+        try await ready(viewModel)
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources != nil }
+        let oldReview = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources }
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: oldReview, mode: "manual", percent: 75,
+            context: 768, confirmedRamAutoIncrease: true)
+        try check(viewModel.resourcesError != nil && !viewModel.isReviewingResources, "An obsolete review opened a write")
+        viewModel.selectedBrainID = "brain-2"
+        viewModel.refreshResources(brainID: "brain-2")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources != nil }
+        let currentReview = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: currentReview, mode: "manual", percent: 75,
+            context: 768, confirmedRamAutoIncrease: true)
+        try check(!viewModel.isReviewingResources, "An unowned review opened a write")
+        viewModel.refreshResources(brainID: "brain-2", reviewedID: currentReview, mode: "manual", percent: 75,
+            context: 768, confirmedRamAutoIncrease: true)
+        try await wait { !viewModel.isReviewingResources }
+        let writes = await gateway.resourceWrites
+        try check(writes.count == 1 && writes[0].0 == "brain-2" && writes[0].1 == true,
+            "Only the current review may submit the confirmed value to its own brain")
+    }
+
+    static func regionalAcceleratorReviewOwnership() async throws {
+        let gateway = FakeGateway(), viewModel = model(gateway)
+        let candidates = [regionalCudaA, regionalCudaB]
+        let reply = regionalAcceleratorReview(routes: regionalSavedRoutes, candidateDeviceIds: candidates)
+        let settings = try GatewayClient.validatedAcceleratorSettings(reply)
+        await gateway.configureAccelerators(settings)
+        let off = MobileRegionalProjectionChange(enabled: false, routes: [], deviceIds: [regionalCudaA])
+        try await ready(viewModel)
+        viewModel.refreshAccelerators(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingAccelerators && viewModel.accelerators?.regionalProjection != nil }
+        let oldReview = viewModel.acceleratorReviewID
+        viewModel.refreshAccelerators(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingAccelerators }
+        viewModel.refreshAccelerators(brainID: "brain-1", reviewedHash: settings.configSha256, reviewedID: oldReview, regionalProjection: off)
+        try check(viewModel.acceleratorError != nil && !viewModel.isReviewingAccelerators,
+            "A refresh with the same hash left an old regional confirmation live")
+        viewModel.selectedBrainID = "brain-2"
+        viewModel.refreshAccelerators(brainID: "brain-2")
+        try await wait { !viewModel.isReviewingAccelerators && viewModel.accelerators?.regionalProjection != nil }
+        let currentReview = viewModel.acceleratorReviewID
+        viewModel.refreshAccelerators(brainID: "brain-1", reviewedHash: settings.configSha256, reviewedID: currentReview, regionalProjection: off)
+        try check(!viewModel.isReviewingAccelerators, "Another brain's confirmation opened a write")
+        let rejectedWrites = await gateway.regionalWrites
+        try check(rejectedWrites.isEmpty, "An expired or cross-brain regional edit reached the gateway")
+        await gateway.configureAccelerators(try GatewayClient.validatedAcceleratorSettings(regionalAcceleratorReview(routes: [], enabled: false,
+            deviceIds: [regionalCudaA], candidateDeviceIds: candidates)))
+        viewModel.refreshAccelerators(brainID: "brain-2", reviewedHash: settings.configSha256, reviewedID: currentReview, regionalProjection: off)
+        try await wait { !viewModel.isReviewingAccelerators }
+        let writes = await gateway.regionalWrites
+        try check(writes.count == 1 && writes.first?.0 == "brain-2" && writes.first?.1 == off
+            && viewModel.accelerators?.regionalProjection?.enabled == false && viewModel.accelerators?.regionalProjection?.deviceIds == [regionalCudaA],
+            "Current regional confirmation did not apply its exact routes to the reviewed brain")
+    }
+
+    static func storageBudgetReviewOwnership() async throws {
+        let gateway = FakeGateway(), viewModel = model(gateway)
+        await gateway.configureResources(try GatewayClient.validatedResourceSettings(resourceStorageReply()))
+        try await ready(viewModel)
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources?.storage != nil }
+        let oldReview = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources }
+        let manual = MobileStorageBudget(mode: .manual, bytes: 1_125_000_000, automaticIncrease: true)
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: oldReview, storage: manual)
+        try check(viewModel.resourcesError != nil && !viewModel.isReviewingResources, "A stale review opened a storage write")
+        viewModel.selectedBrainID = "brain-2"
+        viewModel.refreshResources(brainID: "brain-2")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources?.storage != nil }
+        let current = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: current, storage: manual)
+        let early = await gateway.storageWrites
+        try check(early.isEmpty && !viewModel.isReviewingResources, "A storage confirmation reached another brain")
+        await gateway.configureResources(try GatewayClient.validatedResourceSettings(resourceStorageReply(mode: "manual",
+            bytes: 1_125_000_000, automaticIncrease: true)))
+        viewModel.refreshResources(brainID: "brain-2", reviewedID: current, storage: manual)
+        try await wait { !viewModel.isReviewingResources }
+        let writes = await gateway.storageWrites, ramWrites = await gateway.resourceWrites
+        try check(writes.count == 1 && writes.first?.0 == "brain-2" && writes.first?.1 == manual && ramWrites.isEmpty
+            && viewModel.resources?.storage == manual, "The current storage confirmation was not applied independently to its owner")
+    }
+
+    static func spillDriveRequestOwnership() async throws {
+        let gateway = FakeGateway(), viewModel = model(gateway)
+        let value = spillDriveRequestReply()
+        let review = try GatewayClient.validatedResourceSettings(value)
+        await gateway.configureResources(review)
+        try await ready(viewModel)
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources != nil }
+        let old = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1")
+        try await wait { !viewModel.isReviewingResources }
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: old, requestSpillDrives: true)
+        try check(viewModel.resourcesError != nil && !viewModel.isReviewingResources, "An expired review opened a local approval request")
+        viewModel.selectedBrainID = "brain-2"
+        viewModel.refreshResources(brainID: "brain-2")
+        try await wait { !viewModel.isReviewingResources && viewModel.resources != nil }
+        let current = viewModel.resourcesReviewID
+        viewModel.refreshResources(brainID: "brain-1", reviewedID: current, requestSpillDrives: true)
+        let early = await gateway.spillDriveRequests
+        try check(early.isEmpty && !viewModel.isReviewingResources, "A request for Studio approval escaped its owner brain")
+        var saved = value
+        saved["configSha256"] = String(repeating: "b", count: 64)
+        let receipt = try GatewayClient.validatedSpillDriveRequestReceipt(saved, reviewed: review)
+        await gateway.configureResources(receipt)
+        viewModel.refreshResources(brainID: "brain-2", reviewedID: current, requestSpillDrives: true)
+        try await wait { !viewModel.isReviewingResources }
+        let writes = await gateway.spillDriveRequests, ramWrites = await gateway.resourceWrites, storageWrites = await gateway.storageWrites
+        try check(writes.count == 1 && writes.first?.0 == "brain-2" && writes.first?.1 == review.configSha256
+            && ramWrites.isEmpty && storageWrites.isEmpty && viewModel.resources?.configSha256 == receipt.configSha256,
+            "The approved path-free request must be isolated to the current review and brain")
+        await gateway.declineSpillDriveRequest()
+        viewModel.refreshResources(brainID: "brain-2", reviewedID: viewModel.resourcesReviewID, requestSpillDrives: true)
+        try await wait { !viewModel.isReviewingResources }
+        try check(!viewModel.isRequestingSpillDrives && viewModel.resourcesError != nil && viewModel.resources == receipt
+            && viewModel.status == "No spill drives were confirmed.", "Declining a later request must not replace the review or report prior success")
+    }
+
+    static func waitingVoice() async throws {
+        for (outcome, mayContinue) in [("native-stop", true), ("completed", true), ("no-reply", true),
+            ("only Stop ACK and EOF", false), ("generic error", false), ("suspended", false), ("detached", false),
+            ("failure after Stop receipt", false), ("two terminal frames", false), ("foreground lost", false)] {
+            let gateway = FakeGateway(), audio = VoiceContractAudio(), voice = model(gateway)
+            try await ready(voice)
+            voice.draft = "unaltered draft"
+            guard let target = voice.voiceTarget else { throw CheckFailure(message: "Missing ready voice target") }
+            voice.startVoice(audio: audio, target: target, allowSpokenInterrupt: true)
+            try await wait { voice.voiceConversation.state == .listening }
+            let previousMic = audio.transcription
+            previousMic?(.success("original voice input"))
+            try await wait { await gateway.turns.count == 1 }
+            try check(audio.listenCount == 2, "Opt-in waiting turn did not open exactly one local recognizer")
+            let original = await gateway.turns[0], waitingMic = audio.transcription
+            previousMic?(.success("stale mic must not stop Studio"))
+            let earlierStops = await gateway.cancellations.count
+            try check(earlierStops == 0, "Initial recognition escaped its completed microphone ticket")
+            waitingMic?(.success("  first interruption  "))
+            waitingMic?(.success("duplicate final"))
+            try await wait { await gateway.cancellations.count == 1 }
+            let stopped = await gateway.cancellations[0]
+            try check(stopped.0 == "brain-1" && stopped.1 == original && voice.isChatting,
+                "Stop did not belong to the exact still-running voice turn")
+            let submittedAfterAck = await gateway.sentText.map { $0.1 }
+            try check(submittedAfterAck == ["original voice input"], "A Stop acknowledgment released the next message")
+            if outcome == "foreground lost" { voice.voiceConversation.foregroundChanged(active: false, background: true) }
+            switch outcome {
+            case "completed": await gateway.emit(.result("old reply must not be spoken"), turnID: original)
+            case "no-reply":
+                await gateway.emit(.state("no-reply", nil), turnID: original)
+                await gateway.emit(.result(""), turnID: original)
+            case "only Stop ACK and EOF": break
+            case "generic error": await gateway.emit(.failure("unmatched stop", true), turnID: original)
+            case "suspended", "detached":
+                await gateway.emit(.state(outcome, nil), turnID: original)
+                await gateway.emit(.failure("transport closed", false), turnID: original)
+            default:
+                await gateway.emit(.state("stopped", nil), turnID: original)
+                await gateway.emit(.failure("typed native stop unwind", false), turnID: original)
+                if outcome == "two terminal frames" { await gateway.emit(.result("duplicate"), turnID: original) }
+            }
+            let submittedBeforeClose = await gateway.sentText.count
+            try check(submittedBeforeClose == 1, "A terminal event released speech before the exact stream settled")
+            await gateway.finish(original, error: outcome == "failure after Stop receipt" ? CheckFailure(message: "transport failed") : nil)
+            if mayContinue {
+                try await wait { await gateway.turns.count == 2 }
+                let requests = await gateway.sentText, successor = await gateway.turns[1]
+                try check(requests.map { $0.1 } == ["original voice input", "first interruption"] && requests.last?.0 == "brain-1" && successor != original,
+                    "Follow-up lost the first final transcript, brain, or fresh turn identity")
+                waitingMic?(.success("late final from old waiting mic"))
+                let finalStops = await gateway.cancellations.count
+                try check(finalStops == 1, "A stale waiting mic stopped the new turn")
+                voice.disconnect()
+                await gateway.finish(successor)
+            } else {
+                try await wait { !voice.isChatting }
+                let requests = await gateway.sentText.count
+                try check(requests == 1 && voice.voiceConversation.state == .idle, "Unconfirmed \(outcome) released speech")
+            }
+            try check(voice.draft == "unaltered draft" && voice.queuedCount == 0 && audio.played.isEmpty,
+                "Voice consumed the text draft or queue or played an obsolete reply")
+        }
+        mark("Opt-in waiting voice stops only its exact turn; one final waits for positive settlement and preserves drafts")
+    }
+
+    static func waitingVoiceHandoff() async throws {
+        enum Outcome: CaseIterable { case completed, stopped, unstarted, disconnected, timedOut, foregroundLost }
+        for outcome in Outcome.allCases {
+            let gateway = FakeGateway(), audio = VoiceContractAudio(), model = Self.model(gateway)
+            try await ready(model)
+            guard let target = model.voiceTarget else { throw CheckFailure(message: "Missing voice target") }
+            model.startVoice(audio: audio, target: target, allowSpokenInterrupt: true)
+            try await wait { model.voiceConversation.state == .listening }
+            audio.transcription?(.success("Start"))
+            try await wait { await gateway.turns.count == 1 }
+            let original = await gateway.turns[0], began = audio.began, final = audio.transcription
+            if outcome != .unstarted { began?() }
+
+            if outcome == .stopped { await gateway.emit(.state("stopped", nil), turnID: original) }
+            else {
+                await gateway.emit(.replyCommitted("Old reply"), turnID: original)
+                await gateway.emit(.phase("Saving"), turnID: original)
+            }
+            try check(audio.waitingTailCount == (outcome == .unstarted ? 0 : 1),
+                "Studio ending generation must bound only speech already in progress, once")
+            if outcome == .unstarted {
+                try check(!model.voiceConversation.isWaitingMonitored && audio.transcription == nil,
+                    "An untouched waiting microphone stayed open after generation")
+                began?()
+                final?(.success("Speech after generation ended"))
+            } else if outcome == .completed || outcome == .disconnected {
+                final?(.success("  Finish this thought  "))
+            } else if outcome == .foregroundLost {
+                model.voiceConversation.foregroundChanged(active: false, background: true)
+                final?(.success("Stale foreground speech"))
+            }
+            let beforeReceipt = await gateway.sentText.map { $0.1 }
+            try check(beforeReceipt == ["Start"] && audio.played.isEmpty, "An early frame released a voice turn")
+
+            if outcome == .stopped { await gateway.emit(.failure("Native stop unwind", false), turnID: original) }
+            else { await gateway.emit(.result("Old reply"), turnID: original) }
+            await gateway.finish(original, error: outcome == .disconnected ? CheckFailure(message: "Connection lost before settlement") : nil)
+            if outcome == .stopped || outcome == .timedOut {
+                try await wait { !model.isChatting }
+                try check(audio.played.isEmpty && model.voiceConversation.state == .waiting && audio.waitingTailCount == 1,
+                    "An exact receipt must wait for the already-bounded microphone final")
+                if outcome == .stopped { final?(.success("Finish this thought")) }
+                else { final?(.failure(CheckFailure(message: "Microphone final timed out"))) }
+            }
+
+            switch outcome {
+            case .completed, .stopped:
+                try await wait { await gateway.turns.count == 2 }
+                final?(.success("Duplicate final from the old microphone"))
+                let followups = await gateway.sentText.map { $0.1 }, next = await gateway.turns[1]
+                try check(followups == ["Start", "Finish this thought"] && next != original && audio.played.isEmpty,
+                    "Owned speech did not replace old playback exactly once on a new ticket")
+                model.disconnect()
+                await gateway.finish(next)
+            case .unstarted, .timedOut:
+                try await wait { audio.played == ["Old reply"] }
+            case .disconnected, .foregroundLost:
+                try await wait { !model.isChatting }
+                try check(audio.played.isEmpty && model.voiceConversation.state == .idle,
+                    "Unverified or foreground-lost audio was retained")
+            }
+            let cancellations = await gateway.cancellations
+            let total = await gateway.turns.count
+            try check(cancellations.isEmpty && total == (outcome == .completed || outcome == .stopped ? 2 : 1),
+                "Late or unowned speech reached Studio or requested a Stop")
+        }
+        mark("iOS waiting speech crosses only the exact settled handoff, with bounded local finalization")
+    }
+
     static func main() async throws {
+        try resourceSettingsCapability()
+        mark("RAM & context keeps legacy payloads and sends and verifies only the exact changed preference")
+        try await resourceSettingsReviewOwnership()
+        mark("RAM & context accepts confirmation only for the current brain and review")
+        try storageBudgetContract()
+        mark("Storage budgets use exact decimal bytes, respect capability and verify the confirmed receipt")
+        try resourceSpillCapability()
+        mark("Spill storage clears reviewed automatic increases when off and requires an exact spill receipt")
+        try spillDriveRequestContract()
+        mark("Spill-drive requests send no paths and only succeed with a new authorized resource revision")
+        try await storageBudgetReviewOwnership()
+        mark("Storage budget confirmation stays within its current brain and resource review")
+        try await spillDriveRequestOwnership()
+        mark("Paired spill-drive approval is scoped to the current owned resource review")
+        try googleWorkspaceSignInReview()
+        mark("Google Workspace sends only an exact reviewed Studio consent request for the selected brain")
+        try malformedRegionalAcceleratorReview()
+        mark("Regional accelerator review rejects unreviewed or duplicate routes")
+        try rejectedRegionalCandidateReview()
+        mark("Regional cohorts require unique reviewed candidates covering their current devices")
+        try confirmedRegionalAcceleratorUpdate()
+        mark("Regional accelerator changes isolate the payload and require the exact Studio receipt")
+        try regionalCohortDeviceDraft()
+        mark("Regional cohorts stage and remove exact fixed devices without keeping removed routes")
+        try await regionalAcceleratorReviewOwnership()
+        mark("Regional accelerator confirmation stays with the current brain and current review")
+        try brainMapViewportScope()
+        mark("Brain Map zoom resets the origin and keeps viewport identity within its graph and selected brain")
+        try savedBrainMapControlRows()
+        mark("Saved control rows preserve their view, scope, and read-only records")
         let voiceGateway = FakeGateway()
         let voiceModel = model(voiceGateway)
         let voiceAudio = VoiceContractAudio()
@@ -166,6 +886,7 @@ struct CompanionContractChecks {
         try await wait { voiceModel.voiceConversation.state == .listening }
         voiceAudio.transcription?(.success("spoken message"))
         try await wait { await voiceGateway.turns.count == 1 }
+        try check(voiceAudio.listenCount == 1, "Default voice reopened the microphone during generation")
         let voiceTurn = await voiceGateway.turns[0]
         let sent = await voiceGateway.sentText.first
         try check(sent?.0 == "brain-1" && sent?.1 == "spoken message", "Voice used the wrong brain, input, or route")
@@ -179,6 +900,8 @@ struct CompanionContractChecks {
         voiceModel.disconnect()
         try check(voiceModel.voiceConversation.state == .idle, "Disconnect did not stop voice")
         mark("Voice uses the ready brain's terminal reply without consuming the draft")
+        try await waitingVoice()
+        try await waitingVoiceHandoff()
 
         let fields: [String: Any] = ["schemaVersion": 1, "protocolVersion": 2,
             "token": String(repeating: "A", count: 43), "device": ["id": "device-1"]]

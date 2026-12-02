@@ -810,7 +810,7 @@ export class ExternalAdviceService extends EventEmitter {
       configuredChannels: row.configuredChannels.map(channel), assistant: configuration(row.assistant as ExternalAdviceChannelConfiguration),
       reviewer: configuration(row.reviewer as ExternalAdviceChannelConfiguration), legacyConnections };
   }
-  private async writeConnections(value: AppConnectionsDocument): Promise<void> {
+  private async writeConnections(value: AppConnectionsDocument, assertCurrent?: () => Promise<void>): Promise<void> {
     const payload = externalAdviceCanonical(value);
     if (Buffer.byteLength(payload) > MAX_RECORD_BYTES) throw new Error("App model connection settings exceed the storage record budget.");
     if (!this.options.admitDeviceWrite) throw new Error("App model connection storage admission is unavailable.");
@@ -821,7 +821,11 @@ export class ExternalAdviceService extends EventEmitter {
     const existing = await lstat(this.connectionsPath()).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
     if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new Error("App model connection settings must be a private regular file.");
     const temporary = `${this.connectionsPath()}.${this.uuid()}.tmp`;
-    try { await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600, flag: "wx" }); await rename(temporary, this.connectionsPath()); }
+    try {
+      await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      await assertCurrent?.();
+      await rename(temporary, this.connectionsPath());
+    }
     finally { await rm(temporary, { force: true }).catch(() => undefined); }
   }
   private async rememberLegacy(owner: string, snapshot: AdviceConfigurationSnapshot): Promise<void> {
@@ -871,7 +875,7 @@ export class ExternalAdviceService extends EventEmitter {
       if (!Number.isSafeInteger(document.revision + 1)) throw new Error("App model connection revision exhausted.");
       document[selected] = clean; document.revision += 1; document.updatedAt = this.timestamp();
       if (!document.configuredChannels.includes(selected)) document.configuredChannels.push(selected);
-      await assertCurrent?.(); await this.writeConnections(document);
+      await assertCurrent?.(); await this.writeConnections(document, assertCurrent);
       this.appAssistant?.controller.abort(new Error("App model connection changed."));
       for (const session of this.weightProgrammingSessions) session.close(new Error("App model connection changed."));
       for (const active of this.active.values()) active.controller.abort(new Error("App model connection changed."));
@@ -914,13 +918,18 @@ export class ExternalAdviceService extends EventEmitter {
     return { format: DEVICE_FORMAT, version: 1, revision: Number(row.revision), credentials };
   }
 
-  private async writeDevice(value: DeviceDocument): Promise<void> {
+  private async writeDevice(value: DeviceDocument, assertCurrent?: () => void): Promise<void> {
     await mkdir(this.options.deviceDirectory, { recursive: true, mode: 0o700 });
     const directory = await lstat(this.options.deviceDirectory); if (!directory.isDirectory() || directory.isSymbolicLink()) throw new Error("External-advice device directory must be private and local.");
     const existing = await lstat(this.devicePath()).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
     if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new Error("External-advice device credential map must be a private regular file.");
     const temporary = `${this.devicePath()}.${this.uuid()}.tmp`;
-    try { await writeFile(temporary, externalAdviceCanonical(value), { encoding: "utf8", mode: 0o600, flag: "wx" }); await rename(temporary, this.devicePath()); await chmod(this.devicePath(), 0o600).catch(() => undefined); }
+    try {
+      await writeFile(temporary, externalAdviceCanonical(value), { encoding: "utf8", mode: 0o600, flag: "wx" });
+      assertCurrent?.();
+      await rename(temporary, this.devicePath());
+      await chmod(this.devicePath(), 0o600).catch(() => undefined);
+    }
     finally { await rm(temporary, { force: true }).catch(() => undefined); }
   }
 
@@ -1002,34 +1011,51 @@ export class ExternalAdviceService extends EventEmitter {
       evidence: receipt.evidence.map((item) => ({ ...item, quote: this.redact(item.quote, credentials).text })) });
   }
 
-  async credentialStatus(): Promise<ExternalAdviceCredentialStatus[]> {
+  async credentialStatus(fixedOnly = false): Promise<ExternalAdviceCredentialStatus[]> {
     await this.deviceQueue; const document = await this.readDevice();
     const selections = PROVIDERS.map(selected => ({ provider: selected, endpoint: modelProvider(selected).endpointMode === "loopback" && selected !== "ollama" && selected !== "openai-compatible-local"
       ? modelProviderEndpoint(selected) : undefined }));
     for (const record of Object.values(document.credentials)) if (record.provider && record.endpoint &&
         !selections.some(value => value.provider === record.provider && value.endpoint === record.endpoint)) selections.push({ provider: record.provider, endpoint: record.endpoint });
-    return Promise.all(selections.map(async ({ provider: selected, endpoint }) => {
+    return Promise.all(selections.filter(({ provider: selected, endpoint }) => !fixedOnly ||
+      endpoint === undefined && modelProvider(selected).endpointMode === "fixed" && modelProvider(selected).key === "required")
+      .map(async ({ provider: selected, endpoint }) => {
       const slot = selected === "openai-compatible-remote" && endpoint === undefined ? selected : modelProviderCredentialSlot(selected, endpoint);
-      const record = document.credentials[slot], configured = Boolean(record && await this.secrets.has(record.id));
+      const record = document.credentials[slot], configured = Boolean(record && await (fixedOnly
+        ? this.secrets.has(record.id).catch(() => false) : this.secrets.has(record.id)));
       return { provider: selected, ...(endpoint ? { endpoint } : {}), configured, required: modelProvider(selected).key === "required",
         persistence: configured ? this.secrets.persistence() : "none", revision: record?.revision ?? this.credentialEpoch.get(slot) ?? 0 };
     }));
   }
 
-  async saveCredential(input: ExternalAdviceCredentialSaveInput): Promise<ExternalAdviceCredentialStatus[]> {
+  async saveCredential(input: ExternalAdviceCredentialSaveInput,
+    review?: { revision: number; assertCurrent: () => void }): Promise<ExternalAdviceCredentialStatus[]> {
     known(object(input, "External-advice credential"), ["provider", "endpoint", "credential"], "External-advice credential");
     const selected = provider(input?.provider); safeText(input?.credential, "External-advice credential", 64_000);
     if (selected === "ollama") throw new Error("Local Ollama uses no API key; configure its local model and endpoint instead.");
     if (["none", "cli"].includes(modelProvider(selected).key)) throw new Error("This connection does not accept API keys; use its server/CLI-owned authentication.");
     if (!providerEndpointConfigurable(selected) && input.endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
+    if (review && (modelProvider(selected).endpointMode !== "fixed" || modelProvider(selected).key !== "required" ||
+        !Number.isSafeInteger(review.revision) || review.revision < 0)) throw new Error("Reviewed enrollment requires a fixed provider and exact revision.");
     const slot = modelProviderCredentialSlot(selected, input.endpoint), scoped = slot !== selected;
     const endpoint = scoped ? modelProviderEndpoint(selected, input.endpoint) : undefined;
     await this.deviceMutation(async () => {
       const document = await this.readDevice(), previous = document.credentials[slot], id = `external-advice:${this.uuid()}`;
+      const startingRevision = previous?.revision ?? this.credentialEpoch.get(slot) ?? 0;
+      if (review && review.revision !== startingRevision) throw new Error("This provider credential changed during review.");
+      if (review) {
+        if (!this.options.admitDeviceWrite) throw new Error("Model credential storage admission is unavailable.");
+        await this.options.admitDeviceWrite(Buffer.byteLength(input.credential) * 8 + Buffer.byteLength(externalAdviceCanonical(document)) * 2 + 32 * 1024);
+        review.assertCurrent();
+      }
       await this.secrets.set(id, input.credential);
       try {
-        const revision = (previous?.revision ?? 0) + 1;
-        document.credentials[slot] = { id, revision, ...(endpoint ? { provider: selected, endpoint } : {}) }; document.revision += 1; await this.writeDevice(document);
+        // The device watermark survives removal and restart. Never reuse an
+        // earlier key's review revision for its replacement.
+        const revision = Math.max(startingRevision, document.revision) + 1;
+        if (!Number.isSafeInteger(revision)) throw new Error("Provider credential revision exhausted.");
+        document.credentials[slot] = { id, revision, ...(endpoint ? { provider: selected, endpoint } : {}) }; document.revision = revision;
+        await this.writeDevice(document, review?.assertCurrent);
         this.credentialEpoch.set(slot, revision); this.abortProvider(selected, "The provider credential changed during external advice.", slot);
       } catch (error) { await this.secrets.remove(id).catch(() => undefined); throw error; }
       if (previous) await this.secrets.remove(previous.id).catch(() => undefined);
@@ -1037,16 +1063,33 @@ export class ExternalAdviceService extends EventEmitter {
     return this.credentialStatus();
   }
 
-  async removeCredential(value: ExternalAdviceProvider, endpoint?: string): Promise<ExternalAdviceCredentialStatus[]> {
+  async removeCredential(value: ExternalAdviceProvider, endpoint?: string,
+    review?: { revision: number; assertCurrent: () => void }): Promise<ExternalAdviceCredentialStatus[]> {
     const selected = provider(value), slot = modelProviderCredentialSlot(selected, endpoint);
     if (!providerEndpointConfigurable(selected) && endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
+    if (review && (modelProvider(selected).endpointMode !== "fixed" || modelProvider(selected).key !== "required" ||
+        !Number.isSafeInteger(review.revision) || review.revision < 1)) throw new Error("Reviewed removal requires a fixed provider and exact revision.");
     await this.deviceMutation(async () => {
       const document = await this.readDevice(), previous = document.credentials[slot];
-      if (previous) { delete document.credentials[slot]; document.revision += 1; await this.writeDevice(document); await this.secrets.remove(previous.id).catch(() => undefined); }
-      const revision = (previous?.revision ?? this.credentialEpoch.get(slot) ?? 0) + 1; this.credentialEpoch.set(slot, revision);
+      if (review) {
+        if (previous?.revision !== review.revision || !await this.secrets.has(previous.id))
+          throw new Error("This provider credential changed during review.");
+        if (!this.options.admitDeviceWrite) throw new Error("Model credential storage admission is unavailable.");
+        await this.options.admitDeviceWrite(Buffer.byteLength(externalAdviceCanonical(document)) * 2 + 32 * 1024);
+        review.assertCurrent();
+      }
+      const revision = Math.max(document.revision, previous?.revision ?? this.credentialEpoch.get(slot) ?? 0) + 1;
+      if (!Number.isSafeInteger(revision)) throw new Error("Provider credential revision exhausted.");
+      if (previous) {
+        delete document.credentials[slot];
+        document.revision = revision;
+        await this.writeDevice(document, review?.assertCurrent);
+      }
+      this.credentialEpoch.set(slot, revision);
       this.abortProvider(selected, "The provider credential was removed during external advice.", slot);
+      if (previous) await this.secrets.remove(previous.id).catch(() => undefined);
     });
-    return this.credentialStatus();
+    return this.credentialStatus(Boolean(review));
   }
 
   private discoveryKey(owner: string, selected: ExternalAdviceChannel, id: string): string { return `${brainId(owner)}:${selected}:${externalAdviceRequestId(id)}`; }

@@ -7,6 +7,7 @@ import sys
 import threading
 import traceback
 from collections import deque
+from contextlib import nullcontext
 from types import BuiltinFunctionType
 from stdio_request_admission import (AdmittedRequest, RequestAllocationReceipt, RequestMemoryPressure,
     CONTROL_WORKING_SET_BYTES, SHUTDOWN_FRAME_BYTES, LARGE_REQUEST_BOUND_BYTES, PreAdmittedShutdownFrame,
@@ -145,7 +146,7 @@ class ProtocolLineReader:
 
 
 def serve_worker_stdio(worker, stream, send, available_memory, rpc_fault_type,
-                       reserve_request_memory=None, request_memory_headroom=None):
+                       reserve_request_memory=None, request_memory_headroom=None, normal_dispatch_scope=None):
     # The supervisor writes at most one normal RPC at a time. Bound ordinary
     # prefetch too; only the explicit control method bypasses neural dispatch.
     requests = queue.Queue(maxsize=1)
@@ -385,6 +386,7 @@ def serve_worker_stdio(worker, stream, send, available_memory, rpc_fault_type,
             if item is eof:
                 break
             request, receipt = item
-            dispatch(request, receipt)
+            with (nullcontext() if normal_dispatch_scope is None else normal_dispatch_scope(request, reader)):
+                dispatch(request, receipt)
     finally:
         release_queued()

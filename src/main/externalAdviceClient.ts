@@ -2,6 +2,7 @@ import type { ExternalAdviceProvider } from "../shared/externalAdvice";
 import { ollamaLoopbackEndpoint, ollamaLocalModelId } from "./apiTeacherProviders";
 import { isCliModelProvider, isModelProvider, modelProvider, modelProviderEndpoint, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
 import type { CliModelClientRequest, CliModelClientResult } from "../shared/cliModels";
+import { TransportLineBuffer } from "./transportLineBuffer";
 
 type FetchLike = typeof fetch;
 
@@ -29,6 +30,7 @@ export interface ExternalAdviceClientResult {
 export type ExternalAdviceDeltaHandler = (delta: string) => void | Promise<void>;
 export interface ExternalAdviceClientOptions {
   timeoutMs?: number;
+  readAccelerationEnabled?(): Promise<boolean>;
   cliClient?: { stream(request: CliModelClientRequest, onDelta: ExternalAdviceDeltaHandler, signal: AbortSignal): Promise<CliModelClientResult> };
   /** Holds the brain-level or app-wide helper allocation until transport cleanup joins. */
   acquireResources?(request: ExternalAdviceClientRequest, signal: AbortSignal): Promise<{ release(): void | Promise<void> }>;
@@ -80,6 +82,10 @@ function cleanError(value: unknown, credential?: string): string {
     .replace(/\bou-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]")
     .replace(/[\r\n\0]+/g, " ")
     .slice(0, 1_000);
+}
+
+function cancellationError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("External-advice request was cancelled.");
 }
 
 export function externalAdviceLoopbackEndpoint(value: unknown): string {
@@ -179,18 +185,27 @@ async function readError(response: Response, credential?: string): Promise<strin
 
 interface SseEvent { event?: string; data: string }
 
-async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<SseEvent> {
+async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal, accelerated = false): AsyncGenerator<SseEvent> {
   const reader = body.getReader(); const decoder = new TextDecoder();
   let cancellation: Promise<void> | undefined;
   const cancel = (): Promise<void> => cancellation ??= reader.cancel(signal.reason).catch(() => undefined);
   const abort = () => { void cancel(); };
   signal.addEventListener("abort", abort, { once: true });
   let pending = "", eventName: string | undefined, data: string[] = [], rawBytes = 0, eventBytes = 0;
+  const framing = accelerated ? new TransportLineBuffer() : undefined;
   const emit = (): SseEvent | undefined => {
     if (!data.length) { eventName = undefined; eventBytes = 0; return; }
     const value = { ...(eventName ? { event: eventName } : {}), data: data.join("\n") };
     eventName = undefined; data = []; eventBytes = 0; return value;
   };
+  function* originalLines(decoded: string): Generator<{text: string; bytes: number}> {
+    pending += decoded;
+    for (;;) {
+      const newline = pending.indexOf("\n"); if (newline < 0) break;
+      const text = pending.slice(0, newline); pending = pending.slice(newline + 1);
+      yield { text, bytes: Buffer.byteLength(text) };
+    }
+  }
   try {
     for (;;) {
       signal.throwIfAborted();
@@ -199,12 +214,10 @@ async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal)
       if (!value) continue;
       rawBytes += value.byteLength;
       if (rawBytes > MAX_STREAM_BYTES) throw new Error("External-advice stream exceeded 16 MiB.");
-      pending += decoder.decode(value, { stream: true });
-      for (;;) {
-        const newline = pending.indexOf("\n"); if (newline < 0) break;
-        let line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        eventBytes += Buffer.byteLength(line) + 1;
+      const decoded = decoder.decode(value, { stream: true });
+      for (const record of framing ? framing.push(decoded) : originalLines(decoded)) {
+        const cr = record.text.endsWith("\r"), line = cr ? record.text.slice(0, -1) : record.text;
+        eventBytes += record.bytes - Number(cr) + 1;
         if (eventBytes > MAX_EVENT_BYTES) throw new Error("External-advice stream event exceeded 1 MiB.");
         if (!line) { const value = emit(); if (value) yield value; continue; }
         if (line.startsWith(":")) continue;
@@ -213,9 +226,11 @@ async function* sseEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal)
         if (field === "event") eventName = fieldValue;
         else if (field === "data") data.push(fieldValue);
       }
-      if (Buffer.byteLength(pending) > MAX_EVENT_BYTES) throw new Error("External-advice stream event exceeded 1 MiB.");
+      if ((framing?.pendingBytes ?? Buffer.byteLength(pending)) > MAX_EVENT_BYTES)
+        throw new Error("External-advice stream event exceeded 1 MiB.");
     }
-    pending += decoder.decode();
+    const finalChunk = decoder.decode();
+    pending = framing ? framing.take(finalChunk) : pending + finalChunk;
     if (pending) {
       if (pending.endsWith("\r")) pending = pending.slice(0, -1);
       eventBytes += Buffer.byteLength(pending);
@@ -247,6 +262,7 @@ export class ExternalAdviceClient {
     timer.unref?.();
     const combined = AbortSignal.any([signal, timeout.signal]);
     let lease: Awaited<ReturnType<NonNullable<ExternalAdviceClientOptions["acquireResources"]>>> | undefined;
+    let result: ExternalAdviceClientResult;
     try {
       combined.throwIfAborted();
       if (request.scope === "app-assistant" && request.brainId !== undefined) throw new Error("An app helper request cannot have a brain owner.");
@@ -256,13 +272,15 @@ export class ExternalAdviceClient {
       if (isCliModelProvider(request.provider)) {
         if (request.credential !== undefined || request.endpoint !== undefined) throw new Error("CLI authentication belongs to the CLI; API credentials/endpoints cannot be forwarded.");
         if (!this.options.cliClient) throw new Error("The installed CLI model adapter is unavailable.");
-        return await this.options.cliClient.stream({ provider: request.provider, model: model(request.model), text: request.text,
+        result = await this.options.cliClient.stream({ provider: request.provider, model: model(request.model), text: request.text,
           maxOutputTokens: request.maxOutputTokens, ...(request.cliExecutable ? { executable: request.cliExecutable } : {}),
           ...(request.localResidentBytes !== undefined ? { localResidentBytes: request.localResidentBytes } : {}) }, onDelta, combined);
-      }
-      return await this.streamBounded(request, onDelta, combined);
+      } else result = await this.streamBounded(request, onDelta, combined);
     }
     finally { clearTimeout(timer); await lease?.release(); }
+    // Stop can still arrive as the helper's transport and resource lease retire.
+    if (combined.aborted) throw cancellationError(combined);
+    return result;
   }
 
   private async streamBounded(request: ExternalAdviceClientRequest, onDelta: ExternalAdviceDeltaHandler, signal: AbortSignal): Promise<ExternalAdviceClientResult> {
@@ -277,6 +295,9 @@ export class ExternalAdviceClient {
     if (selectedProvider === "ollama" && request.credential) throw new Error("Local Ollama uses no API key; an unrelated credential cannot be forwarded.");
     const credential = cleanCredential(request.credential, modelProvider(selectedProvider).key === "required");
     const safe = { ...request, provider: selectedProvider, model: selectedModel, credential };
+    const accelerated = modelProvider(selectedProvider).kind === "local" &&
+      await Promise.resolve().then(() => this.options.readAccelerationEnabled?.()).then(enabled => enabled === true, () => false);
+    signal.throwIfAborted();
     const endpoint = externalAdviceRequestEndpoint(safe), headers: Record<string, string> = {
       accept: "text/event-stream", "content-type": "application/json"
     };
@@ -301,13 +322,15 @@ export class ExternalAdviceClient {
     }
     let output = "", outputBytes = 0, complete = false, providerRequestId: string | undefined, finishReason: string | undefined;
     const append = async (delta: unknown): Promise<void> => {
+      signal.throwIfAborted();
       if (typeof delta !== "string" || !delta || delta.includes("\0")) return;
       const bytes = Buffer.byteLength(delta); outputBytes += bytes;
       if (bytes > MAX_EVENT_BYTES || outputBytes > MAX_OUTPUT_BYTES) throw new Error("External-advice text exceeded the 4 MiB output budget.");
       output += delta; await onDelta(delta);
+      signal.throwIfAborted();
     };
     try {
-      for await (const event of sseEvents(response.body, signal)) {
+      for await (const event of sseEvents(response.body, signal, accelerated)) {
         signal.throwIfAborted();
         if (event.data === "[DONE]") { complete = true; break; }
         const body = parseJson(event.data, "External-advice stream event");
@@ -350,7 +373,7 @@ export class ExternalAdviceClient {
         }
       }
     } catch (error) {
-      if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("External-advice request was cancelled.");
+      if (signal.aborted) throw cancellationError(signal);
       throw new Error(`External-advice stream failed: ${cleanError(error, credential)}`);
     }
     if (!complete) throw new Error("External-advice stream ended without a completion event.");

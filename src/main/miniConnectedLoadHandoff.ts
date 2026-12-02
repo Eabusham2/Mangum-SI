@@ -5,14 +5,19 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type { StandardHardwareTier } from "../shared/types";
+import type { MiniRegionalProjection } from "../shared/miniRegionalProjection";
 import { BrainRepository } from "./brainRepository";
 import { EngineSupervisor, type ConnectedMiniMergeWire } from "./engineSupervisor";
-import { assertSavedMiniConnectedRuntimePlanCurrent, readSavedMiniConnectedSource, type SavedMiniConnectedRuntimePlan } from "./miniConnectedRuntimePlan";
+import { assertSavedMiniConnectedRuntimePlanCurrent, readSavedMiniConnectedSource,
+  type MiniConnectedKvPlacement, type MiniConnectedRamPreference, type SavedMiniConnectedRuntimePlan } from "./miniConnectedRuntimePlan";
 import { requirePreparedMiniFullMerge, requirePreparedMiniFullMergeSelection, type PreparedMiniFullMerge } from "./miniFullMergePreparation";
 import type { FullMergeAssemblyInput } from "./fullBrainMerge";
 import { readWholeBrainCatalogMetadata } from "./wholeBrainCatalogPortability";
 import { createHash } from "node:crypto";
 import { SharedResourceRegistry } from "./sharedResourceRegistry";
+import { connectedMiniRuntimeRamAdmission } from "./runtimeRamAdmission";
+import { validateDeviceResourceSettings } from "./deviceResourcePlan";
+import { decodeMiniRegionalCudaProjectionCohort, decodeMiniRegionalProjection } from "./miniRegionalProjection";
 import { sqliteFilename } from "./sqliteFilename";
 
 const FORMAT = "omni-main-mini-connected-load-handoff";
@@ -57,6 +62,11 @@ export interface MiniConnectedLoadDescriptor extends MiniConnectedLoadRequest {
   readonly requiredRamBytes: number;
   readonly storagePoolBytes: number;
   readonly requiredStorageBytes: number;
+  readonly ramPreference?: MiniConnectedRamPreference;
+  readonly kvPlacement?: MiniConnectedKvPlacement;
+  readonly regionalProjection?: MiniRegionalProjection;
+  /** Intent for a separate cohort-capable dispatcher, not a device grant. */
+  readonly cudaProjectionCohort?: readonly MiniRegionalProjection[];
   readonly resume?: Readonly<{ checkpointId: string; manifestSha256: string }>;
   readonly pager: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number; scratchBytes: 0 }>;
 }
@@ -86,12 +96,24 @@ function selectedRequest(value: MiniConnectedLoadRequest): MiniConnectedLoadRequ
  * custody independently of any serialized descriptor. */
 export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnectedLoadDescriptor {
   const includesResume = value !== null && typeof value === "object" && Object.hasOwn(value, "resume");
+  const includesRam = value !== null && typeof value === "object" && Object.hasOwn(value, "ramPreference");
+  const includesKv = value !== null && typeof value === "object" && Object.hasOwn(value, "kvPlacement");
+  const includesProjection = value !== null && typeof value === "object" && Object.hasOwn(value, "regionalProjection");
+  const includesCudaCohort = value !== null && typeof value === "object" && Object.hasOwn(value, "cudaProjectionCohort");
   const row = exact(value, ["format", "version", "operation", "executionDevice", "hardwareTier", "requestId", "brainId", "storageDirectory",
     "filesystemDeviceId", "architectureSha256", "selectedRootSha256", "mainPid", "mainSession", "ramEpoch", "ramBudgetBytes", "requiredRamBytes",
-    "storagePoolBytes", "requiredStorageBytes", "pager", ...(includesResume ? ["resume"] : [])], "Load descriptor");
+    "storagePoolBytes", "requiredStorageBytes", "pager", ...(includesResume ? ["resume"] : []),
+    ...(includesRam ? ["ramPreference"] : []), ...(includesKv ? ["kvPlacement"] : []),
+    ...(includesProjection ? ["regionalProjection"] : []), ...(includesCudaCohort ? ["cudaProjectionCohort"] : [])], "Load descriptor");
   checkRequest(row);
   const pager = exact(row.pager, ["cpuHotBytes", "residentBytes", "tileBytes", "pageTokens", "scratchBytes"], "Load pager data");
   const resume = includesResume ? exact(row.resume, ["checkpointId", "manifestSha256"], "Load resume selector") : undefined;
+  const ramPreference = includesRam ? exact(row.ramPreference, ["mode", "startPercent", "automaticIncrease"], "Load RAM preference") : undefined;
+  if (ramPreference && (ramPreference.automaticIncrease !== true ||
+      (ramPreference.mode === "auto" ? ramPreference.startPercent !== 0 :
+        ramPreference.mode !== "manual" || typeof ramPreference.startPercent !== "number" || !Number.isFinite(ramPreference.startPercent) ||
+        ramPreference.startPercent < 30 || ramPreference.startPercent > 100)))
+    throw new Error("Connected Mini Load RAM preference differs from its checked allocation.");
   if (row.format !== FORMAT || row.version !== 1 || row.operation !== "load" || row.executionDevice !== "cpu" ||
       !["micro", "personal", "gpu", "workstation"].includes(String(row.hardwareTier)) || typeof row.hardwareTier !== "string" ||
       !text(row.filesystemDeviceId, VOLUME) || !text(row.architectureSha256, SHA) || !text(row.selectedRootSha256, SHA) ||
@@ -103,7 +125,36 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
       2n * (BigInt(pager.cpuHotBytes) + BigInt(pager.residentBytes)) + BigInt(pager.tileBytes) > BigInt(row.requiredRamBytes)) {
     throw new Error("Connected Mini Load descriptor lacks exact bounded CPU and storage evidence.");
   }
-  return Object.freeze({ ...row, pager: Object.freeze({ ...pager }), ...(resume ? { resume: Object.freeze({ ...resume }) } : {}) }) as unknown as MiniConnectedLoadDescriptor;
+  let kvPlacement: MiniConnectedKvPlacement | undefined;
+  if (includesKv) {
+    const kv = exact(row.kvPlacement, ["storageSettings", "regions"], "retained KV placement");
+    const storage = validateDeviceResourceSettings(kv.storageSettings);
+    if (storage.regionalExecution !== undefined || !storage.allowStorageSpill || !storage.storageDirectories.length ||
+        storage.storageDirectories.some(path => !isAbsolute(path)) ||
+        storage.allocations.some(allocation => !allocation.deviceId.startsWith("storage:")) ||
+        !Array.isArray(kv.regions) || kv.regions.length < 2 || kv.regions.length > 256)
+      throw new Error("Connected Mini Load retained KV storage cannot authorize another domain.");
+    let total = 0n;
+    const regions = Array.from(kv.regions, (value, index) => {
+      const item = exact(value, ["regionId", "scratchBytes"], "retained KV region");
+      if (item.regionId !== `mini-region-${index}` || (item.scratchBytes !== 0 && !count(item.scratchBytes)) || item.scratchBytes % 4096)
+        throw new Error("Connected Mini Load requires its original retained KV region map.");
+      total += BigInt(item.scratchBytes);
+      return Object.freeze({ regionId: item.regionId, scratchBytes: item.scratchBytes });
+    });
+    if (total === 0n || total >= BigInt(row.requiredStorageBytes))
+      throw new Error("Connected Mini Load retained KV caps exceed their reviewed storage allocation.");
+    storage.allocations.forEach(Object.freeze);
+    Object.freeze(storage.allocations);
+    Object.freeze(storage.storageDirectories);
+    kvPlacement = Object.freeze({ storageSettings: Object.freeze(storage), regions: Object.freeze(regions) });
+  }
+  const regionalProjection = includesProjection ? decodeMiniRegionalProjection(row.regionalProjection, kvPlacement?.regions.length) : undefined;
+  if (includesProjection && includesCudaCohort) throw new Error("Connected Mini cannot combine a single projection scope with a CUDA cohort.");
+  const cudaProjectionCohort = includesCudaCohort ? decodeMiniRegionalCudaProjectionCohort(row.cudaProjectionCohort, kvPlacement?.regions.length) : undefined;
+  return Object.freeze({ ...row, pager: Object.freeze({ ...pager }), ...(resume ? { resume: Object.freeze({ ...resume }) } : {}),
+    ...(ramPreference ? { ramPreference: Object.freeze({ ...ramPreference }) } : {}), ...(kvPlacement ? { kvPlacement } : {}),
+    ...(regionalProjection ? { regionalProjection } : {}), ...(cudaProjectionCohort ? { cudaProjectionCohort } : {}) }) as unknown as MiniConnectedLoadDescriptor;
 }
 
 type LedgerIdentity = Readonly<{ path: string; resolved: string; dev: bigint; ino: bigint }>;
@@ -126,7 +177,7 @@ function requireLedgerIdentity(registry: SharedResourceRegistry, expected: Ledge
 
 /** Read the Main-owned allocation, not the usage mirror's writer identity. */
 function requireCpuGrant(ledger: DatabaseSync, registry: SharedResourceRegistry,
-  plan: Pick<SavedMiniConnectedRuntimePlan, "brainId" | "rcc" | "requiredCurrentRamBytes">, requiredStorageBytes: number) {
+  plan: Pick<SavedMiniConnectedRuntimePlan, "brainId" | "rcc" | "requiredCurrentRamBytes" | "ramPreference">, requiredStorageBytes: number) {
   const grant = ledger.prepare(`SELECT r.budget, r.maximum, r.mode, r.epoch, o.pool, EXISTS (
     SELECT 1 FROM active_runtime_devices d WHERE d.owner=r.owner AND d.epoch=r.epoch
   ) AS device FROM active_runtime_ram r JOIN owners o ON o.owner=r.owner AND o.ram=r.budget
@@ -138,8 +189,10 @@ function requireCpuGrant(ledger: DatabaseSync, registry: SharedResourceRegistry,
     throw new Error("Connected Mini Load needs its actual current Main-issued resource grant.");
   }
   if (grant.device !== 0) throw new Error("Connected Mini Load needs its existing CPU-only grant without accelerator declarations.");
-  if (!count(grant.budget) || !count(grant.maximum) || grant.budget > grant.maximum || grant.budget < plan.requiredCurrentRamBytes ||
-      grant.maximum > plan.rcc.resources.systemRamBudgetBytes || grant.mode !== plan.rcc.resources.systemRamMode) {
+  const admission = connectedMiniRuntimeRamAdmission(plan);
+  if (!count(grant.budget) || !count(grant.maximum) || grant.budget > grant.maximum ||
+      grant.budget < (plan.ramPreference ? admission.minimumBytes : plan.requiredCurrentRamBytes) ||
+      grant.maximum > admission.maximumBytes || grant.mode !== admission.mode) {
     throw new Error("Connected Mini Load cannot fit its existing reviewed RAM grant.");
   }
   if (!count(grant.pool) || grant.pool < requiredStorageBytes || grant.pool > plan.rcc.resources.sharedStoragePoolBytes) {
@@ -168,7 +221,8 @@ async function descriptorFor(repository: BrainRepository, registry: SharedResour
     throw new Error("Connected Mini Load must use the exact repository-managed storage owner selected by RCC.");
   }
   const disk = plan.rcc.diskSpace;
-  const requiredStorageBytes = disk.modelBytes + disk.checkpointBytes + disk.maximumWorkingMemorySpillBytes + disk.futureGrowthBytes + disk.operationWriteBytes;
+  const cold = plan.kvPlacement?.regions.reduce((total, region) => total + region.scratchBytes, 0) ?? disk.maximumWorkingMemorySpillBytes;
+  const requiredStorageBytes = disk.modelBytes + disk.checkpointBytes + cold + disk.futureGrowthBytes + disk.operationWriteBytes;
   if (!count(requiredStorageBytes)) throw new Error("Connected Mini Load storage demand exceeds exact byte arithmetic.");
   requireLedgerIdentity(registry, identity);
   const ledger = new DatabaseSync(sqliteFilename(identity.path), { readOnly: true });
@@ -183,6 +237,10 @@ async function descriptorFor(repository: BrainRepository, registry: SharedResour
     requestId: request.requestId, brainId: plan.brainId, storageDirectory: plan.storageDirectory, filesystemDeviceId: plan.filesystemDeviceId,
     hardwareTier: plan.rcc.hardwareTier, architectureSha256: plan.architectureSha256, selectedRootSha256: plan.selectedRootSha256,
     mainPid: process.pid, mainSession: registry.inventorySession, ...grant, requiredRamBytes: plan.requiredCurrentRamBytes, requiredStorageBytes,
+    ...(plan.ramPreference ? { ramPreference: plan.ramPreference } : {}),
+    ...(plan.kvPlacement ? { kvPlacement: plan.kvPlacement } : {}),
+    ...(plan.regionalProjection ? { regionalProjection: plan.regionalProjection } : {}),
+    ...(plan.cudaProjectionCohort ? { cudaProjectionCohort: plan.cudaProjectionCohort } : {}),
     pager: { ...plan.pagerFloor, scratchBytes: 0 }, ...(plan.resume ? { resume: {
       checkpointId: plan.resume.checkpointId, manifestSha256: plan.resume.manifestSha256
     } } : {}) });
@@ -293,7 +351,8 @@ export async function publishMiniConnectedMergeHandoff(input: FullMergeAssemblyI
   if (!published) { published = new Set(); PUBLISHED.set(registry, published); }
   const once = `merge\0${request.brainId}\0${request.requestId}`;
   if (published.has(once)) throw new Error("This exact Mini Merge wire request already published its handoff.");
-  const evidence = { brainId: request.brainId, rcc: prepared.plan, requiredCurrentRamBytes: prepared.requiredRamBytes };
+  const evidence = { brainId: request.brainId, rcc: prepared.plan, requiredCurrentRamBytes: prepared.minimumRamGrantBytes,
+    ramPreference: prepared.ramPreference };
   const descriptor = publicationTransaction(actual, database => {
     const grant = requireCpuGrant(database, registry, evidence, prepared.requiredStorageBytes);
     const inventory = database.prepare(`SELECT s.main_pid FROM managed_process_sessions s JOIN managed_process_owners o

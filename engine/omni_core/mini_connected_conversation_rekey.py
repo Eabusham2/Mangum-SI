@@ -21,7 +21,7 @@ from .mini_connected_application_state import (
 from .mini_connected_controller_state import capture_mini_connected_controller_state
 from .mini_connected_layout import is_mini_connected_digest, is_mini_connected_id, validate_mini_connected_architecture
 from .mini_connected_replay_rekey import _Book, _job_id, _passive, _turn, plan_mini_connected_replay_queue_rekey
-from .mini_connected_app_observation import APP_STATE_TABLE, _schema as _app_schema
+from .mini_connected_app_observation import APP_HISTORY_TABLE, APP_STATE_TABLE, _schema as _app_schema
 from .mini_connected_sources import _MANIFEST, _check, _record, _unique_json
 from .native_audio_chat import observed_input_sha256
 from .offload import ResourcePolicy
@@ -32,7 +32,7 @@ _WINDOW = 65536
 _HEAD = ("sequence", "entry_key", "kind", "created_at", "attention_epoch", "payload_sha256", "previous_sha256", "row_sha256")
 _EXCLUSIONS = ("unlearning_redactions", "unlearning_selections", "unlearning_learning_exclusions")
 _TABLES = {"meta", "entries", "events", "sqlite_sequence", "mini_connected_conversation_sources",
-    "mini_connected_controller_state", "mini_connected_replay_queue", APP_STATE_TABLE, *_EXCLUSIONS}
+    "mini_connected_controller_state", "mini_connected_replay_queue", APP_STATE_TABLE, APP_HISTORY_TABLE, *_EXCLUSIONS}
 _PROVENANCE_COLUMNS = ("architecture_sha256", "parent_id", "source_sequence", "kind", "original_id", "target_id",
     "source_payload_sha256", "source_row_sha256")
 

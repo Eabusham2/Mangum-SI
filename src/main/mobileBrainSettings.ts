@@ -1,3 +1,40 @@
+import type { AgentForkSettings } from "../shared/agentFork";
+import type { BrainDocument } from "../shared/types";
+
+export type MobileAgentFamilySource = Pick<BrainDocument, "id"> & Partial<Pick<BrainDocument, "config" | "lineage" | "readiness">>;
+
+export interface MobileAgentFamilySnapshot {
+  policyRevision: string;
+  configSha256: string;
+  enabled: boolean;
+  maximum: number;
+  branchOverrideEnabled: boolean;
+}
+
+export type MobileAgentFamilyChange = Pick<MobileAgentFamilySnapshot, "policyRevision" | "configSha256"> & (
+  | { action: "disable" }
+  | { action: "lower-limit"; maximum: number }
+  | ({ action: "configure" } & Pick<MobileAgentFamilySnapshot, "enabled" | "maximum" | "branchOverrideEnabled">)
+);
+
+/** The host reviews the exact resulting desktop policy, including both revision fences. */
+export function reviewedAgentFamilySettings(snapshot: MobileAgentFamilySnapshot | undefined,
+  change: MobileAgentFamilyChange): AgentForkSettings | undefined {
+  if (!snapshot || snapshot.policyRevision !== change.policyRevision || snapshot.configSha256 !== change.configSha256) return;
+  if (change.action === "disable") {
+    if (!snapshot.enabled) return;
+    return { agentForkEnabled: false, agentMaxConcurrent: snapshot.maximum, agentBranchOverrideEnabled: snapshot.branchOverrideEnabled };
+  }
+  if (!Number.isSafeInteger(change.maximum) || change.maximum < 1) return;
+  if (change.action === "configure") {
+    if (typeof change.enabled !== "boolean" || typeof change.branchOverrideEnabled !== "boolean" ||
+        change.enabled === snapshot.enabled && change.maximum === snapshot.maximum && change.branchOverrideEnabled === snapshot.branchOverrideEnabled) return;
+    return { agentForkEnabled: change.enabled, agentMaxConcurrent: change.maximum, agentBranchOverrideEnabled: change.branchOverrideEnabled };
+  }
+  if (change.action !== "lower-limit" || change.maximum >= snapshot.maximum) return;
+  return { agentForkEnabled: snapshot.enabled, agentMaxConcurrent: change.maximum, agentBranchOverrideEnabled: snapshot.branchOverrideEnabled };
+}
+
 export interface MobileBrainSettingsSnapshot {
   schemaVersion: 1;
   brainId: string;

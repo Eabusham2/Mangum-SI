@@ -6,6 +6,7 @@ import type { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
 import type { ConversationLedgerEntry } from "../shared/types";
 import type { NativeUnlearningSourceSelection } from "../shared/unlearningSources";
 import { agentForkPolicy, AgentForkPolicyConflictError, requireAgentForkSettingsUpdate } from "./agentForkPolicy";
+import type { AgentForkSettings, AgentForkSettingsUpdate } from "../shared/agentFork";
 import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BrainCloneCustody, BrainCloneTargetExistsError, requireBrainCloneHandle, type BrainCloneHandle,
@@ -78,9 +79,9 @@ import { validateNativeArchitectureDescriptor } from "./nativeCoreInventory";
 import { validateStandardNativeArchitectureDescriptor } from "./standardNativeArchitecture";
 import { validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
 import { validateMiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
-import { miniConnectedImmediateMergeParents, readSavedMiniConnectedBirthCheckpoint, readSavedMiniConnectedExecutionManifest, readSavedMiniConnectedLearnedSelection, readSavedMiniConnectedRootStamp, readSavedMiniConnectedSource, stageSavedMiniConnectedBirthCheckpoint,
+import { assertSavedMiniConnectedRuntimePlanCurrent, miniConnectedImmediateMergeParents, readSavedMiniConnectedBirthCheckpoint, readSavedMiniConnectedExecutionManifest, readSavedMiniConnectedLearnedSelection, readSavedMiniConnectedRootStamp, readSavedMiniConnectedSource, stageSavedMiniConnectedBirthCheckpoint,
   stageSavedMiniConnectedAgentForkCheckpoint, stageSavedMiniConnectedCheckpoint, stageSavedMiniConnectedPausedRecovery, stageSavedMiniConnectedLearnedReturn, verifySavedMiniConnectedReboundPair, type MiniConnectedNativeArchitectureDescriptor,
-  type MiniConnectedPausedSelection, type SavedMiniConnectedLearnedSelection, type SavedMiniConnectedReboundPair, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
+  type MiniConnectedPausedSelection, type SavedMiniConnectedLearnedSelection, type SavedMiniConnectedReboundPair, type SavedMiniConnectedRuntimePlan, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
 import { validateMiniConnectedOmniArchive, writeMiniConnectedOmniArchive } from "./miniConnectedOmniArchive";
 import { classifyLocalMiniConnectedPause, requirePortableMiniConnectedPause, requireQuiescentMiniConnectedHistory } from "./miniConnectedHistoricalExecution";
 import { captureMiniConnectedBirthHost, MINI_CONNECTED_BIRTH_HOST_DIRECTORY, readMiniConnectedBirthHost } from "./miniConnectedBirthHost";
@@ -150,7 +151,7 @@ import {
   type StreamingZipSource
 } from "./streamingZip";
 import { withBrainWrite } from "./brainWriteCoordinator";
-import { assertResourceConfiguration, requireOutputRamOnlyConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
+import { assertResourceConfiguration, requireConnectedMiniColdResourceConfig, requireOutputRamOnlyConfiguration, resourceConfigurationHash, type ResourceConfigurationGuard } from "./resourceConfigurationGuard";
 import { verifyPortableReplaySqlite } from "./portableReplayIntegrity";
 import { validatePortableWorkingActivity, validatePortableWorkingActivityMetadata } from "./portableWorkingActivity";
 import {
@@ -2518,6 +2519,9 @@ function connectedMiniConfig(value: unknown): boolean {
   return isRecord(value) && isRecord(value.nativeArchitecture) && value.nativeArchitecture.formatVersion === 9;
 }
 
+type ConnectedMiniHostPreference = "personalized" | "onlineLearning" | "idleCognition" | "bestWorkEnabled" | "bestWorkExplorationBranches";
+type ConnectedMiniHostPatch = Partial<Pick<BrainConfig, ConnectedMiniHostPreference | keyof AgentForkSettings>>;
+
 function normalizeConfig(value: unknown, miniSource?: SavedMiniConnectedSource): BrainConfig {
   const config = isRecord(value) ? value : {};
   if (isRecord(config.native_architecture) && (config.native_architecture.formatVersion === 9 || config.native_architecture.format_version === 9) ||
@@ -3075,7 +3079,12 @@ function normalizeBrain(value: unknown, miniSource?: SavedMiniConnectedSource): 
           : id,
       generation: Math.max(0, Math.round(boundNumber(lineageValue.generation, 0, 0, 1_000_000)))
     },
-    config: normalizeConfig(value.config, miniSource),
+    config: {
+      ...normalizeConfig(value.config, miniSource),
+      // Ordinary saved brains use chat learning. Private side-chat and
+      // staging owners retain their separate execution policy.
+      ...(readinessState === "ready" && !isSideChatForkId(id) ? { onlineLearning: true } : {})
+    },
     concepts: isRecord(value.concepts) ? (value.concepts as BrainDocument["concepts"]) : {},
     synapses: isRecord(value.synapses) ? (value.synapses as BrainDocument["synapses"]) : {},
     ideas: Array.isArray(value.ideas) ? (value.ideas as BrainDocument["ideas"]) : [],
@@ -3407,9 +3416,19 @@ async function awaitAllOrThrow(operations: readonly Promise<unknown>[]): Promise
   if (failed) throw failed.reason;
 }
 
-async function atomicWrite(path: string, contents: string | Buffer): Promise<void> {
+async function atomicWrite(path: string, contents: string | Buffer, beforeCommit?: () => Promise<void>): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${randomUUID()}.next`;
+  if (beforeCommit) {
+    // Keep a reviewed agent policy tied to its live authority until the actual
+    // publication. Do not retry through a delayed replacement after a refusal.
+    try {
+      await writeFile(temporary, contents, { flag: "wx", mode: 0o600, flush: true });
+      await beforeCommit();
+      renameSync(temporary, path);
+    } finally { await rm(temporary, { force: true }); }
+    return;
+  }
   const handle = await open(temporary, "wx", 0o600);
   try {
     await handle.writeFile(contents);
@@ -3902,9 +3921,9 @@ export class BrainRepository {
   }>();
   readonly root: string;
   readonly toolPermissionStore: ToolPermissionStore;
-  private unlearningSourceFences?: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher">;
+  private unlearningSourceFences?: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher" | "filterModelSources">;
 
-  setUnlearningSourceFenceStore(store: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher">): void {
+  setUnlearningSourceFenceStore(store: Pick<UnlearningSourceFenceStore, "read" | "assertSnapshotAllowed" | "sourceMatcher" | "filterModelSources">): void {
     this.unlearningSourceFences = store;
   }
   /** Source snapshots cannot roll the installation's negative learning policy back. */
@@ -3925,13 +3944,14 @@ export class BrainRepository {
   }
   private async unlearningModelEntries(brainId: string, entries: ConversationLedgerEntry[]): Promise<ConversationLedgerEntry[]> {
     if (!this.unlearningSourceFences || !entries.length) return entries;
-    const permits = await this.unlearningSourceFences.sourceMatcher(brainId, "model");
-    return entries.filter(entry => {
+    return this.unlearningSourceFences.filterModelSources(brainId, entries, entry => {
       const value = (entry.message ?? entry.action ?? entry.trace) as unknown as Record<string, unknown> | undefined;
-      if (!value) return false;
+      if (!value) return undefined;
       const turn = value.turnId ?? value.chatTurnId ?? value.turn_id;
-      return permits(`host-${entry.kind}`, ConversationLedger.logicalId(entry.kind, value, entry.id),
-        entry.payloadSha256, typeof turn === "string" ? turn : undefined);
+      const projection = entry.message ? [entry.message.content, entry.message.ponderSelfReports] : entry.trace ??
+        (entry.action ? [entry.action.action, entry.action.execution?.output, entry.action.execution?.error, entry.action.error] : undefined);
+      return { store: `host-${entry.kind}`, logicalId: ConversationLedger.logicalId(entry.kind, value, entry.id),
+        payloadSha256: entry.payloadSha256, turnId: typeof turn === "string" ? turn : undefined, projection };
     });
   }
   private async unlearningJournals(brainId: string, entries: JournalEntry[], purpose: "storage" | "model" = "storage"): Promise<JournalEntry[]> {
@@ -6566,6 +6586,55 @@ export class BrainRepository {
     return this.readExistingBrainDocument(id, path, wire);
   }
 
+  /** The cold settings path publishes outer preferences only; it can never
+   * write a runtime grant, a retained cursor, or the native selected Root. */
+  async saveConnectedMiniColdResourceConfig(id: string, previous: BrainConfig, requested: BrainConfig,
+    review: SavedMiniConnectedRuntimePlan, requireCold: () => void, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
+    this.hostPolicyOptions.beforeSavedDataAccess?.();
+    const selection = requireConnectedMiniColdResourceConfig(previous, requested);
+    if (!review.eligible || review.brainId !== id || review.architectureSha256 !== previous.nativeArchitecture?.sha256 ||
+        review.contextTokens !== previous.contextWindowTokens || review.workingMemoryItems !== previous.workingMemorySlots ||
+        await this.cloneCustody.pending(id))
+      throw new Error("Connected Mini cold resource settings need the original reviewed saved owner.");
+    const directory = await realpath(this.brainDirectory(id)), path = this.documentPath(id), options = this.catalogReadOptions(guard?.signal);
+    if (directory !== review.storageDirectory || directory !== join(await realpath(this.root), id))
+      throw new Error("Connected Mini cold resource settings cannot use another storage owner.");
+    const engineFile = join(directory, "engine", "brain.json"), outerFile = join(directory, "brain.json");
+    const pin = (target: string) => {
+      const witness = (info: BigIntStats) => [info.dev, info.ino, info.nlink, info.size, info.mtimeNs, info.ctimeNs].join(":");
+      const original = witness(lstatSync(target, { bigint: true }));
+      return () => {
+        const info = lstatSync(target, { bigint: true });
+        if (!info.isFile() || info.nlink !== 1n || realpathSync(target) !== target || witness(info) !== original)
+          throw new Error("Connected Mini cold resource review lost its exact saved document or native Root.");
+      };
+    };
+    const requireOuter = pin(outerFile), requireRoot = pin(engineFile);
+    const doc = await readWholeBrainCatalogMetadata(outerFile, options);
+    const { brain, source } = await this.reviewMiniConnectedDocument(id, doc.value, guard?.signal, true);
+    if (source.selectedRootSha256 !== review.selectedRootSha256 || source.suspendedCheckpointId !== review.resume?.checkpointId ||
+        resourceConfigurationHash(brain.config) !== resourceConfigurationHash(previous) || !isRecord(doc.value) || !isRecord(doc.value.config))
+      throw new Error("Connected Mini cold resource review no longer matches the selected brain and original configuration.");
+    const next = { ...doc.value, config: { ...doc.value.config, systemRamMode: selection.systemRamMode,
+      systemRamSharePercent: selection.systemRamSharePercent, storagePoolMode: selection.storagePoolMode,
+      storagePoolBytes: selection.storagePoolBytes, deviceResources: selection.deviceResources } };
+    if (resourceConfigurationHash(normalizeBrain(next, source).config) !== resourceConfigurationHash(selection))
+      throw new Error("Connected Mini cold resource settings changed during normalization.");
+    const stage = `${outerFile}.${randomUUID()}.rcc-next`, wire = JSON.stringify(next, null, 2);
+    await ensureDiskReserve(directory, Buffer.byteLength(wire) + 65536);
+    await assertResourceConfiguration(brain.config, guard);
+    requireCold(); requireOuter(); requireRoot();
+    try {
+      await writeFile(stage, wire, { flag: "wx", mode: 0o600, flush: true });
+      await guard?.applying?.(); await assertResourceConfiguration(brain.config, guard);
+      await assertSavedMiniConnectedRuntimePlanCurrent(review);
+      requireCold(); requireOuter(); requireRoot(); renameSync(stage, outerFile);
+    } finally { await rm(stage, { force: true }); }
+    const saved = await this.readExistingBrainDocument(id, path, wire);
+    await this.observeCommittedBrain(saved);
+    return saved;
+  }
+
   /** Read the actual format-9 owner without legacy activity migration or tool permission bootstrap. */
   async readConnectedMiniForImageIngest(id: string, signal?: AbortSignal): Promise<BrainDocument | undefined> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
@@ -7231,7 +7300,7 @@ export class BrainRepository {
     return readCommittedVoiceParameterEvidence(join(this.brainDirectory(id), "engine"), id);
   }
 
-  async save(brain: BrainDocument, touch = true): Promise<BrainDocument> {
+  async save(brain: BrainDocument, touch = true, beforeCommit?: () => Promise<void>): Promise<BrainDocument> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
     if (await pathExists(this.miniConnectedManifestPath(brain.id))) throw new Error(MINI_RUNTIME_UNAVAILABLE);
     let normalized = await this.compactConversationDocument(
@@ -7249,7 +7318,7 @@ export class BrainRepository {
     ).records;
     if (touch) normalized.updatedAt = new Date().toISOString();
     normalized.name = normalized.config.name.trim() || normalized.name;
-    await atomicWrite(this.documentPath(normalized.id), JSON.stringify(normalized, null, 2));
+    await atomicWrite(this.documentPath(normalized.id), JSON.stringify(normalized, null, 2), beforeCommit);
     await this.observeCommittedBrain(normalized);
     return clone(await this.compactActivityDocument(normalized, false, true));
   }
@@ -7325,12 +7394,15 @@ export class BrainRepository {
         }
         const adaptationSource = brain.activity?.topAdaptation;
         const originKey = brain.originChecksum ?? brain.lineage.rootId;
-        const miniBpw = miniBpwForArchitecture(brain.config.nativeArchitecture);
+        const miniSource = this.connectedMiniReadSources.get(brain);
+        const miniBpw = miniSource?.retainedMiniBpw ?? miniBpwForArchitecture(brain.config.nativeArchitecture);
+        const miniBpwPresets = miniSource?.retainedMiniBpwPresets;
         return {
           id: brain.id,
           name: brain.name,
           architectureChoice: brainArchitectureChoice(brain.config),
           ...(miniBpw === undefined ? {} : { miniBpw }),
+          ...(miniBpwPresets === undefined ? {} : { miniBpwPresets }),
           preset: brain.config.preset,
           runtime: brain.config.runtime,
           updatedAt: brain.updatedAt,
@@ -7381,13 +7453,18 @@ export class BrainRepository {
 
   /** Called by the dedicated setting setters under the instance writer. Only
    * an exact outer preference changes; never republish the selected Mini Root. */
-  async saveConnectedMiniHostPreference<K extends "personalized" | "onlineLearning" | "idleCognition" | "bestWorkEnabled" | "bestWorkExplorationBranches">(
+  async saveConnectedMiniHostPreference<K extends ConnectedMiniHostPreference>(
     id: string, key: K, value: NonNullable<BrainConfig[K]>, guard?: ResourceConfigurationGuard
   ): Promise<BrainDocument> {
     if (key === "personalized" ? value !== true : key === "bestWorkExplorationBranches"
       ? typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 16
       : !["onlineLearning", "idleCognition", "bestWorkEnabled"].includes(key) || typeof value !== "boolean")
       throw new Error("Choose an exact Connected Mini host preference.");
+    return this.saveConnectedMiniHostPatch(id, brain => brain.config[key] === value ? undefined : { [key]: value }, guard);
+  }
+
+  private async saveConnectedMiniHostPatch(id: string, select: (brain: BrainDocument) => ConnectedMiniHostPatch | undefined,
+    guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
     this.hostPolicyOptions.beforeSavedDataAccess?.();
     if (await this.cloneCustody.pending(id)) throw new Error("Connected Mini copy is still being completed.");
     const directory = this.brainDirectory(id), path = this.documentPath(id), options = this.catalogReadOptions(guard?.signal);
@@ -7409,8 +7486,9 @@ export class BrainRepository {
     await readWholeBrainCatalogMetadata(path, options, { bytes: outer.raw.length, sha256: sha256(outer.raw) });
     await assertResourceConfiguration(brain.config, guard);
     current();
-    if (brain.config[key] === value) return brain;
-    const next = { ...outer.value, config: { ...outer.value.config, [key]: value } };
+    const patch = select(brain);
+    if (!patch) return brain;
+    const next = { ...outer.value, config: { ...outer.value.config, ...patch } };
     const wire = JSON.stringify(next, null, 2), staging = `${path}.${randomUUID()}.host-preference-next`;
     await ensureDiskReserve(directory, Buffer.byteLength(wire) + 65536);
     await guard?.applying?.(); await assertResourceConfiguration(brain.config, guard);
@@ -7425,14 +7503,19 @@ export class BrainRepository {
   }
 
   /** Host scheduling policy only; merge under the existing writer, never reconfigure neural state. */
-  async updateAgentForkSettings(id: string, request: import("../shared/agentFork").AgentForkSettingsUpdate, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
+  async updateAgentForkSettings(id: string, request: AgentForkSettingsUpdate, guard?: ResourceConfigurationGuard): Promise<BrainDocument> {
     const reviewed = requireAgentForkSettingsUpdate(request);
+    const requirePolicy = (current: BrainDocument) => {
+      if (current.id !== id || agentForkPolicy(current.config).revision !== reviewed.expectedRevision) throw new AgentForkPolicyConflictError();
+      return reviewed.settings;
+    };
     return withBrainWrite(this, id, async () => {
       const current = await this.get(id);
       await assertResourceConfiguration(current.config, guard);
-      if (agentForkPolicy(current.config).revision !== reviewed.expectedRevision) throw new AgentForkPolicyConflictError();
+      const patch = requirePolicy(current);
+      if (current.config.nativeArchitecture?.formatVersion === 9) return this.saveConnectedMiniHostPatch(id, requirePolicy, guard);
       await guard?.applying?.(); await assertResourceConfiguration(current.config, guard);
-      return this.updateConfigUnlocked(id, { ...current.config, ...reviewed.settings });
+      return this.updateConfigUnlocked(id, { ...current.config, ...patch }, guard ? () => assertResourceConfiguration(current.config, guard) : undefined);
     }, guard?.signal);
   }
 
@@ -7541,7 +7624,7 @@ export class BrainRepository {
     return clone(normalized);
   }
 
-  private async updateConfigUnlocked(id: string, config: BrainConfig): Promise<BrainDocument> {
+  private async updateConfigUnlocked(id: string, config: BrainConfig, beforeCommit?: () => Promise<void>): Promise<BrainDocument> {
     const brain = await this.get(id);
     brain.config = {
       ...normalizeConfig(config),
@@ -7549,7 +7632,7 @@ export class BrainRepository {
       idleCognition: brain.config.idleCognition
     };
     brain.name = brain.config.name;
-    return this.save(brain);
+    return beforeCommit ? this.save(brain, true, beforeCommit) : this.save(brain);
   }
 
   async fork(
@@ -12347,6 +12430,28 @@ export class BrainRepository {
     }
     const bundledBrainId = imported.id;
     const bundledGeneration = imported.lineage.generation;
+    // The downloaded/copied Roots do not own local forgetting policy. Check
+    // their source identities before any collision can substitute a new ID.
+    const archiveOwners = (outerId: string, root: unknown) => {
+      const owners = new Set([outerId]);
+      if (isRecord(root) && typeof root.brain_id === "string" && SAFE_ID.test(root.brain_id)) owners.add(root.brain_id);
+      return owners;
+    };
+    const currentOwners = archiveOwners(bundledBrainId, engineValue);
+    const originOwners = archiveOwners(importedOrigin.id, originEngineValue);
+    const currentFenceMarker = isRecord(engineValue) ? engineValue.unlearningSourceFence : undefined;
+    const originFenceMarker = isRecord(originEngineValue) ? originEngineValue.unlearningSourceFence : undefined;
+    const assertArchiveSourceFences = async (targetId: string): Promise<void> => {
+      const fences = this.unlearningSourceFences;
+      if (!fences) return;
+      for (const owner of currentOwners) {
+        await fences.assertSnapshotAllowed(owner, currentFenceMarker);
+        if (owner !== targetId && await fences.read(owner))
+          throw new Error("This archive's forgetting policy requires its original identity; it cannot be rebound to a new one.");
+      }
+      for (const owner of originOwners) await fences.assertSnapshotAllowed(owner, originFenceMarker);
+      operation?.signal.throwIfAborted();
+    };
     const pluginArchive = pluginDeclaration
       ? await this.pluginPortability!.validateImport(
           new Map(pluginNames.map((name) => [name.slice("plugins/".length), entryPath(name)])),
@@ -12359,6 +12464,7 @@ export class BrainRepository {
     let importCustody: BrainCloneHandle;
     let nativeImportStage: string | undefined;
     for (;;) {
+      await assertArchiveSourceFences(imported.id);
       try {
         // Reserve through the same durable fresh-directory custody used for
         // local copies; imported ids/metadata cannot claim an existing target.
@@ -12990,6 +13096,7 @@ export class BrainRepository {
       // identity. Its exact hash resolves a lost atomic-write acknowledgement
       // without mistaking a committed import for a disposable staging folder.
       await importCustody.expectPublication(sha256(importedDocument));
+      await assertArchiveSourceFences(imported.id);
       await atomicWrite(this.documentPath(imported.id), importedDocument);
       await importCustody.complete();
       const completed = clone(await this.get(imported.id));

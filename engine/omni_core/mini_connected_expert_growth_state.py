@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 
+from .mini_connected_inherited_replay import checked_mini_replay_app_source
 from .mini_connected_layout import is_mini_connected_digest
 
 
@@ -104,7 +105,8 @@ def append_grouped_mini_connected_expert(old, region, evidence):
 def mini_connected_expert_replay_evidence(record):
     """Historical event identity survives a fresh graph ID without active job reuse."""
     role, turn, digest = record.get("evidenceRole"), record.get("turnId"), record.get("inputSha256")
-    if (role not in ("human", "brain") or type(turn) is not str or not 0 < len(turn) <= 133 or "\0" in turn
+    if (role not in ("human", "brain", "mcp-app") or type(turn) is not str or not 0 < len(turn) <= 133 or "\0" in turn
             or not is_mini_connected_digest(digest)):
         raise ValueError("Connected Mini expert birth needs its original completed replay evidence")
+    checked_mini_replay_app_source(record)
     return sha256(("omni-mini-connected-expert-replay-v1\0" + role + "\0" + turn + "\0" + digest).encode("utf-8")).hexdigest()

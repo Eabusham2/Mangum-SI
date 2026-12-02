@@ -17,12 +17,20 @@ export function validateRouterSpikeQuery(query: RouterSpikeQuery): RouterSpikeQu
   if (query.transmissionEpoch !== undefined && !epoch(query.transmissionEpoch) ||
       (query.afterTransmissionSequence ?? 0) > 0 && query.transmissionEpoch === undefined)
     throw new Error("Router transmission continuation requires its exact selection epoch.");
+  if (query.nonReplacingLeaseMs !== undefined && (!count(query.nonReplacingLeaseMs) || query.nonReplacingLeaseMs < 1 ||
+      query.nonReplacingLeaseMs > 60_000 || !query.enabled || query.epoch !== undefined || query.transmissionEpoch !== undefined))
+    throw new Error("Invalid non-replacing router capture lease.");
+  if (query.leasedContactTransmissions !== undefined &&
+      (query.leasedContactTransmissions !== true || query.nonReplacingLeaseMs === undefined))
+    throw new Error("Explicit contact transmissions require a non-replacing capture lease.");
   return { enabled: query.enabled, captureId: query.captureId, start: query.start, count: query.count,
     epoch: query.epoch, afterSequence: query.afterSequence, pageSize: query.pageSize,
     contactOffset: query.contactOffset, contactPageSize: query.contactPageSize,
     transmissionEpoch: query.transmissionEpoch,
     afterTransmissionSequence: query.afterTransmissionSequence,
-    transmissionPageSize: query.transmissionPageSize };
+    transmissionPageSize: query.transmissionPageSize,
+    ...(query.nonReplacingLeaseMs === undefined ? {} : { nonReplacingLeaseMs: query.nonReplacingLeaseMs }),
+    ...(query.leasedContactTransmissions === true ? { leasedContactTransmissions: true as const } : {}) };
 }
 
 function checkedContactSnapshot(value: unknown, brainId: string, query: RouterSpikeQuery, channelStart: number,

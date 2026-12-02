@@ -596,6 +596,8 @@ export interface BrainSummary {
   /** Actual saved native architecture, with legacy metadata fallback. */
   architectureChoice?: ArchitectureChoice;
   miniBpw?: MiniBpwPreset;
+  /** Verified birth presets when retained Mini regions use different profiles. */
+  miniBpwPresets?: readonly MiniBpwPreset[];
   preset: ArchitecturePreset;
   runtime: InferenceRuntime;
   updatedAt: string;
@@ -909,6 +911,10 @@ export interface WorkspaceLearningStatus {
 export interface WorkspaceSnapshot {
   brainId: string;
   queriedAt: string;
+  /** Common birth preset of the verified retained Mini regions, not all-weight BPW. */
+  retainedMiniBpw?: MiniBpwPreset;
+  /** Distinct verified birth presets when the retained regions do not share one. */
+  retainedMiniBpwPresets?: readonly MiniBpwPreset[];
   /** Separately owned live reading; contextWindow below remains a committed snapshot. */
   contextObservation?: import("./liveContextTelemetry").NativeContextObservation;
   /** Worker-owned transparent runtime data; never reconstructed from UI config. */

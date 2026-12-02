@@ -9,7 +9,7 @@ frozen. Public-only features are separately recomputed for reviewed replay.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import copy
 import hashlib
 import json
@@ -25,6 +25,7 @@ from .nap_gradients import nap_gradient_step
 
 _ISSUER = object()
 _DECISIONS = weakref.WeakKeyDictionary()
+_JOINED_ACTIVITY = weakref.WeakKeyDictionary()
 
 
 def _json(value):
@@ -64,8 +65,26 @@ def _heads(brain):
     return route, argument
 
 
+def _connected_mini(brain):
+    from .mini_connected_decoder import MiniConnectedDecoder
+    return type(brain.decoder) is MiniConnectedDecoder
+
+
+def practice_policy_source_identity(brain):
+    if _connected_mini(brain):
+        from .mini_connected_practice_credit import connected_practice_policy_identity
+        return connected_practice_policy_identity(brain)
+    return policy_source_identity(brain)
+
+
 def select_practice_targets(brain):
     """Resolve only existing decision projections, including borrowed regions."""
+    if _connected_mini(brain):
+        from .mini_connected_practice_credit import connected_practice_inventory
+        return tuple((path, view) for path, view, _owner in connected_practice_inventory(brain))
+    if getattr(brain, "_mini_native_host", None) is not None:
+        from .mini_practice_credit import mini_practice_inventory
+        return tuple((path, view) for path, view, _owner in mini_practice_inventory(brain))
     from .model import PackedAdaptiveBitLinear, ToolRouteHead, ActionArgumentHead
     from .basic_packed_owner import BasicPackedOwner
     from .ultra_torch import UltraPackedLinear, UltraTorchMatrixOwner
@@ -104,6 +123,16 @@ def practice_target_geometry(brain):
     from .model import PackedAdaptiveBitLinear
     from .basic_packed_owner import BasicPackedOwner
     from .ultra_torch import UltraPackedLinear
+    if _connected_mini(brain):
+        from .mini_connected_practice_credit import FAMILY, connected_practice_inventory
+        return tuple({"path": path, "family": FAMILY, "rows": owner.layout.rows,
+                      "columns": owner.layout.cols, "bias": owner._has_bias}
+                     for path, _view, owner in connected_practice_inventory(brain))
+    if getattr(brain, "_mini_native_host", None) is not None:
+        from .mini_practice_credit import mini_practice_inventory
+        return tuple({"path": path, "family": "mini", "rows": owner.layout.rows,
+                      "columns": owner.layout.cols, "bias": owner._has_bias}
+                     for path, _view, owner in mini_practice_inventory(brain))
     result = []
     for path, module in select_practice_targets(brain):
         owner = module.owner if type(module) is UltraPackedLinear else module
@@ -266,6 +295,11 @@ def _decision(value):
     if (_tensor_sha(state) != record["featureSha256"] or _tensor_sha(public_state) != record["publicFeatureSha256"]
             or schema is not None and _tensor_sha(schema) != record["schemaFeatureSha256"]):
         raise ValueError("practice retained conditioning activity changed")
+    if session._connected_mini:
+        from .mini_connected_practice_credit import connected_activity_sha256
+        joined = _JOINED_ACTIVITY.get(value)
+        if joined is None or connected_activity_sha256(*joined) != record["connectedActivitySha256"]:
+            raise ValueError("Connected Mini practice retained joined decision activity changed")
     return result
 
 
@@ -279,6 +313,7 @@ class PracticePolicySession:
         if type(routes) is not tuple or not routes:
             raise ValueError("practice requires explicit enabled task routes")
         self.brain, self.route_head, self.argument_head = brain, *_heads(brain)
+        self._connected_mini = _connected_mini(brain)
         self.routes = copy.deepcopy(routes)
         self._routes_sha = _sha(self.routes)
         seen = set()
@@ -301,10 +336,10 @@ class PracticePolicySession:
         try:
             self.targets = select_practice_targets(brain)
             self.geometry = practice_target_geometry(brain)
-            self.policy_sha256 = policy_source_identity(brain)
+            self.policy_sha256 = practice_policy_source_identity(brain)
             self._stack.enter_context(brain.resource_policy.reserve_ram(65536 + len(routes) * 8192,
                 "Private practice route/schema metadata"))
-            with _private_read(brain):
+            with torch.inference_mode(False), _private_read(brain):
                 device = brain.device
                 self.features = torch.stack([self.route_head.encode(route["toolId"] + " " + route["action"])
                     for route in self.routes]).to(device)
@@ -320,7 +355,7 @@ class PracticePolicySession:
             raise InterruptedError("practice cancelled; no completed-task reward was invented")
         if _sha(self.routes) != self._routes_sha or _heads(self.brain) != (self.route_head, self.argument_head):
             raise ValueError("practice structural routes or native decision heads changed")
-        if policy_source_identity(self.brain) != self.policy_sha256:
+        if practice_policy_source_identity(self.brain) != self.policy_sha256:
             raise ValueError("practice episode no longer belongs to its unchanged sampled policy")
         if hasattr(self, "features") and _tensor_sha(self.features) != self._features_sha:
             raise ValueError("practice structural route features changed")
@@ -329,7 +364,7 @@ class PracticePolicySession:
         if (type(tokens) not in (tuple, list) or not tokens or len(tokens) > self.brain.config.max_seq_len
                 or any(type(value) is not int or not 0 <= value < self.brain.config.vocab_size for value in tokens)):
             raise ValueError("practice public/guide prefix must fit exact native context without truncation")
-        with _private_read(self.brain):
+        with torch.inference_mode(False), _private_read(self.brain):
             output = self.brain.decoder(torch.tensor([tokens], dtype=torch.long, device=self.brain.device))
             state = output.get("hidden")
             if (not isinstance(state, torch.Tensor) or state.ndim != 3 or state.shape[0] != 1
@@ -360,17 +395,28 @@ class PracticePolicySession:
         public, guide = tuple(prompt_tokens), tuple(guide_tokens)
         actual = (*public, *guide)
         width = self.argument_head.dimensions
+        joined_fixed = (len(self.routes) + 3) * (16 * width + 256) if self._connected_mini else 0
+        joined_step = (16 * width + 4096) if self._connected_mini else 0
         # Maximum sampled evidence is admitted first and shrunk to the actual
         # finished/invalid decision. No already-freed decoder graph is retained.
         held = self.brain.resource_policy.reserve_ram(131072 + len(public) * 64
-            + (self.max_argument_bytes + 1) * 8192 + width * 32 + len(self.routes) * 8192,
+            + (self.max_argument_bytes + 1) * (8192 + joined_step) + width * 32 + len(self.routes) * 8192 + joined_fixed,
             "Private practice retained exact decision and public-replay activity")
         self._stack.enter_context(held)
         state = self._state(actual)
-        public_state = self._state(public) if guide else state.detach().clone()
+        with torch.inference_mode(False):
+            public_state = self._state(public) if guide else state.detach().clone()
         tokens, masks, probabilities, schema_features = [], [], [], None
-        with _private_read(self.brain):
-            logits = self.route_head.forward_internal(state, self.features)[0]
+        joined, joined_digest = None, None
+        with torch.inference_mode(False), _private_read(self.brain):
+            if self._connected_mini:
+                from .mini_connected_practice_credit import (JoinedPracticeActivity, capture_connected_route,
+                    connected_activity_sha256, replay_connected_activity)
+                route_activity = capture_connected_route(self.brain, state, self.features)
+                logits = route_activity[0]
+                states, embeddings, argument_logits = [], [], []
+            else:
+                logits = self.route_head.forward_internal(state, self.features)[0]
             route_mask = tuple(range(len(self.routes) + 1))
             selected, route_log_probability = _sample(logits, route_mask, self.temperature, self.generator)
             if selected == 0:
@@ -385,15 +431,20 @@ class PracticePolicySession:
                 schema_features = schema_features.to(state)[None].detach().clone()
                 grammar = _ArgumentGrammar(route["inputSchema"])
                 recurrent = torch.tanh(self.argument_head.condition(torch.cat((state, schema_features), -1)))
+                if self._connected_mini:
+                    states.append(recurrent)
                 previous = self.argument_head.start_id
                 ended = False
                 for _ in range(self.max_argument_bytes + 1):
                     if self.cancelled is not None and self.cancelled():
                         raise InterruptedError("practice argument sampling cancelled")
-                    recurrent = torch.tanh(self.argument_head.transition(torch.cat((recurrent,
-                        self.argument_head.token_embedding(torch.tensor([previous], device=state.device))), -1)))
+                    embedded = self.argument_head.token_embedding(torch.tensor([previous], device=state.device))
+                    recurrent = torch.tanh(self.argument_head.transition(torch.cat((recurrent, embedded), -1)))
                     mask = grammar.allowed()
-                    token, probability = _sample(self.argument_head.output(recurrent)[0], mask, self.temperature, self.generator)
+                    byte_logits = self.argument_head.output(recurrent)[0]
+                    if self._connected_mini:
+                        embeddings.append(embedded); states.append(recurrent); argument_logits.append(byte_logits)
+                    token, probability = _sample(byte_logits, mask, self.temperature, self.generator)
                     tokens.append(token); masks.append(mask); probabilities.append(probability)
                     grammar.accept(token)
                     if token == self.argument_head.eos_id:
@@ -411,6 +462,12 @@ class PracticePolicySession:
                     valid, reason, arguments = False, "invalid-argument-json", None
                 action = ({"action": route["action"], **arguments} if valid else
                           {"action": "invalid", "reason": reason})
+            if self._connected_mini:
+                actual_activity = JoinedPracticeActivity(route_activity, tuple(states), tuple(embeddings), tuple(argument_logits))
+                public_activity = replay_connected_activity(self.brain, public_state, self.features, schema_features,
+                    tokens, self.cancelled) if guide else actual_activity
+                joined = (actual_activity, public_activity)
+                joined_digest = connected_activity_sha256(*joined)
         self._require()
         record = {"format": "omni-native-practice-decision-v1", "turnId": turn_id, "ordinal": len(self.decisions),
             "publicTokens": list(public), "guideSha256": _sha(list(guide)), "guideTokenCount": len(guide),
@@ -420,13 +477,17 @@ class PracticePolicySession:
             "argumentTokens": list(tokens), "argumentMasks": [list(mask) for mask in masks],
             "argumentLogProbabilities": probabilities, "temperature": self.temperature,
             "action": action, "valid": valid, "reason": reason, "routesSha256": _sha(self.routes)}
+        if joined is not None:
+            record["connectedActivitySha256"] = joined_digest
         decision = PracticeDecision(_ISSUER)
         _DECISIONS[decision] = (self, record, state, public_state, schema_features)
+        if joined is not None:
+            _JOINED_ACTIVITY[decision] = joined
         self.decisions.append(decision); self.turns.add(turn_id)
         shrink = getattr(held, "shrink_pending", None)
         if callable(shrink):
             shrink(131072 + len(public) * 64 + width * 32 + len(self.routes) * 8192
-                   + sum(256 + len(mask) * 32 for mask in masks))
+                   + sum(256 + len(mask) * 32 for mask in masks) + joined_fixed + joined_step * len(tokens))
         return decision
 
     def validate_decision(self, decision, action):
@@ -457,6 +518,7 @@ class PracticePolicySession:
             self._open = False
             for decision in getattr(self, "decisions", ()):
                 _DECISIONS.pop(decision, None)
+                _JOINED_ACTIVITY.pop(decision, None)
             self._stack.close()
 
     def __enter__(self):
@@ -501,6 +563,9 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
             raise ValueError("task verification is not bound to this exact sampled decision chain")
         if mode == "verified-replay" and verified.get("strictSuccess") is not True:
             raise ValueError("only independently verified successful public replay teaches demonstrations")
+        if (session._connected_mini and mode == "reinforce"
+                and any(_DECISIONS[value][1]["guideTokenCount"] for value in session.dispatched)):
+            raise ValueError("Connected Mini practice cannot reinforce private guidance; use verified public replay")
         if brain is None:
             brain, source, targets, geometry = session.brain, session.policy_sha256, session.targets, session.geometry
         if (session.brain is not brain or session.policy_sha256 != source or session.targets != targets
@@ -512,7 +577,7 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
         rows.append((session, verified, mode, returns))
         sessions.append(session)
     rate = _finite(learning_rate, "practice native learning rate", positive=True)
-    pre = policy_source_identity(brain)
+    pre = practice_policy_source_identity(brain)
     if pre != source:
         raise ValueError("practice policy changed before native credit")
 
@@ -544,7 +609,7 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
             "nativeUpdate": {"applied": False, "changed": False, "terms": 0, "loss": 0.0,
                 "sourceSha256": source}}
 
-    def terms():
+    def weighted_turns():
         for session, _verified, mode, returns in rows:
             for index, decision in enumerate(session.dispatched):
                 if cancelled is not None and cancelled():
@@ -552,6 +617,7 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
                 # No source hashing inside an active native transaction. All
                 # immutable activity operands were authenticated beforehand.
                 _session, record, state, public_state, schema = _DECISIONS[decision]
+                joined = _JOINED_ACTIVITY.get(decision)
                 conditioning = public_state if mode == "verified-replay" else state
                 weight = 1.0 if mode == "verified-replay" else returns[index]
                 if weight == 0.0:
@@ -559,21 +625,50 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
                     # Mixed successful/failed batches must not manufacture
                     # decay/stability updates from zero-gradient failed rows.
                     continue
-                route_logits = session.route_head.forward_internal(conditioning, session.features)[0]
-                yield -weight * _log_probability(route_logits, record["routeIndex"], tuple(record["routeMask"]), session.temperature)
-                if schema is not None:
-                    sampled = record["argumentTokens"]
-                    prefixes = torch.tensor([[session.argument_head.start_id, *sampled[:-1]]],
-                        dtype=torch.long, device=conditioning.device)
+                yield session, record, conditioning, schema, weight, None if joined is None else joined[mode == "verified-replay"]
+
+    def terms(frozen_token_activity=None):
+        for session, record, conditioning, schema, weight, _joined in weighted_turns():
+            route_logits = session.route_head.forward_internal(conditioning, session.features)[0]
+            yield -weight * _log_probability(route_logits, record["routeIndex"], tuple(record["routeMask"]), session.temperature)
+            if schema is not None:
+                sampled = record["argumentTokens"]
+                byte_prefix = (session.argument_head.start_id, *sampled[:-1])
+                if frozen_token_activity is None:
+                    prefixes = torch.tensor([byte_prefix], dtype=torch.long, device=conditioning.device)
                     logits = session.argument_head(conditioning, schema, prefixes)[0]
                     # One admitted recurrence graph, not a quadratic replay of
                     # every earlier argument prefix for each new byte.
                     yield sum(-weight * _log_probability(logits[position], token,
                         tuple(record["argumentMasks"][position]), session.temperature)
                         for position, token in enumerate(sampled))
+                else:
+                    from .mini_practice_credit import _MiniArgumentObjective
+                    yield _MiniArgumentObjective(session.argument_head, conditioning, schema, tuple(sampled),
+                        tuple(tuple(mask) for mask in record["argumentMasks"]), session.temperature,
+                        weight, frozen_token_activity)
 
-    with nap_gradient_step(brain, tuple(module for _path, module in targets), terms,
-                           apply=True, learning_rate=rate, cancelled=cancelled) as update:
+    if geometry[0]["family"] == "mini-connected":
+        from .mini_connected_practice_credit import apply_connected_practice_credit
+        objective = ((state, session.features, schema, joined, record, weight)
+            for session, record, state, schema, weight, joined in weighted_turns())
+        scope = nullcontext(apply_connected_practice_credit(brain, targets, objective,
+            source=source, learning_rate=rate, cancelled=cancelled))
+    elif geometry[0]["family"] == "mini":
+        from .mini_practice_credit import _apply_mini_practice_credit
+        byte_ids = set()
+        for session, _verified, mode, returns in rows:
+            for index, decision in enumerate(session.dispatched):
+                sampled = _DECISIONS[decision][1]["argumentTokens"]
+                if sampled and (mode == "verified-replay" or returns[index]):
+                    byte_ids.add(session.argument_head.start_id)
+                    byte_ids.update(sampled[:-1])
+        scope = nullcontext(_apply_mini_practice_credit(brain, targets, terms, tuple(sorted(byte_ids)),
+            source=source, learning_rate=rate, cancelled=cancelled))
+    else:
+        scope = nap_gradient_step(brain, tuple(module for _path, module in targets), terms,
+                                  apply=True, learning_rate=rate, cancelled=cancelled)
+    with scope as update:
         if update.applied:
             for session in sessions:
                 session._learned = True
@@ -589,4 +684,5 @@ def learn_practice_episodes(episodes, *, learning_rate, gamma_turn=1.0, cancelle
     return result
 
 
-__all__ = ["PracticeDecision", "PracticePolicySession", "select_practice_targets", "practice_target_geometry", "learn_practice_episodes"]
+__all__ = ["PracticeDecision", "PracticePolicySession", "select_practice_targets", "practice_target_geometry",
+           "practice_policy_source_identity", "learn_practice_episodes"]

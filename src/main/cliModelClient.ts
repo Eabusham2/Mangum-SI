@@ -10,6 +10,7 @@ import {
 } from "../shared/cliModels";
 import { OPENCODE_TEXT_AGENT, openCodeAuthMetadata, openCodeTextOnlyConfig, openCodeManagedConfigPaths, requireOpenCodeNoManagedConfig,
   requireOpenCodeConfigProof, requireOpenCodeVersion } from "./opencodeCliProtocol";
+import { TransportLineBuffer } from "./transportLineBuffer";
 
 export type CliModelPurpose = "status" | "login" | "generation";
 export interface CliModelProcessAdmission {
@@ -26,6 +27,7 @@ export interface CliModelClientOptions {
   onProcess?(pid: number, provider: CliModelProvider, purpose: CliModelPurpose): (() => void) | void;
   timeoutMs?: number;
   loginTimeoutMs?: number;
+  readAccelerationEnabled?(): Promise<boolean>;
   spawn?: CliSpawn;
   environment?: NodeJS.ProcessEnv;
 }
@@ -73,7 +75,28 @@ function childEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   }
   return environment;
 }
-async function* lines(stream: Readable, signal: AbortSignal): AsyncGenerator<string> {
+async function* acceleratedLines(stream: Readable, signal: AbortSignal): AsyncGenerator<string> {
+  const decoder = new TextDecoder(), framing = new TransportLineBuffer();
+  let bytes = 0;
+  for await (const chunk of stream) {
+    signal.throwIfAborted();
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    bytes += data.byteLength;
+    if (bytes > MAX_STREAM) throw new Error("The CLI response exceeded its admitted stream envelope.");
+    for (const record of framing.push(decoder.decode(data, { stream: true }))) {
+      const cr = record.text.endsWith("\r");
+      if (record.bytes - Number(cr) > MAX_LINE) throw new Error("The CLI returned an oversized protocol event.");
+      const line = cr ? record.text.slice(0, -1) : record.text;
+      if (line.trim()) yield line;
+    }
+    if (framing.pendingBytes > MAX_LINE) throw new Error("The CLI returned an oversized protocol event.");
+  }
+  const pending = framing.take(decoder.decode());
+  if (pending.trim()) yield pending;
+  signal.throwIfAborted();
+}
+async function* lines(stream: Readable, signal: AbortSignal, accelerated = false): AsyncGenerator<string> {
+  if (accelerated) { yield* acceleratedLines(stream, signal); return; }
   const decoder = new TextDecoder(); let pending = "", bytes = 0;
   for await (const chunk of stream) {
     signal.throwIfAborted(); const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
@@ -114,7 +137,7 @@ class CodexPeer {
   private failure?: Error;
   private listener?: (method: string, params: Record<string, unknown>) => void | Promise<void>;
   readonly reading: Promise<void>;
-  constructor(readonly process: OwnedProcess, private readonly signal: AbortSignal) {
+  constructor(readonly process: OwnedProcess, private readonly signal: AbortSignal, private readonly accelerated = false) {
     this.reading = this.read(); this.reading.catch(() => undefined);
   }
   onNotification(listener: (method: string, params: Record<string, unknown>) => void | Promise<void>): void { this.listener = listener; }
@@ -125,7 +148,7 @@ class CodexPeer {
   }
   private async read(): Promise<void> {
     try {
-      for await (const line of lines(this.process.child.stdout, this.signal)) {
+      for await (const line of lines(this.process.child.stdout, this.signal, this.accelerated)) {
         let message: Record<string, unknown>;
         try { message = record(JSON.parse(line), "Codex protocol event"); }
         catch { throw new Error("Codex returned invalid protocol JSON. Update the installed official CLI."); }
@@ -415,6 +438,8 @@ export class CliModelClient {
       if (Buffer.byteLength(JSON.stringify(schema)) > MAX_LINE) throw new Error("CLI response schema exceeds its envelope.");
     }
     return this.deadline(signal, false, async signal => {
+      const accelerated = await waitFor(Promise.resolve().then(() => this.options.readAccelerationEnabled?.())
+        .then(enabled => enabled === true, () => false), signal);
       if (provider === "opencode-cli") {
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/.+/.test(request.model)) throw new Error("OpenCode models use an explicit provider/model ID.");
         if (request.localResidentBytes === undefined) throw new Error("Set OpenCode's total resident-memory reservation first: include its CLI/private server and any local model. An unknown provider's local weights cannot be assumed to use zero RAM.");
@@ -423,7 +448,7 @@ export class CliModelClient {
         if (Buffer.byteLength(input) > MAX_INPUT) throw new Error("The OpenCode prompt and response schema exceed the admitted input envelope.");
         const process = await this.start(provider, "generation", ["run", "--standalone", "--format", "json", "--archived", "--agent", OPENCODE_TEXT_AGENT,
           "--model", request.model], signal, request.executable, request.localResidentBytes, profile.environment);
-        try { return await this.openCodeStream(process, request, input, onDelta, signal); }
+        try { return await this.openCodeStream(process, request, input, onDelta, signal, accelerated); }
         finally { await this.finish(process); }
       }
       const args = provider === "codex-cli" ? codexArguments() : ["--safe-mode", "--restricted", "--print", "--output-format", "stream-json",
@@ -432,15 +457,16 @@ export class CliModelClient {
         ...(schema ? ["--json-schema", JSON.stringify(schema)] : [])];
       const process = await this.start(provider, "generation", args, signal, request.executable, request.localResidentBytes,
         provider === "claude-cli" ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(request.maxOutputTokens) } : {});
-      try { return provider === "codex-cli" ? await this.codexStream(process, request, onDelta, signal) : await this.claudeStream(process, request, onDelta, signal); }
+      try { return provider === "codex-cli" ? await this.codexStream(process, request, onDelta, signal, accelerated)
+        : await this.claudeStream(process, request, onDelta, signal, accelerated); }
       finally { await this.finish(process); }
     });
   }
   private async openCodeStream(process: OwnedProcess, request: CliModelClientRequest, input: string, onDelta: CliModelDeltaHandler,
-    signal: AbortSignal): Promise<CliModelClientResult> {
+    signal: AbortSignal, accelerated: boolean): Promise<CliModelClientResult> {
     await write(process.child, input); process.child.stdin.end();
     let text = "", bytes = 0, session: string | undefined, terminal = false;
-    for await (const line of lines(process.child.stdout, signal)) {
+    for await (const line of lines(process.child.stdout, signal, accelerated)) {
       let event: Record<string, unknown>;
       try { event = record(JSON.parse(line), "OpenCode event"); } catch { throw new Error("OpenCode returned an unsupported JSON event stream."); }
       if (typeof event.sessionID !== "string" || !event.sessionID || session && session !== event.sessionID) throw new Error("OpenCode stream belongs to another or unknown session.");
@@ -469,7 +495,8 @@ export class CliModelClient {
     }
     return { text, ...(session ? { providerRequestId: session } : {}), finishReason: "complete" };
   }
-  private async claudeStream(process: OwnedProcess, request: CliModelClientRequest, onDelta: CliModelDeltaHandler, signal: AbortSignal): Promise<CliModelClientResult> {
+  private async claudeStream(process: OwnedProcess, request: CliModelClientRequest, onDelta: CliModelDeltaHandler,
+    signal: AbortSignal, accelerated: boolean): Promise<CliModelClientResult> {
     await write(process.child, request.text); process.child.stdin.end();
     let text = "", final: Record<string, unknown> | undefined, outputBytes = 0;
     const append = async (delta: string): Promise<void> => {
@@ -477,7 +504,7 @@ export class CliModelClient {
       if (outputBytes > MAX_OUTPUT) throw new Error("CLI text exceeded its output envelope.");
       text += delta; if (!request.outputSchema) await waitFor(onDelta(delta), signal);
     };
-    for await (const line of lines(process.child.stdout, signal)) {
+    for await (const line of lines(process.child.stdout, signal, accelerated)) {
       let event: Record<string, unknown>; try { event = record(JSON.parse(line), "Claude Code event"); }
       catch { throw new Error("Claude Code returned invalid stream JSON. Update the installed official CLI."); }
       if (event.type === "stream_event") {
@@ -517,8 +544,9 @@ export class CliModelClient {
     }
     return { text, ...(safeText(final.session_id) ? { providerRequestId: safeText(final.session_id) } : {}), finishReason: "complete" };
   }
-  private async codexStream(process: OwnedProcess, request: CliModelClientRequest, onDelta: CliModelDeltaHandler, signal: AbortSignal): Promise<CliModelClientResult> {
-    const peer = new CodexPeer(process, signal); await peer.initialize();
+  private async codexStream(process: OwnedProcess, request: CliModelClientRequest, onDelta: CliModelDeltaHandler,
+    signal: AbortSignal, accelerated: boolean): Promise<CliModelClientResult> {
+    const peer = new CodexPeer(process, signal, accelerated); await peer.initialize();
     const threadResponse = await peer.request("thread/start", { model: request.model, modelProvider: "openai", cwd: resolve(this.options.workingDirectory),
       approvalPolicy: "never", sandbox: "read-only", ephemeral: true, allowProviderModelFallback: false, environments: [], selectedCapabilityRoots: [],
       config: { mcp_servers: {}, apps: { _default: { enabled: false } }, plugins: { _default: { enabled: false } } },

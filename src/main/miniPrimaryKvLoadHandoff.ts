@@ -34,6 +34,7 @@ export interface MiniPrimaryKvLoadDescriptor extends MiniConnectedLoadRequest {
   readonly contextTokens: number;
   readonly coldPageBudgetBytes: number;
   readonly primaryStoragePoolBytes: number;
+  readonly selectedStoragePolicySha256?: string;
   readonly mainPid: number;
   readonly mainSession: string;
   readonly ramEpoch: number;
@@ -145,10 +146,11 @@ export async function publishMiniPrimaryKvLoadHandoff(repository: BrainRepositor
 
   const review = await planner.requireSavedMiniPrimaryKvReview(plan);
   const { filesystemDeviceId, engineDirectoryInode, selectedRootSha256, nativeArchitectureSha256,
-    contextTokens, coldPageBudgetBytes, primaryStoragePoolBytes } = review;
+    contextTokens, coldPageBudgetBytes, primaryStoragePoolBytes, selectedStoragePolicySha256 } = review;
   if (review.brainId !== brainId || review.brainDirectory !== storageDirectory ||
       !FILE_NUMBER.test(filesystemDeviceId) || !FILE_NUMBER.test(engineDirectoryInode) || !SHA.test(selectedRootSha256) ||
-      !SHA.test(nativeArchitectureSha256) || !positive(contextTokens) || contextTokens < 8 || !positive(coldPageBudgetBytes) ||
+      !SHA.test(nativeArchitectureSha256) || selectedStoragePolicySha256 !== undefined && !SHA.test(selectedStoragePolicySha256) ||
+      !positive(contextTokens) || contextTokens < 8 || !positive(coldPageBudgetBytes) ||
       coldPageBudgetBytes % 4096 !== 0 || !positive(primaryStoragePoolBytes) || coldPageBudgetBytes > primaryStoragePoolBytes)
     throw new Error("Primary Mini KV Load does not match the exact repository owner and reviewed geometry.");
   const requireSource = () => {
@@ -158,7 +160,7 @@ export async function publishMiniPrimaryKvLoadHandoff(repository: BrainRepositor
       throw new Error("Primary Mini KV Load's selected Root or engine directory changed during review.");
   };
   const admission = runtimeRamAdmission(plan);
-  if (admission.autoIncrease || plan.context.evidence.acceleratorAvailable !== false ||
+  if (plan.context.evidence.acceleratorAvailable !== false ||
       plan.offload.modelSpillBytes !== 0 || plan.offload.pagedMemoryItems !== 0)
     throw new Error("Primary Mini KV Load needs its original CPU-only cold KV review.");
   if (pinned.mode !== admission.mode || pinned.maximum !== admission.maximumBytes || pinned.budget < admission.minimumBytes)
@@ -172,6 +174,7 @@ export async function publishMiniPrimaryKvLoadHandoff(repository: BrainRepositor
   if (spent.has(once)) throw new Error("This Primary Mini KV Load already published its one-shot handoff.");
   const descriptor: MiniPrimaryKvLoadDescriptor = { format: FORMAT, version: 1, ...request, filesystemDeviceId, engineDirectoryInode,
     selectedRootSha256, nativeArchitectureSha256, contextTokens, coldPageBudgetBytes, primaryStoragePoolBytes, mainPid, mainSession,
+    ...(selectedStoragePolicySha256 ? { selectedStoragePolicySha256 } : {}),
     ramEpoch: pinned.epoch, ramBudgetBytes: pinned.budget };
   const json = JSON.stringify(descriptor);
   if (Buffer.byteLength(json, "utf8") > 16 * 1024) throw new Error("Primary Mini KV Load handoff exceeds its bounded envelope.");

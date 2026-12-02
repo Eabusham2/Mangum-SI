@@ -189,7 +189,9 @@ def _objectives(brain, step, operation, promise, ids, vector, *, loss_scale=1.0,
         workspace_loss = promise.output(F.mse_loss(
             promise.output(F.normalize(whole, dim=-1)),
             promise.output(F.normalize(idea.detach(), dim=-1))))
-        decoded = brain.decoder(ids, memory_bias=reconstructed, labels=ids)
+        from .basic_shared_ttt import capture_window, finish_window
+        with capture_window(brain) as shared_write:
+            decoded = brain.decoder(ids, memory_bias=reconstructed, labels=ids)
         language = decoded["loss"]
         # The actual decoder forward also emits this named auxiliary head.
         # Its genuine zero adjoint drains that captured binding, without an
@@ -204,6 +206,7 @@ def _objectives(brain, step, operation, promise, ids, vector, *, loss_scale=1.0,
         backward = loss if loss_scale == 1 else promise.output(loss * float(loss_scale))
         backward.backward()  # Actual native adjoints and SAME flat128 derivative journal.
         if clip: step.clip_grad_norm(float(brain.config.grad_clip))
+        finish_window(brain, shared_write, decoded, ids)
     return measured
 
 

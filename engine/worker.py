@@ -42,6 +42,14 @@ if __name__ == "__main__" and sys.argv[1:] == ["--managed-memory-inventory"]:
     from managed_memory_inventory import main as managed_inventory_main
     raise SystemExit(managed_inventory_main())
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--windows-arm64-codec-probe"]:
+    from windows_arm64_installed_codec_probe import main as installed_codec_probe
+    raise SystemExit(installed_codec_probe(sys.argv[2:]))
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--windows-arm64-cuda-probe"]:
+    from windows_arm64_installed_cuda_probe import main as installed_cuda_probe
+    raise SystemExit(installed_cuda_probe(sys.argv[2:]))
+
 if __name__ == "__main__":
     # Policy modules that validate the real Worker class must not import a
     # second copy of the CLI entry module under another Python name.
@@ -5564,6 +5572,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         return result
 
     def learn_action_result(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        from omni_core.unlearning_action_result import AutomaticActionResultRefused
         brain_id = self._brain_id(params)
         if getattr(self.brains.get(brain_id), "_mini_connected_mount", None) is not None or "expectedRootSha256" in params:
             from omni_core.mini_connected_action_result import ConnectedMiniUnpairedActionResult, learn_connected_mini_action_result
@@ -5587,6 +5596,8 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     payload_json=params["payloadJson"], expected_root_sha=params["expectedRootSha256"], cancelled=self._request_cancel_check(request_id))
             except ConnectedMiniUnpairedActionResult as error:
                 raise RpcFault(-32061, str(error), {"connectedMiniUnpairedActionResult": True, "evidenceId": params["evidenceId"]}) from error
+            except AutomaticActionResultRefused as error:
+                raise RpcFault(-32062, str(error), error.rpc_data(params["evidenceId"])) from error
             except MiniConnectedPublicationUncertain as error:
                 raise RpcFault(-32020, str(error), {"reloadRequired": True}) from error
             except InterruptedError as error:
@@ -5615,8 +5626,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             self.notify("action-result-learning-progress", brain_id=brain.brain_id, job_id=params["evidenceId"],
                 progress=float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None,
                 message=message, data=metrics if metrics is not None else value)
+        from omni_core.ultra_inherited_imagination_observation import (InheritedArtifactLearningPreflightFailed,
+            inherited_artifact_learning_scope, retained_inherited_artifact_learning)
         try:
-            from omni_core.ultra_inherited_imagination_observation import inherited_artifact_learning_scope
             with self._outer_learning_scope(brain, params, request_id, "action-result-learning"), \
                     inherited_artifact_learning_scope(self, brain, params, request_id) as original:
                 if original is not None and original.result is not None:
@@ -5628,12 +5640,16 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                         merge_continuation=params.get("mergeContinuation"))
                 if original is not None: original.bind_result(result)
                 return result
-        except Exception:
-            from omni_core.ultra_inherited_imagination_observation import retained_inherited_artifact_learning
+        except InheritedArtifactLearningPreflightFailed as error:
+            # It never acquired artifact custody or started a source mutation.
+            raise error.original
+        except Exception as error:
             if retained_inherited_artifact_learning(self, brain, params) is not None:
                 # SAME actual Source beforeimage/Complete state/result. Generic
                 # unload would destroy its original-child/unknown Root fate.
                 raise
+            if isinstance(error, AutomaticActionResultRefused):
+                raise RpcFault(-32062, str(error), error.rpc_data(params["evidenceId"])) from error
             # Evidence learning is a real dataset transaction. Preserve its
             # last committed record cursor, but never keep a partially applied
             # uncommitted suffix warm for a retry. No external tool is called.
@@ -6342,12 +6358,15 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
             raise RpcFault(-32021, "Connected Mini parser Encode requires its original loaded native owner")
         brain, job_id, progress = self._job(params, request_id, "ingestion")
         try:
+            from omni_core.basic_ttt_memory import teaching_scope
             from omni_core.training_whole_operation import training_job
             # This actual app submission captures only an explicitly armed
             # current owner review. A saved job manifest cannot rearm it on
             # resume/restart, and an unarmed job remains ordinary by default.
             with self._outer_learning_scope(brain, params, request_id, "dataset-ingestion"), \
-                    training_job(brain, job_id, params):
+                    training_job(brain, job_id, params), \
+                    (teaching_scope(brain) if params.get("guidedBasicMemory") is True
+                     and params.get("policy", "encode") != "archive" and params.get("quarantine") is not True else nullcontext()):
                 result = native_activity_call(brain, brain.ingest,
                     path=str(params["path"]) if params.get("path") else None,
                     text=(
@@ -7566,25 +7585,28 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         return result
 
     def connected_mini_evolution(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
-        from omni_core.mini_connected_evolution import KINDS, propose_mini_connected_explicit_evolution
+        from omni_core.mini_connected_evolution import KINDS, propose_mini_connected_explicit_evolution, propose_mini_connected_practice
         from omni_core.mini_connected_layout import is_mini_connected_id
 
         fields = {"brainId", "storagePath", "jobId", "candidateKind", "texts", "epochs"}
         latent = params.get("latentReplay") is True
+        practice = params.get("practice") is True
         additions = sum(key in params for key in ("depthLayers", "expertCount", "routerNeurons"))
-        if (not fields <= set(params) <= fields | {"learningRate", "latentReplay", "retainedSources", "depthLayers", "expertCount", "routerNeurons"}
+        if (not fields <= set(params) <= fields | {"learningRate", "latentReplay", "practice", "retainedSources", "depthLayers", "expertCount", "routerNeurons"}
                 or not is_mini_connected_id(params.get("brainId")) or type(params.get("storagePath")) is not str
                 or "\0" in params["storagePath"] or not Path(params["storagePath"]).is_absolute()
                 or type(params.get("jobId")) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", params["jobId"])
-                or params.get("candidateKind") not in KINDS or type(params.get("texts")) is not list or bool(params["texts"]) == latent
+                or params.get("candidateKind") not in KINDS or type(params.get("texts")) is not list or bool(params["texts"]) == (latent or practice)
                 or "latentReplay" in params and not latent
                 or latent and ("learningRate" in params or "retainedSources" in params)
+                or "practice" in params and not practice
+                or practice and (latent or "retainedSources" in params or params["candidateKind"] != "neural" or params.get("epochs") != 1)
                 or additions != int(params.get("candidateKind") == "architecture")
                 or any(type(params[key]) is not int or not 0 < params[key] < (1 << 53)
                     for key in ("depthLayers", "expertCount", "routerNeurons") if key in params)
                 or "retainedSources" in params and (type(params["retainedSources"]) is not list or not params["retainedSources"])
                 or type(params.get("epochs")) is not int or not 0 < params["epochs"] < (1 << 53)):
-            raise RpcFault(-32602, "Connected Mini Evolution takes only its exact loaded owner and explicit text or latent replay source")
+            raise RpcFault(-32602, "Connected Mini Evolution takes only its exact loaded owner and explicit text, latent replay or whole-task practice source")
         brain = self._get(params, allow_load=False, allow_mini_connected=True)
         if getattr(brain, "_mini_connected_mount", None) is None or brain.brain_id.startswith("sidechat-"):
             raise RpcFault(-32021, "Connected Mini Evolution requires its original ready loaded owner")
@@ -7599,10 +7621,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         try:
             self._require_connected_mini_nap_quiet(brain.brain_id)
             progress(0., "Preparing the detached Connected Mini Evolution candidate")
-            result = propose_mini_connected_explicit_evolution(brain, job, params["candidateKind"], params["texts"], params["epochs"],
+            result = (propose_mini_connected_practice(brain, job, learning_rate=params.get("learningRate"),
+                cancelled=cancelled, progress=progress) if practice else propose_mini_connected_explicit_evolution(
+                brain, job, params["candidateKind"], params["texts"], params["epochs"],
                 learning_rate=params.get("learningRate"), latent_replay=latent, retained_sources=params.get("retainedSources"),
                 depth_layers=params.get("depthLayers"), expert_count=params.get("expertCount"), router_neurons=params.get("routerNeurons"),
-                cancelled=cancelled, progress=progress)
+                cancelled=cancelled, progress=progress))
         except (InterruptedError, CodecRuntimeCancelled, RpcFault) as error:
             if ((isinstance(error, RpcFault) and error.code != -32800) or not cancelled()
                     or getattr(error, "retirement_owner", None) is not None):
@@ -7695,6 +7719,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 )
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
+        if practice:
+            from omni_core.autonomous_practice import public_practice_evidence
+            result = public_practice_evidence(result)
         self._job_complete(brain, job_id, "neural-evolution-proposal", result)
         return result
 
@@ -7708,7 +7735,11 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         try:
             with self._outer_learning_scope(brain, params, request_id, "evolution-evaluation"), \
                     learning_phase(brain, "evolution-evaluation"):
-                return NeuralEvolutionManager(brain).evaluate(candidate_id, cancel_check=brain._learning_cancel_check)
+                result = NeuralEvolutionManager(brain).evaluate(candidate_id, cancel_check=brain._learning_cancel_check)
+            if "practiceHoldouts" in result:
+                from omni_core.autonomous_practice import public_practice_evidence
+                return public_practice_evidence(result)
+            return result
         except ValueError as error:
             raise RpcFault(-32602, str(error)) from error
 
@@ -7716,7 +7747,13 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         self, params: Dict[str, Any], request_id: Optional[str]
     ) -> Dict[str, Any]:
         del request_id
-        return NeuralEvolutionManager(self._get(params)).list()
+        result = NeuralEvolutionManager(self._get(params)).list()
+        if any(row.get("practiceRequested") is True for row in result["candidates"]):
+            from omni_core.autonomous_practice import public_practice_evidence
+            result["candidates"] = [
+                public_practice_evidence(row) if row.get("practiceRequested") is True else row
+                for row in result["candidates"]]
+        return result
 
     def evolution_promote(
         self, params: Dict[str, Any], request_id: Optional[str]
@@ -8467,7 +8504,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     from omni_core.unlearning_fence import reject_source
                     reject_source(loaded, turn_ids=tuple(value for value in (params.get("turnId"), params.get("streamId")) if isinstance(value, str) and value))
                 result = run_trusted_backend_request(
-                    self, method, params, correlated_id or None, execute_request,
+                    self, method, params, correlated_id or None, execute_request, acceleration_policy=acceleration_enabled(),
                 )
         except SourceCleanupRequired as error:
             raise RpcFault(-32021, str(error), error.data) from error
@@ -8563,8 +8600,12 @@ def _available_memory_bytes() -> Optional[int]:
 
 def main() -> int:
     from omni_core.jsonl_span_runtime import initialize_at_worker_startup
-    if (not _MINI_REBIND_STAGE_LAUNCH and initialize_at_worker_startup()
-            and getattr(sys, "frozen", False) is True and sys.version_info[:3] == (3, 11, 9)):
+    runtime_ready = not _MINI_REBIND_STAGE_LAUNCH and initialize_at_worker_startup()
+    metal_boundary_ready = False
+    if runtime_ready and sys.platform == "darwin":
+        from omni_core.standard_metal_decode_boundary import initialize_at_worker_startup as initialize_metal_boundary, live_decode_dispatch
+        metal_boundary_ready = initialize_metal_boundary()
+    if runtime_ready and getattr(sys, "frozen", False) is True and sys.version_info[:3] == (3, 11, 9):
         # Capture the optional receipt definitions on the stock worker, not
         # on the first image request after user code has had a chance to run.
         from omni_core import standard_image_source_read as _image_source_read  # noqa: F401
@@ -8579,14 +8620,20 @@ def main() -> int:
         if os.name == "nt"
         else getattr(signal, "SIGUSR1", None)
     )
+    def cooperative_cancel_handler(_signum, _frame):
+        worker.request_cooperative_cancel()
     if cooperative_signal is not None:
-        signal.signal(
-            cooperative_signal,
-            lambda _signum, _frame: worker.request_cooperative_cancel(),
-        )
+        signal.signal(cooperative_signal, cooperative_cancel_handler)
+    dispatch_scope = None
+    if metal_boundary_ready and worker.worker_role == "neural" and cooperative_signal is not None:
+        def dispatch_scope(request, reader):
+            method = (request.get("method") if isinstance(request, dict)
+                      and request.get("accelerationEnabled") is not False else None)
+            reporter = getattr(worker._device_reporter, "_thread", None)
+            return live_decode_dispatch(method, reader, reporter, cooperative_signal, cooperative_cancel_handler)
     try:
         serve_worker_stdio(worker, ProtocolLineReader(sys.stdin.buffer.fileno()), Worker._send,
-                           _available_memory_bytes, RpcFault)
+                           _available_memory_bytes, RpcFault, normal_dispatch_scope=dispatch_scope)
     finally:
         if worker.worker_role != _MINI_REBIND_STAGE_ROLE:
             worker._stop_device_reporting()

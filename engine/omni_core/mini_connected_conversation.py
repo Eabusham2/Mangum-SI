@@ -271,7 +271,8 @@ def _append_rows(destination, index, readers, descriptor, counts, payer, cancell
             db.execute("INSERT INTO mini_connected_conversation_sources VALUES(?,?,?,?,?,?,?,?)", value)
 
 
-def _adopt_checked_conversations(destination, descriptor, sources, proof, checked_head, require_current, payer, cancelled):
+def _adopt_checked_conversations(destination, descriptor, sources, proof, checked_head, require_current, payer, cancelled, *,
+                                 stage_extra=None):
     destination_path = _owned_file(destination.path.parent, destination.path.name).resolve()
     database_path = destination.connection.execute("PRAGMA database_list").fetchone()[2]
     if destination_path != Path(database_path).resolve() or destination_path.is_relative_to(proof):
@@ -306,6 +307,8 @@ def _adopt_checked_conversations(destination, descriptor, sources, proof, checke
         db.execute("BEGIN IMMEDIATE")
         try:
             _append_rows(destination, index, readers, descriptor, counts, payer, cancelled)
+            if stage_extra is not None:
+                stage_extra(db, readers)
             require_current()
             if _stamp(destination_path)[:2] != destination_stamp:
                 raise ValueError("Mini conversation destination changed ownership")
@@ -321,6 +324,8 @@ def _adopt_checked_conversations(destination, descriptor, sources, proof, checke
 
 def adopt_mini_connected_conversation(destination, architecture, stage, *, payer, cancelled=None):
     """Copy safe history into an actual target ledger; no execution/adoption authority."""
+    from .mini_connected_merge_app import stage_initial_mini_app_observations
+
     descriptor = validate_mini_connected_architecture(architecture)
     stage = Path(stage).absolute()
     if (type(destination) is not NeuralConversationLedger or type(payer) is not ResourcePolicy
@@ -346,7 +351,9 @@ def adopt_mini_connected_conversation(destination, architecture, stage, *, payer
                 require_snapshot_source_fence(region["sourceId"], root)
         _require_unchanged(proofs)
 
-    return _adopt_checked_conversations(destination, descriptor, sources, stage, checked_head, require_current, payer, cancelled)
+    return _adopt_checked_conversations(destination, descriptor, sources, stage, checked_head, require_current, payer, cancelled,
+        stage_extra=lambda db, readers: stage_initial_mini_app_observations(db, descriptor, stage, readers,
+            policy=payer, cancelled=cancelled))
 
 
 def adopt_nested_mini_connected_conversation(destination, plan, parents, *, payer, cancelled=None):

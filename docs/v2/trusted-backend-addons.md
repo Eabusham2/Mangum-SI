@@ -143,6 +143,30 @@ not automatically awaited or managed.
 objects. This is an internal engine surface: authors must follow the installed
 source rather than assume every engine attribute is a stable third-party API.
 
+### Optional lossless local adapters
+
+An enabled trusted module can opt in to the installation's Acceleration
+setting when it calls its own local adapter. Use the unchanged ordinary
+callback as the first argument and supply an accelerated callback only after
+its current runtime/device is qualified to produce the same output and effects.
+
+```python
+result = ctx.run_lossless_adapter(
+    run_ordinary,
+    run_qualified_fast if supported else None,
+    acknowledge_exact_output=True,
+)
+```
+
+The exact neural request's host-owned setting selects one callback. Off or an
+absent qualified callback uses the ordinary path; a nested request cannot turn
+an enclosing Off back On. Errors (including Stop) are not replayed. Old modules
+that do not call this method are unchanged. The explicit acknowledgment is the
+adapter author's contract, not proof of parity or speed. Omni does not launch a
+new provider, grant process/network access, or add a request flag to externally
+owned services through this API. The normal trusted module enablement,
+resource, cancellation, and cleanup requirements still apply.
+
 ### Scoped patches and wrappers
 
 `ctx.patch(target, name, value)` replaces an attribute or dictionary key and

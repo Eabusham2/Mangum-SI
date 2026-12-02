@@ -44,7 +44,8 @@ async function fixture() {
     await onDelta("complete"); return { text: "advice complete", providerRequestId: "provider-one", finishReason: "stop" };
   }) };
   const service = new ExternalAdviceService(client, secretStore, { deviceDirectory: join(root, "device"), brainRoot: () => brainRoot,
-    authority: async (_brainId, channel) => ({ ...grants[channel] }), selectContext, admitWrite: async () => undefined });
+    authority: async (_brainId, channel) => ({ ...grants[channel] }), selectContext, admitWrite: async () => undefined,
+    admitDeviceWrite: async () => undefined });
   return { root, brainRoot, service, secrets, secretStore, grants, credential, selectContext, client, requests,
     setBlock(value: boolean) { block = value; }, setMutateAuthority(value: boolean) { mutateAuthority = value; },
     setEchoedSecret(value: string | undefined) { echoedSecret = value; } };
@@ -59,6 +60,39 @@ async function enable(f: Awaited<ReturnType<typeof fixture>>, channel: ExternalA
 }
 
 describe("persistent per-brain external advice", () => {
+  it("does not reuse a removed key's revision after Studio restarts", async () => {
+    const f = await fixture();
+    const readKey = async (service: ExternalAdviceService) =>
+      (await service.credentialStatus(true)).find(row => row.provider === "openai")!;
+    await f.service.saveCredential({ provider: "openai", credential: f.credential });
+    const first = await readKey(f.service);
+    await f.service.removeCredential("openai");
+    f.service.close();
+    const restarted = new ExternalAdviceService(f.client, f.secretStore, { deviceDirectory: join(f.root, "device"),
+      brainRoot: () => f.brainRoot, authority: async (_brainId, channel) => ({ ...f.grants[channel] }),
+      selectContext: f.selectContext, admitDeviceWrite: async () => undefined });
+    try {
+      await restarted.saveCredential({ provider: "openai", credential: "replacement-after-restart" });
+      await expect(restarted.removeCredential("openai", undefined, { revision: first.revision, assertCurrent: () => {} }))
+        .rejects.toThrow("changed during review");
+      expect((await readKey(restarted)).configured).toBe(true);
+      expect([...f.secrets.values()]).toEqual(["replacement-after-restart"]);
+    } finally { restarted.close(); }
+  });
+
+  it("retires a staged key when companion authority is lost at publish", async () => {
+    const f = await fixture();
+    await f.service.saveCredential({ provider: "openai", credential: f.credential });
+    let checks = 0;
+    await expect(f.service.saveCredential({ provider: "openai", credential: "synthetic-pending-key" }, {
+      revision: 1,
+      assertCurrent: () => { if (++checks === 2) throw new Error("pairing was revoked"); }
+    })).rejects.toThrow("pairing was revoked");
+    expect([...f.secrets.values()]).toEqual([f.credential]);
+    expect((await f.service.credentialStatus()).find(row => row.provider === "openai")).toMatchObject({ configured: true, revision: 1 });
+    expect(f.requests).toEqual([]);
+  });
+
   it("retains Groq advisory history with device-only keys and cross-delta secret redaction", async () => {
     const f = await fixture(), key = "gsk_service_fixture_123456";
     await f.service.saveCredential({ provider: "groq", credential: key });

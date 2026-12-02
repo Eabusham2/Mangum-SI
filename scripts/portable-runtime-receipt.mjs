@@ -31,11 +31,14 @@ async function peArchitecture(path) {
     const value = header.readUInt16LE(4); if (value === 0x8664) return "x64"; if (value === 0xaa64) return "arm64"; throw new Error("Unsupported portable Windows architecture.");
   } finally { await handle.close(); }
 }
-export async function writeWindowsPortableRuntimeReceipt({ directory, architecture, version, sourceCommit = null }) {
+export async function writeWindowsPortableRuntimeReceipt({ directory, architecture, version, sourceCommit = null, expectedWorkerArchitecture }) {
   if (!["x64", "arm64"].includes(architecture) || !/^\d+\.\d+\.\d+$/.test(version) || sourceCommit !== null && !/^[a-f0-9]{40}$/.test(sourceCommit)) throw new Error("Invalid portable runtime build identity.");
   const desktop = await peArchitecture(join(directory, "Omni AGI Studio.exe"));
   if (desktop !== architecture) throw new Error("Portable runtime desktop architecture differs from its package.");
   const workerArchitecture = await peArchitecture(join(directory, "resources", "engine-runtime", "omni-engine.exe"));
+  if (expectedWorkerArchitecture !== undefined && workerArchitecture !== expectedWorkerArchitecture) {
+    throw new Error(`Windows package expected ${expectedWorkerArchitecture} worker but found ${workerArchitecture}.`);
+  }
   const path = join(directory, "resources", "app.asar"), info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("Portable runtime requires a regular packaged app.asar.");
   if (verifyCompiledPortableProtocol(path).version !== version) throw new Error("Packaged portable main version differs from the package build.");

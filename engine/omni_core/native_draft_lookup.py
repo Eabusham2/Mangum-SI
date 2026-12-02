@@ -10,8 +10,10 @@ does not import its index, cross-request Recall, or sampler.
 from array import array
 import gc
 import sys
+from threading import Lock
 from types import BuiltinFunctionType
 
+from .acceleration import acceleration_enabled
 from .utf8_text_boundary import Utf8TextBoundary
 
 
@@ -45,27 +47,51 @@ def _packed_copy_lookup():
     if (sys.platform != "darwin" or sys.implementation.name != "cpython"
             or sys.version_info[:3] != (3, 11, 9)):
         return None
+    from .execution_compatibility import _darwin_hardware_value
+    if _darwin_hardware_value("machdep.cpu.brand_string") != "Apple M1":
+        return None
     try:
         from . import _native_draft_copy
     except ImportError:
         return None
-    from .execution_compatibility import _darwin_hardware_value
     abi = getattr(_native_draft_copy, "ABI", None)
     lookup = getattr(_native_draft_copy, "lookup", None)
-    if (_darwin_hardware_value("machdep.cpu.brand_string") == "Apple M1"
-            and type(abi) is int and abi == 1 and type(lookup) is BuiltinFunctionType
+    if (type(abi) is int and abi == 1 and type(lookup) is BuiltinFunctionType
             and lookup.__self__ is _native_draft_copy):
         return lookup
     return None
 
 
-_PACKED_COPY = _packed_copy_lookup()
+_PACKED_COPY = None
 _PACKED_DEPTHS = None
-if _PACKED_COPY is not None:
-    from .trusted_backend_extensions import ordinary_native_observers_qualified as _COPY_OBSERVERS_QUALIFIED
-    _depths = getattr(_PACKED_COPY.__self__, "lookup_depths", None)
-    if type(_depths) is BuiltinFunctionType and _depths.__self__ is _PACKED_COPY.__self__:
-        _PACKED_DEPTHS = _depths
+_PACKED_READY = False
+_PACKED_LOCK = Lock()
+_COPY_OBSERVERS_QUALIFIED = lambda: False
+
+
+def _initialize_packed_copy():
+    global _PACKED_COPY, _PACKED_DEPTHS, _PACKED_READY, _COPY_OBSERVERS_QUALIFIED
+    if not acceleration_enabled() or _PACKED_READY:
+        return
+    with _PACKED_LOCK:
+        if _PACKED_READY: return
+        lookup = _packed_copy_lookup()
+        if lookup is not None:
+            from .trusted_backend_extensions import ordinary_native_observers_qualified
+            depths = getattr(lookup.__self__, "lookup_depths", None)
+            _COPY_OBSERVERS_QUALIFIED = ordinary_native_observers_qualified
+            if type(depths) is BuiltinFunctionType and depths.__self__ is lookup.__self__:
+                _PACKED_DEPTHS = depths
+            _PACKED_COPY = lookup
+        _PACKED_READY = True
+
+
+def _native_lookup_shape(tokens, vocabulary):
+    return (type(vocabulary) is int and vocabulary == 261 and type(tokens) is tuple and 3 <= len(tokens) <= MAX_WINDOW
+        and NATIVE_VOCABULARY == 261 and NGRAM_CONTEXT == 4 and MIN_COPY_SUFFIX == 2
+        and MAX_WINDOW == 1024 and MAX_DEPTH == 8
+        and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
+        and _TEXT_PROFILE() is None and _TEXT_TRACE() is None and not gc.callbacks)
 
 
 def _reverse_z(tokens):
@@ -145,15 +171,12 @@ def lookup_competitors(tokens, *, vocabulary, depth, eos_id=2):
     breaks ties and supplies its continuation. Truncate a proposal at its
     first EOS and deduplicate identical paths, never target/cache receipts.
     """
-    if type(vocabulary) is not int or vocabulary != NATIVE_VOCABULARY or not _FIXED_WIDTH:
+    if not acceleration_enabled() or type(vocabulary) is not int or vocabulary != NATIVE_VOCABULARY or not _FIXED_WIDTH:
         return _reference(tokens, vocabulary=vocabulary, depth=depth, eos_id=eos_id)
-    if (_PACKED_COPY is not None and type(tokens) is tuple and 3 <= len(tokens) <= MAX_WINDOW
-            and NATIVE_VOCABULARY == 261 and NGRAM_CONTEXT == 4 and MIN_COPY_SUFFIX == 2
-            and MAX_WINDOW == 1024 and MAX_DEPTH == 8
-            and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
-            and _TEXT_PROFILE() is None and _TEXT_TRACE() is None and not gc.callbacks
-            and _COPY_OBSERVERS_QUALIFIED()):
-        return _PACKED_COPY(tokens, depth, eos_id)
+    if (not _PACKED_READY or _PACKED_COPY is not None) and _native_lookup_shape(tokens, vocabulary):
+        _initialize_packed_copy()
+        if _PACKED_COPY is not None and _COPY_OBSERVERS_QUALIFIED():
+            return _PACKED_COPY(tokens, depth, eos_id)
     if (type(tokens) is not tuple or not 3 <= len(tokens) <= MAX_WINDOW
             or type(depth) is not int or not 1 <= depth <= MAX_DEPTH
             or type(eos_id) is not int or not 0 <= eos_id < vocabulary
@@ -227,14 +250,11 @@ def lookup_competitors_by_depth(tokens, *, vocabulary, max_depth, eos_id=2):
     """Reuse one authorized source walk; each depth keeps its own copy cutoff."""
     if type(max_depth) is not int or not 1 <= max_depth <= MAX_DEPTH:
         return ()
-    if (_PACKED_DEPTHS is not None and max_depth >= 2 and type(vocabulary) is int and vocabulary == 261
-            and type(tokens) is tuple and 3 <= len(tokens) <= MAX_WINDOW
-            and NATIVE_VOCABULARY == 261 and NGRAM_CONTEXT == 4 and MIN_COPY_SUFFIX == 2
-            and MAX_WINDOW == 1024 and MAX_DEPTH == 8
-            and sys.getprofile is _TEXT_PROFILE and sys.gettrace is _TEXT_TRACE
-            and _TEXT_PROFILE() is None and _TEXT_TRACE() is None and not gc.callbacks
-            and _COPY_OBSERVERS_QUALIFIED()):
-        return _PACKED_DEPTHS(tokens, max_depth, eos_id) or ((),) * max_depth
+    if (acceleration_enabled() and max_depth >= 2 and (not _PACKED_READY or _PACKED_DEPTHS is not None)
+            and _native_lookup_shape(tokens, vocabulary)):
+        _initialize_packed_copy()
+        if _PACKED_DEPTHS is not None and _COPY_OBSERVERS_QUALIFIED():
+            return _PACKED_DEPTHS(tokens, max_depth, eos_id) or ((),) * max_depth
     return tuple(lookup_competitors(tokens, vocabulary=vocabulary, depth=depth, eos_id=eos_id)
                  for depth in range(1, max_depth + 1))
 

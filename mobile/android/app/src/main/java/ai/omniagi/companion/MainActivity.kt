@@ -26,6 +26,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -41,6 +42,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -78,6 +80,7 @@ class MainActivity : Activity() {
     private var approvedVoiceStart: ApprovedVoiceStart? = null
     private var voiceCheckEpoch = 0L
     private var nextVoiceCheck: Runnable? = null
+    private val onDeviceSpeechSetup by lazy { OnDeviceSpeechSetup(this) }
     private val voice = VoiceConversation { stage, notice ->
         if (stage == VoiceConversation.Stage.IDLE) endVoiceChecks()
         showVoiceNotice(notice ?: when (stage) {
@@ -117,6 +120,7 @@ class MainActivity : Activity() {
     private lateinit var liveObservationButton: Button
     private lateinit var liveObservationStatus: TextView
     private lateinit var voiceConversationButton: Button
+    private lateinit var onDeviceSpeechSetupButton: Button
     private lateinit var interruptVoicePlaybackButton: Button
     private lateinit var voiceConversationStatus: TextView
     private lateinit var importBackupButton: Button
@@ -146,6 +150,8 @@ class MainActivity : Activity() {
     private var loadedBrainId: String? = null
     private var chatActive = false
     private var checkingResume = false
+    private var resumeReviewGeneration = 0L
+    private var resumeReviewDialog: AlertDialog? = null
     private var bestWork: ChatFrame.BestWork? = null
     private var branchIndices: List<Int> = emptyList()
     private var steeringBestWork = false
@@ -163,11 +169,25 @@ class MainActivity : Activity() {
     private var evolutionRequestId = 0L
     private var agentRequestId = 0L
     private var brainSettingsRequestId = 0L
+    private var resourceSettingsRequestId = 0L
+    private var acceleratorSettingsRequestId = 0L
     private var galleryEpoch = 0L
     private var checkingMap = false
     private var pausingTurn = false
     private var warmingTurnId: String? = null
     private var mapDialog: android.app.AlertDialog? = null
+    private var savedMapGraphZoom = BrainMapViewportState.DEFAULT_ZOOM
+    private class RouterWatch(val dialog: android.app.AlertDialog, val note: TextView) {
+        var captureId: String? = null
+        var sequence = 0L
+        var frames = emptyList<MobileRouterActivityFrame>()
+        var contactSequence = 0L
+        var contactEvents = emptyList<MobileRouterTransmission>()
+        var contactWindow: MobileRouterContactWindow? = null
+        var contactDirection: String? = null
+    }
+    private var routerWatch: RouterWatch? = null
+    private var routerRangeDialog: AlertDialog? = null
     private var uploadingTaskFile = false
     private var copyingBackup = false
     private var buildingOnHost = false
@@ -233,6 +253,7 @@ class MainActivity : Activity() {
         liveObservationButton = findViewById(R.id.liveObservationButton)
         liveObservationStatus = findViewById(R.id.liveObservationStatus)
         voiceConversationButton = findViewById(R.id.voiceConversationButton)
+        onDeviceSpeechSetupButton = findViewById(R.id.onDeviceSpeechSetupButton)
         interruptVoicePlaybackButton = findViewById(R.id.interruptVoicePlaybackButton)
         voiceConversationStatus = findViewById(R.id.voiceConversationStatus)
         importBackupButton = findViewById(R.id.importBackupButton)
@@ -291,6 +312,7 @@ class MainActivity : Activity() {
         voiceConversationButton.setOnClickListener {
             if (voice.isBusy) stopVoiceByUser() else chooseVoice()
         }
+        onDeviceSpeechSetupButton.setOnClickListener { setupOnDeviceSpeech() }
         interruptVoicePlaybackButton.setOnClickListener { voice.interruptPlayback() }
         importBackupButton.setOnClickListener { chooseBackupImport() }
         buildOnHostButton.setOnClickListener { showBuildOnHost() }
@@ -318,6 +340,7 @@ class MainActivity : Activity() {
                     return
                 }
                 if (selectedBrain?.id != brain.id) {
+                    resetResumeReview()
                     stopLiveObservation()
                     stopVoiceAudio()
                     showVoiceNotice(null)
@@ -498,7 +521,7 @@ class MainActivity : Activity() {
 
     private fun updateActivityControls() {
         brainSpinner.isEnabled = !chatActive && !learningActive && queuedMessages.isEmpty() && draftTaskFiles.isEmpty()
-        sendButton.isEnabled = !historyLoading && !uploadingTaskFile && selectedBrain?.readiness == "ready" && client != null
+        sendButton.isEnabled = !historyLoading && !uploadingTaskFile && !checkingResume && selectedBrain?.readiness == "ready" && client != null
         sendButton.text = if (chatActive) "Queue" else "Send"
         resumeButton.isEnabled = !historyLoading && !chatActive && !checkingResume && !learningActive &&
             selectedBrain?.readiness == "ready" && client != null
@@ -525,6 +548,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendOrQueue() {
+        if (checkingResume) return
         if (uploadingTaskFile) return
         val text = messageInput.text.toString().trim()
         val brain = selectedBrain ?: return
@@ -549,22 +573,69 @@ class MainActivity : Activity() {
         val brain = selectedBrain ?: return
         if (chatActive || checkingResume || learningActive || historyLoading || brain.readiness != "ready") return
         stopVoiceAudio()
+        val generation = ++resumeReviewGeneration
         checkingResume = true
         updateActivityControls()
         executor.execute {
             val result = runCatching { gateway.savedTurn(brain.id) }
             main.post {
-                if (client !== gateway) return@post
+                if (client !== gateway || generation != resumeReviewGeneration) return@post
                 checkingResume = false
                 updateActivityControls()
-                if (selectedBrain?.id != brain.id || chatActive || learningActive) return@post
-                result.fold(onSuccess = { saved ->
-                    if (saved == null) setStatus("No detached saved reply is ready to resume.") else startChat("", saved)
+                if (!resumed || selectedBrain?.id != brain.id || chatActive || learningActive) return@post
+                result.fold(onSuccess = { inspection ->
+                    when (inspection) {
+                        SavedTurnInspection.None -> setStatus("No detached saved reply is ready to resume.")
+                        is SavedTurnInspection.Ready -> startChat("", inspection.saved)
+                        is SavedTurnInspection.FileReview -> showResumeFileReview(gateway, brain.id, inspection)
+                    }
                 }, onFailure = { error ->
                     setStatus(if (error is Exception) friendlyError(error) else "The saved reply could not be checked.")
                 })
             }
         }
+    }
+
+    private fun showResumeFileReview(gateway: OmniGatewayClient, brainId: String, review: SavedTurnInspection.FileReview) {
+        val count = review.fileCount
+        val dialog = AlertDialog.Builder(this).setTitle("Request retained-file review?")
+            .setMessage("Studio must review $count retained ${if (count == 1) "file" else "files"} for this reply. Asking won't start the reply.")
+            .setNegativeButton("Not now", null)
+            .setPositiveButton("Ask Studio to review") { _, _ -> requestResumeFileReview(gateway, brainId, review.id) }
+            .create()
+        resumeReviewDialog = dialog
+        dialog.setOnDismissListener { if (resumeReviewDialog === dialog) resumeReviewDialog = null }
+        dialog.show()
+    }
+
+    private fun requestResumeFileReview(gateway: OmniGatewayClient, brainId: String, reviewId: String) {
+        if (!resumed || client !== gateway || selectedBrain?.id != brainId || checkingResume || chatActive || learningActive) return
+        val generation = ++resumeReviewGeneration
+        checkingResume = true
+        updateActivityControls()
+        setStatus("Waiting for the retained-file review in Studio…")
+        executor.execute {
+            val result = runCatching { gateway.requestSavedTurnFileReview(brainId, reviewId) }
+            main.post {
+                if (client !== gateway || generation != resumeReviewGeneration || selectedBrain?.id != brainId) return@post
+                checkingResume = false
+                updateActivityControls()
+                result.fold(onSuccess = { approved ->
+                    setStatus(if (approved) "Studio approved the retained files. Choose Resume saved reply to continue."
+                        else "Studio did not approve the retained files. The saved reply is still paused.")
+                }, onFailure = { error ->
+                    setStatus(if (error is Exception) friendlyError(error) else "The saved-file review could not be confirmed.")
+                })
+            }
+        }
+    }
+
+    private fun resetResumeReview() {
+        resumeReviewGeneration++
+        client?.disconnectSavedFileReviews()
+        resumeReviewDialog?.dismiss()
+        resumeReviewDialog = null
+        checkingResume = false
     }
 
     private fun startChat(text: String, resuming: SavedTurnResume? = null, voiceTicket: Long? = null) {
@@ -681,7 +752,8 @@ class MainActivity : Activity() {
                 if (frame.generationEnd in setOf("native-stop", "stopped", "cancelled")) stopAcknowledged = true
             }
             is ChatFrame.Failure -> {
-                stopVoiceAudio("Voice stopped without a completed reply. Check chat before restarting.")
+                if (turnOutcome != "stopped" || voiceTurn?.let { voice.hasPendingInterruption(it.ticket) } != true)
+                    stopVoiceAudio("Voice stopped without a completed reply. Check chat before restarting.")
                 setStatus(frame.message)
                 if (currentBrainText.isEmpty()) currentBrainBubble?.text = if (frame.cancelled) "Stopped." else frame.message
             }
@@ -714,12 +786,205 @@ class MainActivity : Activity() {
     }
 
     private fun resetBrainMap() {
+        routerRangeDialog?.dismiss()
+        routerWatch?.dialog?.dismiss()
         mapDialog?.dismiss()
         mapDialog = null
         checkingMap = false
     }
 
-    private fun openBrainMap(regionId: String? = null, cursor: String? = null) {
+    private fun chooseRouterActivityRange() {
+        val gateway = client ?: return
+        val brainId = selectedBrain?.takeIf { it.readiness == "ready" }?.id ?: return
+        if (!resumed || routerRangeDialog != null || routerWatch != null) return
+        val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+        fun field(label: String, initial: String) = EditText(this).apply {
+            hint = label; contentDescription = label; inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true); setText(initial)
+            form.addView(TextView(this@MainActivity).apply { text = label }); form.addView(this)
+        }
+        val start = field("First router channel", "0")
+        val count = field("Number of channels", "16")
+        val contacts = android.widget.CheckBox(this).apply { text = "Observe contact transmissions"; form.addView(this) }
+        val offset = EditText(this).apply {
+            hint = "Contact offset"; contentDescription = hint; inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true); setText("0"); visibility = View.GONE
+            form.addView(this)
+        }
+        val contactCount = EditText(this).apply {
+            hint = "Number of contacts"; contentDescription = hint; inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true); setText("16"); visibility = View.GONE
+            form.addView(this)
+        }
+        contacts.setOnCheckedChangeListener { _, checked ->
+            val visibility = if (checked) View.VISIBLE else View.GONE
+            offset.visibility = visibility; contactCount.visibility = visibility
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Live router activity")
+            .setView(form).setNegativeButton("Cancel", null).setPositiveButton("Watch", null).create()
+        routerRangeDialog = dialog
+        dialog.setOnDismissListener { if (routerRangeDialog === dialog) routerRangeDialog = null }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (!resumed || client !== gateway || selectedBrain?.id != brainId || routerRangeDialog !== dialog) {
+                dialog.dismiss(); return@setOnClickListener
+            }
+            val first = start.text.toString().toIntOrNull()
+            val width = count.text.toString().toIntOrNull()
+            if (width == null || width !in 1..64) { count.error = "Enter 1–64 channels"; return@setOnClickListener }
+            if (first == null || first !in 0..(Int.MAX_VALUE - width)) { start.error = "Enter a valid first channel"; return@setOnClickListener }
+            val contactOffset = if (contacts.isChecked) offset.text.toString().toIntOrNull() else null
+            if (contacts.isChecked && (contactOffset == null || contactOffset !in 0..65535)) {
+                offset.error = "Enter a valid contact offset"; return@setOnClickListener
+            }
+            val contactPageSize = if (contacts.isChecked) contactCount.text.toString().toIntOrNull() else null
+            if (contacts.isChecked && (contactPageSize == null || contactPageSize !in 1..128)) {
+                contactCount.error = "Enter 1–128 contacts"; return@setOnClickListener
+            }
+            dialog.dismiss()
+            watchRouterActivity(first, width, contactOffset, contactPageSize)
+        }
+    }
+
+    private fun watchRouterActivity(firstChannel: Int, channelCount: Int, contactOffset: Int?, contactPageSize: Int?) {
+        val gateway = client ?: return
+        val brainId = selectedBrain?.takeIf { it.readiness == "ready" }?.id ?: return
+        if (!resumed || routerWatch != null) return
+        val content = TextView(this).apply {
+            text = "Waiting for Studio’s router observer…"
+            setPadding(32, 24, 32, 20)
+        }
+        val previousContacts = Button(this).apply { text = "Previous contacts"; isEnabled = false }
+        val nextContacts = Button(this).apply { text = "Next contacts"; isEnabled = false }
+        val liveGraph = MapGraphPresentation(BrainMapViewportState.DEFAULT_ZOOM)
+        val contactControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            addView(previousContacts)
+            addView(nextContacts)
+        }
+        val dialog = android.app.AlertDialog.Builder(this).setTitle("Live router activity").setView(ScrollView(this).apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(contactControls)
+                addView(liveGraph.view)
+                addView(content)
+            })
+        }).setNegativeButton("Stop watching", null).create()
+        val watch = RouterWatch(dialog, content)
+        var graphKey: Pair<MobileRouterActivityFrame?, List<MobileRouterTransmission>>? = null
+        var selectedChannel: String? = null
+        routerWatch = watch
+        fun retire(captureId: String?) {
+            if (captureId != null) executor.execute { runCatching { gateway.stopRouterActivity(brainId, captureId) } }
+        }
+        fun current() = routerWatch === watch && resumed && client === gateway && selectedBrain?.id == brainId
+        fun select(direction: String) {
+            if (!current() || watch.captureId == null || watch.contactDirection != null) return
+            watch.contactDirection = direction
+            previousContacts.isEnabled = false; nextContacts.isEnabled = false
+        }
+        previousContacts.setOnClickListener { select("previous") }
+        nextContacts.setOnClickListener { select("next") }
+        dialog.setOnDismissListener {
+            if (routerWatch === watch) { routerWatch = null; retire(watch.captureId) }
+        }
+        fun poll() {
+            if (!current()) return
+            val expectedId = watch.captureId
+            val direction = watch.contactDirection
+            executor.execute {
+                val result = runCatching { gateway.readRouterActivity(brainId, expectedId, firstChannel, channelCount, contactOffset, contactPageSize, direction) }
+                main.post {
+                    val page = result.getOrNull()
+                    if (!current()) {
+                        if (expectedId == null) retire(page?.captureId)
+                        return@post
+                    }
+                    if (page == null) {
+                        liveGraph.showGraph(null)
+                        contactControls.visibility = View.GONE
+                        watch.note.text = (result.exceptionOrNull() as? Exception)?.let(::friendlyError) ?: "Router activity is unavailable."
+                        retire(watch.captureId); watch.captureId = null
+                        return@post
+                    }
+                    watch.captureId = page.captureId
+                    if (direction != null) watch.contactDirection = null
+                    val fresh = page.frames.filter { it.sequence > watch.sequence }.distinctBy { it.sequence }.sortedByDescending { it.sequence }
+                    watch.sequence = maxOf(watch.sequence, fresh.firstOrNull()?.sequence ?: 0)
+                    watch.frames = (fresh + watch.frames).take(8)
+                    val heading = if (page.active) {
+                        "Recorded LIF channels ${page.channelStart}–${page.channelStart + page.channelCount - 1}. " +
+                            (if (watch.frames.isEmpty()) "No frames recorded yet." else "Showing recorded LIF frames.") +
+                            (if (page.droppedFrames > 0) " Some frames were dropped." else "")
+                    } else page.reason ?: "Live router activity is unavailable or has ended."
+                    val format = java.text.DateFormat.getTimeInstance()
+                    val rows = watch.frames.map { frame ->
+                        val time = format.format(java.util.Date((frame.observedAtUnix * 1000).toLong()))
+                        val channels = frame.firedChannels.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "none"
+                        "$time · Fired channels: $channels"
+                    }
+                    val contactRows = page.transmissions?.let { recorded ->
+                        val window = recorded.window
+                        if (watch.contactWindow?.offset != window?.offset) {
+                            watch.contactEvents = emptyList(); watch.contactSequence = 0
+                        }
+                        watch.contactWindow = window
+                        contactControls.visibility = if (page.active && window != null) View.VISIBLE else View.GONE
+                        previousContacts.isEnabled = watch.contactDirection == null && window?.hasPrevious == true
+                        nextContacts.isEnabled = watch.contactDirection == null && window?.hasNext == true
+                        val freshContacts = recorded.events.filter { it.sequence > watch.contactSequence }
+                            .distinctBy { it.sequence }.sortedByDescending { it.sequence }
+                        watch.contactSequence = maxOf(watch.contactSequence, freshContacts.firstOrNull()?.sequence ?: 0)
+                        watch.contactEvents = (freshContacts + watch.contactEvents).take(8)
+                        val caption = if (recorded.available) {
+                            (if (watch.contactEvents.isEmpty()) "No contact transmissions recorded yet." else "Recorded contact contributions, not target firing.") +
+                                (if (recorded.dropped > 0) " Some events were dropped." else "")
+                        } else "Contact observation is unavailable."
+                        val range = window?.let { if (it.count == 0) "No contacts in this window (${it.total} total)."
+                            else "Contacts ${it.offset + 1}–${it.offset + it.count} of ${it.total}" }
+                        listOfNotNull(range, caption) + watch.contactEvents.map {
+                            "${it.sourceChannel} → ${it.targetChannel} · ${it.classification} · Contribution: ${it.contribution}"
+                        }
+                    }.orEmpty()
+                    if (!page.active || page.transmissions?.window == null) contactControls.visibility = View.GONE
+                    val observation = watch.frames.firstOrNull() to watch.contactEvents
+                    if (!page.active || graphKey != observation) {
+                        graphKey = observation
+                        val latest = observation.first
+                        val fired = latest?.firedChannels.orEmpty().toSet()
+                        val events = observation.second
+                        val channels = (fired + events.flatMap { listOf(it.sourceChannel, it.targetChannel) }).sorted()
+                        val rendered = if (page.active && channels.isNotEmpty()) {
+                            val nodes = channels.map { channel ->
+                                val spike = channel in fired
+                                MobileBrainMapGraph.Node(channel.toString(), "Channel $channel", null,
+                                    if (latest == null) "No firing frame recorded yet."
+                                    else (if (spike) "Fired" else "Did not fire") + " in the latest recorded frame.", spike)
+                            }
+                            val edges = events.map { MobileBrainMapGraph.Edge(it.sourceChannel.toString(), it.targetChannel.toString(),
+                                "contact", it.sequence.toString()) }
+                            val records = events.map { MobileBrainMapRecord(it.sequence.toString(), "transmission",
+                                "Channel ${it.sourceChannel} → Channel ${it.targetChannel}", "${it.classification} · Contribution: ${it.contribution}") }
+                            mapGraphPanel(records, MobileBrainMapGraph("live-router", nodes, edges),
+                                ::current, { _, _ -> }, selectedChannel) { selectedChannel = it }
+                        } else null
+                        liveGraph.showGraph(rendered)
+                    }
+                    watch.note.text = (listOf(heading) + rows + contactRows).joinToString("\n")
+                    if (page.active) main.postDelayed({ poll() }, 1100)
+                    else { retire(watch.captureId); watch.captureId = null }
+                }
+            }
+        }
+        dialog.show()
+        liveGraph.bindDialog(dialog)
+        poll()
+    }
+
+    private fun openBrainMap(regionId: String? = null, cursor: String? = null, view: String? = null,
+        moduleId: String? = null, row: Int? = null, ownerId: String? = null, subjectId: String? = null,
+        currentGraph: AlertDialog? = null) {
         val gateway = client ?: return
         val brainId = selectedBrain?.takeIf { it.readiness == "ready" }?.id ?: return
         if (checkingMap) return
@@ -727,18 +992,28 @@ class MainActivity : Activity() {
         updateActivityControls()
         executor.execute {
             try {
-                val page = gateway.brainMap(brainId, regionId, cursor)
+                val page = gateway.brainMap(brainId, regionId, cursor, view, moduleId, row, ownerId, subjectId)
                 main.post {
                     if (client !== gateway || selectedBrain?.id != brainId) return@post
                     checkingMap = false
                     updateActivityControls()
-                    showBrainMap(page)
+                    if (currentGraph != null) {
+                        if (mapDialog !== currentGraph || !currentGraph.isShowing) return@post
+                        currentGraph.dismiss()
+                        val graph = page.graph
+                        if (graph != null && graph.nodes.isNotEmpty()) showSavedMapGraph(page, graph)
+                        else showBrainMap(page)
+                    } else showBrainMap(page)
                 }
             } catch (error: Exception) {
                 main.post {
                     if (client !== gateway || selectedBrain?.id != brainId) return@post
                     checkingMap = false
                     setStatus(friendlyError(error))
+                    if (currentGraph?.isShowing == true) {
+                        if ((error as? GatewayException)?.status == 401) currentGraph.dismiss()
+                        else android.widget.Toast.makeText(this, friendlyError(error), android.widget.Toast.LENGTH_LONG).show()
+                    }
                     updateActivityControls()
                 }
             }
@@ -746,21 +1021,346 @@ class MainActivity : Activity() {
     }
 
     private fun showBrainMap(page: MobileBrainMapPage) {
-        val builder = android.app.AlertDialog.Builder(this).setTitle("Brain Map").setNegativeButton("Close", null)
-        if (!page.available || page.records.isEmpty()) {
-            builder.setMessage(page.reason.ifBlank { "No regions or connections were found on this page." })
-        } else {
-            val labels = page.records.map { "${it.label}\n${it.detail}" }.toTypedArray()
-            builder.setItems(labels) { _, index ->
-                val item = page.records[index]
-                if (item.kind == "region" && item.id != page.regionId) openBrainMap(item.id) else showBrainMap(page)
+        val rowView = page.storedRowView
+        val isControlRow = rowView == "controls"
+        val title = if (isControlRow) page.row?.let { "Saved control row $it" } ?: "Saved controls" else "Brain Map"
+        val builder = android.app.AlertDialog.Builder(this).setTitle(title).setNegativeButton("Close", null)
+        val scope = page.regionId.takeUnless { it == "root" }
+        val actions = page.records.map { item ->
+            val target = item.storedRowTarget
+            val select: () -> Unit = {
+                when {
+                    item.kind == "region" && item.id != page.regionId -> openBrainMap(item.id, view = "owners")
+                    item.kind == "owner" && page.view == "owners" -> openBrainMap(scope, view = "owner", ownerId = item.id)
+                    target != null -> openBrainMap(scope, view = target.view, moduleId = target.moduleId, row = 0)
+                    item.kind == "pathway" && item.targetId != null ->
+                        openBrainMap(scope, view = if (page.view == "combined") "combined-pathway" else "pathway", subjectId = item.targetId)
+                    page.view == "aggregates" && item.kind == "aggregate" && item.targetId != null ->
+                        openBrainMap(scope, view = "region-neurons", subjectId = item.targetId)
+                    page.view == "activation-bands" && item.kind == "aggregate" && item.targetId != null ->
+                        openBrainMap(scope, view = "activation-band", subjectId = item.targetId)
+                    item.kind == "neuron" -> openBrainMap(scope, view = "synapses", subjectId = item.targetId ?: item.id)
+                    item.kind == "assembly" -> openBrainMap(scope, view = "assembly-members", subjectId = item.targetId ?: item.id)
+                    else -> showBrainMap(page)
+                }
+            }
+            "${item.label}\n${item.detail}" to select.takeUnless { item.kind == "control" }
+        }.toMutableList()
+        page.graph?.takeIf { !isControlRow && it.nodes.isNotEmpty() }?.let { graph ->
+            actions.add(0, "Open " + graph.title.replaceFirstChar { it.lowercase() } to { showSavedMapGraph(page, graph) })
+        }
+        if (page.view == null) actions += "Inspect saved owners" to { openBrainMap(scope, view = "owners") }
+        if (page.view == null) actions += "Inspect saved neurons" to { openBrainMap(view = "neurons") }
+        if (page.view == null) actions += "Inspect saved assemblies" to { openBrainMap(view = "assemblies") }
+        if (page.view == null) actions += "Inspect saved pathways" to { openBrainMap(view = "aggregates") }
+        if (page.view == null) actions += "Inspect saved activation bands" to { openBrainMap(view = "activation-bands") }
+        if (page.view == null) actions += "Read combined Brain Map" to { openBrainMap(view = "combined") }
+        if (page.view == null) actions += "Watch live router activity" to { chooseRouterActivityRange() }
+        if (page.view == "owner") actions += "Back to saved owners" to { openBrainMap(scope, view = "owners") }
+        if (page.available && page.view == "assembly-members" && page.subjectId != null) {
+            actions += "Inspect saved synapses for this assembly" to { openBrainMap(scope, view = "synapses", subjectId = page.subjectId) }
+        }
+        val row = page.row
+        if (row != null && page.moduleId != null) {
+            if (page.available && row in 0 until (page.moduleRows ?: 0)) {
+                actions += (if (isControlRow) "Go to control row" else "Go to row") to { chooseStoredMapRow(page) }
+            }
+            if (row > 0) actions += (if (isControlRow) "Previous control row" else "Previous stored row") to {
+                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row - 1)
+            }
+            if (row < (page.moduleRows ?: 0) - 1) actions += (if (isControlRow) "Next control row" else "Next stored row") to {
+                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row + 1)
             }
         }
-        if (page.regionId != "root") builder.setNeutralButton("Overview") { _, _ -> openBrainMap() }
-        page.nextCursor?.let { cursor -> builder.setPositiveButton("More") { _, _ ->
-            openBrainMap(page.regionId.takeUnless { it == "root" }, cursor)
+        if (page.view == null && scope != null) actions += "Whole Brain Map" to { openBrainMap() }
+        if ((!page.available && page.view != null) || actions.isEmpty()) {
+            builder.setMessage(page.reason.ifBlank {
+                if (isControlRow) "No saved controls were found on this row." else "No regions or connections were found on this page."
+            })
+        } else {
+            val labels = actions.map { it.first }.toTypedArray()
+            val select = android.content.DialogInterface.OnClickListener { _, index -> actions[index].second?.invoke() }
+            if (actions.any { it.second == null }) {
+                val adapter = object : ArrayAdapter<String>(this, android.R.layout.select_dialog_item, labels) {
+                    override fun areAllItemsEnabled() = false
+                    override fun isEnabled(position: Int) = actions[position].second != null
+                }
+                builder.setAdapter(adapter, select)
+            } else builder.setItems(labels, select)
+        }
+        if (page.view == null) builder.setNeutralButton("Inspect saved modules") { _, _ -> openBrainMap(scope, view = "modules") }
+        else builder.setNeutralButton("Overview") { _, _ -> openBrainMap() }
+        page.nextCursor?.let { cursor -> builder.setPositiveButton(if (isControlRow) "More controls" else "More") { _, _ ->
+            openBrainMap(scope, cursor, page.view, page.moduleId, page.row, page.ownerId, page.subjectId)
         } }
         mapDialog = builder.show()
+    }
+
+    private fun showSavedMapGraph(page: MobileBrainMapPage, graph: MobileBrainMapGraph) {
+        val gateway = client ?: return
+        val brainId = selectedBrain?.id ?: return
+        fun current() = client === gateway && selectedBrain?.id == brainId
+        val rendered = mapGraphPanel(page.records, graph, ::current, { view, id ->
+            val region = page.regionId.takeUnless { it == "root" }
+            if (view == "combined-pathway") {
+                // Keep the combined graph open if the selected saved snapshot changed.
+                openBrainMap(view = view, subjectId = id, currentGraph = mapDialog)
+            } else {
+                mapDialog?.dismiss()
+                when (view) {
+                    "owners" -> openBrainMap(id.takeUnless { it == "root" }, view = view)
+                    "owner" -> openBrainMap(region, view = view, ownerId = id)
+                    "connections" -> openBrainMap(region, view = view, moduleId = id, row = 0)
+                    else -> openBrainMap(region, view = view, subjectId = id)
+                }
+            }
+        })
+        val presentation = MapGraphPresentation(savedMapGraphZoom) { savedMapGraphZoom = it }
+        presentation.showGraph(rendered)
+        val scroller = ScrollView(this).apply {
+            addView(presentation.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(graph.title).setView(scroller)
+            .setNegativeButton("Back") { _, _ -> if (current()) showBrainMap(page) }
+        val nextMapPage = page.nextCursor?.takeIf { page.view == "combined" || page.view == "combined-pathway" }
+        if (nextMapPage != null) dialog.setPositiveButton("Next map page", null)
+        val shown = dialog.show()
+        presentation.bindDialog(shown)
+        if (nextMapPage != null) shown.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (current()) openBrainMap(cursor = nextMapPage, view = page.view, subjectId = page.subjectId, currentGraph = shown)
+        }
+        mapDialog = shown
+    }
+
+    private data class RenderedMapGraph(val description: LinearLayout, val diagram: LinearLayout, val resize: (Int, Int) -> Unit)
+
+    private inner class MapGraphPresentation(initialZoom: Int, val onZoom: (Int) -> Unit = {}) {
+        private val state = BrainMapViewportState(initialZoom)
+        private val viewport = BrainMapViewport(this@MainActivity, state)
+        private val caption = TextView(this@MainActivity)
+        private val slider = android.widget.SeekBar(this@MainActivity).apply { contentDescription = "Graph zoom" }
+        private val expand = Button(this@MainActivity).apply { text = "Expand"; contentDescription = "Expand graph" }
+        private val notes = FrameLayout(this@MainActivity)
+        private var expanded = false
+        private var resizeWindow: ((Boolean) -> Unit)? = null
+        private var graph: RenderedMapGraph? = null
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            visibility = View.GONE
+        }
+
+        init {
+            val reset = Button(this@MainActivity).apply { text = "Reset zoom"; contentDescription = "Reset graph zoom and pan" }
+            view.addView(caption)
+            view.addView(slider)
+            view.addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(reset, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(expand, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            })
+            view.addView(viewport, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, viewportHeight()))
+            view.addView(notes)
+            slider.min = BrainMapViewportState.MIN_ZOOM
+            slider.max = BrainMapViewportState.MAX_ZOOM
+            slider.progress = state.zoomPercent
+            caption.text = "Graph zoom: ${state.zoomPercent}%"
+            slider.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(seekBar: android.widget.SeekBar) = Unit
+                override fun onStopTrackingTouch(seekBar: android.widget.SeekBar) = Unit
+                override fun onProgressChanged(seekBar: android.widget.SeekBar, progress: Int, fromUser: Boolean) {
+                    state.zoomTo(progress)
+                    caption.text = "Graph zoom: ${state.zoomPercent}%"
+                    onZoom(state.zoomPercent)
+                    resizeGraph()
+                }
+            })
+            reset.setOnClickListener {
+                viewport.resetViewport()
+                slider.progress = state.zoomPercent
+            }
+            expand.setOnClickListener {
+                expanded = !expanded
+                expand.text = if (expanded) "Collapse" else "Expand"
+                expand.contentDescription = if (expanded) "Collapse graph" else "Expand graph"
+                resizeWindow?.invoke(expanded)
+                viewport.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, viewportHeight())
+                if (graph == null && !expanded) view.visibility = View.GONE
+            }
+            viewport.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if (right - left != oldRight - oldLeft) resizeGraph()
+            }
+        }
+
+        private fun viewportHeight(): Int {
+            val screen = resources.configuration.screenHeightDp
+            return dp(if (expanded) (screen * 0.68f).roundToInt().coerceAtLeast(120)
+                else (screen * 0.42f).roundToInt().coerceIn(96, 360))
+        }
+
+        private fun resizeGraph() = graph?.resize?.invoke(state.zoomPercent, viewport.width.takeIf { it > 0 } ?: dp(280))
+
+        fun bindDialog(dialog: AlertDialog) {
+            val window = dialog.window ?: return
+            val compactWidth = window.attributes.width
+            val compactHeight = window.attributes.height
+            resizeWindow = { useScreen ->
+                if (useScreen) window.setLayout(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                else window.setLayout(compactWidth, compactHeight)
+            }
+        }
+
+        fun showGraph(rendered: RenderedMapGraph?) {
+            graph = rendered
+            viewport.removeAllViews()
+            notes.removeAllViews()
+            viewport.visibility = if (rendered == null) View.GONE else View.VISIBLE
+            view.visibility = if (rendered != null || expanded) View.VISIBLE else View.GONE
+            if (rendered != null) {
+                viewport.addView(rendered.diagram)
+                notes.addView(rendered.description)
+                resizeGraph()
+            }
+        }
+    }
+
+    private fun mapGraphPanel(records: List<MobileBrainMapRecord>, graph: MobileBrainMapGraph,
+        current: () -> Boolean, open: (String, String) -> Unit, selected: String? = null, select: (String) -> Unit = {}): RenderedMapGraph {
+        var rowHeight = dp(48)
+        var scale = 1f
+        val positions = graph.nodes.mapIndexed { i, node -> node.id to (i + 0.5f) }.toMap()
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val details = TextView(this).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val drillDown = Button(this).apply { visibility = View.GONE }
+        val pathways = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (graph.kind == "live-router") panel.addView(TextView(this).apply {
+            text = "Live router graph · Highlighted channels fired in the latest recorded frame. Transmission does not imply firing."
+        })
+        if (graph.kind == null) panel.addView(TextView(this).apply { text = "Solid: contains · Dashed: bridge" })
+        else { panel.addView(details); panel.addView(drillDown); panel.addView(pathways) }
+        val diagram = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            color = TextView(this@MainActivity).currentTextColor
+            strokeWidth = resources.displayMetrics.density * 1.5f
+        }
+        val dash = android.graphics.DashPathEffect(floatArrayOf(dp(4).toFloat(), dp(3).toFloat()), 0f)
+        val lines = object : android.view.View(this) {
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                val right = width.toFloat()
+                for (edge in graph.edges) {
+                    val from = (positions[edge.source] ?: continue) * rowHeight
+                    val to = (positions[edge.target] ?: continue) * rowHeight
+                    val bridge = edge.kind == "bridge"
+                    val gutter = dp(if (bridge) 5 else 24) * scale
+                    val loop = if (from == to) dp(20) * scale else 0f
+                    val path = android.graphics.Path().apply {
+                        moveTo(right, from)
+                        cubicTo(gutter, from - loop, gutter, to + loop, right, to)
+                    }
+                    paint.pathEffect = if (bridge) dash else null
+                    canvas.drawPath(path, paint)
+                    val back = right - dp(6)
+                    val tip = right - dp(1)
+                    paint.pathEffect = null
+                    canvas.drawLine(back, to - dp(3), tip, to, paint)
+                    canvas.drawLine(tip, to, back, to + dp(3), paint)
+                }
+            }
+        }.apply { importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        diagram.addView(lines, LinearLayout.LayoutParams(dp(54), rowHeight * graph.nodes.size))
+        val nodes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val labels = mutableListOf<Pair<Button, Float>>()
+        var restore: Button? = null
+        graph.nodes.forEach { node ->
+            nodes.addView(Button(this).apply {
+                text = node.label
+                if (node.fired) setTypeface(typeface, Typeface.BOLD)
+                if (node.id == selected) restore = this
+                labels.add(this to textSize)
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setOnClickListener {
+                    if (!current()) return@setOnClickListener
+                    if (graph.kind == null) {
+                        open("owners", node.id)
+                    } else {
+                        select(node.id)
+                        val related = graph.edges.filter { edge -> edge.source == node.id || edge.target == node.id }
+                            .mapNotNull { edge -> edge.recordId }.toSet()
+                        val visibleRecords = records.filter { it.id in related || it.kind == "aggregate" && it.id == node.id }
+                        details.text = (listOfNotNull(node.label, node.detail) + visibleRecords
+                            .map { "${it.label} — ${it.detail}" }).joinToString("\n")
+                        pathways.removeAllViews()
+                        visibleRecords.filter { it.kind == "pathway" && it.targetId != null }.forEach { record ->
+                            pathways.addView(Button(this@MainActivity).apply {
+                                text = "Open pathway: ${record.label}"
+                                setOnClickListener {
+                                    if (current()) record.targetId?.let { open(if (graph.kind == "combined") "combined-pathway" else "pathway", it) }
+                                }
+                            })
+                        }
+                        val action = node.action
+                        val title = when (action) {
+                            "synapses" -> "Open selected neuron"
+                            "assembly-members" -> "Open selected assembly"
+                            "activation-band" -> "Open selected activation band"
+                            "region-neurons" -> if (node.targetId != null) "Open saved region neurons" else null
+                            "owners" -> "Open region owners"
+                            "owner" -> "Open selected owner"
+                            "connections" -> "Open stored connections"
+                            else -> null
+                        }
+                        drillDown.visibility = if (title == null) View.GONE else View.VISIBLE
+                        drillDown.text = title.orEmpty()
+                        drillDown.setOnClickListener {
+                            if (current() && action != null && title != null) open(action, node.targetId ?: node.id)
+                        }
+                    }
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowHeight))
+        }
+        diagram.addView(nodes, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (graph.kind != null) restore?.performClick()
+        return RenderedMapGraph(panel, diagram) { percent, viewportWidth ->
+            scale = percent / 100f
+            rowHeight = (dp(48) * scale).roundToInt()
+            diagram.layoutParams = FrameLayout.LayoutParams((maxOf(viewportWidth, dp(240)) * scale).roundToInt(), rowHeight * graph.nodes.size)
+            lines.layoutParams = LinearLayout.LayoutParams((dp(54) * scale).roundToInt(), rowHeight * graph.nodes.size)
+            for ((button, fontSize) in labels) {
+                button.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowHeight)
+                button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSize * scale)
+            }
+            lines.invalidate()
+        }
+    }
+
+    private fun chooseStoredMapRow(page: MobileBrainMapPage) {
+        val gateway = client ?: return
+        val brainId = selectedBrain?.id ?: return
+        val moduleId = page.moduleId ?: return
+        val count = page.moduleRows?.takeIf { it > 0 } ?: return
+        val row = page.row?.takeIf { it in 0 until count } ?: return
+        val rowView = page.storedRowView
+        val isControlRow = rowView == "controls"
+        val label = "${if (isControlRow) "Stored control row" else "Stored row"} (0–${count - 1})"
+        val goTo = if (isControlRow) "Go to control row" else "Go to row"
+        val input = EditText(this).apply {
+            hint = label; contentDescription = label; inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true); setText(row.toString()); selectAll()
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(goTo).setView(input)
+            .setNegativeButton("Back") { _, _ -> if (client === gateway && selectedBrain?.id == brainId) showBrainMap(page) }
+            .setPositiveButton(goTo, null).create()
+        mapDialog = dialog
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (client !== gateway || selectedBrain?.id != brainId) { dialog.dismiss(); return@setOnClickListener }
+            val target = input.text.toString().toIntOrNull()
+            if (target == null || target !in 0 until count) { input.error = label; return@setOnClickListener }
+            dialog.dismiss()
+            openBrainMap(page.regionId.takeUnless { it == "root" }, view = rowView, moduleId = moduleId, row = target)
+        }
     }
 
     private fun resetInstanceControls() {
@@ -770,6 +1370,8 @@ class MainActivity : Activity() {
         evolutionRequestId++
         agentRequestId++
         brainSettingsRequestId++
+        resourceSettingsRequestId++
+        acceleratorSettingsRequestId++
         galleryEpoch++
         pendingGallerySave?.file?.delete()
         pendingGallerySave = null
@@ -1442,34 +2044,52 @@ class MainActivity : Activity() {
             }.setNegativeButton("Close", null).show()
     }
 
-    private fun openResourceSettings(reviewed: MobileResourceSettings? = null, mode: String? = null,
-        percent: Int? = null, context: Long? = null) {
-        val gateway = client ?: return
-        val brainId = selectedBrain?.takeIf { it.readiness == "ready" }?.id ?: return
-        if (checkingInstance) return
+    private fun resourceSettingsCurrent(gateway: OmniGatewayClient, brainId: String, requestId: Long): Boolean =
+        client === gateway && selectedBrain?.id == brainId && requestId == resourceSettingsRequestId && !isFinishing && !isDestroyed
+
+    private fun openResourceSettings(gateway: OmniGatewayClient? = client, brainId: String? = selectedBrain?.id,
+        reviewed: MobileResourceSettings? = null, mode: String? = null, percent: Int? = null, context: Long? = null,
+        confirmedRamAutoIncrease: Boolean? = null, confirmedStorage: MobileStorageBudget? = null, requestSpillDrives: Boolean = false) {
+        if (gateway == null || brainId == null || !resourceSettingsCurrent(gateway, brainId, resourceSettingsRequestId) ||
+            selectedBrain?.readiness != "ready" || checkingInstance || requestSpillDrives && reviewed?.canRequestSpillDrives != true) return
+        val requestId = ++resourceSettingsRequestId
         checkingInstance = true
         updateActivityControls()
+        if (requestSpillDrives) setStatus("Waiting for local approval and folder selection on Studio…")
         executor.execute {
             try {
-                val saved = gateway.resourceSettings(brainId, reviewed, mode, percent, context)
+                val saved = when {
+                    requestSpillDrives -> gateway.requestSpillDrives(brainId, requireNotNull(reviewed))
+                    confirmedStorage != null -> gateway.updateStorageSettings(brainId, requireNotNull(reviewed), confirmedStorage)
+                    else -> gateway.resourceSettings(brainId, reviewed, mode, percent, context, confirmedRamAutoIncrease)
+                }
                 main.post {
-                    if (client !== gateway || selectedBrain?.id != brainId) return@post
+                    if (!resourceSettingsCurrent(gateway, brainId, requestId)) return@post
                     checkingInstance = false
                     updateActivityControls()
-                    if (reviewed == null) showResourceSettings(saved) else setStatus("Resource settings saved on Studio.")
+                    when {
+                        requestSpillDrives -> setStatus("Studio added the approved spill drives.")
+                        confirmedStorage != null -> setStatus("Storage budget saved on Studio.")
+                        reviewed == null -> showResourceSettings(gateway, brainId, saved, requestId)
+                        else -> setStatus("Resource settings saved on Studio.")
+                    }
                 }
             } catch (error: Exception) {
                 main.post {
-                    if (client !== gateway || selectedBrain?.id != brainId) return@post
+                    if (!resourceSettingsCurrent(gateway, brainId, requestId)) return@post
                     checkingInstance = false
-                    setStatus(friendlyError(error))
+                    setStatus(if (!requestSpillDrives) friendlyError(error) else when ((error as? GatewayException)?.status) {
+                        409 -> "Studio did not add spill drives. The request was not approved or is no longer current."
+                        401, 403 -> "The pairing could not be verified. Connect to Studio again before requesting spill drives."
+                        else -> "Could not confirm a spill-drive change. Check Studio before trying again."
+                    })
                     updateActivityControls()
                 }
             }
         }
     }
 
-    private fun showResourceSettings(saved: MobileResourceSettings) {
+    private fun showResourceSettings(gateway: OmniGatewayClient, brainId: String, saved: MobileResourceSettings, requestId: Long) {
         val body = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(24, 8, 24, 8)
@@ -1482,17 +2102,31 @@ class MainActivity : Activity() {
             visibility = if (automatic.isChecked) View.GONE else View.VISIBLE
         }
         automatic.setOnCheckedChangeListener { _, enabled -> share.visibility = if (enabled) View.GONE else View.VISIBLE }
+        val increases = saved.ramAutoIncrease?.let { enabled ->
+            android.widget.Switch(this).apply { text = "Auto-increase RAM"; isChecked = enabled }
+        }
         val context = EditText(this).apply {
             hint = "Active context tokens"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText(saved.contextTokens.toString())
         }
-        body.addView(automatic); body.addView(share); body.addView(context)
+        body.addView(automatic); body.addView(share)
+        if (increases != null) body.addView(increases)
+        body.addView(context)
         body.addView(TextView(this).apply { text = "Current minimum: ${saved.minimumContextTokens} tokens" })
-        val dialog = android.app.AlertDialog.Builder(this).setTitle("RAM & context").setView(body)
-            .setNegativeButton("Cancel", null).setPositiveButton("Apply on Studio", null).show()
+        val builder = android.app.AlertDialog.Builder(this).setTitle("RAM & context").setView(body)
+            .setNegativeButton("Cancel", null).setPositiveButton("Apply on Studio", null)
+        if (saved.storage != null) builder.setNeutralButton("Storage budget") { _, _ ->
+            if (resourceSettingsCurrent(gateway, brainId, requestId)) showStorageBudget(gateway, brainId, saved, requestId)
+        }
+        val dialog = builder.show()
         instanceDialog = dialog
-        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val apply = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        increases?.setOnCheckedChangeListener { _, checked ->
+            apply.text = if (checked == saved.ramAutoIncrease) "Apply on Studio" else "Review change"
+        }
+        apply.setOnClickListener {
+            if (!resourceSettingsCurrent(gateway, brainId, requestId)) { dialog.dismiss(); return@setOnClickListener }
             val ram = if (automatic.isChecked) 0 else share.text.toString().toIntOrNull()
             val tokens = context.text.toString().toLongOrNull()
             if (ram == null || !automatic.isChecked && ram !in 30..100) { share.error = "Choose 30–100%."; return@setOnClickListener }
@@ -1500,8 +2134,113 @@ class MainActivity : Activity() {
                 context.error = "Enter at least ${saved.minimumContextTokens} tokens."
                 return@setOnClickListener
             }
+            val mode = if (automatic.isChecked) "auto" else "manual"
+            val changed = increases?.isChecked?.takeIf { it != saved.ramAutoIncrease }
             dialog.dismiss()
-            openResourceSettings(saved, if (automatic.isChecked) "auto" else "manual", ram, tokens)
+            if (changed == null) {
+                openResourceSettings(gateway, brainId, saved, mode, ram, tokens)
+            } else {
+                val brainName = selectedBrain?.name ?: "Selected brain"
+                val allocation = if (mode == "auto") "Auto" else "Manual, $ram% of safe RAM"
+                val limit = if (changed) "Studio may raise this brain’s RAM budget within measured limits."
+                    else "Studio will no longer automatically raise this brain’s RAM budget."
+                val summary = "$brainName\nSystem RAM: $allocation\nActive context: $tokens tokens\n" +
+                    "Auto-increase RAM: ${if (changed) "On" else "Off"}\n\n$limit Resource pauses still apply."
+                instanceDialog = AlertDialog.Builder(this).setTitle("Apply these settings on Studio?")
+                    .setMessage(summary).setNegativeButton("Cancel", null)
+                    .setPositiveButton("Apply on Studio") { _, _ ->
+                        if (resourceSettingsCurrent(gateway, brainId, requestId)) {
+                            openResourceSettings(gateway, brainId, saved, mode, ram, tokens, confirmedRamAutoIncrease = changed)
+                        }
+                    }.show()
+            }
+        }
+    }
+
+    private fun showStorageBudget(gateway: OmniGatewayClient, brainId: String, saved: MobileResourceSettings, requestId: Long) {
+        val storage = saved.storage ?: return
+        val separator = java.text.DecimalFormatSymbols.getInstance().decimalSeparator
+        val automatic = android.widget.Switch(this).apply { text = "Automatic storage budget"; isChecked = storage.mode == "auto" }
+        val amount = EditText(this).apply {
+            hint = "Storage budget (GB, decimal)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setSingleLine(true)
+            setText(storage.gigabytes(separator))
+            visibility = if (automatic.isChecked) View.GONE else View.VISIBLE
+        }
+        automatic.setOnCheckedChangeListener { _, checked -> amount.visibility = if (checked) View.GONE else View.VISIBLE }
+        val spill = storage.spillEnabled?.let { checked ->
+            android.widget.CheckBox(this).apply { text = "Use existing spill storage"; isChecked = checked }
+        }
+        val increases = storage.automaticIncrease?.let { checked ->
+            android.widget.CheckBox(this).apply {
+                text = "Auto-increase storage budget"
+                isChecked = checked && spill?.isChecked != false
+                isEnabled = spill?.isChecked != false
+            }
+        }
+        spill?.setOnCheckedChangeListener { _, checked ->
+            increases?.apply {
+                if (!checked) isChecked = false
+                isEnabled = checked
+            }
+        }
+        val requestDrives = if (saved.canRequestSpillDrives) Button(this).apply { text = "Request spill drives on Studio" } else null
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = "This changes the budget for Studio’s existing storage pool. It does not add drives or change RAM or context."
+            })
+            addView(automatic)
+            addView(amount)
+            if (spill != null) addView(spill)
+            if (increases != null) addView(increases)
+            if (requestDrives != null) addView(requestDrives)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Storage budget").setView(body)
+            .setNegativeButton("Back") { _, _ ->
+                if (resourceSettingsCurrent(gateway, brainId, requestId)) showResourceSettings(gateway, brainId, saved, requestId)
+            }.setPositiveButton("Review change", null).show()
+        instanceDialog = dialog
+        requestDrives?.setOnClickListener {
+            if (!resourceSettingsCurrent(gateway, brainId, requestId) || checkingInstance) return@setOnClickListener
+            val brainName = selectedBrain?.name ?: "Selected brain"
+            dialog.dismiss()
+            instanceDialog = AlertDialog.Builder(this).setTitle("Request spill drives on Studio?")
+                .setMessage("$brainName\n\nApprove locally on Studio, then choose the folders there. This request sends no paths or budget changes.")
+                .setNegativeButton("Cancel") { _, _ ->
+                    if (resourceSettingsCurrent(gateway, brainId, requestId)) showStorageBudget(gateway, brainId, saved, requestId)
+                }.setPositiveButton("Send request") { _, _ ->
+                    if (resourceSettingsCurrent(gateway, brainId, requestId)) openResourceSettings(gateway, brainId, saved, requestSpillDrives = true)
+                }.show()
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (!resourceSettingsCurrent(gateway, brainId, requestId) || checkingInstance) return@setOnClickListener
+            val bytes = if (automatic.isChecked) storage.bytes else MobileStorageBudget.parseGigabytes(amount.text.toString(), separator)
+            if (bytes == null) {
+                amount.error = "Enter a positive GB value that resolves to whole bytes within range."
+                return@setOnClickListener
+            }
+            val draft = MobileStorageBudget(if (automatic.isChecked) "auto" else "manual", bytes, increases?.isChecked, spill?.isChecked)
+            val summary = buildString {
+                selectedBrain?.name?.let { appendLine(it) }
+                if (draft.mode == "auto") {
+                    appendLine("Storage budget: Automatic")
+                    appendLine("Reviewed amount: ${draft.gigabytes(separator)} GB (${draft.bytes} bytes). Studio may remeasure it.")
+                } else appendLine("Storage budget: ${draft.gigabytes(separator)} GB (${draft.bytes} bytes)")
+                draft.automaticIncrease?.let { appendLine("Auto-increase storage: ${if (it) "On" else "Off"}") }
+                draft.spillEnabled?.let {
+                    appendLine("Use existing spill storage: ${if (it) "On" else "Off"}")
+                    append("Existing drive grants stay unchanged.")
+                }
+            }.trimEnd()
+            dialog.dismiss()
+            instanceDialog = AlertDialog.Builder(this).setTitle("Apply storage budget on Studio?")
+                .setMessage(summary).setNegativeButton("Cancel", null)
+                .setPositiveButton("Apply on Studio") { _, _ ->
+                    if (resourceSettingsCurrent(gateway, brainId, requestId)) openResourceSettings(gateway, brainId, saved, confirmedStorage = draft)
+                }.show()
         }
     }
 
@@ -1542,7 +2281,7 @@ class MainActivity : Activity() {
     }
 
     private fun showBrainSettings(gateway: OmniGatewayClient, saved: MobileBrainSettings, requestId: Long) {
-        val toggles = MobileBrainToggle.entries
+        val toggles = MobileBrainToggle.entries.filter { it != MobileBrainToggle.BACKGROUND_LEARNING }
         val entries = toggles.map { "${it.label} · ${if (it.read(saved)) "On" else "Off"}" } +
             "Extra Best Work candidates · ${saved.bestWorkExplorationBranches}"
         fun stillCurrent() = client === gateway && selectedBrain?.id == saved.brainId && requestId == brainSettingsRequestId
@@ -1697,29 +2436,36 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun acceleratorSettingsCurrent(gateway: OmniGatewayClient, brainId: String, requestId: Long): Boolean =
+        client === gateway && selectedBrain?.id == brainId && requestId == acceleratorSettingsRequestId && !isFinishing && !isDestroyed
+
     private fun openAccelerators(
         gateway: OmniGatewayClient? = client,
         brainId: String? = selectedBrain?.id,
         reviewed: MobileAcceleratorSettings? = null,
         allocation: MobileAcceleratorAllocation? = null,
+        regionalProjection: MobileRegionalProjectionUpdate? = null,
     ) {
-        if (gateway == null || brainId == null || client !== gateway || selectedBrain?.id != brainId ||
-            selectedBrain?.readiness != "ready" || checkingInstance || allocation != null && (chatActive || learningActive)) return
+        if (gateway == null || brainId == null || !acceleratorSettingsCurrent(gateway, brainId, acceleratorSettingsRequestId) ||
+            selectedBrain?.readiness != "ready" || checkingInstance ||
+            (allocation != null || regionalProjection != null) && (chatActive || learningActive)) return
+        val requestId = ++acceleratorSettingsRequestId
         checkingInstance = true
         updateActivityControls()
         executor.execute {
             try {
-                val current = gateway.acceleratorSettings(brainId, reviewed, allocation)
+                val current = gateway.acceleratorSettings(brainId, reviewed, allocation, regionalProjection)
                 main.post {
-                    if (client !== gateway || selectedBrain?.id != brainId || isFinishing || isDestroyed) return@post
+                    if (!acceleratorSettingsCurrent(gateway, brainId, requestId)) return@post
                     checkingInstance = false
                     updateActivityControls()
                     if (allocation != null) setStatus("Accelerator allocation saved on Studio.")
-                    showAccelerators(gateway, brainId, current)
+                    if (regionalProjection != null) setStatus("Regional projection settings saved on Studio.")
+                    showAccelerators(gateway, brainId, current, requestId)
                 }
             } catch (error: Exception) {
                 main.post {
-                    if (client !== gateway || selectedBrain?.id != brainId || isFinishing || isDestroyed) return@post
+                    if (!acceleratorSettingsCurrent(gateway, brainId, requestId)) return@post
                     checkingInstance = false
                     setStatus(friendlyError(error))
                     updateActivityControls()
@@ -1728,19 +2474,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showAccelerators(gateway: OmniGatewayClient, brainId: String, saved: MobileAcceleratorSettings) {
+    private fun showAccelerators(gateway: OmniGatewayClient, brainId: String, saved: MobileAcceleratorSettings, requestId: Long) {
+        val regional = saved.regionalProjection
+        val labels = saved.devices.map { "${it.label} · ${it.backend}" } + listOfNotNull(regional?.let {
+            "Mini regional projections · ${if (it.enabled) "On" else "Off"}"
+        })
         val builder = AlertDialog.Builder(this).setTitle("Accelerators")
             .setNegativeButton("Close", null)
-            .setNeutralButton("Refresh") { _, _ -> openAccelerators(gateway, brainId) }
-        if (saved.devices.isEmpty()) builder.setMessage("Studio did not report any accelerators.")
-        else builder.setItems(saved.devices.map { "${it.label} · ${it.backend}" }.toTypedArray()) { _, index ->
-            if (client === gateway && selectedBrain?.id == brainId) showAcceleratorEditor(gateway, brainId, saved, saved.devices[index])
+            .setNeutralButton("Refresh") { _, _ ->
+                if (acceleratorSettingsCurrent(gateway, brainId, requestId)) openAccelerators(gateway, brainId)
+            }
+        if (labels.isEmpty()) builder.setMessage("Studio did not report any accelerators.")
+        else builder.setItems(labels.toTypedArray()) { _, index ->
+            if (!acceleratorSettingsCurrent(gateway, brainId, requestId)) return@setItems
+            if (index < saved.devices.size) showAcceleratorEditor(gateway, brainId, saved, saved.devices[index], requestId)
+            else if (regional != null) showRegionalProjectionEditor(gateway, brainId, saved, regional, requestId)
         }
         instanceDialog = builder.show()
     }
 
     private fun showAcceleratorEditor(gateway: OmniGatewayClient, brainId: String, saved: MobileAcceleratorSettings,
-        device: MobileAcceleratorDevice) {
+        device: MobileAcceleratorDevice, requestId: Long) {
         val current = device.allocation
         val enabled = android.widget.Switch(this).apply { text = "Enabled"; isChecked = current.enabled }
         val automatic = android.widget.Switch(this).apply { text = "Automatic allocation"; isChecked = current.mode == "auto" }
@@ -1773,6 +2527,7 @@ class MainActivity : Activity() {
         val review = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         review.isEnabled = !chatActive && !learningActive
         review.setOnClickListener {
+            if (!acceleratorSettingsCurrent(gateway, brainId, requestId)) return@setOnClickListener
             val percent = share.text.toString().toIntOrNull()
             if (percent == null || percent !in 1..100) {
                 share.error = "Choose a whole-number share from 1 to 100%."
@@ -1785,7 +2540,119 @@ class MainActivity : Activity() {
             dialog.dismiss()
             instanceDialog = AlertDialog.Builder(this).setTitle("Apply accelerator allocation on Studio?")
                 .setMessage(details).setNegativeButton("Cancel", null)
-                .setPositiveButton("Apply on Studio") { _, _ -> openAccelerators(gateway, brainId, saved, draft) }.show()
+                .setPositiveButton("Apply on Studio") { _, _ ->
+                    if (acceleratorSettingsCurrent(gateway, brainId, requestId)) openAccelerators(gateway, brainId, saved, draft)
+                }.show()
+        }
+    }
+
+    private fun showRegionalProjectionEditor(gateway: OmniGatewayClient, brainId: String, saved: MobileAcceleratorSettings,
+        regional: MobileRegionalProjectionSettings, requestId: Long) {
+        val observed = saved.devices.associate { it.id to it.label }
+        fun deviceLabel(id: String): String = observed[id]?.takeIf { it.isNotBlank() && it != id }?.let { "$it · $id" } ?: id
+        val current = if (regional.enabled) regional.routes.associate { it.regionId to it.deviceId } else emptyMap()
+        val candidates = regional.candidateDeviceIds
+        val canEnable = regional.regionIds.isNotEmpty() && (candidates ?: regional.deviceIds).isNotEmpty()
+        val enabled = android.widget.Switch(this).apply {
+            text = "Enable regional projection"
+            isChecked = regional.enabled
+            isEnabled = canEnable || regional.enabled
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = "Unassigned regions stay on CPU. Unload the brain on Studio before applying changes."
+            })
+            if (!canEnable) addView(TextView(this@MainActivity).apply {
+                text = "Studio did not report regions with a compatible configured accelerator."
+            })
+            if (candidates == null && regional.deviceIds.size > 1) addView(TextView(this@MainActivity).apply {
+                text = "Assign at least one region to every listed CUDA device."
+            })
+            if (!candidates.isNullOrEmpty()) addView(TextView(this@MainActivity).apply {
+                text = "Fixed accelerators: assign a region to each device when On. Keep at most one when Off."
+            })
+        }
+        val deviceSelectors = candidates?.associateWith { deviceId ->
+            android.widget.CheckBox(this).apply {
+                text = deviceLabel(deviceId)
+                isChecked = deviceId in regional.deviceIds
+                body.addView(this)
+            }
+        }
+        body.addView(enabled)
+        fun chosenDevices(): List<String>? = deviceSelectors?.filterValues { it.isChecked }?.keys?.toList()
+        var targets = listOf<String?>(null) + (chosenDevices() ?: regional.deviceIds)
+        fun targetAdapter(): ArrayAdapter<String> = ArrayAdapter(this, android.R.layout.simple_spinner_item,
+            targets.map { it?.let(::deviceLabel) ?: "CPU (unassigned)" })
+            .apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        val initialAdapter = targetAdapter()
+        val selectors = regional.regionIds.associateWith { regionId ->
+            body.addView(TextView(this).apply { text = regionId })
+            Spinner(this).apply {
+                contentDescription = "Projection device for $regionId"
+                adapter = initialAdapter
+                setSelection(targets.indexOf(current[regionId]).coerceAtLeast(0))
+                body.addView(this)
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Mini regional projections").setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("Back") { _, _ ->
+                if (acceleratorSettingsCurrent(gateway, brainId, requestId)) showAccelerators(gateway, brainId, saved, requestId)
+            }.setPositiveButton("Review change", null).show()
+        instanceDialog = dialog
+        val review = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun updateReview(checked: Boolean) {
+            selectors.values.forEach { it.isEnabled = checked && targets.size > 1 }
+            review.isEnabled = !chatActive && !learningActive && (!checked || canEnable)
+        }
+        updateReview(enabled.isChecked)
+        enabled.setOnCheckedChangeListener { _, checked -> updateReview(checked) }
+        deviceSelectors?.values?.forEach { check ->
+            check.setOnCheckedChangeListener { _, _ ->
+                val prior = selectors.mapValues { (_, spinner) -> targets.getOrNull(spinner.selectedItemPosition) }
+                targets = listOf<String?>(null) + (chosenDevices() ?: regional.deviceIds)
+                val adapter = targetAdapter()
+                selectors.forEach { (regionId, spinner) ->
+                    spinner.adapter = adapter
+                    spinner.setSelection(targets.indexOf(prior[regionId]).coerceAtLeast(0))
+                }
+                updateReview(enabled.isChecked)
+            }
+        }
+        review.setOnClickListener {
+            if (!acceleratorSettingsCurrent(gateway, brainId, requestId) || checkingInstance || chatActive || learningActive) return@setOnClickListener
+            val routes = if (enabled.isChecked) regional.regionIds.mapNotNull { regionId ->
+                targets.getOrNull(selectors.getValue(regionId).selectedItemPosition)?.let { MobileRegionalProjectionRoute(regionId, it) }
+            } else emptyList()
+            val draft = MobileRegionalProjectionUpdate(enabled.isChecked, routes, chosenDevices())
+            regional.reviewError(draft)?.let { problem ->
+                android.widget.Toast.makeText(this, problem, android.widget.Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            val selections = draft.routes.associate { it.regionId to it.deviceId }
+            val details = buildString {
+                selectedBrain?.name?.let { appendLine(it) }
+                draft.deviceIds?.let { devices ->
+                    if (devices.isEmpty()) appendLine("Fixed accelerators: None")
+                    else {
+                        appendLine("Fixed accelerators:")
+                        devices.forEach { appendLine(deviceLabel(it)) }
+                    }
+                }
+                if (draft.enabled) {
+                    appendLine("Regional projection: On")
+                    regional.regionIds.forEach { id -> appendLine("$id: ${selections[id]?.let(::deviceLabel) ?: "CPU"}") }
+                    append("Studio can use these accelerators only after qualification.")
+                } else append("Regional projection: Off. All saved regional routes will be cleared.")
+            }
+            dialog.dismiss()
+            instanceDialog = AlertDialog.Builder(this).setTitle("Apply regional projections on Studio?")
+                .setMessage(details).setNegativeButton("Cancel", null)
+                .setPositiveButton("Apply on Studio") { _, _ ->
+                    if (acceleratorSettingsCurrent(gateway, brainId, requestId)) openAccelerators(gateway, brainId, saved, regionalProjection = draft)
+                }.show()
         }
     }
 
@@ -2314,10 +3181,15 @@ class MainActivity : Activity() {
         if (completedVoiceTurn != null) {
             val usable = error == null && !stopWasRequested && !wasCancelled &&
                 turnOutcome !in setOf("failed", "suspended", "detached", "steered", "no-reply", "approval-required")
-            voice.receiveReply(completedVoiceTurn.result.takeIf { usable }, completedVoiceTurn.ticket)
+            // The stream reader has drained the matching terminal. A Stop
+            // ACK or a generic cancelled error is not that evidence.
+            val mayContinue = (error == null && completedVoiceTurn.result != null &&
+                turnOutcome in setOf(null, "stopped", "native-stop", "no-reply")) ||
+                (error is GatewayTurnException && turnOutcome == "stopped")
+            voice.receiveReply(completedVoiceTurn.result.takeIf { usable }, completedVoiceTurn.ticket, mayContinue)
         }
         val next = queuedMessages.peekFirst()
-        if (error == null && !stopWasRequested && !wasCancelled && warmingTurnId == null &&
+        if (!chatActive && error == null && !stopWasRequested && !wasCancelled && warmingTurnId == null &&
             turnOutcome !in setOf("suspended", "detached", "native-stop", "stopped", "cancelled", "steered", "approval-required") &&
             next != null && next.brainId == completedBrainId && selectedBrain?.id == completedBrainId) {
             queuedMessages.removeFirst(); startChat(next.text)
@@ -2352,12 +3224,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopCurrentTurn() {
+    private fun stopCurrentTurn(preserveVoiceTicket: Long? = null) {
         val gateway = client ?: return
         val brainId = activeBrainId ?: return
         val turnId = activeTurnId ?: return
-        stopVoiceAudio()
         val replacement = warmingTurnId
+        if (preserveVoiceTicket == null) stopVoiceAudio()
+        else if (voiceTurn?.id != turnId || voiceTurn?.ticket != preserveVoiceTicket ||
+            !voice.hasPendingInterruption(preserveVoiceTicket) || replacement != null || cancelRequested) return
         cancelRequested = true
         stopButton.isEnabled = false
         setStatus("Stop requested · awaiting Studio's turn acknowledgement…")
@@ -2427,8 +3301,11 @@ class MainActivity : Activity() {
     }
 
     private fun updateVoiceControl() {
+        val target = voiceTarget()
         voiceConversationButton.text = if (voice.isBusy) "Stop voice" else "Voice conversation"
-        voiceConversationButton.isEnabled = voice.isBusy || voiceTarget() != null
+        voiceConversationButton.isEnabled = voice.isBusy || target != null
+        onDeviceSpeechSetupButton.visibility = if (target != null && onDeviceSpeechSetup.supported()) View.VISIBLE else View.GONE
+        onDeviceSpeechSetupButton.isEnabled = target != null && !onDeviceSpeechSetup.active
         interruptVoicePlaybackButton.visibility = if (voice.stage == VoiceConversation.Stage.SPEAKING) View.VISIBLE else View.GONE
     }
 
@@ -2437,14 +3314,41 @@ class MainActivity : Activity() {
         voiceConversationStatus.visibility = if (notice == null) View.GONE else View.VISIBLE
     }
 
+    private fun setupOnDeviceSpeech() {
+        val target = voiceTarget() ?: return
+        if (!hasWindowFocus() || onDeviceSpeechSetup.active || !onDeviceSpeechSetup.supported()) return
+        val started = onDeviceSpeechSetup.start(Locale.getDefault()) { update ->
+            if (client === target.gateway && selectedBrain?.id == target.brainId && foregroundChat() && !voice.isBusy) {
+                showVoiceNotice(when (update) {
+                    OnDeviceSpeechSetup.Update.CHECKING -> "Checking speech language…"
+                    OnDeviceSpeechSetup.Update.DOWNLOADING -> "Downloading speech language…"
+                    OnDeviceSpeechSetup.Update.REQUESTED -> "Speech download requested. Try voice once Android finishes."
+                    OnDeviceSpeechSetup.Update.READY -> "On-device speech is ready."
+                    OnDeviceSpeechSetup.Update.FAILED -> "Android couldn't set up this speech language. Try again."
+                })
+                updateVoiceControl()
+            }
+        }
+        if (!started) showVoiceNotice("Android couldn't start on-device speech setup.")
+        updateVoiceControl()
+    }
+
+    private fun cancelOnDeviceSpeechSetup() {
+        if (!onDeviceSpeechSetup.active) return
+        onDeviceSpeechSetup.cancel()
+        showVoiceNotice(null)
+        updateVoiceControl()
+    }
+
     private fun chooseVoice() {
         val target = voiceTarget() ?: return
         if (!ForegroundVoiceAudio.isSupported(this)) {
             showVoiceNotice("Voice requires Android 12 or higher and an on-device speech recognition service.")
             return
         }
+        cancelOnDeviceSpeechSetup()
         AlertDialog.Builder(this).setTitle("Start voice conversation?")
-            .setMessage("Android recognizes speech on this device and sends finished transcripts to ${selectedBrain?.displayName ?: "Studio"}. The Interrupt button stops the reply. Spoken interruption also uses the mic during playback on a supported echo-controlled route; it measures sound locally without recognizing or sending it. Wait for Listening before speaking your next message.")
+            .setMessage("Android recognizes speech on this device and sends finished transcripts to ${selectedBrain?.displayName ?: "Studio"}. With spoken interruption, you can speak while Studio is generating. During playback on supported echo-controlled routes, a compatible on-device recognizer can capture your next message; otherwise a local sound cue stops playback and you can speak when Listening appears. You can always tap Interrupt. No raw mic audio is sent to Studio.")
             .setNegativeButton("Cancel", null)
             .setNeutralButton("Start voice") { _, _ -> approveVoice(target, allowSpokenInterrupt = false) }
             .setPositiveButton("With spoken interruption") { _, _ -> approveVoice(target, allowSpokenInterrupt = true) }
@@ -2474,7 +3378,10 @@ class MainActivity : Activity() {
                 checkVoicePairing(target, epoch) { audio.prepare(ready) }
             }
         }
-        voice.start(verifiedAudio, allowSpokenInterrupt = approval.allowSpokenInterrupt) { text, ticket ->
+        voice.start(verifiedAudio, allowSpokenInterrupt = approval.allowSpokenInterrupt, stopWaitingTurn = { ticket ->
+            if (voiceCheckEpoch == epoch && client === target.gateway && selectedBrain?.id == target.brainId &&
+                activeBrainId == target.brainId && foregroundChat() && hasWindowFocus()) stopCurrentTurn(preserveVoiceTicket = ticket)
+        }) { text, ticket ->
             if (voiceTarget(allowVoice = true) != target || !hasWindowFocus()) false
             else { startChat(text, voiceTicket = ticket); true }
         }
@@ -2508,8 +3415,9 @@ class MainActivity : Activity() {
         nextVoiceCheck = null
     }
 
-    private fun stopVoiceAudio(notice: String? = null) {
+    private fun stopVoiceAudio(notice: String? = null, cancelSetup: Boolean = true) {
         approvedVoiceStart = null
+        if (cancelSetup) cancelOnDeviceSpeechSetup()
         voice.stop(notice)
     }
 
@@ -3156,6 +4064,7 @@ class MainActivity : Activity() {
         stopLiveObservation()
         stopVoiceAudio()
         voiceTurn = null
+        resetResumeReview()
         client?.disconnectActiveChat()
         client = null
         clearSession()
@@ -3165,7 +4074,6 @@ class MainActivity : Activity() {
         historyGeneration++; historyLoading = false; historyRetryNeeded = false; hasOlderMessages = false; nextBeforeSequence = null
         queuedMessages.clear()
         chatActive = false
-        checkingResume = false
         showBestWork(null)
         activeTurnId = null; activeBrainId = null; learningActive = false
         warmingTurnId = null
@@ -3232,6 +4140,9 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        resumeReviewDialog?.dismiss()
+        routerRangeDialog?.dismiss()
+        routerWatch?.dialog?.dismiss()
         stopLiveObservation("Live observation stopped when chat left the foreground.", cancelPicker = false)
         stopVoiceAudio("Voice stopped when chat left the foreground.")
         updateActivityControls()
@@ -3247,12 +4158,14 @@ class MainActivity : Activity() {
             startApprovedVoice()
             updateActivityControls()
         } else {
-            stopVoiceAudio("Voice stopped when chat lost focus.")
+            // Android may open its own confirmation for an explicit language download.
+            stopVoiceAudio("Voice stopped when chat lost focus.", cancelSetup = false)
             if (liveObservation?.source == LiveObservationSource.SCREEN) stopLiveObservation("Screen sharing stopped when chat lost focus.")
         }
     }
 
     override fun onDestroy() {
+        resetResumeReview()
         stopLiveObservation()
         stopVoiceAudio()
         clearPendingCamera()?.media?.discard()

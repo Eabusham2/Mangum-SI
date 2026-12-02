@@ -627,6 +627,7 @@ class ResourcePolicy:
         self._active_ram_status: Optional[Dict[str, Any]] = None
         self._active_ram_sampled_at = float("-inf")
         self.execution_device = execution_device
+        self._retained_kv_drive_placement = False
         self.device_resources = None
         if device_resource_settings is not None:
             from .device_resources import DeviceResourceManager
@@ -681,7 +682,24 @@ class ResourcePolicy:
     def device_resource_status(self):
         return self.device_resources.status(self.status()) if self.device_resources is not None else None
 
+    def require_retained_kv_drive_placement(self):
+        """Keep the reviewed drive owner off the generic spill route."""
+        if self.device_resources is None:
+            raise ValueError("retained KV needs its reviewed selected drive settings")
+        self.device_resources.require_selected_spill_drives()
+        self._retained_kv_drive_placement = True
+
+    def allocate_retained_kv_spill_file(self, byte_count, operation, suffix, *, cancelled=None):
+        if suffix != ".activity":
+            raise ValueError("a retained KV drive request cannot place other state")
+        return self._allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled, prefer_external=True)
+
     def allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None):
+        if self._retained_kv_drive_placement:
+            return None
+        return self._allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled)
+
+    def _allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None, prefer_external=False):
         module = sys.modules.get(__package__ + ".exact_prefix_reuse")
         if module is not None and module.best_work_prefix_trial_active():
             raise NeuralStateResourcePause(operation + " cannot spill an isolated prefix trial",
@@ -689,7 +707,8 @@ class ResourcePolicy:
         if self.device_resources is None:
             return None
         try:
-            return self.device_resources.allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled)
+            return self.device_resources.allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled,
+                **({"prefer_external": True} if prefer_external else {}))
         except SharedQuotaPause as error:
             raise NeuralStateResourcePause(str(error), {**error.status, "recoverable": True}) from error
 

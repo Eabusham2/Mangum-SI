@@ -6,7 +6,6 @@ import {
   DISK_BYTES_PER_MEMORY_ITEM,
   GIB,
   MIB,
-  MANDATORY_FREE_DISK_BYTES,
   MODEL_CHECKPOINT_HEADROOM_RATIO,
   RAM_BYTES_PER_MEMORY_ITEM,
   ResourcePlanner,
@@ -158,7 +157,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     }
   });
 
-  it("derives the slider maximum only after model, paused context, checkpoint, RAM, and 20 GiB disk reserves", () => {
+  it("derives the slider maximum after real RAM, checkpoint and storage demand without an imposed disk reserve", () => {
     const modelBytes = 3 * GIB;
     const plan = planWorkingMemory({
       request: { mode: "auto" },
@@ -170,7 +169,8 @@ describe("hardware-safe recurrent/paged memory planning", () => {
 
     const ramReserve = adaptiveRamReserve(resources.totalMemoryBytes);
     const safePool = resources.totalMemoryBytes - ramReserve;
-    const safeRam = Math.floor(safePool * 0.8);
+    // The 32 GiB fixture uses the capacity-based 45% Auto RAM tier.
+    const safeRam = Math.floor(safePool * 45 / 100);
     const residentItems = Math.floor(
       Math.max(
         0,
@@ -182,7 +182,6 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     );
     const diskAfterReserve =
       resources.diskFreeBytes -
-      MANDATORY_FREE_DISK_BYTES -
       Math.ceil(modelBytes * MODEL_CHECKPOINT_HEADROOM_RATIO) -
       plan.offload.modelOffloadScratchBytes -
       (plan.context.evidence.contextOffloadBudgetBytes ?? 0) -
@@ -196,7 +195,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
 
     expect(plan.sliderMaximumItems).toBe(residentItems + pagedItems);
     expect(plan.context.evidence.contextCheckpointReserveBytes).toBeGreaterThan(0);
-    expect(plan.resources.mandatoryFreeDiskBytes).toBe(20 * GIB);
+    expect(plan.resources.mandatoryFreeDiskBytes).toBe(0);
     expect(plan.resources.checkpointHeadroomBytes).toBe(
       Math.ceil(modelBytes * 0.2)
     );
@@ -390,7 +389,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     const stalePool = 18 * GIB;
     const constrainedResources: ResourceSnapshot = {
       ...resources,
-      diskFreeBytes: 35 * GIB
+      diskFreeBytes: 15 * GIB
     };
     const planner = new ResourcePlanner("/tmp/omni-resource-test", {
       readResources: async () => constrainedResources,
@@ -410,7 +409,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     );
 
     expect(plan.allowed).toBe(true);
-    expect(plan.resources.mandatoryFreeDiskBytes).toBe(20 * GIB);
+    expect(plan.resources.mandatoryFreeDiskBytes).toBe(0);
     expect(plan.resources.maximumStoragePoolBytes).toBe(15 * GIB);
     expect(plan.resources.sharedStoragePoolBytes).toBe(
       plan.resources.requiredStoragePoolBytes
@@ -425,11 +424,11 @@ describe("hardware-safe recurrent/paged memory planning", () => {
       ...benchmark,
       storageBytesPerSecond: 35 * 1024 * 1024
     };
-    const low = planWorkingMemory({
+    const lowInput = {
       request: {
-        mode: "manual",
+        mode: "manual" as const,
         requestedItems: "2000000",
-        systemRamMode: "manual",
+        systemRamMode: "manual" as const,
         systemRamSharePercent: 30
       },
       resources: {
@@ -439,9 +438,10 @@ describe("hardware-safe recurrent/paged memory planning", () => {
         diskFreeBytes: 200 * GIB
       },
       benchmark: slowBenchmark,
-      hardwareTier: "micro",
+      hardwareTier: "micro" as const,
       modelBytes: 800 * MIB
-    });
+    };
+    const low = planWorkingMemory(lowInput);
     const high = planWorkingMemory({
       request: {
         mode: "auto",
@@ -454,7 +454,15 @@ describe("hardware-safe recurrent/paged memory planning", () => {
       modelBytes: 1.8 * GIB
     });
 
-    expect(low.allowed).toBe(true);
+    expect(low.allowed, low.blockers.join(" ")).toBe(true);
+    expect(low.context.selectedTokens).toBe(2_048);
+    expect(low.offload.contextSpillBytes).toBeGreaterThan(0);
+    const explicit = planWorkingMemory({ ...lowInput, request: { ...lowInput.request, requestedContextTokens: "1800" } });
+    expect(explicit.context.selectedTokens).toBe(1800);
+    expect(explicit.allowed).toBe(false);
+    const resident = planWorkingMemory({ ...lowInput, allowStorageSpill: false });
+    expect(resident.offload.contextSpillBytes).toBe(0);
+    expect(resident.allowed).toBe(false);
     expect(low.warnings.join(" ")).toMatch(/very low/i);
     expect(low.warnings.join(" ")).toMatch(/heavy spill.*slow storage/i);
     expect(high.allowed).toBe(true);
@@ -497,19 +505,22 @@ describe("hardware-safe recurrent/paged memory planning", () => {
   });
 
   it("locks Build/start before crossing the model headroom or free-space boundary", () => {
-    const plan = planWorkingMemory({
+    const make = (diskFreeBytes: number) => planWorkingMemory({
       request: { mode: "auto" },
       resources: {
         ...resources,
-        diskFreeBytes: 20.1 * GIB
+        diskFreeBytes
       },
       benchmark,
       hardwareTier: "personal",
       modelBytes: 1.8 * GIB
     });
+    // This still fits on a smaller disk; only the actual writes are required.
+    expect(make(20 * GIB).allowed).toBe(true);
+    const plan = make(MIB);
     expect(plan.allowed).toBe(false);
     expect(plan.blockers.join(" ")).toMatch(
-      /checkpoint headroom.*device safety reserve/i
+      /checkpoint headroom/i
     );
   });
 
@@ -696,7 +707,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     expect(plan.blockers.join(" ")).toMatch(/live neural tile/i);
   });
 
-  it("blocks layer offload when its safe-tensor scratch crosses the adaptive reserve", () => {
+  it("keeps the context floor when layer offload leaves too little physical room", () => {
     const plan = planWorkingMemory({
       request: {
         mode: "manual",
@@ -717,8 +728,9 @@ describe("hardware-safe recurrent/paged memory planning", () => {
 
     expect(plan.offload.modelOffloadScratchBytes).toBeGreaterThan(0);
     expect(plan.allowed).toBe(false);
+    expect(plan.context.maximumTokens).toBeLessThan(2_048);
     expect(plan.blockers.join(" ")).toMatch(
-      /mandatory free-space reserve|device-adaptive free-space boundary/i
+      /cannot fit the 2,048-token device baseline/i
     );
   });
 
@@ -735,8 +747,8 @@ describe("hardware-safe recurrent/paged memory planning", () => {
         totalMemoryBytes: 16 * GIB,
         availableMemoryBytes: 12 * GIB,
         diskTotalBytes: 500 * GIB,
-        // Exact live incident shape: only 676 MiB remains above 20 GiB.
-        diskFreeBytes: 20 * GIB + 676 * MIB
+        // Enough for exact runtime writes, not for future growth and Build scratch.
+        diskFreeBytes: 676 * MIB
       },
       benchmark,
       hardwareTier: "gpu" as const,
@@ -760,7 +772,7 @@ describe("hardware-safe recurrent/paged memory planning", () => {
     );
     expect(runtime.allowed).toBe(true);
     expect(runtime.resources.diskFreeBytes).toBe(common.resources.diskFreeBytes);
-    expect(runtime.resources.mandatoryFreeDiskBytes).toBe(20 * GIB);
+    expect(runtime.resources.mandatoryFreeDiskBytes).toBe(0);
     expect(runtime.resources.requiredStoragePoolBytes).toBeGreaterThan(2 * GIB);
     expect(runtime.resources.maximumStoragePoolBytes).toBe(676 * MIB);
     expect(runtime.diskSpace.futureGrowthBytes).toBe(0);

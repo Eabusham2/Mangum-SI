@@ -20,7 +20,8 @@ import { portableRuntimeTransitionFormat, readPortableRuntimeTransition, selectP
 interface RuntimeReceipt { format: "omni-portable-runtime"; version: 1; portableProtocol: 1; runtimeLayout?: typeof POSIX_PORTABLE_LAYOUT;
   appVersion: string; platform: PortableRuntimePlatform; sourceCommit?: string | null; runtimeTransitionProtocol?: number;
   architecture: "x64" | "arm64"; workerArchitecture: "x64" | "arm64"; executable: string; appAsar: PortableFile }
-type PortableRepository = Pick<BrainRepository, "get" | "save" | "exportBundle" | "importBundle" | "brainDirectory" | "initialize" | "configurePluginPortability">;
+type PortableRepository = Pick<BrainRepository, "get" | "save" | "exportBundle" | "importBundle" | "brainDirectory" | "initialize" |
+  "configurePluginPortability" | "assertUnlearningSnapshotAllowed">;
 export interface PortableWorkspaceDependencies {
   repository: PortableRepository;
   userDataRoot: string;
@@ -455,6 +456,7 @@ export class PortableWorkspaceService {
     const brainPath = this.dependencies.repository.brainDirectory(manifest.selected.brainId);
     await this.recoverAdoptionPublication(manifest, io);
     if (!await portableExists(join(brainPath, "brain.json"))) await this.adoptInitialCargo(manifest, operation, io);
+    await this.dependencies.repository.assertUnlearningSnapshotAllowed(manifest.selected.brainId, join(brainPath, "engine"));
     const brain = await this.dependencies.repository.get(manifest.selected.brainId, false);
     if (brain.id !== manifest.selected.brainId || brain.originChecksum !== manifest.selected.originChecksum) throw new Error("Portable saved data is not the selected original identity/origin.");
     if (!destination.approved) {
@@ -490,6 +492,7 @@ export class PortableWorkspaceService {
     const target = this.dependencies.repository.brainDirectory(state.brainId);
     if (!state.published && await portableExists(join(target, "brain.json"))) {
       if (!state.outputOwner || !await portableOwnsDirectory(target, state.outputOwner) || !state.preparedSha256 || await portableTreeSha256(target, io) !== state.preparedSha256) throw new Error("Lost-ACK portable publication differs from its prepared files; no import was repeated.");
+      await this.dependencies.repository.assertUnlearningSnapshotAllowed(state.brainId, join(target, "engine"));
       state.published = true; await portableWriteJson(join(root, name), state, io);
     }
   }
@@ -506,8 +509,11 @@ export class PortableWorkspaceService {
     if (this.dependencies.pluginPortability) staged.configurePluginPortability(this.dependencies.pluginPortability);
     const stagedBrain = staged.brainDirectory(state.brainId);
     const target = this.dependencies.repository.brainDirectory(state.brainId);
+    const checkSnapshot = (directory: string) =>
+      this.dependencies.repository.assertUnlearningSnapshotAllowed(state.brainId, join(directory, "engine"));
+    const checkedPublication = { ...io, beforePublicationCommit: checkSnapshot };
     if (state.outputOwner) {
-      await publishPortableDirectory(stagedBrain, target, "brain.json", io, async () => undefined, state.outputOwner, state.preparedSha256);
+      await publishPortableDirectory(stagedBrain, target, "brain.json", checkedPublication, async () => undefined, state.outputOwner, state.preparedSha256);
       state.published = true; await portableWriteJson(path, state, this.dependencies.io); return;
     }
     if (!await portableExists(join(stagedBrain, "brain.json"))) {
@@ -518,6 +524,7 @@ export class PortableWorkspaceService {
     }
     const imported = await staged.get(state.brainId, false);
     if (imported.originChecksum !== manifest.selected.originChecksum || imported.readiness.state !== "ready") throw new Error("Portable import has no complete original identity commit.");
+    await checkSnapshot(stagedBrain);
     const fingerprint = await portableTreeSha256(stagedBrain, io);
     if (state.preparedSha256 && state.preparedSha256 !== fingerprint) throw new Error("Prepared portable import changed before publication.");
     state.preparedSha256 = fingerprint; await portableWriteJson(path, state, io);
@@ -538,7 +545,7 @@ export class PortableWorkspaceService {
       }
     }
     operation.signal.throwIfAborted();
-    await publishPortableDirectory(stagedBrain, target, "brain.json", io, async owner => { state.outputOwner = owner; await portableWriteJson(path, state, io); });
+    await publishPortableDirectory(stagedBrain, target, "brain.json", checkedPublication, async owner => { state.outputOwner = owner; await portableWriteJson(path, state, io); });
     state.published = true; await portableWriteJson(path, state, this.dependencies.io);
     // Keep immutable cargo and staging evidence; neither can become replay authority.
   }

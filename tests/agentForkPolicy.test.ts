@@ -1,8 +1,12 @@
 /** Host policy/config metadata only: no saved brain, native worker or model. */
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { agentForkPolicy, AgentForkPolicyConflictError, requireAgentForkSettingsUpdate } from "../src/main/agentForkPolicy";
 import { BrainRepository } from "../src/main/brainRepository";
 import { AgentForkService } from "../src/main/agentForkService";
+import { resourceConfigurationHash } from "../src/main/resourceConfigurationGuard";
 import { DEFAULT_CONFIG, type BrainDocument } from "../src/shared/types";
 import type { AgentForkSettings } from "../src/shared/agentFork";
 
@@ -63,6 +67,57 @@ describe("revision-checked agent settings", () => {
     const operation = f.repository.updateAgentForkSettings("root", request);
     request.settings.agentMaxConcurrent = 100; request.expectedRevision = "0".repeat(64);
     expect((await operation).config.agentMaxConcurrent).toBe(4);
+  });
+  it("commits only exact Connected Mini outer policy after the staged write guard", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-mini-agent-policy-metadata-")), directory = join(root, "root");
+    const outer = join(directory, "brain.json"), nativeRoot = join(directory, "engine", "brain.json");
+    const descriptor = join(directory, "engine", "mini-connected-sources", "mini-connected-sources.json");
+    const original = { id: "root", readiness: { state: "ready" }, lineage: { rootId: "root", generation: 0 }, hostData: { retained: true },
+      config: { ...DEFAULT_CONFIG, ...selected, architectureChoice: "mini", nativeArchitecture: { formatVersion: 9, sha256: "a".repeat(64) } } } as unknown as BrainDocument;
+    const get = async () => JSON.parse(await readFile(outer, "utf8")) as BrainDocument;
+    const repository = Object.assign(Object.create(BrainRepository.prototype), { root, hostPolicyOptions: {},
+      cloneCustody: { pending: async () => false }, get,
+      // Keep descriptor validation orthogonal to this inert outer writer fixture.
+      reviewMiniConnectedDocument: async (_id: string, value: unknown) => ({ brain: value as BrainDocument, source: {} }),
+      assertConnectedMiniSnapshotFences: async () => undefined, readExistingBrainDocument: async () => get()
+    }) as BrainRepository;
+    const choose = { expectedRevision: agentForkPolicy(original.config).revision,
+      settings: { ...selected, agentMaxConcurrent: 2 } };
+    try {
+      await mkdir(join(directory, "engine", "mini-connected-sources"), { recursive: true });
+      await Promise.all([writeFile(outer, JSON.stringify(original)), writeFile(nativeRoot, "opaque native Root metadata"), writeFile(descriptor, "opaque descriptor metadata")]);
+      const gate = { expectedConfigSha256: resourceConfigurationHash(original.config), signal: new AbortController().signal,
+        assertCurrent: async () => { if ((await readdir(directory)).some(name => name.endsWith(".host-preference-next"))) throw new Error("Fixture pairing revoked at staged write"); } };
+      await expect(repository.updateAgentForkSettings("root", choose, gate)).rejects.toThrow("Fixture pairing revoked at staged write");
+      expect(await get()).toEqual(original);
+      expect((await readdir(directory)).sort()).toEqual(["brain.json", "engine"]);
+      const saved = await repository.updateAgentForkSettings("root", choose, { ...gate, assertCurrent: async () => undefined });
+      expect(saved).toEqual({ ...original, config: { ...original.config, agentMaxConcurrent: 2 } });
+      expect(await get()).toEqual(saved);
+      expect(await readFile(nativeRoot, "utf8")).toBe("opaque native Root metadata");
+      expect(await readFile(descriptor, "utf8")).toBe("opaque descriptor metadata");
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  it("refuses ordinary agent policy publication when authority is lost after staging", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-agent-policy-metadata-")), directory = join(root, "root");
+    const outer = join(directory, "brain.json");
+    const original = { releaseFormat: "stable-1.0", id: "root", config: { ...DEFAULT_CONFIG, ...selected } };
+    const get = async () => JSON.parse(await readFile(outer, "utf8")) as BrainDocument;
+    const unchanged = async (brain: BrainDocument) => brain;
+    const repository = Object.assign(Object.create(BrainRepository.prototype), { root, hostPolicyOptions: {}, get,
+      compactConversationDocument: unchanged, compactActivityDocument: unchanged, observeCommittedBrain: async () => undefined,
+      toolPermissionStore: { read: async () => ({ records: [] }) }
+    }) as BrainRepository;
+    try {
+      await mkdir(directory);
+      await writeFile(outer, JSON.stringify(original));
+      const gate = { expectedConfigSha256: resourceConfigurationHash(original.config), signal: new AbortController().signal,
+        assertCurrent: async () => { if ((await readdir(directory)).some(name => name.endsWith(".next"))) throw new Error("Fixture pairing revoked at publication"); } };
+      const choose = { expectedRevision: agentForkPolicy(original.config).revision, settings: { ...selected, agentMaxConcurrent: 2 } };
+      await expect(repository.updateAgentForkSettings("root", choose, gate)).rejects.toThrow("Fixture pairing revoked at publication");
+      expect(await get()).toEqual(original);
+      expect(await readdir(directory)).toEqual(["brain.json"]);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
   it("status reads expose the current root revision, including child status, and fail closed when unavailable", async () => {
     let config = { ...selected };

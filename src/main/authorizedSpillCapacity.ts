@@ -35,3 +35,18 @@ export function authorizedSpillCapacity(snapshot: AuthorizedSpillStorageSnapshot
   return { capacityBytes: Math.min(capacity, globalCapacity),
     currentlyAvailableBytes: Math.min(available, globalAvailable), largestSingleAllocationBytes: Math.min(largest, globalCapacity) };
 }
+
+/** Primary volume telemetry charges only the part external authorized
+ * volumes cannot accommodate. This is a lower bound, not a placement grant;
+ * shared-pool, single-page and live writer checks still admit the full work. */
+export function minimumPrimarySpillBytes(snapshot: AuthorizedSpillStorageSnapshot | undefined, input: {
+  selectedPoolBytes: number; primaryRequiredBytes: number;
+}, spillBytes: number): number {
+  if (!Number.isSafeInteger(spillBytes) || spillBytes < 0) throw new Error("Invalid exact Mini spill extent.");
+  if (!spillBytes || !snapshot) return spillBytes;
+  if (!snapshot.groups.some(group => group.primaryVolume)) return 0;
+  const external = snapshot.groups.filter(group => !group.primaryVolume);
+  if (!external.length) return spillBytes;
+  const externalAvailable = authorizedSpillCapacity({ ...snapshot, groups: external }, input).currentlyAvailableBytes;
+  return Math.max(0, spillBytes - externalAvailable);
+}

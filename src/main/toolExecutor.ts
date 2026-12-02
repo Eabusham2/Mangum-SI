@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { MapAdapterError, type MapsService } from "./mapsService";
 import { CalendarEffectError, type CalendarService } from "./calendarService";
+import { companionConnectedReadPermissions } from "./companionConnectedReadReview";
 import { MapBasemapError, type MapBasemapService } from "./mapBasemapService";
 import { McpTaskCustodyError, mcpTaskReceiptFromFailure } from "./mcpTaskFailure";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -102,6 +103,7 @@ import { ProcessMemoryWorkspaceError } from "./processMemoryWorkspace";
 import { ClipboardOperationError } from "./clipboardService";
 import { htmlImageCandidates, searchImageCandidates } from "./webImageReferences";
 import { ActionReviewer, actionReviewerProposalSha256, type ActionReviewerProposal } from "./actionReviewer";
+import { companionOfflinePluginDelegate } from "./companionOfflinePluginReview";
 import type { ActionReviewerApprovalReview } from "../shared/actionReviewer";
 import type { HostActionOriginAuthority } from "../shared/hostActionAuthority";
 import { checkedApiTeacherToolCommand, executeApiTeacherTool, type ApiTeacherToolService } from "./apiTeacherTool";
@@ -1122,6 +1124,7 @@ export class ToolExecutor {
         context.nativeActionId !== undefined && (!context.chatTurnId || !/^[a-f0-9]{32}$/.test(context.nativeActionId)))) throw new Error("Invalid host-owned learning action context.");
     const controller = new AbortController();
     const origin = context?.originAuthority;
+    const companionApproval = context?.exactCompanionApproval;
     const originRevision = origin?.revision;
     const originAssert = origin?.assertCurrent;
     const originSignal = origin?.signal;
@@ -1180,6 +1183,11 @@ export class ToolExecutor {
       });
     };
     try {
+      if (companionApproval) {
+        if (!origin || !invocation.approvalToken || (companionApproval === "offline-plugin") !== invocation.toolId.startsWith("plugin."))
+          throw new Error("An exact companion approval requires its live pairing, matching operation kind and one-use token.");
+        await requireCurrentOrigin();
+      }
       if (context?.chatTurnId && context.nativeActionId && invocation.toolId !== VOICE_TRANSCRIPT_TOOL) {
         const retained = await this.service.recoverCompletedNativeEffect?.(invocation,
           { turnId: context.chatTurnId, neuralActionId: context.nativeActionId });
@@ -1193,6 +1201,10 @@ export class ToolExecutor {
       const rawResolvedPlugin = await this.customTools?.resolve(invocation);
       const resolvedPlugin = rawResolvedPlugin ? structuredClone(rawResolvedPlugin) : undefined;
       const effectiveInvocation = resolvedPlugin?.nested ?? invocation;
+      if ((companionApproval === "offline-plugin" && (!resolvedPlugin || effectiveInvocation.brainId !== invocation.brainId ||
+          !companionOfflinePluginDelegate(effectiveInvocation.toolId, effectiveInvocation.action, effectiveInvocation.arguments))) ||
+          (companionApproval !== undefined && companionApproval !== "offline-plugin" && resolvedPlugin))
+        throw new Error("The approved operation changed; return to the current review.");
       let transcriptText: string | undefined;
       if (effectiveInvocation.toolId === VOICE_TRANSCRIPT_TOOL) {
         if (resolvedPlugin || effectiveInvocation.action !== VOICE_TRANSCRIPT_ACTION || !context?.nativeActionId ||
@@ -1210,6 +1222,14 @@ export class ToolExecutor {
         ? await this.invocationPermission(effectiveInvocation, context?.chatTurnId, controller.signal)
         : undefined;
       const supplementalIds = supplementalPermissionIds(effectiveInvocation);
+      if (companionApproval === "connected-read") {
+        const expected = companionConnectedReadPermissions(invocation.toolId, invocation.action, invocation.arguments);
+        const actual = [effectiveInvocation.toolId, ...supplementalIds];
+        if (!expected || expected.length !== actual.length || !expected.every((id, index) => id === actual[index]))
+          throw new Error("The approved connected read changed or requires review in Studio.");
+      } else if (companionApproval === "direct" && supplementalIds.length) {
+        throw new Error("The approved operation now needs a separate permission review.");
+      }
       for (const toolId of supplementalIds) this.activeExecutions.get(id)?.permissionToolIds.add(toolId);
       const supplemental = await Promise.all(supplementalIds.map(async toolId => ({ toolId, ...await this.permission(invocation.brainId, toolId) })));
       const timedUltraNative = context?.nativeActionId && await this.service.ultraNativeToolTimingEnabled?.(invocation.brainId, context.chatTurnId);
@@ -1378,6 +1398,8 @@ export class ToolExecutor {
         : authorityRevision;
       const approved = this.consumeApproval(invocation, approvalRevision);
       let actionReview = approved?.actionReview;
+      if (companionApproval && (!approved || reviewerSnapshot?.configuration.enabled && !actionReview))
+        throw new Error("The exact companion approval expired or changed; review the current operation again.");
       if (reviewer && reviewerSnapshot?.configuration.enabled && !actionReview) actionReview = await reviewer.inspect(proposal, reviewerSnapshot, controller.signal);
       if (actionReview) base.actionReview = structuredClone(actionReview);
       const requireCurrentReviewer = async (): Promise<void> => {
@@ -1476,6 +1498,7 @@ export class ToolExecutor {
       controller.signal.throwIfAborted();
       await requireCurrentPermission();
       await requireCurrentReviewer();
+      if (companionApproval) await requireCurrentOrigin();
       controller.signal.throwIfAborted();
       let output: unknown;
       try {

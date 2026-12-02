@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from omni_core import evolution as E
 from omni_core import ultra_native_evolution as U
 from omni_core import autonomous_practice as A
-from omni_core.autonomous_practice_tasks import create_practice_contract
+from omni_core.autonomous_practice_tasks import create_owner_practice_contract, practice_contract_for_task
 from omni_core.persistence import atomic_write_json
 from tests.engine import test_native_evolution_statistics as statistics_fixtures
 
@@ -29,7 +29,7 @@ def prepared_manifest():
 def outcome(prepared, successes, prefix):
     episodes = []
     for index, task in enumerate(prepared["holdoutTasks"]):
-        contract = create_practice_contract(task["seed"], family=task["family"])
+        contract = practice_contract_for_task(task)
         identity = prefix + str(index).zfill(31)
         episodes.append({"task": copy.deepcopy(task), "samplingSeed": int(E._json_sha256([contract.digest, "holdout"])[:13], 16),
             "contractSha256": contract.digest, "fixtureSha256": contract.fixture_sha256, "verifierSha256": contract.verifier_sha256,
@@ -86,6 +86,23 @@ class PracticeProposalBoundaryTests(unittest.TestCase):
 
 
 class PracticeEvaluationGateTests(unittest.TestCase):
+    def test_owner_defined_holdouts_still_gate_improvement_with_the_same_frozen_cases(self):
+        def selected(seed, note):
+            family = "owner-checklist"
+            case = {"instruction": "Make a checklist.", "inputs": {"note.txt": note},
+                "expectedOutputs": {"list.md": "- [ ] " + note}}
+            contract = create_owner_practice_contract(seed, family, case)
+            return {"family": family, "seed": seed, "ownerCase": case, "contractSha256": contract.digest}
+        prepared = {**prepared_manifest(), "version": 2, "trainingTasks": [selected(1, "training")],
+            "holdoutTasks": [selected(2, "first"), selected(3, "second")]}
+        prepared["manifestSha256"] = A._sha({key: value for key, value in prepared.items() if key != "manifestSha256"})
+        before, after = outcome(prepared, {0}, "a"), outcome(prepared, {0, 1}, "b")
+        self.assertTrue(E._practice_evaluation_checks(prepared, before, after)["practiceStrictImprovement"])
+        incompatible = copy.deepcopy(after)
+        incompatible["episodes"][1]["task"]["ownerCase"]["expectedOutputs"]["list.md"] = "changed after evaluation"
+        with self.assertRaisesRegex(ValueError, "whole-task verification evidence"):
+            E._practice_evaluation_checks(prepared, before, incompatible)
+
     def test_real_contract_identity_and_paired_seed_require_strict_added_success_without_losing_one(self):
         prepared = prepared_manifest(); before = outcome(prepared, {0}, "a")
         for successes, expected in (({0, 1}, True), ({0}, False), ({1, 2}, False)):

@@ -217,17 +217,17 @@ def _practice_request(*, practice, nap, nap_development, texts, source_ids, epoc
 
 def _practice_evaluation_receipt(prepared, value):
     from .autonomous_practice import validate_prepared
-    from .autonomous_practice_tasks import create_practice_contract
+    from .autonomous_practice_tasks import practice_contract_for_task
     validate_prepared(prepared)
     def digest(item): return type(item) is str and len(item) == 64 and all(char in "0123456789abcdef" for char in item)
     if (type(value) is not dict or value.get("complete") is not True or value.get("manifestSha256") != prepared["manifestSha256"]
             or not digest(value.get("policySha256")) or type(value.get("episodes")) is not list
             or len(value["episodes"]) != len(prepared["holdoutTasks"])):
         raise ValueError("Practice evaluation omitted its frozen independently generated whole-task contracts")
-    train_fixtures = {create_practice_contract(row["seed"], family=row["family"]).fixture_sha256 for row in prepared["trainingTasks"]}
+    train_fixtures = {practice_contract_for_task(row).fixture_sha256 for row in prepared["trainingTasks"]}
     attempts, fixtures = set(), set()
     for task, episode in zip(prepared["holdoutTasks"], value["episodes"]):
-        contract = create_practice_contract(task["seed"], family=task["family"])
+        contract = practice_contract_for_task(task)
         if (type(episode) is not dict or episode.get("task") != task or episode.get("contractSha256") != contract.digest
                 or episode.get("fixtureSha256") != contract.fixture_sha256 or episode.get("verifierSha256") != contract.verifier_sha256
                 or episode.get("policyBound") is not True or episode.get("policySha256") != value["policySha256"]
@@ -975,11 +975,12 @@ class NeuralEvolutionManager:
         if not path.is_file() or _file_sha256(path) != record.get("evaluationFileSha256"):
             raise ValueError("native promotion requires independently recorded actual evaluation evidence")
         evaluation = read_json(path)
+        native_integrity = "miniPackedIntegrity" if record.get("nativeFormat") == "mini-littlebit" else "ternaryCoverage"
         if (evaluation != record.get("evaluation") or evaluation.get("passed") is not True
             or _json_sha256({key: value for key, value in evaluation.items() if key != "evaluationSha256"}) != evaluation.get("evaluationSha256")
             or any(evaluation.get("checks", {}).get(key) is not True for key in (
                 "integrity", "architectureCompatible",
-                "resources", "ternaryCoverage", "objectiveNonRegression", "capabilityRetention", "neuralRetention", "changed"))):
+                "resources", native_integrity, "objectiveNonRegression", "capabilityRetention", "neuralRetention", "changed"))):
             raise ValueError("native evaluation/promotion gates are incomplete or were altered")
         practice = any(key in record for key in ("practiceRequested", "practice", "practiceTrainingProofSha256"))
         if practice and (record.get("practiceRequested") is not True or evaluation.get("practiceTrainingProofSha256") != record.get("practiceTrainingProofSha256")
@@ -1009,7 +1010,7 @@ class NeuralEvolutionManager:
         return _file_sha256(path)
 
     def _load_practice_training(self, candidate_id, record, baseline, *, state_checksum,
-            metadata_sha256, candidate=None, signature=None, evaluation=None):
+            metadata_sha256, candidate=None, signature=None, evaluation=None, cancel_check=None):
         if not _practice_candidate(record, baseline):
             raise ValueError("Practice verification requires its independently protected candidate identity")
         path = self.baselines_path / (candidate_id + ".practice.json")
@@ -1030,6 +1031,15 @@ class NeuralEvolutionManager:
         if evaluation is not None and (evaluation.get("practiceTrainingProofSha256") != expected
                 or any(evaluation.get("checks", {}).get(key) is not True for key in PRACTICE_CHECKS)):
             raise ValueError("Practice promotion requires the exact independently evaluated native/whole-task proof")
+        if "geometryHoldouts" in baseline:
+            from .autonomous_practice import require_practice_geometry_independence
+
+            engine = candidate.engine_path if candidate is not None else self._model_path(self.candidates_path / candidate_id) / "engine"
+            geometry = load_registered_geometry_holdouts(engine, cancelled=cancel_check)
+            if geometry["benchmarkSha256"] != baseline["geometryHoldouts"]["benchmarkSha256"]:
+                raise ValueError("Practice lost its exact registered evaluation")
+            require_practice_geometry_independence(baseline["practiceManifest"], geometry,
+                self.brain.resource_policy, cancelled=cancel_check)
         from .autonomous_practice_proof import verify_practice_training, verify_practice_proof_bindings
         bindings = dict(candidate_id=candidate_id, state_checksum=state_checksum, metadata_sha256=metadata_sha256,
             evidence_directory=self.candidates_path / candidate_id)
@@ -1208,6 +1218,7 @@ class NeuralEvolutionManager:
     ) -> Dict[str, Any]:
         from .mini_factor_candidate import is_mini_factor_patch
         mini_factor = is_mini_factor_patch(weight_patch)
+        mini_practice = practice_prepared is not None and self.brain.__dict__.get("_mini_native_host") is not None
         if self.brain.__dict__.get("_ultra_native_host") is not None:
             if mini_factor:
                 raise ValueError("A Mini factor patch cannot edit or convert an Ultra candidate")
@@ -1217,9 +1228,24 @@ class NeuralEvolutionManager:
                 architecture_change=architecture_change, progress=progress, cancel_check=cancel_check,
                 geometry_holdouts=geometry_holdouts, recursive_parent_candidate_id=recursive_parent_candidate_id,
                 weight_patch=weight_patch, nap_prepared=nap_prepared, practice_prepared=practice_prepared)
+        from .unlearning_replay import require_eligible_evolution_texts
+
         proposal_started = time.monotonic()
         assert_architecture_quiescent(self.brain)
+        clean_texts = list(nap_prepared["texts"]) if nap_prepared is not None else [
+            text.replace("\x00", "")
+            for text in (texts or [])
+            if isinstance(text, str) and text.strip()
+        ]
+        if nap_prepared is None:
+            require_eligible_evolution_texts(self.brain, clean_texts, cancelled=cancel_check)
         weight_admission = weight_admission_record = None
+        if mini_practice:
+            from .mini_factor_candidate import _solo
+            from .mini_practice_credit import mini_practice_inventory
+
+            _solo(self.brain)
+            mini_practice_inventory(self.brain)
         if mini_factor:
             from .mini_factor_candidate import admit_mini_factor_patch
             if (texts or source_ids or type(epochs) is not int or epochs != 1 or learning_rate is not None or latent_replay
@@ -1246,18 +1272,17 @@ class NeuralEvolutionManager:
         # Autonomous practice instead freezes independent generated whole-task
         # contracts and must pass its separate protected evaluator below.
         if practice_prepared is None or getattr(self.brain, "geometry_holdout_registration", None) is not None:
-            load_registered_geometry_holdouts(self.engine_path, cancelled=cancel_check)
+            geometry = load_registered_geometry_holdouts(self.engine_path, cancelled=cancel_check)
+            if practice_prepared is not None:
+                from .autonomous_practice import require_practice_geometry_independence
+
+                require_practice_geometry_independence(practice_prepared, geometry, self.brain.resource_policy, cancelled=cancel_check)
         candidate_type = (
             "weights" if weight_patch is not None else "architecture" if architecture_mutation is not None else "neural"
         )
         epochs = int(epochs)
         if epochs < 1:
             raise ValueError("epochs must be positive")
-        clean_texts = list(nap_prepared["texts"]) if nap_prepared is not None else [
-            text.replace("\x00", "")
-            for text in (texts or [])
-            if isinstance(text, str) and text.strip()
-        ]
         selected_sources = [
             str(value) for value in (source_ids or []) if str(value)
         ]
@@ -1296,7 +1321,7 @@ class NeuralEvolutionManager:
             status="editing" if weight_patch is not None else "training",
             candidateType=candidate_type,
             **({"nativeFormat": "basic-ternary"} if basic_native_candidate else {}),
-            **({"nativeFormat": "mini-littlebit", "promotionAvailable": False} if mini_factor else {}),
+            **({"nativeFormat": "mini-littlebit", "promotionAvailable": False} if mini_factor or mini_practice else {}),
             parentParameterChecksum=parent_parameter_checksum,
             parentStateChecksum=parent_state_checksum,
             parentMetadataSha256=parent_metadata_sha256,
@@ -1343,11 +1368,19 @@ class NeuralEvolutionManager:
                 model_path, expected_brain_id=self.brain.brain_id
             )
             self._require_isolated_candidate(candidate, model_engine)
+            if mini_practice:
+                from .mini_factor_candidate import _isolated
+
+                _isolated(self.brain, candidate, candidate_dir, candidate_id)
+                if (_file_sha256(model_engine / "brain.json") != parent_metadata_sha256
+                        or _file_sha256(stable / "brain.json") != parent_metadata_sha256):
+                    raise ValueError("Mini practice did not clone its exact original saved Root")
             source_lookup = {
                 str(source.get("id")): source
                 for source in candidate.training_sources
                 if isinstance(source, Mapping)
             }
+            retained_start = len(clean_texts)
             unavailable_sources: List[str] = []
             for source_id in (() if nap_prepared is not None else selected_sources):
                 source = source_lookup.get(source_id)
@@ -1361,6 +1394,8 @@ class NeuralEvolutionManager:
                     "selected sources have no retained text; enable latentReplay: %s"
                     % ", ".join(unavailable_sources)
                 )
+            # The isolated copy supplies bytes, never another forgetting authority.
+            require_eligible_evolution_texts(self.brain, clean_texts[retained_start:], cancelled=cancel_check)
             # Stable de-duplication preserves caller order.
             clean_texts = list(dict.fromkeys(clean_texts))
             if geometry_change and not clean_texts and not latent_replay:
@@ -1672,6 +1707,9 @@ class NeuralEvolutionManager:
             practice_measurement_sha = None
             if practice_prepared is not None:
                 changed = candidate_parameter_checksum != parent_parameter_checksum
+                if mini_practice and (_file_sha256(self.engine_path / "brain.json") != parent_metadata_sha256
+                        or self.brain.parameter_checksum() != parent_parameter_checksum):
+                    raise ValueError("The original Mini changed during its private autonomous practice")
                 if training.get("practice", {}).get("completed") is True:
                     practice_measurement_sha = self._seal_practice_training(candidate_id, candidate,
                         _architecture_signature(model_engine), training, baseline_manifest,
@@ -1747,7 +1785,7 @@ class NeuralEvolutionManager:
                 unsafeTensorFiles=unsafe_files,
                 modelFiles=({"metadata": "model/engine/brain.json", "nativeState": "Root-selected immutable MSS roles",
                             **({"factorEditJournal": "mini-factor-edit.json"} if mini_factor else {})}
-                    if basic_native_candidate or mini_factor else {
+                    if basic_native_candidate or mini_factor or mini_practice else {
                     "metadata": "model/engine/brain.json",
                     "core": "model/engine/core.safetensors",
                     "plasticity": "model/engine/plasticity.safetensors",
@@ -1829,8 +1867,9 @@ class NeuralEvolutionManager:
             candidate_architecture = _architecture_signature(model_engine)
             from .mini_factor_candidate import is_mini_factor_patch, verify_mini_factor_candidate
             mini_factor = is_mini_factor_patch(baseline.get("weightPatch"))
-            if (record.get("nativeFormat") == "mini-littlebit") != mini_factor:
-                raise ValueError("Mini factor candidate lost its exact paired evaluation method")
+            mini_practice = practice_candidate and candidate.__dict__.get("_mini_native_host") is not None
+            if (record.get("nativeFormat") == "mini-littlebit") != (mini_factor or mini_practice):
+                raise ValueError("Mini candidate lost its exact paired evaluation method")
             mini_audit = (verify_mini_factor_candidate(self.brain, candidate, candidate_dir, candidate_id,
                 record, baseline, cancelled=cancel_check) if mini_factor else None)
             nap_training = None
@@ -1842,7 +1881,13 @@ class NeuralEvolutionManager:
             if practice_candidate:
                 practice_training = self._load_practice_training(candidate_id, record, baseline,
                     state_checksum=state_checksum, metadata_sha256=_file_sha256(model_engine / "brain.json"),
-                    candidate=candidate, signature=candidate_architecture)
+                    candidate=candidate, signature=candidate_architecture, cancel_check=cancel_check)
+                if mini_practice:
+                    from .autonomous_practice_proof import audit_mini_practice_packed_owners
+                    from .mini_factor_candidate import _isolated
+
+                    _isolated(self.brain, candidate, candidate_dir, candidate_id)
+                    mini_audit = audit_mini_practice_packed_owners(candidate)
             geometry_manifest, geometry_training = None, None
             if geometry_change:
                 geometry_manifest = self._load_geometry_migration(candidate_dir, record, baseline)
@@ -1896,7 +1941,7 @@ class NeuralEvolutionManager:
                 resource_passed = not admission.get("memoryPressure", True) and not admission.get("diskPressure", True)
             resources["growthBytes"] = growth_bytes
             resources["host"] = resource_readings
-            audit = mini_audit if mini_factor else candidate._ternary_audit()
+            audit = mini_audit if mini_factor or mini_practice else candidate._ternary_audit()
             native_integrity_passed = (
                 float(audit.get("coverage", 0.0)) == 1.0
                 and not audit.get("violations")
@@ -1948,7 +1993,7 @@ class NeuralEvolutionManager:
                 "integrity": integrity_passed,
                 "architectureCompatible": architecture_passed,
                 "resources": resource_passed,
-                "miniPackedIntegrity" if mini_factor else "ternaryCoverage": native_integrity_passed,
+                "miniPackedIntegrity" if mini_factor or mini_practice else "ternaryCoverage": native_integrity_passed,
                 "objectiveNonRegression": objective_passed,
                 "capabilityRetention": capability_passed,
                 "neuralRetention": retention_passed,
@@ -2005,7 +2050,7 @@ class NeuralEvolutionManager:
                 "failures": failures,
                 "metrics": metrics,
                 "resources": resources,
-                **({"miniPackedAudit": audit, "promotionAvailable": False} if mini_factor else {"ternaryAudit": audit}),
+                **({"miniPackedAudit": audit, "promotionAvailable": False} if mini_factor or mini_practice else {"ternaryAudit": audit}),
                 "architectureMutation": record.get(
                     "architectureMutation"
                 ),

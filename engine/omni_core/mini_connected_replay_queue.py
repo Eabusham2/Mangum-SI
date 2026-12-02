@@ -6,8 +6,9 @@ import json
 import math
 
 from .mini_connected_layout import is_mini_connected_digest
-from .mini_connected_inherited_replay import (FIELD as _INHERITED, checked_inherited_queue, completed_inherited_origin,
-    empty_inherited_replay, inherited_scope_settings, require_inherited_job_identity, require_inherited_replay_message, require_inherited_text_job)
+from .mini_connected_inherited_replay import (FIELD as _INHERITED, append_mini_replay_completion, checked_inherited_queue,
+    completed_inherited_origin, empty_inherited_replay, inherited_scope_settings, require_inherited_job_identity,
+    require_inherited_replay_message, require_inherited_text_job, require_mini_replay_completion_capacity)
 from .native_audio_chat import observed_input_sha256
 from .online_replay import initial_replay_cursor, replay_window, validate_replay_cursor
 from .unlearning_fence import reject_source
@@ -54,11 +55,11 @@ def _validate(brain, value, *, ledger=None):
             or value["brainId"] != brain.brain_id
             or type(value["pending"]) is not list or type(value["completed"]) is not list
             or type(value.get("trainingSteps", 0)) is not int or not 0 <= value.get("trainingSteps", 0) <= (1 << 53) - 1
-            or len(value["completed"]) > COMPLETED_CHAT_SLOW_LEARNING
             or not all(is_mini_connected_digest(item) for item in value["completed"])):
         raise ValueError("Connected Mini replay queue has another identity or layout")
     descriptor = brain._mini_connected_cortex._descriptor if value["version"] == 2 else None
     inherited = checked_inherited_queue(value, descriptor, brain.brain_id)
+    require_mini_replay_completion_capacity(value["completed"], inherited["completed"], per_scope=COMPLETED_CHAT_SLOW_LEARNING)
     if inherited["streaks"]:
         configs = tuple(region.config for region in brain.decoder.regions)
         if any(streak >= inherited_scope_settings(descriptor, owner, configs).growth_patience
@@ -181,6 +182,13 @@ def consolidate_mini_connected_replay(brain, job_id, cancel_check):
                 or selected.get(_INHERITED, empty_inherited_replay()) != _live_inherited_replay(brain)):
             raise ValueError("Connected Mini replay cannot use an unselected queue")
         matching = [job for job in selected["pending"] if not requested or job["jobId"] == requested]
+        from .unlearning_replay import eligible_chat_replay_jobs
+        try:
+            matching = eligible_chat_replay_jobs(brain, matching, ledger=ledger, cancelled=stopped)
+        except InterruptedError as error:
+            if stopped():
+                raise ChatGenerationCancelled("background chat learning was cancelled") from error
+            raise
         if not matching:
             return {"brainId": brain.brain_id, "processed": False, "pending": len(selected["pending"]),
                     "idempotent": bool(requested and requested in selected["completed"])}
@@ -222,12 +230,11 @@ def consolidate_mini_connected_replay(brain, job_id, cancel_check):
             brain.pending_chat_slow_learning = [progressed if job["jobId"] == operation else job
                 for job in brain.pending_chat_slow_learning if job["jobId"] != operation or not complete]
             if complete:
-                brain.completed_chat_slow_learning = [*brain.completed_chat_slow_learning, operation][-COMPLETED_CHAT_SLOW_LEARNING:]
                 inherited = _live_inherited_replay(brain)
-                if scope is not None:
-                    inherited["completed"][operation] = completed_inherited_origin(record)
-                inherited["completed"] = {key: origin for key, origin in inherited["completed"].items()
-                    if key in brain.completed_chat_slow_learning}
+                origin = completed_inherited_origin(record) if scope is not None else None
+                brain.completed_chat_slow_learning, inherited["completed"] = append_mini_replay_completion(
+                    brain.completed_chat_slow_learning, inherited["completed"], operation, origin,
+                    per_scope=COMPLETED_CHAT_SLOW_LEARNING)
             mount.commit_checkpoint(worker, brain, operation, cancelled=stopped)
         after = brain._slow_parameter_checksum()
     except BaseException as error:

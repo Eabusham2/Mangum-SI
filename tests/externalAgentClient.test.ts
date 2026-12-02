@@ -40,6 +40,62 @@ const compatibleCall = (finish = "tool_calls") => [
 beforeEach(() => { network.mockReset(); network.mockResolvedValue(undefined); });
 
 describe("external helper provider-native tool transport", () => {
+  it("uses the installation switch for loopback framing without changing tool proposals or provider operands", async () => {
+    const readAccelerationEnabled = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const fetcher = vi.fn<typeof fetch>(async () => sse(compatibleCall()));
+    const client = new ExternalAgentClient({ fetch: fetcher, readAccelerationEnabled });
+    const signal = new AbortController().signal;
+    const off = await client.turn(request("ollama"), input(), signal);
+    expect(await client.turn(request("ollama"), input(), signal)).toEqual(off);
+    expect(off.toolCalls).toHaveLength(2);
+    expect(body(fetcher, 1)).toEqual(body(fetcher));
+    expect(readAccelerationEnabled).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("does not deliver already buffered events after Stop with Acceleration %s", async accelerated => {
+    const cancel = new AbortController(), stopped = new Error("Fixture stopped the helper");
+    const events = [{ choices: [{ delta: { content: "first" } }] }, { choices: [{ delta: { content: "stale" }, finish_reason: "stop" }] }];
+    // One transport chunk contains both events: a check only before read() misses the second.
+    const response = new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    const client = new ExternalAgentClient({ fetch: vi.fn(async () => response), readAccelerationEnabled: async () => accelerated });
+    const delivered: string[] = [];
+    await expect(client.turn(request("ollama"), input(), cancel.signal, async delta => {
+      delivered.push(delta);
+      cancel.abort(stopped);
+    })).rejects.toBe(stopped);
+    expect(delivered).toEqual(["first"]);
+  });
+
+  it("cancels a pending HTTP body read on Stop without waiting for the next provider byte", async () => {
+    const abort = new AbortController(), stopped = new Error("Fixture stopped a stalled helper");
+    let notifyPull!: () => void, source!: ReadableStreamDefaultController<Uint8Array>, didSettle = false;
+    const pull = new Promise<void>(resolve => { notifyPull = resolve; });
+    const cancel = vi.fn();
+    const unread = new ReadableStream<Uint8Array>({ start: controller => { source = controller; }, pull: notifyPull, cancel }, { highWaterMark: 0 });
+    const client = new ExternalAgentClient({ fetch: vi.fn(async () => new Response(unread)) });
+    const result = client.turn(request("ollama"), input(), abort.signal).then(value => {
+      didSettle = true; return value;
+    }, error => { didSettle = true; return error; });
+    await pull;
+    abort.abort(stopped);
+    try {
+      await vi.waitFor(() => expect(didSettle).toBe(true), { timeout: 800 });
+      expect(await result).toBe(stopped);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(stopped);
+    } finally {
+      if (!didSettle) { source.close(); await result; }
+    }
+  });
+
+  it("does not authorize a completed CLI proposal if its final visible callback stops the turn", async () => {
+    const abort = new AbortController(), stopped = new Error("Fixture stopped the CLI helper");
+    const client = new ExternalAgentClient({ cli: { stream: async (_selected, emit) => {
+      await emit(JSON.stringify({ text: "Proposed", complete: true,
+        toolCalls: [{ id: "cancelled-call", toolId: "plugin.fixture-clock", action: "read:now", arguments: {} }] }));
+    } } });
+    await expect(client.turn(request("codex-cli"), input(), abort.signal, () => abort.abort(stopped))).rejects.toBe(stopped);
+  });
+
   it("reports an explicit provider context refusal but never classifies ordinary HTTP errors as rollover", async () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ error: { code: "context_length_exceeded" } }, { status: 400 }))

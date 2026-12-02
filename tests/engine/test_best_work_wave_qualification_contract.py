@@ -18,6 +18,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from omni_core.acceleration import acceleration_enabled, acceleration_scope
+from omni_core.best_work_parallel import joined_forward_width
 
 
 CORE = (Path(__file__).resolve().parents[2] / "engine") / "omni_core"
@@ -65,7 +66,14 @@ def extracted_executor(scope):
 class Tensor:
     def __init__(self, values, shape=(1, 4), dtype="inert-i64", device="cpu"):
         self.values, self.shape, self.dtype = list(values), tuple(shape), dtype
-        self.device = SimpleNamespace(type=device)
+        self.device = Device(device)
+
+
+class Device:
+    def __init__(self, device):
+        self.type, _, index = device.partition(":")
+        self.index = int(index) if index else None
+    def __str__(self): return self.type if self.index is None else f"{self.type}:{self.index}"
 
 
 class Pause(RuntimeError): pass
@@ -82,6 +90,8 @@ class Harness:
         self.requests, self.forks, self.admissions, self.runs, self.joined_calls = [], [], [], [], []
         self.originals, self.hook, self.leases = [], None, []
         self.proof_constructions, self.global_armed_checks = [], []
+        self.observed_candidates, self.synchronized_devices, self.fork_targets = [], [], []
+        self.cuda_proof = None
         self.observation_retirements = 0
         self.frames = []
         self.synapses = SimpleNamespace(_native_transmission_observer=None)
@@ -177,14 +187,19 @@ class Harness:
 
         def retire_observation(): self.observation_retirements += 1
 
+        def fork_cache(cache, device):
+            self.fork_targets.append(device)
+            return Fork(copy.deepcopy(cache))
+
         self.ops = SimpleNamespace(_hash_tensor=tensor_hash, cache_sha=digest,
-            _fork=lambda cache, _device: Fork(copy.deepcopy(cache)), _closure=lambda: {
+            _fork=fork_cache, _closure=lambda: {
                 "regions": (("root", SimpleNamespace(router=SimpleNamespace(synapses=self.synapses))),)}, _scope=scope,
             _state=source_state, _layout=layout, retire_observation=retire_observation)
         self.recorder = WHOLE["WholePathRecorder"](clock_ns=lambda: self.clock)
 
         @contextmanager
-        def observation_resources(_candidate, budget):
+        def observation_resources(candidate, budget):
+            self.observed_candidates.append(candidate)
             reads = 0
             def reading():
                 nonlocal reads
@@ -199,7 +214,8 @@ class Harness:
             return self.armed
 
         self.host = SimpleNamespace(cached_operations=self.ops, _budgets=lambda: {"ram": self.budget},
-            synchronize=lambda devices: list(devices), counters=lambda: dict.fromkeys(WHOLE["COUNTERS"], 0),
+            synchronize=lambda devices: self.synchronized_devices.append(tuple(devices)) or list(devices),
+            counters=lambda: dict.fromkeys(WHOLE["COUNTERS"], 0),
             observation_resources=observation_resources, whole_path_scheduler=SimpleNamespace(ops=SimpleNamespace(armed=globally_armed)))
         self.controller = SimpleNamespace(ops=self.host, recorder=self.recorder, owner_session="synthetic-current-session")
 
@@ -226,6 +242,7 @@ class Harness:
 
         def joined(requests, *, policy, cancelled):
             self.joined_calls.append(tuple(requests))
+            assert all(str(request.window.device) == self.brain.device for request in requests)
             before, self.mode = self.mode, "joined"
             try:
                 for request in requests: request.run(cancelled)
@@ -266,8 +283,14 @@ class Harness:
         self.Invocation, self.Request = Invocation, Request
         self.namespace = {"ExitStack": ExitStack, "nullcontext": nullcontext, "os": SimpleNamespace(cpu_count=lambda: 8),
             "acceleration_enabled": acceleration_enabled,
-            "torch": SimpleNamespace(Tensor=Tensor, get_num_threads=lambda: 1, get_rng_state=lambda: Tensor([self.rng])),
-            "execute_admitted_forward_wave": joined, "CacheFork": Fork, "GenerationInvocation": Invocation,
+            "torch": SimpleNamespace(Tensor=Tensor, get_num_threads=lambda: 1, get_rng_state=lambda: Tensor([self.rng]),
+                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+                mps=SimpleNamespace(get_rng_state=lambda: Tensor([self.rng])),
+                cuda=SimpleNamespace(get_rng_state=lambda _device: Tensor([self.rng]))),
+            "execute_admitted_forward_wave": joined, "joined_forward_width": joined_forward_width,
+            "CacheFork": Fork, "GenerationInvocation": Invocation,
+            "_accelerator_join_observers_clear": lambda: True,
+            "qualified_cuda_home": lambda *_args: self.cuda_proof,
             "close_generation_snapshot": lambda _snapshot: None,
             "NativeForwardRequest": Request, "digest": digest, "select_whole_path_candidate": WHOLE["select_whole_path_candidate"],
             "NativeDecoderExecutionOps": native_host, "NativeCachedWholeOperationOps": native_ops,
@@ -301,6 +324,88 @@ class Harness:
 
 
 class BestWorkWaveQualificationContracts(unittest.TestCase):
+    def test_mini_cuda_lanes_win_only_against_both_exact_cpu_schedules(self):
+        for device_ns, drift, expected, samples in ((35, False, "synthetic-mini-cuda", 9),
+                (120, False, "synthetic-joined-wave", 9), (35, True, "synthetic-joined-wave", 7)):
+            with self.subTest(device_ns=device_ns, drift=drift):
+                h = self.harness(joined_ns=80)
+                requests = h.make()
+                h.brain.decoder.mini_memory = object()
+                h.ops.ready = lambda *_: True
+                h.host.topology_sha = lambda: digest("selected-cuda-cohort")
+                projection = SimpleNamespace(devices=("cuda:0", "cuda:1"), identity=("exact-cohort",))
+                ordinary_join = h.namespace["execute_admitted_forward_wave"]
+                def run_wave(requests, *, policy, cancelled, branch_projection=None):
+                    if branch_projection is None:
+                        return ordinary_join(requests, policy=policy, cancelled=cancelled)
+                    self.assertIs(branch_projection, projection)
+                    prior, h.mode = h.mode, "cuda-lanes"
+                    try:
+                        for request in requests:
+                            request.run(cancelled)
+                            if drift:
+                                logits, cache, state = request.result
+                                request.result = Tensor([0]), cache, state
+                        h.clock += device_ns
+                    finally:
+                        h.mode = prior
+                    return {"concurrency": "synthetic-mini-cuda", "parallelWaves": 1, "projectedWaves": 1}
+                h.namespace.update(MiniBestWorkHost=lambda _: h.host, MiniBestWorkOps=lambda *_: h.ops,
+                    prepare_mini_best_work_cuda_lanes=lambda *_: projection, execute_admitted_forward_wave=run_wave)
+                result = h.executor(requests)
+                self.assertEqual(result["concurrency"], expected)
+                self.assertEqual([request.calls for request in requests], [1, 1])
+                self.assertEqual(h.recorder._sequence, samples)
+                self.assertIn(("cuda:0", "cuda:1"), h.synchronized_devices)
+                self.assertTrue(result["freshEqualityMeasured"])
+                h.assert_trials_closed(self)
+
+    def test_selected_cuda_home_qualifies_with_exact_placement_and_measured_serial_reference(self):
+        for elapsed, expected in ((80, "synthetic-joined-wave"), (280, "serial-qualified-wave-not-faster")):
+            for stream, backend in ((0, "cuda-home-private-streams"), (3, "cuda-home-owner-stream")):
+                with self.subTest(elapsed=elapsed, stream=stream):
+                    h = self.harness(joined_ns=elapsed)
+                    h.brain.device = "cuda:1"
+                    h.cuda_proof = ("cuda:GPU-fixture", 11, "staged-physical-grant", stream)
+                    requests = h.make(device="cuda:1")
+                    for request in requests: request.cue.device = Device("cuda:1")
+                    outcome = h.executor(requests)
+                    self.assertEqual(outcome["concurrency"], expected)
+                    self.assertEqual(outcome["speedupVerified"], elapsed == 80)
+                    self.assertEqual({candidate["executionDevice"] for candidate in h.observed_candidates}, {"cuda:1"})
+                    self.assertEqual({candidate["backendMode"] for candidate in h.observed_candidates}, {backend})
+                    self.assertEqual({candidate["fallbackAcknowledged"] for candidate in h.observed_candidates}, {False})
+                    self.assertEqual(set(h.synchronized_devices), {("cuda:1",)})
+                    self.assertEqual(set(h.fork_targets), {"cuda:1"})
+                    self.assertEqual([request.calls for request in requests], [1, 1])
+                    h.assert_trials_closed(self)
+
+    def test_cuda_without_same_home_proof_stays_on_stock_owner_before_trials(self):
+        h = self.harness(); h.brain.device = "cuda:1"
+        requests = h.make(device="cuda:1")
+        for request in requests: request.cue.device = Device("cuda:1")
+        outcome = h.executor(requests)
+        self.assertEqual(outcome["concurrency"], "serial-unsupported-owner-or-device")
+        self.assertEqual((h.joined_calls, h.forks, h.observed_candidates), ([], [], []))
+        self.assertEqual([request.calls for request in requests], [1, 1])
+
+    def test_same_device_metal_trials_keep_real_cache_placement_and_require_synchronized_timing(self):
+        for time_ns, expected in ((80, "synthetic-joined-wave"), (280, "serial-qualified-wave-not-faster")):
+            with self.subTest(time_ns=time_ns):
+                h = self.harness(joined_ns=time_ns)
+                h.brain.device = "mps"
+                requests = h.make(device="mps")
+                for request in requests: request.cue.device.type = "mps"
+                outcome = h.executor(requests)
+                self.assertEqual(outcome["concurrency"], expected)
+                self.assertEqual(outcome["speedupVerified"], time_ns == 80)
+                self.assertEqual({candidate["executionDevice"] for candidate in h.observed_candidates}, {"mps"})
+                self.assertEqual({candidate["backendMode"] for candidate in h.observed_candidates}, {"native-metal"})
+                self.assertEqual(set(h.synchronized_devices), {("mps",)})
+                self.assertEqual(set(h.fork_targets), {"mps"})
+                self.assertEqual([request.calls for request in requests], [1, 1])
+                h.assert_trials_closed(self)
+
     def test_master_switch_uses_original_order_without_trials_or_reuse(self):
         h = self.harness(); h.prefix_groups = ((0, 1),)
         requests = h.make()
@@ -312,6 +417,62 @@ class BestWorkWaveQualificationContracts(unittest.TestCase):
         self.assertEqual(h.joined_calls, [])
         self.assertEqual(h.runs, [(True, "serial"), (True, "serial")])
         self.assertEqual([request.calls for request in requests], [1, 1])
+
+    def test_basic_preset_suspension_leaves_ready_forwards_unstarted(self):
+        for enabled in (True, False):
+            with self.subTest(acceleration=enabled), acceleration_scope(enabled):
+                h = self.harness(); requests = h.make(); h.pause = True
+                prefix_waves = []
+
+                @contextmanager
+                def basic_prefix(brain, ready):
+                    self.assertIs(brain, h.brain)
+                    prefix_waves.append(tuple(ready))
+                    yield
+
+                h.namespace.update(basic_generation_domain=lambda decoder: object() if decoder is h.brain.decoder else None,
+                    basic_prefix_wave=basic_prefix)
+                result = h.executor(requests)
+                self.assertIs(result.get("suspended"), True)
+                self.assertEqual(result["peakConcurrentTasks"], 0)
+                self.assertEqual([request.calls for request in requests], [0, 0])
+                self.assertEqual(prefix_waves, [])
+                self.assertEqual(h.admissions, [])
+
+                h.pause = False
+                result = h.executor(requests)
+                self.assertEqual(result["concurrency"], "serial-basic-original-owner-lane" if enabled else "serial-acceleration-off")
+                self.assertEqual(h.runs, [(True, "serial"), (True, "serial")])
+                self.assertEqual(prefix_waves, [tuple(requests)] if enabled else [])
+
+    def test_basic_live_forwards_receive_only_their_own_warm_worker_scope(self):
+        h = self.harness(); requests = h.make()
+        h.brain.resource_policy._cooperative_basic_projection_auto = True
+        domain, active, handled = object(), [], []
+
+        @contextmanager
+        def warm_basic_best_work_scope(brain, actual, request, flags):
+            self.assertIs(brain, h.brain)
+            self.assertIs(actual, domain)
+            self.assertIs(flags, h.executor.flags)
+            self.assertFalse(active)
+            active.append(request)
+            try: yield
+            finally: active.pop()
+
+        def observed(request):
+            self.assertEqual(active, [request])
+            handled.append(request)
+
+        h.hook = observed
+        h.namespace.update(basic_generation_domain=lambda decoder: domain if decoder is h.brain.decoder else None,
+            basic_prefix_wave=lambda *_: nullcontext(), warm_basic_best_work_scope=warm_basic_best_work_scope)
+        with acceleration_scope(True): result = h.executor(requests)
+        self.assertEqual(handled, list(requests))
+        self.assertFalse(active)
+        self.assertEqual(result["peakConcurrentTasks"], 1)
+        self.assertEqual(h.joined_calls, [])
+        self.assertEqual(h.forks, [])
 
     def test_standard_fence_skips_joined_trials_but_keeps_the_optional_serial_prefix_comparison(self):
         h = self.harness(); h.prefix_groups = ((0, 1),)

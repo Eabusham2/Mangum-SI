@@ -7,14 +7,15 @@ import { basename, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { requireSameMergeArchitecture } from "../shared/brainArchitecture";
 import type { BrainConfig, StandardHardwareTier, WorkingMemoryResourcePlan } from "../shared/types";
+import { demandAllocationIncrease } from "./demandAllocation";
 import { calculateDiskSpaceReport } from "./diskSpace";
-import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { fullMergeTargetDirectory, type FullMergeAssemblyInput, type FullMergeStoredFile } from "./fullBrainMerge";
 import { miniConnectedImmediateMergeSources, readSavedMiniConnectedMergeGeometry, readSavedMiniConnectedSource,
-  type MiniConnectedNativeArchitectureDescriptor, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
+  type MiniConnectedNativeArchitectureDescriptor, type MiniConnectedRamPreference, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
 import { miniFactorLayout } from "./miniNativeArchitecture";
+import { checkedMiniMergeDestinationResources } from "./miniMergeDestinationResources";
 import { readSavedMiniArchiveJournal } from "./miniOmniArchive";
-import { planWorkingMemory, ResourcePlanner } from "./resourcePlanner";
+import { planWorkingMemory, ResourcePlanner, type PlanWorkingMemoryInput } from "./resourcePlanner";
 import { sqliteFilename } from "./sqliteFilename";
 import { admitWholeBrainCatalogMemory, readWholeBrainCatalogMetadata, wholeBrainCatalogCanonical,
   type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
@@ -57,6 +58,7 @@ interface FrozenParent {
   hardwareTier: StandardHardwareTier;
   connected?: MiniConnectedNativeArchitectureDescriptor;
   applicationInputBytes: number;
+  soloOpaqueInputBytes: number;
   rootBytes: number;
   retainedBytes: number;
   largestFileBytes: number;
@@ -71,12 +73,16 @@ export interface PreparedMiniFullMerge {
   readonly filesystemDeviceId: string;
   readonly hardwareTier: StandardHardwareTier;
   readonly config: BrainConfig;
+  readonly spillPoolSelectionId?: string;
   readonly plan: WorkingMemoryResourcePlan;
+  readonly ramPreference?: MiniConnectedRamPreference;
   readonly parents: readonly Readonly<MiniMergeSource>[];
   readonly regions: readonly Readonly<MiniMergeRegion>[];
   readonly links: Readonly<{ count: number; packedLearnedStateBytes: number; trainingMasterBytes: number }>;
   readonly retainedParentBytes: number;
   readonly requiredRamBytes: number;
+  /** Live family admission may not consume the reviewed operating margin. */
+  readonly minimumRamGrantBytes: number;
   readonly requiredStorageBytes: number;
   readonly pager: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number; scratchBytes: 0 }>;
   readonly selectedRootSha256: string | null;
@@ -224,8 +230,10 @@ async function frozenParent(input: FullMergeAssemblyInput, parent: FullMergeAsse
     hardwareTier = facts.descriptor.hardwareTier;
     leaves.push({ ...facts, source, shape: facts.descriptor.shape, retainedBytes });
   }
+  let soloOpaqueInputBytes = 0;
   for (const name of nested ? [conversationPath] : SQLITE_ROLES) {
-    if (!index.has(`engine/${name}`) || ["-wal", "-shm", "-journal"].some(suffix => index.has(`engine/${name}${suffix}`)))
+    const indexed = index.get(`engine/${name}`);
+    if (!indexed || ["-wal", "-shm", "-journal"].some(suffix => index.has(`engine/${name}${suffix}`)))
       throw new Error("Mini merge needs all three standalone frozen parent SQLite roles.");
     const file = await open(join(engine, name), constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW));
     try {
@@ -234,6 +242,7 @@ async function frozenParent(input: FullMergeAssemblyInput, parent: FullMergeAsse
           header[18] !== 1 || header[19] !== 1)
         throw new Error("Mini merge parent SQLite role is not its standalone rollback-mode native image.");
     } finally { await file.close(); }
+    if (!nested && name !== conversationPath) soloOpaqueInputBytes = sum(soloOpaqueInputBytes, indexed.bytes);
   }
   const conversation = new DatabaseSync(sqliteFilename(join(engine, conversationPath)), { readOnly: true });
   let rows: unknown, max: unknown;
@@ -246,7 +255,7 @@ async function frozenParent(input: FullMergeAssemblyInput, parent: FullMergeAsse
     rows = sizes?.rows; max = sizes?.maximum;
   } finally { conversation.close(); }
   if (!count(rows) || !count(max)) throw new Error("Mini merge parent conversation has unknown extents.");
-  return { source, leaves, hardwareTier, connected, applicationInputBytes, rootBytes: root.bytes,
+  return { source, leaves, hardwareTier, connected, applicationInputBytes, soloOpaqueInputBytes, rootBytes: root.bytes,
     retainedBytes, largestFileBytes, conversationBytes: index.get(`engine/${conversationPath}`)!.bytes,
     conversationRows: rows, maximumConversationRowBytes: max };
 }
@@ -274,7 +283,7 @@ function linkDemand(parents: readonly FrozenParent[], joinedWidth: number) {
 export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planner: ResourcePlanner): Promise<PreparedMiniFullMerge> {
   const { request } = input, config = structuredClone(request.config), order = input.parents.map(parent => parent.brainId), signature = inputSignature(input);
   if (!(planner instanceof ResourcePlanner) || !ID.test(input.targetBrainId) || !ID.test(request.operationId) || config.architectureChoice !== "mini" ||
-      config.nativeArchitecture !== undefined || request.spillPoolSelectionId !== undefined || order.length < 2 || order.length !== request.parentIds.length ||
+      config.nativeArchitecture !== undefined || order.length < 2 || order.length !== request.parentIds.length ||
       new Set(order).size !== order.length || order.some((id, index) => id !== request.parentIds[index] || !ID.test(id) || id === input.targetBrainId ||
         !SHA.test(input.parents[index]!.generationSha256)) || Object.hasOwn(config, "native_architecture") || Object.hasOwn(config, "architecture_choice")) {
     throw new Error("Mini merge requires its ordered original frozen parents and reviewed native settings.");
@@ -285,17 +294,19 @@ export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planne
   const target = await lstat(input.targetDirectory, { bigint: true });
   if (!target.isDirectory() || canonicalTarget !== fullMergeTargetDirectory(root, request, input.targetBrainId) || basename(canonicalTarget) !== input.targetBrainId)
     throw new Error("Mini merge target is linked or outside its original staging owner.");
-  const settings = config.deviceResources === undefined ? undefined : validateDeviceResourceSettings(config.deviceResources);
+  const settings = checkedMiniMergeDestinationResources(config, request.spillPoolSelectionId);
   const ram = settings?.allocations.find(row => row.deviceId === "ram:system");
-  if (ram?.enabled === false || ram?.autoIncrease || settings?.allocations.some(row => row.enabled && row.deviceId !== "ram:system") ||
-      settings?.storageDirectories.length || settings?.allowStorageSpill || settings?.autoIncreaseStorage || settings?.regionalExecution?.enabled ||
+  if (ram?.enabled === false || settings?.allocations.some(row => row.enabled && row.deviceId !== "ram:system") ||
+      settings?.regionalExecution?.enabled ||
       settings?.regionalExecution?.routes.length || config.memoryOffloadBytes !== 0 || (config.contextOffloadBudgetBytes ?? 0) !== 0 ||
-      config.extendedWorkingMemory || !["manual", "auto"].includes(config.workingMemoryMode)) throw new Error("Mini merge requires reviewed CPU-only RAM and primary storage without spill.");
+      config.extendedWorkingMemory || !["manual", "auto"].includes(config.workingMemoryMode)) throw new Error("Mini merge itself requires reviewed CPU-only RAM and primary storage.");
   const systemRamMode = ram?.mode ?? config.systemRamMode;
   const systemRamSharePercent = systemRamMode === "manual" ? ram?.percent ?? config.systemRamSharePercent : undefined;
   if (!["manual", "auto"].includes(systemRamMode) || !["manual", "auto"].includes(config.storagePoolMode) ||
       !count(config.storagePoolBytes, 1) || systemRamMode === "manual" && (systemRamSharePercent! < 30 || systemRamSharePercent! > 100 || !Number.isFinite(systemRamSharePercent)))
     throw new Error("Mini merge needs its exact reviewed RAM and primary storage pool.");
+  const ramPreference: MiniConnectedRamPreference | undefined = ram?.autoIncrease === true
+    ? { mode: systemRamMode, startPercent: systemRamSharePercent ?? 0, automaticIncrease: true } : undefined;
 
   const files = new FrozenFiles({ signal: input.signal, admit: input.admit }, canonicalTarget), parents: FrozenParent[] = [];
   for (const parent of input.parents) parents.push(await frozenParent(input, parent, canonicalTarget, files));
@@ -336,14 +347,19 @@ export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planne
   // window, the new links, and SQLite adoption/index + simultaneous backup.
   // The actual Worker still meters its exact per-operation writes.
   const stagedApplication = sum(512 * 1024, times(3, historyBytes), times(4096, historyRows), 2 * WINDOW);
-  const nestedReplayEnvelope = sum(...parents.flatMap(parent => parent.connected
-    ? [times(3, parent.applicationInputBytes, Math.ceil(joinedWidth / parent.connected.shape.dModel))] : []));
+  // Opaque solo vectors are padded to the same joint feature width as
+  // connected vectors. Conversation has its own envelope above.
+  const projectionEnvelope = sum(...parents.map(parent => {
+    const width = parent.connected?.shape.dModel ?? parent.leaves[0]!.shape.dModel;
+    const inputBytes = parent.connected ? parent.applicationInputBytes : parent.soloOpaqueInputBytes;
+    return times(3, inputBytes, Math.ceil(joinedWidth / width));
+  }));
   const frozenSoloStagingBytes = nested ? sum(...parents.filter(parent => !parent.connected).map(parent => parent.retainedBytes)) : 0;
   const requiredStorageBytes = selectedRootSha256 === null
     ? sum(retainedParentBytes, Math.max(...parents.map(parent => parent.retainedBytes)), catalogBytes,
       times(nested ? 2 : 1, sum(linkHeaderEnvelope, linkPayloadBytes)), times(2, stagedApplication),
-      nestedReplayEnvelope, frozenSoloStagingBytes, ...parents.map(parent => sum(parent.applicationInputBytes, nested ? parent.rootBytes : 0)))
-    : sum(WINDOW, Math.max(...parents.map(parent => parent.largestFileBytes)), stagedApplication, nestedReplayEnvelope);
+      projectionEnvelope, frozenSoloStagingBytes, ...parents.map(parent => sum(parent.applicationInputBytes, nested ? parent.rootBytes : 0)))
+    : sum(WINDOW, Math.max(...parents.map(parent => parent.largestFileBytes)), stagedApplication, projectionEnvelope);
   if (requiredStorageBytes > config.storagePoolBytes) throw new Error("The reviewed Mini storage pool cannot cover the frozen sources and remaining native writes.");
 
   const filesystemDeviceId = String(target.dev);
@@ -356,7 +372,7 @@ export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planne
   const selectedRoleBytes = sum(linkHeaderEnvelope, linkPayloadBytes, ...facts.map(fact => fact.selectedRoleBytes));
   // The forward/RAM budgets use native owners, not a fictitious full-width
   // solo layer. Same split pager/whole-forward laws as saved format-9 Load.
-  const stock = planWorkingMemory({ request: { mode: "auto", systemRamMode, systemRamSharePercent, storagePoolMode: config.storagePoolMode,
+  const accounting: PlanWorkingMemoryInput = { request: { mode: "auto", systemRamMode, systemRamSharePercent, storagePoolMode: config.storagePoolMode,
       storagePoolBytes: config.storagePoolMode === "manual" ? String(config.storagePoolBytes) : undefined }, resources, benchmark, hardwareTier,
     modelBytes: sum(controls, links.packedLearnedStateBytes, ...facts.map(fact => fact.packedLearnedStateBytes)), nonpackedControlBytes: controls,
     runtimeMetadataReserveBytes: sum(catalogBytes, times(12, sum(...parents.map(parent => parent.rootBytes))), times(3, linkHeaderEnvelope)),
@@ -368,27 +384,67 @@ export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planne
       connectedActivityBytes: times(4, sum(times(2, joinedWidth), sum(...shapes.map(shape => shape.vsaDimensions)), times(shapes.length, 261))) },
     modelContextLimitTokens: contextTokens, modelHiddenSize: joinedWidth, modelWorkspaceSlots: sum(...shapes.map(shape => shape.workspaceLatents)),
     fixedWorkingMemoryItems: workingMemoryItems, minimumStoragePoolBytes: config.storagePoolBytes,
-    acceleratorAvailable: false, allowStorageSpill: false, admissionScope: "existing-runtime" });
-  const pageTokens = stock.context.evidence.pageTokens;
-  if (!count(pageTokens, 1) || pageTokens > 256) throw new Error("Mini merge needs the existing measured page geometry.");
+    acceleratorAvailable: false, allowStorageSpill: false, admissionScope: "existing-runtime" };
   const cpuHotBytes = Math.max(linkPayloadBytes, times(shapes.length, Math.max(...facts.map(fact => sum(fact.packedLearnedStateBytes, fact.trainingMasterBytes)))));
-  const residentBytes = Math.max(stock.context.evidence.selectedContextResidentBytes, times(shapes.length, Math.max(...shapes.map(shape => sum(
-    times(contextTokens, sum(times(8, shape.dModel, shape.layers), 96, Math.ceil(times(4096, shape.layers) / pageTokens))),
-    times(4, shape.workspaceLatents, sum(times(2, shape.dModel), 1)))))));
   const fullOutputBytesPerToken = sum(times(48, joinedWidth), ...shapes.map(shape => times(4, sum(times(32, shape.dModel), times(8, shape.feedForward),
     times(2, shape.vocabSize), times(8, Math.min(256, shape.workspaceLatents), shape.dModel)))));
-  const tileBytes = Math.max(WINDOW, times(16, pageTokens, Math.max(...shapes.map(shape => shape.dModel))), times(contextTokens, fullOutputBytesPerToken));
   const stageRam = sum(catalogBytes, times(2 * MIB, 1 + parents.length), times(20, Math.max(...parents.map(source => source.maximumConversationRowBytes))),
     nested ? sum(times(64, joinedWidth), times(1024, contextTokens), times(4096, Math.max(...facts.map(fact => fact.currentContextTokens)))) : 0,
     4 * WINDOW);
-  const requiredRamBytes = Math.max(sum(stock.resources.residentFoundationBytes, stock.context.evidence.selectedContextResidentBytes,
-    times(workingMemoryItems, stock.context.evidence.estimatedResidentMemoryItemBytes), stock.context.evidence.reservedTrainingTransferBytes),
-    sum(stock.resources.runtimeOverheadBytes, Math.max(stageRam, sum(times(2, sum(cpuHotBytes, residentBytes)), tileBytes))));
+  const evaluate = (ceiling?: number) => {
+    const stock = planWorkingMemory({ ...accounting, effectiveSystemRamBudgetBytes: ceiling });
+    const evidence = stock.context.evidence, pageTokens = evidence.pageTokens;
+    if (!count(pageTokens, 1) || pageTokens > 256) throw new Error("Mini merge needs the existing measured page geometry.");
+    const residentBytes = Math.max(evidence.selectedContextResidentBytes, times(shapes.length, Math.max(...shapes.map(shape => sum(
+      times(contextTokens, sum(times(8, shape.dModel, shape.layers), 96, Math.ceil(times(4096, shape.layers) / pageTokens))),
+      times(4, shape.workspaceLatents, sum(times(2, shape.dModel), 1)))))));
+    const tileBytes = Math.max(WINDOW, times(16, pageTokens, Math.max(...shapes.map(shape => shape.dModel))), times(contextTokens, fullOutputBytesPerToken));
+    const requiredRamBytes = Math.max(sum(stock.resources.residentFoundationBytes, evidence.selectedContextResidentBytes,
+      times(workingMemoryItems, evidence.estimatedResidentMemoryItemBytes), evidence.reservedTrainingTransferBytes),
+      sum(stock.resources.runtimeOverheadBytes, Math.max(stageRam, sum(times(2, sum(cpuHotBytes, residentBytes)), tileBytes))));
+    return { stock, requiredRamBytes, pager: { cpuHotBytes, residentBytes, tileBytes, pageTokens, scratchBytes: 0 as const } };
+  };
+  let measuredFit = evaluate();
+  const fits = ({ stock, requiredRamBytes }: ReturnType<typeof evaluate>) => stock.allowed && requiredRamBytes <= stock.resources.currentOmniAvailableBytes;
+  const hasMargin = ({ stock, requiredRamBytes }: ReturnType<typeof evaluate>) =>
+    BigInt(requiredRamBytes) * 10n < BigInt(stock.resources.systemRamBudgetBytes) * 9n;
+  const { systemRamBudgetBytes: startingBudget, safeRamPoolBytes: safeBudget, availableSafeRamBytes } = measuredFit.stock.resources;
+  const currentMaximum = Math.min(safeBudget, availableSafeRamBytes);
+  // Include the actual merge staging/verification cost, not just ordinary
+  // saved Load. Never use the larger grant to select a different graph.
+  if (ramPreference && (!fits(measuredFit) || !hasMargin(measuredFit)) && currentMaximum > startingBudget && fits(evaluate(currentMaximum))) {
+    let lower = startingBudget, upper = currentMaximum;
+    for (let step = 0; step < 32 && upper - lower > MIB; step++) {
+      const middle = lower + Math.floor((upper - lower) / 2);
+      if (fits(evaluate(middle))) upper = middle; else lower = middle;
+    }
+    let demand = Math.max(upper, measuredFit.requiredRamBytes);
+    // A bigger budget can change the planner's CPU working buffers. Reprice
+    // the same fixed geometry at each whole-percent increase before using it.
+    for (let step = 0; step < 100; step++) {
+      const increase = demandAllocationIncrease({ currentCeilingBytes: startingBudget, capacityBytes: safeBudget,
+        authorizedMaximumBytes: currentMaximum, requiredBytes: demand, enabled: true, autoIncrease: true });
+      if (!increase.raised || !increase.fitsSelectedMargin) break;
+      const candidate = evaluate(increase.ceilingBytes);
+      if (fits(candidate) && hasMargin(candidate)) {
+        measuredFit = candidate;
+        candidate.stock.resources = { ...candidate.stock.resources, systemRamBaselineBudgetBytes: startingBudget,
+          systemRamEffectivePercent: increase.effectivePercent ?? undefined, systemRamPlannedDemandBytes: Math.max(demand, candidate.requiredRamBytes) };
+        candidate.stock.warnings = [...candidate.stock.warnings,
+          "RAM auto-increase raised the effective allocation for this reviewed Mini merge without changing the saved percentage or retained geometry."];
+        break;
+      }
+      if (candidate.requiredRamBytes <= demand) break;
+      demand = candidate.requiredRamBytes;
+    }
+  }
+  const { stock, requiredRamBytes, pager } = measuredFit;
+  const minimumRamGrantBytes = ramPreference ? exact(BigInt(requiredRamBytes) * 10n / 9n + 1n) : requiredRamBytes;
   const diskSpace = calculateDiskSpaceReport({ measuredAt: stock.diskSpace.measuredAt, diskTotalBytes: resources.diskTotalBytes,
     diskFreeBytes: resources.diskFreeBytes, mandatoryReserveBytes: stock.diskSpace.mandatoryReserveBytes, components: { operationWriteBytes: requiredStorageBytes } });
   if (diskSpace.paused || config.storagePoolMode === "manual" && config.storagePoolBytes > stock.resources.maximumStoragePoolBytes)
     throw new Error("The reviewed Mini storage pool and actual primary volume must cover the remaining native merge writes.");
-  if (!stock.allowed || requiredRamBytes > stock.resources.currentOmniAvailableBytes)
+  if (!fits(measuredFit) || (ramPreference && (!hasMargin(measuredFit) || minimumRamGrantBytes > availableSafeRamBytes)))
     throw new Error(`The preserved Mini regions cannot fit the reviewed current CPU allocation. ${stock.blockers.join(" ")}`);
   const plan: WorkingMemoryResourcePlan = { ...stock, diskSpace,
     resources: { ...stock.resources, sharedStoragePoolBytes: config.storagePoolBytes },
@@ -400,11 +456,13 @@ export async function prepareMiniFullMerge(input: FullMergeAssemblyInput, planne
   if (!currentTarget.isDirectory() || currentTarget.dev !== target.dev || currentTarget.ino !== target.ino || inputSignature(input) !== signature)
     throw new Error("Mini merge target, settings, or parent order changed during review.");
   const prepared = freeze({ format: "omni-main-prepared-mini-full-merge", version: 1,
-    storageDirectory: canonicalTarget, filesystemDeviceId, hardwareTier, config, plan, parents: parents.map(parent => parent.source),
+    storageDirectory: canonicalTarget, filesystemDeviceId, hardwareTier, config, plan,
+    ...(request.spillPoolSelectionId ? { spillPoolSelectionId: request.spillPoolSelectionId } : {}),
+    ...(ramPreference ? { ramPreference } : {}), parents: parents.map(parent => parent.source),
     regions: facts.map(({ source, shape, currentContextTokens, retainedBytes }) => ({ ...source, width: shape.dModel,
       workingMemoryItems: shape.workingMemoryItems, workspaceSlots: shape.workspaceLatents, contextTokens: currentContextTokens, retainedBytes })),
-    links, retainedParentBytes, requiredRamBytes, requiredStorageBytes,
-    pager: { cpuHotBytes, residentBytes, tileBytes, pageTokens, scratchBytes: 0 }, selectedRootSha256, workerAdmissionIssued: false } satisfies PreparedMiniFullMerge);
+    links, retainedParentBytes, requiredRamBytes, minimumRamGrantBytes, requiredStorageBytes,
+    pager, selectedRootSha256, workerAdmissionIssued: false } satisfies PreparedMiniFullMerge);
   issued.set(prepared, { input, signature, files, targetInode: target.ino });
   return prepared;
 }

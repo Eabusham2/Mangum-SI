@@ -155,7 +155,7 @@ def capture_execution_compatibility(device):
         "persistent_cache_auth.py", "trusted_backend_extensions.py", "../cache_auth_bootstrap.py", "video_frame_preparation.py",
         "native_speed_calibration.py", "bounded_tensor_io.py", "authenticated_prefix_index.py",
         "standard_measured_projection.py", "standard_cpu_swiglu.py", "standard_cpu_swiglu_runtime.py", "kernels/standard_cpu_swiglu.cpp",
-        "standard_metal_residual_rms.py", "standard_metal_rotary.py",
+        "standard_metal_residual_rms.py", "standard_metal_rotary.py", "standard_metal_decode_boundary.py",
         "standard_cpu_tiled_i8.py", "kernels/standard_cpu_tiled_i8.cpp", "kernels/standard_cpu_decode_i8.cpp",
         "measured_cooperative_search.py", "mps_prefix_feature_bank.py", "frozen_runtime_code.py", "staged_readout.py", "staged_readout_projection.py", "staged_readout_round.py", "standard_staged_pricing.py", "fitted_standard_projection.py", "pure_generation_delta.py", "execution_instrumentation.py", "prefix_code_closure.py", "ultra_host_resources.py", "ultra_device_activity.py",
         "portable_lookahead.py", "ultra_lookahead.py", "staged_qkv_batch.py", "jacobi_draft.py", "heuristic_draft.py",

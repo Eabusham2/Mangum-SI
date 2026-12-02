@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { pluginToolId, type PluginCatalogEntry } from "../shared/plugins";
+import { DEFAULT_ACCELERATION_ENABLED } from "../shared/appSettings";
+import { newPluginAuthoringPackage, pluginToolId, type PluginCatalogEntry } from "../shared/plugins";
 import type { MobileGatewayDevice, ToolPermissionLevel } from "../shared/types";
 import type { BrainService } from "./brainService";
+import type { BrainSettingsBridge } from "./brainSettingsBridge";
+import type { AppSettingsStore } from "./appSettingsStore";
+import type { McpClientService } from "./mcpClient";
+import { reviewedAgentFamilySettings, type MobileAgentFamilyChange, type MobileAgentFamilySource } from "./mobileBrainSettings";
+import { validateExternalAdviceConfiguration, type ExternalAdviceService } from "./externalAdviceService";
+import { MODEL_PROVIDERS, modelProvider } from "../shared/modelProviders";
+import { canonicalPluginPackage } from "./pluginCatalog";
 import type { PluginService } from "./pluginService";
 
 const levels = ["off", "ask", "auto", "full"] as const;
@@ -9,10 +17,27 @@ const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
 const sha256 = /^[a-f0-9]{64}$/u;
 const shortText = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 140);
 const permissionLevel = (value: unknown): value is ToolPermissionLevel => levels.some(level => level === value);
+const MAX_DIALOG_DETAIL = 2400;
+const MAX_DRAFT_INPUT_BYTES = 16 * 1024;
+const fixedKeyProviders = MODEL_PROVIDERS.filter(row => row.endpointMode === "fixed" && row.key === "required");
+const pairedModelId = (model: string) => model.length <= 200 && !/^[a-z]:\//iu.test(model) &&
+  /^[a-z0-9][a-z0-9._@:-]*(?:\/[a-z0-9][a-z0-9._@:-]*)?$/iu.test(model);
+const modelChannels = ["assistant", "reviewer"] as const;
+const modelPackageId = /^model-[a-f0-9]{20}$/u;
+const draftTemplate = (pluginId?: string) => {
+  const value = newPluginAuthoringPackage();
+  if (pluginId) Object.assign(value.manifest, { id: pluginId, version: "" });
+  return JSON.stringify(value, null, 2);
+};
 
 export interface CompanionAccessHost {
   brain: Pick<BrainService, "toolPermissionPresentation" | "setToolPermission">;
-  plugins: Pick<PluginService, "list" | "package" | "instance" | "activate" | "setEnabled" | "setInstanceAccess">;
+  plugins: Pick<PluginService, "list" | "package" | "instance" | "activate" | "setEnabled" | "setInstanceAccess" | "installReviewedDraft">;
+  modelCredentials?: Pick<ExternalAdviceService, "credentialStatus" | "saveCredential" | "removeCredential">;
+  modelConnections?: Pick<ExternalAdviceService, "globalSettings" | "configureGlobal">;
+  googleWorkspace?: Pick<McpClientService, "inspectCompanionGoogleWorkspace" | "beginCompanionGoogleWorkspace">;
+  interfaceSettings?: Pick<AppSettingsStore, "get" | "update">;
+  agentFamily?: Pick<BrainSettingsBridge, "inspectCompanionAgentFamily" | "applyCompanionAgentFamily">;
   /** Main's trusted local Studio window. A pairing token is never an approval. */
   approve(review: { device: Pick<MobileGatewayDevice, "id" | "name">; detail: string }, signal: AbortSignal): Promise<boolean>;
   assertWritable?(): void;
@@ -32,8 +57,16 @@ const object = (value: unknown, keys: string[]) => {
 };
 const publicPlugin = (entry: PluginCatalogEntry) => ({ pluginId: entry.pluginId, label: shortText(entry.name),
   version: entry.activeVersion, contentSha256: entry.activeContentSha256, enabled: entry.enabled, revision: entry.revision });
+const draftNotReviewable = () => new CompanionAccessError(409, "This source cannot be reviewed in full by the companion flow. Use Studio’s plugin maker.");
+const draftInvalid = () => new CompanionAccessError(400, "Paste the complete JSON for a valid Omni plugin package. Check format, identity, and version.");
+type StagedChange = { scope: "brain" | "installation"; detail: string; apply: () => Promise<void> };
+type AccessPairing = { signal: AbortSignal; assertCurrent(): void };
 
-/** Narrow paired access surface. Package source, receipts, credentials,
+/** Show the exact parsed package, with hidden formatting characters escaped. */
+const reviewableJson = (value: unknown) => JSON.stringify(value, null, 1).replace(/[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+  character.split("").map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
+
+/** Narrow paired access surface. Installed package source, receipts, stored credentials,
  * approval tokens, runtime invocations and desktop IPC are never exposed. */
 export class CompanionAccess {
   private reviewing = false;
@@ -41,13 +74,38 @@ export class CompanionAccess {
 
   constructor(private readonly host: CompanionAccessHost) {}
 
-  async inspect(brainId: string) {
-    const [policy, plugins] = await Promise.all([
-      this.host.brain.toolPermissionPresentation(brainId), this.host.plugins.list()
+  async inspect(brainId: string, selected?: MobileAgentFamilySource) {
+    const [policy, plugins, keys, connections, interfaceSettings] = await Promise.all([
+      this.host.brain.toolPermissionPresentation(brainId), this.host.plugins.list(),
+      this.host.modelCredentials?.credentialStatus(true).catch(() => undefined),
+      this.host.modelConnections?.globalSettings().catch(() => undefined),
+      this.host.interfaceSettings?.get().catch(() => undefined)
     ]);
-    return { schemaVersion: 1, brainId, policyRevision: policy.revision,
+    const agentFamily = selected?.id === brainId ? this.host.agentFamily?.inspectCompanionAgentFamily(selected) : undefined;
+    const googleWorkspaceSignIn = this.host.googleWorkspace?.inspectCompanionGoogleWorkspace(brainId);
+    return { schemaVersion: 1, brainId, policyRevision: policy.revision, pluginDraftTemplate: draftTemplate(),
       permissions: policy.records.map(row => ({ toolId: row.toolId, label: shortText(row.label), level: row.level })),
-      plugins: plugins.map(publicPlugin) };
+      plugins: plugins.map(publicPlugin),
+      ...(agentFamily ? { agentFamily: { ...agentFamily, canConfigure: true } } : {}),
+      ...(googleWorkspaceSignIn ? { googleWorkspaceSignIn } : {}),
+      ...(interfaceSettings?.initialized ? { acceleration: { revision: interfaceSettings.revision,
+        enabled: interfaceSettings.accelerationEnabled ?? DEFAULT_ACCELERATION_ENABLED } } : {}),
+      ...(keys ? { modelCredentials: fixedKeyProviders.flatMap(provider => {
+        const key = keys.find(row => row.provider === provider.id && row.endpoint === undefined);
+        return key ? [{ provider: provider.id, label: provider.label, configured: key.configured, revision: key.revision,
+          canRemove: key.configured }] : [];
+      }) } : {}),
+      ...(connections ? { modelConnections: { revision: connections.revision,
+        providers: MODEL_PROVIDERS.map(({ id: provider, label, endpointMode }) =>
+          ({ provider, label, endpointMode: endpointMode === "public-https" ? endpointMode : "fixed" })),
+        channels: modelChannels.map(channel => {
+          const saved = connections[channel], definition = modelProvider(saved.provider);
+          // Only public API addresses and portable model identifiers leave the host.
+          return { channel, provider: saved.provider, label: definition.label,
+            endpoint: definition.endpointMode === "public-https" ? saved.endpoint ?? null : null,
+            model: definition.kind === "api" || pairedModelId(saved.model) ? saved.model : "",
+            enabled: saved.enabled, maxOutputTokens: saved.maxOutputTokens };
+        }) } } : {}) };
   }
 
   private async entry(pluginId: string) {
@@ -64,6 +122,7 @@ export class CompanionAccess {
     const matches = access?.contentSha256 === entry.activeContentSha256;
     const canEnableGlobally = !source.manifest.applicationModules?.length && !source.manifest.backendModules?.length;
     return { schemaVersion: 1, brainId, plugin: publicPlugin(entry), policyRevision: policy.revision,
+      ...(modelPackageId.test(entry.pluginId) ? {} : { pluginDraftTemplate: draftTemplate(entry.pluginId) }),
       instanceRevision: access?.revision ?? null, instanceEnabled: Boolean(matches && access.enabled),
       canEnableGlobally, versions: entry.versions.map(({ version, contentSha256 }) => ({ version, contentSha256 })),
       capabilities: source.manifest.capabilities.map(row => ({ toolId: row.toolId, actions: row.actions,
@@ -78,8 +137,9 @@ export class CompanionAccess {
     return this.pluginDetails(brainId, await this.entry(pluginId));
   }
 
-  async change(brain: { id: string; name: string }, device: Pick<MobileGatewayDevice, "id" | "name">,
-    value: Record<string, unknown>, assertPairing: () => void, signal: AbortSignal) {
+  async change(brain: MobileAgentFamilySource & { name: string }, device: Pick<MobileGatewayDevice, "id" | "name">,
+    value: Record<string, unknown>, assertPairing: () => void, signal: AbortSignal, trustedCredentialTransport = false,
+    pairing?: AccessPairing) {
     const brainId = brain.id;
     const assertCurrent = () => { signal.throwIfAborted(); assertPairing(); this.host.assertWritable?.(); };
     assertCurrent();
@@ -89,9 +149,17 @@ export class CompanionAccess {
     if (this.declines.has(device.id)) throw new CompanionAccessError(409, "Wait a moment before requesting another Studio review.");
     this.reviewing = true;
     try {
-      const staged = await this.prepareChange(brainId, value, assertCurrent);
+      const staged = value.kind === "agent-family-policy" ? this.prepareAgentFamily(brain, value, assertCurrent, signal)
+        : value.kind === "google-workspace-sign-in" ? this.prepareGoogleWorkspace(brain, value, assertCurrent, pairing)
+        : value.kind === "model-credential" || value.kind === "model-credential-remove"
+        ? await this.prepareModelCredential(value, assertCurrent, trustedCredentialTransport)
+        : await this.prepareChange(brainId, value, assertCurrent);
       const detail = `Device: ${shortText(device.name)} (${device.id})\n${staged.scope === "installation" ? "Scope: entire Studio installation" : `Brain: ${shortText(brain.name)} (${brainId})`}\n\n${staged.detail}`;
-      if (detail.length > 2400) throw new CompanionAccessError(409, "This selection is too large for remote review. Use Studio’s plugin controls.");
+      if (detail.length > MAX_DIALOG_DETAIL) {
+        if (value.kind === "plugin-draft") throw draftNotReviewable();
+        if (value.kind === "model-connection") throw new CompanionAccessError(409, "This model connection is too large for remote review. Edit it in Studio.");
+        throw new CompanionAccessError(409, "This selection is too large for remote review. Use Studio’s plugin controls.");
+      }
       assertCurrent();
       const reviewSignal = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
       const approved = await this.host.approve({ device, detail }, reviewSignal);
@@ -106,9 +174,182 @@ export class CompanionAccess {
     } finally { this.reviewing = false; }
   }
 
-  private async prepareChange(brainId: string, value: Record<string, unknown>, assertCurrent: () => void): Promise<{
-    scope: "brain" | "installation"; detail: string; apply: () => Promise<void>;
-  }> {
+  private prepareGoogleWorkspace(brain: MobileAgentFamilySource & { name: string }, value: Record<string, unknown>,
+    assertRequest: () => void, pairing?: AccessPairing): StagedChange {
+    const { revision, confirmed } = object(value, ["kind", "revision", "confirmed"]);
+    if (typeof revision !== "string" || !sha256.test(revision) || confirmed !== true) throw invalid();
+    const service = this.host.googleWorkspace;
+    if (!service || !pairing) throw new CompanionAccessError(404, "Google Workspace sign-in is unavailable on this Studio host.");
+    if (service.inspectCompanionGoogleWorkspace(brain.id)?.revision !== revision) throw stale();
+    return { scope: "installation", detail: `Open the Google Workspace sign-in in Studio’s browser.\n` +
+      `Requested for: ${shortText(brain.name)} (${brain.id})\n` +
+      "Signing in can replace the shared account for Gmail, Drive, Docs, Sheets, Slides and Calendar on this Studio installation. " +
+      "Nothing is enabled and no tool permissions change. Finish or cancel in Studio; no sign-in details are sent to the companion.",
+      apply: async () => {
+        assertRequest();
+        if (service.inspectCompanionGoogleWorkspace(brain.id)?.revision !== revision) throw stale();
+        await service.beginCompanionGoogleWorkspace(brain.id, revision, { signal: pairing.signal, assertRequest,
+          assertPairing: () => { pairing.assertCurrent(); this.host.assertWritable?.(); } });
+      } };
+  }
+
+  private prepareAgentFamily(brain: MobileAgentFamilySource, value: Record<string, unknown>, assertCurrent: () => void,
+    signal: AbortSignal): StagedChange {
+    const service = this.host.agentFamily;
+    if (!service) throw new CompanionAccessError(404, "Agent-family settings are unavailable on this Studio host.");
+    const fields = ["kind", "action", "confirmed", "policyRevision", "configSha256"];
+    const { action, confirmed, policyRevision, configSha256, maximum, enabled, branchOverrideEnabled } = object(value,
+      value.action === "configure" ? [...fields, "enabled", "maximum", "branchOverrideEnabled"]
+        : value.action === "lower-limit" ? [...fields, "maximum"] : fields);
+    if (confirmed !== true || typeof policyRevision !== "string" || !sha256.test(policyRevision) ||
+        typeof configSha256 !== "string" || !sha256.test(configSha256)) throw invalid();
+    let change: MobileAgentFamilyChange;
+    if (action === "disable") change = { action, configSha256, policyRevision };
+    else if (action === "lower-limit" && positiveRevision(maximum))
+      change = { action, configSha256, policyRevision, maximum };
+    else if (action === "configure" && positiveRevision(maximum) && typeof enabled === "boolean" && typeof branchOverrideEnabled === "boolean")
+      change = { action, configSha256, policyRevision, maximum, enabled, branchOverrideEnabled };
+    else throw invalid();
+    const current = service.inspectCompanionAgentFamily(brain);
+    if (!current || !reviewedAgentFamilySettings(current, change))
+      throw new CompanionAccessError(409, "Select the main brain and refresh its saved agent policy before requesting a change.");
+    const status = (enabled: boolean) => enabled ? "On" : "Off";
+    const detail = change.action === "configure" ? [
+      `Agent forking: ${status(current.enabled)} → ${status(change.enabled)}`,
+      `Maximum concurrent agents: ${current.maximum} → ${change.maximum}`,
+      `Best Work branch override: ${status(current.branchOverrideEnabled)} → ${status(change.branchOverrideEnabled)}`,
+      "This may pause excess child work. Saving does not submit a task, bypass resource checks, or change tool permissions."
+    ].join("\n") : (change.action === "disable" ? "Agent forking: On → Off" : `Maximum concurrent agents: ${current.maximum} → ${change.maximum}`) +
+      "\nThis may pause excess child work. It does not load a brain, resume agents, or change branch overrides or tool permissions.";
+    return { scope: "brain", detail, apply: () => service.applyCompanionAgentFamily(brain.id, change,
+      { revision: randomUUID(), signal, assertCurrent: async () => assertCurrent() }) };
+  }
+
+  private async prepareModelCredential(value: Record<string, unknown>, assertCurrent: () => void,
+    trustedTransport: boolean): Promise<StagedChange> {
+    if (!trustedTransport) throw new CompanionAccessError(409, "Model keys require a pinned HTTPS or same-device Studio connection.");
+    const service = this.host.modelCredentials;
+    if (!service) throw new CompanionAccessError(404, "Model credential controls are unavailable on this Studio host.");
+    const removing = value.kind === "model-credential-remove";
+    const { provider, revision, credential } = object(value, removing ? ["kind", "provider", "revision"]
+      : ["kind", "provider", "revision", "credential"]);
+    const definition = fixedKeyProviders.find(row => row.id === provider);
+    if (!definition || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < (removing ? 1 : 0) ||
+        !removing && (typeof credential !== "string" || !credential.trim() || credential.length > 8192 || /[\r\n\0]/.test(credential))) throw invalid();
+    const current = (await service.credentialStatus(true)).find(row => row.provider === definition.id && row.endpoint === undefined);
+    if (!current || current.revision !== revision || removing && !current.configured) throw stale();
+    if (removing) return { scope: "installation", detail: `Remove the stored API key for ${definition.label}.\n` +
+      `Fixed endpoint: ${definition.defaultEndpoint}.\nConnections using this key may stop working until you add another key. This will not revoke the key at the provider.`,
+      apply: async () => { await service.removeCredential(definition.id, undefined, { revision, assertCurrent }); } };
+    if (typeof credential !== "string") throw invalid();
+    return { scope: "installation", detail: `${current.configured ? "Replace" : "Save"} the API key for ${definition.label}.\n` +
+      `Fixed endpoint: ${definition.defaultEndpoint}.\nThe key is write-only and is not shown here. This does not enable any model or send a provider request.`,
+      apply: async () => {
+        await service.saveCredential({ provider: definition.id, credential }, { revision, assertCurrent });
+      } };
+  }
+
+  private async prepareDraft(value: Record<string, unknown>, assertCurrent: () => void): Promise<StagedChange> {
+    const { source, target } = object(value, ["kind", "source", "target"]);
+    if (typeof source !== "string" || !source.trim()) throw draftInvalid();
+    if (Buffer.byteLength(source) > MAX_DRAFT_INPUT_BYTES) throw draftNotReviewable();
+    let selected: { pluginId: string; contentSha256: string; catalogRevision: number } | null = null;
+    if (target !== null) {
+      const { pluginId, contentSha256, catalogRevision } = object(target, ["pluginId", "contentSha256", "catalogRevision"]);
+      if (typeof pluginId !== "string" || !id.test(pluginId) || typeof contentSha256 !== "string" || !sha256.test(contentSha256) ||
+          !positiveRevision(catalogRevision)) throw invalid();
+      selected = { pluginId, contentSha256, catalogRevision };
+    }
+    let raw: { parentSha256?: unknown; manifest?: { backendModules?: unknown; applicationModules?: unknown; trainingModules?: unknown } } | null;
+    try { raw = JSON.parse(source); }
+    catch { throw draftInvalid(); }
+    // Complete, readable manual JSON only. Trusted host code and binary WASM are local-only.
+    if (!raw || typeof raw !== "object" || Object.hasOwn(raw, "parentSha256")) throw draftInvalid();
+    if ([raw.manifest?.backendModules, raw.manifest?.applicationModules, raw.manifest?.trainingModules]
+      .some(modules => Array.isArray(modules) && modules.length)) throw draftNotReviewable();
+    let prepared: ReturnType<typeof canonicalPluginPackage>;
+    try { prepared = canonicalPluginPackage(selected ? { ...raw, parentSha256: selected.contentSha256 } : raw); }
+    catch { throw draftInvalid(); }
+    const { id: pluginId, version } = prepared.package.manifest;
+    if (modelPackageId.test(pluginId)) throw draftNotReviewable();
+    if (selected && selected.pluginId !== pluginId) throw draftInvalid();
+    const entry = (await this.host.plugins.list()).find(row => row.pluginId === pluginId);
+    if (selected ? entry?.activeContentSha256 !== selected.contentSha256 || entry.revision !== selected.catalogRevision ||
+        entry.versions.some(row => row.version === version) : entry) throw stale();
+    const detail = `${selected ? `Save a new inactive version of ${pluginId} (current: ${entry!.activeVersion}).` : `Install new plugin ${pluginId} (starts disabled).`}\n` +
+      `Version: ${version}\nSHA-256: ${prepared.sha256}\nSaving does not activate code or grant permissions.\n\n` +
+      `Complete package source:\n${reviewableJson(prepared.package)}`;
+    return { scope: "installation", detail, apply: async () => {
+      const saved = await this.host.plugins.installReviewedDraft(prepared.package, { contentSha256: prepared.sha256, base: selected, assertCurrent });
+      if (!saved.installed || saved.contentSha256 !== prepared.sha256) throw stale();
+    } };
+  }
+
+  private async prepareChange(brainId: string, value: Record<string, unknown>, assertCurrent: () => void): Promise<StagedChange> {
+    if (value.kind === "plugin-draft") return this.prepareDraft(value, assertCurrent);
+    if (value.kind === "acceleration") {
+      const settings = this.host.interfaceSettings;
+      if (!settings) throw new CompanionAccessError(404, "The Studio Acceleration setting is unavailable.");
+      const { revision, enabled } = object(value, ["kind", "revision", "enabled"]);
+      if (!positiveRevision(revision) || typeof enabled !== "boolean") throw invalid();
+      const snapshot = await settings.get();
+      const current = snapshot.accelerationEnabled ?? DEFAULT_ACCELERATION_ENABLED;
+      if (!snapshot.initialized || snapshot.revision !== revision || enabled === current) throw stale();
+      return { scope: "installation", detail: "Acceleration: " + (current ? "On" : "Off") + " → " + (enabled ? "On" : "Off") +
+        "\nApplies to eligible work on this Studio host. Does not change any brain or tool permission.",
+        apply: async () => {
+          const saved = await settings.update({ requestId: randomUUID(), expectedRevision: revision, patch: { accelerationEnabled: enabled } },
+            assertCurrent);
+          if (saved.accelerationEnabled !== enabled) throw stale();
+        } };
+    }
+    if (value.kind === "model-connection") {
+      const service = this.host.modelConnections;
+      if (!service) throw new CompanionAccessError(404, "Model connection settings are unavailable on this Studio host.");
+      const { channel, provider, endpoint, revision, model, enabled, maxOutputTokens } =
+        object(value, ["kind", "channel", "provider", "endpoint", "revision", "model", "enabled", "maxOutputTokens"]);
+      const selected = MODEL_PROVIDERS.find(row => row.id === provider);
+      if (!selected || !positiveRevision(revision) || channel !== "assistant" && channel !== "reviewer" ||
+          (selected.endpointMode === "public-https" ? typeof endpoint !== "string" || !endpoint : endpoint !== null) ||
+          typeof model !== "string" || typeof enabled !== "boolean" || typeof maxOutputTokens !== "number") throw invalid();
+      const snapshot = await service.globalSettings();
+      if (snapshot.revision !== revision) throw stale();
+      const current = snapshot[channel], previous = modelProvider(current.provider);
+      const sameProvider = selected.id === current.provider;
+      if (enabled && !sameProvider || selected.kind !== "api" && model && !pairedModelId(model)) throw invalid();
+      if (enabled && selected.kind === "local" && (!current.endpoint || !current.localResidentBytes))
+        throw new CompanionAccessError(409, "Set the local server address and RCC reservation in Studio before enabling this connection.");
+      // Paired clients can edit ordinary settings, not local authority. Keep
+      // the original private inputs only when the reviewed provider matches.
+      const hostSettings = sameProvider && selected.kind !== "api" ? {
+        ...(current.endpoint !== undefined ? { endpoint: current.endpoint } : {}),
+        ...(current.cliExecutable !== undefined ? { cliExecutable: current.cliExecutable } : {}),
+        ...(current.localResidentBytes !== undefined ? { localResidentBytes: current.localResidentBytes } : {})
+      } : {};
+      const selectedModel = !model && sameProvider && selected.kind === "local" && !pairedModelId(current.model)
+        ? current.model : model;
+      const configuration = (() => {
+        try {
+          return validateExternalAdviceConfiguration({ provider: selected.id, model: selectedModel, enabled, maxOutputTokens,
+            context: current.context, ...hostSettings, ...(typeof endpoint === "string" ? { endpoint } : {}) });
+        } catch { throw invalid(); }
+      })();
+      if (enabled && (configuration.provider !== current.provider || configuration.endpoint !== current.endpoint)) throw invalid();
+      return { scope: "installation",
+        detail: `${channel === "assistant" ? "Assistant" : "Reviewer"} model connection · ${previous.label} → ${selected.label}\n` +
+          reviewableJson({ provider: selected.id, endpoint: configuration.endpoint ?? modelProvider(selected.id).defaultEndpoint,
+            cliExecutable: configuration.cliExecutable, localResidentBytes: configuration.localResidentBytes,
+            model: configuration.model, enabled, maxOutputTokens, unchangedContext: current.context }) +
+          "\nNo provider request is sent and no brain permission is granted.",
+        apply: async () => {
+          if ((await service.globalSettings()).revision !== revision) throw stale();
+          try { await service.configureGlobal({ channel, configuration, expectedRevision: revision }, async () => assertCurrent()); }
+          catch (error) {
+            if ((await service.globalSettings()).revision !== revision) throw stale();
+            throw error;
+          }
+        } };
+    }
     if (value.kind === "permission") {
       const { toolId, level, policyRevision } = object(value, ["kind", "toolId", "level", "policyRevision"]);
       if (typeof toolId !== "string" || !id.test(toolId) || !permissionLevel(level) || !positiveRevision(policyRevision)) throw invalid();

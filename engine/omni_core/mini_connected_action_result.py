@@ -22,6 +22,7 @@ from .mini_connected_learning import _mounted_graph, _replay_publications, _text
 from .mini_connected_sources import _record
 from .ultra_inherited_tool_timing import observation_identity
 from .ultra_whole_brain_catalog import _identity
+from .unlearning_action_result import reject_completed_action_payload
 from .unlearning_fence import reject_source
 from .working_attention_paging import _scoped_resident_saved_activation_hooks
 
@@ -303,6 +304,7 @@ def learn_connected_mini_action_result(worker, brain, *, evidence_id, execution_
             literal = _matched_payload(body, provenance, evidence_id, execution_id, payload_json)
             payload_bytes, payload_sha = len(literal), sha256(literal).hexdigest()
             reject_source(brain, hashes=(payload_sha,))
+            reject_completed_action_payload(brain, payload_json, cancelled=cancelled)
             receipt_args = (operation, evidence_id, execution_id, evidence_sha, provenance, payload_sha, payload_bytes)
             with _open_selected_completed_turn_ledger(brain) as (ledger, extent):
                 if ledger is None:

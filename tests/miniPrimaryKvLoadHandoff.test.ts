@@ -39,7 +39,7 @@ function safeTensor(metadata: Record<string, string>, sizes: Record<string, numb
 
 // A portable format-8 DATA fixture for the existing exact planner. No
 // native model/Worker is started; tensor contents aren't execution fixtures.
-async function fixture() {
+async function fixture(selectedDrive = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "omni-main-primary-mini-kv-")));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   const repository = new BrainRepository(root), storageDirectory = repository.brainDirectory(brainId);
@@ -82,10 +82,20 @@ async function fixture() {
   const raw = JSON.stringify(rootJson);
   await writeFile(rootFile, raw);
   const engineStat = await stat(engine, { bigint: true }), volumeId = String(engineStat.dev);
+  const drive = join(root, "external-drive"), storageAllocation = { deviceId: `storage:${digest(drive).slice(0, 24)}`, enabled: true,
+    mode: "manual" as const, percent: 37.5, autoIncrease: true };
   const planner = new ResourcePlanner(root, {
     readResources: async () => ({ totalMemoryBytes: 16 * GIB, availableMemoryBytes: 12 * GIB, diskTotalBytes: 256 * GIB, diskFreeBytes: 32 * GIB }),
     benchmark: async () => ({ measuredAt: new Date(0).toISOString(), sampleBytes: 4096, memoryBytesPerSecond: 10 * GIB,
       storageBytesPerSecond: 300 * MIB, cacheHit: true, volumeId }),
+    deviceTopology: async () => ({ format: "omni-device-resource-topology", version: 1, measuredAt: new Date(0).toISOString(),
+      platform: "fixture", architecture: "fixture", measurementRequested: false, neuralModelConstructed: false, devices: [], links: [], warnings: [] }),
+    spillCapacity: async (_settings, _topology, scope) => {
+      if (!selectedDrive || scope.brainId !== brainId) throw new Error("No configured test drive grant.");
+      return { authorized: true, groups: [{ physicalGroup: "fixture:external", allocationUnitBytes: 4096, ceilingBytes: 8 * GIB,
+        availableBytes: 8 * GIB, allocatedBytes: 0, pendingBytes: 0, unmaterializedPromiseBytes: 0, ownerBytes: 0, primaryVolume: false }],
+        largestSharedPoolBytes: 0, sharedUsedBytes: 0, sharedPendingBytes: 0, ownerBytes: 0 };
+    }
   });
   const options = { brainDirectory: storageDirectory, admissionScope: "existing-runtime" as const,
     config: { ...DEFAULT_CONFIG, architectureChoice: "mini" as const, nativeArchitecture: architecture, workingMemorySlots: 128,
@@ -93,7 +103,8 @@ async function fixture() {
   const resident = await planner.plan({ brainId, mode: "auto" }, options);
   const tokens = resident.context.maximumTokens + 4096;
   const plan = await planner.planSavedMiniPrimaryKv({ brainId, mode: "extended", requestedContextTokens: String(tokens),
-    deviceResources: { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } }, options);
+    deviceResources: { version: 1, allocations: selectedDrive ? [storageAllocation] : [], storageDirectories: selectedDrive ? [drive] : [],
+      allowStorageSpill: true, autoIncreaseStorage: selectedDrive } }, options);
   expect(plan.allowed, plan.blockers.join(" ")).toBe(true);
   expect(plan.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
   const registry = new SharedResourceRegistry(join(root, "installation", "resources.sqlite3"));
@@ -174,6 +185,18 @@ it("issues one exact CPU Load row from the original Main review and only retires
   expect(f.rows()).toEqual([]);
   expect(f.registry.activeRuntimeEpoch(brainId)).toBe(selection.epoch);
   expect(await readFile(f.rootFile, "utf8")).toBe(f.raw);
+});
+
+it("seals a configured drive separately in the original CPU Load handoff", async () => {
+  const f = await fixture(true), selection = await f.grant(); f.register();
+  const bound = f.wire(), retire = await f.publish(bound);
+  const payload = JSON.parse(String(f.rows()[0]?.descriptor_json));
+  expect(payload).toMatchObject({ brainId, ramEpoch: selection.epoch, coldPageBudgetBytes: f.plan.context.evidence.contextOffloadBudgetBytes,
+    selectedStoragePolicySha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(f.plan.diskSpace.maximumWorkingMemorySpillBytes).toBe(0);
+  expect(payload.storageDirectories).toBeUndefined(); // The grant names policy, not independent path authority.
+  retire();
+  expect(f.rows()).toEqual([]);
 });
 
 it("does not authorize copied renderer data, another PID, or another repository path", async () => {

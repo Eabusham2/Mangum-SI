@@ -91,9 +91,60 @@ it("hands a single-use launch ticket to a working screen lease with no chat or p
     expect((await frame(scoped)).status).toBe(200);
     expect(f.packets).toMatchObject([{ sessionId, captureRevision: 7, modality: "image", mimeType: "image/png",
       settings: { width: 320, height: 180 } }]);
+    // An authenticated frame proves that ReplayKit received its transport credential.
+    expect((await f.request(base, "DELETE", launch)).status).toBe(401);
     expect((await f.request(base, "DELETE", scoped)).status).toBe(200);
     expect(f.ended).toEqual([`stop:${sessionId}`]);
     expect((await frame(scoped)).status).toBe(401);
+  } finally {
+    await f.gateway.stop();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])("stops the exact screen lease without a transport receipt (claim accepted: %s)", async claimed => {
+  const f = await fixture();
+  try {
+    const opened = await f.open();
+    expect(opened.status).toBe(201);
+    const { sessionId, broadcastLaunchToken } = await opened.json();
+    const base = `${baseRoute}/${sessionId}`, launch = f.scoped(broadcastLaunchToken);
+    let transport: string | undefined;
+    if (claimed) {
+      const response = await f.request(base + "/claim", "POST", launch);
+      expect(response.status).toBe(200);
+      // Studio accepted the POST, but the extension has not handled this receipt.
+      transport = f.scoped((await response.json()).broadcastToken);
+      expect((await f.request(base + "/claim", "POST", launch)).status).toBe(401);
+    }
+    expect((await f.request(base + "/frames", "POST", launch, simplePNG, "image/png")).status).toBe(401);
+    expect((await f.request(base.replace("/fixture/", "/other/"), "DELETE", launch)).status).toBe(401);
+    expect((await f.request(base.replace(sessionId, "other-session"), "DELETE", launch)).status).toBe(401);
+    const stopped = await f.request(base, "DELETE", launch);
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toEqual({ schemaVersion: 1, state: "stopped" });
+    expect(f.ended).toEqual([`stop:${sessionId}`]);
+    expect((await f.request(base + "/claim", "POST", launch)).status).toBe(401);
+    if (transport) expect((await f.request(base + "/frames", "POST", transport, simplePNG, "image/png")).status).toBe(401);
+    expect(f.packets).toHaveLength(0);
+  } finally {
+    await f.gateway.stop();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+it("expires the old launch ticket's stop-only handoff without expiring the transport credential", async () => {
+  const f = await fixture();
+  try {
+    const { sessionId, broadcastLaunchToken } = await (await f.open()).json();
+    const base = `${baseRoute}/${sessionId}`, launch = f.scoped(broadcastLaunchToken);
+    const { broadcastToken } = await (await f.request(base + "/claim", "POST", launch)).json();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 23_000);
+    try {
+      expect((await f.request(base, "DELETE", launch)).status).toBe(401);
+      expect((await f.request(base, "DELETE", f.scoped(broadcastToken))).status).toBe(200);
+    } finally { clock.mockRestore(); }
+    expect(f.ended).toEqual([`stop:${sessionId}`]);
   } finally {
     await f.gateway.stop();
     await rm(f.root, { recursive: true, force: true });
@@ -111,7 +162,10 @@ it.each(["launch expiry", "frame expiry", "pairing revocation", "app stop"] as c
       const claim = () => f.request(base + "/claim", "POST", f.scoped(broadcastLaunchToken));
       if (terminal === "launch expiry") {
         const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 21_000);
-        try { expect((await claim()).status).toBe(401); }
+        try {
+          expect((await claim()).status).toBe(401);
+          expect((await f.request(base, "DELETE", f.scoped(broadcastLaunchToken))).status).toBe(401);
+        }
         finally { clock.mockRestore(); }
       } else {
         const claimed = await claim();

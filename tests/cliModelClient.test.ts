@@ -94,6 +94,29 @@ function openCodeText(child: FakeChild, text = "Hello from OpenCode", reason = "
   child.emitJson({ type: "step_finish", sessionID, part: { type: "step-finish", sessionID, reason } }); child.end();
 }
 describe("CLI-owned authentication and permissionless model transport", () => {
+  it("snapshots Acceleration once for each generation and preserves exact CLI text and protocol settings", async () => {
+    const tape = Buffer.from(JSON.stringify({ type: "stream_event", event: {
+      type: "content_block_delta", delta: { type: "text_delta", text: "Déjà 🪁" }
+    } }) + "\r\n" + JSON.stringify({ type: "result", subtype: "success", result: "Déjà 🪁 vu", session_id: "same" }), "utf8");
+    const readAccelerationEnabled = vi.fn<() => Promise<boolean>>().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const f = await fixture(child => {
+      const respond = (position: number) => {
+        if (position === tape.length) { child.end(); return; }
+        child.stdout.write(tape.subarray(position, position + 1));
+        setImmediate(() => respond(position + 1));
+      };
+      respond(0);
+    }, { readAccelerationEnabled });
+    const off = vi.fn(), on = vi.fn();
+    const expected = await f.client.stream(request(), off, new AbortController().signal);
+    expect(await f.client.stream(request(), on, new AbortController().signal)).toEqual(expected);
+    expect(expected).toEqual({ text: "Déjà 🪁 vu", providerRequestId: "same", finishReason: "complete" });
+    expect(on.mock.calls).toEqual(off.mock.calls);
+    expect(f.calls[0]?.args).toEqual(f.calls[1]?.args);
+    expect(f.launched.map(proc => proc.input)).toEqual([request().text, request().text]);
+    expect(readAccelerationEnabled).toHaveBeenCalledTimes(2);
+  });
+
   it("streams Claude text, sends only stdin prompt and disables tools/customizations without a bypass flag", async () => {
     const f = await fixture(child => {
       child.emitJson({ type: "system", subtype: "init", tools: [] });

@@ -6,7 +6,7 @@ reviewed read-only graph and exact suspension contracts.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 
 import torch
@@ -16,6 +16,14 @@ from .native_core_paging import suppress_native_activity_observation
 from .operation_auto_registry import PRIVATE_OPERATION
 from .parameter_diagnostics import native_parameter_read_only
 from .residual_loop import validate_layer_loop_policy, layer_loop_scope
+
+
+@contextmanager
+def _forward_completion(drain):
+    try:
+        yield
+    finally:
+        drain()
 
 
 class NativeForwardRequest:
@@ -54,7 +62,7 @@ class NativeForwardRequest:
         from .pure_generation_delta import prepare_pure_delta
         return prepare_pure_delta(self, stopped, parent=parent, token=token)
 
-    def run(self, stopped, *, recall_wave=None):
+    def run(self, stopped, *, recall_wave=None, drain_before_release=None):
         """Pure complete decoder work; no sampling RNG or world callback."""
         with self._lock:
             if self.running or self.done or self.closed or vars(self).get("_pure_delta_preparation") is not None:
@@ -65,7 +73,10 @@ class NativeForwardRequest:
             pager = self.decoder._working_pager()
             scope = pager.activate(stopped) if pager is not None else nullcontext()
             recall = recall_wave.worker(stopped) if recall_wave is not None else nullcontext()
-            with self.invocation.activate(), torch.no_grad(), native_parameter_read_only(), suppress_native_activity_observation(), scope, recall, layer_loop_scope(self.layer_loop):
+            completion = _forward_completion(drain_before_release) if drain_before_release is not None else nullcontext()
+            # A side stream must retire before leaving its actual private
+            # recall, activity, and working-pager resource scopes.
+            with self.invocation.activate(), torch.no_grad(), native_parameter_read_only(), suppress_native_activity_observation(), scope, recall, layer_loop_scope(self.layer_loop), completion:
                 capture = self.__dict__.get("_native_staged_readout_capture")
                 if capture is not None:
                     from .staged_readout import bind_running_readout

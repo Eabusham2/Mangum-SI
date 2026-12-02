@@ -1,10 +1,12 @@
 /** Actual closed host files/SQLite with synthetic native-context callbacks. No brain/model/decoder is constructed. */
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chromium, expect as browserExpect } from "@playwright/test";
 import { TaskAttachmentStore } from "../src/main/taskAttachmentStore";
 import { TaskContinuationScopeStore } from "../src/main/taskContinuationScope";
 import { snapshotLearningWorkspace, adoptLearningWorkspace } from "../src/main/learningWorkspacePortability";
@@ -13,7 +15,11 @@ import { InheritedTaskFiles } from "../src/main/inheritedTaskFiles";
 import { InheritedTaskFileReviewStore, hasInheritedTaskFileReviews } from "../src/main/inheritedTaskFileReviewStore";
 import { inheritedTaskFileClosure, inheritedTaskFileHash, type InheritedTaskFileNativeContext } from "../src/main/inheritedTaskFileClosure";
 import { TaskAttachmentReadVerifier } from "../src/main/taskAttachmentReadVerifier";
-import type { ToolPermissionRecord } from "../src/shared/types";
+import { DEFAULT_CONFIG, type BrainDocument, type ToolPermissionRecord } from "../src/shared/types";
+import type { InstanceLifecycleState } from "../src/shared/instanceLifecycle";
+import type { InstanceResumeAttachment } from "../src/shared/instanceLifecycleApi";
+import type { InheritedTaskFileReview } from "../src/shared/inheritedTaskFiles";
+import { MobileGateway } from "../src/main/mobileGateway";
 import { BrainService } from "../src/main/brainService";
 import { chatTurnKey } from "../src/shared/chatTurnKey";
 import { ToolExecutor } from "../src/main/toolExecutor";
@@ -96,6 +102,146 @@ async function fixture(warm = false, permissionLevel: ToolPermissionRecord["leve
     nativeContext, verifier, alias, approve, setActive: (value: boolean) => { active = value; }, setEpoch: (value: number) => { epoch = value; },
     changePermission: () => { permissionRevision++; } };
 }
+
+async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (review: InheritedTaskFileReview, signal: AbortSignal) => Promise<boolean>) {
+  const { brainId, executionId, frontier, sourceBrainId } = f.context;
+  const brain: BrainDocument = { schemaVersion: 1, releaseFormat: "stable-1.0", id: brainId, name: "Merged fixture",
+    createdAt: time, updatedAt: time, readiness: { state: "ready", startedAt: time, completedAt: time },
+    lineage: { rootId: brainId, generation: 0 }, config: DEFAULT_CONFIG, concepts: {}, synapses: {}, ideas: [], workingMemory: [],
+    liquidState: { values: [], timeConstants: [], lastUpdatedAt: time }, messages: [], traces: [], trainingSources: [],
+    counters: { plasticityEvents: 0, inferenceCount: 0, consolidationCycles: 0 } };
+  const presentation: InstanceResumeAttachment = { brainId, inheritedExecutionId: executionId, frontier,
+    input: "saved private input", publishedText: "Saved prefix.", hostAttached: false, priorActions: [] };
+  const lifecycle: InstanceLifecycleState = { brainId, phase: "loaded", revision: 1, autoLoad: false, learnedRuntimeResident: true,
+    updatedAt: time, pausedJobIds: [], reconnect: [], resumeCompatibility: { compatible: true }, inheritedExecutions: {
+      format: "omni-connected-execution-queue", pending: 1, rootMutationHeld: true, activeExecutionId: null, minimumContextTokens: 1,
+      entries: [{ id: executionId, turnId: frontier.turnId, parentId: sourceBrainId, status: "queued", backend: "cpu", publishedText: presentation.publishedText }]
+    } };
+  const resume = vi.fn(async (): Promise<never> => { throw new Error("A review must never start a reply."); });
+  const gateway = new MobileGateway({ root: f.temporary, list: async () => [{ id: brainId, name: brain.name, updatedAt: time,
+    preset: "whole-brain", runtime: "adaptive-core", concepts: 0, synapses: 0, activeMode: true, generation: 0 }], get: async () => brain }, {
+    instanceStatus: async () => lifecycle, instanceResumePresentation: async () => null,
+    instanceInheritedResumePresentation: async () => presentation, ingestPaths: async () => []
+  }, Object.assign(new EventEmitter(), { sendMobileTurn: resume, cancel: () => 0 }), () => false, undefined, resume,
+  undefined, undefined, undefined, {
+    prepare: f.files.prepare.bind(f.files), approve: f.files.approve.bind(f.files),
+    consent: async (review, _label, signal) => await consent(review, signal) ? () => {} : undefined
+  });
+  const pairing = await gateway.startPairing({ allowLan: false });
+  const base = `http://127.0.0.1:${pairing.port}`;
+  const paired = await fetch(`${base}/v1/pair`, { method: "POST", headers: { "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ code: pairing.code, deviceName: "Paired review fixture" }) });
+  const { token } = await paired.json() as { token: string };
+  const headers = { authorization: `Bearer ${token}`, connection: "close", "content-type": "application/json" };
+  const path = `${base}/v1/brains/${brainId}/resume`;
+  const post = (url: string, body: unknown) => fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  return { gateway, lifecycle, presentation, resume, inspect: () => fetch(path, { headers }),
+    continue: () => post(path, { turnId: frontier.turnId, checkpointId: frontier.checkpointId, executionId }),
+    request: (reviewId: string, extra: Record<string, unknown> = {}) => post(`${path}/file-review`, { reviewId, ...extra }) };
+}
+
+describe("paired inherited task file review", () => {
+  it.skipIf(!process.env.OMNI_BROWSER_TEST_CHROME)("asks before requesting the host review and leaves Resume as a separate browser action", async () => {
+    const f = await fixture();
+    const studio = vi.fn(async () => true);
+    const client = await pairedResume(f, studio);
+    const pairing = await client.gateway.startPairing({ allowLan: false });
+    const browser = await chromium.launch({ executablePath: process.env.OMNI_BROWSER_TEST_CHROME });
+    try {
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${pairing.port}/companion/`);
+      await page.getByLabel("One-time code").fill(pairing.code);
+      await page.getByRole("button", { name: "Pair", exact: true }).click();
+      const status = page.getByRole("status");
+      await browserExpect(status).toHaveText("Connected to Studio.");
+      const resume = page.getByRole("button", { name: "Resume saved reply", exact: true });
+      let confirm = false;
+      page.on("dialog", async dialog => { if (confirm) await dialog.accept(); else await dialog.dismiss(); });
+      await resume.click();
+      await browserExpect(status).toHaveText("The saved reply is still paused.", { timeout: 2000 });
+      expect(studio).not.toHaveBeenCalled();
+
+      confirm = true;
+      await resume.click();
+      await browserExpect(status).toHaveText("Studio approved the retained files. Choose Resume saved reply to continue.", { timeout: 2000 });
+      expect(studio).toHaveBeenCalledTimes(1);
+      expect(client.resume).not.toHaveBeenCalled();
+    } finally { await browser.close(); await client.gateway.stop(); }
+  }, 10_000);
+
+  it("discloses only an opaque review and file count, then permits a separate resume after exact Studio consent", async () => {
+    const f = await fixture(false, "off", false, true);
+    let allow = false;
+    const studio = vi.fn(async (review: InheritedTaskFileReview) => {
+      expect(review.files).toMatchObject([{ displayName: "task.png", contentSha256: f.file.contentSha256 }]);
+      expect(review.executionId).toBe(f.context.executionId);
+      return allow;
+    });
+    const client = await pairedResume(f, studio);
+    try {
+      const reviewResponse = await client.inspect();
+      expect(reviewResponse.status).toBe(200);
+      const summary = await reviewResponse.json() as { fileReview: { id: string; fileCount: number } };
+      expect(summary).toEqual({ schemaVersion: 1, resume: null, fileReview: { id: expect.any(String), fileCount: 1 } });
+      expect((await client.continue()).status).toBe(409);
+      expect((await client.request(summary.fileReview.id, { choice: "approve" })).status).toBe(400);
+      expect(await (await client.request(summary.fileReview.id)).json()).toEqual({ schemaVersion: 1, status: "declined" });
+      expect((await f.files.prepare(f.context))?.state).toBe("review-required");
+      allow = true;
+      expect((await client.request(summary.fileReview.id)).status).toBe(409);
+      const latest = await (await client.inspect()).json() as typeof summary;
+      expect(await (await client.request(latest.fileReview.id)).json()).toEqual({ schemaVersion: 1, status: "approved" });
+      expect(await (await client.inspect()).json()).toEqual({ schemaVersion: 1, resume: {
+        executionId: f.context.executionId, turnId: f.context.frontier.turnId, checkpointId: f.context.frontier.checkpointId
+      } });
+      expect(client.resume).not.toHaveBeenCalled();
+      expect(studio).toHaveBeenCalledTimes(2);
+    } finally { await client.gateway.stop(); }
+  });
+
+  it("rejects a changed queue head and keeps prior effects Studio-only", async () => {
+    const f = await fixture();
+    let changed = false;
+    const client = await pairedResume(f, async () => {
+      changed = true;
+      client.lifecycle.inheritedExecutions!.activeExecutionId = f.context.executionId;
+      return true;
+    });
+    try {
+      client.presentation.priorActions = [{ kind: "tool", source: "brain", toolId: "fixture.private",
+        action: "previous", arguments: { label: "secret tool detail" } }];
+      const blocked = await client.inspect();
+      expect(blocked.status).toBe(409);
+      expect(await blocked.text()).not.toContain("secret tool detail");
+      client.presentation.priorActions = [];
+      const { fileReview } = await (await client.inspect()).json() as { fileReview: { id: string } };
+      expect((await client.request(fileReview.id)).status).toBe(409);
+      expect(changed).toBe(true);
+      expect((await f.files.prepare(f.context))?.state).toBe("review-required");
+      expect(client.resume).not.toHaveBeenCalled();
+    } finally { await client.gateway.stop(); }
+  });
+
+  it("cannot publish adoption after the pairing is revoked during final file verification", async () => {
+    const f = await fixture();
+    const studio = vi.fn(async () => true);
+    const client = await pairedResume(f, studio);
+    try {
+      const { fileReview } = await (await client.inspect()).json() as { fileReview: { id: string } };
+      const paired = (await client.gateway.status()).devices[0]!;
+      const original = f.nativeContext.getMockImplementation()!;
+      let verificationReads = 0;
+      f.nativeContext.mockImplementation(async () => {
+        if (studio.mock.calls.length && ++verificationReads === 2) await client.gateway.revoke(paired.id);
+        return original();
+      });
+      expect((await client.request(fileReview.id)).status).toBe(409);
+      expect(verificationReads).toBe(2);
+      expect((await f.files.prepare(f.context))?.state).toBe("review-required");
+      expect(client.resume).not.toHaveBeenCalled();
+    } finally { await client.gateway.stop(); }
+  });
+});
 
 describe("reviewed inherited task file adoption and retired custody reads", () => {
   it("inspects only explicitly approved inherited media under Off without retagging its retired custody", async () => {

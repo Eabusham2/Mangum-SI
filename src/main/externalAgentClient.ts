@@ -2,11 +2,13 @@ import type { ExternalAgentModelMessage, ExternalAgentModelTurnInput, ExternalAg
   ExternalAgentToolCall, ExternalAgentToolSchema } from "../shared/externalAgents";
 import { ExternalAgentContextOverflow } from "../shared/externalAgents";
 import { externalAdviceRequestEndpoint, validateExternalAdviceRequestNetwork, type ExternalAdviceClientRequest } from "./externalAdviceClient";
-import { isCliModelProvider } from "../shared/modelProviders";
+import { isCliModelProvider, modelProvider } from "../shared/modelProviders";
+import { TransportLineBuffer } from "./transportLineBuffer";
 
 export interface ExternalAgentClientOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
+  readAccelerationEnabled?(): Promise<boolean>;
   cli?: { stream(request: ExternalAdviceClientRequest & { outputSchema?: Record<string, unknown> },
     onDelta: (text: string) => void | Promise<void>, signal: AbortSignal): Promise<unknown> };
 }
@@ -116,12 +118,14 @@ export class ExternalAgentClient {
       if (Buffer.byteLength(prompt) > MAX_WIRE_BYTES) throw new ExternalAgentContextOverflow();
       try {
         await this.options.cli.stream({ ...request, outputSchema: cliSchema, text: prompt }, delta => {
+          signal.throwIfAborted();
           output += delta; if (Buffer.byteLength(output) > MAX_WIRE_BYTES) throw new Error("CLI agent output exceeds the admitted transfer envelope.");
         }, signal);
       } catch (error) {
         if (!signal.aborted && !output && error instanceof Error && contextFailure(error.message)) throw new ExternalAgentContextOverflow();
         throw error;
       }
+      signal.throwIfAborted();
       const value = row(JSON.parse(output));
       if (typeof value.text !== "string" || typeof value.complete !== "boolean" || !Array.isArray(value.toolCalls)) throw new Error("The CLI did not return a structured agent turn.");
       const calls = value.toolCalls.map((value: unknown) => {
@@ -129,6 +133,7 @@ export class ExternalAgentClient {
         return toolCall(input.tools, call.id, functionName(index), call.arguments);
       });
       if (value.text) await onDelta?.(value.text);
+      signal.throwIfAborted();
       return { text: value.text, toolCalls: value.complete ? calls : [], complete: value.complete };
     }
     const url = externalAdviceRequestEndpoint(request);
@@ -144,6 +149,9 @@ export class ExternalAgentClient {
     const serialized = JSON.stringify(wireBody(request, input));
     if (Buffer.byteLength(serialized) > MAX_WIRE_BYTES) throw new ExternalAgentContextOverflow();
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 600_000), combined = AbortSignal.any([signal, timeout]);
+    const accelerated = modelProvider(request.provider).kind === "local" &&
+      await Promise.resolve().then(() => this.options.readAccelerationEnabled?.()).then(enabled => enabled === true, () => false);
+    combined.throwIfAborted();
     const response = await (this.options.fetch ?? fetch)(url, { method: "POST", headers, body: serialized, redirect: "error", signal: combined });
     if (!response.ok) {
       if (await refusedForContext(response)) throw new ExternalAgentContextOverflow();
@@ -154,8 +162,16 @@ export class ExternalAgentClient {
     const calls = new Map<number, { id: string; name: string; args: string }>();
     const directCalls: ExternalAgentToolCall[] = [];
     let sawTerminal = false, refused = false;
-    const append = async (delta: unknown) => { if (typeof delta === "string" && delta) { text += delta; await onDelta?.(delta); } };
+    const append = async (delta: unknown) => {
+      combined.throwIfAborted();
+      if (typeof delta === "string" && delta) {
+        text += delta;
+        await onDelta?.(delta);
+        combined.throwIfAborted();
+      }
+    };
     const accept = async (value: Row) => {
+      combined.throwIfAborted();
       if (value.error || value.type === "error") {
         if (!text && !calls.size && !directCalls.length && contextFailure(JSON.stringify(value.error ?? value))) throw new ExternalAgentContextOverflow();
         throw new Error("The helper provider reported a generation error.");
@@ -211,13 +227,39 @@ export class ExternalAgentClient {
       }
     };
     const reader = response.body.getReader(), decoder = new TextDecoder();
+    let cancellation: Promise<void> | undefined;
+    const cancelReader = () => cancellation ??= reader.cancel(combined.reason).catch(() => undefined);
+    const abortRead = () => { void cancelReader(); };
+    combined.addEventListener("abort", abortRead, { once: true });
+    const framing = accelerated ? new TransportLineBuffer() : undefined;
+    const fields = accelerated ? new TransportLineBuffer() : undefined;
+    let firstUnfinished = "", hasData = false;
     let buffered = "", total = 0;
     try {
       for (;;) {
         combined.throwIfAborted(); const chunk = await reader.read();
+        combined.throwIfAborted();
         if (chunk.done) break;
         total += chunk.value.byteLength; if (total > MAX_WIRE_BYTES) throw new Error("The helper stream exceeded its admitted transfer envelope.");
-        buffered += decoder.decode(chunk.value, { stream: true });
+        const decoded = decoder.decode(chunk.value, { stream: true });
+        if (framing && fields) {
+          for (const { text } of framing.push(decoded)) {
+            const line = text.endsWith("\r") ? text.slice(0, -1) : text;
+            if (!line) {
+              const data = fields.take();
+              firstUnfinished = ""; hasData = false;
+              if (data && data !== "[DONE]") await accept(row(JSON.parse(data)));
+              continue;
+            }
+            firstUnfinished ||= line.trimStart()[0] ?? "";
+            if (!line.startsWith("data:")) continue;
+            if (hasData) fields.append("\n");
+            hasData = true;
+            fields.append(line.slice(5).trimStart());
+          }
+          continue;
+        }
+        buffered += decoded;
         let boundary: RegExpExecArray | null;
         while ((boundary = /\r?\n\r?\n/.exec(buffered))) {
           const event = buffered.slice(0, boundary.index); buffered = buffered.slice(boundary.index + boundary[0].length);
@@ -226,15 +268,21 @@ export class ExternalAgentClient {
           await accept(row(JSON.parse(data)));
         }
       }
-      if (buffered.trim() && !buffered.trim().startsWith(":")) throw new Error("The helper stream ended in an incomplete event.");
+      const unfinishedHead = framing ? firstUnfinished || framing.take().trimStart()[0] : buffered.trim()[0];
+      if (unfinishedHead && unfinishedHead !== ":") throw new Error("The helper stream ended in an incomplete event.");
       if (!sawTerminal) throw new Error("The helper stream ended without a completed-turn receipt.");
-      const limited = !["stop", "tool_calls", "function_call", "end_turn", "tool_use", "STOP", "stop_sequence"].includes(finishReason);
-      // A valid prefix is not an authorized complete action proposal. Never
-      // dispatch calls from a refused/limited response, even when JSON parses.
-      if (limited || refused) return { text, toolCalls: [], finishReason: refused ? "refusal" : finishReason, complete: false, ...(providerRequestId ? { providerRequestId } : {}) };
-      const toolCalls = [...calls.values()].map(call => toolCall(input.tools, call.id, call.name, call.args)).concat(directCalls);
-      if (new Set(toolCalls.map(call => call.id)).size !== toolCalls.length) throw new Error("The helper repeated a tool call identity.");
-      return { text, toolCalls, finishReason, complete: !limited, ...(providerRequestId ? { providerRequestId } : {}) };
-    } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+    } finally {
+      combined.removeEventListener("abort", abortRead);
+      await cancelReader();
+      reader.releaseLock();
+    }
+    combined.throwIfAborted();
+    const limited = !["stop", "tool_calls", "function_call", "end_turn", "tool_use", "STOP", "stop_sequence"].includes(finishReason);
+    // A valid prefix is not an authorized complete action proposal. Never
+    // dispatch calls from a refused/limited response, even when JSON parses.
+    if (limited || refused) return { text, toolCalls: [], finishReason: refused ? "refusal" : finishReason, complete: false, ...(providerRequestId ? { providerRequestId } : {}) };
+    const toolCalls = [...calls.values()].map(call => toolCall(input.tools, call.id, call.name, call.args)).concat(directCalls);
+    if (new Set(toolCalls.map(call => call.id)).size !== toolCalls.length) throw new Error("The helper repeated a tool call identity.");
+    return { text, toolCalls, finishReason, complete: true, ...(providerRequestId ? { providerRequestId } : {}) };
   }
 }

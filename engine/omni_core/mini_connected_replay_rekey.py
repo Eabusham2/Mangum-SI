@@ -17,7 +17,8 @@ from .mini_connected_application_state import (
 )
 from .mini_connected_layout import is_mini_connected_digest, is_mini_connected_id, validate_mini_connected_architecture
 from .mini_connected_inherited_replay import (FIELD as _INHERITED, checked_inherited_queue, inherited_job_id,
-    require_inherited_job_identity, require_inherited_replay_message, require_inherited_text_job)
+    require_inherited_job_identity, require_inherited_replay_message, require_inherited_text_job,
+    require_mini_replay_completion_capacity)
 from .mini_connected_replay_queue import _FIELDS, _NUMBERS, _OPTIONAL, _replay_app_source, _table_exists
 from .mini_connected_sources import _MANIFEST, _check, _record, _unique_json
 from .native_audio_chat import observed_input_sha256, validate_native_audio_receipt
@@ -94,10 +95,11 @@ def _request_jobs(owner, value, descriptor=None):
     if (type(value) is not dict or not fields <= set(value) <= fields | {"trainingSteps", _INHERITED}
             or value["brainId"] != owner
             or type(value["pending"]) is not list or type(value["completed"]) is not list
-            or not _count(value.get("trainingSteps", 0)) or len(value["completed"]) > COMPLETED_CHAT_SLOW_LEARNING
+            or not _count(value.get("trainingSteps", 0))
             or any(not is_mini_connected_digest(item) for item in value["completed"])):
         raise ValueError("Connected Mini replay re-key needs the original selected queue and owner")
     inherited = checked_inherited_queue(value, descriptor, owner)
+    require_mini_replay_completion_capacity(value["completed"], inherited["completed"], per_scope=COMPLETED_CHAT_SLOW_LEARNING)
     wanted = {}
     for job in value["pending"]:
         if (type(job) is not dict or not _FIELDS <= set(job) <= _FIELDS | _OPTIONAL | {_INHERITED}

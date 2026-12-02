@@ -1,5 +1,6 @@
 """Admit bounded native latent replay in its original group feature coordinates."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from functools import cache
 from hashlib import sha256
 import json
 import math
@@ -73,10 +74,32 @@ def _has_source_exclusions(db):
         "unlearning_redactions", "unlearning_selections", "unlearning_learning_exclusions"))
 
 
-def _source_job(ledger, book, descriptor, job, owner, root_sha, target, policy):
+def _adopted_replay_evidence(ledger, target, architecture, kind, identifier):
+    # Resolve the adopted identity without opening any redacted or excluded
+    # payload. Adoption also filters matching source hashes across parents.
+    row = ledger.connection.execute("""SELECT sequence,payload_sha256,row_sha256 FROM entries e
+        WHERE entry_key=? AND kind=?
+        AND NOT EXISTS(SELECT 1 FROM unlearning_redactions r WHERE r.entry_key=e.entry_key)
+        AND NOT EXISTS(SELECT 1 FROM unlearning_learning_exclusions x WHERE x.entry_key=e.entry_key)""",
+        (kind + ":" + identifier, kind)).fetchone()
+    if row is None:
+        return None
+    sequence, payload, chain = row
+    mapping = target.connection.execute("""SELECT target_id FROM mini_connected_conversation_sources
+        WHERE architecture_sha256=? AND parent_id=? AND source_sequence=? AND original_id=? AND kind=?
+        AND source_payload_sha256=? AND source_row_sha256=?""",
+        (architecture, ledger.brain_id, sequence, identifier, kind, payload, chain)).fetchone()
+    return (*mapping, sequence, payload, chain) if mapping is not None else None
+
+
+def _source_job(ledger, book, descriptor, job, owner, root_sha, target, architecture, policy):
     from .mini_connected_inherited_replay import FIELD, completed_inherited_origin, require_inherited_replay_message, require_inherited_text_job
     from .mini_connected_replay_rekey import _passive
 
+    admitted = _adopted_replay_evidence(ledger, target, architecture, "message", job["humanMessageId"])
+    if admitted is None:
+        raise ValueError("Connected Mini inherited replay source was excluded or not adopted into the selected target history")
+    mapped, sequence, payload, chain = admitted
     if FIELD in job:
         original = completed_inherited_origin(job)
         message = require_inherited_replay_message(ledger, descriptor, job, job[FIELD], policy=policy)
@@ -85,21 +108,13 @@ def _source_job(ledger, book, descriptor, job, owner, root_sha, target, policy):
         original = {"sourceGraphId": owner, "sourceRootSha256": root_sha, "sourceJobId": job["jobId"]}
         with book.payload("message", job["humanMessageId"]) as message:
             turn = require_inherited_text_job(message, job)
+            # Reviewed App text uses the accepted human transport row; its
+            # attribution must match that original receipt, not a new frontier.
             proven = (not _passive(message) and (book.was_accepted(message, turn, job["inputSha256"])
-                      if job["evidenceRole"] == "human" else book.was_completed(message, turn)))
+                      if message["role"] == "human" else book.was_completed(message, turn)))
             if not proven:
                 raise ValueError("Connected Mini inherited replay lost its exact accepted original turn")
-    row = ledger.connection.execute("SELECT sequence,payload_sha256,row_sha256 FROM entries WHERE entry_key=? AND kind='message'",
-        ("message:" + job["humanMessageId"],)).fetchone()
-    if row is None:
-        raise ValueError("Connected Mini inherited replay needs its exact accepted source row")
-    sequence, payload, chain = row
-    mapping = target.connection.execute("""SELECT target_id FROM mini_connected_conversation_sources
-        WHERE parent_id=? AND source_sequence=? AND original_id=? AND kind='message' AND source_payload_sha256=? AND source_row_sha256=?""",
-        (owner, sequence, job["humanMessageId"], payload, chain)).fetchone()
-    if mapping is None:
-        raise ValueError("Connected Mini inherited replay source was excluded or not adopted into the selected target history")
-    return mapping[0], {**original, "evidenceParentId": owner, "sourceSequence": sequence,
+    return mapped, {**original, "evidenceParentId": owner, "sourceSequence": sequence,
         "sourcePayloadSha256": payload, "sourceRowSha256": chain}
 
 
@@ -124,12 +139,26 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
             or set(parents) != {parent.brain_id for parent in plan.parents}):
         raise ValueError("Connected Mini inherited replay needs its original private destination and frozen parent groups")
     target, count = destination.brain_id, 0
+    architecture = plan.architecture["sha256"]
     value = _idle_queue(target, expected_training_steps)
-    streaks, completed, locally_excluded = {}, {}, False
+    streaks, completed = {}, {}
     allowed = _allow_live_payload(plan, policy)
     next_db = Path(destination.connection.execute("PRAGMA database_list").fetchone()[2]).resolve(strict=True)
     if destination.path.resolve(strict=True) != next_db or destination.path.is_symlink() or destination.connection.in_transaction:
         raise ValueError("Connected Mini inherited replay lost its exact private conversation destination")
+
+    class _AdoptedBook(_Book):
+        @contextmanager
+        def payload(self, kind, identifier):
+            _check(self.cancelled)
+            # A job's accepted/completed receipt and all supporting rows must
+            # pass the same original-source eligibility as the replay text.
+            if _adopted_replay_evidence(self.ledger, destination, architecture, kind, identifier) is None:
+                yield None
+                return
+            with super().payload(kind, identifier) as value:
+                yield value
+
     with ExitStack() as held:
         for parent in plan.parents:
             _check(cancelled)
@@ -152,7 +181,6 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
                     raise ValueError("Connected Mini inherited replay changed its original source architecture")
                 require_snapshot_source_fence(parent.brain_id, root, source, policy=policy)
                 with _open_completed_turn_image(source, parent.brain_id, root, policy, cancelled) as (ledger, extent):
-                    locally_excluded |= _has_source_exclusions(ledger.connection)
                     with _queue(ledger, extent, policy) as queue:
                         if queue is None:
                             continue
@@ -163,24 +191,28 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
                         if streaks.keys() & prior["streaks"].keys():
                             raise ValueError("Connected Mini inherited replay groups share an original novelty scope")
                         streaks.update(prior["streaks"])
-                        for original in prior["completed"].values():
+                        # The list, not the canonically key-sorted map, owns FIFO order.
+                        for old_key in queue["completed"]:
+                            original = prior["completed"].get(old_key)
+                            if original is None:
+                                continue
                             key = inherited_job_id(target, original)
                             if key in completed:
                                 raise ValueError("Connected Mini inherited replay has duplicate original tombstones")
                             completed[key] = original
-                        if queue["pending"] and (locally_excluded or not allowed):
+                        if queue["pending"] and not allowed:
                             raise ValueError("Connected Mini inherited replay requires grouped source exclusions before continuing pending work")
-                        book = _Book(ledger, extent, policy, cancelled, parent.region_count)
+                        book = _AdoptedBook(ledger, extent, policy, cancelled, parent.region_count)
                         for job in queue["pending"]:
                             _check(cancelled)
-                            mapped, origin = _source_job(ledger, book, descriptor, job, parent.brain_id, stamp, destination, policy)
+                            mapped, origin = _source_job(ledger, book, descriptor, job, parent.brain_id, stamp, destination, architecture, policy)
                             if FIELD not in job:
                                 streaks.setdefault(parent.brain_id, (root.get("expertGrowth") or {}).get("noveltyStreak", 0))
                             value["pending"].append({**job, "jobId": inherited_job_id(target, origin), "humanMessageId": mapped, FIELD: origin})
                 require_snapshot_source_fence(parent.brain_id, root, source, policy=policy)
         if count != expected_training_steps:
             raise ValueError("Connected Mini inherited replay changed its original training count")
-        if value["pending"] and (locally_excluded or not _allow_live_payload(plan, policy) or _has_source_exclusions(destination.connection)):
+        if value["pending"] and (not _allow_live_payload(plan, policy) or _has_source_exclusions(destination.connection)):
             raise ValueError("Connected Mini inherited replay requires grouped source exclusions before continuing pending work")
         if streaks:
             value.update(version=2, completed=list(completed), **{FIELD: {"streaks": streaks, "completed": completed}})
@@ -225,33 +257,37 @@ def _seal(width, payload):
     return digest.hexdigest()
 
 
-def _checked_rows(engine, owner, receipt, width, policy, cancelled, *, allow_payload=True):
-    shape, extent = json.dumps([width]), width * 4
-    if type(width) is not int or width < 1:
-        raise ValueError("Connected Mini replay needs its original feature width")
+def _checked_rows(engine, owner, receipt, width, policy, cancelled, *, allow_payload=None):
     with _held_image(engine, receipt) as image:
         _stream(image, policy, cancelled)
         _role(image, "replay", owner, policy, cancelled)
         with policy.reserve_ram(2 * 1024 * 1024, "Connected Mini latent replay reader"), \
                 closing(sqlite3.connect(image.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
             source.executescript("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
-            prior = 0
-            rows = source.execute("SELECT sequence, created_at, sha256, dtype, shape_json, length(payload) FROM replay ORDER BY sequence")
-            for sequence, created, digest, dtype, geometry, length in rows:
-                _check(cancelled)
-                if not allow_payload:
-                    raise ValueError("Connected Mini nested Merge requires grouped latent replay exclusions before adopting this retained replay")
-                if (type(sequence) is not int or sequence <= prior or type(created) not in (float, int) or not math.isfinite(created)
-                        or not is_mini_connected_digest(digest) or dtype != _DTYPE or geometry != shape or length != extent):
-                    raise ValueError("Connected Mini nested Merge cannot adopt replay outside its exact original F32 feature group")
-                prior = sequence
-                with policy.reserve_ram(4 * extent + _WINDOW, "Connected Mini exact original latent replay row"):
-                    actual = source.execute("SELECT payload FROM replay WHERE sequence=?", (sequence,)).fetchone()
-                    payload = actual[0] if actual else None
-                    if (type(payload) is not bytes or len(payload) != extent or _seal(width, payload) != digest
-                            or any(not math.isfinite(value[0]) for value in struct.iter_unpack("<f", payload))):
-                        raise ValueError("Connected Mini inherited latent replay row differs from its exact original checksum")
-                    yield sequence, created, digest, payload
+            yield from _replay_rows(source, width, policy, cancelled, allow_payload=allow_payload)
+
+
+def _replay_rows(db, width, policy, cancelled, *, allow_payload=None):
+    if type(width) is not int or width < 1:
+        raise ValueError("Connected Mini replay needs its original feature width")
+    shape, extent = json.dumps([width]), width * 4
+    prior = 0
+    rows = db.execute("SELECT sequence, created_at, sha256, dtype, shape_json, length(payload) FROM replay ORDER BY sequence")
+    for sequence, created, digest, dtype, geometry, length in rows:
+        _check(cancelled)
+        if allow_payload is not None and not allow_payload():
+            raise ValueError("Connected Mini nested Merge requires grouped latent replay exclusions before adopting this retained replay")
+        if (type(sequence) is not int or sequence <= prior or type(created) not in (float, int) or not math.isfinite(created)
+                or not is_mini_connected_digest(digest) or dtype != _DTYPE or geometry != shape or length != extent):
+            raise ValueError("Connected Mini nested Merge cannot adopt replay outside its exact original F32 feature group")
+        prior = sequence
+        with policy.reserve_ram(4 * extent + _WINDOW, "Connected Mini exact original latent replay row"):
+            actual = db.execute("SELECT payload FROM replay WHERE sequence=?", (sequence,)).fetchone()
+            payload = actual[0] if actual else None
+            if (type(payload) is not bytes or len(payload) != extent or _seal(width, payload) != digest
+                    or any(not math.isfinite(value[0]) for value in struct.iter_unpack("<f", payload))):
+                raise ValueError("Connected Mini inherited latent replay row differs from its exact original checksum")
+            yield sequence, created, digest, payload
 
 
 def _proof_add(digest, sequence, created, checksum):
@@ -271,9 +307,35 @@ def _allow_live_payload(plan, policy):
     return not any(read_source_fence(owner, marker=marker, policy=policy) is not None for owner, marker in declarations.items())
 
 
+def nested_mini_opaque_payload_guard(plan, parents, policy, cancelled):
+    """Check all frozen local policies once, before staging the first opaque vector."""
+    @cache
+    def allowed():
+        if not _allow_live_payload(plan, policy):
+            return False
+        for group in plan.parents:
+            _check(cancelled)
+            engine = Path(parents[group.brain_id])
+            if engine.resolve(strict=True) != engine or engine.name != "engine" or engine.parent.name != group.brain_id:
+                raise ValueError("Connected Mini opaque admission needs the exact frozen parent")
+            with _held_image(engine, group.application_state["conversation"]) as image:
+                _stream(image, policy, cancelled)
+                with policy.reserve_ram(2 * 1024 * 1024, "Connected Mini grouped opaque source policy"), \
+                        closing(sqlite3.connect(image.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    db.executescript("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
+                    _assert_database_role(db, "conversation", group.brain_id)
+                    for table in ("unlearning_redactions", "unlearning_selections", "unlearning_learning_exclusions"):
+                        if db.execute("SELECT type FROM sqlite_schema WHERE name=?", (table,)).fetchone() != ("table",):
+                            raise ValueError("Connected Mini opaque source exclusion schema differs")
+                        if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
+                            return False
+        return True
+    return allowed
+
+
 def require_nested_mini_latent_replay_inputs(plan, parents, *, policy, cancelled=None):
     widths = [region.ancestor["dModel"] for region in plan.regions]
-    allowed = _allow_live_payload(plan, policy)
+    allowed = nested_mini_opaque_payload_guard(plan, parents, policy, cancelled)
     for group in plan.parents:
         width = sum(widths[group.first_region:group.first_region + group.region_count])
         for _ in _checked_rows(parents[group.brain_id], group.brain_id, group.application_state["replay"], width, policy, cancelled,
@@ -298,7 +360,7 @@ def adopt_nested_mini_latent_replay(destination, plan, parents, *, policy, cance
             raise ValueError("Connected Mini latent replay source is not its exact frozen parent")
     widths = [region.ancestor["dModel"] for region in plan.regions]
     width = sum(widths)
-    allowed = _allow_live_payload(plan, policy)
+    allowed = nested_mini_opaque_payload_guard(plan, parents, policy, cancelled)
     census, count = sha256(), 0
     with closing(destination._connect()) as target:
         target.execute("BEGIN IMMEDIATE")

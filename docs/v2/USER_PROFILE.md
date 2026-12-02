@@ -135,8 +135,12 @@ Saved changes are watched and coalesced. Changed notes enter ordinary learning
 at the next safe boundary, without stopping an ongoing reply or loading an
 unloaded brain. Reopening a brain catches changes saved while it was unloaded.
 RCC pressure or missing permissions leave updates waiting rather than silently
-discarding them. This is not a claim that every edit changes neural parameters
-immediately, or that deleting a note unlearns it.
+discarding them. Auto-sync skips notes whose original text, exact copied line,
+or embedded copy of a known forgotten span matches Forgetting's saved hashes.
+If a note exceeds the background scan's work allowance, Omni does not
+auto-sync unverified text. It does not delete the original note,
+detect paraphrases, or change manual vault access. Not every edit changes weights
+immediately, and deleting a note does not unlearn it.
 
 Before editing an existing note, the tool must read it and supply its exact
 content hash. If Obsidian has saved a newer version, the write is refused; the

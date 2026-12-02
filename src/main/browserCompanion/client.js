@@ -10,8 +10,9 @@ const control = (id) => byId(id).value;
 const csrf = { "x-omni-browser": "1" };
 const maxEventBytes = 8 * 1024 * 1024, maxPreviewCharacters = 65536, maxHistoryMessages = 200;
 let token, turn, warmingSteer, working = false, revision = 0, previousPage, messages = [];
-let sessionAbort = new AbortController(), resourceReview, mapCursor;
+let sessionAbort = new AbortController(), resourceReview, mapCursor, mapScope, mapActivity, mapRowSelection;
 const stagedFiles = new Map();
+const mapGraphViewports = new WeakMap();
 const queue = [];
 let draftRevision = 0, buildSelections = [];
 let agentDraftRequest, forkReviewID;
@@ -70,11 +71,13 @@ function updateControls() {
   byId("enqueue").disabled = !canQueueDraft();
   byId("send-queued").hidden = queue.length === 0;
   byId("send-queued").disabled = locked || !control("brains");
-  for (const id of ["build", "merge", "import", "learn", "attach", "resources", "create-recovery", "evolution-start", "stage-build"])
+  for (const id of ["build", "merge", "import", "learn", "attach", "resources", "storage-resources", "create-recovery", "evolution-start", "stage-build"])
     byId(id).querySelector("button").disabled = locked;
   for (const id of ["review-build-files", "review-merge-operations"]) byId(id).disabled = locked;
-  for (const id of ["review-resources", "review-accelerators", "list-recovery", "brain-map", "map-more", "evolution-refresh", "nap"])
+  for (const id of ["review-resources", "request-spill-drives", "review-accelerators", "list-recovery", "brain-map", "map-modules", "map-owners",
+    "map-neurons", "map-assemblies", "map-aggregates", "map-activation-bands", "map-combined", "map-more", "evolution-refresh", "nap"])
     byId(id).disabled = locked || !control("brains");
+  byId("map-watch").disabled = !token || !control("brains") || !!mapActivity;
   byId("review-brain-settings").disabled = locked || !control("brains");
   byId("brain-settings").disabled = locked || !control("brains");
   accessControls.refresh(locked);
@@ -130,17 +133,20 @@ function disconnect() {
 }
 
 function resetBrainPanels() {
+  stopMapActivity();
   voice.end();
   void liveInput.end(!!token);
   gallery.reset();
   clearCapture();
-  resourceReview = mapCursor = undefined;
-  byId("resources").hidden = true;
+  mapCursor = mapScope = mapRowSelection = undefined;
+  clearResourceReview();
   clearBrainSettings();
   accessControls.reset();
   byId("map-more").hidden = true;
+  byId("map-row-selection").hidden = true;
+  clearMapGraph(byId("map-graph"));
   for (const id of ["recovery-points", "map-records", "evolution-runs", "tool-reviews", "questions", "accelerators"]) byId(id).replaceChildren();
-  for (const id of ["resources", "create-recovery", "evolution-start", "learn", "attach"]) byId(id).reset();
+  for (const id of ["resources", "storage-resources", "create-recovery", "evolution-start", "learn", "attach"]) byId(id).reset();
   agentDraftRequest = forkReviewID = undefined;
   byId("agent-note").textContent = "";
   byId("agent-message").reset();
@@ -456,9 +462,15 @@ async function stream(path, body, id, turnId, queued, predecessor, spoken = fals
     if (disposition) status(({ stopped: "Reply stopped on Studio.", suspended: "Reply paused on Studio.",
       detached: "Saved reply detached on Studio.", "no-reply": "Turn completed without a public reply.",
       steered: "Reply yielded to a newer direction." })[disposition]);
-    if (spoken && !disposition && !current.stopOrPauseRequested && streamResult.type === "result" &&
-        streamResult.brainMessage?.role === "brain" && typeof streamResult.brainMessage.content === "string") {
-      return streamResult.brainMessage.content;
+    if (spoken) {
+      // An incomplete or failed transport returns no receipt. A detached,
+      // suspended, or otherwise failed turn cannot silently queue speech.
+      const mayContinue = disposition === "stopped" ||
+        streamResult.type === "result" && (!disposition || disposition === "no-reply");
+      const text = !disposition && !current.stopOrPauseRequested && streamResult.type === "result" &&
+        streamResult.brainMessage?.role === "brain" && typeof streamResult.brainMessage.content === "string"
+        ? streamResult.brainMessage.content : undefined;
+      return { mayContinue, text };
     }
   } catch (error) {
     if (warmingSteer === current) displayError(error);
@@ -510,13 +522,32 @@ for (const [button, action] of [["stop", "cancel"], ["pause", "pause"]])
   });
 click("resume", async () => {
   if (working || turn || warmingSteer || !token || voice.isActive()) return;
-  const id = control("brains");
+  const id = control("brains"), generation = revision;
   let saved;
   await operation(async () => {
-    saved = (await get(brainPath(id) + "/resume")).resume;
+    const path = brainPath(id) + "/resume", preview = await get(path);
+    if (generation !== revision || control("brains") !== id) return;
+    if (preview.fileReview) {
+      const { id: reviewId, fileCount } = preview.fileReview;
+      if (preview.schemaVersion !== 1 || preview.resume !== null || typeof reviewId !== "string" ||
+          !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(reviewId) ||
+          !Number.isInteger(fileCount) || fileCount < 1 || fileCount > 4) throw new Error("Studio returned an invalid saved-file review.");
+      if (!window.confirm(`Ask Studio to review ${fileCount} retained ${fileCount === 1 ? "file" : "files"} for this reply?\n\nOnly Studio can approve the exact files. The reply will remain paused.`)) {
+        status("The saved reply is still paused.");
+        return;
+      }
+      status("Waiting for the retained-file review in Studio…");
+      const decision = await post(path + "/file-review", { reviewId });
+      if (generation !== revision || control("brains") !== id) return;
+      if (decision.schemaVersion !== 1 || !["approved", "declined"].includes(decision.status)) throw new Error("Studio did not confirm the saved-file review.");
+      status(decision.status === "approved" ? "Studio approved the retained files. Choose Resume saved reply to continue."
+        : "Studio did not approve the retained files. The saved reply is still paused.");
+      return;
+    }
+    saved = preview.resume;
     if (!saved) throw new Error("No eligible saved reply is available on Studio.");
   });
-  if (saved && control("brains") === id) await stream(brainPath(id) + "/resume", saved, id, saved.turnId);
+  if (saved && generation === revision && control("brains") === id) await stream(brainPath(id) + "/resume", saved, id, saved.turnId);
 });
 
 for (const action of ["load", "unload"]) click(action, () => operation(async () => {
@@ -526,37 +557,275 @@ for (const action of ["load", "unload"]) click(action, () => operation(async () 
   status(result.status || `Brain state: ${result.phase}.`);
 }));
 
-function showResources(id, result) {
-  if (id !== control("brains")) return;
-  resourceReview = { id, sha: result.configSha256 };
+function clearResourceReview() {
+  resourceReview = undefined;
+  byId("resources").hidden = byId("storage-resources").hidden = byId("request-spill-drives").hidden = true;
+}
+
+function currentResourceReview(review) {
+  return !!token && review && review === resourceReview && review.id === control("brains") && review.generation === revision;
+}
+
+const validResourceSha = sha => typeof sha === "string" && /^[a-f0-9]{64}$/.test(sha);
+
+function reviewedStorage(value) {
+  if ((value?.mode !== "auto" && value?.mode !== "manual") || !Number.isSafeInteger(value.bytes) ||
+      value.bytes < (value.mode === "manual" ? 1 : 0)) return;
+  const { mode, bytes, automaticIncrease, spillEnabled } = value;
+  return { mode, bytes, automaticIncrease: typeof automaticIncrease === "boolean" ? automaticIncrease : undefined,
+    spillEnabled: typeof spillEnabled === "boolean" ? spillEnabled : undefined };
+}
+
+function storageGb(bytes) {
+  const digits = String(bytes).padStart(10, "0");
+  const fraction = digits.slice(-9).replace(/0+$/, "");
+  return digits.slice(0, -9) + (fraction ? "." + fraction : "");
+}
+
+function showStorageMode() {
+  const manual = control("storage-mode") === "manual";
+  byId("storage-budget-gb-field").hidden = byId("storage-budget-gb").disabled = !manual;
+  byId("storage-reviewed-budget").hidden = manual;
+}
+
+function showStorageSpill() {
+  const increase = byId("storage-auto-increase");
+  increase.disabled = resourceReview?.storage?.spillEnabled !== undefined && !byId("storage-spill-enabled").checked;
+  if (increase.disabled) increase.checked = false;
+}
+
+function showResources(id, generation, result) {
+  if (generation !== revision || id !== control("brains")) return;
+  const ramAutoIncrease = typeof result.ramAutoIncrease === "boolean" ? result.ramAutoIncrease : undefined;
+  const sha = result.configSha256;
+  const reviewed = validResourceSha(sha);
+  const storage = reviewed ? reviewedStorage(result.storage) : undefined;
+  const canRequestSpillDrives = reviewed && result.canRequestSpillDrives === true;
+  resourceReview = { id, generation, sha, ramAutoIncrease, storage, canRequestSpillDrives };
   byId("ram-mode").value = result.mode;
   byId("ram-percent").value = result.mode === "manual" ? result.percent : 65;
   byId("ram-percent-field").hidden = result.mode !== "manual";
+  byId("ram-auto-increase-field").hidden = ramAutoIncrease === undefined;
+  byId("ram-auto-increase").checked = ramAutoIncrease === true;
   byId("context-tokens").min = result.minimumContextTokens;
   byId("context-tokens").value = result.contextTokens;
   byId("resources").hidden = false;
+  byId("storage-resources").hidden = !storage;
+  byId("request-spill-drives").hidden = !canRequestSpillDrives;
+  if (storage) {
+    byId("storage-mode").value = storage.mode;
+    byId("storage-budget-gb").value = storage.bytes ? storageGb(storage.bytes) : "";
+    byId("storage-reviewed-budget").textContent = `Reviewed budget: ${storageGb(storage.bytes)} GB`;
+    byId("storage-spill-enabled-field").hidden = storage.spillEnabled === undefined;
+    byId("storage-spill-enabled").checked = storage.spillEnabled === true;
+    byId("storage-auto-increase-field").hidden = storage.automaticIncrease === undefined;
+    byId("storage-auto-increase").checked = storage.automaticIncrease === true;
+    showStorageMode();
+    showStorageSpill();
+  }
 }
 click("review-resources", () => operation(async () => {
-  const id = control("brains");
-  showResources(id, await get(brainPath(id) + "/resources"));
+  const id = control("brains"), generation = revision;
+  showResources(id, generation, await get(brainPath(id) + "/resources"));
+}));
+click("request-spill-drives", () => operation(async () => {
+  const review = resourceReview;
+  if (!currentResourceReview(review) || !review.canRequestSpillDrives) return;
+  const { id, generation, sha } = review;
+  if (!window.confirm("Request more spill drives for the selected brain?\n\nSomeone on the Studio host must approve this request and select folders on Studio. No folder paths are sent by this browser.") ||
+      !currentResourceReview(review)) return;
+  status("Waiting for approval and folder selection on Studio…");
+  const updated = await post(brainPath(id) + "/resources", { configSha256: sha, confirmed: true, requestSpillDrives: true });
+  if (!currentResourceReview(review)) return;
+  if (updated?.schemaVersion !== 1 || !validResourceSha(updated.configSha256)) {
+    clearResourceReview();
+    throw new Error("Studio did not return a saved resource review. Review the allocation again.");
+  }
+  showResources(id, generation, updated); status("Spill drives added on Studio.");
 }));
 byId("ram-mode").addEventListener("change", () => { byId("ram-percent-field").hidden = control("ram-mode") !== "manual"; });
 submit("resources", () => operation(async () => {
-  const id = control("brains"), mode = control("ram-mode");
-  if (resourceReview?.id !== id) throw new Error("Review this brain’s current allocation first.");
-  const updated = await post(brainPath(id) + "/resources", { configSha256: resourceReview.sha, mode,
-    percent: mode === "auto" ? 0 : Number(control("ram-percent")), contextTokens: Number(control("context-tokens")) });
-  showResources(id, updated); status("Allocation updated on Studio.");
+  const review = resourceReview;
+  const isCurrent = () => currentResourceReview(review);
+  if (!isCurrent()) throw new Error("Review this brain’s current allocation first.");
+  const { id, generation, sha } = review, mode = control("ram-mode");
+  const allocation = { configSha256: sha, mode,
+    percent: mode === "auto" ? 0 : Number(control("ram-percent")), contextTokens: Number(control("context-tokens")) };
+  const ramAutoIncrease = byId("ram-auto-increase").checked;
+  const changingPreference = review.ramAutoIncrease !== undefined && ramAutoIncrease !== review.ramAutoIncrease;
+  if (changingPreference) {
+    const ram = mode === "auto" ? "Auto" : `Manual (${allocation.percent}%)`;
+    const transition = ramAutoIncrease ? "Off → On" : "On → Off";
+    if (!window.confirm(`Apply this allocation to the selected brain on Studio?\n\nRAM mode: ${ram}\nContext tokens: ${allocation.contextTokens}\nAuto-increase RAM: ${transition}\n\nWhen enabled, Studio may raise this brain’s RAM allocation within its measured limits. Resource pauses still apply.`)) return;
+  }
+  if (!isCurrent()) return;
+  const updated = await post(brainPath(id) + "/resources", changingPreference
+    ? { ...allocation, ramAutoIncrease, confirmed: true } : allocation);
+  if (!isCurrent()) return;
+  showResources(id, generation, updated); status("Allocation updated on Studio.");
+}));
+byId("storage-mode").addEventListener("change", showStorageMode);
+byId("storage-spill-enabled").addEventListener("change", showStorageSpill);
+submit("storage-resources", () => operation(async () => {
+  const review = resourceReview;
+  if (!currentResourceReview(review) || !review.storage) throw new Error("Review this brain’s storage budget first.");
+  const { id, generation, sha, storage: saved } = review, mode = control("storage-mode");
+  if (mode !== "auto" && mode !== "manual") return;
+  let bytes = saved.bytes;
+  if (mode === "manual") {
+    const amount = /^(\d*)(?:\.(\d{0,9}))?$/.exec(control("storage-budget-gb").trim());
+    bytes = amount ? Number(amount[1] + (amount[2] ?? "").padEnd(9, "0")) : NaN;
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new Error("Enter a positive storage budget in GB, in whole bytes (up to nine decimal places).");
+  }
+  const spillEnabled = saved.spillEnabled === undefined ? undefined : byId("storage-spill-enabled").checked;
+  const automaticIncrease = saved.automaticIncrease === undefined ? undefined : spillEnabled !== false && byId("storage-auto-increase").checked;
+  const switchLabel = enabled => enabled ? "On" : "Off";
+  const preference = automaticIncrease === undefined ? "" : `\nAuto-increase storage: ${switchLabel(saved.automaticIncrease)}` +
+    (automaticIncrease === saved.automaticIncrease ? "" : ` → ${switchLabel(automaticIncrease)}`);
+  const spill = spillEnabled === undefined ? "" : `\nUse existing spill storage: ${switchLabel(saved.spillEnabled)}` +
+    (spillEnabled === saved.spillEnabled ? "" : ` → ${switchLabel(spillEnabled)}`);
+  const driveGrants = spillEnabled === undefined ? "authorized drives" : "authorized drive grants";
+  const summary = mode === "manual" ? `Manual (${storageGb(bytes)} GB)` : `Auto (${storageGb(bytes)} GB at review; Studio may remeasure)`;
+  if (!window.confirm(`Apply this storage budget to the selected brain on Studio?\n\nStorage mode: ${summary}${spill}${preference}\n\nThis leaves RAM, context, and ${driveGrants} unchanged.`) ||
+      !currentResourceReview(review)) return;
+  const updated = await post(brainPath(id) + "/resources", { configSha256: sha, confirmed: true,
+    storage: { mode, bytes, ...(automaticIncrease === undefined ? {} : { automaticIncrease }),
+      ...(spillEnabled === undefined ? {} : { spillEnabled }) } });
+  if (!currentResourceReview(review)) return;
+  const receipt = reviewedStorage(updated?.storage);
+  if (!receipt || receipt.mode !== mode || (mode === "manual" && receipt.bytes !== bytes) ||
+      (automaticIncrease !== undefined && receipt.automaticIncrease !== automaticIncrease) ||
+      (spillEnabled !== undefined && receipt.spillEnabled !== spillEnabled)) {
+    clearResourceReview();
+    throw new Error("Studio did not confirm this storage budget. Review the allocation again.");
+  }
+  showResources(id, generation, updated); status("Storage budget updated on Studio.");
 }));
 
-function renderAccelerators(id, result) {
-  if (id !== control("brains")) return;
-  byId("accelerators").replaceChildren(...result.devices.map(device => {
+function regionalProjectionForm(result, field, submitReview) {
+  const setting = result.regionalProjection;
+  if (typeof setting?.enabled !== "boolean" || !Array.isArray(setting.regionIds) ||
+      !Array.isArray(setting.deviceIds) || !Array.isArray(setting.routes)) return;
+  const ids = values => [...new Set(values.filter(value => typeof value === "string" && value.length))];
+  const regionIds = ids(setting.regionIds), deviceIds = ids(setting.deviceIds);
+  const candidates = Array.isArray(setting.candidateDeviceIds) ? ids(setting.candidateDeviceIds) : undefined;
+  if (candidates && deviceIds.some(id => !candidates.includes(id))) return;
+  const desired = new Set(deviceIds);
+  const devices = new Map((candidates ?? deviceIds).map(id => [id, result.devices.find(device => device.id === id)?.label || id]));
+  const labels = [...devices.values()];
+  for (const [id, label] of devices) {
+    if (labels.indexOf(label) !== labels.lastIndexOf(label)) devices.set(id, `${label} · ${id}`);
+  }
+  const routed = new Map(setting.routes.filter(route => desired.has(route?.deviceId))
+    .map(route => [route.regionId, route.deviceId]));
+  const panel = document.createElement("section"), title = document.createElement("h2"), note = document.createElement("p");
+  title.textContent = "Mini regional projections";
+  note.textContent = "Unassigned regions stay on CPU. Unload the brain to change these settings. Studio still checks each device before use.";
+  const form = document.createElement("form"), enabled = document.createElement("input");
+  enabled.type = "checkbox"; enabled.checked = setting.enabled;
+  const toggle = field("Enable regional projections", enabled); toggle.className = "check";
+  const choices = regionIds.map(regionId => ({ regionId, select: document.createElement("select") }));
+  const save = document.createElement("button"); save.type = "submit"; save.textContent = "Apply regional projections";
+  const available = choices.length > 0 && devices.size > 0;
+  if (!available) note.textContent += " No fixed compatible accelerator is available for these regions.";
+  enabled.disabled = !available && !setting.enabled;
+  const routeDraft = () => choices.flatMap(({ regionId, select }) =>
+    desired.has(select.value) ? [{ regionId, deviceId: select.value }] : []);
+  const rule = document.createElement("p");
+  function refreshOptions() {
+    const options = [...devices].filter(([id]) => desired.has(id));
+    for (const { select } of choices) {
+      const previous = select.value;
+      select.replaceChildren(new Option("CPU", ""), ...options.map(([id, label]) => new Option(label, id)));
+      select.value = desired.has(previous) ? previous : "";
+    }
+  }
+  function updateChoices() {
+    for (const { select } of choices) select.disabled = !desired.size || !enabled.checked;
+    if (!candidates) {
+      save.disabled = !available && (enabled.checked || !setting.enabled);
+      return;
+    }
+    const assigned = new Set(routeDraft().map(route => route.deviceId));
+    save.disabled = enabled.checked ? !desired.size || assigned.size !== desired.size : desired.size > 1;
+    rule.textContent = enabled.checked ? "Select at least one fixed accelerator and assign each selected accelerator a region."
+      : "Keep at most one fixed accelerator when regional projections are disabled.";
+  }
+  refreshOptions();
+  for (const { regionId, select } of choices) {
+    select.value = routed.get(regionId) ?? "";
+    select.onchange = updateChoices;
+  }
+  if (candidates) {
+    const fixed = document.createElement("fieldset"), legend = document.createElement("legend");
+    legend.textContent = "Fixed accelerator set";
+    fixed.append(legend);
+    for (const [id, name] of devices) {
+      const input = document.createElement("input"); input.type = "checkbox"; input.checked = desired.has(id);
+      input.setAttribute("aria-label", `Select ${name} for the fixed accelerator set`);
+      const label = field(name, input); label.className = "check";
+      input.onchange = () => {
+        if (input.checked) desired.add(id); else desired.delete(id);
+        refreshOptions(); updateChoices();
+      };
+      fixed.append(label);
+    }
+    fixed.append(rule); form.append(fixed);
+  }
+  enabled.onchange = updateChoices;
+  updateChoices();
+  form.append(toggle, ...choices.map(({ regionId, select }) => field(`Projection device for ${regionId}`, select)), save);
+  submitReview(form, () => {
+    if (save.disabled) return;
+    const routes = enabled.checked ? routeDraft() : [];
+    const summary = enabled.checked ? choices.map(({ regionId, select }) =>
+      `${regionId}: ${devices.get(select.value) ?? "CPU"}`).join("\n") : "Clear the regional restriction. Studio can still use enabled accelerator allocations.";
+    const selected = candidates?.filter(id => desired.has(id));
+    const fixed = selected ? `Fixed accelerators: ${selected.map(id => devices.get(id)).join(", ") || "none"}\n\n` : "";
+    return { changes: { regionalProjection: { enabled: enabled.checked, routes, ...(selected ? { deviceIds: selected } : {}) } },
+      confirm: `${enabled.checked ? "Enable" : "Disable"} Mini regional projections for the selected brain on Studio?\n\n${fixed}${summary}` };
+  }, "Mini regional projections updated on Studio.");
+  panel.append(title, note, form);
+  return panel;
+}
+
+function renderAccelerators(id, result, inScope) {
+  if (!inScope()) return;
+  const area = byId("accelerators");
+  const field = (name, input) => {
+    const label = document.createElement("label"); label.append(document.createTextNode(name), input); return label;
+  };
+  const submitReview = (form, read, message) => {
+    form.onsubmit = event => {
+      event.preventDefault();
+      void operation(async () => {
+        const stillReviewed = () => inScope() && area.contains(form);
+        if (!stillReviewed()) return;
+        const change = read();
+        if (!change || !window.confirm(change.confirm) || !stillReviewed()) return;
+        const updated = await post(brainPath(id) + "/accelerators", {
+          configSha256: result.configSha256, confirmed: true, ...change.changes
+        });
+        if (!stillReviewed()) return;
+        const regional = change.changes.regionalProjection;
+        if (regional) {
+          const saved = updated.regionalProjection;
+          const actual = Array.isArray(saved?.routes) ? saved.routes : [];
+          const exactDevices = regional.deviceIds === undefined || Array.isArray(saved?.deviceIds) &&
+            saved.deviceIds.length === regional.deviceIds.length && regional.deviceIds.every(id => saved.deviceIds.includes(id));
+          if (saved?.enabled !== regional.enabled || !Array.isArray(saved?.routes) || actual.length !== regional.routes.length ||
+              !regional.routes.every(route => actual.some(row => row?.regionId === route.regionId && row?.deviceId === route.deviceId)) || !exactDevices) {
+            throw new Error("Studio did not confirm these exact regional projection settings. Review accelerator settings again.");
+          }
+        }
+        clearResourceReview();
+        renderAccelerators(id, updated, inScope); status(message);
+      });
+    };
+  };
+  const forms = result.devices.map(device => {
     const form = document.createElement("form"), title = document.createElement("strong");
     title.textContent = `${device.label}${Number.isFinite(device.totalBytes) ? " · " + (device.totalBytes / 1024 ** 3).toFixed(1) + " GiB" : ""}`;
-    const field = (name, input) => {
-      const label = document.createElement("label"); label.append(document.createTextNode(name), input); return label;
-    };
     const enabled = document.createElement("input"); enabled.type = "checkbox"; enabled.checked = device.allocation.enabled;
     const mode = document.createElement("select"); mode.append(new Option("Auto", "auto"), new Option("Manual", "manual"));
     mode.value = device.allocation.mode;
@@ -567,31 +836,25 @@ function renderAccelerators(id, result) {
     const save = document.createElement("button"); save.type = "submit"; save.textContent = `Apply ${device.label} allocation`;
     form.append(title, field(`Enable ${device.label}`, enabled), field(`${device.label} allocation policy`, mode),
       field(`${device.label} budget (%)`, percent), field("Allow automatic increases", increase), save);
-    form.onsubmit = event => {
-      event.preventDefault();
-      void operation(async () => {
-        if (control("brains") !== id || !window.confirm(`Apply this exact allocation for ${device.label} on Studio?`)) return;
-        const updated = await post(brainPath(id) + "/accelerators", {
-          configSha256: result.configSha256, confirmed: true, allocation: {
-            deviceId: device.id, enabled: enabled.checked, mode: mode.value, percent: Number(percent.value), autoIncrease: increase.checked
-          }
-        });
-        resourceReview = undefined; byId("resources").hidden = true;
-        renderAccelerators(id, updated); status("Accelerator allocation updated on Studio.");
-      });
-    };
+    submitReview(form, () => ({ confirm: `Apply this exact allocation for ${device.label} on Studio?`, changes: { allocation: {
+      deviceId: device.id, enabled: enabled.checked, mode: mode.value, percent: Number(percent.value), autoIncrease: increase.checked
+    } } }), "Accelerator allocation updated on Studio.");
     if (device.unavailableReason) {
       const detail = document.createElement("p"); detail.textContent = device.unavailableReason; form.append(detail);
     }
     return form;
-  }));
-  if (!result.devices.length) status("No accelerators were reported by this Studio host.");
+  });
+  const regional = regionalProjectionForm(result, field, submitReview);
+  area.replaceChildren(...forms, ...(regional ? [regional] : []));
+  if (!forms.length && !regional) status("No accelerators were reported by this Studio host.");
 }
 click("review-accelerators", () => operation(async () => {
-  const id = control("brains"); renderAccelerators(id, await get(brainPath(id) + "/accelerators"));
+  const id = control("brains"), generation = revision, session = token;
+  const inScope = () => !!session && session === token && generation === revision && id === control("brains");
+  renderAccelerators(id, await get(brainPath(id) + "/accelerators"), inScope);
 }));
 
-const brainSettingLabels = { onlineLearning: "background learning", activeMode: "Active mode",
+const brainSettingLabels = { activeMode: "Active mode",
   bestWorkEnabled: "Best Work", autoLoad: "Auto-load" };
 
 function clearBrainSettings() {
@@ -618,7 +881,7 @@ function showBrainSettings(id, saved) {
     if (result?.[setting] !== value || setting === "autoLoad" && result.autoLoadRevision !== saved.autoLoadRevision + 1)
       throw new Error("Studio did not confirm that setting. Review it again.");
     if (result.configSha256 !== saved.configSha256) {
-      resourceReview = undefined; byId("resources").hidden = true;
+      clearResourceReview();
       byId("accelerators").replaceChildren();
     }
     showBrainSettings(id, result);
@@ -756,8 +1019,13 @@ async function listToolReviews() {
             if (!isCurrent()) return;
             for (const control of decisions) control.disabled = true;
             try {
-              await post(path, { choice, reviewId: review.reviewId });
-              if (isCurrent()) { row.remove(); status("Studio recorded the decision."); }
+              const { state } = await post(path, { choice, reviewId: review.reviewId });
+              if (isCurrent()) {
+                row.remove();
+                status(state === "approval-required" ? "The review changed. Refresh tool reviews."
+                  : state === "failed" || state === "stopped" && choice === "approve" ? "The approved tool did not complete."
+                  : "Studio recorded the decision.");
+              }
             } catch (error) {
               if (isCurrent()) displayError(error);
             }
@@ -848,17 +1116,451 @@ submit("create-recovery", () => operation(async () => {
   byId("create-recovery").reset(); await listRecovery(); status("Recovery point saved on Studio.");
 }));
 
-async function readMap(more = false) {
-  const id = control("brains");
-  const page = await get(brainPath(id) + "/map" + (more && mapCursor ? "?cursor=" + encodeURIComponent(mapCursor) : ""));
-  if (id !== control("brains")) return;
-  byId("map-records").replaceChildren(...(page.records ?? []).map(row => actionRow(`${row.label} — ${row.detail}`)));
+function clearMapGraph(panel) {
+  const dialog = mapGraphViewports.get(panel)?.dialog, expanded = dialog?.open;
+  if (expanded) dialog.close();
+  panel.replaceChildren();
+  panel.hidden = true;
+  panel.style.removeProperty("--map-graph-scale");
+  mapGraphViewports.delete(panel);
+  if (expanded) byId("map-panel").querySelector("summary").focus({ preventScroll: true });
+}
+
+function createMapGraphViewport(panel, scope) {
+  const toolbar = document.createElement("div"), zoom = document.createElement("label"), slider = document.createElement("input");
+  toolbar.className = "map-graph-zoom";
+  slider.type = "range"; slider.min = "40"; slider.max = "800"; slider.value = "100";
+  slider.setAttribute("aria-label", "Graph zoom");
+  const amount = document.createElement("span");
+  const resize = () => {
+    panel.style.setProperty("--map-graph-scale", String(slider.valueAsNumber / 100));
+    amount.textContent = slider.value + "%";
+    slider.setAttribute("aria-valuetext", amount.textContent);
+  };
+  slider.addEventListener("input", resize);
+  resize();
+  zoom.append("Graph zoom", slider, amount);
+  const viewport = document.createElement("div"), dialog = document.createElement("dialog");
+  viewport.className = "map-graph-viewport";
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "region"); viewport.setAttribute("aria-label", "Graph viewport");
+  dialog.className = "map-graph-dialog";
+  const state = { scope, viewport, dialog };
+  const button = (label, action) => {
+    const element = document.createElement("button");
+    element.type = "button"; element.textContent = label; element.onclick = action;
+    return element;
+  };
+  const pan = document.createElement("div");
+  pan.className = "map-graph-pan"; pan.setAttribute("role", "group"); pan.setAttribute("aria-label", "Pan graph");
+  for (const [icon, direction, dx, dy] of [["←", "left", -1, 0], ["↑", "up", 0, -1], ["↓", "down", 0, 1], ["→", "right", 1, 0]]) {
+    const move = button(icon, () => viewport.scrollBy(dx * viewport.clientWidth / 2, dy * viewport.clientHeight / 2));
+    move.title = "Pan graph " + direction; move.setAttribute("aria-label", move.title);
+    pan.append(move);
+  }
+  const reset = button("Reset graph view", () => {
+    slider.value = "100"; resize();
+    state.emptyPan = undefined;
+    viewport.scrollTo(0, 0);
+  });
+  const expand = button("Expand graph", () => setExpanded(!dialog.open));
+  expand.setAttribute("aria-expanded", "false");
+  function setExpanded(expanded) {
+    const { scrollLeft, scrollTop } = viewport;
+    if (expanded) { dialog.append(toolbar, viewport); dialog.showModal(); }
+    else { dialog.close(); panel.prepend(toolbar, viewport); }
+    expand.textContent = expanded ? "Collapse graph" : "Expand graph";
+    expand.setAttribute("aria-expanded", String(expanded));
+    viewport.scrollTo(scrollLeft, scrollTop);
+    expand.focus({ preventScroll: true });
+  }
+  dialog.addEventListener("cancel", event => { event.preventDefault(); setExpanded(false); });
+  toolbar.append(zoom, pan, reset, expand);
+  panel.replaceChildren(toolbar, viewport, dialog);
+  mapGraphViewports.set(panel, state);
+  return state;
+}
+
+function showMapGraph(graph, records, regionId, panel, scope) {
+  const live = graph?.kind === "live-router";
+  let state = mapGraphViewports.get(panel);
+  if (state && state.scope !== scope) { clearMapGraph(panel); state = undefined; }
+  if (!graph?.nodes?.length) {
+    if (!live || !state) { clearMapGraph(panel); return; }
+    // An all-silent frame isn't a new capture. Keep the controls and the previous view for the next drawable frame.
+    const { viewport } = state;
+    state.emptyPan ??= [viewport.scrollLeft, viewport.scrollTop];
+    const empty = document.createElement("p"); empty.textContent = "No firing or contact channels to draw for this frame.";
+    viewport.replaceChildren(empty);
+    return;
+  }
+  panel.hidden = false;
+  state ??= createMapGraphViewport(panel, scope);
+  const { viewport, dialog, selected } = state;
+  const scroll = state.emptyPan ?? [viewport.scrollLeft, viewport.scrollTop];
+  state.emptyPan = undefined;
+  viewport.replaceChildren();
+  const title = { cortex: "Saved connection graph", synapses: "Saved synapse graph", assembly: "Saved assembly graph",
+    aggregates: "Saved pathway graph", "activation-bands": "Saved activation bands", combined: "Combined saved Brain Map",
+    "live-router": "Live router graph" }[graph.kind];
+  panel.setAttribute("aria-label", title || "Saved region graph");
+  dialog.setAttribute("aria-label", title || "Saved region graph");
+  const legend = document.createElement("p");
+  legend.textContent = live ? "Live router graph · Highlighted channels fired in the latest recorded frame. Transmission does not imply firing."
+    : title || "Saved regions · Solid: contains · Dashed: bridge";
+  const selection = document.createElement("div");
+  selection.className = "map-graph-selection";
+  const connections = document.createElement("div");
+  connections.setAttribute("role", "status");
+  const drillDown = document.createElement("button");
+  drillDown.type = "button";
+  drillDown.hidden = true;
+  selection.append(connections, drillDown);
+  const svg = name => document.createElementNS("http://www.w3.org/2000/svg", name);
+  const lines = svg("svg");
+  lines.setAttribute("aria-hidden", "true");
+  const defs = svg("defs"), arrow = svg("marker"), tip = svg("polyline");
+  arrow.id = panel.id + "-arrow";
+  for (const [key, value] of Object.entries({ markerWidth: "7", markerHeight: "7", refX: "7", refY: "3.5", orient: "auto" }))
+    arrow.setAttribute(key, value);
+  tip.setAttribute("points", "1,1 6,3.5 1,6");
+  tip.setAttribute("stroke-dasharray", "none");
+  arrow.append(tip);
+  defs.append(arrow);
+  lines.append(defs);
+  const canvas = document.createElement("div");
+  canvas.className = "map-graph-canvas";
+  const positions = new Map();
+  const buttons = [];
+  let restoreSelection;
+  for (const { id, label, action, targetId = id, detail, fired } of graph.nodes) {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.textContent = label;
+    if (!title) {
+      node.addEventListener("click", () => void operation(() => readMap({
+        ...(id !== "root" ? { regionId: id } : {}), view: "owners"
+      })));
+    } else {
+      if (live && fired) node.className = "map-graph-fired";
+      node.setAttribute("aria-pressed", "false");
+      const select = () => {
+        state.selected = id;
+        for (const button of buttons) button.setAttribute("aria-pressed", String(button === node));
+        const recordIds = new Set(graph.edges.filter(edge => edge.source === id || edge.target === id).map(edge => edge.recordId));
+        const matching = records.filter(record => recordIds.has(record.id) || record.kind === "aggregate" && record.id === id).map(record => {
+          const line = document.createElement("li");
+          line.textContent = `${record.label} — ${record.detail}`;
+          if (record.kind === "pathway" && record.targetId) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = `Open pathway: ${record.label}`;
+            button.onclick = () => void operation(() => readMap({ ...regionId,
+              view: graph.kind === "combined" ? "combined-pathway" : "pathway", subjectId: record.targetId }));
+            line.append(" ", button);
+          }
+          return line;
+        });
+        const summary = document.createElement("strong");
+        summary.textContent = label;
+        const list = document.createElement("ul");
+        list.append(...matching);
+        const observation = document.createElement("div");
+        observation.textContent = detail || "";
+        connections.replaceChildren(summary, ...(detail ? [observation] : []), list);
+        const target = action === "synapses" || action === "assembly-members" || action === "activation-band" || action === "region-neurons"
+          ? { ...regionId, view: action, subjectId: targetId }
+          : action === "owners" ? { ...(targetId === "root" ? {} : { regionId: targetId }), view: action }
+          : action === "owner" ? { view: action, ownerId: targetId }
+          : action === "connections" ? { view: action, moduleId: targetId, row: 0 } : undefined;
+        drillDown.hidden = !target;
+        drillDown.textContent = ({ synapses: "Open selected neuron", "assembly-members": "Open selected assembly",
+          "activation-band": "Open selected activation band",
+          "region-neurons": "Open saved region neurons",
+          owners: "Open region owners", owner: "Open selected owner", connections: "Open stored connections" })[action] ?? "";
+        drillDown.onclick = target ? () => void operation(() => readMap(target)) : null;
+      };
+      node.addEventListener("click", select);
+      if (id === selected) restoreSelection = select;
+    }
+    buttons.push(node);
+    positions.set(id, positions.size * 44 + 22);
+    canvas.append(node);
+  }
+  lines.setAttribute("viewBox", `0 0 54 ${positions.size * 44}`);
+  for (const edge of graph.edges) {
+    const y1 = positions.get(edge.source), y2 = positions.get(edge.target);
+    if (y1 === undefined || y2 === undefined) continue;
+    const x = edge.kind === "bridge" ? 5 : 24;
+    const path = svg("path");
+    path.setAttribute("d", y1 === y2 ? `M54 ${y1} C${x} ${y1 - 20} ${x} ${y1 + 20} 54 ${y1}`
+      : `M54 ${y1} C${x} ${y1} ${x} ${y2} 54 ${y2}`);
+    path.setAttribute("class", edge.kind === "bridge" ? "map-graph-bridge" : "map-graph-membership");
+    path.setAttribute("marker-end", `url(#${arrow.id})`);
+    lines.append(path);
+  }
+  canvas.prepend(lines);
+  viewport.append(legend);
+  if (title) viewport.append(selection);
+  viewport.append(canvas);
+  restoreSelection?.();
+  viewport.scrollTo(...scroll);
+}
+
+async function readMap(scope = {}, cursor) {
+  const id = control("brains"), owner = revision;
+  const query = new URLSearchParams({ ...scope, ...(cursor ? { cursor } : {}) });
+  const page = await get(brainPath(id) + "/map" + (query.size ? "?" + query : ""));
+  if (owner !== revision || id !== control("brains")) return;
+  if (page.schemaVersion !== 1 || (page.view ?? "topology") !== (scope.view ?? "topology") || (page.ownerId ?? null) !== (scope.ownerId ?? null) ||
+      (page.subjectId ?? null) !== (scope.subjectId ?? null))
+    throw new Error("Studio returned a different Brain Map owner.");
+  const selectedRegion = scope.regionId ?? page.regionId;
+  const regionId = selectedRegion && selectedRegion !== "root" ? { regionId: selectedRegion } : {};
+  const controlRows = page.view === "controls";
+  const list = (page.records ?? []).map(row => {
+    const moduleView = row.kind === "control-module" ? "controls" : row.kind === "module" ? "connections" : undefined;
+    const target = moduleView ? { ...regionId, view: moduleView, moduleId: row.moduleId ?? row.id, row: 0 }
+      : row.kind === "owner" && page.view === "owners" ? { ...regionId, view: "owner", ownerId: row.id }
+      : row.kind === "pathway" && row.targetId ? { ...regionId, view: page.view === "combined" ? "combined-pathway" : "pathway", subjectId: row.targetId }
+      : row.kind === "aggregate" && row.targetId && (page.view === "activation-bands" || page.view === "aggregates")
+        ? { ...regionId, view: page.view === "activation-bands" ? "activation-band" : "region-neurons", subjectId: row.targetId }
+      : row.kind === "neuron" || row.kind === "assembly" ? { ...regionId,
+        view: row.kind === "neuron" ? "synapses" : "assembly-members", subjectId: row.targetId ?? row.id }
+      : row.kind === "region" && row.id !== selectedRegion ? { regionId: row.id, view: "owners" } : undefined;
+    return actionRow(`${row.label} — ${row.detail}`, target ? (moduleView === "controls" ? "Open saved controls" : "Open") : undefined,
+      () => readMap(target));
+  });
+  mapRowSelection = undefined;
+  if (controlRows || page.view === "connections") {
+    const next = { ...regionId, view: page.view, moduleId: page.moduleId };
+    if (page.available && page.moduleId === scope.moduleId && page.row === Number(scope.row) &&
+        Number.isSafeInteger(page.moduleRows) && page.moduleRows > 0 && page.row >= 0 && page.row < page.moduleRows) {
+      mapRowSelection = { scope: next, count: page.moduleRows };
+      const field = byId("map-stored-row");
+      field.max = String(page.moduleRows - 1);
+      field.value = String(page.row);
+    }
+    const currentRow = `Current ${controlRows ? "control " : ""}row: ${page.row}`;
+    if (page.row > 0) list.push(actionRow(currentRow, "Previous row", () => readMap({ ...next, row: page.row - 1 })));
+    if (page.row + 1 < page.moduleRows) list.push(actionRow(currentRow, "Next row", () => readMap({ ...next, row: page.row + 1 })));
+  }
+  if (page.view === "assembly-members" && page.available)
+    list.push(actionRow("This assembly", "Inspect saved synapses", () => readMap({ ...regionId, view: "synapses", subjectId: page.subjectId })));
+  byId("map-records").replaceChildren(...list);
+  const graphScope = JSON.stringify([page.view, selectedRegion, page.ownerId, page.subjectId, page.moduleId]);
+  showMapGraph(controlRows ? undefined : page.graph, page.records ?? [], regionId, byId("map-graph"), graphScope);
+  mapScope = scope;
   mapCursor = page.nextCursor;
   byId("map-more").hidden = !mapCursor;
-  status(page.available ? "Saved Brain Map read on Studio." : page.reason || "No saved map is available.");
+  byId("map-row-selection").hidden = !mapRowSelection;
+  status(page.available ? (controlRows ? "Saved control row read on Studio." : "Saved Brain Map read on Studio.")
+    : page.reason || "No saved map is available.");
 }
 click("brain-map", () => operation(() => readMap()));
-click("map-more", () => operation(() => readMap(true)));
+click("map-combined", () => operation(() => readMap({ view: "combined" })));
+click("map-modules", () => operation(() => readMap({ ...(mapScope?.regionId ? { regionId: mapScope.regionId } : {}), view: "modules" })));
+click("map-owners", () => operation(() => readMap({ ...(mapScope?.regionId ? { regionId: mapScope.regionId } : {}), view: "owners" })));
+click("map-neurons", () => operation(() => readMap({ view: "neurons" })));
+click("map-assemblies", () => operation(() => readMap({ view: "assemblies" })));
+click("map-aggregates", () => operation(() => readMap({ view: "aggregates" })));
+click("map-activation-bands", () => operation(() => readMap({ view: "activation-bands" })));
+click("map-more", () => operation(() => readMap(mapScope, mapCursor)));
+submit("map-row-selection", () => operation(async () => {
+  const selection = mapRowSelection;
+  if (!selection) return;
+  const raw = control("map-stored-row"), row = Number(raw);
+  if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(row) || row >= selection.count)
+    throw new Error(`Enter a stored row from 0 to ${selection.count - 1}.`);
+  await readMap({ ...selection.scope, row });
+}));
+
+function retireMapActivity(owner, captureId = owner.captureId) {
+  if (!captureId || !token || token !== owner.token) return;
+  void call(owner.path + "/" + encodeURIComponent(captureId), { method: "DELETE" }).catch(() => undefined);
+}
+
+function stopMapActivity(hide = true) {
+  const owner = mapActivity;
+  mapActivity = undefined;
+  if (owner) { clearTimeout(owner.timer); retireMapActivity(owner); }
+  byId("map-activity").hidden = hide;
+  byId("map-stop").hidden = true;
+  byId("map-contact-window").hidden = true;
+  clearMapGraph(byId("map-live-graph"));
+  if (hide) {
+    byId("map-activity-frames").replaceChildren();
+    byId("map-contact-events").replaceChildren();
+    byId("map-contact-note").hidden = true;
+  }
+  byId("map-watch").disabled = !token || !control("brains");
+  byId("map-first-channel").disabled = byId("map-channel-count").disabled = false;
+  byId("map-contacts").disabled = byId("map-contact-offset").disabled = byId("map-contact-count").disabled = false;
+}
+
+function showLiveMapGraph(owner, active) {
+  const panel = byId("map-live-graph");
+  const latest = owner.frames[0];
+  const events = owner.contactEvents;
+  const channels = new Set(latest?.channels ?? []);
+  for (const event of events) { channels.add(event.sourceChannel); channels.add(event.targetChannel); }
+  const key = JSON.stringify([active, latest, events]);
+  if (owner.graphKey === key) return;
+  owner.graphKey = key;
+  const label = channel => "Channel " + channel;
+  const nodes = [...channels].sort((a, b) => a - b).map(channel => {
+    const fired = latest?.channels.includes(channel) ?? false;
+    return { id: String(channel), label: label(channel), fired,
+      detail: latest ? (fired ? "Fired" : "Did not fire") + " in the latest recorded frame." : "No firing frame recorded yet." };
+  });
+  const edges = events.map(event => ({ source: String(event.sourceChannel), target: String(event.targetChannel),
+    kind: "contact", recordId: String(event.sequence) }));
+  const records = events.map(event => ({ id: String(event.sequence), kind: "transmission",
+    label: `${label(event.sourceChannel)} → ${label(event.targetChannel)}`,
+    detail: `${event.classification} · Contribution: ${event.effectiveContribution}` }));
+  showMapGraph(active ? { kind: "live-router", nodes, edges } : undefined, records, {}, panel, owner);
+}
+
+function validMapActivity(reply, owner) {
+  const id = reply?.captureId;
+  const transmissions = reply?.transmissions;
+  const window = transmissions?.window;
+  const validWindow = window === undefined || (transmissions.available && Number.isSafeInteger(window?.offset) &&
+    window.offset >= 0 && window.offset <= 65535 && Number.isSafeInteger(window.count) && window.count >= 0 && window.count <= owner.contactPageSize &&
+    Number.isSafeInteger(window.total) && window.total >= window.offset + window.count &&
+    window.hasPrevious === (window.offset > 0) && typeof window.hasNext === "boolean");
+  const inRange = value => Number.isSafeInteger(value) && value >= reply.channelStart && value < reply.channelStart + reply.channelCount;
+  const validContacts = !reply?.active || (owner.contacts ? transmissions &&
+    typeof transmissions.available === "boolean" && Number.isSafeInteger(transmissions.droppedRecords) &&
+    transmissions.droppedRecords >= 0 && Array.isArray(transmissions.events) && transmissions.events.length <= 24 &&
+    transmissions.events.every(event => Number.isSafeInteger(event?.sequence) && event.sequence > 0 &&
+      Number.isFinite(event.observedAtUnix) && event.observedAtUnix > 0 && event.observedAtUnix <= 8.64e12 &&
+      inRange(event.sourceChannel) && inRange(event.targetChannel) && Number.isFinite(event.effectiveContribution) &&
+      event.classification === (event.effectiveContribution > 0 ? "excitatory" : event.effectiveContribution < 0 ? "inhibitory" : "zero"))
+    : transmissions === undefined);
+  return validContacts && validWindow && reply?.schemaVersion === 1 && reply.brainId === owner.brainId &&
+    (id === null || typeof id === "string" && /^[A-Za-z0-9-]{1,128}$/.test(id)) &&
+    (!owner.captureId || id === owner.captureId) && typeof reply.active === "boolean" &&
+    typeof reply.available === "boolean" && (!reply.active || !!id && reply.available && reply.channelCount > 0) &&
+    Number.isSafeInteger(reply.channelStart) && reply.channelStart >= 0 &&
+    Number.isSafeInteger(reply.channelCount) && reply.channelCount >= 0 && reply.channelCount <= 64 &&
+    (!reply.active || reply.channelStart === owner.start && reply.channelCount <= owner.count) &&
+    Number.isSafeInteger(reply.channelStart + reply.channelCount) &&
+    Number.isSafeInteger(reply.droppedFrames) && reply.droppedFrames >= 0 &&
+    (reply.reason === null || typeof reply.reason === "string") &&
+    Array.isArray(reply.frames) && reply.frames.length <= 64 && reply.frames.every(frame =>
+      reply.available && Number.isSafeInteger(frame?.sequence) && frame.sequence > 0 &&
+      Number.isFinite(frame.observedAtUnix) && frame.observedAtUnix > 0 && frame.observedAtUnix <= 8.64e12 &&
+      Array.isArray(frame.spikes) && frame.spikes.length === reply.channelCount && frame.spikes.every(value => value === 0 || value === 1));
+}
+
+function startMapActivity() {
+  const brainId = control("brains");
+  if (mapActivity || !token || !brainId || document.hidden || !byId("map-panel").open) return;
+  const start = byId("map-first-channel").valueAsNumber, count = byId("map-channel-count").valueAsNumber;
+  const contacts = byId("map-contacts").checked, offset = byId("map-contact-offset").valueAsNumber;
+  const contactPageSize = byId("map-contact-count").valueAsNumber;
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 || count > 64 ||
+      start > 0x7fffffff - count) return status("Choose a nonnegative first channel and between 1 and 64 channels.");
+  if (contacts && (!Number.isSafeInteger(offset) || offset < 0 || offset > 65535)) return status("Choose a valid contact offset.");
+  if (contacts && (!Number.isSafeInteger(contactPageSize) || contactPageSize < 1 || contactPageSize > 128)) return status("Choose between 1 and 128 contacts.");
+  const owner = { brainId, token, revision, start, count, contacts, contactPageSize, path: brainPath(brainId) + "/map/activity",
+    frames: [], sequence: 0, contactEvents: [], contactSequence: 0 };
+  mapActivity = owner;
+  const current = () => mapActivity === owner && revision === owner.revision && token === owner.token &&
+    brainId === control("brains") && byId("map-panel").open && !document.hidden;
+  byId("map-watch").disabled = true;
+  byId("map-first-channel").disabled = byId("map-channel-count").disabled = true;
+  byId("map-contacts").disabled = byId("map-contact-offset").disabled = byId("map-contact-count").disabled = true;
+  byId("map-activity").hidden = false;
+  byId("map-stop").hidden = false;
+  byId("map-activity-frames").replaceChildren();
+  byId("map-contact-events").replaceChildren();
+  byId("map-contact-note").hidden = true;
+  byId("map-contact-window").hidden = true;
+  byId("map-activity-note").textContent = "Waiting for Studio’s router observer…";
+  const read = async () => {
+    try {
+      const direction = owner.contactDirection;
+      const path = owner.captureId ? owner.path + "/" + encodeURIComponent(owner.captureId) : owner.path;
+      const page = owner.captureId ? (direction ? await post(path, { direction }) : await get(path)) :
+        await post(path, { start, count, ...(contacts ? { transmissions: true, contactOffset: offset,
+          ...(contactPageSize === 16 ? {} : { contactPageSize }) } : {}) });
+      if (!validMapActivity(page, owner)) throw new Error("Studio returned an incompatible router activity page.");
+      if (!current()) { if (!owner.captureId) retireMapActivity(owner, page.captureId); return; }
+      owner.captureId = page.captureId;
+      if (direction) owner.contactDirection = undefined;
+      for (const frame of page.frames) {
+        if (frame.sequence <= owner.sequence) continue;
+        owner.sequence = frame.sequence;
+        const channels = frame.spikes.flatMap((spike, index) => spike === 1 ? [page.channelStart + index] : []);
+        owner.frames = [{ channels, time: frame.observedAtUnix }, ...owner.frames].slice(0, 8);
+      }
+      if (page.transmissions) {
+        const window = page.transmissions.window;
+        if (owner.contactWindow?.offset !== window?.offset) { owner.contactEvents = []; owner.contactSequence = 0; }
+        owner.contactWindow = window;
+        byId("map-contact-window").hidden = !window || !page.active;
+        if (window) {
+          byId("map-contact-range").textContent = window.count === 0 ? `No contacts in this window (${window.total} total).`
+            : `Contacts ${window.offset + 1}–${window.offset + window.count} of ${window.total}`;
+          byId("map-contact-previous").disabled = !!owner.contactDirection || !window.hasPrevious;
+          byId("map-contact-next").disabled = !!owner.contactDirection || !window.hasNext;
+        }
+        for (const event of page.transmissions.events) {
+          if (event.sequence <= owner.contactSequence) continue;
+          owner.contactSequence = event.sequence;
+          owner.contactEvents = [event, ...owner.contactEvents].slice(0, 8);
+        }
+        byId("map-contact-note").hidden = false;
+        byId("map-contact-note").textContent = page.transmissions.available ?
+          (owner.contactEvents.length ? "Recorded contact contributions, not target firing." : "No contact transmissions recorded yet.") +
+            (page.transmissions.droppedRecords ? " Some events were dropped." : "") : "Contact observation is unavailable.";
+        byId("map-contact-events").replaceChildren(...owner.contactEvents.map(event => {
+          const item = document.createElement("li");
+          item.textContent = event.sourceChannel + " → " + event.targetChannel + " · " + event.classification +
+            " · Contribution: " + event.effectiveContribution;
+          return item;
+        }));
+      }
+      byId("map-activity-frames").replaceChildren(...owner.frames.map(frame => {
+        const item = document.createElement("li");
+        const time = document.createElement("time");
+        time.dateTime = new Date(frame.time * 1000).toISOString();
+        time.textContent = new Date(frame.time * 1000).toLocaleTimeString();
+        const channels = document.createElement("span");
+        channels.textContent = "Fired channels: " + (frame.channels.length ? frame.channels.join(", ") : "none");
+        item.append(time, " · ", channels);
+        return item;
+      }));
+      showLiveMapGraph(owner, page.active);
+      byId("map-activity-note").textContent = page.active
+        ? `Recorded LIF channels ${page.channelStart}–${page.channelStart + page.channelCount - 1}. ${owner.frames.length ? "Showing recent frames." : "No frames recorded yet."}${page.droppedFrames ? " Some frames were dropped." : ""}`
+        : page.reason || "Live router activity is unavailable or has ended.";
+      if (page.active) owner.timer = setTimeout(() => void read(), 1100);
+      else stopMapActivity(false);
+    } catch (error) {
+      if (!current()) return;
+      byId("map-activity-note").textContent = error instanceof Error ? error.message : "Router activity is unavailable.";
+      stopMapActivity(false);
+    }
+  };
+  void read();
+}
+
+click("map-watch", startMapActivity);
+for (const direction of ["previous", "next"]) click("map-contact-" + direction, () => {
+  const owner = mapActivity;
+  if (!owner?.captureId || owner.contactDirection || !owner.contactWindow?.[direction === "previous" ? "hasPrevious" : "hasNext"]) return;
+  owner.contactDirection = direction;
+  byId("map-contact-previous").disabled = byId("map-contact-next").disabled = true;
+});
+byId("map-contacts").addEventListener("change", () => {
+  byId("map-contact-offset-label").hidden = byId("map-contact-count-label").hidden = !byId("map-contacts").checked;
+});
+click("map-stop", () => stopMapActivity());
+byId("map-panel").addEventListener("toggle", () => { if (!byId("map-panel").open) stopMapActivity(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopMapActivity(); });
 
 async function listEvolution() {
   const id = control("brains"), path = brainPath(id) + "/evolution";

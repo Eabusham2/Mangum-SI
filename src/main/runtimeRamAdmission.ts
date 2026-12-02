@@ -1,4 +1,5 @@
 import type { WorkingMemoryResourcePlan } from "../shared/types";
+import type { SavedMiniConnectedRuntimePlan } from "./miniConnectedRuntimePlan";
 
 /** Main's measured plan supplies authority; persisted percentages do not.
  * An opt-in maximum is still subject to the registry's current fair share.
@@ -23,4 +24,14 @@ export function runtimeRamAdmission(plan: Pick<WorkingMemoryResourcePlan, "resou
     // not a manual reservation of the entire physical pool against peers.
     mode: autoIncrease ? "auto" as const : resources.systemRamMode
   };
+}
+
+export function connectedMiniRuntimeRamAdmission(plan: Pick<SavedMiniConnectedRuntimePlan, "rcc" | "ramPreference" | "requiredCurrentRamBytes">) {
+  const { rcc, ramPreference } = plan;
+  const generic = runtimeRamAdmission(rcc);
+  const minimumBytes = Math.max(generic.minimumBytes, plan.requiredCurrentRamBytes,
+    ramPreference && rcc.resources.systemRamBaselineBudgetBytes !== undefined ? rcc.resources.systemRamBudgetBytes : 0);
+  return { maximumBytes: ramPreference ? rcc.resources.safeRamPoolBytes : generic.maximumBytes, minimumBytes,
+    demandBytes: Math.max(generic.demandBytes, minimumBytes), mode: ramPreference ? "auto" as const : generic.mode,
+    autoIncrease: ramPreference !== undefined };
 }

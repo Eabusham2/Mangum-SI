@@ -71,7 +71,8 @@ _FIELDS = ("created_at", "updated_at", "training_sources", "ingestion_checkpoint
     "ground_up_training_manifest", "geometry_holdout_registration", "nap_development_registration", "nap_state", "novelty_streak", "growth_pause",
     "resource_pause", "last_activity_decay", "last_idle_cycle_at", "last_idle_visible_action_at",
     "_whole_brain_catalog_lineage", "_fresh_attention_paged_clear_pending", "mutable_state_manifest",
-    "_completed_idle_speech", "_completed_idle_handoffs", "messages", "traces", "connected_runtime_adoption",
+    "_completed_idle_speech", "_completed_idle_handoffs", "_basic_query_memory", "_basic_ttt_memory",
+    "_basic_shared_ttt", "messages", "traces", "connected_runtime_adoption",
     "connected_pending_ingestions", "connected_executions")
 _CACHES = ("_starter_action_language_cache", "_starter_action_internal_cache", "_starter_action_target_cache")
 _MAX = (1 << 53) - 1

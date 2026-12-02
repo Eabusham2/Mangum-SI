@@ -376,10 +376,11 @@ class PracticePolicyTests(unittest.TestCase):
                 self.assertTrue(all(torch.equal(left, right) for left, right in zip(before, self.decoder.core.authoritative_packed_tensors())))
                 proof_module = importlib.import_module(PACKAGE + ".autonomous_practice_proof")
                 episode = result["episodes"][0]
+                task = {"family": contract.family, "seed": contract.seed, "contractSha256": contract.digest}
                 derived_terms = []
                 for index, record in enumerate(episode["decisionEvidence"]):
                     scalar_count, sampled_count = proof_module._decision_terms(record, index, proof.evidence(),
-                        contract.manifest(), "reinforce", episode["turnReturns"][index],
+                        task, "reinforce", episode["turnReturns"][index],
                         {"temperature": 1., "maxArgumentBytes": 2048})
                     self.assertEqual(scalar_count, episode["turnTermCounts"][index])
                     self.assertEqual(sampled_count, episode["turnSampledDecisionCounts"][index])

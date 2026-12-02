@@ -190,6 +190,7 @@ import { ResponseOutputCounter } from "./ResponseOutputCounter";
 import { FullMergePanel } from "./FullMergePanel";
 import { DeviceAllocationSelector, synchronizeDeviceRam } from "./DeviceAllocationSelector";
 import { RegionalExecutionControls } from "./RegionalExecutionControls";
+import { MiniRegionalProjectionControls } from "./MiniRegionalProjectionControls";
 import { DecoderExecutionControls } from "./DecoderExecutionControls";
 import { CachedDecoderExecutionControls } from "./CachedDecoderExecutionControls";
 import { NativeOperationAutoControls } from "./NativeOperationAutoControls";
@@ -1421,7 +1422,7 @@ function LibraryPage({
             {visible.map((brain) => {
               const meta = recipeMeta.find((recipe) => recipe.id === brain.preset) ?? recipeMeta[0]!;
               const architectureLabel = brain.architectureChoice === "mini"
-                ? miniArchitectureLabel(brain.miniBpw) : architectureChoiceLabel(brain.architectureChoice ?? "standard");
+                ? miniArchitectureLabel(brain.miniBpw, brain.miniBpwPresets) : architectureChoiceLabel(brain.architectureChoice ?? "standard");
               const provenance = brainProvenancePresentation({
                 provenance: brain.provenance,
                 adaptation: brain.adaptation
@@ -5045,8 +5046,16 @@ function ChatWorkspace({
     ]);
   };
 
+  const isLearnCommand = (text: string) => [6, 7].includes(brain.config.nativeArchitecture?.formatVersion ?? 0)
+    && text.trim().toLowerCase() === "/learn";
+
   const submitOrdinaryTurn = (text = input): void => {
     if (cleanupConsentBusyRef.current) return;
+    if (isLearnCommand(text)) {
+      onNavigate("data");
+      setInput(current => clearSubmittedChatDraft(current, text));
+      return;
+    }
     const side = sideChatCommand(text);
     if (side) {
       const api = window.omni?.sideChat;
@@ -6830,10 +6839,10 @@ function ChatWorkspace({
                     !allocationLocked && !waitingInheritedFileReview && !preparingVoiceCall)}
                 onVoiceMode={() => setCallOpen(true)}
                 canSend={Boolean(!dictation.active && !cleanupConsentBusy && window.omni && (nativeUnlearningConsentAnswer(input) && window.omni.questions && !taskAttachmentDraft.entries.length && !taskAttachmentDraft.busy
-                  || isNapCommand(input) || isPersonalizationCommand(input) || teachCommand(input) !== undefined || sideChatCommand(input) !== undefined
+                  || isLearnCommand(input) || isNapCommand(input) || isPersonalizationCommand(input) || teachCommand(input) !== undefined || sideChatCommand(input) !== undefined
                   || runtimeLoaded && !allocationLocked && input.trim() && draftCapacity.fits && !taskAttachmentDraft.busy && !waitingInheritedFileReview))}
                 canSteer={runtimeLoaded && !allocationLocked && composerTurn.steerAvailable && !isComposerCleanupAnswer}
-                onSend={() => submitOrdinaryTurn()} onSteer={() => { if (sideChatCommand(input)) submitOrdinaryTurn(); else void steerCurrentTurn(); }}
+                onSend={() => submitOrdinaryTurn()} onSteer={() => { if (isLearnCommand(input) || sideChatCommand(input)) submitOrdinaryTurn(); else void steerCurrentTurn(); }}
                 onPause={window.omni?.brain.pauseTurn && activeTurnId && !chatQueue && !liveVoiceState?.enabled ? () => void changeComposerPlayback("pausing") : undefined}
                 onResume={resumeCompatible ? () => void changeComposerPlayback("resuming") : undefined} />
             </div>
@@ -7402,10 +7411,12 @@ export function RuntimeCard({
     runtimeCard: workspace?.runtimeCard,
     trainingSources: brain.trainingSources
   });
+  const retainedMini = workspace?.brainId === brain.id ? workspace : undefined;
   const rows = [
     ...runtimeInvariantWarningRows(workspace),
     ...(brainArchitectureChoice(brain.config) === "mini"
-      ? [["Architecture", miniArchitectureLabel(miniBpwForArchitecture(brain.config))]] : []),
+      ? [["Architecture", miniArchitectureLabel(miniBpwForArchitecture(brain.config) ?? retainedMini?.retainedMiniBpw,
+        retainedMini?.retainedMiniBpwPresets)]] : []),
     [
       "Temporary context",
       telemetry?.contextText ?? "Measuring committed neural state…"
@@ -7539,6 +7550,7 @@ function DeviceRuntimeWorkspace({
   const [storageBudgetEditing, setStorageBudgetEditing] = useState(false);
   const persistedDeviceResourcesKey = JSON.stringify(brain.config.deviceResources ?? null);
   const [deviceResources, setDeviceResources] = useState<DeviceResourceSettings | undefined>(brain.config.deviceResources);
+  const [miniSettingsTopology, setMiniSettingsTopology] = useState<{ brainId: string; topology: DeviceResourceTopology }>();
   const ramReviewConfig = useMemo((): BrainConfig | undefined => {
     if (!ramReviewActive) return undefined;
     const percent = clampSystemRamSharePercent(systemRamSharePercent);
@@ -7715,7 +7727,7 @@ function DeviceRuntimeWorkspace({
   };
 
   const chooseWorkingMemoryMode = (mode: WorkingMemoryMode): void => {
-    if (ramReviewActive) return;
+    if (ramReviewActive || brain.config.nativeArchitecture?.formatVersion === 9) return;
     if (mode === "manual" && workingMemoryMode !== "manual") {
       setManualContextTokens(
         String(resourcePlan?.context.selectedTokens ?? persistedContextTokens)
@@ -7990,10 +8002,13 @@ function DeviceRuntimeWorkspace({
               <span className="resource-settings-section-icon"><Icon name="brain" size={18} /></span>
               <span>
                 <h2>Working memory</h2>
-                <p>Recent activity stays in faster memory. Older attention can move to the storage pool.</p>
+                <p>{brain.config.nativeArchitecture?.formatVersion === 9
+                  ? "Connected Mini keeps its saved working-memory size. Reviewed drive settings apply on the next cold load."
+                  : "Recent activity stays in faster memory. Older attention can move to the storage pool."}</p>
               </span>
             </div>
-            <fieldset className="resource-settings-mode-picker resource-settings-mode-picker--three" disabled={ramReviewActive}>
+            <fieldset className="resource-settings-mode-picker resource-settings-mode-picker--three"
+              disabled={ramReviewActive || brain.config.nativeArchitecture?.formatVersion === 9}>
               <legend>Working-memory size</legend>
               {(
                 [
@@ -8027,7 +8042,7 @@ function DeviceRuntimeWorkspace({
                       type="text"
                       inputMode="numeric"
                       value={displayedContextTokens}
-                      disabled={ramReviewActive}
+                      disabled={ramReviewActive || brain.config.nativeArchitecture?.formatVersion === 9}
                       onChange={(event) => setManualContextTokens(
                         event.target.value.replace(/[^0-9]/g, "")
                       )}
@@ -8043,7 +8058,7 @@ function DeviceRuntimeWorkspace({
                   scopeKey={settingsContextScope}
                   pending={resourcePlanIsPending}
                   minimum={retainedContext.minimumTokens ?? resourcePlan?.context.floorTokens ?? 8}
-                  disabled={ramReviewActive || !retainedContext.known}
+                  disabled={ramReviewActive || !retainedContext.known || brain.config.nativeArchitecture?.formatVersion === 9}
                   maximum={resourcePlanIsCurrent ? resourcePlan?.context.maximumTokens : undefined}
                   value={displayedContextTokens}
                   onChange={setManualContextTokens}
@@ -8120,14 +8135,19 @@ function DeviceRuntimeWorkspace({
             mini={brain.config.architectureChoice === "mini"}
             ramMode={systemRamMode} ramPercent={systemRamSharePercent} disabled={saving || ramReviewActive}
             plan={resourcePlan?.deviceResources} planPending={resourcePlanIsPending}
+            onTopology={brain.config.nativeArchitecture?.formatVersion === 9 ? topology => setMiniSettingsTopology({ brainId: brain.id, topology }) : undefined}
             onChange={(settings) => {
               if (ramReviewActive) return;
-              setDeviceResources(settings); setResourcePlanPending(Boolean(window.omni));
+              const regional = brain.config.nativeArchitecture?.formatVersion === 9 ? settings.regionalExecution : undefined;
+              setDeviceResources(regional ? { ...settings, regionalExecution: { ...regional,
+                routes: regional.routes.filter(route => settings.allocations.some(row => row.enabled && row.deviceId === route.deviceId)) } } : settings);
+              setResourcePlanPending(Boolean(window.omni));
               const ram = settings.allocations.find((entry) => entry.deviceId === "ram:system");
               if (ram) { setSystemRamMode(ram.mode); setSystemRamSharePercent(ram.percent); }
             }} />
           </details>
-          {window.omni?.decoderExecution || window.omni?.cachedDecoderExecution || window.omni?.nativeOperationAuto || window.omni?.regionalExecution ? <details className="brain-settings-disclosure">
+          {window.omni?.decoderExecution || window.omni?.cachedDecoderExecution || window.omni?.nativeOperationAuto || window.omni?.regionalExecution ||
+            brain.config.nativeArchitecture?.formatVersion === 9 ? <details className="brain-settings-disclosure">
             <summary>Advanced execution</summary>
           {window.omni?.decoderExecution ? <DecoderExecutionControls api={window.omni.decoderExecution} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
@@ -8138,7 +8158,15 @@ function DeviceRuntimeWorkspace({
           {window.omni?.nativeOperationAuto ? <NativeOperationAutoControls api={window.omni.nativeOperationAuto} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
             foregroundTurnActive={foregroundTurnActive} dirty={dirty} disabled={saving || ramReviewActive} /> : null}
-          {window.omni?.regionalExecution ? <RegionalExecutionControls api={window.omni.regionalExecution} brainId={brain.id}
+          {brain.config.nativeArchitecture?.formatVersion === 9 ? <MiniRegionalProjectionControls
+            regionCount={brain.config.nativeArchitecture.regions.length} settings={effectiveDeviceResources}
+            topology={miniSettingsTopology?.brainId === brain.id ? miniSettingsTopology.topology : undefined}
+            loaded={instanceState?.phase === "loaded" || instanceState?.learnedRuntimeResident === true}
+            disabled={saving || ramReviewActive || foregroundTurnActive}
+            onChange={settings => {
+              setDeviceResources(synchronizeDeviceRam(settings, systemRamMode, systemRamSharePercent));
+              setResourcePlanPending(Boolean(window.omni));
+            }} /> : window.omni?.regionalExecution ? <RegionalExecutionControls api={window.omni.regionalExecution} brainId={brain.id}
             loaded={instanceState?.phase === "loaded" && instanceState.learnedRuntimeResident === true}
             foregroundTurnActive={foregroundTurnActive} settings={effectiveDeviceResources} dirty={dirty} disabled={saving || ramReviewActive}
             onChange={settings => {

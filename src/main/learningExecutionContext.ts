@@ -28,6 +28,8 @@ export interface ToolExecutionContext {
   mcpAppViewId?: string;
   /** Live main-owned extension lease; never generated operands or persisted grants. */
   originAuthority?: HostActionOriginAuthority;
+  /** One-use approval of the displayed invocation; never model/IPC operands. */
+  exactCompanionApproval?: "direct" | "offline-plugin" | "connected-read";
   /** Main's external-agent gateway only; never a tool argument. */
   helperAgentId?: string;
   bestWorkDeferredEffect?: BestWorkDeferredEffect;

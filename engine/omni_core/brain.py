@@ -6897,6 +6897,13 @@ class AdaptiveBrain:
                 packed_refresh_required = True
         from .basic_learning import restore_basic_saved_learning_state
         basic_owned_rng = mini_saved or basic_restore_source is not None or restore_basic_saved_learning_state(brain, plastic, metadata)
+        if basic_restore_source is not None:
+            from .basic_query_memory import FIELD, restore as restore_basic_query_memory
+            restore_basic_query_memory(brain, metadata.get(FIELD))
+            from .basic_ttt_memory import FIELD as TTT_FIELD, restore as restore_basic_ttt
+            restore_basic_ttt(brain, metadata.get(TTT_FIELD))
+            from .basic_shared_ttt import FIELD as SHARED_TTT_FIELD, restore as restore_shared_ttt
+            restore_shared_ttt(brain, metadata.get(SHARED_TTT_FIELD))
         stored_cpu_rng = None if basic_owned_rng else plastic.get("state.rng_cpu")
         if stored_cpu_rng is not None:
             torch.set_rng_state(stored_cpu_rng.detach().cpu().to(torch.uint8))
@@ -8299,6 +8306,13 @@ class AdaptiveBrain:
         candidates = [row for row in candidates if not source_blocked(self,
             logical_ids=("message:" + str(row.get("humanMessageId", "")),), hashes=(str(row.get("inputSha256", "")),),
             turn_ids=(str(row.get("turnId", "")),))]
+        from .unlearning_replay import eligible_chat_replay_jobs
+        try:
+            candidates = eligible_chat_replay_jobs(self, candidates, cancelled=cancel_check)
+        except InterruptedError as error:
+            if cancel_check is not None and cancel_check():
+                raise ChatGenerationCancelled("background chat learning was cancelled") from error
+            raise
         if not candidates:
             return {
                 "brainId": self.brain_id,
@@ -8364,6 +8378,8 @@ class AdaptiveBrain:
             for name, module in self._slow_transaction_modules().items()
         }
         ultra_cue = None
+        basic_query_replay = None
+        basic_shared_replay = None
         job_complete, progressed, result = False, None, None
         try:
             if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
@@ -8408,7 +8424,15 @@ class AdaptiveBrain:
                     with standard_replay_scope(self, record, message, ids, cue, replay_strength) as standard_replay:
                         training = self._optimize_experience(text, cue, steps=1, window_source=lambda: iter((ids,)))
                     training["standardObservedReplay"] = standard_replay.description()
-                elif basic_phase_snapshot is not None or mini_native:
+                elif basic_phase_snapshot is not None:
+                    from .basic_query_memory import scope as query_memory_scope
+                    from .basic_shared_ttt import replay_scope as shared_replay_scope
+                    with query_memory_scope(self, replay=True) as basic_query_replay, shared_replay_scope(
+                            self, fresh=int(record.get("completedReplayPasses", 0)) == 0) as basic_shared_replay:
+                        training = self._optimize_experience(text, cue, steps=1,
+                            learning_rate=self.config.learning_rate * replay_strength,
+                            window_source=lambda: iter((ids,)))
+                elif mini_native:
                     training = self._optimize_experience(text, cue, steps=1,
                         learning_rate=self.config.learning_rate * replay_strength,
                         window_source=lambda: iter((ids,)))
@@ -8508,6 +8532,12 @@ class AdaptiveBrain:
             }
             # Queue removal, completed tombstone, weights, optimizer moments,
             # and stability tensors become authoritative in one generation.
+            if basic_query_replay is not None:
+                from .basic_query_memory import commit_replay
+                commit_replay(self, basic_query_replay)
+            if basic_shared_replay is not None:
+                from .basic_shared_ttt import commit_replay as commit_shared_replay
+                commit_shared_replay(self, basic_shared_replay)
             self._save_observed_neural_boundary(full_neural_before, selected_job_id)
             if job_complete and hasattr(self.decoder, "_ultra_native_registry_domain"):
                 # Source/job learning is already durable. Refinement has its
@@ -9070,6 +9100,9 @@ class AdaptiveBrain:
         from .idle_speech import idle_speech_metadata
         from .idle_steering import idle_cognition_metadata
         from .basic_learning import basic_learning_metadata
+        from .basic_query_memory import metadata as basic_query_metadata
+        from .basic_ttt_memory import metadata as basic_ttt_metadata
+        from .basic_shared_ttt import metadata as basic_shared_ttt_metadata
         metadata_identity = {}
         if self.config.hardware_tier == "ultra-workstation" and self.__dict__.get("_ultra_metadata_identity_provenance") is not None:
             from .ultra_metadata_identity import FIELD as METADATA_PROOF, validate_metadata_identity_provenance
@@ -9094,6 +9127,9 @@ class AdaptiveBrain:
         return {
             "schema_version": ENGINE_SCHEMA_VERSION,
             **basic_learning_metadata(self),
+            **basic_query_metadata(self),
+            **basic_ttt_metadata(self),
+            **basic_shared_ttt_metadata(self),
             **idle_speech_metadata(self),
             **idle_cognition_metadata(self),
             **metadata_identity,
@@ -14826,6 +14862,9 @@ class AdaptiveBrain:
         self.counters["plasticity_events"] = int(
             self.router.synapses.plasticity_events.item()
         )
+        if source == "document":
+            from .basic_ttt_memory import remember
+            remember(self, text, guided=True)
         offload = self._maintain_neural_state_resources()
         result = {
             "idea_id": learned["idea_id"],
@@ -18002,31 +18041,9 @@ class AdaptiveBrain:
         The source completion receipt survives lost acknowledgements. Retrying
         this method learns no second copy and never executes the tool again.
         """
-        from .unlearning_fence import reject_source
-        source_provenance = provenance if isinstance(provenance, Mapping) else {}
-        reject_source(self, logical_ids=("evidence:" + evidence_id, "action:" + str(source_provenance.get("actionEventId", ""))),
-            hashes=(evidence_sha256,), turn_ids=(str(source_provenance.get("chatTurnId", "")),))
-        if not self._sha256_identifier(evidence_id) or not self._sha256_identifier(evidence_sha256):
-            raise ValueError("completed action evidence identity is invalid")
-        try:
-            uuid.UUID(execution_id)
-        except (ValueError, AttributeError, TypeError) as error:
-            raise ValueError("completed action execution identity is invalid") from error
-        if (not isinstance(provenance, Mapping)
-            or provenance.get("format") != "omni-completed-action-result-v1"
-            or not all(isinstance(provenance.get(key), str) and provenance[key]
-                for key in ("actionEventId", "toolId", "action", "completedAt"))):
-            raise ValueError("completed action provenance is invalid")
-        base = Path(self.engine_path).absolute()
-        directory = base / "action-result-learning" / "evidence"
-        expected = directory / (evidence_id + ".jsonl")
-        if Path(evidence_path).absolute() != expected:
-            raise ValueError("completed action evidence must be its exact owned spool")
-        for component in (base, base / "action-result-learning", directory):
-            if component.is_symlink() or not component.is_dir():
-                raise ValueError("completed action evidence directory is unsafe")
-        if expected.is_symlink() or not expected.is_file() or expected.stat().st_size < 1:
-            raise ValueError("completed action evidence is unavailable")
+        from .unlearning_action_result import admit_completed_action_evidence
+        expected = admit_completed_action_evidence(self, evidence_id, execution_id, evidence_path, evidence_sha256, provenance,
+            cancelled=getattr(self, "_learning_cancel_check", None))
         outcome_scope = nullcontext(None)
         if (getattr(self.config, "hardware_tier", None) == "ultra-workstation"
                 and provenance.get("originBrainId") == self.brain_id and provenance.get("neuralActionId")):
@@ -18526,6 +18543,8 @@ class AdaptiveBrain:
                         audio_transaction.prepare_publication()
                     if getattr(self.config, "hardware_tier", None) == "ultra-workstation":
                         self._learn_ultra_accepted_episode(admitted_input, experience)
+                    from .basic_ttt_memory import remember
+                    remember(self, clean)
                     self._save_observed_neural_boundary(before_checksum, receipt_key)
             else:
                 admitted_human_message = self.conversation.payload_by_id("message", admitted_input["humanMessageId"])
@@ -19774,7 +19793,12 @@ class AdaptiveBrain:
             assistant_message["generation_end"] = disposition
         if admitted_human_message is None:
             self.messages.append(user_message)
+            from .basic_ttt_memory import remember
+            remember(self, clean)
         self.messages.append(assistant_message)
+        if own_training is not None:
+            from .basic_ttt_memory import remember
+            remember(self, response)
         queued_slow_learning = None
         if defer_slow_learning:
             queued_slow_learning = self._enqueue_chat_slow_learning(

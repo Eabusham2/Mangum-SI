@@ -4,10 +4,14 @@ from pathlib import Path
 from hashlib import sha256
 import json
 import runpy
+import shutil
 import struct
+import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -15,6 +19,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "build-windows-arm64-dependency-candidate.py"
 FREEZE_SCRIPT = ROOT / "scripts" / "build-windows-arm64-frozen-candidate.py"
 WHEEL = "pyarrow-26.0.1-cp311-cp311-win_arm64.whl"
+WORKER_PE_FILES = (
+    "omni-engine.exe", "_internal/python311.dll", "_internal/pyarrow/lib.cp311-win_arm64.pyd",
+    "_internal/pyarrow/_parquet.cp311-win_arm64.pyd", "_internal/pyarrow/arrow.dll",
+    "_internal/pyarrow/parquet.dll", "_internal/_soundfile_data/libsndfile_arm64.dll",
+)
 
 
 def pe(machine):
@@ -22,6 +31,55 @@ def pe(machine):
     dos[:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 64)
     return bytes(dos) + struct.pack("<4sH", b"PE\0\0", machine)
+
+
+def put(root, relative, body):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    return sha256(body).hexdigest()
+
+
+def put_json(root, relative, row):
+    return put(root, relative, json.dumps(row).encode())
+
+
+def package_fixture(root, *, version=2, fake_machine=0xAA64, cuda=False, extra_engine=None):
+    checkout, stage = root / "checkout", root / "freeze"
+    src, frozen = stage / "source/engine", stage / "source/engine-dist/omni-engine"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+    source = {name: put(checkout, name, b"fixture source\n") for name in (
+        "engine/worker.py", "scripts/build-engine.ps1", "LICENSE.md", "COMMERCIAL_LICENSE.md", "THIRD_PARTY_NOTICES.md",
+    )}
+    source["package.json"] = put_json(checkout, "package.json", {"version": "2.0.0", "build": {}})
+    source["package-lock.json"] = put_json(checkout, "package-lock.json", {"packages": {"node_modules/fflate": {"version": "0.8.2"}}})
+    source["node_modules/fflate/package.json"] = put_json(checkout, "node_modules/fflate/package.json", {"name": "fflate", "version": "0.8.2"})
+    engine = {"worker.py": put(src, "worker.py", b"fixture source\n")}
+    worker = {name: put(frozen, name, pe(fake_machine if name.endswith("arrow.dll") else 0xAA64)) for name in WORKER_PE_FILES}
+    worker["_internal/torch/lib/torch_cpu.dll"] = put(frozen, "_internal/torch/lib/torch_cpu.dll", pe(0xAA64) + b"Torch payload")
+    for name, raw in (extra_engine or {}).items():
+        source["engine/" + name] = put(checkout, "engine/" + name, raw)
+        engine[name] = put(src, name, raw)
+        worker["_internal/" + name] = put(frozen, "_internal/" + name, raw)
+    if cuda:
+        name = "_internal/omni_core/native/omni_mini_littlebit_cuda_f64.dll"
+        worker[name] = put(frozen, name, pe(0x8664))
+    dependency = {
+        "scope": "native-windows-arm64-dependency-candidate", "python": "3.11.9",
+        "dependencyRoundtripsPassed": True, "encodedWin32AudioFixturePassed": True, "releaseQualified": False,
+    }
+    row = {
+        "version": version, "scope": "native-windows-arm64-frozen-worker-candidate",
+        "workerArchitecture": "arm64", "worker": "source/engine-dist/omni-engine/omni-engine.exe",
+        "workerExecutableSha256": worker["omni-engine.exe"], "pythonDllSha256": worker["_internal/python311.dll"],
+        "sourceInventorySha256": put_json(stage, "worker-source-inventory.json", source),
+        "dependencyReceiptSha256": put_json(stage, "dependency-qualification.json", dependency),
+        "desktopPayloadInventorySha256": put_json(stage, "desktop-payload-inventory.json", {"engine": engine, "engine-runtime": worker}),
+        "nativeWorkerHealthOnlyPassed": True, "vulkanSidecarBuilt": True, "nativeFormatLibrariesPeVerified": True,
+        "cudaDeviceTested": False, "installedApplicationTested": False, "releaseQualified": False,
+    }
+    return checkout, stage / "worker-qualification.json", put_json(stage, "worker-qualification.json", row)
 
 
 class WindowsArm64SourceCandidateTests(unittest.TestCase):
@@ -142,6 +200,94 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
                 binary.parent.mkdir(exist_ok=True)
                 binary.write_bytes(pe(0xAA64))
             verify(root)
+
+    def package_verifier(self):
+        script = runpy.run_path(str(FREEZE_SCRIPT))
+        self.assertIn("verify_package_candidate", script, "The normal package path needs a frozen candidate verifier")
+        return script["verify_package_candidate"]
+
+    def test_exact_frozen_payload_can_be_selected_and_verified_in_package_resources(self):
+        verify = self.package_verifier()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout, receipt, seal = package_fixture(root)
+            selected = verify(receipt, seal, source_root=checkout)
+            for name, path in (("engine", "source/engine"), ("engine-runtime", "source/engine-dist/omni-engine")):
+                self.assertEqual(Path(selected[name]), receipt.parent / path)
+                shutil.copytree(selected[name], root / "resources" / name)
+            self.assertEqual(verify(receipt, seal, resources=root / "resources")["receiptSha256"], seal)
+            self.assertFalse(selected["releaseQualified"])
+            put(root / "resources/engine-runtime", "_internal/torch/lib/torch_cpu.dll", pe(0xAA64) + b"changed")
+            with self.assertRaisesRegex(ValueError, "payload.*differs"):
+                verify(receipt, seal, resources=root / "resources")
+
+    def test_local_native_cuda_qualification_adds_only_the_verified_detached_sidecar(self):
+        from tests.engine.test_engine_schema_lock_contract import CUDA_BUILD, pe_fixture
+        verify = self.package_verifier()
+        kernel_sources = {"omni_core/kernels/" + name: (CUDA_BUILD.KERNELS / name).read_bytes() for name in CUDA_BUILD.SOURCES}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout, receipt, seal = package_fixture(root, extra_engine=kernel_sources)
+            selected = verify(receipt, seal, source_root=checkout)
+            resources = root / "resources"
+            for role in ("engine", "engine-runtime"):
+                shutil.copytree(selected[role], resources / role)
+            executable = resources / "engine-runtime/omni-engine.exe"
+            # This package fixture also needs the complete PE32+ header that
+            # the CUDA sidecar packager checks (beyond the frozen-worker probe).
+            for worker in (executable, Path(selected["engine-runtime"]) / executable.name):
+                worker.write_bytes(pe_fixture(0xAA64, dll=False))
+            row = json.loads(receipt.read_text())
+            inventory = json.loads((receipt.parent / "desktop-payload-inventory.json").read_text())
+            row["workerExecutableSha256"] = inventory["engine-runtime"][executable.name] = sha256(executable.read_bytes()).hexdigest()
+            row["desktopPayloadInventorySha256"] = put_json(receipt.parent, "desktop-payload-inventory.json", inventory)
+            seal = put_json(receipt.parent, receipt.name, row)
+            for path in ("engine/omni_core/native", "engine-runtime/_internal/omni_core/native", "licenses"):
+                (resources / path).mkdir(parents=True)
+            stage = root / "cuda-stage"
+            binary = "omni_mini_littlebit_cuda_f64.dll"
+            manifest = {"format": "omni-mini-cuda-f64-kernel", "version": 1, "abi": 1, "backend": "cuda",
+                "platform": "win32", "architecture": "arm64", "file": binary, "sm": "121",
+                "operations": ["mini-littlebit-ordered-f64"], "sourceSha256": CUDA_BUILD.source_identity(),
+                "sha256": put(stage, binary, pe_fixture(0xAA64, dll=True)),
+                "compiler": "Cuda compilation tools, release 13.4, V13.4.92",
+                "deviceQualificationPerformed": False, "kernelDynamicDeviceAllocations": False}
+            put_json(stage, "mini-cuda-f64-manifest.json", manifest)
+            put(stage, "NVIDIA-CUDA-13.4-LICENSE.txt", b"fixture license")
+            with patch.object(sys, "platform", "win32"), patch.object(sysconfig, "get_platform", return_value="win-arm64"):
+                CUDA_BUILD.stage_desktop_package(resources, stage, desktop_arch="arm64")
+                with self.assertRaisesRegex(ValueError, "cannot contain.*CUDA"):
+                    verify(receipt, seal, resources=resources)
+                checked = verify(receipt, seal, resources=resources, native_cuda_stage=stage)
+                self.assertTrue(checked["nativeCudaSidecar"]["sourceAndFrozenCopiesVerified"])
+                self.assertFalse(checked["nativeCudaSidecar"]["deviceQualificationPerformed"])
+                self.assertFalse(checked["releaseQualified"])
+                put(resources / "engine-runtime", "_internal/unexpected/cudart64_13.dll", b"foreign runtime")
+                with self.assertRaisesRegex(ValueError, "cannot contain.*CUDA"):
+                    verify(receipt, seal, resources=resources, native_cuda_stage=stage)
+
+    def test_native_candidate_rejects_tampered_or_stale_source_and_companion_receipts(self):
+        verify = self.package_verifier()
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, receipt, seal = package_fixture(Path(directory).resolve())
+            with self.assertRaisesRegex(ValueError, "qualification receipt.*SHA-256"):
+                verify(receipt, "0" * 64, source_root=checkout)
+            put(checkout, "engine/new_source.py", b"unaccounted source\n")
+            with self.assertRaisesRegex(ValueError, "checkout.*differs"):
+                verify(receipt, seal, source_root=checkout)
+            put(receipt.parent, "dependency-qualification.json", b"{}")
+            with self.assertRaisesRegex(ValueError, "dependency receipt.*SHA-256"):
+                verify(receipt, seal, source_root=checkout)
+
+    def test_native_candidate_rejects_old_receipts_foreign_pe_and_cuda_payloads(self):
+        verify = self.package_verifier()
+        for changes, error in (({"version": 1}, "frozen worker qualification"),
+                               ({"fake_machine": 0x8664}, "arrow.dll is not an ARM64 PE"),
+                               ({"cuda": True}, "candidate cannot contain.*CUDA")):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as directory:
+                checkout, receipt, seal = package_fixture(Path(directory).resolve(), **changes)
+                with self.assertRaisesRegex(ValueError, error):
+                    verify(receipt, seal, source_root=checkout)
 
     @unittest.skipIf(sys.platform == "win32", "This case checks a non-Windows host")
     def test_non_windows_cannot_enter_the_build_path(self):

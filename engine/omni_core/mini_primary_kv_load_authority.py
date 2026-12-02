@@ -26,6 +26,7 @@ _NO_HANDOFF = "Mini primary KV Load needs its exact one-shot Main handoff for sp
 _FIELDS = {"format", "version", "requestId", "brainId", "storageDirectory", "filesystemDeviceId", "engineDirectoryInode",
     "selectedRootSha256", "nativeArchitectureSha256", "contextTokens", "coldPageBudgetBytes", "primaryStoragePoolBytes",
     "mainPid", "mainSession", "ramEpoch", "ramBudgetBytes"}
+_SELECTED_STORAGE_FIELD = "selectedStoragePolicySha256"
 _WIRE = {"brainId", "storagePath", "config"}
 _REQUEST = ContextVar("mini_primary_kv_load_request", default=None)
 
@@ -95,7 +96,9 @@ def _grant(db, launch, value):
 
 def _descriptor(raw, epoch, launch, storage, engine):
     value = _json(raw)
-    if (type(value) is not dict or value.keys() != _FIELDS or value["format"] != "omni-main-mini-primary-kv-load-handoff"
+    if (type(value) is not dict or value.keys() not in (_FIELDS, _FIELDS | {_SELECTED_STORAGE_FIELD})
+            or _SELECTED_STORAGE_FIELD in value and not _text(value[_SELECTED_STORAGE_FIELD], _HASH)
+            or value["format"] != "omni-main-mini-primary-kv-load-handoff"
             or type(value["version"]) is not int or value["version"] != 1
             or (value["brainId"], value["mainPid"], value["mainSession"], value["requestId"]) != launch[:4]
             or type(value["mainPid"]) is not int or value["storageDirectory"] != str(storage)
@@ -107,10 +110,12 @@ def _descriptor(raw, epoch, launch, storage, engine):
         raise ValueError(_NO_HANDOFF)
     if (value["filesystemDeviceId"], value["engineDirectoryInode"]) != tuple(map(str, engine)):
         raise ValueError("Mini primary KV Load selected another primary engine directory")
-    try:
-        unit = max(4096, int(os.statvfs(storage / "engine").f_frsize))
-    except (AttributeError, OSError):
-        unit = 65536
+    unit = 4096
+    if _SELECTED_STORAGE_FIELD not in value:
+        try:
+            unit = max(4096, int(os.statvfs(storage / "engine").f_frsize))
+        except (AttributeError, OSError):
+            unit = 65536
     if value["coldPageBudgetBytes"] % unit:
         raise ValueError("Mini primary KV Load cap is not rounded for its selected primary filesystem")
     return value
@@ -118,6 +123,7 @@ def _descriptor(raw, epoch, launch, storage, engine):
 
 def _require_review(config, runtime, value):
     from .mini_native_architecture import require_mini_working_memory_selection
+    from .mini_projection_preferences import selected_mini_storage_policy_sha256
 
     require_mini_working_memory_selection(config.working_memory_mode, config.extended_working_memory,
         memory_offload_bytes=config.memory_offload_bytes, context_offload_bytes=config.working_attention_scratch_budget_bytes,
@@ -133,7 +139,8 @@ def _require_review(config, runtime, value):
             or not 0 < config.memory_offload_bytes <= value["coldPageBudgetBytes"]
             or (config.max_seq_len, config.working_attention_scratch_budget_bytes, config.storage_pool_bytes) != (
                 value["contextTokens"], value["coldPageBudgetBytes"], value["primaryStoragePoolBytes"])
-            or config.native_architecture["sha256"] != value["nativeArchitectureSha256"]):
+            or config.native_architecture["sha256"] != value["nativeArchitectureSha256"]
+            or selected_mini_storage_policy_sha256(config.device_resource_settings) != value.get(_SELECTED_STORAGE_FIELD)):
         raise ValueError("Mini primary KV Load differs from its exact reviewed Extended CPU configuration")
 
 
@@ -192,8 +199,10 @@ class _Owner:
         self.require_brain(brain)
         self.require_selected_root()
         pager = brain.working_attention_pager
-        if not pager.retained_kv_spill_only or pager.scratch_budget_bytes != self.capacity or pager.resource_policy is not self.payer:
-            raise ValueError("Mini primary KV Load did not adopt its exact primary pager capacity")
+        placement = "selected-drives" if _SELECTED_STORAGE_FIELD in self.value else "primary-volume"
+        if (pager.retained_kv_storage_placement != placement or pager.scratch_budget_bytes != self.capacity
+                or pager.resource_policy is not self.payer):
+            raise ValueError("Mini retained KV Load did not adopt its exact reviewed pager capacity")
         return {"selectedRootSha256": self.value["selectedRootSha256"],
                 "coldPageBudgetBytes": self.capacity, "contextTokens": self.context}
 
@@ -229,7 +238,10 @@ def adopt_selected_primary_kv(storage, metadata, config, runtime):
             if (digest != value["selectedRootSha256"] or selected != metadata or selected["brain_id"] != launch[0]
                     or _identity(root.lstat()) != root_identity):
                 raise ValueError("Mini primary KV Load selected another saved Root")
-        payer.require_disk(value["coldPageBudgetBytes"], "Mini primary retained KV Load cap")
+        if _SELECTED_STORAGE_FIELD in value:
+            payer.require_retained_kv_drive_placement()
+        else:
+            payer.require_disk(value["coldPageBudgetBytes"], "Mini primary retained KV Load cap")
         owner = _Owner(request, launch, value, payer, ledger, identity, engine, root_identity, config)
         if _launch_identity(request.worker, storage, request.request_id, request.lease) != launch:
             raise ValueError(_NO_HANDOFF)

@@ -168,6 +168,54 @@ class MultiDriveSpillTests(unittest.TestCase):
         pager.close()
         self.assertEqual(self.ledger.status()["physicalSpillUsageBytes"], 0)
 
+    def test_retained_kv_only_spills_exact_pages_to_the_original_selected_drive(self):
+        policy = self.policy()
+        policy.probe_path.mkdir(parents=True)
+        policy.execution_device = "cpu"
+        pager = WorkingAttentionPager(policy.probe_path / "activity", resident_budget_bytes=24,
+            scratch_budget_bytes=24 * 1024, device_tile_budget_bytes=128 * 1024, page_tokens=2,
+            resource_policy=policy, retained_kv_spill_only=True)
+        self.pagers.append(pager)
+        with self.assertRaisesRegex(NeuralStateResourcePause, "retained KV"):
+            pager.reserve_owned_spill(4)
+        expected = torch.arange(10, dtype=torch.float32).reshape(1, 1, 5, 2)
+        sequence = pager.sequence(expected)
+        try:
+            paths = [pager._pages[identifier].path for identifier in sequence.pages if pager._pages[identifier].path is not None]
+            self.assertTrue(paths)
+            self.assertTrue(all(path.parent.parent in self.backings for path in paths))
+            self.assertFalse(pager.directory.exists())
+            self.assertTrue(torch.equal(sequence.read(0, 5, torch.device("cpu")), expected))
+        finally:
+            sequence.close()
+        self.assertFalse(any(path.exists() for path in paths))
+        self.assertEqual(self.ledger.status()["physicalSpillUsageBytes"], 0)
+        with self.ledger._transaction() as db:
+            db.execute("DELETE FROM drive_access WHERE owner=?", (policy.shared_resource_owner_id,))
+        with self.assertRaisesRegex(NeuralStateResourcePause, "select the requested spill directories"):
+            pager.sequence(expected)
+        self.assertFalse(pager.directory.exists())
+        self.assertEqual(self.ledger.status()["physicalSpillUsageBytes"], 0)
+
+    def test_retained_kv_uses_external_room_before_the_faster_checkpoint_volume(self):
+        policy = self.policy()
+        policy.probe_path.mkdir(parents=True)
+        policy.execution_device = "cpu"
+        with self.ledger._transaction() as db:
+            db.execute("INSERT INTO spill_volumes(device,physical_group) VALUES(?,?)",
+                (str(policy.probe_path.stat().st_dev), "fixture-volume-0"))
+        pager = WorkingAttentionPager(policy.probe_path / "activity", resident_budget_bytes=24,
+            scratch_budget_bytes=16 * 1024, device_tile_budget_bytes=128 * 1024, page_tokens=2,
+            resource_policy=policy, retained_kv_spill_only=True)
+        self.pagers.append(pager)
+        sequence = pager.sequence(torch.arange(10, dtype=torch.float32).reshape(1, 1, 5, 2))
+        try:
+            saved = [pager._pages[item].path for item in sequence.pages if pager._pages[item].path is not None]
+            self.assertTrue(saved)
+            self.assertTrue(all(path.parent.parent == self.backings[1] for path in saved))
+        finally:
+            sequence.close()
+
     def _fixed_kv_quota_rows(self):
         with self.ledger._transaction() as db:
             return (

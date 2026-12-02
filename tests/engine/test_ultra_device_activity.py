@@ -6,6 +6,7 @@ import hashlib
 import weakref
 import importlib
 import sys
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import traceback
@@ -26,6 +27,7 @@ X = importlib.import_module(fixture.PACKAGE + ".ultra_torch_cortex")
 READ = importlib.import_module(fixture.PACKAGE + ".ultra_device_tensor_state")
 STORE = importlib.import_module(fixture.PACKAGE + ".ultra_state_store")
 RESOURCES = importlib.import_module(fixture.PACKAGE + ".ultra_temporal")
+ACCELERATION = importlib.import_module(fixture.PACKAGE + ".acceleration")
 
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "actual MPS device is unavailable")
@@ -575,6 +577,44 @@ class TensorStateCases(unittest.TestCase):
     setUp = fixture.DeviceStorageCases.setUp
     cleanup = fixture.DeviceStorageCases.cleanup
     main_grant = fixture.DeviceStorageCases.main_grant
+
+    def test_acceleration_off_uses_original_gather_before_any_optional_readback_qualification(self):
+        self.main_grant()
+        host = torch.arange(65545, dtype=torch.int32) * 2027718737
+        source = self.controller.from_cpu(host.view(torch.float32), device="mps", purpose="actual aligned byte source")
+        hooks = self.binding.hooks()
+        with A.UltraDeviceActivity(self.controller):
+            value, warmup = source[4:65541], source[4:16388]
+            expected = host[4:65541].numpy().tobytes()
+            with READ.freeze_device_tensors(hooks, (value, warmup)), READ.UltraDeviceReadWorkspace(hooks) as workspace:
+                binding = workspace.binding(value)
+                with workspace.admitted(), ExitStack() as qualification_fixture:
+                    self.assertEqual(b"".join(workspace.chunks(warmup, binding=workspace.binding(warmup))), expected[:65536])
+                    if not READ._DIRECT_READBACK_RUNTIME or sys.version_info[:3] != (3, 11, 9):
+                        # Supply only the optional runtime qualification in an
+                        # unpinned interpreter. Both byte paths below still run
+                        # on real MPS with the original held source and window.
+                        qualification_fixture.enter_context(patch.object(READ, "_DIRECT_READBACK_RUNTIME", True))
+                        qualification_fixture.enter_context(patch.object(READ, "_direct_readback_clear", lambda *_: True))
+                        qualification_fixture.enter_context(patch.object(READ, "sys", SimpleNamespace(
+                            version_info=(3, 11, 9), gettrace=sys.gettrace, getprofile=sys.getprofile)))
+                    workspace.offset_array[0] = -1
+                    stream = workspace.chunks(value, binding=binding)
+                    first = next(stream)
+                    self.assertEqual(workspace.offset_array[0], -1)  # Warm On path uses the direct copy.
+                    with (ACCELERATION.acceleration_scope(False),
+                            patch.object(READ, "_direct_readback_clear", wraps=READ._direct_readback_clear) as direct,
+                            patch.object(READ, "_bulk_gather_offsets", wraps=READ._bulk_gather_offsets) as bulk):
+                        second = next(stream)
+                        second_offset = workspace.offset_array[0]
+                        self.assertEqual(first + second + b"".join(stream), expected)
+                        optional_calls = direct.call_count, bulk.call_count
+                        self.assertTrue(self.controller.storage_frozen(value))
+                        self.assertEqual(workspace.binding(value), binding)
+        self.assertFalse(self.controller.storage_frozen(value))
+        del source, value, warmup
+        self.assertEqual(optional_calls, (0, 0))
+        self.assertEqual(second_offset, 65536 + 16)
 
     @unittest.skipUnless(sys.platform == "darwin" and sys.version_info[:2] == (3, 11)
         and torch.version.git_version == READ._DIRECT_READBACK_REVISION, "reviewed Metal byte-copy runtime is unavailable")

@@ -78,12 +78,13 @@ export class SecureSecretStore {
     }
   }
 
-  private async writeDocument(document: SecretDocument): Promise<void> {
+  private async writeDocument(document: SecretDocument, assertCurrent?: () => void): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const temporary = `${this.path}.${randomUUID()}.tmp`;
     try {
       await writeFile(temporary, JSON.stringify(document), { encoding: "utf8", mode: 0o600 });
       await chmod(temporary, 0o600).catch(() => undefined);
+      assertCurrent?.();
       await rename(temporary, this.path);
       await chmod(this.path, 0o600).catch(() => undefined);
     } finally {
@@ -91,13 +92,14 @@ export class SecureSecretStore {
     }
   }
 
-  async set(id: string, secret: string): Promise<"encrypted" | "session"> {
+  async set(id: string, secret: string, assertCurrent?: () => void): Promise<"encrypted" | "session"> {
     const safeId = requireSecretId(id);
     const clean = secret.trim();
     if (!clean || clean.length > 64_000 || /[\r\n\0]/.test(clean)) {
       throw new Error("Credential value is invalid.");
     }
     if (!this.protector.available()) {
+      assertCurrent?.();
       this.session.set(safeId, clean);
       this.sessionRevisions.set(safeId, randomUUID());
       return "session";
@@ -105,7 +107,7 @@ export class SecureSecretStore {
     return this.serializeMutation<"encrypted">(async () => {
       const document = await this.readDocument();
       document.records[safeId] = this.protector.encrypt(clean).toString("base64");
-      await this.writeDocument(document);
+      await this.writeDocument(document, assertCurrent);
       this.session.delete(safeId);
       this.sessionRevisions.delete(safeId);
       return "encrypted" as const;

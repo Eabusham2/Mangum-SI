@@ -7,12 +7,79 @@ import { EvolutionController } from "../src/main/evolutionController";
 import type { EngineRequestContext, EngineSupervisor } from "../src/main/engineSupervisor";
 import type { BrainRepository } from "../src/main/brainRepository";
 import { canonicalBasicData } from "../src/main/basicNativeArchitecture";
+import { checkedMiniNapInstallSelection } from "../src/main/miniConnectedNapInstallation";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const id = "joined-mini", originalRootSha256 = digest("selected original"), architectureSha256 = digest("retained regions");
 const originalParameterSha256 = digest("original factors"), candidateParameterSha256 = digest("trained private factors");
 const evaluationSha256 = digest("protected evaluation"), benchmarkSha256 = digest("protected token/media/tool");
 const corpus = ["approved explicit text"];
+
+it("rejects a cold selection for a different Connected Mini practice manifest", () => {
+  const operationId = "01234567-89ab-cdef-0123-456789abcdef", prospectiveRootSha256 = digest("candidate root");
+  const practiceManifestSha256 = digest("exact private tasks");
+  const identity = { brainId: id, candidateId: "a".repeat(32), operation: "promote" as const,
+    candidateOperationId: "practice-job", manifestSha256: digest("exact candidate"),
+    evaluationSha256, promotionOperationId: null };
+  const expected = { ...identity, originalRootSha256, prospectiveRootSha256, learnedParameterSha256: candidateParameterSha256,
+    originalParameterSha256, practiceManifestSha256 };
+  const body = { ...identity, format: "omni-mini-connected-nap-install-selection", version: 1, operationId, architectureSha256,
+    sharedStateSha256: digest("untouched state"), learnerSha256: digest("proved learner"), practiceManifestSha256,
+    before: { rootSha256: originalRootSha256, parameterSha256: originalParameterSha256 },
+    after: { rootSha256: prospectiveRootSha256, parameterSha256: candidateParameterSha256 } };
+  const select = (candidate: object) => ({ ...candidate, selectionSha256: digest(canonicalBasicData(candidate)) });
+  expect(checkedMiniNapInstallSelection(select(body), expected, operationId)).toMatchObject({ practiceManifestSha256 });
+  expect(() => checkedMiniNapInstallSelection(select({ ...body, practiceManifestSha256: digest("different tasks") }), expected, operationId)).toThrow();
+  const { practiceManifestSha256: _proof, ...ordinary } = expected;
+  expect(() => checkedMiniNapInstallSelection(select(body), ordinary, operationId)).toThrow();
+});
+
+it.each([false, true])("routes isolated Connected Mini practice through its loaded worker (passes: %s)", async (passes) => {
+  const root = await mkdtemp(join(tmpdir(), "mini-evolution-practice-"));
+  const folder = join(root, id);
+  try {
+    await mkdir(folder);
+    const selected = { descriptor: { sha256: architectureSha256 }, selectedRootSha256: originalRootSha256, napEvaluationRegistered: true };
+    const repository = { get: async () => ({ id, concepts: {}, journal: [], toolPermissions: [{ toolId: "source.self-modify", level: "full" }],
+      config: { nativeArchitecture: { formatVersion: 9 } } }), brainDirectory: () => folder,
+      recentConversationEvidence: async () => [], readConnectedMiniLifecycleSource: async () => selected } as unknown as BrainRepository;
+    const worker = vi.fn(async (method: string, params: Record<string, unknown>, _ms: number, _signal: AbortSignal, context: EngineRequestContext) => {
+      await context.beforeDispatch?.();
+      expect(method).toBe("connected_mini_evolution");
+      expect(params).toMatchObject({ candidateKind: "neural", practice: true, texts: [], epochs: 1 });
+      expect(params).not.toHaveProperty("latentReplay");
+      return { format: "omni-mini-connected-evolution", version: 1, brainId: id, operationId: params.jobId, candidateKind: "neural",
+        originalRootSha256, architectureSha256, originalParameterSha256,
+        candidateParameterSha256: passes ? candidateParameterSha256 : originalParameterSha256,
+        source: { mode: "whole-task-practice", sha256: digest("frozen practice tasks"), examples: 3, epochs: 1, optimizerSteps: Number(passes) },
+        status: passes ? "candidate-staged" : "holdouts-rejected", evaluation: { sha256: evaluationSha256, benchmarkSha256, passed: passes },
+        candidate: passes ? { candidateId: "a".repeat(32), manifestSha256: digest("practice cohort"), prospectiveRootSha256: digest("private root") } : null,
+        promotionAuthorized: false };
+    });
+    const controller = new EvolutionController(repository, { execute: vi.fn(), cancel: vi.fn(() => 0) },
+      { requestLoadedNativeCandidate: worker } as unknown as EngineSupervisor);
+    const authority = { revision: "current source authority", signal: new AbortController().signal, assertCurrent: async () => undefined };
+    let deferred: (() => Promise<unknown>) | undefined;
+    const installer: Parameters<EvolutionController["setMiniNapInstaller"]>[0] = vi.fn(async (expected, context) => {
+      expect(expected.practiceManifestSha256).toBe(digest("frozen practice tasks"));
+      expect(context.authority).toBe(authority);
+      await context.assertCurrent();
+      throw new Error("fixture stops before cold replacement");
+    });
+    controller.setMiniNapInstaller(installer);
+    const run = await controller.startAuthorized({ brainId: id, candidateKind: "neural", practice: true, objective: "Private task practice", recursive: false },
+      { authority, deferInstallation: callback => { deferred = callback; } });
+    expect(run.state, run.error).toBe(passes ? "awaiting-review" : "rejected");
+    expect(typeof deferred).toBe(passes ? "function" : "undefined");
+    expect(installer).not.toHaveBeenCalled();
+    if (passes) {
+      await expect(deferred!()).rejects.toThrow("fixture stops before cold replacement");
+      await expect(deferred!()).rejects.toThrow(/already consumed/);
+      expect(installer).toHaveBeenCalledOnce();
+    }
+    expect(worker).toHaveBeenCalledOnce();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 it.each([{ label: "data", candidateKind: "data", depthLayers: 0, expertCount: 0, routerNeurons: 0 },
   { label: "depth", candidateKind: "architecture", depthLayers: 2, expertCount: 0, routerNeurons: 0 },

@@ -48,6 +48,23 @@ describe("foreground echo-cancelled voice interruption", () => {
     expect(f.close).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for fresh silence before rearming after rejected playback echo", async () => {
+    const f = fixture();
+    const probe = createAcousticBargeIn(f.env, f.notify);
+    expect(await probe.prepare()).toBe(true);
+    expect(probe.arm(true)).toBe(true);
+    f.advance(0.24, 20);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(probe.arm(true, true)).toBe(true);
+    f.advance(0.24, 20);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(probe.liveAudioTrack()).toBe(f.track);
+    f.advance(0, 4);
+    f.advance(0.24, 10);
+    expect(f.notify).toHaveBeenCalledTimes(2);
+    probe.close();
+  });
+
   it("does not enable duplex monitoring if echo cancellation is missing or fails", async () => {
     for (const missing of [false, "remote-only"]) {
       const f = fixture(missing);
@@ -57,6 +74,22 @@ describe("foreground echo-cancelled voice interruption", () => {
       expect(f.track.stop).toHaveBeenCalledTimes(1);
       expect(f.notify).not.toHaveBeenCalled();
     }
+  });
+
+  it("keeps the qualified track through speech and retires it if echo control is lost", async () => {
+    const f = fixture(), unavailable = vi.fn();
+    const probe = createAcousticBargeIn(f.env, f.notify, unavailable);
+    expect(await probe.prepare()).toBe(true);
+    expect(probe.arm(true)).toBe(true);
+    f.advance(0.18, 20);
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(probe.liveAudioTrack()).toBe(f.track);
+    f.track.getSettings = () => ({ echoCancellation: false });
+    f.advance(0.18, 2);
+    expect(probe.liveAudioTrack()).toBeUndefined();
+    expect(unavailable).toHaveBeenCalledOnce();
+    expect(f.track.enabled).toBe(false);
+    probe.close();
   });
 
   it("closes a microphone permission result that arrives after Stop", async () => {

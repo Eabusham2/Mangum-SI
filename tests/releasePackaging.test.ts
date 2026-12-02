@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -108,13 +109,31 @@ function miniCudaSidecar(platform: "win32" | "linux", arch: "x64" | "arm64" = "x
   };
 }
 
-function writeReleaseFixture(): string {
+const broadcastFixture = { format: "omni-ios-broadcast-package", version: 1, hostBundleId: "ai.omniagi.companion",
+  extensionBundleId: "ai.omniagi.companion.screenbroadcast", appGroup: "group.ai.omniagi.companion.screenbroadcast",
+  embedded: true, signedDeviceTested: false };
+
+function iosFixtureArchive(includeBroadcast: boolean, extensionGroup: string): Uint8Array {
+  const app = "Payload/Omni AGI Companion.app", extension = `${app}/PlugIns/OmniScreenBroadcast.appex`;
+  const plist = (body: string) => Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>${body}</dict></plist>`);
+  const field = (key: string, value: string) => `<key>${key}</key><string>${value}</string>`;
+  const host = plist(field("CFBundleIdentifier", broadcastFixture.hostBundleId) + field("OmniBroadcastAppGroup", broadcastFixture.appGroup));
+  const upload = plist(field("CFBundleIdentifier", broadcastFixture.extensionBundleId) +
+    field("CFBundleExecutable", "OmniScreenBroadcast") + field("OmniBroadcastAppGroup", extensionGroup) +
+    "<key>NSExtension</key><dict>" + field("NSExtensionPointIdentifier", "com.apple.broadcast-services-upload") +
+    field("NSExtensionPrincipalClass", "OmniScreenBroadcast.SampleHandler") +
+    field("RPBroadcastProcessMode", "RPBroadcastProcessModeSampleBuffer") + "</dict>");
+  return zipSync({ [`${app}/Info.plist`]: host, ...(includeBroadcast ? {
+    [`${extension}/Info.plist`]: upload, [`${extension}/OmniScreenBroadcast`]: Buffer.from("cffaedfe" + "00".repeat(28), "hex")
+  } : {}) });
+}
+
+function writeReleaseFixture({ includeIosBroadcast = true, extensionGroup = broadcastFixture.appGroup } = {}): string {
   const directory = mkdtempSync(join(tmpdir(), "omni-release-verifier-"));
   temporaryDirectories.push(directory);
   const product = packageDocument.build.productName;
   const version = packageDocument.version;
-  const artifact = (name: string): { name: string; bytes: number; sha256: string } => {
-    const bytes = Buffer.from(`fixture:${name}`);
+  const artifact = (name: string, bytes = Buffer.from(`fixture:${name}`)): { name: string; bytes: number; sha256: string } => {
     writeFileSync(join(directory, name), bytes);
     return { name, bytes: bytes.length, sha256: hash(bytes) };
   };
@@ -280,7 +299,7 @@ function writeReleaseFixture(): string {
       }
     })
   );
-  const ios = artifact(`Omni-AGI-Companion-${version}-iOS-unsigned.ipa`);
+  const ios = artifact(`Omni-AGI-Companion-${version}-iOS-unsigned.ipa`, Buffer.from(iosFixtureArchive(includeIosBroadcast, extensionGroup)));
   writeFileSync(
     join(directory, "ios-package-smoke.json"),
     JSON.stringify({
@@ -296,6 +315,7 @@ function writeReleaseFixture(): string {
       },
       artifact: {
         ...ios,
+        broadcastExtension: broadcastFixture,
         compliance: packagedCompliance("mobile-artifact-compliance", "ios"),
         variant: "release",
         installable: false,
@@ -306,7 +326,7 @@ function writeReleaseFixture(): string {
   return directory;
 }
 
-function verify(directory: string): string {
+function verify(directory: string, ...options: string[]): string {
   const result = spawnSync(
     process.execPath,
     [
@@ -314,7 +334,8 @@ function verify(directory: string): string {
       "--directory",
       directory,
       "--source-commit",
-      sourceCommit
+      sourceCommit,
+      ...options
     ],
     { cwd: repository, encoding: "utf8" }
   );
@@ -322,6 +343,89 @@ function verify(directory: string): string {
     throw new Error(result.stderr || result.stdout || `Verifier exited ${String(result.status)}.`);
   }
   return result.stdout;
+}
+
+function nativePromotionFixture(editSmoke?: (row: any) => void, editPromotion?: (row: any) => void, smokeBom = false) {
+  const directory = writeReleaseFixture();
+  const approvalRoot = mkdtempSync(join(tmpdir(), "omni-native-promotion-fixture-"));
+  temporaryDirectories.push(approvalRoot);
+  const smokePath = join(directory, "windows-package-smoke-arm64.json");
+  const smoke = JSON.parse(readFileSync(smokePath, "utf8"));
+  const signature = { valid: true, status: "Valid", signerThumbprint: "A".repeat(40), timestampSubject: "Inert fixture timestamp" };
+  const nativeWorker = { workerExecutableSha256: "b".repeat(64), pythonDllSha256: "c".repeat(64),
+    payloadInventorySha256: "d".repeat(64), workerPeMachine: "arm64", pythonPeMachine: "arm64", nativeFormatLibrariesPeVerified: true };
+  const kernelDirectory = join(repository, "engine", "omni_core", "kernels");
+  const sourceDigest = createHash("sha256");
+  for (const name of ["mini_littlebit_cuda_arithmetic.h", "mini_littlebit_cuda_f64.cu", "mini_littlebit_cuda_windows_budget.h"]) {
+    sourceDigest.update(`${name}\0`, "ascii"); sourceDigest.update(readFileSync(join(kernelDirectory, name)));
+  }
+  const cudaSource = sourceDigest.digest("hex");
+  for (const layout of [smoke.zip, smoke.nsis]) {
+    layout.packagedWorkerArchitecture = "arm64";
+    layout.portableRuntime.workerArchitecture = "arm64";
+    layout.desktopSignature = signature;
+    layout.nativeWorker = nativeWorker;
+    layout.miniCudaSidecar.workerArchitecture = "arm64";
+    layout.miniCudaSidecar.manifest.architecture = "arm64";
+    layout.miniCudaSidecar.manifest.sourceSha256 = cudaSource;
+  }
+  smoke.nsis.installerSignature = signature;
+  smoke.nsis.desktopLaunch = true;
+  smoke.signing = { expectedSigned: true, fullySigned: true, state: "signed" };
+  const codec = JSON.parse(readFileSync(join(repository, "licenses", "ffmpeg-runtime-manifest.json"), "utf8")).artifacts.find((row: { target: string }) => row.target === "win32-arm64");
+  smoke.scope = "native-windows-arm64-signed-package-smoke";
+  smoke.nativeCodecQualification = { format: "omni-windows-arm64-installed-codec-probe", version: 1,
+    hostArchitecture: "arm64", workerExecutableSha256: nativeWorker.workerExecutableSha256,
+    runtimeId: codec.id, binarySha256: codec.binary.sha256, installedApplicationTested: true,
+    win32EncodedAudioRoundtrip: true, h264Mp4Roundtrip: true, decodedAudioSamples: 16_384, decodedVideoFrames: 4 };
+  smoke.cudaDeviceTested = true;
+  const sidecar = smoke.nsis.miniCudaSidecar.manifest;
+  smoke.nativeCudaQualification = { format: "omni-windows-arm64-installed-cuda-probe", version: 1,
+    hostArchitecture: "arm64", workerExecutableSha256: nativeWorker.workerExecutableSha256,
+    device: "rtx-spark", physicalDeviceTested: true, driverVersion: "777.77", computeCapability: "12.1",
+    binaryPeMachine: "arm64", binarySha256: sidecar.sha256, sourceSha256: sidecar.sourceSha256,
+    operation: "mini-littlebit-ordered-f64", timingScope: "warmed-tile-with-host-transfers",
+    cpuOutputSha256: "1".repeat(64), cudaOutputSha256: "1".repeat(64), fallbackObserved: false, samples: 5,
+    cpuMedianMs: 4.5, cudaMedianMs: 3.0, installedApplicationTested: true };
+  if (editSmoke) editSmoke(smoke);
+  writeFileSync(smokePath, (smokeBom ? "\uFEFF" : "") + JSON.stringify(smoke));
+  const lockRoot = join(repository, "engine", "locks");
+  const upstreamLock = readFileSync(join(lockRoot, "windows-arm64-candidate-upstream.lock"), "utf8");
+  const arrowWheelHash = "e".repeat(64);
+  const runtimeLock = `${upstreamLock}\npyarrow==26.0.1 --hash=sha256:${arrowWheelHash}\n`;
+  const lockPath = join(approvalRoot, "windows-arm64-candidate-resolved.lock");
+  writeFileSync(lockPath, runtimeLock);
+  const dependencyPath = join(approvalRoot, "dependency-qualification.json");
+  writeFileSync(dependencyPath, JSON.stringify({
+    scope: "native-windows-arm64-dependency-candidate", python: "3.11.9", releaseQualified: false,
+    dependencyRoundtripsPassed: true, encodedWin32AudioFixturePassed: true,
+    builderSourceSha256: hash(readFileSync(join(repository, "scripts", "build-windows-arm64-dependency-candidate.py"))),
+    buildWheelLockSha256: hash(readFileSync(join(lockRoot, "windows-arm64-candidate-arrow-tools.lock"))),
+    runtimeWheelLockSha256: hash(runtimeLock), runtimeWheelCount: 33,
+    pyarrow: { version: "26.0.1", file: "repaired-wheel/pyarrow-26.0.1-cp311-cp311-win_arm64.whl", sha256: arrowWheelHash,
+      apacheSourceSha512: "2ee7efc6ae5b1a2d2c4f2daa52110d16d2e64c02f27f341b462459341528bdcdc796c043c4834baa80dbcb4bac0219d1c705741485973e9207656124f83e74dd" }
+  }));
+  const approval = {
+    format: "omni-windows-arm64-release-promotion", version: 1, appVersion: packageDocument.version, sourceCommit,
+    packageSmokeSha256: hash(readFileSync(smokePath)), signerThumbprint: "a".repeat(40),
+    dependencies: { runtimeWheelLockSha256: hash(runtimeLock), dependencyReceiptSha256: hash(readFileSync(dependencyPath)), redistributionReviewed: true,
+      reviewReference: "inert-test-dependency-review", workerExecutableSha256: nativeWorker.workerExecutableSha256,
+      pythonDllSha256: nativeWorker.pythonDllSha256, payloadInventorySha256: nativeWorker.payloadInventorySha256 },
+    codecs: { hostArchitecture: "arm64", workerExecutableSha256: nativeWorker.workerExecutableSha256,
+      runtimeId: codec.id, binarySha256: codec.binary.sha256, installedApplicationTested: true,
+      win32EncodedAudioRoundtrip: true, h264Mp4Roundtrip: true },
+    cuda: { hostArchitecture: "arm64", workerExecutableSha256: nativeWorker.workerExecutableSha256, device: "rtx-spark",
+      physicalDeviceTested: true, driverVersion: "777.77", computeCapability: "12.1", binaryPeMachine: "arm64",
+      binarySha256: smoke.zip.miniCudaSidecar.manifest.sha256, sourceSha256: cudaSource, operation: "mini-littlebit-ordered-f64",
+      cpuOutputSha256: "1".repeat(64), cudaOutputSha256: "1".repeat(64), fallbackObserved: false,
+      samples: 5, cpuMedianMs: 4.5, cudaMedianMs: 3.0 }
+  };
+  if (editPromotion) editPromotion(approval);
+  const approvalPath = join(approvalRoot, "windows-arm64-release-promotion.json");
+  writeFileSync(approvalPath, JSON.stringify(approval));
+  const approvalSha = hash(readFileSync(approvalPath));
+  return { directory, approvalPath, approvalSha, smokePath, lockPath, dependencyPath,
+    options: ["--windows-arm64-native-promotion", approvalPath, "--windows-arm64-native-promotion-sha256", approvalSha] };
 }
 
 afterEach(() => {
@@ -561,6 +665,168 @@ describe("stable release artifact gate", () => {
     ).toBe(false);
   });
 
+  it("refuses matching iOS archive hashes when the advertised broadcast extension is absent", () => {
+    const directory = writeReleaseFixture({ includeIosBroadcast: false });
+    expect(() => verify(directory)).toThrow(/broadcast/i);
+    expect(existsSync(join(directory, "RELEASE-MANIFEST.json"))).toBe(false);
+  });
+
+  it("refuses a mismatched iOS app group or an unearned signed-device claim", () => {
+    const wrongGroup = writeReleaseFixture({ extensionGroup: "group.other.companion.screenbroadcast" });
+    expect(() => verify(wrongGroup)).toThrow(/shared app group/i);
+    const directory = writeReleaseFixture(), evidencePath = join(directory, "ios-package-smoke.json");
+    const evidence = JSON.parse(readFileSync(evidencePath, "utf8"));
+    evidence.artifact.broadcastExtension.signedDeviceTested = true;
+    writeFileSync(evidencePath, JSON.stringify(evidence));
+    expect(() => verify(directory)).toThrow(/without claiming a signed-device test/i);
+  });
+
+  it("selects the signed native ARM64 release set only with a pinned approval for its exact smoke and runtime", () => {
+    const fixture = nativePromotionFixture();
+    expect(() => verify(fixture.directory)).toThrow(/Windows arm64 .*unsupported worker architecture/);
+    expect(verify(fixture.directory, ...fixture.options)).toContain("Verified 25 release files");
+    const manifest = JSON.parse(readFileSync(join(fixture.directory, "RELEASE-MANIFEST.json"), "utf8"));
+    expect(manifest.platformStatus.windows.arm64).toMatchObject({ workerArchitecture: "arm64", signing: "signed",
+      nativePromotion: { receiptSha256: fixture.approvalSha, workerExecutableSha256: "b".repeat(64), cudaDeviceQualificationRecorded: true } });
+    expect(manifest.platformStatus.windows.x64.workerArchitecture).toBe("x64");
+  });
+
+  it("refuses a reviewed native receipt attached to generic smoke without the installed native scope", () => {
+    const fixture = nativePromotionFixture(smoke => { delete smoke.scope; });
+    expect(() => verify(fixture.directory, ...fixture.options)).toThrow(/signed native ARM64 package smoke/i);
+    expect(existsSync(join(fixture.directory, "RELEASE-MANIFEST.json"))).toBe(false);
+  });
+
+  it("requires independent approval custody, exact native smoke bytes, and the actual qualified package artifacts", () => {
+    const fixture = nativePromotionFixture();
+    expect(() => verify(fixture.directory, fixture.options[0]!, fixture.approvalPath)).toThrow(/independently pinned.*SHA-256/);
+    expect(() => verify(fixture.directory, ...fixture.options.slice(0, 3), "0".repeat(64))).toThrow(/promotion receipt SHA-256/);
+    const smoke = readFileSync(fixture.smokePath, "utf8");
+    writeFileSync(fixture.smokePath, smoke + "\n");
+    expect(() => verify(fixture.directory, ...fixture.options)).toThrow(/exact Windows ARM64 package smoke/);
+    writeFileSync(fixture.smokePath, smoke);
+    const zip = publicName(`${packageDocument.build.productName}-${packageDocument.version}-Windows-arm64.zip`);
+    writeFileSync(join(fixture.directory, zip), "changed runtime ZIP bytes");
+    expect(() => verify(fixture.directory, ...fixture.options)).toThrow(/Windows arm64 ZIP evidence hash does not match/);
+    expect(existsSync(join(fixture.directory, "RELEASE-MANIFEST.json"))).toBe(false);
+  });
+
+  it("requires matching installed codec and CUDA probes in local signed qualification smoke", () => {
+    const missing = nativePromotionFixture(smoke => { delete smoke.nativeCodecQualification; });
+    expect(() => verify(missing.directory, ...missing.options)).toThrow(/installed codec probe/);
+    const noCuda = nativePromotionFixture(smoke => { delete smoke.nativeCudaQualification; });
+    expect(() => verify(noCuda.directory, ...noCuda.options)).toThrow(/installed CUDA probe/);
+    const present = nativePromotionFixture(undefined, undefined, true);
+    const staged = mkdtempSync(join(tmpdir(), "omni-staged-native-approval-"));
+    temporaryDirectories.push(staged);
+    const stagedRelease = join(staged, "release"), stagedReview = join(staged, "review");
+    mkdirSync(stagedRelease);
+    mkdirSync(stagedReview);
+    const installer = packageDocument.build.productName + "-" + packageDocument.version + "-Windows-arm64.exe";
+    const portable = packageDocument.build.productName + "-" + packageDocument.version + "-Windows-arm64.zip";
+    for (const name of [installer, portable, "windows-package-smoke-arm64.json"]) {
+      copyFileSync(join(present.directory, name), join(stagedRelease, name));
+    }
+    for (const path of [present.approvalPath, present.lockPath, present.dependencyPath]) {
+      copyFileSync(path, join(stagedReview, basename(path)));
+    }
+    const checkIntake = () => spawnSync(process.execPath,
+      ["scripts/verify-native-windows-arm64-release-intake.mjs", staged, sourceCommit, present.approvalSha],
+      { cwd: repository, encoding: "utf8", timeout: 5000 });
+    const approved = checkIntake();
+    expect(approved.stderr).toBe("");
+    expect(approved.status).toBe(0);
+    const original = readFileSync(join(stagedRelease, portable));
+    original.writeUInt8(original.readUInt8(0) ^ 0x01, 0);
+    writeFileSync(join(stagedRelease, portable), original);
+    expect(checkIntake().stderr).toMatch(/package artifact bytes changed/);
+    expect(() => verify(present.directory, ...present.options)).not.toThrow();
+  });
+
+  it("derives an unapproved native ARM64 review draft from exact installed evidence and packages", () => {
+    const fixture = nativePromotionFixture(undefined, undefined, true);
+    const draft = () => spawnSync(process.execPath, ["scripts/verify-native-windows-arm64-release-intake.mjs", "--draft",
+      fixture.directory, dirname(fixture.approvalPath), sourceCommit], { cwd: repository, encoding: "utf8", timeout: 5000 });
+    const result = draft();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    const review = JSON.parse(result.stdout);
+    const installed = JSON.parse(readFileSync(fixture.smokePath, "utf8").replace(/^\uFEFF/u, ""));
+    expect(review).toMatchObject({
+      format: "omni-windows-arm64-release-promotion-draft", version: 1, sourceCommit, appVersion: packageDocument.version,
+      packageSmokeSha256: hash(readFileSync(fixture.smokePath)), signerThumbprint: "A".repeat(40),
+      dependencies: { redistributionReviewed: false, reviewReference: null,
+        dependencyReceiptSha256: hash(readFileSync(fixture.dependencyPath)),
+        runtimeWheelLockSha256: hash(readFileSync(fixture.lockPath)) },
+      codecs: { runtimeId: installed.nativeCodecQualification.runtimeId, binarySha256: installed.nativeCodecQualification.binarySha256 },
+      cuda: { cpuMedianMs: 4.5, cudaMedianMs: 3, binarySha256: installed.nativeCudaQualification.binarySha256 },
+    });
+    const draftPath = join(dirname(fixture.approvalPath), "unapproved-draft.json");
+    writeFileSync(draftPath, result.stdout);
+    expect(() => verify(fixture.directory, "--windows-arm64-native-promotion", draftPath,
+      "--windows-arm64-native-promotion-sha256", hash(result.stdout))).toThrow(/stable native ARM64 promotion/);
+    const portable = join(fixture.directory, installed.zip.name);
+    const wrongBytes = readFileSync(portable);
+    wrongBytes.writeUInt8(wrongBytes.readUInt8(0) ^ 0xf0, 0);
+    writeFileSync(portable, wrongBytes);
+    const rejected = draft();
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stdout).toBe("");
+    expect(rejected.stderr).toMatch(/package artifact bytes changed/);
+  });
+
+  it("binds both Windows smoke artifact sizes for native intake", () => {
+    const producer = readFileSync(join(repository, "scripts", "smoke-windows-package.ps1"), "utf8")
+      .split("$PackageEvidence = @{")[1] ?? "";
+    const fixture = nativePromotionFixture();
+    const smoke = JSON.parse(readFileSync(fixture.smokePath, "utf8"));
+    for (const [layout, file] of [["zip", "Zip"], ["nsis", "Installer"]] as const) {
+      const emitted = new RegExp(`^    ${layout} = @\\{[\\s\\S]*?^    \\}`, "mu").exec(producer)?.[0] ?? "";
+      expect(emitted, `${layout} smoke records the byte length of its artifact`).toMatch(
+        new RegExp(`^\\s+bytes = \\(Get-Item -LiteralPath \\$${file}\\.FullName\\)\\.Length\\r?$`, "mu")
+      );
+      const record = { ...smoke[layout] };
+      delete record.bytes;
+      writeFileSync(fixture.smokePath, JSON.stringify({ ...smoke, [layout]: record }));
+      const draft = spawnSync(process.execPath,
+        ["scripts/verify-native-windows-arm64-release-intake.mjs", "--draft", fixture.directory, dirname(fixture.approvalPath), sourceCommit],
+        { cwd: repository, encoding: "utf8", timeout: 5000 });
+      expect(draft.status).not.toBe(0);
+      expect(draft.stderr).toMatch(/package artifact name or file identity differs from its signed smoke/);
+    }
+  });
+
+  it("requires the actual dependency receipt and refuses another wheel closure even when its digest was supplied", () => {
+    const fixture = nativePromotionFixture();
+    const approval = JSON.parse(readFileSync(fixture.approvalPath, "utf8"));
+    const dependency = JSON.parse(readFileSync(fixture.dependencyPath, "utf8"));
+    const foreignLock = readFileSync(fixture.lockPath, "utf8").replace(/torch==[^ ]+/u, "torch==2.11.0");
+    writeFileSync(fixture.lockPath, foreignLock);
+    expect(() => verify(fixture.directory, ...fixture.options)).toThrow(/resolved native dependency lock SHA-256/);
+    dependency.runtimeWheelLockSha256 = hash(foreignLock);
+    writeFileSync(fixture.dependencyPath, JSON.stringify(dependency));
+    approval.dependencies.runtimeWheelLockSha256 = hash(foreignLock);
+    approval.dependencies.dependencyReceiptSha256 = hash(readFileSync(fixture.dependencyPath));
+    writeFileSync(fixture.approvalPath, JSON.stringify(approval));
+    expect(() => verify(fixture.directory, ...fixture.options.slice(0, 3), hash(readFileSync(fixture.approvalPath))))
+      .toThrow(/exact checked-in native dependency closure/);
+  });
+
+  it.each([
+    ["not the same signed installation", (smoke: any) => { smoke.nsis.installerSignature = { ...smoke.nsis.installerSignature, signerThumbprint: "F".repeat(40) }; }, undefined, /same valid Authenticode signer/],
+    ["different frozen worker", (smoke: any) => { smoke.nsis.nativeWorker = { ...smoke.nsis.nativeWorker, pythonDllSha256: "0".repeat(64) }; }, undefined, /same sealed native runtime/],
+    ["unreviewed dependency closure", undefined, (approval: any) => { approval.dependencies.redistributionReviewed = false; }, /reviewed hash-locked native dependencies/],
+    ["candidate-only receipt", undefined, (approval: any) => { approval.format = "native-windows-arm64-desktop-candidate"; }, /stable native ARM64 promotion/],
+    ["different media runtime", undefined, (approval: any) => { approval.codecs.binarySha256 = "0".repeat(64); }, /pinned ARM64 codec/],
+    ["emulated CUDA binary", (smoke: any) => { smoke.nsis.miniCudaSidecar.manifest.architecture = "amd64"; }, undefined, /Mini CUDA sidecar evidence/],
+    ["GPU result changed", undefined, (approval: any) => { approval.cuda.cudaOutputSha256 = "0".repeat(64); }, /physical RTX Spark exactness and timing/],
+    ["GPU slower than CPU", undefined, (approval: any) => { approval.cuda.cudaMedianMs = 12; }, /physical RTX Spark exactness and timing/]
+  ] as const)("does not promote ARM64 with %s", (_name, editSmoke, editApproval, error) => {
+    const fixture = nativePromotionFixture(editSmoke, editApproval);
+    expect(() => verify(fixture.directory, ...fixture.options)).toThrow(error);
+    expect(existsSync(join(fixture.directory, "RELEASE-MANIFEST.json"))).toBe(false);
+  });
+
   it("rejects release evidence with a missing or foreign portable runtime commit", () => {
     for (const kind of ["zip", "nsis"] as const) {
       const directory = writeReleaseFixture();
@@ -736,7 +1002,7 @@ describe("stable release artifact gate", () => {
     );
     expect(workflow).toContain("commit: ${{ steps.release.outputs.commit }}");
     expect(workflow).toContain('echo "commit=$VERIFIED_COMMIT" >> "$GITHUB_OUTPUT"');
-    expect(workflow.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu)).toHaveLength(7);
+    expect(workflow.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu)).toHaveLength(8);
     expect(workflow).not.toContain("ref: ${{ needs.verify.outputs.tag }}");
     expect(workflow.match(/(?:SourceCommit|source-commit)/gu)?.length ?? 0).toBeGreaterThanOrEqual(5);
     expect(workflow).toContain("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}");

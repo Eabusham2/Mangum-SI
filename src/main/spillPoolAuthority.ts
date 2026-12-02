@@ -382,7 +382,8 @@ export class SpillPoolAuthority {
   }
 
   /** Call only with actual native-directory-dialog results and observed topology. */
-  async selected(directories: string[], topology: DeviceResourceTopology, brainId?: string): Promise<SpillPoolSelection> {
+  async selected(directories: string[], topology: DeviceResourceTopology, brainId?: string,
+    assertCurrent?: () => Promise<void>): Promise<SpillPoolSelection> {
     if (brainId !== undefined && !identifier(brainId)) throw new Error("Invalid spill owner.");
     const token = randomUUID();
     const pools: PoolRow[] = [];
@@ -403,6 +404,7 @@ export class SpillPoolAuthority {
         // Keep an existing verified rate when a fresh discovery did not probe.
         row = { ...row, physical_group: observed.memoryGroupId, rate: Math.floor(storageServiceBytesPerSecond(observed) ?? row.rate) };
       } else {
+        if (assertCurrent) await assertCurrent();
         const backingPath = await mkdtemp(join(path, ".omni-spill-"));
         try {
           await chmod(backingPath, 0o700);
@@ -410,11 +412,13 @@ export class SpillPoolAuthority {
           row = { pool_id: randomUUID(), path, backing_path: backingPath, device: String(root.dev), inode: String(root.ino),
             backing_device: String(backing.dev), backing_inode: String(backing.ino), physical_group: observed.memoryGroupId,
             rate: Math.floor(storageServiceBytesPerSecond(observed) ?? 0) };
+          if (assertCurrent) await assertCurrent();
           this.database.prepare("INSERT INTO drive_pools VALUES(?,?,?,?,?,?,?,?,?)").run(...Object.values(row));
         } catch (error) { await rmdir(backingPath).catch(() => undefined); throw error; }
       }
       pools.push(row);
     }
+    if (assertCurrent) await assertCurrent();
     this.transaction(() => {
       for (const row of pools) {
         this.database.prepare("UPDATE drive_pools SET physical_group=?,rate=? WHERE pool_id=?").run(row.physical_group, row.rate, row.pool_id);

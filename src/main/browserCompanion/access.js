@@ -8,7 +8,21 @@ const incompatible = () => new Error("Studio returned incompatible access settin
 const validPermission = (row) => row && id(row.toolId) && typeof row.label === "string" && levels.includes(row.level);
 const validPlugin = (row) => row && id(row.pluginId) && typeof row.label === "string" && typeof row.version === "string" &&
   hash(row.contentSha256) && typeof row.enabled === "boolean" && revision(row.revision);
+const validCredential = (row) => row && id(row.provider) && typeof row.label === "string" &&
+  typeof row.configured === "boolean" && Number.isSafeInteger(row.revision) && row.revision >= 0 &&
+  (row.canRemove === undefined || typeof row.canRemove === "boolean");
+const validAgentFamily = (row) => row && hash(row.policyRevision) && hash(row.configSha256) &&
+  typeof row.enabled === "boolean" && revision(row.maximum) && typeof row.branchOverrideEnabled === "boolean" &&
+  (row.canConfigure === undefined || typeof row.canConfigure === "boolean");
 const rows = (value, check) => Array.isArray(value) && value.every(check);
+const draftAvailable = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
+const validConnections = (value) => value && revision(value.revision) &&
+  rows(value.providers, row => row && id(row.provider) && typeof row.label === "string" && ["fixed", "public-https"].includes(row.endpointMode)) &&
+  rows(value.channels, row => row && ["assistant", "reviewer"].includes(row.channel) && value.providers.some(provider => provider.provider === row.provider) &&
+    typeof row.label === "string" && (row.endpoint === null || typeof row.endpoint === "string") && typeof row.model === "string" &&
+    typeof row.enabled === "boolean" && Number.isInteger(row.maxOutputTokens));
+const channelLabel = (channel) => channel === "assistant" ? "Assistant" : "Reviewer";
+const onOff = (value) => value ? "On" : "Off";
 
 function levelPicker(permission) {
   const select = make("select"), label = make("label", permission.label + " (" + permission.toolId + ") ");
@@ -32,17 +46,201 @@ export function createCompanionAccess({ get, post, context, operation, status })
     const result = await post(path(owner), change);
     if (!current(owner)) return;
     if (!validOwner(result, owner) || !["applied", "declined"].includes(result.state)) throw incompatible();
-    status(result.state === "applied" ? "Studio applied the approved access change." : "Studio declined the change or the review expired.");
+    const drafting = change.kind === "plugin-draft";
+    status(result.state === "declined" ? "Studio declined the change or the review expired." :
+      drafting ? "Studio saved the draft. No code was activated." : change.kind === "model-credential"
+        ? "Studio saved the provider key. No model was enabled." : change.kind === "model-credential-remove"
+          ? "Studio removed the provider key." : change.kind === "model-connection"
+          ? "Studio saved the model connection." : change.kind === "google-workspace-sign-in"
+            ? "Finish signing in in Studio’s browser. No sign-in details are sent here." : change.kind === "acceleration"
+            ? "Studio saved the Acceleration setting." : "Studio applied the approved access change.");
+    if (drafting && result.state === "declined") return; // Keep the draft in the editor.
     if (pluginId) await showPlugin(owner, pluginId);
     else await showAccess(owner);
+  }
+
+  function requestGoogleWorkspace(owner, { revision }) {
+    if (!current(owner) || !window.confirm("Ask Studio to open Google Workspace sign-in in its own browser? " +
+      "Signing in can replace the shared Google account on this Studio installation. Studio must approve the request first.")) return;
+    return operation(() => change(owner, { kind: "google-workspace-sign-in", revision, confirmed: true }));
+  }
+
+  function showDraft(owner, template, plugin) {
+    if (!current(owner)) return;
+    const editor = make("textarea"), label = make("label", "Plugin package JSON");
+    Object.assign(editor, { value: template, rows: 14, spellcheck: false, autocapitalize: "off", autocomplete: "off" });
+    editor.className = "companion-plugin-source";
+    label.append(editor);
+    const request = button("Request save in Studio", () => operation(() => change(owner,
+      { kind: "plugin-draft", source: editor.value, target: plugin ? identity(plugin) : null }, plugin?.pluginId)));
+    editor.oninput = () => { request.disabled = !editor.value.trim(); };
+    area.replaceChildren(make("legend", plugin ? "Draft a new version of " + plugin.label : "Draft a plugin"),
+      button("Back to access controls", () => operation(() => plugin ? showPlugin(owner, plugin.pluginId) : showAccess(owner))),
+      make("p", (plugin ? "Enter a new version number and supply the complete source; the installed source is not downloaded. " : "Edit the starter or paste a complete package. ") +
+        "Use small text packages without credentials. Larger packages, binary parsers, and trusted modules use Studio’s plugin maker. Studio reviews the full source before saving. Nothing is enabled."),
+      label, request);
+    editor.focus();
+  }
+
+  function showCredential(owner, provider) {
+    if (!current(owner)) return;
+    const input = make("input"), label = make("label", "API key");
+    Object.assign(input, { type: "password", maxLength: 8192, autocomplete: "off", spellcheck: false, autocapitalize: "off" });
+    label.append(input);
+    const submit = button("Request save in Studio", () => operation(async () => {
+      if (!current(owner) || !input.value.trim()) return;
+      const credential = input.value;
+      input.value = "";
+      submit.disabled = true;
+      await change(owner, { kind: "model-credential", provider: provider.provider, revision: provider.revision, credential });
+    }));
+    submit.disabled = true;
+    input.oninput = () => { submit.disabled = !input.value.trim(); };
+    area.replaceChildren(make("legend", provider.configured ? "Replace " + provider.label + " key" : "Save " + provider.label + " key"),
+      make("p", "Studio must approve this change. The existing key is never sent here, and saving does not enable a model."),
+      label, submit, ...(provider.configured && provider.canRemove ? [button("Request key removal in Studio", () => {
+        input.value = "";
+        return operation(() => change(owner, { kind: "model-credential-remove", provider: provider.provider, revision: provider.revision }));
+      })] : []), button("Back to access controls", () => {
+        input.value = ""; return operation(() => showAccess(owner));
+      }));
+    input.focus();
+  }
+
+  function showModelConnection(owner, settings, row) {
+    if (!current(owner)) return;
+    const field = (label, input) => { const wrapper = make("label", label); wrapper.append(input); return wrapper; };
+    const provider = make("select");
+    provider.setAttribute("aria-label", "Provider");
+    provider.replaceChildren(...settings.providers.map(item => new Option(item.label, item.provider)));
+    provider.value = row.provider;
+    const model = Object.assign(make("input"), { value: row.model, maxLength: 200, spellcheck: false });
+    const endpoint = Object.assign(make("input"), { type: "url", value: row.endpoint ?? "", maxLength: 2048 });
+    const endpointField = field("API base URL", endpoint);
+    const output = Object.assign(make("input"), { type: "number", min: "1", max: "65536", step: "1", value: String(row.maxOutputTokens) });
+    const enabled = Object.assign(make("input"), { type: "checkbox", checked: row.enabled });
+    const custom = () => settings.providers.find(item => item.provider === provider.value)?.endpointMode === "public-https";
+    const submit = button("Request save in Studio", () => operation(() => change(owner, {
+      kind: "model-connection", channel: row.channel, provider: provider.value, revision: settings.revision,
+      endpoint: custom() ? endpoint.value.trim() : null, model: model.value.trim(),
+      enabled: enabled.checked, maxOutputTokens: output.valueAsNumber
+    })));
+    const refresh = () => {
+      const changed = provider.value !== row.provider || custom() && endpoint.value.trim() !== row.endpoint;
+      endpointField.hidden = !custom();
+      enabled.disabled = changed;
+      if (changed) enabled.checked = false;
+      submit.disabled = !output.value || !output.validity.valid || custom() && (!endpoint.value || !endpoint.validity.valid) ||
+        enabled.checked && !model.value.trim();
+    };
+    for (const input of [provider, endpoint, model, enabled, output]) input.oninput = refresh;
+    refresh();
+    area.replaceChildren(make("legend", channelLabel(row.channel) + " model connection"),
+      make("p", "A new provider or URL starts disabled. Set local server addresses, sign-in, and RAM reservations in Studio."),
+      field("Provider", provider), endpointField, field("Model ID", model), field("Maximum output tokens", output),
+      field("Enabled", enabled), submit,
+      button("Back to access controls", () => operation(() => showAccess(owner))));
+  }
+
+  function reviewAgentFamily(owner, family, action, preview, choices = {}) {
+    if (!current(owner) || !window.confirm(preview + "\n\nStudio must approve this exact change.")) return;
+    return operation(() => change(owner, { kind: "agent-family-policy", action, confirmed: true,
+      policyRevision: family.policyRevision, configSha256: family.configSha256, ...choices }));
+  }
+
+  function showAgentFamily(owner, family) {
+    if (!current(owner)) return;
+    const check = (caption, checked) => {
+      const input = Object.assign(make("input"), { type: "checkbox", checked });
+      const label = Object.assign(make("label", caption), { className: "check" });
+      label.prepend(input);
+      return { input, label };
+    };
+    const enabled = check("Enable agent forking", family.enabled);
+    const override = check("Allow Best Work branch override", family.branchOverrideEnabled);
+    const maximum = Object.assign(make("input"), { type: "number", inputMode: "numeric", min: "1",
+      max: String(Number.MAX_SAFE_INTEGER), step: "1", value: String(family.maximum) });
+    const maximumLabel = make("label", "Maximum simultaneous subagents");
+    maximumLabel.append(maximum);
+    const limitError = make("p", "Enter a whole number from 1 to 9,007,199,254,740,991.");
+    limitError.setAttribute("role", "alert");
+    const validMaximum = () => /^\d+$/.test(maximum.value) && revision(maximum.valueAsNumber);
+    const pending = () => {
+      if (!validMaximum()) return;
+      const next = { enabled: enabled.input.checked, maximum: maximum.valueAsNumber, branchOverrideEnabled: override.input.checked };
+      if (next.enabled !== family.enabled || next.maximum !== family.maximum ||
+          next.branchOverrideEnabled !== family.branchOverrideEnabled) return next;
+    };
+    const submit = button("Request save in Studio", () => {
+      const next = pending();
+      if (!next) return;
+      const restrictive = family.enabled && (!next.enabled || next.maximum < family.maximum);
+      const preview = `Update this main brain’s entire agent family?\n\n` +
+        `Agent forking: ${onOff(family.enabled)} → ${onOff(next.enabled)}\n` +
+        `Maximum simultaneous subagents: ${family.maximum} → ${next.maximum}\n` +
+        `Best Work branch override: ${onOff(family.branchOverrideEnabled)} → ${onOff(next.branchOverrideEnabled)}\n\n` +
+        (restrictive ? "Studio may suspend child agents. " : "") +
+        "This does not submit a new task or bypass resource checks.";
+      return reviewAgentFamily(owner, family, "configure", preview, next);
+    });
+    const refresh = () => {
+      limitError.hidden = validMaximum();
+      maximum.setAttribute("aria-invalid", String(!limitError.hidden));
+      submit.disabled = !pending();
+    };
+    for (const input of [enabled.input, maximum, override.input]) input.oninput = refresh;
+    refresh();
+    area.replaceChildren(make("legend", "Edit agent family policy"),
+      button("Back to access controls", () => operation(() => showAccess(owner))),
+      make("p", "This limit applies to the entire agent family. The main brain is not counted."),
+      enabled.label, maximumLabel, limitError, override.label,
+      make("p", "When override is off, agents inherit the main brain’s Best Work setting. When allowed, the main brain may choose it per agent."),
+      submit);
+    enabled.input.focus();
+  }
+
+  function agentFamilyControls(owner, family) {
+    const panel = make("div");
+    panel.append(make("h3", "Agent family limits"), make("p", `Agent forking: ${onOff(family.enabled)}`),
+      make("p", `Maximum simultaneous subagents: ${family.maximum}`),
+      make("p", `Best Work branch override: ${onOff(family.branchOverrideEnabled)}`));
+    if (family.canConfigure === true) {
+      panel.append(button("Edit agent family policy", () => showAgentFamily(owner, family)));
+      return panel;
+    }
+    if (!family.enabled) return panel;
+
+    if (family.maximum > 1) {
+      const label = make("label", "New maximum simultaneous subagents");
+      const input = Object.assign(make("input"), { type: "number", inputMode: "numeric", min: "1", max: String(family.maximum - 1), step: "1" });
+      label.append(input);
+      const canLower = () => revision(input.valueAsNumber) && input.valueAsNumber < family.maximum;
+      const lower = button("Review lower agent limit", () => {
+        if (!canLower()) return;
+        const maximum = input.valueAsNumber;
+        return reviewAgentFamily(owner, family, "lower-limit", `Lower the maximum simultaneous subagents for this main brain’s entire agent family from ${family.maximum} to ${maximum}? ` +
+          "The main brain is not counted. Studio may suspend excess child agents.", { maximum });
+      });
+      lower.disabled = true;
+      input.oninput = () => { lower.disabled = !canLower(); };
+      panel.append(label, lower);
+    }
+    panel.append(button("Review disabling agent forking", () => reviewAgentFamily(owner, family, "disable",
+      "Disable agent forking for this main brain’s entire agent family? This prevents new subagents. Existing child agents may be suspended.")));
+    return panel;
   }
 
   async function showAccess(owner) {
     const reply = await get(path(owner));
     if (!current(owner)) return;
     if (!validOwner(reply, owner) || !revision(reply.policyRevision) || !rows(reply.permissions, validPermission) ||
-        !rows(reply.plugins, validPlugin)) throw incompatible();
+        !rows(reply.plugins, validPlugin) || reply.modelCredentials !== undefined && !rows(reply.modelCredentials, validCredential) ||
+        reply.modelConnections !== undefined && !validConnections(reply.modelConnections) ||
+        reply.googleWorkspaceSignIn !== undefined && !hash(reply.googleWorkspaceSignIn?.revision) ||
+        reply.agentFamily !== undefined && !validAgentFamily(reply.agentFamily) ||
+        reply.acceleration !== undefined && (!revision(reply.acceleration?.revision) || typeof reply.acceleration.enabled !== "boolean")) throw incompatible();
     const list = make("div"), plugins = make("div");
+    const credentials = reply.modelCredentials ?? [];
     for (const row of reply.permissions) {
       const field = make("div"), { label, select } = levelPicker(row);
       const request = button("Request change in Studio", () => operation(() => change(owner,
@@ -55,7 +253,18 @@ export function createCompanionAccess({ get, post, context, operation, status })
       () => operation(() => showPlugin(owner, row.pluginId))));
     if (!reply.plugins.length) plugins.append(make("p", "No installed plugins on this Studio host."));
     area.replaceChildren(make("legend", "Plugins and tool permissions"),
-      make("p", "Approve access changes in Studio. Installation, authoring and trusted native modules are managed in Studio."),
+      make("p", "Approve changes in Studio. Trusted native modules are managed in Studio."),
+      ...(reply.acceleration ? [make("h3", "Acceleration · " + (reply.acceleration.enabled ? "On" : "Off")),
+        button("Turn acceleration " + (reply.acceleration.enabled ? "off" : "on") + " in Studio", () =>
+          operation(() => change(owner, { kind: "acceleration", revision: reply.acceleration.revision, enabled: !reply.acceleration.enabled })))] : []),
+      ...(reply.agentFamily ? [agentFamilyControls(owner, reply.agentFamily)] : []),
+      ...(draftAvailable(reply.pluginDraftTemplate) ? [button("Draft a plugin", () => showDraft(owner, reply.pluginDraftTemplate))] : []),
+      ...(reply.modelConnections?.channels.length ? [make("h3", "Model connections"), ...reply.modelConnections.channels.map(row =>
+        button(channelLabel(row.channel) + " · " + row.label, () => showModelConnection(owner, reply.modelConnections, row)))] : []),
+      ...(reply.googleWorkspaceSignIn ? [make("h3", "Connected apps"),
+        button("Request Google Workspace sign-in in Studio", () => requestGoogleWorkspace(owner, reply.googleWorkspaceSignIn))] : []),
+      ...(credentials.length ? [make("h3", "Model provider keys"), ...credentials.map(row =>
+        button(row.label + (row.configured ? " · Replace key" : " · Save key"), () => showCredential(owner, row)))] : []),
       make("h3", "Installed plugins"), plugins, make("h3", "This brain’s tool permissions"), list);
     area.hidden = false;
   }
@@ -101,7 +310,9 @@ export function createCompanionAccess({ get, post, context, operation, status })
     unavailable.append(make("p", reply.canEnableGlobally ? "Enable the installed version before granting access." : "Grant access using Studio’s local native-module controls."));
     if (reply.instanceEnabled) unavailable.append(button("Request disable for this brain", () => requestInstance(false)));
     area.replaceChildren(make("legend", row.label + " · " + row.version), button("Back to access controls", () => operation(() => showAccess(owner))),
-      make("p", row.pluginId + " · " + row.contentSha256), make("h3", "Installation"), global, make("h3", "This brain"),
+      make("p", row.pluginId + " · " + row.contentSha256),
+      ...(draftAvailable(reply.pluginDraftTemplate) ? [button("Draft a new version", () => showDraft(owner, reply.pluginDraftTemplate, row))] : []),
+      make("h3", "Installation"), global, make("h3", "This brain"),
       row.enabled && reply.canEnableGlobally ? choices : unavailable);
   }
 

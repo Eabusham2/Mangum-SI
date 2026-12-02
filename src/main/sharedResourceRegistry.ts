@@ -9,6 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import { sqliteFilename } from "./sqliteFilename";
 import { isMiniCudaExecutionDevice, isMiniCudaPhysicalDevice } from "./miniConnectedCudaChat";
 import { isNativeIntelMiniMetalId } from "./miniConnectedMetalChat";
+import { decodeActiveMiniRegionalCudaProjectionCohort, decodeMiniRegionalProjection, miniRegionalProjectionMatchesDevice } from "./miniRegionalProjection";
+import { MINI_REGIONAL_PROJECTION_LIMIT, type MiniRegionalProjection } from "../shared/miniRegionalProjection";
 import { isMiniOptionalProjectionDeclaration } from "./miniOptionalProjection";
 import { isMiniVulkanProjectionDeclaration } from "./miniVulkanProjection";
 import { validManagedProcessBirth } from "./managedProcessIdentity";
@@ -54,6 +56,10 @@ export interface RuntimeDeviceDeclaration {
 export interface MiniChatDeviceGrant {
   /** Only the correlated stdio transport can pronounce one of these boundaries. */
   settle(outcome: "not-written" | "terminal" | "worker-closed"): boolean;
+}
+export interface MiniRegionalCudaGrantChoice {
+  readonly declaration: Readonly<RuntimeDeviceDeclaration>;
+  readonly scope: MiniRegionalProjection;
 }
 export type MiniMetalChatGrant = MiniChatDeviceGrant;
 export type MiniCudaChatGrant = MiniChatDeviceGrant;
@@ -653,7 +659,7 @@ export class SharedResourceRegistry {
   private readonly agentParentOutputEpochCarries = new WeakMap<HostReceiveEpochCarry, Map<AgentParentOutputScope, AgentParentOutputEpochCarry>>();
   private readonly agentScopeAdmissions = new WeakMap<AgentParentOutputScope, AgentScopeAdmission>();
   private readonly issuedRuntimeSelections = new Map<string, { selection: SharedRamSelection; row: ActiveRuntimeRamDeclaration; previous?: ActiveRuntimeRamDeclaration }>();
-  private readonly miniChatDeviceGrants = new Map<string, { ram: ActiveRuntimeRamDeclaration; device: ActiveRuntimeDeviceDeclaration }>();
+  private readonly miniChatDeviceGrants = new Map<string, { ram: ActiveRuntimeRamDeclaration; devices: readonly ActiveRuntimeDeviceDeclaration[] }>();
   private readonly pendingOutputRamReviews = new Set<ChatOutputRamReview>();
   private readonly hostResultStorageOwners = new WeakMap<ChatOutputReceiveSource, HostResultStorageLease>();
   private readonly hostResultStorageRetirements = new Set<HostResultStorageLease>();
@@ -712,6 +718,13 @@ export class SharedResourceRegistry {
           owner TEXT NOT NULL,device_id TEXT NOT NULL,execution_device TEXT NOT NULL,memory_group_id TEXT NOT NULL,
           ceiling INTEGER NOT NULL,shared_with_ram INTEGER NOT NULL,epoch INTEGER NOT NULL,pid INTEGER NOT NULL,
           session TEXT NOT NULL,selection_sha256 TEXT NOT NULL,PRIMARY KEY(owner,device_id)
+        );
+        CREATE TABLE IF NOT EXISTS mini_regional_projection_grants(
+          owner TEXT PRIMARY KEY,selection_sha256 TEXT NOT NULL,scope_sha256 TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mini_regional_cuda_projection_cohorts(
+          owner TEXT NOT NULL,selection_sha256 TEXT NOT NULL,cohort_sha256 TEXT NOT NULL,scope_sha256 TEXT NOT NULL,
+          PRIMARY KEY(owner,selection_sha256)
         );
         CREATE TABLE IF NOT EXISTS managed_process_sessions(
           session TEXT PRIMARY KEY,main_pid INTEGER NOT NULL,main_birth TEXT NOT NULL,
@@ -804,6 +817,8 @@ export class SharedResourceRegistry {
       devices.add(raw.deviceId); execution.add(raw.executionDevice);
       checked.push({ ...raw, ceilingBytes: Math.min(byteCount(raw.ceilingBytes), raw.sharedWithRam ? runtime.budget : Number.MAX_SAFE_INTEGER) });
     }
+    this.database.prepare("DELETE FROM mini_regional_projection_grants WHERE owner=?").run(runtime.owner);
+    this.database.prepare("DELETE FROM mini_regional_cuda_projection_cohorts WHERE owner=?").run(runtime.owner);
     this.database.prepare("DELETE FROM active_runtime_devices WHERE owner=?").run(runtime.owner);
     const insert = this.database.prepare("INSERT INTO active_runtime_devices VALUES(?,?,?,?,?,?,?,?,?,?)");
     for (const item of checked) {
@@ -832,17 +847,19 @@ export class SharedResourceRegistry {
 
   /** Exact dispatch-only device capacity, never a path to change CPU RAM or
    * actor identity. Existing ordinary epoch writers cannot supersede it. */
-  issueMiniMetalChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniMetalChatGrant {
+  issueMiniMetalChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>,
+    regionalScope?: MiniRegionalProjection): MiniMetalChatGrant {
     const group = declaration.sharedWithRam ? "ram:system" : "mps:0";
     const physical = declaration.deviceId === "mps:0" ? declaration.sharedWithRam === true : isNativeIntelMiniMetalId(declaration.deviceId);
     if (!selection.owner || !physical || declaration.executionDevice !== "mps" || declaration.memoryGroupId !== group ||
         !Number.isSafeInteger(declaration.ceilingBytes) || declaration.ceilingBytes < 1) {
       throw new Error("Connected Mini Metal Chat requires its reviewed physical Metal allocation.");
     }
-    return this.issueMiniChatDeviceGrant(selection, declaration, "Metal");
+    return this.issueMiniChatDeviceGrant(selection, declaration, "Metal", regionalScope);
   }
 
-  issueMiniCudaChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniCudaChatGrant {
+  issueMiniCudaChatGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>,
+    regionalScope?: MiniRegionalProjection): MiniCudaChatGrant {
     const shared = declaration.sharedWithRam === true;
     if (!selection.owner || !isMiniCudaPhysicalDevice(declaration.deviceId) || !isMiniCudaExecutionDevice(declaration.executionDevice) ||
         typeof declaration.sharedWithRam !== "boolean" || shared && process.platform !== "linux" &&
@@ -851,14 +868,15 @@ export class SharedResourceRegistry {
         !Number.isSafeInteger(declaration.ceilingBytes) || declaration.ceilingBytes < 1) {
       throw new Error("Connected Mini CUDA Chat requires its reviewed NVIDIA UUID, execution ordinal and physical memory group.");
     }
-    return this.issueMiniChatDeviceGrant(selection, declaration, "CUDA");
+    return this.issueMiniChatDeviceGrant(selection, declaration, "CUDA", regionalScope);
   }
 
   /** Borrow the original selection object; never turn a budget snapshot into an issued grant. */
-  issueMiniOptionalProjectionGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>): MiniChatDeviceGrant {
+  issueMiniOptionalProjectionGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>,
+    regionalScope?: MiniRegionalProjection): MiniChatDeviceGrant {
     if (!selection.owner || !(isMiniOptionalProjectionDeclaration(declaration) || isMiniVulkanProjectionDeclaration(declaration)))
       throw new Error("Mini Chat needs an exact measured accelerator allocation.");
-    return this.issueMiniChatDeviceGrant(selection, declaration, "Accelerator");
+    return this.issueMiniChatDeviceGrant(selection, declaration, "Accelerator", regionalScope);
   }
 
   currentMiniChatRamSelection(brainId: string, epoch: number): SharedRamSelection | undefined {
@@ -870,25 +888,70 @@ export class SharedResourceRegistry {
     return undefined;
   }
 
-  private issueMiniChatDeviceGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>, domain: "Metal" | "CUDA" | "Accelerator"): MiniChatDeviceGrant {
+  private issueMiniChatDeviceGrant(selection: SharedRamSelection, declaration: Readonly<RuntimeDeviceDeclaration>,
+    domain: "Metal" | "CUDA" | "Accelerator", regionalScope?: MiniRegionalProjection): MiniChatDeviceGrant {
+    const scope = regionalScope === undefined ? undefined : decodeMiniRegionalProjection(regionalScope);
+    if (scope && (!scope.regionIds.length || !miniRegionalProjectionMatchesDevice(scope, declaration)))
+      throw new Error("Connected Mini regional projection grant has another selected device or no routed regions.");
+    return this.issueMiniChatDeviceCohort(selection, [{ declaration, scope }], domain);
+  }
+
+  /** Separate Main-only path. Existing one-arena workers cannot consume a
+   * multi-device pin; callers must have a genuine cohort-capable consumer. */
+  issueMiniRegionalCudaChatCohort(selection: SharedRamSelection, values: readonly MiniRegionalCudaGrantChoice[]): MiniChatDeviceGrant {
+    if (!Array.isArray(values) || values.length < 1 || values.length > MINI_REGIONAL_PROJECTION_LIMIT)
+      throw new Error("Connected Mini CUDA placement needs a bounded dedicated-device cohort.");
+    const scopes = decodeActiveMiniRegionalCudaProjectionCohort(Array.from(values, value => value?.scope));
+    const ordinals = new Set<string>(), declarations = new Map<string, Readonly<RuntimeDeviceDeclaration>>();
+    for (const choice of values) {
+      const value = choice?.declaration;
+      if (!value) throw new Error("Connected Mini CUDA cohort needs its exact reviewed physical allocation.");
+      const declaration = Object.freeze({ ...value });
+      if (!isMiniCudaPhysicalDevice(declaration.deviceId) || !isMiniCudaExecutionDevice(declaration.executionDevice) ||
+          declaration.sharedWithRam !== false || declaration.memoryGroupId !== declaration.deviceId ||
+          !Number.isSafeInteger(declaration.ceilingBytes) || declaration.ceilingBytes <= 0 ||
+          choice.scope.deviceId !== declaration.deviceId)
+        throw new Error("Connected Mini CUDA cohort needs an exact dedicated physical UUID and its own accelerator allocation.");
+      if (declarations.has(declaration.deviceId) || ordinals.has(declaration.executionDevice))
+        throw new Error("Connected Mini CUDA cohort needs distinct physical GPUs and execution ordinals.");
+      declarations.set(declaration.deviceId, declaration); ordinals.add(declaration.executionDevice);
+    }
+    const checked = scopes.map(scope => ({ scope, declaration: declarations.get(scope.deviceId)! }));
+    return this.issueMiniChatDeviceCohort(selection, checked, "CUDA cohort", true);
+  }
+
+  private issueMiniChatDeviceCohort(selection: SharedRamSelection,
+    choices: readonly { declaration: Readonly<RuntimeDeviceDeclaration>; scope?: MiniRegionalProjection }[],
+    domain: string, regionalCuda = false): MiniChatDeviceGrant {
     const owner = selection.owner;
     if (!owner) throw new Error("Connected Mini projection Chat requires its actual selected CPU owner.");
     this.requireSynchronized();
     const pin = this.transaction(() => {
       const issued = this.issuedRuntimeSelections.get(owner), ram = this.runtimeRows().find(row => row.owner === owner);
       if (!ram || issued?.selection !== selection || ram.pid !== process.pid || ram.session !== this.session || ram.epoch !== selection.epoch ||
-          ram.budget !== selection.selectedBytes || declaration.sharedWithRam && declaration.ceilingBytes > ram.budget ||
+          ram.budget !== selection.selectedBytes || choices.some(({ declaration }) => declaration.sharedWithRam && declaration.ceilingBytes > ram.budget) ||
           this.deviceRows(owner).length || this.miniChatDeviceGrants.has(owner)) {
         throw new Error(`Connected Mini ${domain} Chat needs its current registry-issued CPU RAM selection.`);
       }
-      if (!declaration.sharedWithRam && this.database.prepare(`SELECT 1 FROM active_runtime_devices
-          WHERE lower(memory_group_id)=lower(?) AND ceiling>0 LIMIT 1`).get(declaration.memoryGroupId)) {
+      const occupied = this.database.prepare(`SELECT 1 FROM active_runtime_devices WHERE lower(memory_group_id)=lower(?) AND ceiling>0 LIMIT 1`);
+      const available = choices.filter(({ declaration }) => declaration.sharedWithRam || !occupied.get(declaration.memoryGroupId));
+      if (!available.length || !regionalCuda && available.length !== choices.length) {
         throw new Error(`Connected Mini ${domain} Chat cannot borrow a dedicated physical group already selected by another owner.`);
       }
-      this.publishDevices(ram, [declaration], true);
-      const device = this.deviceRows(owner)[0];
-      if (!device) throw new Error(`Connected Mini ${domain} Chat failed to retain its device row.`);
-      return { ram, device };
+      // The worker compares this exact active subset with the original Load scopes.
+      const cohortSha256 = regionalCuda ? createHash("sha256").update(JSON.stringify(available.map(choice => choice.scope))).digest("hex") : undefined;
+      this.publishDevices(ram, available.map(({ declaration }) => declaration), true);
+      const devices = this.deviceRows(owner);
+      if (devices.length !== available.length) throw new Error(`Connected Mini ${domain} Chat did not retain all admitted device records.`);
+      for (const { declaration, scope } of available) if (scope) {
+        const device = devices.find(row => row.device_id === declaration.deviceId);
+        if (!device) throw new Error(`Connected Mini ${domain} Chat lost its exact scoped device record.`);
+        const scopeSha256 = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+        if (cohortSha256) this.database.prepare("INSERT INTO mini_regional_cuda_projection_cohorts VALUES(?,?,?,?)")
+          .run(owner, device.selection_sha256, cohortSha256, scopeSha256);
+        else this.database.prepare("INSERT INTO mini_regional_projection_grants VALUES(?,?,?)").run(owner, device.selection_sha256, scopeSha256);
+      }
+      return { ram, devices };
     });
     this.miniChatDeviceGrants.set(owner, pin);
     let settled = false;
@@ -898,12 +961,16 @@ export class SharedResourceRegistry {
         throw new Error(`Connected Mini ${domain} retirement has another original runtime owner.`);
       }
       const retired = this.transaction(() => {
-        const { epoch, device_id: device, selection_sha256: sha } = pin.device;
-        if (outcome !== "worker-closed" && this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ultra_device_leases'").get() &&
-            this.database.prepare("SELECT 1 FROM ultra_device_leases WHERE owner=? AND device_id=? AND epoch=? AND selection_sha256=? LIMIT 1")
-              .get(owner, device, epoch, sha)) return false;
-        this.database.prepare("DELETE FROM active_runtime_devices WHERE owner=? AND device_id=? AND epoch=? AND pid=? AND session=? AND selection_sha256=?")
-          .run(owner, device, epoch, pin.device.pid, pin.device.session, sha);
+        if (outcome !== "worker-closed" && this.database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ultra_device_leases'").get()) {
+          const findLease = this.database.prepare("SELECT 1 FROM ultra_device_leases WHERE owner=? AND device_id=? AND epoch=? AND selection_sha256=? LIMIT 1");
+          if (pin.devices.some(row => findLease.get(owner, row.device_id, row.epoch, row.selection_sha256))) return false;
+        }
+        for (const { epoch, device_id: device, selection_sha256: sha, pid, session } of pin.devices) {
+          this.database.prepare("DELETE FROM active_runtime_devices WHERE owner=? AND device_id=? AND epoch=? AND pid=? AND session=? AND selection_sha256=?")
+            .run(owner, device, epoch, pid, session, sha);
+          this.database.prepare("DELETE FROM mini_regional_projection_grants WHERE owner=? AND selection_sha256=?").run(owner, sha);
+          this.database.prepare("DELETE FROM mini_regional_cuda_projection_cohorts WHERE owner=? AND selection_sha256=?").run(owner, sha);
+        }
         return true;
       });
       if (retired) { this.miniChatDeviceGrants.delete(owner); settled = true; }
@@ -3391,6 +3458,8 @@ export class SharedResourceRegistry {
       this.database.prepare("UPDATE owners SET ram=NULL WHERE owner IN (SELECT owner FROM active_runtime_ram)").run();
       this.database.prepare("DELETE FROM active_runtime_ram").run();
       this.database.prepare("DELETE FROM active_runtime_devices").run();
+      this.database.prepare("DELETE FROM mini_regional_projection_grants").run();
+      this.database.prepare("DELETE FROM mini_regional_cuda_projection_cohorts").run();
       this.database.prepare("DELETE FROM policy WHERE key IN ('ram','ram-shared-overhead','ram-physical-ceiling')").run();
     });
   }

@@ -1,6 +1,7 @@
 const samplePeriodMs = 32;
 const startupQuietMs = 192;
 const sustainedWindows = 5;
+const rearmQuietWindows = 3;
 
 export function browserAcousticEnvironment() {
   return { AudioContext: globalThis.AudioContext ?? globalThis.webkitAudioContext,
@@ -16,8 +17,8 @@ const echoVerified = track => {
   } catch { return false; }
 };
 
-// Samples remain in this local level detector. The normal speech recognizer is
-// opened only after playback stops; playback cannot become an uploaded turn.
+// Samples stay local; a qualified on-device recognizer may also read the
+// already echo-cancelled track during opt-in playback interruption.
 export function createAcousticBargeIn({ AudioContext, getUserMedia, now, startTimer }, onInterrupt, onUnavailable = () => {}) {
   let audio, source, analyser, silent, track, stopTimer, closed = false, starting = false;
 
@@ -59,15 +60,16 @@ export function createAcousticBargeIn({ AudioContext, getUserMedia, now, startTi
     } catch { close(); return false; }
   }
 
-  function arm() {
+  function arm(keepTrackForRecognition = false, waitForQuiet = false) {
     if (closed || !analyser || !track || !echoVerified(track)) return false;
     disarm(); track.enabled = true;
     const start = now(), samples = new Float32Array(analyser.fftSize);
-    let floor = 0.01, loud = 0, firstLoud = 0;
+    let floor = 0.01, loud = 0, firstLoud = 0, capturedSpeech = false, quiet = 0;
     stopTimer = startTimer(() => {
-      if (!track || track.readyState !== "live" || audio?.state !== "running") {
+      if (!track || !echoVerified(track) || audio?.state !== "running") {
         disarm(); onUnavailable(); return;
       }
+      if (capturedSpeech) return; // Keep checking the live route until recognition is retired.
       try { analyser.getFloatTimeDomainData(samples); }
       catch { disarm(); onUnavailable(); return; }
       let sum = 0, squares = 0;
@@ -75,14 +77,23 @@ export function createAcousticBargeIn({ AudioContext, getUserMedia, now, startTi
       const mean = sum / samples.length, rms = Math.sqrt(Math.max(0, squares / samples.length - mean * mean));
       const time = now();
       if (!Number.isFinite(rms) || time - start < startupQuietMs) { loud = 0; return; }
-      if (rms < Math.max(0.055, floor * 4)) { floor = 0.9 * floor + 0.1 * rms; loud = 0; return; }
+      if (rms < Math.max(0.055, floor * 4)) {
+        floor = 0.9 * floor + 0.1 * rms;
+        loud = 0;
+        if (waitForQuiet && ++quiet >= rearmQuietWindows) waitForQuiet = false;
+        return;
+      }
+      if (waitForQuiet) { quiet = 0; return; }
       if (loud++ === 0) firstLoud = time;
       if (loud >= sustainedWindows && time - firstLoud >= 115) {
-        disarm(); onInterrupt();
+        if (keepTrackForRecognition) capturedSpeech = true;
+        else disarm();
+        onInterrupt();
       }
     });
     return true;
   }
 
-  return { prepare, arm, disarm, close };
+  return { prepare, arm, disarm, close,
+    liveAudioTrack: () => !closed && track?.enabled && echoVerified(track) && audio?.state === "running" ? track : undefined };
 }

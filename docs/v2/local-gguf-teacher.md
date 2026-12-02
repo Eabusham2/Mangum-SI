@@ -40,6 +40,15 @@ Unknown geometry or insufficient overlap blocks Start rather than inventing
 values. Actual family RSS, metadata headroom and storage writes are guarded
 during execution. The initial implementation uses explicit CPU/no-offload
 flags; GPU acceleration has not been implemented in this local-teacher runner.
+With app Acceleration on, the next app-owned `llama-server` session may skip
+internal runtime timing collection (`--no-perf`) if the exact selected
+executable advertises that switch in its verified help. With Acceleration off,
+the next session uses non-polling CPU work waits (`--poll 0`) when the verified
+help documents that option. If an optional flag is unsupported, its arguments
+are left unchanged; console runners are unchanged in either setting. The model,
+device, generation settings and host elapsed-time receipt collection stay the
+same; timing fields in raw transport/logs may differ. Studio does not control
+an externally started Ollama or llama.cpp server. No teacher throughput is claimed.
 Timeout 0 means no wall-clock deadline, not an ETA or exemption from Stop.
 
 ## Structured route and exact output

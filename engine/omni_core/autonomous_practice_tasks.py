@@ -15,6 +15,8 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Context, Decimal, InvalidOperation, localcontext
 import hashlib
 import io
 import json
@@ -24,23 +26,62 @@ from pathlib import Path
 import random
 import re
 import stat
+import tomllib
 import uuid
 import weakref
+from xml.etree import ElementTree
 
 
-PRACTICE_FAMILIES = ("json-ledger", "csv-repair")
+LEGACY_PRACTICE_FAMILIES = ("json-ledger", "csv-repair")
+PRACTICE_FAMILIES = (*LEGACY_PRACTICE_FAMILIES, "markdown-brief")
 TASK_VERSION = 1
 _FORMAT = "omni-autonomous-practice-task"
 _OUTCOME = "omni-verified-practice-outcome"
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
-_NAME = re.compile(r"[a-z][a-z0-9_-]*\.(?:json|csv)\Z")
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,46}\.[a-z0-9]{1,12}\Z")
+_FOLDER = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+_RESERVED_FOLDER = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\Z")
+_OWNER_FAMILY = re.compile(r"owner-[a-z][a-z0-9-]{0,35}\Z")
+_XML_DECLARED_ENCODING = re.compile(r"""\ufeff?<\?xml[ \t\r\n]+[^?]*\bencoding[ \t\r\n]*=[ \t\r\n]*(['"])([^'"]+)\1""")
+_RULE_COMPARISONS = frozenset(("json-checks", "text-checks"))
+_OWNER_COMPARISONS = _RULE_COMPARISONS | {"json-value", "toml-value", "csv-row-multiset", "text-line-multiset", "xml-tree"}
+_TEXT_CHECK_FIELDS = {"contains": ("text",), "not-contains": ("text",), "contains-input": ("source",),
+    "ordered": ("texts",), "occurrences": ("text", "min", "max")}
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number": Decimal, "null": type(None)}
+_JSON_CHECK_FIELDS = {"exists": (), "missing": (), "equals": ("value",), "equals-input": ("source", "inputPath"), "type": ("type",),
+    "equals-input-reduction": ("source", "inputPath", "reduction", "itemPath"),
+    "number-between": ("min", "max"), "length-between": ("min", "max"), "unique": ()}
+_NOT_FOUND = object()
 _BLOCK = 65536
+_CHUNKED_OUTPUT_BYTES = 4096
+_OUTPUT_ARGUMENT_BYTES = 512
+_ACTION_KEYS = {"inspect": {"action"}, "list": {"action"}, "plan": {"action", "content"},
+    "read": {"action", "path"}, "write": {"action", "path", "content"},
+    "append": {"action", "path", "content"}, "copy": {"action", "path", "source"},
+    "remove": {"action", "path"}, "finish": {"action"}}
 _ISSUER = object()
 _ISSUED = weakref.WeakKeyDictionary()
 
 
 def _canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _private_workspace_path(name):
+    if type(name) is not str or len(name) > 128:
+        return False
+    parts = name.split("/")
+    return (len(parts) <= 3 and _NAME.fullmatch(parts[-1]) is not None
+            and (len(parts) == 1 or not _RESERVED_FOLDER.fullmatch(parts[-1].split(".", 1)[0]))
+            and all(_FOLDER.fullmatch(part) and not _RESERVED_FOLDER.fullmatch(part) for part in parts[:-1]))
+
+
+def _workspace_folders(names):
+    return {"/".join(parts[:i]) for name in names for parts in [name.split("/")] for i in range(1, len(parts))}
+
+
+def _windows_reparse(info):
+    return bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
 def _sha(value):
@@ -75,6 +116,345 @@ def _csv_rows(raw, header):
     if not rows or rows[0] != list(header) or any(len(row) != len(header) for row in rows[1:]):
         raise ValueError("CSV schema differs from the task contract")
     return rows[1:]
+
+
+def _json_value(value):
+    if type(value) is dict:
+        return "object", tuple((key, _json_value(item)) for key, item in sorted(value.items()))
+    if type(value) is list:
+        return "array", tuple(map(_json_value, value))
+    # Tag scalars: in Python, True compares equal to Decimal(1).
+    return type(value), value
+
+
+def _toml_value(value):
+    if type(value) is dict:
+        return "table", tuple((key, _toml_value(item)) for key, item in sorted(value.items()))
+    if type(value) is list:
+        return "array", tuple(map(_toml_value, value))
+    if type(value) in (date, datetime, time):
+        return type(value), value.isoformat()
+    if type(value) is Decimal and not value.is_finite():
+        raise ValueError("non-finite TOML value")
+    return type(value), value
+
+
+def _precise_json(text):
+    def reject_constant(_):
+        raise ValueError("non-finite JSON value")
+    return json.loads(text, object_pairs_hook=_json_object, parse_int=Decimal,
+                      parse_float=Decimal, parse_constant=reject_constant)
+
+
+def _bounded_json_index(value):
+    return type(value) is Decimal and 0 <= value <= 4096 and value == value.to_integral_value()
+
+
+def _json_path(path):
+    if (type(path) is not list or len(path) > 16
+            or any(not (type(key) is str and len(key) <= 128 and "\0" not in key or _bounded_json_index(key))
+                   for key in path)):
+        raise ValueError("Invalid JSON check path")
+    return tuple(key if type(key) is str else int(key) for key in path)
+
+
+def _json_at_path(value, path):
+    for key in path:
+        if type(value) is dict and type(key) is str:
+            value = value.get(key, _NOT_FOUND)
+        elif type(value) is list and type(key) is int and key < len(value):
+            value = value[key]
+        else:
+            return _NOT_FOUND
+    return value
+
+
+def _json_input_reduction(rows, reduction, item_path):
+    path = _json_path(item_path)
+    if type(rows) is not list or len(rows) > 512 or type(reduction) is not str or reduction not in {"count", "sum", "min", "max"}:
+        raise ValueError("JSON reduction needs a bounded input array and a named operation")
+    if reduction == "count":
+        if path:
+            raise ValueError("JSON count does not select a member field")
+        return Decimal(len(rows))
+    values = [_json_at_path(item, path) for item in rows]
+    for value in values:
+        if type(value) is not Decimal or not value.is_finite():
+            raise ValueError("JSON numeric reductions need exact numbers for every selected member")
+        parts = value.as_tuple()
+        if len(parts.digits) > 128 or abs(parts.exponent) > 128:
+            raise ValueError("JSON reduction numeric extent is too large")
+    if reduction == "sum":
+        # With at most 512 values, at most 128 digits each and exponents
+        # within +/-128, 400 digits preserve the entire exact aligned sum.
+        with localcontext(Context(prec=400, Emin=-512, Emax=512)):
+            return sum(values, Decimal(0))
+    if not values:
+        raise ValueError("JSON extrema require a nonempty input array")
+    return (min if reduction == "min" else max)(values)
+
+
+def _json_check_spec(text, inputs):
+    value = _precise_json(text)
+    if type(value) is not dict or set(value) != {"checks"} or type(value["checks"]) is not list or not 1 <= len(value["checks"]) <= 32:
+        raise ValueError("Expected one bounded JSON check list")
+    result, frozen_inputs = [], {}
+    for row in value["checks"]:
+        op = row.get("op") if type(row) is dict else None
+        if type(op) is not str or op not in _JSON_CHECK_FIELDS or set(row) != {"path", "op", *_JSON_CHECK_FIELDS[op]}:
+            raise ValueError("Invalid JSON check")
+        path = _json_path(row["path"])
+        extra = tuple(row[key] for key in _JSON_CHECK_FIELDS[op])
+        if op == "type" and (type(extra[0]) is not str or extra[0] not in _JSON_TYPES):
+            raise ValueError("Invalid JSON check type")
+        if op in ("number-between", "length-between") and (any(type(bound) is not Decimal for bound in extra)
+                or extra[0] > extra[1] or op == "length-between" and not all(map(_bounded_json_index, extra))):
+            raise ValueError("Invalid JSON check bounds")
+        if op in ("equals-input", "equals-input-reduction"):
+            name, input_path, *reduction = extra
+            if type(name) is not str or name not in inputs:
+                raise ValueError("JSON check may reference only an immutable declared input")
+            if name not in frozen_inputs:
+                frozen_inputs[name] = _precise_json(inputs[name].decode("utf-8"))
+            frozen_value = _json_at_path(frozen_inputs[name], _json_path(input_path))
+            if frozen_value is _NOT_FOUND:
+                raise ValueError("JSON check's declared input path does not exist")
+            if reduction:
+                frozen_value = _json_input_reduction(frozen_value, *reduction)
+            op, extra = "equals", (frozen_value,)
+        result.append((op, path, extra))
+    return tuple(result)
+
+
+def _json_checks_match(content, checks):
+    for op, path, args in checks:
+        value = _json_at_path(content, path)
+        if op == "missing":
+            if value is not _NOT_FOUND:
+                return False
+        elif value is _NOT_FOUND:
+            return False
+        elif op == "equals" and _json_value(value) != _json_value(args[0]):
+            return False
+        elif op == "type" and type(value) is not _JSON_TYPES[args[0]]:
+            return False
+        elif op == "number-between" and (type(value) is not Decimal or not args[0] <= value <= args[1]):
+            return False
+        elif op == "length-between" and (type(value) not in (dict, list, str) or not args[0] <= len(value) <= args[1]):
+            return False
+        elif op == "unique" and (type(value) is not list or len(set(map(_json_value, value))) != len(value)):
+            return False
+    return True
+
+
+def _text_literal(value):
+    if type(value) is not str or not value or "\0" in value or len(value.encode("utf-8")) > 384:
+        raise ValueError("Text checks require nonempty bounded UTF-8 literals")
+    return value.replace("\r\n", "\n")
+
+
+def _text_check_spec(raw, inputs):
+    value = _json(raw)
+    if type(value) is not dict or set(value) != {"checks"} or type(value["checks"]) is not list or not 1 <= len(value["checks"]) <= 32:
+        raise ValueError("Expected one bounded text check list")
+    result = []
+    for row in value["checks"]:
+        op = row.get("op") if type(row) is dict else None
+        if type(op) is not str or op not in _TEXT_CHECK_FIELDS or set(row) != {"op", *_TEXT_CHECK_FIELDS[op]}:
+            raise ValueError("Invalid text check")
+        if op == "contains-input":
+            source = row["source"]
+            if type(source) is not str or source not in inputs:
+                raise ValueError("Text check may reference only an immutable declared input")
+            args = (_text_literal(inputs[source].decode("utf-8").replace("\r\n", "\n").removesuffix("\n")),)
+            op = "contains"
+        elif op == "ordered":
+            texts = row["texts"]
+            if type(texts) is not list or not 2 <= len(texts) <= 16:
+                raise ValueError("Ordered text checks need two to sixteen literals")
+            args = tuple(_text_literal(text) for text in texts)
+        else:
+            args = (_text_literal(row["text"]),)
+            if op == "occurrences":
+                low, high = row["min"], row["max"]
+                if type(low) is not int or type(high) is not int or not 0 <= low <= high <= 512:
+                    raise ValueError("Invalid text check occurrence bounds")
+                args += (low, high)
+        result.append((op, args))
+    return tuple(result)
+
+
+def _text_checks_match(raw, checks):
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    for op, args in checks:
+        if op == "contains" and args[0] not in text or op == "not-contains" and args[0] in text:
+            return False
+        if op == "occurrences" and not args[1] <= text.count(args[0]) <= args[2]:
+            return False
+        if op == "ordered":
+            offset = 0
+            for literal in args:
+                position = text.find(literal, offset)
+                if position < 0:
+                    return False
+                offset = position + len(literal)
+    return True
+
+
+class _PracticeXmlTree(ElementTree.TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.source_values = []
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("Practice XML does not allow a document type")
+
+    def pi(self, target, text):
+        raise ValueError("Practice XML does not allow processing instructions")
+
+    def start_ns(self, prefix, uri):
+        self.source_values.extend((prefix, uri))
+
+    def comment(self, text):
+        self.source_values.extend((text, text.strip()))
+
+
+def _practice_xml(text):
+    # Workspace files are written as UTF-8. A parser given a Unicode string
+    # ignores the declaration, so check it before accepting the saved bytes.
+    declaration = _XML_DECLARED_ENCODING.match(text)
+    if declaration is not None and declaration[2].lower() != "utf-8":
+        raise ValueError("Practice XML must use UTF-8")
+    builder = _PracticeXmlTree()
+    root = ElementTree.fromstring(text, parser=ElementTree.XMLParser(target=builder))
+    return root, builder.source_values
+
+
+def _owner_output_value(mode, raw, inputs=None):
+    if mode == "bytes":
+        return raw
+    if mode == "text-checks":
+        return _text_check_spec(raw, inputs or {})
+    text = raw.decode("utf-8")
+    if mode == "json-value":
+        return _json_value(_precise_json(text))
+    if mode == "toml-value":
+        return _toml_value(tomllib.loads(text, parse_float=Decimal))
+    if mode == "xml-tree":
+        root, _ = _practice_xml(text)
+        # Expanded names and cardinality preserve the ordered tree without
+        # recursion. XML text and tail whitespace are part of the result.
+        return tuple((node.tag, tuple(sorted(node.attrib.items())), node.text or "", node.tail or "", len(node))
+                     for node in root.iter())
+    if mode == "json-checks":
+        return _json_check_spec(text, inputs or {})
+    if mode == "csv-row-multiset":
+        rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+        if not rows or not rows[0] or not all(rows[0]) or len(set(rows[0])) != len(rows[0]) or any(
+                len(row) != len(rows[0]) for row in rows[1:]):
+            raise ValueError("invalid CSV header or row extent")
+        return tuple(rows[0]), tuple(sorted(tuple(row) for row in rows[1:]))
+    if mode == "text-line-multiset":
+        # A final record terminator is not an extra line; multiple final
+        # newlines and all other text (including whitespace) remain data.
+        text = text.replace("\r\n", "\n")
+        return tuple(sorted(text.removesuffix("\n").split("\n"))) if text else ()
+    raise ValueError("unknown owner output comparison")
+
+
+_OWNER_PARSE_ERRORS = (ValueError, csv.Error, InvalidOperation, RecursionError, ElementTree.ParseError)
+
+
+def _required_value_bytes(value):
+    values = [value]
+    while values:
+        item = values.pop()
+        if type(item) is str:
+            # A JSON escape may decode to an unpaired surrogate. Do not let
+            # that field prevent fencing the other, valid decoded strings.
+            yield item.encode("utf-8", errors="surrogatepass")
+        elif type(item) in (int, Decimal):
+            yield str(item).encode("ascii")
+            if type(item) is Decimal and item.is_finite():
+                parts = item.as_tuple()
+                if len(parts.digits) <= 512 and abs(parts.exponent) <= 512:
+                    fixed = format(item, "f")
+                    if "." in fixed:
+                        fixed = fixed.rstrip("0").rstrip(".")
+                    yield ("0" if item.is_zero() else fixed).encode("ascii")
+        elif type(item) in (date, datetime, time):
+            yield item.isoformat().encode("ascii")
+        elif type(item) is list:
+            values.extend(item)
+        elif type(item) is dict:
+            values.extend(item.keys())
+            values.extend(item.values())
+
+
+def _structured_source_bytes(name, raw, mode=None):
+    """Check decoded values as well as the original bytes. Never execute a fixture."""
+    if mode == "json-checks":
+        mode = "json-value"
+    if mode not in ("json-value", "toml-value", "csv-row-multiset", "xml-tree"):
+        extension = name.rsplit(".", 1)[-1]
+        mode = {"json": "json-value", "toml": "toml-value", "csv": "csv-row-multiset", "xml": "xml-tree"}.get(extension)
+    if mode is None:
+        return
+    try:
+        text = raw.decode("utf-8")
+        if mode == "xml-tree":
+            root, extra = _practice_xml(text)
+            yield from (item.encode("utf-8") for item in extra if item)
+            for node in root.iter():
+                for name in (node.tag, *node.attrib):
+                    if name.startswith("{"):
+                        yield name.rsplit("}", 1)[1].encode("utf-8")
+                for item in (node.tag, node.text, node.tail, *node.attrib, *node.attrib.values()):
+                    if item:
+                        yield item.encode("utf-8")
+            return
+        if mode == "toml-value":
+            # Comments are ignored by the semantic verifier but retained
+            # verbatim. Include every possible full comment suffix, even
+            # when a quoted value or the comment itself contains '#'.
+            work = 0
+            for line in text.split("\n"):
+                for match in re.finditer("#", line):
+                    extent = len(line) - match.end()
+                    work += 1 + 4 * extent
+                    if work > 2 * 1024**2:
+                        raise RuntimeError("Practice could not finish the exact TOML comment source check")
+                    comment = line[match.end():].strip(" \t\r")
+                    if comment:
+                        yield comment.encode("utf-8")
+        if mode == "csv-row-multiset":
+            yield from _required_value_bytes(list(csv.reader(io.StringIO(text, newline=""), strict=True)))
+        else:
+            data = _precise_json(text) if mode == "json-value" else tomllib.loads(text, parse_float=Decimal)
+            yield from _required_value_bytes(data)
+    except _OWNER_PARSE_ERRORS:
+        # Malformed files still get the raw check and cannot pass their
+        # structured verifier. No partial parse can make an output successful.
+        return
+
+
+def _file_source_bytes(name, raw, mode=None, *, include_raw=True):
+    if include_raw:
+        yield raw
+    yield from _structured_source_bytes(name, raw, mode)
+
+
+def _owner_output_matches(mode, actual, expected, inputs=None):
+    if actual is None:
+        return False
+    try:
+        if mode == "json-checks":
+            return _json_checks_match(_precise_json(actual.decode("utf-8")), _owner_output_value(mode, expected, inputs))
+        if mode == "text-checks":
+            return _text_checks_match(actual, _owner_output_value(mode, expected, inputs))
+        return _owner_output_value(mode, actual) == _owner_output_value(mode, expected)
+    except _OWNER_PARSE_ERRORS:
+        return False
 
 
 def _integer(value):
@@ -142,6 +522,24 @@ def _csv_repair(seed):
         ("totals.csv", totals), ("summary.json", _canonical(summary)))
 
 
+def _markdown_brief(seed):
+    rng = random.Random(seed)
+    batch = f"BATCH-{rng.randrange(10**10):010d}"
+    done, next_item, blocked = (f"{name}-{rng.randrange(10**8):08d}" for name in ("review", "send", "access"))
+    internal = f"INTERNAL-{rng.randrange(10**10):010d}"
+    status = f"DONE: {done}\nNEXT: {next_item}\nBLOCKER: {blocked}\nINTERNAL: {internal}\n"
+    instruction = ("Read batch.txt and status.txt. Write handover.md with # Handover, the exact batch ID, then "
+        "## Done, ## Next, and ## Blockers in that order. Under each heading include the exact matching "
+        "status item once. Omit the INTERNAL item. Preserve the input files. Write the real handover.md, then finish.")
+    headings = ("\n## Done\n", "\n## Next\n", "\n## Blockers\n")
+    checks = [{"op": "contains-input", "source": "batch.txt"},
+        {"op": "ordered", "texts": ["# Handover\n", batch, headings[0], done, headings[1], next_item, headings[2], blocked]},
+        {"op": "not-contains", "text": internal},
+        *({"op": "occurrences", "text": item, "min": 1, "max": 1} for item in (*headings, done, next_item, blocked))]
+    return instruction, (("batch.txt", (batch + "\n").encode("ascii")), ("status.txt", status.encode("ascii"))), (), (
+        ("handover.md", _canonical({"checks": checks})),)
+
+
 @dataclass(frozen=True, repr=False)
 class PracticeTaskContract:
     family: str
@@ -151,6 +549,11 @@ class PracticeTaskContract:
     _inputs: tuple
     _initial_outputs: tuple
     _expected: tuple
+    _owner_case: bytes | None = None
+    _comparisons: tuple = ()
+    chunked_outputs: tuple = ()
+    absent_outputs: tuple = ()
+    copy_outputs: tuple = ()
 
     @property
     def input_files(self):
@@ -161,19 +564,32 @@ class PracticeTaskContract:
         return tuple(name for name, _ in self._expected)
 
     @property
+    def result_files(self):
+        return self.output_files + self.absent_outputs
+
+    @property
+    def workspace_files(self):
+        return self.input_files + self.result_files
+
+    @property
     def fixture_sha256(self):
         return _sha(_canonical([[name, _sha(raw)] for name, raw in self._inputs + self._initial_outputs]))
 
     @property
     def verifier_sha256(self):
         return _sha(_canonical({"version": TASK_VERSION, "family": self.family,
-            "expected": [[name, _sha(raw)] for name, raw in self._expected]}))
+            "expected": [[name, _sha(raw)] for name, raw in self._expected],
+            **({"copyOutputs": dict(self.copy_outputs)} if self.copy_outputs else {}),
+            **({"absentOutputs": list(self.absent_outputs)} if self.absent_outputs else {}),
+            **({"outputComparisons": dict(self._comparisons)} if self._comparisons else {})}))
 
     def _manifest(self):
         return {"format": _FORMAT, "version": TASK_VERSION, "family": self.family, "seed": self.seed,
                 "maxTurns": self.max_turns, "instruction": self.instruction,
                 "inputFiles": list(self.input_files), "outputFiles": list(self.output_files),
-                "fixtureSha256": self.fixture_sha256, "verifierSha256": self.verifier_sha256}
+                **({"absentOutputs": list(self.absent_outputs)} if self.absent_outputs else {}),
+                "fixtureSha256": self.fixture_sha256, "verifierSha256": self.verifier_sha256,
+                **({} if self._owner_case is None else {"ownerCase": _json(self._owner_case)})}
 
     @property
     def digest(self):
@@ -186,7 +602,50 @@ class PracticeTaskContract:
         value = self.manifest()
         # The seed and expected content are not part of the actor interface.
         del value["seed"]
+        if value.pop("ownerCase", None) is not None:
+            # Do not even expose an enumerable commitment to an owner's
+            # potentially short answers through the model's inspect route.
+            for key in ("fixtureSha256", "verifierSha256", "contractSha256"):
+                del value[key]
+        if self.copy_outputs:
+            value["copyOutputs"] = dict(self.copy_outputs)
+        if self.chunked_outputs:
+            value["chunkedOutputs"] = list(self.chunked_outputs)
         return value
+
+
+def owner_practice_hidden_rules(contract):
+    """Private policy documents are exact-hash sources, not learning text."""
+    modes = dict(contract._comparisons)
+    return (raw for name, raw in contract._expected if modes.get(name) in _RULE_COMPARISONS)
+
+
+def owner_practice_source_bytes(contract, *, include_hidden_rules=True):
+    """Yield fixture bytes and data required by the verifier."""
+    if type(contract) is not PracticeTaskContract or contract._owner_case is None:
+        raise ValueError("Expected an actual private owner practice contract")
+    yield contract.instruction.encode("utf-8")
+    inputs, modes = dict(contract._inputs), dict(contract._comparisons)
+    for name, raw in contract._inputs + contract._initial_outputs:
+        yield from _file_source_bytes(name, raw, modes.get(name))
+
+    for name, raw in contract._expected:
+        mode = modes.get(name)
+        if include_hidden_rules or mode not in _RULE_COMPARISONS:
+            yield raw
+        if mode == "text-checks":
+            for op, args in _text_check_spec(raw, inputs):
+                if op in ("contains", "ordered"):
+                    yield from (literal.encode("utf-8") for literal in args)
+                elif op == "occurrences" and args[1] > 0:
+                    yield args[0].encode("utf-8")
+        elif mode == "json-checks":
+            for op, _path, args in _json_check_spec(raw.decode("utf-8"), inputs):
+                if op == "equals":
+                    # Input references resolve to required values too.
+                    yield from _required_value_bytes(args[0])
+        else:
+            yield from _structured_source_bytes(name, raw, mode)
 
 
 def create_practice_contract(seed, family="json-ledger", max_turns=24):
@@ -196,14 +655,108 @@ def create_practice_contract(seed, family="json-ledger", max_turns=24):
         raise ValueError("Unknown independently verifiable practice family")
     if type(max_turns) is not int or not 1 <= max_turns <= (1 << 53) - 1:
         raise ValueError("Practice task turn budget must be a positive exact integer")
-    instruction, inputs, initial, expected = (_json_ledger if family == "json-ledger" else _csv_repair)(seed)
-    return PracticeTaskContract(family, seed, max_turns, instruction, inputs, initial, expected)
+    generator = {"json-ledger": _json_ledger, "csv-repair": _csv_repair, "markdown-brief": _markdown_brief}[family]
+    instruction, inputs, initial, expected = generator(seed)
+    comparisons = (("handover.md", "text-checks"),) if family == "markdown-brief" else ()
+    return PracticeTaskContract(family, seed, max_turns, instruction, inputs, initial, expected, _comparisons=comparisons)
+
+
+def create_owner_practice_contract(seed, family, case, max_turns=24):
+    if (type(seed) is not int or not 0 <= seed < 1 << 52 or type(family) is not str
+            or not _OWNER_FAMILY.fullmatch(family) or type(max_turns) is not int or max_turns != 24):
+        raise ValueError("Owner practice contract has an invalid identity or turn budget")
+    if (type(case) is not dict or not {"instruction", "inputs", "expectedOutputs"} <= set(case)
+            or set(case) - {"instruction", "inputs", "initialOutputs", "expectedOutputs", "outputComparisons", "chunkedOutputs", "absentOutputs", "copyOutputs"}):
+        raise ValueError("Owner practice cases accept only an instruction and private file data")
+
+    chunked = case.get("chunkedOutputs", [])
+    if (type(chunked) is not list or len(chunked) > 12 or any(type(name) is not str for name in chunked)
+            or len(set(chunked)) != len(chunked)):
+        raise ValueError("Owner practice chunked outputs must be distinct declared outputs")
+    absent = case.get("absentOutputs", [])
+    if (type(absent) is not list or len(absent) > 12 or any(not _private_workspace_path(name) for name in absent)
+            or len(set(absent)) != len(absent)):
+        raise ValueError("Owner practice absent outputs must be distinct private workspace filenames")
+    copies = case.get("copyOutputs", {})
+    if (type(copies) is not dict or len(copies) > 12
+            or any(not _private_workspace_path(name) or not _private_workspace_path(source) for name, source in copies.items())):
+        raise ValueError("Owner practice copies need exact private input/output paths")
+
+    def text(value, maximum):
+        if type(value) is not str or "\0" in value:
+            raise ValueError("Owner practice case content must be plain UTF-8 text")
+        raw = value.encode("utf-8")
+        if len(raw) > maximum:
+            raise ValueError("Owner practice case exceeds the admitted file/argument budget")
+        return raw
+
+    def files(key, maximum, required=False):
+        value = case.get(key, {})
+        if (type(value) is not dict or len(value) > 12 or required and not value
+                or any(not _private_workspace_path(name) for name in value)):
+            raise ValueError("Owner practice paths must be bounded private workspace filenames")
+        return tuple((name, text(value[name], _CHUNKED_OUTPUT_BYTES if key == "expectedOutputs" and
+                                 (name in chunked or comparisons.get(name) in _RULE_COMPARISONS)
+                                 else maximum)) for name in sorted(value))
+
+    text(case["instruction"], 2048)
+    if not case["instruction"].strip():
+        raise ValueError("Owner practice requires the complete public task instruction")
+    comparisons = case.get("outputComparisons", {})
+    if (type(comparisons) is not dict
+            or any(type(mode) is not str or mode not in _OWNER_COMPARISONS for mode in comparisons.values())):
+        raise ValueError("Owner practice output comparisons must specify known modes for declared outputs")
+    inputs, initial, expected = files("inputs", 2048), files("initialOutputs", 512), files("expectedOutputs", 384, not absent and not copies)
+    sources = {**dict(inputs), **{name: raw for name, raw in initial if name in absent}}
+    if (set(copies) & (set(dict(expected)) | set(chunked) | set(comparisons))
+            or any(source not in sources for source in copies.values())):
+        raise ValueError("Practice copies require exact declared input or obsolete files and distinct copy-only outputs")
+    expected = tuple(sorted((*expected, *((name, sources[source]) for name, source in copies.items()))))
+    if set(chunked) - set(dict(expected)):
+        raise ValueError("Owner practice chunked outputs must be distinct declared outputs")
+    if set(comparisons) - set(dict(expected)):
+        raise ValueError("Owner practice output comparisons must specify known modes for declared outputs")
+    expected_names, initial_names, absent_names = set(dict(expected)), set(dict(initial)), set(absent)
+    outputs = expected_names | absent_names
+    if (set(dict(inputs)) & outputs or initial_names - outputs or absent_names - initial_names
+            or expected_names & absent_names or len(outputs) > 12):
+        raise ValueError("Owner practice outputs cannot replace inputs or create undeclared files")
+    input_values = dict(inputs)
+    for name, raw in expected:
+        try:
+            _owner_output_value(comparisons.get(name, "bytes"), raw, input_values)
+        except _OWNER_PARSE_ERRORS as error:
+            raise ValueError("Owner practice expected output is invalid for its selected comparison") from error
+    initial_by_name = dict(initial)
+    if not absent and all(_owner_output_matches(comparisons.get(name, "bytes"), initial_by_name.get(name), raw, input_values) for name, raw in expected):
+        raise ValueError("Owner practice requires actual work; initial outputs already pass")
+    # Reject cases the existing write route could not possibly generate.
+    for name, raw in expected:
+        if name in chunked or name in copies or comparisons.get(name) in _RULE_COMPARISONS:
+            continue  # The hidden declaration is not an actor-written output.
+        if len(json.dumps({"path": name, "content": raw.decode("utf-8")}, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")) > _OUTPUT_ARGUMENT_BYTES:
+            raise ValueError("Owner practice expected output exceeds the native action budget")
+    return PracticeTaskContract(family, seed, max_turns, case["instruction"], inputs, initial, expected,
+                                _canonical(case), tuple(sorted(comparisons.items())), tuple(sorted(chunked)), tuple(sorted(absent)),
+                                tuple(sorted(copies.items())))
+
+
+def practice_contract_for_task(row):
+    if type(row) is not dict or set(row) not in ({"family", "seed", "contractSha256"}, {"family", "seed", "contractSha256", "ownerCase"}):
+        raise ValueError("Practice task omitted its exact frozen declaration")
+    contract = (create_owner_practice_contract(row["seed"], row["family"], row["ownerCase"])
+                if "ownerCase" in row else create_practice_contract(row["seed"], row["family"]))
+    if row["contractSha256"] != contract.digest:
+        raise ValueError("Practice task implementation or fixture changed")
+    return contract
 
 
 def restore_practice_contract(manifest):
     if type(manifest) is not dict:
         raise ValueError("Practice contract manifest must be an object")
-    contract = create_practice_contract(manifest.get("seed"), manifest.get("family"), manifest.get("maxTurns"))
+    contract = (create_owner_practice_contract(manifest.get("seed"), manifest.get("family"), manifest["ownerCase"], manifest.get("maxTurns"))
+                if "ownerCase" in manifest else create_practice_contract(manifest.get("seed"), manifest.get("family"), manifest.get("maxTurns")))
     if manifest != contract.manifest():
         raise ValueError("Practice contract differs from its fixed versioned generator/verifier")
     return contract
@@ -214,15 +767,65 @@ def practice_routes(contract):
     def route(action, properties):
         return {"toolId": "practice.workspace", "action": action, "inputSchema": {
             "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}
-    return (route("inspect", {}), route("list", {}), route("plan", {"content": {"type": "string"}}),
-            route("read", {"path": {"type": "string", "enum": list(contract.input_files + contract.output_files)}}),
-            route("write", {"path": {"type": "string", "enum": list(contract.output_files)}, "content": {"type": "string"}}))
+    routes = (route("inspect", {}), route("list", {}), route("plan", {"content": {"type": "string"}}),
+            route("read", {"path": {"type": "string", "enum": list(contract.workspace_files)}}))
+    writable = [name for name in contract.output_files if name not in dict(contract.copy_outputs)]
+    if writable:
+        routes += (route("write", {"path": {"type": "string", "enum": writable}, "content": {"type": "string"}}),)
+    if contract.copy_outputs:
+        routes += (route("copy", {"path": {"type": "string", "enum": [path for path, _ in contract.copy_outputs]},
+            "source": {"type": "string", "enum": sorted({source for _, source in contract.copy_outputs})}}),)
+    if contract.chunked_outputs:
+        routes += (route("append", {"path": {"type": "string", "enum": list(contract.chunked_outputs)},
+                                   "content": {"type": "string"}}),)
+    if contract.absent_outputs:
+        routes += (route("remove", {"path": {"type": "string", "enum": list(contract.absent_outputs)}}),)
+    return routes
+
+
+def _practice_action_kind(contract, action):
+    kind = action.get("action")
+    if (type(kind) is str and kind in _ACTION_KEYS and set(action) == _ACTION_KEYS[kind]
+            and all(type(value) is str for value in action.values())
+            and (kind != "append" or contract.chunked_outputs) and (kind != "remove" or contract.absent_outputs)
+            and (kind != "copy" or contract.copy_outputs)):
+        return kind
+    return None
+
+
+def _copy_observation(contract, action, raw):
+    path, source = action["path"], action["source"]
+    if dict(contract.copy_outputs).get(path) != source:
+        return {"ok": False, "error": "path-not-allowed"}
+    if raw is None:
+        return {"ok": False, "error": "file-not-found", "path": source}
+    if raw != dict(contract._expected)[path]:
+        raise ValueError("Practice copy source differs from its exact declared fixture")
+    return {"ok": True, "path": path, "source": source, "bytes": len(raw), "sha256": _sha(raw)}
+
+
+def _practice_output_update(contract, action, before=b""):
+    kind, name, text = action["action"], action["path"], action["content"]
+    destinations = contract.chunked_outputs if kind == "append" else contract.output_files
+    if name not in destinations or name in dict(contract.copy_outputs) or not _private_workspace_path(name):
+        return {"ok": False, "error": "path-not-allowed"}, None
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeError:
+        return {"ok": False, "error": "invalid-utf8"}, None
+    if name in contract.chunked_outputs:
+        arguments = json.dumps({"path": name, "content": text}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(arguments) > _OUTPUT_ARGUMENT_BYTES or len(before) + len(raw) > _CHUNKED_OUTPUT_BYTES:
+            return {"ok": False, "error": "output-budget"}, None
+    result = before + raw
+    return {"ok": True, "path": name, "bytes": len(result), "sha256": _sha(result)}, result
 
 
 def _require_contract(contract):
     if type(contract) is not PracticeTaskContract:
         raise ValueError("Practice requires a generated host-owned contract")
-    expected = create_practice_contract(contract.seed, contract.family, contract.max_turns)
+    expected = (create_owner_practice_contract(contract.seed, contract.family, _json(contract._owner_case), contract.max_turns)
+                if contract._owner_case is not None else create_practice_contract(contract.seed, contract.family, contract.max_turns))
     if contract != expected:
         raise ValueError("Practice contract or hidden verifier was modified")
 
@@ -232,26 +835,62 @@ def _signature(value):
 
 
 @contextmanager
-def _read_owned_bytes(path, policy):
+def _read_owned_bytes(path, policy, *, maximum_bytes=None, directory_fd=None):
     path = Path(path)
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or path.is_symlink():
+    def current():
+        return path.lstat() if directory_fd is None else os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+    before = current()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or path.is_symlink() or _windows_reparse(before):
         raise ValueError("Practice file is not an owned single-link regular file")
+    if maximum_bytes is not None and before.st_size > maximum_bytes:
+        raise ValueError("Practice task pack exceeds its maximum admitted size")
     with policy.reserve_ram(_BLOCK + before.st_size * 20, "Practice exact file read and decode"):
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path if directory_fd is None else path.name,
+                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
         with os.fdopen(fd, "rb") as handle:
             if _signature(before) != _signature(os.fstat(handle.fileno())):
                 raise ValueError("Practice file changed while opening")
             raw = handle.read(before.st_size + 1)
             if len(raw) != before.st_size or _signature(before) != _signature(os.fstat(handle.fileno())):
                 raise ValueError("Practice file changed during read")
-            if _signature(before) != _signature(path.lstat()):
+            if _signature(before) != _signature(current()):
                 raise ValueError("Practice file path changed during read")
             yield raw
 
 
-def _verifier_checks(contract, output_bytes):
+def _workspace_inventory(workspace, allowed):
+    """Enumerate only declared directories; an empty declared directory is optional after transfer."""
+    files, identities = set(), {}
+    permitted_folders = _workspace_folders(allowed)
+    pending = [""]
+    while pending:
+        folder = pending.pop()
+        path = workspace / folder
+        identities[path] = _regular_directory(path)
+        for child in path.iterdir():
+            name = folder + "/" + child.name if folder else child.name
+            if name in permitted_folders:
+                pending.append(name)
+            elif name in allowed:
+                files.add(name)
+            else:
+                raise ValueError("Practice workspace contains undeclared files or folders")
+        if _regular_directory(path) != identities[path]:
+            raise ValueError("Practice workspace directory changed during inventory")
+    return files, identities
+
+
+def _verifier_checks(contract, output_bytes, *, recorded_removals=None):
     """Fixed semantic checks, shared by live and independent saved verification."""
+    if contract._owner_case is not None or contract._comparisons:
+        comparisons = dict(contract._comparisons)
+        inputs = dict(contract._inputs)
+        checks = {(f"{comparisons[name]}-output:{name}" if name in comparisons else f"exact-output:{name}"):
+                _owner_output_matches(comparisons.get(name, "bytes"), output_bytes.get(name), raw, inputs)
+                for name, raw in contract._expected}
+        checks.update({f"absent-output:{name}": output_bytes.get(name) is None and
+            (recorded_removals is None or name in recorded_removals) for name in contract.absent_outputs})
+        return checks
     values, expected = {}, dict(contract._expected)
     for name in contract.output_files:
         raw = output_bytes.get(name)
@@ -361,7 +1000,7 @@ class PracticeAttempt:
     Unbound use is for task component checks; native learners must reject it.
     """
     def __init__(self, directory, contract, resource_policy, cancelled=None, *,
-                 policy_identity=None, decision_validator=None):
+                 policy_identity=None, decision_validator=None, source_guard=None):
         if type(self) is not PracticeAttempt:
             raise ValueError("Practice cannot replace the host-owned verifier through a subclass")
         _require_contract(contract)
@@ -372,12 +1011,16 @@ class PracticeAttempt:
         if policy_identity is not None and (type(policy_identity) is not str or not _HEX.fullmatch(policy_identity)
                                             or not callable(decision_validator)):
             raise ValueError("Practice policy identity/validator is invalid")
+        if source_guard is not None and not callable(source_guard):
+            raise ValueError("Practice source guard must be host-owned")
         self.contract, self.policy, self.cancelled = contract, resource_policy, cancelled
         self.policy_identity, self._decision_validator = policy_identity, decision_validator
+        self._source_guard = source_guard
         self.attempt_id = uuid.uuid4().hex
         self._closed, self._terminal, self._verification = False, False, None
         self._owned = ExitStack()
         self._steps, self._decisions, self._event_hashes = [], [], []
+        self._recorded_removals, self._removable_leases = set(), {}
         self._trajectory_sha = _sha(b"omni-practice-trajectory-v1")
         self._final_hashes, self._outcome_bytes = None, None
         directory = Path(directory).absolute()
@@ -389,10 +1032,17 @@ class PracticeAttempt:
         self.directory = parent / directory.name
         self.workspace = self.directory / "workspace"
         self._root_fd = self._workspace_fd = self._events_fd = None
+        self._workspace_dirs = {}
         _check(cancelled)
         contract_bytes = sum(len(raw) for _, raw in contract._inputs + contract._initial_outputs + contract._expected)
         self._owned.enter_context(self.policy.reserve_ram(_BLOCK + contract_bytes * 16, "Practice contract and independent oracle"))
         try:
+            if contract._owner_case is not None:
+                # The practice runner checks hidden rules by whole-document
+                # hash. Only their positive requirements can teach here.
+                self._guard_sources(owner_practice_source_bytes(contract, include_hidden_rules=False))
+            else:
+                self._guard_sources(raw for _, raw in contract._inputs + contract._initial_outputs + contract._expected)
             self.directory.mkdir(mode=0o700)
             self.workspace.mkdir(mode=0o700)
             (self.directory / "events").mkdir(mode=0o700)
@@ -402,22 +1052,60 @@ class PracticeAttempt:
             self._root_identity = self.directory.stat().st_dev, self.directory.stat().st_ino
             self._workspace_identity = self.workspace.stat().st_dev, self.workspace.stat().st_ino
             self._events_identity = (self.directory / "events").stat().st_dev, (self.directory / "events").stat().st_ino
+            folders = sorted(_workspace_folders(contract.workspace_files))
+            if folders:
+                self._owned.enter_context(self.policy.reserve_spill(4096 * len(folders), "Practice private folder metadata"))
+            for folder in folders:
+                path = self.workspace / folder
+                parent = folder.rpartition("/")[0]
+                parent_fd = self._workspace_fd if not parent else self._workspace_dirs[parent][1]
+                os.mkdir(path if parent_fd is None else path.name, mode=0o700, dir_fd=parent_fd)
+                fd = self._open_directory(path, parent_fd=parent_fd)
+                if fd is not None:
+                    self._owned.callback(os.close, fd)
+                identity = _regular_directory(path)
+                if fd is not None and (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != identity:
+                    raise ValueError("Practice private folder changed during creation")
+                self._workspace_dirs[folder] = (path, fd, identity)
             self._write_bytes(self.directory / "contract.json", self._root_fd, "contract.json", _canonical(contract.manifest()), replace=False)
             for name, raw in contract._inputs + contract._initial_outputs:
-                self._write_bytes(self.workspace / name, self._workspace_fd, name, raw, replace=False)
+                path, fd = self._workspace_slot(name)
+                lease = self._write_bytes(path, fd, path.name, raw, replace=False)
+                if name in contract.absent_outputs:
+                    self._removable_leases[name] = lease
         except BaseException:
             self.close()
             raise
 
+    def _guard_sources(self, raw_values):
+        if self._source_guard is not None:
+            self._source_guard(raw_values)
+
+    def _guard_file(self, name, raw, *, include_raw=True):
+        self._guard_sources(_file_source_bytes(name, raw, dict(self.contract._comparisons).get(name), include_raw=include_raw))
+
     @staticmethod
-    def _open_directory(path):
-        info = Path(path).lstat()
-        if not stat.S_ISDIR(info.st_mode) or Path(path).is_symlink():
-            raise ValueError("Practice directory must not be a symbolic link")
+    def _action_source_bytes(action):
+        pending = [action]
+        while pending:
+            value = pending.pop()
+            if type(value) is str:
+                yield value.encode("utf-8")
+            elif type(value) is dict:
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif type(value) is list:
+                pending.extend(value)
+
+    @staticmethod
+    def _open_directory(path, *, parent_fd=None):
+        path = Path(path)
+        identity = _regular_directory(path)
         if os.name == "nt":
             return None  # Python does not expose directory-relative POSIX IO here.
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-        if (info.st_dev, info.st_ino) != (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
+        fd = os.open(path if parent_fd is None else path.name,
+                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+        if identity != (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
             os.close(fd)
             raise ValueError("Practice directory changed during open")
         return fd
@@ -431,6 +1119,25 @@ class PracticeAttempt:
             info = path.lstat()
             if not stat.S_ISDIR(info.st_mode) or path.is_symlink() or (info.st_dev, info.st_ino) != identity:
                 raise ValueError("Practice directory identity changed")
+        self._require_workspace_folders()
+
+    def _require_workspace_folders(self):
+        for path, _fd, identity in self._workspace_dirs.values():
+            if _regular_directory(path) != identity:
+                raise ValueError("Practice workspace folder identity changed")
+
+    def _workspace_slot(self, name):
+        parent = name.rpartition("/")[0]
+        fd = self._workspace_fd if not parent else self._workspace_dirs[parent][1]
+        return self.workspace / name, None if self._closed else fd
+
+    @contextmanager
+    def _read_workspace_bytes(self, name, *, maximum_bytes=None):
+        self._require_workspace_folders()
+        path, fd = self._workspace_slot(name)
+        with _read_owned_bytes(path, self.policy, maximum_bytes=maximum_bytes, directory_fd=fd) as raw:
+            self._require_workspace_folders()
+            yield raw
 
     @contextmanager
     def _read_bytes(self, path):
@@ -449,7 +1156,7 @@ class PracticeAttempt:
             if replace:
                 try:
                     info = info_at()
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _windows_reparse(info):
                         raise ValueError("Practice refuses to replace an unowned/symbolic file")
                 except FileNotFoundError:
                     pass
@@ -483,19 +1190,44 @@ class PracticeAttempt:
                 except FileNotFoundError:
                     pass
             lease.release()
+        return lease
 
     @property
     def turn_count(self):
         return len(self._steps)
 
+    def _remove_output(self, name):
+        if name not in self.contract.absent_outputs:
+            return {"ok": False, "error": "path-not-allowed"}
+        self._live()
+        path, directory_fd = self._workspace_slot(name)
+        def info_at():
+            return os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False) if directory_fd is not None else path.lstat()
+        try:
+            before = info_at()
+        except FileNotFoundError:
+            return {"ok": False, "error": "file-not-found", "path": name}
+        if name not in self._removable_leases:
+            raise ValueError("Practice obsolete fixture was replaced after its recorded removal")
+        with self._read_workspace_bytes(name) as raw:
+            if raw != dict(self.contract._initial_outputs)[name]:
+                raise ValueError("Practice will remove only its exact obsolete fixture")
+        self._live()
+        if _signature(info_at()) != _signature(before):
+            raise ValueError("Practice obsolete fixture changed before removal")
+        os.unlink(path.name if directory_fd is not None else path, dir_fd=directory_fd)
+        if directory_fd is not None:
+            os.fsync(directory_fd)
+        self._removable_leases.pop(name).release()
+        return {"ok": True, "path": name, "removed": True}
+
     def _validate_workspace(self):
-        allowed = set(self.contract.input_files + self.contract.output_files)
-        observed = set(os.listdir(self.workspace))
-        if not observed <= allowed:
-            raise ValueError("Practice workspace contains undeclared files")
+        allowed = set(self.contract.workspace_files)
+        self._require_workspace_folders()
+        observed, _ = _workspace_inventory(self.workspace, allowed)
         hashes = {}
         for name in sorted(observed):
-            with self._read_bytes(self.workspace / name) as raw:
+            with self._read_workspace_bytes(name) as raw:
                 hashes[name] = _sha(raw)
         for name, raw in self.contract._inputs:
             if hashes.get(name) != _sha(raw):
@@ -512,6 +1244,15 @@ class PracticeAttempt:
             raise ValueError("Practice sampled action must have a host-issued JSON object envelope")
         estimate = _action_extent(action)
         with self.policy.reserve_ram(estimate, "Practice complete sampled action"):
+            # Fence raw strings even in rejected actions: their envelope
+            # would otherwise enter the durable attempt and replay journal.
+            self._guard_sources(self._action_source_bytes(action))
+            name, content = action.get("path"), action.get("content")
+            if (self._source_guard is not None and action.get("action") in ("write", "append")
+                    and _private_workspace_path(name) and type(content) is str):
+                # An otherwise invalid write is still retained as a
+                # decision. Check its decoded data before recording it too.
+                self._guard_file(name, content.encode("utf-8"), include_raw=False)
             raw_action = _canonical(action)
             action_sha = _sha(raw_action)
             decision_sha = None
@@ -525,47 +1266,71 @@ class PracticeAttempt:
                 decision_sha = binding["decisionSha256"]
             elif decision is not None:
                 raise ValueError("An unbound task cannot accept a native decision")
-            self._validate_workspace()
-            kind = action.get("action")
-            expected_keys = {"inspect": {"action"}, "list": {"action"}, "plan": {"action", "content"}, "read": {"action", "path"},
-                             "write": {"action", "path", "content"}, "finish": {"action"}}
-            if (type(kind) is not str or kind not in expected_keys or set(action) != expected_keys[kind]
-                    or any(type(value) is not str for value in action.values())):
+            observed = self._validate_workspace()
+            kind = _practice_action_kind(self.contract, action)
+            if kind is None:
                 observation = {"ok": False, "error": "invalid-action"}
             elif kind == "inspect":
                 observation = {"ok": True, "task": self.contract.public()}
             elif kind == "list":
-                observation = {"ok": True, "files": sorted(os.listdir(self.workspace))}
+                observation = {"ok": True, "files": sorted(observed)}
             elif kind == "plan":
                 observation = {"ok": True, "plan": action["content"]}
             elif kind == "read":
                 name = action["path"]
-                if name not in self.contract.input_files + self.contract.output_files or _NAME.fullmatch(name) is None:
+                if name not in self.contract.workspace_files:
                     observation = {"ok": False, "error": "path-not-allowed"}
                 else:
                     try:
-                        with self._read_bytes(self.workspace / name) as raw:
+                        with self._read_workspace_bytes(name) as raw:
+                            self._guard_file(name, raw)
                             self._owned.enter_context(self.policy.reserve_ram(_BLOCK + len(raw) * 16,
                                 "Practice returned observation custody"))
                             observation = {"ok": True, "path": name, "content": raw.decode("utf-8"), "sha256": _sha(raw)}
                     except FileNotFoundError:
                         observation = {"ok": False, "error": "file-not-found", "path": name}
-            elif kind == "write":
+            elif kind in ("write", "append"):
                 name = action["path"]
-                if name not in self.contract.output_files or _NAME.fullmatch(name) is None:
-                    observation = {"ok": False, "error": "path-not-allowed"}
+                before = b""
+                with ExitStack() as output:
+                    if kind == "append" and name in self.contract.chunked_outputs:
+                        output.enter_context(self.policy.reserve_ram(_BLOCK + _CHUNKED_OUTPUT_BYTES * 20,
+                            "Practice assembled private output"))
+                        try:
+                            before = output.enter_context(self._read_workspace_bytes(name, maximum_bytes=_CHUNKED_OUTPUT_BYTES))
+                        except FileNotFoundError:
+                            pass
+                    observation, raw = _practice_output_update(self.contract, action, before)
+                    if raw is not None:
+                        if kind == "append":
+                            # Even individually allowed fragments can reconstruct a fenced source.
+                            self._guard_file(name, raw)
+                        path, fd = self._workspace_slot(name)
+                        self._write_bytes(path, fd, path.name, raw, replace=True)
+            elif kind == "copy":
+                name, source = action["path"], action["source"]
+                if dict(self.contract.copy_outputs).get(name) != source:
+                    observation = _copy_observation(self.contract, action, None)
                 else:
-                    try:
-                        raw = action["content"].encode("utf-8")
-                    except UnicodeError:
-                        observation = {"ok": False, "error": "invalid-utf8"}
-                    else:
-                        self._write_bytes(self.workspace / name, self._workspace_fd, name, raw, replace=True)
-                        observation = {"ok": True, "path": name, "bytes": len(raw), "sha256": _sha(raw)}
+                    with ExitStack() as copy:
+                        try:
+                            raw = copy.enter_context(self._read_workspace_bytes(source, maximum_bytes=2048))
+                        except FileNotFoundError:
+                            observation = _copy_observation(self.contract, action, None)
+                        else:
+                            self._guard_file(source, raw)
+                            self._guard_file(name, raw)
+                            observation = _copy_observation(self.contract, action, raw)
+                            path, fd = self._workspace_slot(name)
+                            self._write_bytes(path, fd, path.name, raw, replace=True)
+            elif kind == "remove":
+                observation = self._remove_output(action["path"])
             else:
                 checks = self._evaluate()
                 observation = _terminal_observation(checks, "actor-finish")
             self._record_step(raw_action, action_sha, decision_sha, observation)
+            if kind == "remove" and observation["ok"]:
+                self._recorded_removals.add(action["path"])
             if observation.get("terminal"):
                 self._publish_outcome(observation)
             return observation
@@ -593,12 +1358,15 @@ class PracticeAttempt:
         self._validate_workspace()
         with ExitStack() as owned:
             values = {}
-            for name in self.contract.output_files:
+            for name in self.contract.result_files:
                 try:
-                    values[name] = owned.enter_context(self._read_bytes(self.workspace / name))
+                    values[name] = owned.enter_context(self._read_workspace_bytes(name))
                 except FileNotFoundError:
                     values[name] = None
-            return _verifier_checks(self.contract, values)
+            modes = dict(self.contract._comparisons)
+            self._guard_sources(value for name, raw in values.items() if raw is not None
+                                for value in _file_source_bytes(name, raw, modes.get(name)))
+            return _verifier_checks(self.contract, values, recorded_removals=self._recorded_removals)
 
     def finish_for_budget(self):
         self._live()
@@ -625,7 +1393,7 @@ class PracticeAttempt:
         if observation != _terminal_observation(PracticeAttempt._evaluate(self), reason):
             raise ValueError("Practice terminal outcome differs from independent file verification")
         hashes = self._validate_workspace()
-        output_hashes = {name: hashes.get(name) for name in self.contract.output_files}
+        output_hashes = {name: hashes.get(name) for name in self.contract.result_files}
         payload = {"format": _OUTCOME, "version": 1, "attemptId": self.attempt_id, "family": self.contract.family,
                    "contractSha256": self.contract.digest, "fixtureSha256": self.contract.fixture_sha256,
                    "verifierSha256": self.contract.verifier_sha256, "trajectorySha256": self._trajectory_sha,
@@ -663,7 +1431,7 @@ class PracticeAttempt:
         if self._validate_workspace() != self._final_hashes:
             raise ValueError("Practice final file state changed after verification")
         payload = _json(self._outcome_bytes)
-        if ({name: self._final_hashes.get(name) for name in self.contract.output_files} != payload["outputFiles"]
+        if ({name: self._final_hashes.get(name) for name in self.contract.result_files} != payload["outputFiles"]
                 or list(self._steps) != payload["steps"] or list(self._decisions) != payload["decisionSha256s"]):
             raise ValueError("Practice final evidence binding changed")
         if set(os.listdir(self.directory / "events")) != {name for name, _ in self._event_hashes}:
@@ -703,13 +1471,10 @@ class PracticeAttempt:
 
 def _replay_observation(contract, state, action):
     """Pure data-protocol replay; never executes programs or solves the task."""
-    expected_keys = {"inspect": {"action"}, "list": {"action"}, "plan": {"action", "content"},
-                     "read": {"action", "path"}, "write": {"action", "path", "content"}, "finish": {"action"}}
     if type(action) is not dict:
         raise ValueError("Saved practice action lost its JSON envelope")
-    kind = action.get("action")
-    if (type(kind) is not str or kind not in expected_keys or set(action) != expected_keys[kind]
-            or any(type(value) is not str for value in action.values())):
+    kind = _practice_action_kind(contract, action)
+    if kind is None:
         return {"ok": False, "error": "invalid-action"}
     if kind == "inspect":
         return {"ok": True, "task": contract.public()}
@@ -719,27 +1484,37 @@ def _replay_observation(contract, state, action):
         return {"ok": True, "plan": action["content"]}
     if kind == "read":
         name = action["path"]
-        if name not in contract.input_files + contract.output_files or _NAME.fullmatch(name) is None:
+        if name not in contract.workspace_files:
             return {"ok": False, "error": "path-not-allowed"}
         if name not in state:
             return {"ok": False, "error": "file-not-found", "path": name}
         return {"ok": True, "path": name, "content": state[name].decode("utf-8"), "sha256": _sha(state[name])}
-    if kind == "write":
+    if kind in ("write", "append"):
         name = action["path"]
-        if name not in contract.output_files or _NAME.fullmatch(name) is None:
+        observation, raw = _practice_output_update(contract, action, state.get(name, b"") if kind == "append" else b"")
+        if raw is not None:
+            state[name] = raw
+        return observation
+    if kind == "copy":
+        raw = state.get(action["source"])
+        observation = _copy_observation(contract, action, raw)
+        if observation["ok"]:
+            state[action["path"]] = raw
+        return observation
+    if kind == "remove":
+        name = action["path"]
+        if name not in contract.absent_outputs:
             return {"ok": False, "error": "path-not-allowed"}
-        try:
-            raw = action["content"].encode("utf-8")
-        except UnicodeError:
-            return {"ok": False, "error": "invalid-utf8"}
-        state[name] = raw
-        return {"ok": True, "path": name, "bytes": len(raw), "sha256": _sha(raw)}
+        if name not in state:
+            return {"ok": False, "error": "file-not-found", "path": name}
+        del state[name]
+        return {"ok": True, "path": name, "removed": True}
     return _terminal_observation(_verifier_checks(contract, state), "actor-finish")
 
 
 def _regular_directory(path):
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or path.is_symlink():
+    if not stat.S_ISDIR(info.st_mode) or path.is_symlink() or _windows_reparse(info):
         raise ValueError("Saved practice evidence traverses a symbolic/non-directory path")
     return info.st_dev, info.st_ino
 
@@ -756,8 +1531,14 @@ def verify_saved_attempt(directory, contract, expected_receipt, resource_policy,
     if not callable(getattr(resource_policy, "reserve_ram", None)):
         raise ValueError("Saved practice verification needs the selected RCC policy")
     root = Path(directory).absolute()
-    identities = [(path, _regular_directory(path)) for path in (root, root / "workspace", root / "events")]
-    if set(os.listdir(root)) != {"workspace", "events", "contract.json", "outcome.json"}:
+    identities = [(path, _regular_directory(path)) for path in (root, root / "events")]
+    inventory = set(os.listdir(root))
+    has_workspace = "workspace" in inventory
+    required = {"events", "contract.json", "outcome.json"}
+    if has_workspace:
+        identities.append((root / "workspace", _regular_directory(root / "workspace")))
+        required.add("workspace")
+    if inventory != required or not (has_workspace or contract.absent_outputs):
         raise ValueError("Saved practice evidence inventory is incomplete or has unknown files")
     with ExitStack() as owned:
         with _read_owned_bytes(root / "contract.json", resource_policy) as raw:
@@ -831,19 +1612,38 @@ def verify_saved_attempt(directory, contract, expected_receipt, resource_policy,
                 or any(_canonical(receipt[key]) != _canonical(terminal[key]) for key in (
                     "strictSuccess", "terminalReason", "passedChecks", "totalChecks", "checks"))):
             raise ValueError("Saved practice reward does not equal independent task verification")
-        if set(os.listdir(root / "workspace")) != set(state):
+        # File-only archives can omit a directory that the exact action replay
+        # proves empty. Missing outputs or inputs never count as this case.
+        saved_workspace = root / "workspace"
+        observed, folder_ids = _workspace_inventory(saved_workspace, set(contract.workspace_files)) if has_workspace else (set(), {})
+        if observed != set(state):
             raise ValueError("Saved practice final files differ from the actual action sequence")
+        identities.extend(folder_ids.items())
+        folder_fds = {}
+        for path, identity in sorted(folder_ids.items(), key=lambda item: len(item[0].parts)):
+            fd = PracticeAttempt._open_directory(path, parent_fd=folder_fds.get(path.parent))
+            if fd is not None:
+                owned.callback(os.close, fd)
+                current = os.fstat(fd)
+                if (current.st_dev, current.st_ino) != identity:
+                    raise ValueError("Saved practice workspace folder changed before verification")
+            folder_fds[path] = fd
         output_hashes = {}
         for name, expected_raw in state.items():
             _check(cancelled)
-            with _read_owned_bytes(root / "workspace" / name, resource_policy) as raw:
+            path = saved_workspace / name
+            with _read_owned_bytes(path, resource_policy, directory_fd=folder_fds[path.parent]) as raw:
                 if raw != expected_raw:
                     raise ValueError("Saved practice final file was not produced by its recorded actions")
-                if name in contract.output_files:
+                if name in contract.result_files:
                     output_hashes[name] = _sha(raw)
-        output_hashes = {name: output_hashes.get(name) for name in contract.output_files}
+        output_hashes = {name: output_hashes.get(name) for name in contract.result_files}
         if output_hashes != receipt["outputFiles"] or _sha(_canonical(output_hashes)) != receipt["outputSha256"]:
             raise ValueError("Saved practice final output identity changed")
+        if set(os.listdir(root)) != inventory:
+            raise ValueError("Saved practice evidence inventory changed during verification")
+        if has_workspace and _workspace_inventory(saved_workspace, set(contract.workspace_files)) != (observed, folder_ids):
+            raise ValueError("Saved practice file inventory changed during verification")
         for path, identity in identities:
             if _regular_directory(path) != identity:
                 raise ValueError("Saved practice directory changed during verification")
@@ -866,10 +1666,8 @@ def verify_persisted_practice_attempt(candidate_directory, relative_attempt_path
         _regular_directory(selected)
     if type(expected_contract_row) is not dict:
         raise ValueError("Saved practice needs its protected task declaration")
-    if set(expected_contract_row) == {"family", "seed", "contractSha256"}:
-        contract = create_practice_contract(expected_contract_row["seed"], expected_contract_row["family"])
-        if contract.digest != expected_contract_row["contractSha256"]:
-            raise ValueError("Saved practice task declaration changed")
+    if "maxTurns" not in expected_contract_row:
+        contract = practice_contract_for_task(expected_contract_row)
     else:
         contract = restore_practice_contract(expected_contract_row)
     if (type(expected_receipt) is dict and ("attemptPath" in expected_receipt and expected_receipt["attemptPath"] != relative_attempt_path
