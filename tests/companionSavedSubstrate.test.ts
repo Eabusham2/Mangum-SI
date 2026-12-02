@@ -263,6 +263,21 @@ it("browses exact saved assembly members and their synapses without exposing pri
         await page.getByRole("button", { name: "Pair", exact: true }).click();
         await page.getByRole("status").filter({ hasText: "Connected to Studio." }).waitFor();
         await page.locator("summary").filter({ hasText: "Recovery points and Brain Map" }).click();
+        await page.getByRole("button", { name: "Read saved Brain Map", exact: true }).click();
+        const topology = page.getByRole("group", { name: "Saved region graph", exact: true });
+        const savedRegion = topology.getByRole("button", { name: "Saved visual region", exact: true });
+        await savedRegion.waitFor();
+        const topologyReads = calls.length;
+        expect(await topology.getByRole("button", { name: "2D", exact: true }).getAttribute("aria-pressed", { timeout: 800 })).toBe("true");
+        await topology.getByRole("button", { name: "3D", exact: true }).click();
+        const origin = await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop]);
+        await topology.getByRole("button", { name: "Rotate graph right", exact: true }).click();
+        expect(await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop])).not.toEqual(origin);
+        await topology.getByRole("button", { name: "Reset graph view", exact: true }).click();
+        expect(await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop])).toEqual(origin);
+        expect(calls).toHaveLength(topologyReads);
+        await topology.getByRole("button", { name: "2D", exact: true }).click();
+        expect(await topology.getByRole("button", { name: "2D", exact: true }).getAttribute("aria-pressed")).toBe("true");
         await page.getByRole("button", { name: "Inspect saved assemblies" }).click();
         const open = (text: string) => page.locator("#map-records li").filter({ hasText: text })
           .getByRole("button", { name: "Open", exact: true }).click();
@@ -286,7 +301,13 @@ it("browses exact saved assembly members and their synapses without exposing pri
         await page.locator("#map-records").getByText("Stored alpha", { exact: false }).waitFor();
         await page.getByRole("button", { name: "Read combined Brain Map", exact: true }).click();
         const combined = page.getByRole("group", { name: "Combined saved Brain Map" });
-        await combined.getByRole("button", { name: "semantic", exact: true }).click();
+        const endpoint = combined.getByRole("button", { name: "semantic", exact: true });
+        await endpoint.click();
+        const combinedReads = calls.length;
+        await combined.getByRole("button", { name: "3D", exact: true }).click();
+        await combined.getByRole("button", { name: "Rotate graph up", exact: true }).click();
+        expect(await endpoint.getAttribute("aria-pressed")).toBe("true");
+        expect(calls).toHaveLength(combinedReads);
         const openCombinedPathway = combined.getByRole("button", { name: "Open pathway: Language route", exact: true });
         changeSnapshot = true;
         await openCombinedPathway.click();

@@ -511,6 +511,58 @@ class PracticeTaskTests(unittest.TestCase):
             with self.subTest(input=invalid), self.assertRaisesRegex(ValueError, "expected output"):
                 M.create_owner_practice_contract(152, "owner-summary", {**case, "inputs": {"inventory.json": invalid}})
 
+    def test_owner_jsonl_multiset_verifies_records_and_preserves_duplicate_counts(self):
+        name = "events.jsonl"
+        contract = M.create_owner_practice_contract(153, "owner-log-cleanup", {
+            "instruction": "Normalize the event records.", "inputs": {},
+            "expectedOutputs": {name: '{"id":"seen","n":2}\n{"id":"seen","n":2}\n{"id":"ready","n":1}'},
+            "outputComparisons": {name: "jsonl-record-multiset"}})
+        self.assertEqual(M.restore_practice_contract(contract.manifest()), contract)
+        correct = '{ "n":1.0, "id":"ready" }\r\n{"id":"seen","n":2}\r\n{"n":2,"id":"seen"}\r\n'
+        for result, expected in ((correct, True),
+                (correct.rsplit("\r\n", 2)[0], False),
+                (correct.replace("1.0", "true"), False),
+                (correct.replace('"n":1.0', '"n":1.0,"n":1.0'), False),
+                (correct.replace("1.0", "NaN"), False),
+                (correct.replace("\r\n", "\r\n\n", 1), False)):
+            with self.subTest(result=result), self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": name, "content": result})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], expected)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], expected)
+
+    def test_owner_jsonl_checks_can_compare_records_to_declared_input_logs(self):
+        name = "summary.ndjson"
+        checks = [{"path": [], "op": "length-between", "min": 2, "max": 2},
+                  {"path": [0, "id"], "op": "equals-input", "source": "source.jsonl", "inputPath": [0, "id"]},
+                  {"path": [1, "count"], "op": "equals-input-reduction", "source": "source.jsonl",
+                   "inputPath": [], "reduction": "count", "itemPath": []}]
+        contract = M.create_owner_practice_contract(154, "owner-log-checks", {
+            "instruction": "Summarize the inspected event log in two records.",
+            "inputs": {"source.jsonl": '{"id":"reviewed-record"}\n{"id":"another-record"}\n'},
+            "expectedOutputs": {name: json.dumps({"checks": checks})}, "outputComparisons": {name: "jsonl-checks"}})
+        self.assertNotIn("equals-input", json.dumps(contract.public()))
+        for result, expected in (('{"id":"reviewed-record","notes":"arbitrary valid text"}\n{"count":2}\n', True),
+                                 ('{"id":"changed"}\n{"count":2}\n', False)):
+            with self.attempt(contract) as attempt:
+                attempt.execute({"action": "write", "path": name, "content": result})
+                self.assertIs(attempt.execute({"action": "finish"})["strictSuccess"], expected)
+                self.assertIs(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"], expected)
+
+    def test_forgotten_jsonl_values_are_fenced_before_writing(self):
+        name = "events.txt"
+        def guard(values):
+            if b"deleted log value" in set(values):
+                raise RuntimeError("excluded JSONL source")
+
+        contract = M.create_owner_practice_contract(155, "owner-log-forgetting", {
+            "instruction": "Reformat the log.", "inputs": {}, "expectedOutputs": {name: '{"event":"allowed"}'},
+            "outputComparisons": {name: "jsonl-record-multiset"}})
+        with self.attempt(contract, source_guard=guard) as attempt:
+            with self.assertRaisesRegex(RuntimeError, "excluded JSONL source"):
+                attempt.execute({"action": "write", "path": name, "content": '{"event":"\\u0064eleted log value"}\n'})
+            self.assertEqual(attempt.turn_count, 0)
+            self.assertFalse((attempt.workspace / name).exists())
+
     def test_owner_text_checks_grade_saved_artifacts_without_a_fixed_template(self):
         checks = [{"op": "contains", "text": "# Brief\n"}, {"op": "contains-input", "source": "id.txt"},
             {"op": "ordered", "texts": ["## Done", "reviewed", "## Next", "send"]},
